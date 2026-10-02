@@ -15,7 +15,7 @@ export type SupervisorClient = Client<SupervisorProtocol>;
 
 function protocol(config: SupervisorClientConfig, options: ConnectOptions): SupervisorProtocol {
   const maxInFlight = Math.min(options.limits?.maxInFlight ?? DEFAULT_SUPERVISOR_MAX_IN_FLIGHT, DEFAULT_SUPERVISOR_MAX_IN_FLIGHT);
-  const maxWatches = config.maxWatches ?? DEFAULT_SUPERVISOR_MAX_WATCHES;
+  const maxWatches = Math.min(config.maxWatches ?? DEFAULT_SUPERVISOR_MAX_WATCHES, maxInFlight);
   const hello: SupervisorHello = {
     protocol: SUPERVISOR_PROTOCOL, min_generation: MIN_SUPERVISOR_GENERATION,
     max_generation: SUPERVISOR_GENERATION, implementation_version: config.implementationVersion,
@@ -39,7 +39,7 @@ export const SupervisorClient = {
     catch (error) { await transport.close().catch(() => undefined); throw error; }
     return Client.connectTransport(transport, selected, applied);
   },
-  connectConnector(connector: Connector, config: SupervisorClientConfig, options: ConnectOptions = {}): Promise<SupervisorClient> {
+  async connectConnector(connector: Connector, config: SupervisorClientConfig, options: ConnectOptions = {}): Promise<SupervisorClient> {
     const applied = { ...options, setupTimeoutMs: options.setupTimeoutMs ?? DEFAULT_SUPERVISOR_SETUP_TIMEOUT_MS };
     return Client.connectConnector(connector, protocol(config, applied), applied);
   },

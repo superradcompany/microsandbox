@@ -51,14 +51,18 @@ export class Client<P extends Protocol> {
 
   /** Start routing an externally established transport using public types. */
   static async fromEstablished<P extends Protocol>(protocol: P, established: Established<ReadyOf<P>>): Promise<Client<P>> {
+    let maxStreams: number | undefined;
     try {
       validateIds(established.ids);
       established.limits = defaultLimits(established.limits);
+      maxStreams = protocol.maxStreams?.(established.ready);
+      if (maxStreams !== undefined && (!Number.isSafeInteger(maxStreams) || maxStreams < 1
+          || maxStreams > established.limits.maxInFlight)) throw new ClientError("invalid_options");
     } catch (error) {
       await Promise.resolve().then(() => established.transport.close()).catch(() => undefined);
       throw error;
     }
-    const core = new Core(protocol, established);
+    const core = new Core(protocol, established, maxStreams);
     const client = new Client(core);
     core.start();
     return client;
@@ -93,7 +97,7 @@ export class Client<P extends Protocol> {
     let stream: RawStream<P> | undefined;
     try {
       checkSignal(attempt.signal);
-      const lease = this.core.reserve();
+      const lease = this.core.reserve(false);
       stream = new RawStream(this.core, lease);
       try {
         await this.core.writeFrame(lease, flags, body, attempt.signal);
@@ -109,7 +113,7 @@ export class Client<P extends Protocol> {
     let stream: RawStream<P> | undefined;
     try {
       checkSignal(attempt.signal);
-      const lease = this.core.reserve();
+      const lease = this.core.reserve(true);
       stream = new RawStream(this.core, lease);
       try { await this.core.writeFrame(lease, flags, body, attempt.signal); }
       catch (error) { throw clientError(error).withDelivery(this.core.delivery(lease)); }

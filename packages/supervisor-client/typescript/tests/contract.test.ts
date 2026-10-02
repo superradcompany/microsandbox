@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   CborEnvelopeCodec, decodeEnvelope, decodeFrame, encodeEnvelope, encodeFrame, encodeRecord,
-  type ByteTransport,
+  readRecord, readUint, required, type ByteTransport,
 } from "@microsandbox/protocol-client";
 import {
   CreateSandbox, SupervisorClient, SupervisorClientError, decodeCatalogEvent, decodeOperationAccepted, decodeWelcome,
@@ -94,4 +94,47 @@ it("performs MSBS setup with caller identity and canonical-home binding", async 
   expect(Buffer.from(writes[1]!).toString("hex")).toBe(byName("hello").frame_hex);
   expect(client.ready.welcome.supervisor_instance_id).toEqual(new Uint8Array(16).fill(0x55));
   await client.close();
+});
+
+it("clamps default watches to the configured in-flight ceiling", async () => {
+  const welcome = encodeFrame({ id: 0, flags: 1, body: encodeEnvelope({
+    v: 1, t: "supervisor.welcome", p: encodeRecord({
+      protocol: "msb.supervisor", generation: 1, implementation_version: "test",
+      supervisor_instance_id: new Uint8Array(16).fill(0x55),
+      canonical_home_digest: hello.canonical_home_digest,
+      effective_limits: { max_frame_size: 256 * 1024, max_in_flight: 4, max_watches: 4 },
+      current_catalog_revision: 0n, oldest_catalog_revision: 0n, launch_profile: "supervised",
+    }),
+  }) });
+  let offset = 0;
+  const writes: Uint8Array[] = [];
+  const transport: ByteTransport = {
+    async read(maxBytes) {
+      if (offset === welcome.length) return null;
+      const chunk = welcome.subarray(offset, Math.min(welcome.length, offset + maxBytes));
+      offset += chunk.length;
+      return chunk;
+    },
+    async write(value) { writes.push(Uint8Array.from(value)); },
+    async close() {},
+  };
+  const client = await SupervisorClient.connectTransport(transport, {
+    implementationVersion: "test", clientInstanceId: hello.client_instance_id,
+    canonicalHomeDigest: hello.canonical_home_digest,
+  }, { limits: { maxInFlight: 4 } });
+  const opening = decodeEnvelope(decodeFrame(writes[1]!).body);
+  const limits = readRecord(required(readRecord(opening.p), "requested_limits"));
+  expect(readUint(required(limits, "max_watches"), 32)).toBe(4n);
+  await client.close();
+});
+
+it("returns connector configuration failures as Promise rejections", async () => {
+  const connection = SupervisorClient.connectConnector({
+    async connect() { throw new Error("connector must not run"); },
+  }, {
+    implementationVersion: "test", clientInstanceId: hello.client_instance_id,
+    canonicalHomeDigest: hello.canonical_home_digest, maxWatches: 0,
+  });
+  expect(connection).toBeInstanceOf(Promise);
+  await expect(connection).rejects.toBeDefined();
 });

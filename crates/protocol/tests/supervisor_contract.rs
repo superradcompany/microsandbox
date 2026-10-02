@@ -37,7 +37,7 @@ fn fixtures() -> JsonValue {
         protocol: SUPERVISOR_PROTOCOL.into(),
         min_generation: 1,
         max_generation: 1,
-        implementation_version: "0.7.4".into(),
+        implementation_version: "0.7.6".into(),
         client_instance_id: ClientInstanceId([0x11; 16]),
         canonical_home_digest: HomeDigest([0x44; 32]),
         requested_limits: SupervisorLimits::default(),
@@ -46,7 +46,7 @@ fn fixtures() -> JsonValue {
     let welcome = SupervisorWelcome {
         protocol: SUPERVISOR_PROTOCOL.into(),
         generation: 1,
-        implementation_version: "0.7.4".into(),
+        implementation_version: "0.7.6".into(),
         supervisor_instance_id: SupervisorInstanceId([0x55; 16]),
         canonical_home_digest: hello.canonical_home_digest,
         effective_limits: SupervisorLimits::default(),

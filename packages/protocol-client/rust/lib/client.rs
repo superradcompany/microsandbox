@@ -109,7 +109,16 @@ impl<P: Protocol> Client<P> {
     pub async fn from_established(established: Established<P::Ready>) -> ClientResult<Self> {
         established.ids.validate()?;
         established.limits.validate()?;
-        let state = State::new(established.ids, established.limits, P::REUSE_IDS);
+        let max_streams = P::max_streams(&established.ready);
+        if max_streams.is_some_and(|limit| limit == 0 || limit > established.limits.max_in_flight) {
+            return Err(ClientError::new(ErrorKind::InvalidOptions));
+        }
+        let state = State::new(
+            established.ids,
+            established.limits,
+            P::REUSE_IDS,
+            max_streams,
+        );
         let (reader, writer) = tokio::io::split(established.transport);
         let (sender, queue) = mpsc::channel(state.limits.queued_writes);
         // Tasks own State, never Owner. Thus the last client/stream owner really
@@ -225,7 +234,7 @@ impl<P: Protocol> Client<P> {
         configure: impl FnOnce(RequestOptions) -> RequestOptions,
     ) -> ClientResult<RawFrame> {
         let packet = self.packet(0, flags, body)?;
-        let mut stream = self.reserve_stream()?;
+        let mut stream = self.reserve_correlation(false)?;
         let lease = Arc::clone(&stream.receiver.lease);
         let options = configure(RequestOptions::default());
         self.attempt(&lease, options, async {
@@ -253,7 +262,7 @@ impl<P: Protocol> Client<P> {
         configure: impl FnOnce(RequestOptions) -> RequestOptions,
     ) -> ClientResult<RawStream<P>> {
         let packet = self.packet(0, flags, body)?;
-        let stream = self.reserve_stream()?;
+        let stream = self.reserve_correlation(true)?;
         let lease = Arc::clone(&stream.receiver.lease);
         let options = configure(RequestOptions::default());
         self.attempt(&lease, options, self.write_opening(&lease, packet))
@@ -306,8 +315,8 @@ impl<P: Protocol> Client<P> {
             .await
     }
 
-    fn reserve_stream(&self) -> ClientResult<RawStream<P>> {
-        let (lease, receiver) = self.inner.state.reserve()?;
+    fn reserve_correlation(&self, is_stream: bool) -> ClientResult<RawStream<P>> {
+        let (lease, receiver) = self.inner.state.reserve(is_stream)?;
         Ok(RawStream::new(self.clone(), lease, receiver))
     }
 

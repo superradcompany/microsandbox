@@ -1,49 +1,6 @@
 //! Stable supervisor identifiers and operation records.
 
-use std::fmt;
-
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-
-//--------------------------------------------------------------------------------------------------
-// Macros
-//--------------------------------------------------------------------------------------------------
-
-macro_rules! fixed_bytes {
-    ($(#[$meta:meta])* $name:ident, $size:expr) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        pub struct $name(pub [u8; $size]);
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.debug_tuple(stringify!($name)).field(&self.0).finish()
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                serializer.serialize_bytes(&self.0)
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let bytes: serde_bytes::ByteBuf = Deserialize::deserialize(deserializer)?;
-                let value: [u8; $size] = bytes
-                    .as_ref()
-                    .try_into()
-                    .map_err(|_| de::Error::invalid_length(bytes.len(), &$size.to_string().as_str()))?;
-                Ok(Self(value))
-            }
-        }
-    };
-}
+use serde::{Deserialize, Serialize};
 
 //--------------------------------------------------------------------------------------------------
 // Types: Identities

@@ -21,6 +21,7 @@ pub(crate) struct State {
     routing: Mutex<Routing>,
     pub(crate) budget: Arc<Semaphore>,
     pub(crate) limits: ClientLimits,
+    max_streams: Option<usize>,
     stopped: watch::Sender<bool>,
 }
 
@@ -29,11 +30,13 @@ struct Routing {
     next: u64,
     reuse_ids: bool,
     pending: HashMap<u32, Entry>,
+    live_streams: usize,
     failure: Option<ErrorKind>,
 }
 
 struct Entry {
     lease: Arc<Lease>,
+    is_stream: bool,
     // None is a draining subscription. Its ID remains reserved until terminal.
     sender: Option<mpsc::Sender<QueuedFrame>>,
 }
@@ -60,7 +63,12 @@ pub(crate) struct WriteCommand {
 //--------------------------------------------------------------------------------------------------
 
 impl State {
-    pub(crate) fn new(ids: IdRange, limits: ClientLimits, reuse_ids: bool) -> Arc<Self> {
+    pub(crate) fn new(
+        ids: IdRange,
+        limits: ClientLimits,
+        reuse_ids: bool,
+        max_streams: Option<usize>,
+    ) -> Arc<Self> {
         let (stopped, _) = watch::channel(false);
         Arc::new(Self {
             routing: Mutex::new(Routing {
@@ -68,20 +76,32 @@ impl State {
                 next: ids.start.into(),
                 reuse_ids,
                 pending: HashMap::new(),
+                live_streams: 0,
                 failure: None,
             }),
             budget: Arc::new(Semaphore::new(limits.buffered_bytes as usize)),
             limits,
+            max_streams,
             stopped,
         })
     }
 
-    pub(crate) fn reserve(&self) -> ClientResult<(Arc<Lease>, mpsc::Receiver<QueuedFrame>)> {
+    pub(crate) fn reserve(
+        &self,
+        is_stream: bool,
+    ) -> ClientResult<(Arc<Lease>, mpsc::Receiver<QueuedFrame>)> {
         let mut routing = self.routing.lock().unwrap();
         if let Some(error) = routing.failure {
             return Err(ClientError::new(error));
         }
         if routing.pending.len() >= self.limits.max_in_flight {
+            return Err(ClientError::new(ErrorKind::Capacity));
+        }
+        if is_stream
+            && self
+                .max_streams
+                .is_some_and(|maximum| routing.live_streams >= maximum)
+        {
             return Err(ClientError::new(ErrorKind::Capacity));
         }
         // With N occupied IDs, at most N+1 candidates can be needed. This also
@@ -108,9 +128,13 @@ impl State {
                 id,
                 Entry {
                     lease: Arc::clone(&lease),
+                    is_stream,
                     sender: Some(sender),
                 },
             );
+            if is_stream {
+                routing.live_streams += 1;
+            }
             return Ok((lease, receiver));
         }
         Err(ClientError::new(ErrorKind::IdRangeExhausted))
@@ -164,7 +188,7 @@ impl State {
             return;
         }
         if lease.delivery() == Delivery::NotSent {
-            routing.pending.remove(&lease.id);
+            routing.remove(lease.id);
         } else {
             // A dropped request is not a remote cancellation. Keep a tombstone
             // and count it against in-flight capacity until the peer terminates.
@@ -179,6 +203,7 @@ impl State {
         }
         routing.failure = Some(error);
         routing.pending.clear();
+        routing.live_streams = 0;
         self.budget.close();
         self.stopped.send_replace(true);
     }
@@ -208,7 +233,7 @@ impl State {
         let (sender, terminal_lease) = {
             let mut routing = self.routing.lock().unwrap();
             if terminal {
-                match routing.pending.remove(&id) {
+                match routing.remove(id) {
                     Some(entry) => (entry.sender, Some(entry.lease)),
                     None => (None, None),
                 }
@@ -234,6 +259,17 @@ impl State {
                 lease.terminal.store(true, Ordering::Release);
             }
         }
+    }
+}
+
+impl Routing {
+    /// Release one correlation and its independent stream allowance exactly once.
+    fn remove(&mut self, id: u32) -> Option<Entry> {
+        let entry = self.pending.remove(&id)?;
+        if entry.is_stream {
+            self.live_streams -= 1;
+        }
+        Some(entry)
     }
 }
 
@@ -374,11 +410,12 @@ mod tests {
                 },
                 ClientLimits::default(),
                 reuse,
+                None,
             );
-            let (lease, _) = state.reserve().unwrap();
+            let (lease, _) = state.reserve(false).unwrap();
             assert_eq!(lease.id, 1);
             state.abandon(&lease);
-            match state.reserve() {
+            match state.reserve(false) {
                 Ok((next, _)) => {
                     assert!(reuse);
                     assert_eq!(next.id, 1);

@@ -4540,7 +4540,7 @@ dependencies = [
  "microsandbox-protocol",
  "microsandbox-protocol-client",
  "serde",
- "thiserror 2.0.20",
+ "thiserror 2.0.21",
  "tokio",
 ]
 

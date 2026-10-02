@@ -21,6 +21,8 @@ export interface Protocol<R = unknown> {
   readonly reuseIds?: boolean;
   establish(transport: ByteTransport, context: EstablishContext): Promise<Established<R>>;
   prepare(ready: R, wireName: string): SendMetadata;
+  /** Optional positive stream ceiling no greater than maxInFlight; unary requests do not consume it. */
+  maxStreams?(ready: R): number | undefined;
 }
 export type ReadyOf<P> = P extends Protocol<infer R> ? R : never;
 

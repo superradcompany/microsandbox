@@ -66,7 +66,7 @@ Default engine limits are 4 MiB per frame, 1024 in-flight exchanges, 256 queued 
 
 A setup deadline covers dialing and protocol establishment. Optional request deadlines cover writer admission and local response waiting; incomplete-frame deadlines start only when a frame begins. Idle connections have no implicit incomplete-frame deadline. `AbortSignal` cancels local waiting. `delivery: "not_sent"` means an attempt never entered the writer; `"unknown"` means it may have reached the peer. The engine never retries an admitted operation.
 
-Closing a stream only stops local delivery. Nonterminal abandoned exchanges retain their IDs until terminal; stale split senders remain invalid after ID reuse. A receive timeout leaves future frames available. Shared `client.close()` wakes every handle and closes the transport. Close explicitly in `finally`: JavaScript finalization is best-effort, while explicit close is deterministic.
+Closing a stream only stops local delivery. Nonterminal abandoned exchanges retain their IDs until terminal; stale split senders remain invalid after ID reuse. A protocol may expose a negotiated `maxStreams(ready)` ceiling without reducing the capacity left for one-shot requests. A receive timeout leaves future frames available. Shared `client.close()` wakes every handle and closes the transport. Close explicitly in `finally`: JavaScript finalization is best-effort, while explicit close is deterministic.
 
 ## Development
 

@@ -157,7 +157,8 @@ impl SupervisorClient {
                     .max_in_flight
                     .min(DEFAULT_SUPERVISOR_MAX_IN_FLIGHT as usize)
                     as u32,
-                max_watches: config.max_watches,
+                // A stream can never outnumber the correlations carrying it.
+                max_watches: config.max_watches.min(options.limits.max_in_flight as u32),
             },
             resume_catalog_revision: config.resume_catalog_revision,
         };
@@ -204,7 +205,7 @@ fn configured_options(
         .limits
         .max_in_flight
         .min(DEFAULT_SUPERVISOR_MAX_IN_FLIGHT as usize);
-    if max_watches == 0 || max_watches > options.limits.max_in_flight as u32 {
+    if max_watches == 0 {
         return Err(ClientError::new(ErrorKind::InvalidOptions));
     }
     options.limits.validate()?;

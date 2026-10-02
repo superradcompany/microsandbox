@@ -125,6 +125,10 @@ impl SupervisorProtocol {
 impl Protocol for SupervisorProtocol {
     type Ready = SupervisorReady;
 
+    fn max_streams(ready: &Self::Ready) -> Option<usize> {
+        Some(ready.welcome.effective_limits.max_watches as usize)
+    }
+
     fn establish(
         _stream: BoxTransport,
         _options: ConnectOptions,

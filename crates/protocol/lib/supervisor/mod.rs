@@ -3,6 +3,8 @@
 //! The `MSBS` preamble selects this protocol before the ordinary framed setup.
 //! Every subsequent record uses the common `{v,t,p}` CBOR envelope.
 
+#[macro_use]
+mod macros;
 mod handshake;
 mod message;
 mod types;

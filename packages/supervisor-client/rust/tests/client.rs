@@ -30,6 +30,8 @@ async fn configured_setup_writes_msbs_and_runs_checked_requests() {
         );
         let hello: microsandbox_protocol::supervisor::SupervisorHello = envelope.payload().unwrap();
         assert_eq!(hello.canonical_home_digest, home);
+        assert_eq!(hello.requested_limits.max_in_flight, 4);
+        assert_eq!(hello.requested_limits.max_watches, 4);
         let welcome = SupervisorWelcome {
             protocol: SUPERVISOR_PROTOCOL.into(),
             generation: 1,
@@ -38,8 +40,8 @@ async fn configured_setup_writes_msbs_and_runs_checked_requests() {
             canonical_home_digest: home,
             effective_limits: SupervisorLimits {
                 max_frame_size: 256 * 1024,
-                max_in_flight: 32,
-                max_watches: 8,
+                max_in_flight: 4,
+                max_watches: 4,
             },
             current_catalog_revision: 9,
             oldest_catalog_revision: 0,
@@ -72,7 +74,7 @@ async fn configured_setup_writes_msbs_and_runs_checked_requests() {
             .unwrap();
     });
 
-    let client = SupervisorClient::connect_stream(
+    let client = SupervisorClient::connect_stream_with(
         client_stream,
         SupervisorClientConfig {
             implementation_version: "test".into(),
@@ -80,6 +82,12 @@ async fn configured_setup_writes_msbs_and_runs_checked_requests() {
             canonical_home_digest: home,
             resume_catalog_revision: None,
             max_watches: 8,
+        },
+        |options| {
+            options.limits(|mut limits| {
+                limits.max_in_flight = 4;
+                limits
+            })
         },
     )
     .await

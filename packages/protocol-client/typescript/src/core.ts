@@ -6,7 +6,10 @@ import { checkSignal, wait } from "./timing.js";
 import { readRawFrame } from "./transport.js";
 import { encodeFrame, FLAG_TERMINAL, type RawFrame } from "./wire.js";
 
-export type Lease = { id: number; active: boolean; admitted: boolean; terminal: boolean; draining: boolean; queue: FrameQueue };
+export type Lease = {
+  id: number; active: boolean; admitted: boolean; terminal: boolean; draining: boolean;
+  stream: boolean; queue: FrameQueue;
+};
 type Write = { packet: Uint8Array; release(): void; resolve(): void; reject(error: ClientError): void };
 const owners = new FinalizationRegistry<{ core: Core<Protocol>; receiver?: Lease }>(({ core, receiver }) => {
   // A collected receiver relinquishes delivery and send permission even when
@@ -22,13 +25,14 @@ export class Core<P extends Protocol> {
   private readonly bytes: Budget;
   private readonly slots: Budget;
   private readonly writes: Write[] = [];
+  private liveStreams = 0;
   private writing?: Promise<void>;
   private reader?: Promise<void>;
   private closing?: Promise<void>;
   private ownerCount = 0;
   failure?: ClientError;
 
-  constructor(readonly protocol: P, readonly established: Established<ReadyOf<P>>) {
+  constructor(readonly protocol: P, readonly established: Established<ReadyOf<P>>, private readonly maxStreams?: number) {
     this.nextId = established.ids.start;
     this.bytes = new Budget(established.limits.bufferedBytes, established.limits.maxInFlight + 1);
     this.slots = new Budget(established.limits.queuedWrites, established.limits.maxInFlight);
@@ -63,16 +67,21 @@ export class Core<P extends Protocol> {
     } catch { throw new ClientError("encode"); }
   }
 
-  reserve(): Lease {
+  reserve(stream: boolean): Lease {
     if (this.failure) throw this.failure;
     if (this.pending.size >= this.established.limits.maxInFlight) throw new ClientError("capacity");
+    if (stream && this.maxStreams !== undefined && this.liveStreams >= this.maxStreams) throw new ClientError("capacity");
     for (let attempt = 0; attempt <= this.pending.size; attempt++) {
       if (this.nextId >= this.established.ids.endExclusive) throw new ClientError("ids_exhausted");
       const id = this.nextId++;
       if (this.protocol.reuseIds !== false && this.nextId === this.established.ids.endExclusive) this.nextId = this.established.ids.start;
       if (this.pending.has(id)) continue;
-      const lease: Lease = { id, active: true, admitted: false, terminal: false, draining: false, queue: new FrameQueue(this.established.limits.queuedResponses) };
+      const lease: Lease = {
+        id, active: true, admitted: false, terminal: false, draining: false, stream,
+        queue: new FrameQueue(this.established.limits.queuedResponses),
+      };
       this.pending.set(id, lease);
+      if (stream) this.liveStreams++;
       return lease;
     }
     throw new ClientError("ids_exhausted");
@@ -89,11 +98,17 @@ export class Core<P extends Protocol> {
     lease.active = false;
     lease.draining = true;
     lease.queue.finish(undefined, true);
-    if (!lease.admitted && this.pending.get(lease.id) === lease) this.pending.delete(lease.id);
+    if (!lease.admitted) this.release(lease);
   }
 
   closeStream(id: number): void { const lease = this.pending.get(id); if (lease) this.abandon(lease); }
   delivery(lease: Lease): Delivery { return lease.admitted ? "unknown" : "not_sent"; }
+
+  private release(lease: Lease): void {
+    if (this.pending.get(lease.id) !== lease) return;
+    this.pending.delete(lease.id);
+    if (lease.stream) this.liveStreams--;
+  }
 
   async writeFrame(lease: Lease, flags: number, body: Uint8Array, signal?: AbortSignal): Promise<void> {
     if (body.length + 5 > this.established.limits.maxFrameSize) throw new ClientError("capacity");
@@ -162,7 +177,7 @@ export class Core<P extends Protocol> {
         if (terminal) {
           lease.terminal = true;
           lease.queue.finish();
-          if (this.pending.get(lease.id) === lease) this.pending.delete(lease.id);
+          this.release(lease);
         }
       }
     } catch (error) { this.fail(clientError(error)); }
@@ -178,6 +193,7 @@ export class Core<P extends Protocol> {
       lease.queue.finish(error.withDelivery(this.delivery(lease)));
     }
     this.pending.clear();
+    this.liveStreams = 0;
     for (const command of this.writes.splice(0)) { command.reject(error.withDelivery("unknown")); command.release(); }
     this.closing = Promise.resolve().then(() => this.established.transport.close()).catch(() => undefined);
   }

@@ -51,6 +51,10 @@ export class SupervisorProtocol implements Protocol<SupervisorReady> {
     };
   }
 
+  maxStreams(ready: SupervisorReady): number {
+    return ready.welcome.effective_limits.max_watches;
+  }
+
   prepare(ready: SupervisorReady, wireName: string): SendMetadata {
     if (wireName === "supervisor.hello" || wireName === "supervisor.welcome") throw new ClientError("unsupported_operation");
     return { generation: ready.welcome.generation, flags: 0 };
