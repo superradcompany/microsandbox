@@ -342,3 +342,16 @@ of every language binding or new Cloud feature.
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — How to contribute
 - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — Community code of conduct
 - [SECURITY.md](./SECURITY.md) — Security policies and reporting vulnerabilities
+
+## Desktop preview
+
+The Iced desktop application lives in [`crates/desktop`](crates/desktop/README.md). It inherits the workspace version and shares the root lockfile. It currently uses in-memory sample data; runtime integration and distribution are not enabled yet.
+
+```sh
+cargo run -p microsandbox-desktop --release --locked
+./crates/desktop/scripts/check.sh
+# macOS only; writes crates/desktop/build/Microsandbox Preview.app
+./crates/desktop/scripts/bundle-macos.sh
+```
+
+Root Cargo commands retain the existing default package selection; desktop builds are explicit. `--workspace` includes the desktop as well. CLI and SDK builds do not depend on the GUI. See the desktop README for its layout and development commands.

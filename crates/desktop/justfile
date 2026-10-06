@@ -1,0 +1,23 @@
+# Show the development commands.
+default:
+    @just --list
+
+# Run the local in-memory desktop preview.
+run:
+    cargo run -p microsandbox-desktop --release --locked
+
+# Format Rust source.
+fmt:
+    cargo fmt -p microsandbox-desktop
+
+# Check formatting, lint every target, run workflow tests, and build.
+check:
+    ./scripts/check.sh
+
+# Build the desktop executable.
+build:
+    cargo build -p microsandbox-desktop --release --locked
+
+# Generate the macOS app under build/ (requires Python 3).
+bundle:
+    ./scripts/bundle-macos.sh

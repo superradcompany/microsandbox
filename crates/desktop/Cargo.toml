@@ -1,0 +1,19 @@
+[package]
+name = "microsandbox-desktop"
+description = "Desktop interface for Microsandbox (in-memory preview)."
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+path = "lib/lib.rs"
+
+[[bin]]
+name = "microsandbox-desktop"
+path = "bin/main.rs"
+
+[dependencies]
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "svg", "thread-pool", "x11", "wayland"] }
