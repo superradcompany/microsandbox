@@ -76,6 +76,10 @@ pub const VOLUME_CREATION_MIGRATION_ID: &str = "m20261029_000001_volume_creation
 /// Migration that excludes old tools from protected sandbox state.
 pub const PROTECTED_SANDBOX_STATE_MIGRATION_ID: &str = "m20261030_000001_protected_sandbox_state";
 
+/// Migration that prevents old binaries from discarding persisted bind-mount hide-path lists.
+pub const BIND_MOUNT_DENY_CONFIG_MIGRATION_ID: &str =
+    "m20261012_000001_bind_mount_hide_path_config";
+
 /// Frozen migration baseline for the transitional 0.6.0 release.
 ///
 /// The released 0.6.0 binary predates `msb __schema-baseline --json`, so
@@ -336,6 +340,13 @@ pub const MIGRATION_METADATA: &[MigrationMetadata] = &[
         affects_user_data: true,
         summary: "refuse downgrade while protected or migrating sandboxes remain",
     },
+    MigrationMetadata {
+        id: BIND_MOUNT_DENY_CONFIG_MIGRATION_ID,
+        reversible: true,
+        affects_cache: false,
+        affects_user_data: false,
+        summary: "remove the compatibility marker only when no sandbox carries a bind-mount hide-path list",
+    },
 ];
 
 //--------------------------------------------------------------------------------------------------
@@ -426,6 +437,7 @@ mod tests {
             VOLUME_CREATION_MIGRATION_ID,
             SANDBOX_CREATION_MIGRATION_ID,
             SANDBOX_CALLER_CONFIG_OVERRIDES_MIGRATION_ID,
+            BIND_MOUNT_DENY_CONFIG_MIGRATION_ID,
             GUEST_CLOCK_CONFIG_MIGRATION_ID,
             SECRET_CONFIG_MIGRATION_ID,
             SNAPSHOT_GROUPS_MIGRATION_ID,
@@ -520,6 +532,7 @@ mod tests {
                 SANDBOX_CREATION_MIGRATION_ID,
                 VOLUME_CREATION_MIGRATION_ID,
                 PROTECTED_SANDBOX_STATE_MIGRATION_ID,
+                BIND_MOUNT_DENY_CONFIG_MIGRATION_ID,
             ],
         );
         assert!(canonical_applied_prefix(released).is_some());

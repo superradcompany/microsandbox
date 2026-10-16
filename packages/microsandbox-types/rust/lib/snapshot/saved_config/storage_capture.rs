@@ -101,18 +101,31 @@ impl SavedMount {
                     host_permissions,
                     follow_root_symlinks,
                     quota_mib,
+                    hide_path,
                 },
                 Some(SavedExternalMountCapture::Bind { binding, root_kind }),
-            ) => Self::Bind {
-                guest: guest.clone(),
-                binding,
-                root_kind,
-                options: SavedMountOptions::from(options),
-                stat_virtualization: *stat_virtualization,
-                host_permissions: *host_permissions,
-                follow_root_symlinks: *follow_root_symlinks,
-                quota_mib: *quota_mib,
-            },
+            ) => {
+                // This projection has no representation for a bind-mount hide_path
+                // policy. Refuse rather than silently drop a policy that hides host
+                // files, which the destination would otherwise re-expose.
+                if !hide_path.is_empty() {
+                    return invalid(
+                        "SCFG_VALUE",
+                        "storage.mounts",
+                        "a bind mount with a hide_path policy cannot be captured",
+                    );
+                }
+                Self::Bind {
+                    guest: guest.clone(),
+                    binding,
+                    root_kind,
+                    options: SavedMountOptions::from(options),
+                    stat_virtualization: *stat_virtualization,
+                    host_permissions: *host_permissions,
+                    follow_root_symlinks: *follow_root_symlinks,
+                    quota_mib: *quota_mib,
+                }
+            }
             (
                 VolumeMount::Named {
                     name: _,

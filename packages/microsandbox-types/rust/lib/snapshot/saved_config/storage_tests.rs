@@ -398,6 +398,7 @@ fn projection_excludes_source_paths_socket_names_and_transient_named_creation() 
         host_permissions: HostPermissions::Private,
         follow_root_symlinks: false,
         quota_mib: Some(0),
+        hide_path: Vec::new(),
     };
     let projected = SavedMount::from_source(
         &source,

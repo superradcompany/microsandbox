@@ -160,7 +160,9 @@ mod restore_defaults;
 #[doc(hidden)]
 pub mod saved_config;
 
-pub use external_mounts::EXTERNAL_MOUNTS_EXTENSION;
+pub use external_mounts::{
+    BIND_MOUNT_DENY_EXTENSION, EXTERNAL_MOUNTS_EXTENSION, ExternalMountPolicy,
+};
 pub use guest_clock::GUEST_CLOCK_EXTENSION;
 pub use manifest::*;
 pub use owned::{
