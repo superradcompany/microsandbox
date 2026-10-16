@@ -162,7 +162,7 @@ impl LocalContext {
         materialized: super::archive::ArchiveChildMaterialization,
     ) -> MicrosandboxResult<microsandbox_image::GlobalCache> {
         crate::sandbox::require_recorded_mounts(config, &materialized.manifest)?;
-        crate::sandbox::require_guest_mounts(config, materialized.required_bind_paths)?;
+        crate::sandbox::require_guest_mounts(config, materialized.required_bind_paths, None)?;
 
         config.snapshot_parent = Some(materialized.manifest.snapshot_id.to_string());
         crate::snapshot::apply_additional_disks(config, materialized.disk_mounts);

@@ -226,15 +226,15 @@ fn named_disk_and_external_image_preserve_semantics_without_provisioning() {
 #[test]
 fn explicit_mapping_masks_only_its_consumer_of_a_shared_binding() {
     let saved = source(vec![bind("/a", "shared"), bind("/b", "shared")], vec![]);
-    let explicit = SandboxSpecPatch::new().mounts(vec![VolumeMount::Bind {
-        host: "explicit/SENTINEL".into(),
-        guest: "/a".into(),
-        options: MountOptions::default(),
-        stat_virtualization: StatVirtualization::Strict,
-        host_permissions: HostPermissions::Private,
-        follow_root_symlinks: false,
-        quota_mib: Some(99),
-    }]);
+    let explicit = SandboxSpecPatch::new().mounts(vec![crate::sandbox::bind_mount_with(
+        "explicit/SENTINEL",
+        "/a",
+        MountOptions::default(),
+        StatVirtualization::Strict,
+        HostPermissions::Private,
+        false,
+        Some(99),
+    )]);
     let inputs = BTreeMap::from([(
         "shared".into(),
         StorageBindingInput::FilesystemDirectory("bound/SENTINEL".into()),
@@ -533,15 +533,15 @@ fn legacy_external_mount_cannot_disappear_when_no_logical_binding_was_recorded()
         .unwrap_err(),
         "SCFG_BINDING",
     );
-    let explicit = SandboxSpecPatch::new().mounts(vec![VolumeMount::Bind {
-        guest: "/legacy".into(),
-        host: "destination/SENTINEL".into(),
-        options: MountOptions::default(),
-        stat_virtualization: StatVirtualization::Strict,
-        host_permissions: HostPermissions::Private,
-        follow_root_symlinks: false,
-        quota_mib: None,
-    }]);
+    let explicit = SandboxSpecPatch::new().mounts(vec![crate::sandbox::bind_mount_with(
+        "destination/SENTINEL",
+        "/legacy",
+        MountOptions::default(),
+        StatVirtualization::Strict,
+        HostPermissions::Private,
+        false,
+        None,
+    )]);
     let plan = prepare_storage_configuration(
         &saved,
         &manifest,

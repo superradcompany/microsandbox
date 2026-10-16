@@ -39,6 +39,7 @@ impl DefaultMountOwnership {
             VolumeMount::Named { options, .. } => (MountKind::Named, options),
             VolumeMount::Tmpfs { options, .. } => (MountKind::Tmpfs, options),
             VolumeMount::DiskImage { options, .. } => (MountKind::DiskImage, options),
+            _ => return None,
         };
         if options.override_uid.is_some() || options.override_gid.is_some() {
             return None;

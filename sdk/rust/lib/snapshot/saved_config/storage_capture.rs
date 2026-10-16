@@ -383,6 +383,7 @@ fn observed_external_mount(
             SavedExternalMountCapture::Named { binding, storage }
         }
         VolumeMount::Owned { .. } | VolumeMount::Tmpfs { .. } => return None,
+        _ => return None,
     })
 }
 

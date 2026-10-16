@@ -4470,19 +4470,19 @@ esac
         let temp = tempdir().unwrap();
         let pools = open_test_pools(&temp.path().join("test.db")).await;
         let mut config = test_config("owned-mount");
-        config.spec.mounts.push(VolumeMount::Bind {
-            host: "/host/data".into(),
-            guest: "/data".into(),
-            options: MountOptions {
+        config.spec.mounts.push(crate::sandbox::bind_mount_with(
+            "/host/data",
+            "/data",
+            MountOptions {
                 override_uid: Some(1000),
                 override_gid: Some(1001),
                 ..MountOptions::default()
             },
-            stat_virtualization: StatVirtualization::Strict,
-            host_permissions: HostPermissions::Private,
-            follow_root_symlinks: false,
-            quota_mib: None,
-        });
+            StatVirtualization::Strict,
+            HostPermissions::Private,
+            false,
+            None,
+        ));
 
         let sandbox_id = LocalContext::insert_sandbox_record(pools.write(), &config)
             .await

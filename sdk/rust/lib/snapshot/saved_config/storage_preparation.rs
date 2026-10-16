@@ -142,6 +142,7 @@ impl InputBudget {
                 self.bytes(name.as_bytes())
             }
             VolumeMount::Owned { .. } | VolumeMount::Tmpfs { .. } => Ok(()),
+            _ => Err(error("SCFG_VALUE", "unsupported mount kind")),
         }
     }
 }
@@ -278,15 +279,23 @@ fn prepare_mount(
         } => {
             let path = inputs[&binding.id].path()?;
             budget.path(path)?;
-            VolumeMount::Bind {
-                host: path.to_owned(),
-                guest: guest.clone(),
-                options: (*options).into(),
-                stat_virtualization: *stat_virtualization,
-                host_permissions: *host_permissions,
-                follow_root_symlinks: *follow_root_symlinks,
-                quota_mib: *quota_mib,
+            let mut mount = VolumeMount::bind(path.to_owned(), guest.clone());
+            if let VolumeMount::Bind {
+                options: destination_options,
+                stat_virtualization: destination_stat_virtualization,
+                host_permissions: destination_host_permissions,
+                follow_root_symlinks: destination_follow_root_symlinks,
+                quota_mib: destination_quota_mib,
+                ..
+            } = &mut mount
+            {
+                *destination_options = (*options).into();
+                *destination_stat_virtualization = *stat_virtualization;
+                *destination_host_permissions = *host_permissions;
+                *destination_follow_root_symlinks = *follow_root_symlinks;
+                *destination_quota_mib = *quota_mib;
             }
+            mount
         }
         SavedMount::Named {
             guest,

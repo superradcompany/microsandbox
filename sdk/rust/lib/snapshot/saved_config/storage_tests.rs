@@ -55,15 +55,15 @@ fn bind(guest: &str, id: &str) -> SavedMount {
 }
 
 fn destination(guest: &str) -> VolumeMount {
-    VolumeMount::Bind {
-        guest: guest.into(),
-        host: PathBuf::from("relative/../SENTINEL_HOST"),
-        options: MountOptions::default(),
-        stat_virtualization: StatVirtualization::Strict,
-        host_permissions: HostPermissions::Private,
-        follow_root_symlinks: false,
-        quota_mib: None,
-    }
+    crate::sandbox::bind_mount_with(
+        PathBuf::from("relative/../SENTINEL_HOST"),
+        guest,
+        MountOptions::default(),
+        StatVirtualization::Strict,
+        HostPermissions::Private,
+        false,
+        None,
+    )
 }
 
 fn route(port: u32, socket_type: VsockSocketType, id: &str) -> SavedVsockRoute {
