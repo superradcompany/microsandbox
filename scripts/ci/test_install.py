@@ -18,7 +18,8 @@ INSTALLER = Path(__file__).resolve().parents[1] / "install.sh"
 @unittest.skipUnless(platform.system() in ("Linux", "Darwin"), "Unix installer only")
 class InstallTests(unittest.TestCase):
     def run_case(self, case, *, args=(), releases=None, expected_version="v0.7.8",
-                 expected_error=None, broken_bundle=False, missing_bundle=False, overrides=None):
+                 expected_error=None, broken_bundle=False, missing_bundle=False, overrides=None,
+                 umask=0o022, existing_mode=None):
         system = platform.system()
         machine = platform.machine()
         if system == "Darwin" and machine != "arm64":
@@ -110,14 +111,24 @@ else:
                 local_bin.mkdir(parents=True)
                 for command in ("msb", "microsandbox"):
                     (local_bin / command).symlink_to(directory_target, target_is_directory=True)
-
+            if case == "existing-symlink":
+                physical = root / "shared home"
+                physical.mkdir()
+                target.symlink_to(physical, target_is_directory=True)
+            if existing_mode is not None:
+                target.mkdir(parents=True, exist_ok=True)
+                target.chmod(existing_mode)
+                # Upgrades must keep existing user data and its permissions intact.
+                sentinel = target / "existing-data"
+                sentinel.write_text("keep me")
+                sentinel.chmod(0o640)
             if expected_error:
-                (target / "bin").mkdir(parents=True)
+                (target / "bin").mkdir(parents=True, exist_ok=True)
                 (target / "bin/msb").write_bytes(b"existing binary")
-                (target / "lib").mkdir()
+                (target / "lib").mkdir(exist_ok=True)
                 (target / "lib" / library).write_bytes(b"existing library")
             process = subprocess.run(["/bin/sh", str(INSTALLER), *args], cwd=cwd, env=env,
-                                     text=True, capture_output=True, timeout=10)
+                                     text=True, capture_output=True, timeout=10, umask=umask)
             if expected_error:
                 self.assertNotEqual(process.returncode, 0, process.stdout + process.stderr)
                 self.assertIn(expected_error, process.stdout + process.stderr)
@@ -127,6 +138,20 @@ else:
                 self.assertEqual(list(temp.iterdir()), [])
                 return
             self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+            expected_mode = 0o700 if existing_mode is None else existing_mode
+            self.assertEqual(target.stat().st_mode & 0o777, expected_mode)
+            if existing_mode is not None:
+                self.assertEqual(sentinel.read_text(), "keep me")
+                self.assertEqual(sentinel.stat().st_mode & 0o777, 0o640)
+            if existing_mode is not None and existing_mode & 0o022:
+                self.assertIn("group or world writable", process.stdout)
+                warning = next(line for line in process.stdout.splitlines()
+                               if " is group or world writable" in line)
+                warned_path = warning.removeprefix("warn ").split(" is group or world writable", 1)[0]
+                self.assertTrue(Path(warned_path).samefile(target))
+                self.assertIn("chmod 700", process.stdout)
+            else:
+                self.assertNotIn("group or world writable", process.stdout)
             self.assertEqual(list(temp.iterdir()), [], "installer temporary directory leaked")
             self.assertEqual(INSTALLER.read_bytes(), source, "installer source changed")
             if case == "command-symlink-directory":
@@ -150,6 +175,21 @@ else:
                 self.assertTrue(Path(os.readlink(link)).is_absolute(), str(link))
                 self.assertEqual(link.resolve(strict=True), (target / "bin/msb").resolve())
                 self.assertEqual(link.read_bytes(), binary_bytes)
+
+    def test_fresh_home_is_private_under_each_umask(self):
+        for case in ("default", "absolute", "relative-spaces"):
+            for mask in (0o000, 0o002, 0o022, 0o077):
+                with self.subTest(case=case, umask=oct(mask)):
+                    self.run_case(case, umask=mask)
+
+    def test_existing_home_permissions_and_data_are_preserved(self):
+        for case in ("default", "absolute", "relative-spaces"):
+            for mode in (0o700, 0o755, 0o775, 0o777):
+                with self.subTest(case=case, mode=oct(mode)):
+                    self.run_case(case, umask=0o002, existing_mode=mode)
+
+    def test_existing_symlink_target_is_not_chmodded(self):
+        self.run_case("existing-symlink", umask=0o002, existing_mode=0o775)
 
     def test_default_home(self):
         self.run_case("default")
