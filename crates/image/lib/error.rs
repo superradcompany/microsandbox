@@ -108,7 +108,7 @@ pub enum ImageError {
     /// local archive, while an incomplete entry must be re-loaded from its archive
     /// before it can be reused offline.
     #[error(
-        "cached image {reference} has unverified provenance and could not be revalidated against the registry; {}",
+        "cached image {reference} has unverified provenance and could not be revalidated against the registry: {source}; {}",
         cache_provenance_remedy(*complete)
     )]
     CacheProvenanceUnverified {

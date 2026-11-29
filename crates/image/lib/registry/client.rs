@@ -2353,6 +2353,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mark_local_archive_refuses_already_local_incomplete_for_materialization() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference =
+            "example.com/local/local-partial:v1".parse().unwrap();
+        // A layered-only fixture: complete for `Layered`, but it has no flat ref.
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::LocalArchive,
+            )
+            .await
+            .unwrap();
+
+        // The entry is already `local_archive` but cannot serve a flat create, so
+        // marking it flat must fail rather than report false success.
+        let error = mark_local_archive(&cache, &reference, RootfsMaterialization::Flat)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ImageError::LocalArchiveIncomplete { .. }));
+
+        // The failed mark must not alter the recorded provenance.
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::LocalArchive
+        );
+    }
+
     #[test]
     fn test_platform_resolver_prefers_exact_variant() {
         let manifests = vec![
@@ -4120,6 +4155,10 @@ mod tests {
             message.contains("registry credentials"),
             "complete remedy missing from {message:?}"
         );
+        assert!(
+            message.contains("registry error"),
+            "underlying registry cause missing from {message:?}"
+        );
     }
 
     #[tokio::test]
@@ -4163,6 +4202,10 @@ mod tests {
         assert!(
             !message.contains("marked as locally loaded"),
             "incomplete remedy must not suggest the local-archive mark: {message:?}"
+        );
+        assert!(
+            message.contains("registry error"),
+            "underlying registry cause missing from {message:?}"
         );
     }
 

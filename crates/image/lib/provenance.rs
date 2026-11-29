@@ -17,8 +17,11 @@ use crate::{
 ///
 /// The operation is refused when the cache entry is missing, its recorded
 /// provenance was authenticated (which cannot be re-attributed locally), or its
-/// backing artifacts are incomplete for `materialization`. Re-marking an entry
-/// that is already `local_archive` is a no-op.
+/// backing artifacts are incomplete for `materialization`. This completeness
+/// check applies even when the entry is already `local_archive`, so an entry
+/// loaded for one materialization cannot report success for another it cannot
+/// actually serve. Re-marking a complete entry that is already `local_archive`
+/// is a no-op.
 pub async fn mark_local_archive(
     cache: &GlobalCache,
     reference: &Reference,
@@ -31,14 +34,15 @@ pub async fn mark_local_archive(
     };
 
     match entry.pull_auth {
-        CacheAuthProvenance::LocalArchive => return Ok(()),
         CacheAuthProvenance::Authenticated => {
             return Err(ImageError::ProvenanceNotMarkable {
                 reference: reference.to_string(),
                 provenance: entry.pull_auth,
             });
         }
-        CacheAuthProvenance::Unknown | CacheAuthProvenance::Anonymous => {}
+        CacheAuthProvenance::LocalArchive
+        | CacheAuthProvenance::Unknown
+        | CacheAuthProvenance::Anonymous => {}
     }
 
     let platform = Platform::host_linux();
@@ -46,6 +50,11 @@ pub async fn mark_local_archive(
         return Err(ImageError::LocalArchiveIncomplete {
             reference: reference.to_string(),
         });
+    }
+
+    // Already local and now confirmed complete for this materialization.
+    if entry.pull_auth == CacheAuthProvenance::LocalArchive {
+        return Ok(());
     }
 
     cache
