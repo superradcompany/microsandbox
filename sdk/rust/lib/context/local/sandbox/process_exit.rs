@@ -17,7 +17,16 @@ pub(super) struct RuntimeExit(OwnedFd);
 
 impl RuntimeExit {
     /// The caller holds the sandbox transition guard across selection and dispatch.
+    #[cfg(test)]
     pub(super) fn capture(pid: Option<i32>, lifecycle: &Path) -> std::io::Result<Option<Self>> {
+        Self::capture_for_run(pid, lifecycle, None)
+    }
+
+    pub(super) fn capture_for_run(
+        pid: Option<i32>,
+        lifecycle: &Path,
+        run_id: Option<i32>,
+    ) -> std::io::Result<Option<Self>> {
         let Some(pid) = pid.filter(|pid| *pid > 0) else {
             return Ok(None);
         };
@@ -39,6 +48,17 @@ impl RuntimeExit {
         );
         let actual = match std::fs::metadata(inherited) {
             Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Pin first, then ask the kernel who owns the selected run. PID
+                // recycling during the lookup leaves the original pidfd dead.
+                if let Some(id) = run_id
+                    && microsandbox_runtime::ipc::run_owner_pid(lifecycle, id)? == Some(pid)
+                    && !process.has_exited()?
+                {
+                    return Ok(Some(process));
+                }
+                return Err(error);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };

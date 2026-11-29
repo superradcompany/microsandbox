@@ -473,6 +473,95 @@ pub fn lifecycle_lock_path(run_dir: &Path, name: &str) -> PathBuf {
     run_dir.join("locks").join(format!("{id}.lock"))
 }
 
+/// Linux can report the PID holding a traditional record lock, even when procfs
+/// hides that process's descriptors. Each run locks its own byte beyond EOF:
+/// one fixed-size sidecar serves every generation of this sandbox.
+#[cfg(target_os = "linux")]
+fn run_owner_record(run_id: i32) -> std::io::Result<libc::flock> {
+    if run_id <= 0 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: flock contains only integer fields. SEEK_SET and a one-byte
+    // range give the producer and observer the exact same conflicting lock.
+    let mut record: libc::flock = unsafe { std::mem::zeroed() };
+    record.l_type = libc::F_WRLCK as _;
+    record.l_whence = libc::SEEK_SET as _;
+    record.l_start = run_id.into();
+    record.l_len = 1;
+    Ok(record)
+}
+
+#[cfg(target_os = "linux")]
+fn open_run_owner(lifecycle: &Path, create: bool) -> std::io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+
+    let parent = lifecycle.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)?;
+    let name = c_path_name(&lifecycle.with_extension("run-owner"))?;
+    let access = if create {
+        libc::O_CREAT | libc::O_WRONLY
+    } else {
+        libc::O_RDONLY
+    };
+    // Open underneath the pinned locks directory and verify the opened file
+    // before using it as identity evidence. Never follow a redirected sidecar.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            access | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600 as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    microsandbox_utils::private_file::verify(&file)?;
+    Ok(file)
+}
+
+/// The runtime must keep this dedicated file open. Closing *any* descriptor
+/// for the same inode in this process would release its POSIX record locks.
+#[cfg(target_os = "linux")]
+pub fn lock_run_owner(lifecycle: &Path, run_id: i32) -> std::io::Result<File> {
+    let record = run_owner_record(run_id)?;
+    let file = open_run_owner(lifecycle, true)?;
+    // SAFETY: the record and descriptor are valid for this nonblocking call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &record) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// Query the kernel for the holder of this run's write lock. Querying never
+/// acquires ownership, and a file left behind by a dead runtime proves nothing.
+#[cfg(target_os = "linux")]
+pub fn run_owner_pid(lifecycle: &Path, run_id: i32) -> std::io::Result<Option<i32>> {
+    let mut record = run_owner_record(run_id)?;
+    let file = match open_run_owner(lifecycle, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // SAFETY: the kernel writes the conflicting lock into this live record.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut record) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((record.l_type == libc::F_WRLCK as libc::c_short
+        && record.l_pid > 0
+        && record.l_start == i64::from(run_id)
+        && record.l_len == 1)
+        .then_some(record.l_pid))
+}
+
 /// Acquire exclusive lifecycle ownership, waiting for a current owner to exit.
 pub fn acquire_lifecycle_guard(
     run_dir: &Path,
@@ -1225,6 +1314,46 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_owner_identifies_only_the_live_generation() {
+        const PROBE: &str = "MSB_TEST_RUN_LOCK_PROBE";
+        if let Some(path) = std::env::var_os(PROBE) {
+            let path = Path::new(&path);
+            // POSIX locks are process-owned. A different process must query
+            // them, just as the stop CLI would after the launcher exits.
+            assert_eq!(
+                run_owner_pid(path, 41).unwrap(),
+                Some(unsafe { libc::getppid() })
+            );
+            assert_eq!(run_owner_pid(path, 42).unwrap(), None);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sandbox.lock");
+        assert_eq!(run_owner_pid(&path, 41).unwrap(), None);
+        let guard = lock_run_owner(&path, 41).unwrap();
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("run_owner_identifies_only_the_live_generation")
+                .env(PROBE, &path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        drop(guard);
+        assert_eq!(run_owner_pid(&path, 41).unwrap(), None);
+
+        let file = path.with_extension("run-owner");
+        let alias = dir.path().join("other.run-owner");
+        std::fs::hard_link(&file, &alias).unwrap();
+        assert!(run_owner_pid(&path, 41).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        assert!(run_owner_pid(&dir.path().join("other.lock"), 41).is_err());
+    }
+
     #[tokio::test]
     async fn endpoint_probe_rejects_nul_paths() {
         use std::ffi::OsString;

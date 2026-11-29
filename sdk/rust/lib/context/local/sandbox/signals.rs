@@ -1,5 +1,6 @@
 //! Signal the runtime selected under the sandbox transition guard.
 
+use std::path::Path;
 use std::time::Duration;
 
 use microsandbox_runtime::ipc::{
@@ -19,12 +20,12 @@ impl LocalContext {
     pub(super) async fn signal_runtime(
         &self,
         model: &sandbox_entity::Model,
-        pid: Option<i32>,
+        run: Option<&run_entity::Model>,
         signal: libc::c_int,
     ) -> MicrosandboxResult<Option<RuntimeExit>> {
         let name = &model.name;
         let run_dir = self.config().run_dir();
-        let observer = match RuntimeExit::capture(pid, &lifecycle_lock_path(&run_dir, name)) {
+        let observer = match capture_run_exit(run, &lifecycle_lock_path(&run_dir, name)) {
             // A recycled PID may belong to another user. Authorize reconciliation
             // only through the independent ownership checks below.
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
@@ -88,5 +89,24 @@ impl LocalContext {
         )
         .await?;
         Ok(None)
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+pub(super) fn capture_run_exit(
+    run: Option<&run_entity::Model>,
+    lifecycle: &Path,
+) -> std::io::Result<Option<RuntimeExit>> {
+    let pid = run.and_then(|run| run.pid);
+    #[cfg(target_os = "linux")]
+    {
+        RuntimeExit::capture_for_run(pid, lifecycle, run.map(|run| run.id))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        RuntimeExit::capture(pid, lifecycle)
     }
 }
