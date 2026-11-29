@@ -41,7 +41,7 @@ mod tls_storage;
 //--------------------------------------------------------------------------------------------------
 
 #[doc(hidden)]
-pub use tls_storage::remove_sandbox_identity;
+pub use tls_storage::{remove_sandbox_identity, remove_sandbox_identity_explicitly};
 
 pub use cache_storage::{
     MemoryCacheEntry, MemoryCacheKind, MemoryCacheReport, MemoryCacheState, MemoryPruneOptions,

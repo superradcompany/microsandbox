@@ -24,12 +24,31 @@ const HEADER: &[u8] = b"MSB-TLS-CA\x01";
 const LIMIT: usize = 160 * 1024;
 
 //--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+struct WrappingKey {
+    bytes: Zeroizing<[u8; 32]>,
+    legacy_home: bool,
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-fn wrapping_key(home: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>, String> {
+fn wrapping_key(home: &Path, create: bool) -> Result<WrappingKey, String> {
     let entry = Path::new(STORE).join(KEY);
-    let storage = super::tls_storage::key_home(home, &entry, create)?
+    let lookup = super::tls_storage::key_home(home, &entry, create);
+    #[cfg(windows)]
+    if let Err(super::tls_storage::LookupError::UnverifiedLocal(_)) = &lookup {
+        // Reopen the existing private key by handle. Generating a second key
+        // would split old and new receipts when the home becomes private again.
+        return Ok(WrappingKey {
+            bytes: read_wrapping_key(&namespace::legacy_tls_store(home, STORE)?)?,
+            legacy_home: true,
+        });
+    }
+    let storage = lookup?
         .ok_or("local snapshot wrapping key unavailable; import a recipient-encrypted backup")?;
     let store = storage.path.join(STORE);
     if create
@@ -67,7 +86,14 @@ fn wrapping_key(home: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>, String
     if create {
         directory.sync_all().map_err(|e| e.to_string())?;
     }
-    let mut file = io::open(&directory, Path::new(KEY)).map_err(|_| {
+    Ok(WrappingKey {
+        bytes: read_wrapping_key(&directory)?,
+        legacy_home: false,
+    })
+}
+
+fn read_wrapping_key(directory: &File) -> Result<Zeroizing<[u8; 32]>, String> {
+    let mut file = io::open(directory, Path::new(KEY)).map_err(|_| {
         "local snapshot wrapping key unavailable; import a recipient-encrypted backup".to_owned()
     })?;
     microsandbox_utils::private_file::verify(&file).map_err(|e| e.to_string())?;
@@ -99,8 +125,8 @@ fn split_credential(bytes: &[u8]) -> Result<(&[u8], &[u8]), String> {
 
 fn seal(home: &Path, root: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let key = wrapping_key(home, true)?;
-    let cipher =
-        XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| "invalid wrapping key")?;
+    let cipher = XChaCha20Poly1305::new_from_slice(key.bytes.as_ref())
+        .map_err(|_| "invalid wrapping key")?;
     let mut nonce = [0u8; 24];
     OsRng
         .try_fill_bytes(&mut nonce)
@@ -141,6 +167,7 @@ fn open_local(
     home: &Path,
     artifact: &Path,
     root: &str,
+    for_export: bool,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
     let path = artifact.join(SIDECAR);
     if matches!(path.symlink_metadata(), Err(ref e) if e.kind()==ErrorKind::NotFound) {
@@ -158,8 +185,8 @@ fn open_local(
         return Err("invalid sealed TLS credential length".into());
     }
     let key = wrapping_key(home, false)?;
-    let cipher =
-        XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| "invalid wrapping key")?;
+    let cipher = XChaCha20Poly1305::new_from_slice(key.bytes.as_ref())
+        .map_err(|_| "invalid wrapping key")?;
     let (nonce, ciphertext) = encoded.split_at(24);
     let plain = cipher
         .decrypt(
@@ -170,7 +197,20 @@ fn open_local(
             },
         )
         .map_err(|_| "cannot authenticate TLS credential against this host and checkpoint")?;
-    Ok(Some(Zeroizing::new(plain)))
+    let plain = Zeroizing::new(plain);
+    if for_export && key.legacy_home {
+        // Restore gets the confirmed signer from its caller. Legacy export
+        // still needs to verify it before releasing bytes to a recipient.
+        let expected =
+            microsandbox_image::checkpoint::ObjectId::new(root).map_err(|e| e.to_string())?;
+        let manifest = microsandbox_image::checkpoint::CheckpointClosure::inspect_manifest(
+            &artifact.join("checkpoint"),
+            Some(&expected),
+        )
+        .map_err(|e| e.to_string())?;
+        verified(&plain, &manifest.resources)?;
+    }
+    Ok(Some(plain))
 }
 
 /// Encrypt the retained host credential before crossing the runtime API boundary.
@@ -184,7 +224,7 @@ pub fn export_encrypted(
     descriptor: &str,
     cipher: age::Encryptor,
 ) -> Result<Option<Vec<u8>>, String> {
-    let Some(secret) = open_local(home, artifact, root)? else {
+    let Some(secret) = open_local(home, artifact, root, true)? else {
         return Ok(None);
     };
     let mut encrypted = Vec::new();
@@ -234,7 +274,7 @@ pub fn restore(
     resources: &[ResourceDescriptor],
     root: &str,
 ) -> Result<Option<InterceptCaConfig>, String> {
-    let Some(bytes) = open_local(home, artifact, root)? else {
+    let Some(bytes) = open_local(home, artifact, root, false)? else {
         return Ok(None);
     };
     let (cert, key) = verified(&bytes, resources)?;
@@ -330,7 +370,7 @@ mod tests {
             .unwrap();
         write_staged(artifact.path(), &sealed).unwrap();
         assert!(!home.join(STORE).exists());
-        assert!(open_local(&sibling, artifact.path(), "root").is_err());
+        assert!(open_local(&sibling, artifact.path(), "root", false).is_err());
         assert_eq!(acl(&[]), before);
 
         // A later ACL change must not orphan a signing key or select a
@@ -345,6 +385,80 @@ mod tests {
         assert!(!private_path.exists());
         assert!(!restored.key_path.unwrap().exists());
         fs::remove_dir_all(scoped_home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_local_credentials_survive_a_shared_ancestor_without_rekeying() {
+        use std::fs;
+        use std::process::Command;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("data");
+        fs::create_dir(&home).unwrap();
+        let db = home.join(microsandbox_utils::DB_SUBDIR);
+        microsandbox_db::private_storage::ensure_private_database_directory(&db).unwrap();
+        let config = super::super::tls_identity::provision(&home, 1).unwrap();
+        let cert = fs::read(config.cert_path.as_ref().unwrap()).unwrap();
+        let key = Zeroizing::new(fs::read(config.key_path.as_ref().unwrap()).unwrap());
+        let fingerprint = microsandbox_network::identity::verify_dedicated_ca(&cert, &key).unwrap();
+        let mut resources = [ResourceDescriptor {
+            kind: "network".into(),
+            id: "net".into(),
+            treatment: ResourceTreatment::Reconnect,
+            binding: BTreeMap::from([("intercept_ca_sha256".into(), fingerprint)]),
+        }];
+        let artifact = tempfile::tempdir().unwrap();
+        let sealed = capture(&home, 1, &config, &resources, "before")
+            .unwrap()
+            .unwrap();
+        write_staged(artifact.path(), &sealed).unwrap();
+        let original = wrapping_key(&home, false).unwrap().bytes;
+        let grant = |permission| {
+            let output = Command::new("icacls")
+                .arg(&home)
+                .args(["/grant:r", permission])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        grant("*S-1-5-11:(OI)(CI)(M)");
+        assert!(namespace::configuration_home(&home).is_err());
+        assert_eq!(*wrapping_key(&home, true).unwrap().bytes, *original);
+        assert!(
+            capture(&home, 1, &config, &resources, "after")
+                .unwrap()
+                .is_some()
+        );
+        // Legacy export needs the checkpoint manifest as independent signer
+        // evidence. This fixture has only its sidecar; restore supplies evidence.
+        assert!(open_local(&home, artifact.path(), "before", true).is_err());
+        assert!(restore(&home, 2, artifact.path(), &resources, "wrong-root").is_err());
+        let child = restore(&home, 2, artifact.path(), &resources, "before")
+            .unwrap()
+            .unwrap();
+        let child_key = child.key_path.unwrap();
+        assert_eq!(fs::read(&child_key).unwrap(), *key);
+        let child_scope = child_key.ancestors().nth(3).unwrap().to_owned();
+        super::super::remove_sandbox_identity(&home, 2).unwrap();
+        fs::remove_dir_all(child_scope).unwrap();
+
+        resources[0]
+            .binding
+            .insert("intercept_ca_sha256".into(), "0".repeat(64));
+        assert!(capture(&home, 1, &config, &resources, "bad").is_err());
+        assert!(restore(&home, 3, artifact.path(), &resources, "before").is_err());
+        // A parent which can replace independently protected children cannot
+        // establish that this home still holds its original private store.
+        grant("*S-1-5-11:(OI)(CI)(F)");
+        assert!(wrapping_key(&home, false).is_err());
+        assert!(super::super::remove_sandbox_identity(&home, 1).is_err());
+        super::super::remove_sandbox_identity_explicitly(&home, 1).unwrap();
+        assert_eq!(fs::read(config.key_path.unwrap()).unwrap(), *key);
     }
 
     #[test]
@@ -376,9 +490,15 @@ mod tests {
         assert!(!sealed.windows(11).any(|s| s == b"PRIVATE KEY"));
         write_staged(artifact.path(), &sealed).unwrap();
         super::super::remove_sandbox_identity(source.path(), 1).unwrap();
-        assert!(open_local(source.path(), artifact.path(), "root-b").is_err());
-        assert!(open_local(destination.path(), artifact.path(), "root-a").is_err());
-        let plain = open_local(source.path(), artifact.path(), "root-a")
+        // Existing protected stores support exporting a standalone sidecar.
+        assert!(
+            open_local(source.path(), artifact.path(), "root-a", true)
+                .unwrap()
+                .is_some()
+        );
+        assert!(open_local(source.path(), artifact.path(), "root-b", false).is_err());
+        assert!(open_local(destination.path(), artifact.path(), "root-a", false).is_err());
+        let plain = open_local(source.path(), artifact.path(), "root-a", false)
             .unwrap()
             .unwrap();
         assert!(seal_import(destination.path(), &plain, &[], "root-a").is_err());

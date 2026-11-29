@@ -77,7 +77,7 @@ pub(in crate::checkpoint) fn directory(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-pub(super) fn subdirectory(root: &File, relative: &Path) -> Result<File, String> {
+pub(in crate::checkpoint) fn subdirectory(root: &File, relative: &Path) -> Result<File, String> {
     let mut cursor = root.try_clone().map_err(|_| "cannot retain directory")?;
     for component in relative.components() {
         if !matches!(component, Component::Normal(_)) {

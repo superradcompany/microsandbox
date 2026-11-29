@@ -47,6 +47,8 @@ pub(crate) enum RemovalMode {
     Creator,
     /// A later explicit removal also acquires the provisional volume locks.
     Recovery,
+    /// The user explicitly requested removal of this catalog entry.
+    ExplicitRemoval,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -179,8 +181,12 @@ impl LocalContext {
 
             crate::runtime::remove_socket_artifacts_at(&run_dir, &sandboxes_dir, &sandbox_name)?;
 
-            microsandbox_runtime::checkpoint::remove_sandbox_identity(&home, id)
-                .map_err(MicrosandboxError::Runtime)?;
+            if matches!(mode, RemovalMode::ExplicitRemoval) {
+                microsandbox_runtime::checkpoint::remove_sandbox_identity_explicitly(&home, id)
+            } else {
+                microsandbox_runtime::checkpoint::remove_sandbox_identity(&home, id)
+            }
+            .map_err(MicrosandboxError::Runtime)?;
             remove_dir_if_exists(&sandboxes_dir.join(sandbox_name))?;
             Ok(())
         })

@@ -1427,7 +1427,7 @@ pub(super) async fn remove_local_persisted_sandbox(
     // process after PID reuse, so it must not override successful lock acquisition.
     if crate::context::local::creation::pending(pools.write(), expected_id).await? {
         return local_backend
-            .remove_incomplete_sandbox(expected_id, name, RemovalMode::Recovery)
+            .remove_incomplete_sandbox(expected_id, name, RemovalMode::ExplicitRemoval)
             .await;
     }
 
@@ -1448,7 +1448,7 @@ pub(super) async fn remove_local_persisted_sandbox(
     }
     #[cfg(target_os = "linux")]
     crate::runtime::private_metrics::remove(&local_backend.config().run_dir(), name)?;
-    microsandbox_runtime::checkpoint::remove_sandbox_identity(
+    microsandbox_runtime::checkpoint::remove_sandbox_identity_explicitly(
         &local_backend.config().home(),
         expected_id,
     )

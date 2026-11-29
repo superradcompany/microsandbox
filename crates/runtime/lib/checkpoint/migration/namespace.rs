@@ -80,6 +80,13 @@ pub(in crate::checkpoint) fn configuration_home(home: &Path) -> Result<Configura
 /// other home's credential store. Only the new profile path holds key material.
 #[cfg(windows)]
 pub(in crate::checkpoint) fn windows_catalog_scope(catalog: &Path) -> Result<String, String> {
+    Ok(pin_windows_catalog(catalog)?.1)
+}
+
+/// Keep the lexical chain pinned through the catalog. Credential readers may
+/// use the retained home handle for relative, no-follow reads of existing keys.
+#[cfg(windows)]
+fn pin_windows_catalog(catalog: &Path) -> Result<(Vec<File>, String), String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
 
@@ -122,12 +129,31 @@ pub(in crate::checkpoint) fn windows_catalog_scope(catalog: &Path) -> Result<Str
         }
         Ok(format!("{high:08x}{low:08x}"))
     };
-    Ok(format!(
+    let scope = format!(
         "{}-{}-{}",
         guid.to_ascii_lowercase(),
         identity(home)?,
         identity(directory)?
-    ))
+    );
+    Ok((pins, scope))
+}
+
+/// 0.8.3 stored the wrapping key per home. A catalog row or filename from the
+/// database confers no authority to read it. Pin the actual home and open its
+/// private store by handle; its parent must protect the existing store entry.
+/// Callers authenticate the signer or checkpoint before using its credential.
+#[cfg(all(windows, feature = "net"))]
+pub(in crate::checkpoint) fn legacy_tls_store(home: &Path, store: &str) -> Result<File, String> {
+    let (pins, _) = pin_windows_catalog(&home.join(microsandbox_utils::DB_SUBDIR))?;
+    let [.., home, _catalog] = pins.as_slice() else {
+        return Err("missing TLS catalog directory".into());
+    };
+    microsandbox_utils::private_file::verify_existing_children(home)
+        .map_err(|e| format!("cannot verify the legacy TLS store entry in its home: {e}"))?;
+    let directory = io::subdirectory(home, Path::new(store))?;
+    microsandbox_utils::private_file::verify(&directory)
+        .map_err(|e| format!("cannot read private legacy TLS store {store}: {e}"))?;
+    Ok(directory)
 }
 
 pub(super) fn private_parent(path: &Path) -> Result<Guard, String> {

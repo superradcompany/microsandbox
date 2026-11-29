@@ -111,25 +111,37 @@ pub(super) fn captured_identity(
     if key_path != source_path.join("ca.key") || cert_path != source_path.join("ca.crt") {
         return Ok(None);
     }
-    let _source = namespace::acquire_parents(vec![store], true, true)?;
-    let identity = read_managed(&source_path)?;
+    // The runtime's confirmed signer is required even for a read-only recovery.
+    let Some(expected) = super::network::intercept_ca_requirement(resources)? else {
+        return Ok(None);
+    };
+    let authority = namespace::acquire_parents(vec![store], true, true);
+    #[cfg(windows)]
+    let identity = match authority {
+        Ok(_guard) => read_managed(&io::directory(&source_path)?)?,
+        Err(_) if source_path == identity_path(&canonical, source) => {
+            let store = namespace::legacy_tls_store(home, STORE)?;
+            let directory = io::subdirectory(&store, Path::new(&source.to_string()))?;
+            read_managed(&directory)?
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(not(windows))]
+    let identity = {
+        let _guard = authority?;
+        read_managed(&io::directory(&source_path)?)?
+    };
 
     let fingerprint = microsandbox_network::identity::verify_dedicated_ca(
         &identity.certificate,
         &identity.private_key,
     )?;
-    // Older runtimes may reopen the configured key but supply no evidence
-    // of the signer they actually used. Never export a key based only on a path.
-    let Some(expected) = super::network::intercept_ca_requirement(resources)? else {
-        return Ok(None);
-    };
     super::network::validate_intercept_ca(Some(&expected), Some(&fingerprint))?;
     Ok(Some(identity))
 }
 
-fn read_managed(storage: &Path) -> Result<ManagedIdentity, String> {
-    let directory = io::directory(storage)?;
-    microsandbox_utils::private_file::verify(&directory)
+fn read_managed(directory: &std::fs::File) -> Result<ManagedIdentity, String> {
+    microsandbox_utils::private_file::verify(directory)
         .map_err(|e| format!("validate private TLS directory: {e}"))?;
     fn read(directory: &std::fs::File, name: &str) -> Result<Zeroizing<Vec<u8>>, String> {
         const LIMIT: u64 = 64 * 1024;
@@ -146,8 +158,8 @@ fn read_managed(storage: &Path) -> Result<ManagedIdentity, String> {
         Ok(data)
     }
     Ok(ManagedIdentity {
-        certificate: read(&directory, "ca.crt")?.to_vec(),
-        private_key: read(&directory, "ca.key")?,
+        certificate: read(directory, "ca.crt")?.to_vec(),
+        private_key: read(directory, "ca.key")?,
     })
 }
 
