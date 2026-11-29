@@ -1995,19 +1995,21 @@ impl LocalContext {
             ..Default::default()
         };
 
-        // Warm public/anonymous runs spend most of their time outside the guest,
-        // so avoid constructing the registry client when an unauthenticated image
-        // is already complete in the selected cache. Skip this fast path whenever
-        // explicit credentials are supplied; `pull_cached_async` also refuses any
-        // cached entry that was pulled with authentication.
+        // Warm runs spend most of their time outside the guest, so avoid constructing
+        // the registry client when the image is already complete in the selected cache.
+        // A `local_archive` entry is served regardless of credentials because its
+        // provenance does not depend on registry authentication, whereas anonymous or
+        // authenticated cached entries are never served to a credentialed caller.
         let explicit_auth = registry_overrides
             .auth
             .as_ref()
             .is_some_and(|auth| !matches!(auth, microsandbox_image::RegistryAuth::Anonymous));
-        if !explicit_auth
-            && let Some((result, metadata)) =
-                Registry::pull_cached_async(cache, &image_ref, &options).await?
-        {
+        let cached = if explicit_auth {
+            Registry::pull_cached_local_archive_async(cache, &image_ref, &options).await?
+        } else {
+            Registry::pull_cached_async(cache, &image_ref, &options).await?
+        };
+        if let Some((result, metadata)) = cached {
             Self::emit_cached_pull_progress(progress.as_ref(), reference, &metadata);
             return Ok((result, metadata));
         }
@@ -5763,6 +5765,134 @@ esac
             public_requests.load(std::sync::atomic::Ordering::SeqCst),
             requests_after_cold
         );
+    }
+
+    #[tokio::test]
+    async fn authenticated_create_resolves_local_archive_cache_without_registry() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(temp.path())
+            .build()
+            .unwrap();
+        let (addr, requests, server) = start_mock_oci_registry(None).await;
+        let reference = format!("{addr}/library/locally-built:v1");
+
+        // Prime the cache anonymously, then record local_archive provenance.
+        local
+            .resolve_oci_image_for_create(
+                &reference,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(microsandbox_image::RegistryAuth::Anonymous),
+                    insecure: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+        let cache = microsandbox_image::GlobalCache::new(&local.cache_dir()).unwrap();
+        let parsed: microsandbox_image::Reference = reference.parse().unwrap();
+        let metadata = cache.read_image_metadata(&parsed).unwrap().unwrap();
+        cache
+            .write_image_metadata_with_provenance_async(
+                &parsed,
+                &metadata,
+                microsandbox_image::CacheAuthProvenance::LocalArchive,
+            )
+            .await
+            .unwrap();
+        let requests_before = requests.load(std::sync::atomic::Ordering::SeqCst);
+
+        let resolved = local
+            .resolve_oci_image_for_create(
+                &reference,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(microsandbox_image::RegistryAuth::Basic {
+                        username: "tenant-a".into(),
+                        password: "secret-a".into(),
+                    }),
+                    insecure: true,
+                    // If the fast path were skipped, `RegistryBuilder::build()` would
+                    // reject this PEM before any cache lookup, proving the `local_archive`
+                    // entry resolves without constructing a registry client.
+                    ca_certs: vec![b"not a valid pem".to_vec()],
+                    ..Default::default()
+                },
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(resolved.pull_result.cached);
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            requests_before
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn authenticated_create_does_not_serve_anonymous_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(temp.path())
+            .build()
+            .unwrap();
+        let (addr, requests, server) = start_mock_oci_registry(None).await;
+        let reference = format!("{addr}/library/anon-cached:v1");
+        let options = RegistryOptions {
+            auth: Some(microsandbox_image::RegistryAuth::Anonymous),
+            insecure: true,
+            ..Default::default()
+        };
+
+        local
+            .resolve_oci_image_for_create(
+                &reference,
+                PullPolicy::IfMissing,
+                options,
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+        let requests_before = requests.load(std::sync::atomic::Ordering::SeqCst);
+
+        let resolved = local
+            .resolve_oci_image_for_create(
+                &reference,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(microsandbox_image::RegistryAuth::Basic {
+                        username: "tenant-a".into(),
+                        password: "secret-a".into(),
+                    }),
+                    insecure: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(!resolved.pull_result.cached);
+        assert!(requests.load(std::sync::atomic::Ordering::SeqCst) > requests_before);
+        server.abort();
     }
 
     #[tokio::test]
