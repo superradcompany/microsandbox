@@ -212,8 +212,8 @@ impl LocalContext {
         #[cfg(not(windows))]
         let legacy_alive = false;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let departing = match super::process_exit::RuntimeExit::capture(
-            run.as_ref().and_then(|run| run.pid),
+        let departing = match super::signals::capture_run_exit(
+            run.as_ref(),
             &microsandbox_runtime::ipc::lifecycle_lock_path(&run_dir, name),
         ) {
             // A foreign PID after reboot can deny descriptor inspection. With no
