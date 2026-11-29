@@ -2217,6 +2217,50 @@ mod tests {
                 .pull_auth,
             CacheAuthProvenance::LocalArchive
         );
+
+        // The unauthenticated zero-network cache path must serve the marked entry.
+        assert!(
+            super::Registry::pull_cached_async(
+                &cache,
+                &reference,
+                &PullOptions {
+                    pull_policy: PullPolicy::IfMissing,
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_promotes_complete_anonymous_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/anon:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Anonymous,
+            )
+            .await
+            .unwrap();
+
+        mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::LocalArchive
+        );
     }
 
     #[tokio::test]
@@ -3773,9 +3817,9 @@ mod tests {
         let reference = server.reference("library/anon:v1");
         let temp = tempdir().unwrap();
         let cache = GlobalCache::new(temp.path()).unwrap();
-        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
-        // `write_cached_image_fixture` records `Anonymous`.
-        let _ = metadata;
+        // `write_cached_image_fixture` records `Anonymous`, which a credentialed
+        // caller must not reuse.
+        write_cached_image_fixture(&cache, &reference, &[true]);
 
         let options = PullOptions {
             pull_policy: PullPolicy::IfMissing,
@@ -3791,8 +3835,9 @@ mod tests {
             .unwrap();
 
         // Authenticated caller must not reuse the anonymous entry: a fresh pull occurs.
+        let requests_before = server.manifest_requests();
         let _ = registry.pull(&reference, &options).await.unwrap();
-        assert!(server.manifest_requests() > 0);
+        assert!(server.manifest_requests() > requests_before);
     }
 
     #[tokio::test]
@@ -4066,6 +4111,15 @@ mod tests {
             ),
             "expected complete provenance context, got {error:?}"
         );
+        let message = error.to_string();
+        assert!(
+            message.contains("marked as locally loaded"),
+            "complete remedy missing from {message:?}"
+        );
+        assert!(
+            message.contains("registry credentials"),
+            "complete remedy missing from {message:?}"
+        );
     }
 
     #[tokio::test]
@@ -4101,6 +4155,15 @@ mod tests {
                 ..
             }
         ));
+        let message = error.to_string();
+        assert!(
+            message.contains("re-load it from its archive"),
+            "incomplete remedy missing from {message:?}"
+        );
+        assert!(
+            !message.contains("marked as locally loaded"),
+            "incomplete remedy must not suggest the local-archive mark: {message:?}"
+        );
     }
 
     #[tokio::test]
