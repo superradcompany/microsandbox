@@ -2167,7 +2167,10 @@ mod tests {
     };
     use crate::provenance::{cached_entry_is_complete, mark_local_archive};
     use crate::{
-        cache::{CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, GlobalCache},
+        cache::{
+            CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, GlobalCache,
+            lock::CacheLockGuard,
+        },
         config::ImageConfig,
         digest::Digest,
         erofs,
@@ -2310,6 +2313,66 @@ mod tests {
         let error = mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
             .await
             .unwrap_err();
+        assert!(matches!(error, ImageError::ProvenanceNotMarkable { .. }));
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::Authenticated
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_serializes_with_concurrent_provenance_change() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/race:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        // Hold the per-reference image lock the way a concurrent credentialed pull
+        // would, then start the mark. The mark must block until the lock is released
+        // so that it cannot read a stale provenance and overwrite a revalidated one.
+        let lock_guard = CacheLockGuard::acquire_async(&cache.image_lock_path(&reference))
+            .await
+            .unwrap();
+
+        let mark_cache = cache.clone();
+        let mark_reference = reference.clone();
+        let mut mark = tokio::spawn(async move {
+            mark_local_archive(&mark_cache, &mark_reference, RootfsMaterialization::Layered).await
+        });
+
+        // While the lock is held, the mark must not be able to complete.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut mark)
+                .await
+                .is_err(),
+            "mark_local_archive must block on the per-reference image lock"
+        );
+
+        // A concurrent credentialed revalidation publishes `Authenticated` before
+        // releasing the lock. The blocked mark must observe it and refuse.
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Authenticated,
+            )
+            .await
+            .unwrap();
+        drop(lock_guard);
+
+        let error = mark.await.unwrap().unwrap_err();
         assert!(matches!(error, ImageError::ProvenanceNotMarkable { .. }));
         assert_eq!(
             cache

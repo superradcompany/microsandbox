@@ -4,7 +4,7 @@ use oci_client::Reference;
 
 use crate::{
     CacheAuthProvenance, CachedImageMetadata, Digest, GlobalCache, ImageError, ImageResult,
-    Platform, RootfsMaterialization,
+    Platform, RootfsMaterialization, cache::lock::CacheLockGuard,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -27,6 +27,21 @@ pub async fn mark_local_archive(
     reference: &Reference,
     materialization: RootfsMaterialization,
 ) -> ImageResult<()> {
+    // Serialize with `Registry::pull_scoped_inner`, which holds this same
+    // per-reference lock across its revalidation-and-publish. Without it, a
+    // concurrent credentialed pull could publish `Authenticated` between our
+    // read and write, and we would then overwrite it with `LocalArchive`,
+    // bypassing the refusal below. Mirror pull's lock order: shared reference
+    // lease first, then the exclusive image lock.
+    let _reference_lease = cache
+        .lease_paths_async(vec![cache.image_metadata_path(reference)])
+        .await?;
+    let image_lock_path = cache.image_lock_path(reference);
+    let image_lock_guard = CacheLockGuard::acquire_async(&image_lock_path).await?;
+    // Lock files are intentionally never deleted — stable inodes prevent TOCTOU
+    // races where two processes flock different inodes at the same path.
+    let _image_lock_guard = image_lock_guard;
+
     let Some(entry) = cache.read_image_entry_async(reference).await? else {
         return Err(ImageError::NotCached {
             reference: reference.to_string(),
