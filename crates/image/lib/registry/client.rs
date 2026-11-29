@@ -186,6 +186,30 @@ impl Registry {
             .map_err(|error| ImageError::Io(io::Error::other(error)))?
     }
 
+    /// Resolve a cached image only when its entry came from a local archive.
+    ///
+    /// Unlike [`Self::pull_cached`], credentialed callers may reuse a
+    /// `local_archive` entry because its provenance does not depend on registry
+    /// authentication. Entries with any other provenance are never returned.
+    /// Returns `None` for `force` and [`PullPolicy::Always`].
+    ///
+    /// Like [`Self::pull_cached`], protection after return requires a retained
+    /// operation scope.
+    pub async fn pull_cached_local_archive_async(
+        cache: &GlobalCache,
+        reference: &oci_client::Reference,
+        options: &PullOptions,
+    ) -> ImageResult<Option<(PullResult, CachedImageMetadata)>> {
+        let cache = cache.clone();
+        let reference = reference.clone();
+        let options = options.clone();
+        tokio::task::spawn_blocking(move || {
+            resolve_cached_local_archive(&cache, &reference, &options)
+        })
+        .await
+        .map_err(|error| ImageError::Io(io::Error::other(error)))?
+    }
+
     /// Resolve a pull from any complete cached image metadata matching a manifest digest.
     ///
     /// Only entries whose provenance permits unauthenticated cache hits are returned.
@@ -1799,7 +1823,30 @@ fn resolve_cached_pull_result(
     reference: &oci_client::Reference,
     options: &PullOptions,
 ) -> ImageResult<Option<CachedPullInfo>> {
-    resolve_cached_pull_result_for_platform(cache, reference, options, &Platform::host_linux())
+    resolve_cached_pull_result_for_platform(
+        cache,
+        reference,
+        options,
+        &Platform::host_linux(),
+        |provenance| provenance.allows_unauthenticated_cache_hit(),
+    )
+}
+
+/// Resolve a cache entry whose provenance is exactly `local_archive`, for
+/// callers that own the entry regardless of their registry credentials.
+fn resolve_cached_local_archive(
+    cache: &GlobalCache,
+    reference: &oci_client::Reference,
+    options: &PullOptions,
+) -> ImageResult<Option<(PullResult, CachedImageMetadata)>> {
+    Ok(resolve_cached_pull_result_for_platform(
+        cache,
+        reference,
+        options,
+        &Platform::host_linux(),
+        |provenance| provenance == CacheAuthProvenance::LocalArchive,
+    )?
+    .map(|cached| (cached.result, cached.metadata)))
 }
 
 fn resolve_cached_pull_result_for_platform(
@@ -1807,6 +1854,7 @@ fn resolve_cached_pull_result_for_platform(
     reference: &oci_client::Reference,
     options: &PullOptions,
     platform: &Platform,
+    accept: impl Fn(CacheAuthProvenance) -> bool,
 ) -> ImageResult<Option<CachedPullInfo>> {
     if options.force || options.pull_policy == PullPolicy::Always {
         return Ok(None);
@@ -1815,7 +1863,7 @@ fn resolve_cached_pull_result_for_platform(
     let Some(metadata) = cache.read_image_entry(reference)? else {
         return Ok(None);
     };
-    if !metadata.pull_auth.allows_unauthenticated_cache_hit() {
+    if !accept(metadata.pull_auth) {
         return Ok(None);
     }
     let metadata = metadata.metadata;
@@ -1903,20 +1951,31 @@ async fn resolve_cached_pull_result_async(
     platform: &Platform,
     auth: &oci_client::secrets::RegistryAuth,
 ) -> ImageResult<Option<CachedPullInfo>> {
-    if is_authenticated(auth) || options.force || options.pull_policy == PullPolicy::Always {
+    if options.force || options.pull_policy == PullPolicy::Always {
         return Ok(None);
     }
 
-    let Some(metadata) = cache.read_image_entry_async(reference).await? else {
+    let Some(entry) = cache.read_image_entry_async(reference).await? else {
         return Ok(None);
     };
-    if !metadata.pull_auth.allows_unauthenticated_cache_hit() {
+    if is_authenticated(auth) {
+        // `local_archive` provenance does not depend on how the caller
+        // authenticates, so credentialed callers may still reuse it. Every
+        // other authenticated-origin entry requires a registry revalidation.
+        if entry.pull_auth != CacheAuthProvenance::LocalArchive {
+            return Ok(None);
+        }
+    } else if !entry.pull_auth.allows_unauthenticated_cache_hit() {
         return Ok(None);
     }
-    let metadata = metadata.metadata;
 
-    resolve_cached_metadata_pull_result_async(cache, metadata, options.materialization, platform)
-        .await
+    resolve_cached_metadata_pull_result_async(
+        cache,
+        entry.metadata,
+        options.materialization,
+        platform,
+    )
+    .await
 }
 
 async fn resolve_cached_pull_result_by_manifest_digest_async(
@@ -3671,6 +3730,123 @@ mod tests {
             other_auth_registry.pull(&reference, &never).await,
             Err(ImageError::NotCached { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn authenticated_pull_serves_local_archive_from_cache_without_registry() {
+        let server = MockOciRegistry::start(None);
+        let reference = server.reference("library/local:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::LocalArchive,
+            )
+            .await
+            .unwrap();
+        let requests_before = server.manifest_requests();
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            ..Default::default()
+        };
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .auth(crate::RegistryAuth::Basic {
+                username: "tenant-a".into(),
+                password: "secret-a".into(),
+            })
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let result = registry.pull(&reference, &options).await.unwrap();
+        assert!(result.cached);
+        assert_eq!(server.manifest_requests(), requests_before);
+    }
+
+    #[tokio::test]
+    async fn authenticated_pull_does_not_serve_anonymous_cache() {
+        let server = MockOciRegistry::start(None);
+        let reference = server.reference("library/anon:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        // `write_cached_image_fixture` records `Anonymous`.
+        let _ = metadata;
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            ..Default::default()
+        };
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .auth(crate::RegistryAuth::Basic {
+                username: "tenant-a".into(),
+                password: "secret-a".into(),
+            })
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        // Authenticated caller must not reuse the anonymous entry: a fresh pull occurs.
+        let _ = registry.pull(&reference, &options).await.unwrap();
+        assert!(server.manifest_requests() > 0);
+    }
+
+    #[tokio::test]
+    async fn pull_cached_local_archive_only_returns_local_archive_and_honors_force() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/cache:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::LocalArchive,
+            )
+            .await
+            .unwrap();
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            ..Default::default()
+        };
+
+        assert!(
+            super::Registry::pull_cached_local_archive_async(&cache, &reference, &options)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let forced = PullOptions {
+            force: true,
+            ..options.clone()
+        };
+        assert!(
+            super::Registry::pull_cached_local_archive_async(&cache, &reference, &forced)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Anonymous entries are not returned by the local-archive entry point.
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Anonymous,
+            )
+            .await
+            .unwrap();
+        assert!(
+            super::Registry::pull_cached_local_archive_async(&cache, &reference, &options)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
