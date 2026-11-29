@@ -1071,6 +1071,11 @@ jobs:
           npm ci --ignore-scripts
           npm run build:ci
 
+      - name: Verify the full npm tarball from the pruned build
+        run: |
+          node sdk/node-ts/scripts/stage-distribution.mjs --full --out "$RUNNER_TEMP/node-packages"
+          node sdk/node-ts/scripts/pack-full-distribution.mjs "$RUNNER_TEMP/node-packages/full" "$RUNNER_TEMP"
+
       - name: Build and test MCP server
         working-directory: mcp
         run: |

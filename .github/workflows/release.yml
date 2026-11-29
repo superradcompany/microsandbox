@@ -1565,30 +1565,6 @@ jobs:
           npm ci --omit=optional
           npm run build:ts
 
-      - name: Verify root package platform dependencies
-        working-directory: sdk/node-ts
-        run: |
-          node - <<'NODE'
-          const fs = require("node:fs");
-
-          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-          const optionalDependencies = pkg.optionalDependencies ?? {};
-          const required = [
-            "@superradcompany/microsandbox-darwin-arm64",
-            "@superradcompany/microsandbox-linux-arm64-gnu",
-            "@superradcompany/microsandbox-linux-x64-gnu",
-            "@superradcompany/microsandbox-win32-arm64-msvc",
-            "@superradcompany/microsandbox-win32-x64-msvc",
-          ];
-
-          const missing = required.filter((name) => optionalDependencies[name] !== pkg.version);
-
-          if (missing.length > 0) {
-            console.error(`Missing or mismatched platform optional dependencies: ${missing.join(", ")}`);
-            process.exit(1);
-          }
-          NODE
-
       - name: Download staged provider packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1614,6 +1590,23 @@ jobs:
             packages="$packages @microsandbox/local-$target @microsandbox/remote-$target"
           done
           node scripts/ci/wait-for-npm-packages.mjs "$VERSION" $packages
+
+      - name: Install the staged full SDK as a clean npm consumer
+        run: |
+          consumer=$(mktemp -d)
+          tarball=$(node sdk/node-ts/scripts/pack-full-distribution.mjs selected-node-packages/node-providers-darwin-arm64/npm/full "$consumer")
+          cd "$consumer"
+          npm init -y >/dev/null
+          npm install --include=optional --no-audit --no-fund "$tarball"
+          export MSB_HOME="$consumer/home"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { LocalContext, RemoteContext, isRuntimeInstalled } from "microsandbox";
+            assert.equal(new RemoteContext({apiKey: "fixture", url: "http://127.0.0.1:1"}).kind, "remote");
+            assert.equal(new LocalContext().kind, "local");
+            assert.ok(isRuntimeInstalled());
+          '
+          ./node_modules/.bin/msb --version
 
       - name: Publish local, remote and full SDK packages
         env:
