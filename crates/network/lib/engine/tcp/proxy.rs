@@ -371,13 +371,20 @@ impl TcpProxy {
         // server→guest direction. When domain rules already peeked, `initial_buf`
         // is reused and this is cheap; with no secrets it is skipped entirely
         // (`is_tls` only matters for deciding whether to build the handler).
-        // Only a flow that reached a hostname rule has an authority to keep
-        // honest. A flow an address or group rule admitted outright is not
+        // Without secrets, only a flow that reached a hostname rule has an
+        // authority to keep honest. A flow an address or group rule admitted outright is not
         // HTTP by assumption: a line protocol whose verbs resemble a request
         // line (NATS `CONNECT`/`SUB`/`HPUB`) must not be withheld or blocked
         // because a domain rule exists elsewhere in the policy.
         let enforce_http_authority = hostname_policy_deferred;
+
+        // Keep per-request policy validation for secret-bearing flows. Unlike
+        // the fixed-host handler, it permits any-host secrets across allowed
+        // Host changes while still pinning host-scoped secrets to their host.
+        let inspect_secrets_with_policy =
+            network_policy.has_domain_rules() && !secrets.secrets.is_empty();
         let want_headers = enforce_http_authority
+            || inspect_secrets_with_policy
             || secrets.has_plain_http_candidates()
             || secrets.has_host_scoped_secrets();
 
@@ -436,7 +443,7 @@ impl TcpProxy {
         let mut late_connect_state = tls_state;
         let mut secrets_handler: Option<SecretsHandler> = if is_tls {
             None
-        } else if enforce_http_authority {
+        } else if enforce_http_authority || inspect_secrets_with_policy {
             let host = extract_http_host(&initial_buf).unwrap_or_default();
             Some(SecretsHandler::new_plain_http_policy(
                 &secrets,
@@ -2449,6 +2456,103 @@ mod tests {
         .unwrap();
 
         handle.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn plain_http_unrelated_domain_preserves_any_host_secret_switches() {
+        for allow_by_address in [false, true] {
+            let (addr, sink) = spawn_sink().await;
+            let mut rules = vec![allow_https("unused.example")];
+            if allow_by_address {
+                rules.insert(
+                    0,
+                    Rule::allow_egress(Destination::Cidr("127.0.0.0/8".parse().unwrap())),
+                );
+            }
+            let policy = Arc::new(NetworkPolicy {
+                default_egress: if allow_by_address {
+                    Action::Deny
+                } else {
+                    Action::Allow
+                },
+                default_ingress: Action::Allow,
+                rules,
+            });
+            let secrets = make_plain_http_secret("$MSB_KEY", "real-secret", false);
+            // Exercise proxy handler selection, not just the handler directly:
+            // both requests are permitted, and this secret has no host pin.
+            let chunks = vec![
+                b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+                b"GET /two HTTP/1.1\r\nHost: b.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+            ];
+            let expected = String::from_utf8(chunks.concat())
+                .unwrap()
+                .replace("$MSB_KEY", "real-secret");
+
+            let wire = tokio::time::timeout(
+                Duration::from_secs(10),
+                relay_chunks_through_proxy_with_policy(
+                    chunks,
+                    Arc::new(SharedState::new(4)),
+                    policy,
+                    secrets,
+                    sink,
+                    addr,
+                ),
+            )
+            .await
+            .expect("proxy did not finish the host-switch requests");
+
+            assert_eq!(
+                String::from_utf8(wire).unwrap(),
+                expected,
+                "address rule: {allow_by_address}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_unrelated_domain_keeps_scoped_secret_host_pin() {
+        for allow_by_address in [false, true] {
+            let (addr, sink) = spawn_sink().await;
+            let mut rules = vec![allow_https("unused.example")];
+            if allow_by_address {
+                rules.insert(
+                    0,
+                    Rule::allow_egress(Destination::Cidr("127.0.0.0/8".parse().unwrap())),
+                );
+            }
+            let policy = Arc::new(NetworkPolicy {
+                default_egress: if allow_by_address {
+                    Action::Deny
+                } else {
+                    Action::Allow
+                },
+                default_ingress: Action::Allow,
+                rules,
+            });
+            let shared = Arc::new(shared_with("a.example", "127.0.0.1"));
+            let mut secrets = make_host_bound_secret("$MSB_KEY", "real-secret", "a.example");
+            secrets.secrets[0].require_tls_identity = false;
+            // A broad network allowance must not let a secret selected for the
+            // first host reach a different host on the same keep-alive connection.
+            let chunks = vec![
+                b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+                b"GET /two HTTP/1.1\r\nHost: b.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+            ];
+
+            let wire = tokio::time::timeout(
+                Duration::from_secs(10),
+                relay_chunks_through_proxy_with_policy(chunks, shared, policy, secrets, sink, addr),
+            )
+            .await
+            .expect("proxy did not reject the scoped-secret host switch");
+
+            assert_eq!(
+                wire, b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuthorization: real-secret\r\n\r\n",
+                "address rule: {allow_by_address}",
+            );
+        }
     }
 
     #[tokio::test]
