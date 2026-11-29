@@ -2836,6 +2836,20 @@ mod tests {
 
     #[tokio::test]
     async fn strict_plain_tcp_relays_websocket_ping_after_upgrade() {
+        check_websocket_ping(None).await;
+    }
+
+    #[tokio::test]
+    async fn strict_websocket_ping_after_gzip_chunked_response_on_same_connection() {
+        const GET: &[u8] =
+            b"GET /first HTTP/1.1\r\nHost: allowed.example\r\nConnection: TE\r\nTE: gzip\r\n\r\n";
+        // One chunk containing the gzip member for "ok", followed by the last chunk.
+        const OK: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n16\r\n\
+            \x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\xcf\x06\x00\x47\xdd\xdc\x79\x02\x00\x00\x00\r\n0\r\n\r\n";
+        check_websocket_ping(Some((GET, OK))).await;
+    }
+
+    async fn check_websocket_ping(previous: Option<(&'static [u8], &'static [u8])>) {
         const REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: allowed.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
         const RESPONSE: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
         const PING: &[u8] = &[0x89, 0x80, 1, 2, 3, 4];
@@ -2861,21 +2875,37 @@ mod tests {
                 Arc::new(ProxyConnectState::new()),
                 None,
             );
-            from_tx.send(Bytes::from_static(REQUEST)).await.unwrap();
-            let (mut upstream, _) = listener.accept().await.unwrap();
-            let mut request = [0; REQUEST.len()];
-            upstream.read_exact(&mut request).await.unwrap();
-            assert_eq!(&request, REQUEST);
-            upstream.write_all(RESPONSE).await.unwrap();
-            let mut received = Vec::new();
-            while received.len() < RESPONSE.len() {
-                received.extend_from_slice(&to_rx.recv().await.expect("closed during upgrade"));
-            }
-            assert_eq!(received, RESPONSE);
-            from_tx.send(Bytes::from_static(PING)).await.unwrap();
-            let mut ping = [0; PING.len()];
-            upstream.read_exact(&mut ping).await.unwrap();
-            assert_eq!(ping, PING);
+            let exchanges = previous.into_iter().chain([(REQUEST, RESPONSE)]);
+            let client_exchanges = exchanges.clone();
+            let client = async {
+                for (request, response) in client_exchanges {
+                    from_tx.send(Bytes::from_static(request)).await.unwrap();
+                    let mut received = Vec::new();
+                    while received.len() < response.len() {
+                        received.extend_from_slice(
+                            &to_rx.recv().await.expect("closed during HTTP exchange"),
+                        );
+                    }
+                    assert_eq!(received, response);
+                }
+                from_tx.send(Bytes::from_static(PING)).await.unwrap();
+            };
+            let server = async {
+                let (mut upstream, _) = listener.accept().await.unwrap();
+                for (request, response) in exchanges {
+                    let mut forwarded = vec![0; request.len()];
+                    upstream.read_exact(&mut forwarded).await.unwrap();
+                    assert_eq!(forwarded, request);
+                    upstream.write_all(response).await.unwrap();
+                }
+                let mut ping = [0; PING.len()];
+                upstream
+                    .read_exact(&mut ping)
+                    .await
+                    .expect("upstream should receive the ping after the upgrade");
+                assert_eq!(ping, PING);
+            };
+            tokio::join!(client, server);
         };
         tokio::time::timeout(Duration::from_secs(5), check)
             .await

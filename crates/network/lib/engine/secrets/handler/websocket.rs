@@ -146,8 +146,8 @@ impl UpgradeTracker {
     fn finish_headers(&mut self, bytes: &[u8]) -> bool {
         // Parse the actual response head only. Bytes inside an HTTP response
         // body, even across TLS records, never get treated as a protocol switch.
-        let mut fields = super::http_header_slots(bytes);
-        let mut response = httparse::Response::new(&mut fields);
+        let mut slots = super::http_header_slots(bytes);
+        let mut response = httparse::Response::new(&mut slots);
         if !super::has_crlf_lines(bytes)
             || response.parse(bytes) != Ok(httparse::Status::Complete(bytes.len()))
         {
@@ -174,12 +174,13 @@ impl UpgradeTracker {
             self.disable();
             return false;
         }
-        match (parse_transfer_encoding(&text), parse_content_length(&text)) {
-            (Ok(Some(_)), Ok(None)) => {
+        let mut codings = fields(&text, "transfer-encoding").peekable();
+        match (codings.peek().is_some(), parse_content_length(&text)) {
+            (true, Ok(None)) if ends_in_chunked(codings) => {
                 self.response = Response::Chunked(ChunkedBodyState::default())
             }
-            (Ok(None), Ok(Some(0))) => {}
-            (Ok(None), Ok(Some(n))) => self.response = Response::Body(n),
+            (false, Ok(Some(0))) => {}
+            (false, Ok(Some(n))) => self.response = Response::Body(n),
             _ => self.disable(),
         }
         false
@@ -198,6 +199,72 @@ fn fields<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
         .filter_map(|line| line.split_once(':'))
         .filter(move |(field, _)| field.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.trim_matches([' ', '\t']))
+}
+
+/// Only the outermost transfer coding delimits a response. Earlier codings
+/// (e.g. gzip) change the chunk contents, which the tracker never decodes.
+fn ends_in_chunked<'a>(values: impl Iterator<Item = &'a str>) -> bool {
+    let mut chunked = false;
+    for mut value in values {
+        loop {
+            let Some((coding, rest)) = take_token(value) else {
+                return false;
+            };
+            if chunked {
+                return false; // A second coding after chunked makes framing ambiguous.
+            }
+            chunked = coding.eq_ignore_ascii_case("chunked");
+            value = rest;
+            while let Some(parameter) = value.strip_prefix(';') {
+                if chunked {
+                    return false; // Chunked has no transfer parameters.
+                }
+                let Some(rest) = after_transfer_parameter(parameter) else {
+                    return false;
+                };
+                value = rest;
+            }
+            if value.is_empty() {
+                break;
+            }
+            let Some(next) = value.strip_prefix(',') else {
+                return false;
+            };
+            value = next;
+        }
+    }
+    chunked
+}
+
+fn take_token(value: &str) -> Option<(&str, &str)> {
+    let value = value.trim_start_matches([' ', '\t']);
+    let end = value
+        .bytes()
+        .take_while(|&b| super::is_http_token_byte(b))
+        .count();
+    (end > 0).then(|| (&value[..end], value[end..].trim_start_matches([' ', '\t'])))
+}
+
+fn after_transfer_parameter(parameter: &str) -> Option<&str> {
+    let (_, after_name) = take_token(parameter)?;
+    let value = after_name
+        .strip_prefix('=')?
+        .trim_start_matches([' ', '\t']);
+    let Some(quoted) = value.strip_prefix('"') else {
+        return take_token(value).map(|(_, rest)| rest);
+    };
+    // Commas and escaped quotes inside a quoted value do not end a coding.
+    let mut bytes = quoted.bytes().enumerate();
+    while let Some((i, byte)) = bytes.next() {
+        match byte {
+            b'"' => return Some(quoted[i + 1..].trim_start_matches([' ', '\t'])),
+            b'\\' => {
+                bytes.next()?;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn single_field<'a>(text: &'a str, name: &'a str) -> Option<&'a str> {
@@ -231,4 +298,31 @@ fn websocket_accept(headers: &str) -> Option<String> {
         .chain_update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
         .finalize();
     Some(BASE64.encode(digest))
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::ends_in_chunked;
+
+    #[test]
+    fn response_transfer_codings_follow_wire_order_across_fields() {
+        assert!(ends_in_chunked(["gzip", "ChUnKeD"].into_iter()));
+        assert!(ends_in_chunked(
+            [r#"custom; note="a, b\"c", gzip, chunked"#].into_iter()
+        ));
+        for values in [
+            vec!["gzip"],
+            vec!["chunked", "gzip"],
+            vec!["chunked, chunked"],
+            vec!["gzip, chunked; param=value"],
+            vec![r#"custom; note="unterminated, chunked"#],
+            vec!["gzip,", "chunked"],
+        ] {
+            assert!(!ends_in_chunked(values.iter().copied()), "{values:?}");
+        }
+    }
 }
