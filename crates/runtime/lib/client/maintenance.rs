@@ -28,12 +28,9 @@ use microsandbox_db::entity::{
 };
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter,
-    QueryOrder, QuerySelect, Select, Set, UpdateMany,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, FromQueryResult,
+    QueryFilter, QueryOrder, QuerySelect, Select, Set, Statement, UpdateMany,
 };
-
-#[cfg(test)]
-use sea_orm::{DbBackend, Statement};
 
 use crate::ipc::SandboxSocketPaths;
 #[cfg(unix)]
@@ -93,7 +90,7 @@ pub enum CleanupOutcome {
     /// Directory removal failed; the row remains so cleanup can retry later.
     DirRemoveFailed,
 
-    /// Runtime socket cleanup failed; the row remains so cleanup can retry.
+    /// Runtime socket or credential cleanup failed; the row remains so cleanup can retry.
     ArtifactRemoveFailed,
 
     /// The sandbox row was already gone (cleaned by another runtime).
@@ -428,6 +425,30 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
 
     if has_live_active_run(db, sandbox.id).await? {
         return Ok(CleanupOutcome::SkippedLivePid);
+    }
+
+    // The catalog is always <home>/db/msb.db. Sandbox data may live on a
+    // different drive, and an exit observer need not share the SDK's environment.
+    let catalog = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+        ))
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("ephemeral sandbox catalog".into()))?;
+    let file: String = catalog.try_get("", "file")?;
+    let catalog_path = Path::new(&file);
+    if catalog_path
+        .ends_with(Path::new(microsandbox_utils::DB_SUBDIR).join(microsandbox_utils::DB_FILENAME))
+        && let Some(home) = catalog_path.ancestors().nth(2)
+        && let Err(err) = crate::checkpoint::remove_sandbox_identity(home, sandbox.id)
+    {
+        tracing::warn!(
+            sandbox = %sandbox.name,
+            error = %err,
+            "ephemeral cleanup failed to remove TLS credentials; keeping row for retry"
+        );
+        return Ok(CleanupOutcome::ArtifactRemoveFailed);
     }
 
     let dir = sandboxes_dir.join(&sandbox.name);
@@ -965,6 +986,8 @@ fn is_missing_maintenance_lease_table(err: &DbErr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     use microsandbox_migration::{Migrator, MigratorTrait};
@@ -980,12 +1003,15 @@ mod tests {
         #[cfg(unix)]
         let dir = tempfile::Builder::new()
             .prefix("msb-maint")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .unwrap();
         #[cfg(not(unix))]
         let dir = tempfile::tempdir().unwrap();
+        let catalog_dir = dir.path().join(microsandbox_utils::DB_SUBDIR);
+        std::fs::create_dir(&catalog_dir).unwrap();
         let db = DbWriteConnection::open(
-            &dir.path().join("test.db"),
+            &catalog_dir.join(microsandbox_utils::DB_FILENAME),
             Duration::from_secs(5),
             Duration::from_secs(5),
         )
@@ -1177,6 +1203,11 @@ mod tests {
     async fn cleanup_removes_terminal_ephemeral_row_and_dir() {
         let (dir, db) = test_db().await;
         let id = insert_sandbox(&db, "eph", SandboxStatus::Stopped, true).await;
+        #[cfg(feature = "net")]
+        let key = crate::checkpoint::tls_identity::provision(dir.path(), id)
+            .unwrap()
+            .key_path
+            .unwrap();
         let sandbox_dir = dir.path().join("eph");
         std::fs::create_dir_all(&sandbox_dir).unwrap();
         let run_dir = dir.path().join("run");
@@ -1189,9 +1220,46 @@ mod tests {
 
         assert_eq!(outcome, CleanupOutcome::Removed);
         assert!(status_of(&db, id).await.is_none(), "row should be deleted");
+        #[cfg(feature = "net")]
+        assert!(!key.exists(), "the exited sandbox's signing key survived");
         assert!(!sandbox_dir.exists(), "directory should be removed");
         #[cfg(unix)]
         assert_socket_artifacts_absent(dir.path(), &socket_paths, "eph");
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn cleanup_retries_credential_failure_before_releasing_the_id() {
+        let (home, db) = test_db().await;
+        let data = tempfile::tempdir().unwrap();
+        let run = home.path().join("run");
+        let id = insert_sandbox(&db, "retry", SandboxStatus::Stopped, true).await;
+        let sandbox = data.path().join("retry");
+        std::fs::create_dir(&sandbox).unwrap();
+        let key = crate::checkpoint::tls_identity::provision(home.path(), id)
+            .unwrap()
+            .key_path
+            .unwrap();
+        let identity = key.parent().unwrap();
+        let saved = identity.with_file_name("saved");
+        std::fs::rename(identity, &saved).unwrap();
+        std::fs::write(identity, b"unexpected file").unwrap();
+
+        let cleanup = || cleanup_terminal_ephemeral_sandbox(&db, data.path(), &run, id);
+        assert_eq!(
+            cleanup().await.unwrap(),
+            CleanupOutcome::ArtifactRemoveFailed
+        );
+        assert!(status_of(&db, id).await.is_some());
+        assert!(sandbox.is_dir());
+        assert_eq!(std::fs::read(identity).unwrap(), b"unexpected file");
+
+        std::fs::remove_file(identity).unwrap();
+        std::fs::rename(saved, identity).unwrap();
+        assert_eq!(cleanup().await.unwrap(), CleanupOutcome::Removed);
+        assert!(!key.exists());
+        assert!(!sandbox.exists());
+        assert!(status_of(&db, id).await.is_none());
     }
 
     #[tokio::test]
