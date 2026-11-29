@@ -371,8 +371,20 @@ impl TcpProxy {
         // server→guest direction. When domain rules already peeked, `initial_buf`
         // is reused and this is cheap; with no secrets it is skipped entirely
         // (`is_tls` only matters for deciding whether to build the handler).
-        let enforce_http_authority = network_policy.has_domain_rules();
+        // Without secrets, only a flow that reached a hostname rule has an
+        // authority to keep honest. A flow an address or group rule admitted outright is not
+        // HTTP by assumption: a line protocol whose verbs resemble a request
+        // line (NATS `CONNECT`/`SUB`/`HPUB`) must not be withheld or blocked
+        // because a domain rule exists elsewhere in the policy.
+        let enforce_http_authority = hostname_policy_deferred;
+
+        // Keep per-request policy validation for secret-bearing flows. Unlike
+        // the fixed-host handler, it permits any-host secrets across allowed
+        // Host changes while still pinning host-scoped secrets to their host.
+        let inspect_secrets_with_policy =
+            network_policy.has_domain_rules() && !secrets.secrets.is_empty();
         let want_headers = enforce_http_authority
+            || inspect_secrets_with_policy
             || secrets.has_plain_http_candidates()
             || secrets.has_host_scoped_secrets();
 
@@ -429,10 +441,15 @@ impl TcpProxy {
         }
 
         let mut late_connect_state = tls_state;
+        let http_host = extract_http_host(&initial_buf);
+        // HTTP/2 has no HTTP/1 Host to pin scoped secrets to. For flows already
+        // admitted by address/default policy, preserve the invalid-host handler:
+        // it checks HPACK and blocks unverified secrets without rejecting normal
+        // HTTP/2 traffic. Hostname-admitted flows still require authority checks.
         let mut secrets_handler: Option<SecretsHandler> = if is_tls {
             None
-        } else if enforce_http_authority {
-            let host = extract_http_host(&initial_buf).unwrap_or_default();
+        } else if enforce_http_authority || (inspect_secrets_with_policy && http_host.is_some()) {
+            let host = http_host.unwrap_or_default();
             Some(SecretsHandler::new_plain_http_policy(
                 &secrets,
                 &host,
@@ -441,7 +458,7 @@ impl TcpProxy {
                 shared.clone(),
             ))
         } else if !secrets.secrets.is_empty() {
-            Some(match extract_http_host(&initial_buf) {
+            Some(match http_host {
                 Some(host) => {
                     SecretsHandler::new_plain_http(&secrets, &host, guest_dst.ip(), &shared)
                 }
@@ -2447,6 +2464,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plain_http_unrelated_domain_preserves_any_host_secret_switches() {
+        for allow_by_address in [false, true] {
+            let (addr, sink) = spawn_sink().await;
+            let mut rules = vec![allow_https("unused.example")];
+            if allow_by_address {
+                rules.insert(
+                    0,
+                    Rule::allow_egress(Destination::Cidr("127.0.0.0/8".parse().unwrap())),
+                );
+            }
+            let policy = Arc::new(NetworkPolicy {
+                default_egress: if allow_by_address {
+                    Action::Deny
+                } else {
+                    Action::Allow
+                },
+                default_ingress: Action::Allow,
+                rules,
+            });
+            let secrets = make_plain_http_secret("$MSB_KEY", "real-secret", false);
+            // Exercise proxy handler selection, not just the handler directly:
+            // both requests are permitted, and this secret has no host pin.
+            let chunks = vec![
+                b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+                b"GET /two HTTP/1.1\r\nHost: b.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+            ];
+            let expected = String::from_utf8(chunks.concat())
+                .unwrap()
+                .replace("$MSB_KEY", "real-secret");
+
+            let wire = tokio::time::timeout(
+                Duration::from_secs(10),
+                relay_chunks_through_proxy_with_policy(
+                    chunks,
+                    Arc::new(SharedState::new(4)),
+                    policy,
+                    secrets,
+                    sink,
+                    addr,
+                ),
+            )
+            .await
+            .expect("proxy did not finish the host-switch requests");
+
+            assert_eq!(
+                String::from_utf8(wire).unwrap(),
+                expected,
+                "address rule: {allow_by_address}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_unrelated_domain_keeps_scoped_secret_host_pin() {
+        for allow_by_address in [false, true] {
+            let (addr, sink) = spawn_sink().await;
+            let mut rules = vec![allow_https("unused.example")];
+            if allow_by_address {
+                rules.insert(
+                    0,
+                    Rule::allow_egress(Destination::Cidr("127.0.0.0/8".parse().unwrap())),
+                );
+            }
+            let policy = Arc::new(NetworkPolicy {
+                default_egress: if allow_by_address {
+                    Action::Deny
+                } else {
+                    Action::Allow
+                },
+                default_ingress: Action::Allow,
+                rules,
+            });
+            let shared = Arc::new(shared_with("a.example", "127.0.0.1"));
+            let mut secrets = make_host_bound_secret("$MSB_KEY", "real-secret", "a.example");
+            secrets.secrets[0].require_tls_identity = false;
+            // A broad network allowance must not let a secret selected for the
+            // first host reach a different host on the same keep-alive connection.
+            let chunks = vec![
+                b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+                b"GET /two HTTP/1.1\r\nHost: b.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+            ];
+
+            let wire = tokio::time::timeout(
+                Duration::from_secs(10),
+                relay_chunks_through_proxy_with_policy(chunks, shared, policy, secrets, sink, addr),
+            )
+            .await
+            .expect("proxy did not reject the scoped-secret host switch");
+
+            assert_eq!(
+                wire, b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuthorization: real-secret\r\n\r\n",
+                "address rule: {allow_by_address}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn line_protocol_on_address_rule_skips_unrelated_domain_authority() {
+        let (addr, sink) = spawn_sink().await;
+        let policy = Arc::new(NetworkPolicy {
+            default_egress: Action::Deny,
+            default_ingress: Action::Allow,
+            rules: vec![
+                Rule {
+                    direction: crate::policy::Direction::Egress,
+                    destination: Destination::Cidr("127.0.0.1/32".parse().unwrap()),
+                    protocols: vec![Protocol::Tcp],
+                    ports: vec![PortRange::single(addr.port())],
+                    action: Action::Allow,
+                },
+                allow_https("unused.example"),
+            ],
+        });
+        let chunks: Vec<Vec<u8>> = vec![
+            b"CONNECT {\"verbose\":false}\r\nPING\r\n".to_vec(),
+            b"SUB > 1\r\n".to_vec(),
+            b"PUB foo 2\r\nhi\r\n".to_vec(),
+            b"HPUB a.b _INBOX.x.2 22 24\r\nNATS/1.0\r\nA: b\r\n\r\nhi\r\n".to_vec(),
+        ];
+        let want = chunks.concat();
+
+        let wire = relay_chunks_through_proxy_with_policy(
+            chunks,
+            Arc::new(SharedState::new(4)),
+            policy,
+            SecretsConfig::default(),
+            sink,
+            addr,
+        )
+        .await;
+
+        assert_eq!(wire, want);
+    }
+
+    #[tokio::test]
     async fn plain_http_domain_policy_allows_matching_host() {
         let (addr, sink) = spawn_sink().await;
         let shared = Arc::new(shared_with("allowed.example", "127.0.0.1"));
@@ -2641,6 +2793,112 @@ mod tests {
     const H2_CONTINUATION: u8 = 0x9;
     const H2_END_STREAM: u8 = 0x1;
     const H2_END_HEADERS: u8 = 0x4;
+
+    async fn relay_h2c_with_unrelated_domain_and_scoped_secret(
+        chunks: Vec<Vec<u8>>,
+        allow_by_address: bool,
+    ) -> Vec<u8> {
+        let (addr, sink) = spawn_sink().await;
+        let mut rules = vec![allow_https("unused.example")];
+        if allow_by_address {
+            rules.insert(
+                0,
+                Rule::allow_egress(Destination::Cidr("127.0.0.0/8".parse().unwrap())),
+            );
+        }
+        let policy = Arc::new(NetworkPolicy {
+            default_egress: if allow_by_address {
+                Action::Deny
+            } else {
+                Action::Allow
+            },
+            default_ingress: Action::Allow,
+            rules,
+        });
+        // Permit plaintext substitution in principle, but do not provide a
+        // trusted identity: an HTTP/2 authority alone cannot authorize a secret.
+        let mut secrets = make_host_bound_secret("$MSB_KEY", "real-secret", "allowed.example");
+        secrets.secrets[0].require_tls_identity = false;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            relay_chunks_through_proxy_with_policy(
+                chunks,
+                Arc::new(SharedState::new(4)),
+                policy,
+                secrets,
+                sink,
+                addr,
+            ),
+        )
+        .await
+        .expect("proxy did not finish the HTTP/2 requests")
+    }
+
+    #[tokio::test]
+    async fn h2c_unrelated_domain_allows_requests_without_secret_placeholders() {
+        for allow_by_address in [false, true] {
+            let wire = relay_h2c_with_unrelated_domain_and_scoped_secret(
+                vec![h2c_first_request(b"allowed.example")],
+                allow_by_address,
+            )
+            .await;
+
+            assert_eq!(
+                wire,
+                h2c_first_request_wire(b"allowed.example"),
+                "address rule: {allow_by_address}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn h2c_unrelated_domain_still_blocks_malformed_hpack() {
+        for allow_by_address in [false, true] {
+            let malformed = h2_frame(
+                H2_HEADERS,
+                H2_END_STREAM | H2_END_HEADERS,
+                3,
+                &[0x82, 0x86, 0x84, 0xbe, 0xff],
+            );
+            let wire = relay_h2c_with_unrelated_domain_and_scoped_secret(
+                vec![h2c_first_request(b"allowed.example"), malformed],
+                allow_by_address,
+            )
+            .await;
+
+            // The valid first stream passes; the truncated HPACK integer in
+            // the next stream must close the connection before it is forwarded.
+            assert_eq!(
+                wire,
+                h2c_first_request_wire(b"allowed.example"),
+                "address rule: {allow_by_address}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn h2c_unrelated_domain_still_blocks_unverified_scoped_secret() {
+        for allow_by_address in [false, true] {
+            // Reuse the first request's authority, then encode an unindexed
+            // Authorization header containing the scoped placeholder.
+            let mut block = vec![0x82, 0x86, 0x84, 0xbe, 0x00, 13];
+            block.extend_from_slice(b"authorization");
+            block.push(8);
+            block.extend_from_slice(b"$MSB_KEY");
+            let secret_request = h2_frame(H2_HEADERS, H2_END_STREAM | H2_END_HEADERS, 3, &block);
+            let wire = relay_h2c_with_unrelated_domain_and_scoped_secret(
+                vec![h2c_first_request(b"allowed.example"), secret_request],
+                allow_by_address,
+            )
+            .await;
+
+            assert_eq!(
+                wire,
+                h2c_first_request_wire(b"allowed.example"),
+                "address rule: {allow_by_address}",
+            );
+        }
+    }
 
     #[tokio::test]
     async fn h2c_malformed_hpack_block_is_blocked_under_domain_policy() {
