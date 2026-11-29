@@ -254,20 +254,14 @@ impl TcpProxy {
                 None => HostnameSource::CacheOnly,
             };
 
-            let evaluation = network_policy
+            let (evaluation, allowed_by_hostname) = network_policy
                 .evaluate_tcp_egress(guest_dst, &shared, source, &dns_forwarder)
                 .await;
 
             match evaluation {
                 EgressEvaluation::Allow => {
-                    if strict_hostname_allow_is_opaque(
-                        strict,
-                        &network_policy,
-                        guest_dst,
-                        &shared,
-                        sni.as_deref(),
-                        &initial_buf,
-                    ) {
+                    let require_http = strict && allowed_by_hostname;
+                    if require_http && first_flight_is_opaque(sni.as_deref(), &initial_buf) {
                         tracing::debug!(
                             sni = sni.as_deref(),
                             dst = %guest_dst,
@@ -277,15 +271,7 @@ impl TcpProxy {
                         shared.proxy_wake.wake();
                         return Ok(());
                     }
-                    // Capture strict hostname enforcement at admission time so a
-                    // short DNS cache TTL cannot expire during classify_first_flight.
-                    strict
-                        && network_policy.allows_egress_via_hostname(
-                            guest_dst,
-                            Protocol::Tcp,
-                            &shared,
-                            source,
-                        )
+                    require_http
                 }
                 EgressEvaluation::Deny => {
                     tracing::debug!(
@@ -592,6 +578,9 @@ impl TcpProxy {
                         Ok(0) => break, // Server closed connection.
                         Ok(n) => {
                             upstream_response_started = true;
+                            if let Some(handler) = secrets_handler.as_mut() {
+                                handler.observe_upstream(&server_buf[..n]);
+                            }
 
                             // A server-first byte means this is not an HTTP CONNECT
                             // tunnel to a proxy. Keep relaying normally afterward.
@@ -667,32 +656,13 @@ pub fn spawn_tcp_proxy(
     handle.spawn(proxy.run());
 }
 
-fn strict_hostname_allow_is_opaque(
-    strict: bool,
-    network_policy: &NetworkPolicy,
-    guest_dst: SocketAddr,
-    shared: &SharedState,
-    sni: Option<&str>,
-    initial_buf: &[u8],
-) -> bool {
-    if !strict {
-        return false;
-    }
-
-    let source = if let Some(name) = sni {
-        HostnameSource::Sni(name)
-    } else if initial_buf.is_empty()
+fn first_flight_is_opaque(sni: Option<&str>, initial_buf: &[u8]) -> bool {
+    sni.is_some()
+        || initial_buf.is_empty()
         || initial_buf.first() == Some(&0x16)
         || (!is_http2_preface_prefix(initial_buf)
             && (!looks_like_http_request_prefix(initial_buf)
                 || first_line_is_not_http_request(initial_buf)))
-    {
-        HostnameSource::CacheOnly
-    } else {
-        return false;
-    };
-
-    network_policy.allows_egress_via_hostname(guest_dst, Protocol::Tcp, shared, source)
 }
 
 /// Forward an HTTP CONNECT tunnel: dial the proxy, splice the handshake,
@@ -2761,19 +2731,7 @@ mod tests {
 
     #[test]
     fn strict_hostname_allow_blocks_sni_authority_before_tcp_dial() {
-        let dst = SocketAddr::new("127.0.0.1".parse().unwrap(), 443);
-        let shared = shared_with("allowed.example", "127.0.0.1");
-        let policy = NetworkPolicy {
-            default_egress: Action::Deny,
-            default_ingress: Action::Allow,
-            rules: vec![allow_tcp("allowed.example", dst.port())],
-        };
-
-        assert!(strict_hostname_allow_is_opaque(
-            true,
-            &policy,
-            dst,
-            &shared,
+        assert!(first_flight_is_opaque(
             Some("allowed.example"),
             &synthetic_client_hello("allowed.example"),
         ));
@@ -2781,42 +2739,12 @@ mod tests {
 
     #[test]
     fn strict_hostname_allow_blocks_tls_without_sni_before_tcp_dial() {
-        let dst = SocketAddr::new("127.0.0.1".parse().unwrap(), 443);
-        let shared = shared_with("allowed.example", "127.0.0.1");
-        let policy = NetworkPolicy {
-            default_egress: Action::Deny,
-            default_ingress: Action::Allow,
-            rules: vec![allow_tcp("allowed.example", dst.port())],
-        };
-
-        assert!(strict_hostname_allow_is_opaque(
-            true,
-            &policy,
-            dst,
-            &shared,
-            None,
-            &[0x16, 0x03, 0x01],
-        ));
+        assert!(first_flight_is_opaque(None, &[0x16, 0x03, 0x01]));
     }
 
     #[test]
     fn strict_hostname_allow_leaves_plain_http_for_authority_validation() {
-        let dst = SocketAddr::new("127.0.0.1".parse().unwrap(), 80);
-        let shared = shared_with("allowed.example", "127.0.0.1");
-        let policy = NetworkPolicy {
-            default_egress: Action::Deny,
-            default_ingress: Action::Allow,
-            rules: vec![allow_tcp("allowed.example", dst.port())],
-        };
-
-        assert!(!strict_hostname_allow_is_opaque(
-            true,
-            &policy,
-            dst,
-            &shared,
-            None,
-            b"GET / HTTP/1.1\r\n",
-        ));
+        assert!(!first_flight_is_opaque(None, b"GET / HTTP/1.1\r\n"));
     }
 
     #[tokio::test]
@@ -2904,6 +2832,54 @@ mod tests {
             proxy_connect.status(),
             ProxyConnectStatus::UpstreamConnectFailed
         );
+    }
+
+    #[tokio::test]
+    async fn strict_plain_tcp_relays_websocket_ping_after_upgrade() {
+        const REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: allowed.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        const RESPONSE: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+        const PING: &[u8] = &[0x89, 0x80, 1, 2, 3, 4];
+        let check = async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (from_tx, from_rx) = mpsc::channel(4);
+            let (to_tx, mut to_rx) = mpsc::channel(4);
+            let policy = NetworkPolicy::none()
+                .allow_domain("allowed.example")
+                .unwrap();
+            spawn_tcp_proxy(
+                &tokio::runtime::Handle::current(),
+                addr,
+                addr,
+                from_rx,
+                to_tx,
+                Arc::new(shared_with("allowed.example", "127.0.0.1")),
+                Arc::new(policy),
+                Arc::new(SecretsConfig::default()),
+                None,
+                true,
+                Arc::new(ProxyConnectState::new()),
+                None,
+            );
+            from_tx.send(Bytes::from_static(REQUEST)).await.unwrap();
+            let (mut upstream, _) = listener.accept().await.unwrap();
+            let mut request = [0; REQUEST.len()];
+            upstream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, REQUEST);
+            upstream.write_all(RESPONSE).await.unwrap();
+            let mut received = Vec::new();
+            while received.len() < RESPONSE.len() {
+                received.extend_from_slice(&to_rx.recv().await.expect("closed during upgrade"));
+            }
+            assert_eq!(received, RESPONSE);
+            from_tx.send(Bytes::from_static(PING)).await.unwrap();
+            let mut ping = [0; PING.len()];
+            upstream.read_exact(&mut ping).await.unwrap();
+            assert_eq!(ping, PING);
+        };
+        tokio::time::timeout(Duration::from_secs(5), check)
+            .await
+            .expect("WebSocket relay timed out");
     }
 
     #[tokio::test]

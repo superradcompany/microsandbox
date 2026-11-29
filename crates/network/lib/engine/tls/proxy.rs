@@ -20,7 +20,7 @@ use super::state::TlsState;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
 use crate::netstack::shared::SharedState;
-use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
+use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::config::SecretViolationAction;
 use crate::secrets::handler::SecretsHandler;
@@ -196,7 +196,7 @@ impl TlsProxy {
         } else {
             HostnameSource::CacheOnly
         };
-        let eval = network_policy
+        let (eval, allowed_by_hostname) = network_policy
             .evaluate_tcp_egress(guest_dst, &shared, hostname_source, &dns_forwarder)
             .await;
         if !matches!(eval, EgressEvaluation::Allow) {
@@ -227,13 +227,7 @@ impl TlsProxy {
         }
 
         let should_bypass = tls_state.should_bypass(&sni_name);
-        let strict_hostname_only = strict
-            && network_policy.allows_egress_via_hostname(
-                guest_dst,
-                Protocol::Tcp,
-                &shared,
-                hostname_source,
-            );
+        let strict_hostname_only = strict && allowed_by_hostname;
         if should_bypass && strict_hostname_only {
             tracing::debug!(
                 sni = %sni_name,
@@ -613,6 +607,7 @@ pub(crate) async fn intercept_relay(
                     Ok(0) => break,
                     Ok(n) => {
                         upstream_response_started = true;
+                        secrets_handler.observe_upstream(&server_buf[..n]);
                         guest_tls
                             .writer()
                             .write_all(&server_buf[..n])
@@ -1420,6 +1415,158 @@ mod tests {
             !client.is_handshaking(),
             "guest TLS handshake did not finish"
         );
+    }
+
+    #[tokio::test]
+    async fn strict_intercept_uses_the_winning_allow_rule() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let hostname = NetworkPolicy::none().allow_domain("example.com").unwrap();
+        let mut address_first = hostname.clone();
+        address_first.rules.insert(
+            0,
+            crate::policy::Rule::allow_egress(crate::policy::Destination::Cidr(
+                "127.0.0.1/32".parse().unwrap(),
+            )),
+        );
+        for (strict, policy, allowed) in [
+            (true, hostname.clone(), false),
+            (false, hostname, true),
+            (true, address_first, true),
+            (true, NetworkPolicy::allow_all(), true),
+        ] {
+            let check = async {
+                let (upstream, received, server) = spawn_upstream_request_sink().await;
+                let shared = Arc::new(SharedState::new(8));
+                shared.cache_resolved_hostname(
+                    "example.com",
+                    crate::netstack::shared::ResolvedHostnameFamily::Ipv4,
+                    [upstream.ip()],
+                    Duration::from_secs(60),
+                );
+                let state = test_tls_state(SecretsConfig::default());
+                let mut client = guest_client(&state);
+                let (from_tx, from_rx) = mpsc::channel(8);
+                let (to_tx, mut to_rx) = mpsc::channel(8);
+                let proxy = TlsProxy::new(
+                    None,
+                    upstream,
+                    UpstreamTcpTarget::direct(upstream),
+                    from_rx,
+                    to_tx,
+                    shared,
+                    state,
+                    Arc::new(policy),
+                    strict,
+                    Arc::new(ProxyConnectState::new()),
+                    None,
+                    tokio::sync::watch::channel(None).1,
+                );
+                let relay = tokio::spawn(proxy.try_run());
+                send_client_tls_output(&mut client, &from_tx).await;
+                complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
+                let sample = [0, 1, 2];
+                client.writer().write_all(&sample).unwrap();
+                send_client_tls_output(&mut client, &from_tx).await;
+                let bytes = received.await.unwrap();
+                if allowed {
+                    assert_eq!(bytes, sample);
+                    relay.await.unwrap().unwrap();
+                } else {
+                    assert!(bytes.is_empty());
+                    assert_eq!(
+                        relay.await.unwrap().unwrap_err().kind(),
+                        io::ErrorKind::PermissionDenied
+                    );
+                }
+                server.await.unwrap().unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(5), check)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_intercept_relays_websocket_frames_after_the_upgrade() {
+        const REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        const RESPONSE: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+        const PING: &[u8] = &[0x89, 0x80, 1, 2, 3, 4];
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let check = async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let stream = accept_with_deadline(listener).await.unwrap();
+                let mut stream = TlsAcceptor::from(upstream_server_config())
+                    .accept(stream)
+                    .await
+                    .unwrap();
+                let mut request = vec![0; REQUEST.len()];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, REQUEST);
+                stream.write_all(RESPONSE).await.unwrap();
+                stream.flush().await.unwrap();
+                let mut frame = [0; PING.len()];
+                stream.read_exact(&mut frame).await.unwrap();
+                assert_eq!(frame, PING);
+                stream.shutdown().await.unwrap();
+            });
+            let shared = Arc::new(SharedState::new(8));
+            shared.cache_resolved_hostname(
+                "example.com",
+                crate::netstack::shared::ResolvedHostnameFamily::Ipv4,
+                [upstream.ip()],
+                Duration::from_secs(60),
+            );
+            let tls = test_tls_state(SecretsConfig::default());
+            let mut client = guest_client(&tls);
+            let (from_tx, from_rx) = mpsc::channel(8);
+            let (to_tx, mut to_rx) = mpsc::channel(8);
+            let relay = tokio::spawn(
+                TlsProxy::new(
+                    None,
+                    upstream,
+                    UpstreamTcpTarget::direct(upstream),
+                    from_rx,
+                    to_tx,
+                    shared,
+                    tls,
+                    Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap()),
+                    true,
+                    Arc::new(ProxyConnectState::new()),
+                    None,
+                    tokio::sync::watch::channel(None).1,
+                )
+                .try_run(),
+            );
+            send_client_tls_output(&mut client, &from_tx).await;
+            complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
+            client.writer().write_all(REQUEST).unwrap();
+            send_client_tls_output(&mut client, &from_tx).await;
+            let mut headers = Vec::new();
+            while headers.len() < RESPONSE.len() {
+                let record = to_rx
+                    .recv()
+                    .await
+                    .expect("connection closed before upgrade");
+                client.read_tls(&mut record.as_ref()).unwrap();
+                let count = client
+                    .process_new_packets()
+                    .unwrap()
+                    .plaintext_bytes_to_read();
+                let start = headers.len();
+                headers.resize(start + count, 0);
+                client.reader().read_exact(&mut headers[start..]).unwrap();
+            }
+            assert_eq!(headers, RESPONSE);
+            client.writer().write_all(PING).unwrap();
+            send_client_tls_output(&mut client, &from_tx).await;
+            server.await.unwrap();
+            relay.await.unwrap().unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), check)
+            .await
+            .unwrap();
     }
 
     async fn spawn_upstream_request_sink() -> (
