@@ -1313,7 +1313,6 @@ mod tests {
         assert!(path.exists());
     }
 
-    #[cfg(unix)]
     #[cfg(target_os = "linux")]
     #[test]
     fn run_owner_identifies_only_the_live_generation() {
@@ -1354,6 +1353,7 @@ mod tests {
         assert!(run_owner_pid(&dir.path().join("other.lock"), 41).is_err());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn endpoint_probe_rejects_nul_paths() {
         use std::ffi::OsString;
