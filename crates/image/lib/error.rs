@@ -78,6 +78,28 @@ pub enum ImageError {
         reference: String,
     },
 
+    /// A cached image cannot be marked as a local archive because its backing
+    /// artifacts are missing for the requested materialization.
+    #[error(
+        "cached image {reference} is incomplete; re-load it from its archive before marking it local"
+    )]
+    LocalArchiveIncomplete {
+        /// The image reference.
+        reference: String,
+    },
+
+    /// A cached image cannot be marked as a local archive because its recorded
+    /// provenance is not compatible with an offline local-archive mark.
+    #[error(
+        "refusing to mark {reference} as local_archive: it was cached with {provenance:?} provenance"
+    )]
+    ProvenanceNotMarkable {
+        /// The image reference.
+        reference: String,
+        /// The provenance recorded on the cache entry.
+        provenance: crate::CacheAuthProvenance,
+    },
+
     /// Invalid PEM certificate data.
     #[error("invalid PEM certificate: {0}")]
     InvalidCertificate(String),

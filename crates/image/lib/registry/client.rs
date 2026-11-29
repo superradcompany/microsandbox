@@ -2055,6 +2055,7 @@ mod tests {
         read_erofs_layer_metadata, resolve_cached_metadata_pull_result_async,
         resolve_cached_pull_result, resolve_platform_digest,
     };
+    use crate::provenance::{cached_entry_is_complete, mark_local_archive};
     use crate::{
         cache::{CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, GlobalCache},
         config::ImageConfig,
@@ -2067,6 +2068,136 @@ mod tests {
             FileData, FileTree, InodeMetadata, RegularFileId, RegularFileNode, TreeNode, Xattr,
         },
     };
+
+    #[tokio::test]
+    async fn mark_local_archive_refuses_missing_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/missing:v1".parse().unwrap();
+        let error = mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ImageError::NotCached { .. }));
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_promotes_complete_unknown_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/complete:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::LocalArchive
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_refuses_incomplete_unknown_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/partial:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true, false]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        let error = mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ImageError::LocalArchiveIncomplete { .. }));
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_refuses_authenticated_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/private:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Authenticated,
+            )
+            .await
+            .unwrap();
+
+        let error = mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ImageError::ProvenanceNotMarkable { .. }));
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::Authenticated
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_is_idempotent_and_materialization_scoped() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/idem:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::LocalArchive,
+            )
+            .await
+            .unwrap();
+
+        // Already local: succeeds unchanged.
+        mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap();
+
+        // Layered fixture has no flat ref, so a flat-scoped mark is incomplete.
+        assert!(
+            !cached_entry_is_complete(
+                &cache,
+                &metadata,
+                RootfsMaterialization::Flat,
+                &Platform::host_linux()
+            )
+            .unwrap()
+        );
+    }
 
     #[test]
     fn test_platform_resolver_prefers_exact_variant() {

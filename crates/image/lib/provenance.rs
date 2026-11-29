@@ -1,0 +1,88 @@
+//! Explicit, offline provenance operations for cached OCI images.
+
+use oci_client::Reference;
+
+use crate::{
+    CacheAuthProvenance, CachedImageMetadata, Digest, GlobalCache, ImageError, ImageResult,
+    Platform, RootfsMaterialization,
+};
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Mark a cached image as `local_archive` when it was imported from a local
+/// archive. This records offline provenance for an image that is already cached,
+/// so a subsequent pull attempts to reuse it without contacting a registry.
+///
+/// The operation is refused when the cache entry is missing, its recorded
+/// provenance was authenticated (which cannot be re-attributed locally), or its
+/// backing artifacts are incomplete for `materialization`. Re-marking an entry
+/// that is already `local_archive` is a no-op.
+pub async fn mark_local_archive(
+    cache: &GlobalCache,
+    reference: &Reference,
+    materialization: RootfsMaterialization,
+) -> ImageResult<()> {
+    let Some(entry) = cache.read_image_entry_async(reference).await? else {
+        return Err(ImageError::NotCached {
+            reference: reference.to_string(),
+        });
+    };
+
+    match entry.pull_auth {
+        CacheAuthProvenance::LocalArchive => return Ok(()),
+        CacheAuthProvenance::Authenticated => {
+            return Err(ImageError::ProvenanceNotMarkable {
+                reference: reference.to_string(),
+                provenance: entry.pull_auth,
+            });
+        }
+        CacheAuthProvenance::Unknown | CacheAuthProvenance::Anonymous => {}
+    }
+
+    let platform = Platform::host_linux();
+    if !cached_entry_is_complete(cache, &entry.metadata, materialization, &platform)? {
+        return Err(ImageError::LocalArchiveIncomplete {
+            reference: reference.to_string(),
+        });
+    }
+
+    cache
+        .write_image_metadata_with_provenance_async(
+            reference,
+            &entry.metadata,
+            CacheAuthProvenance::LocalArchive,
+        )
+        .await
+}
+
+/// Whether every backing artifact required by `materialization` is present for
+/// the cached entry. Missing artifacts report `Ok(false)`; only parse and I/O
+/// failures propagate.
+pub(crate) fn cached_entry_is_complete(
+    cache: &GlobalCache,
+    metadata: &CachedImageMetadata,
+    materialization: RootfsMaterialization,
+    platform: &Platform,
+) -> ImageResult<bool> {
+    let diff_ids = metadata
+        .layers
+        .iter()
+        .map(|layer| layer.diff_id.parse::<Digest>())
+        .collect::<ImageResult<Vec<Digest>>>()?;
+
+    let layers_ok = cache.all_layers_materialized(&diff_ids);
+
+    let manifest_digest = metadata.manifest_digest.parse::<Digest>()?;
+
+    let layered_ok = !materialization.includes_layered()
+        || (cache.is_fsmeta_materialized(&manifest_digest)
+            && cache.is_vmdk_materialized(&manifest_digest));
+
+    let flat_ok = !materialization.includes_flat()
+        || crate::flat::read_current_flat_ref(cache, &manifest_digest, &diff_ids, platform)?
+            .is_some();
+
+    Ok(layers_ok && layered_ok && flat_ok)
+}
