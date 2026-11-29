@@ -183,6 +183,23 @@ mod tests {
 
     #[test]
     fn exit_barrier_ignores_next_disk_owner_and_does_not_reap() {
+        // Other parallel tests fork while this launcher holds the flock descriptors.
+        // Even CLOEXEC descriptors stay open in those children until exec, racing
+        // the assertion that the selected runtime released the last lock reference.
+        if std::env::var_os("MSB_EXIT_BARRIER_LAUNCHER").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "context::local::sandbox::process_exit::tests::exit_barrier_ignores_next_disk_owner_and_does_not_reap", "--nocapture"])
+                .env("MSB_EXIT_BARRIER_LAUNCHER", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let home = tempfile::tempdir().unwrap();
         let lifecycle =
             microsandbox_runtime::ipc::acquire_lifecycle_guard(home.path(), "exit").unwrap();
