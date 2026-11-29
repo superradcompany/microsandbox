@@ -66,6 +66,25 @@ Expanded form: `msb image load`.
 
 Plain `msb load` prepares a flat root when `sandbox_defaults.oci.root_disk.kind` is `flat`. Otherwise it prepares a layered root.
 
+## msb image mark-local
+
+Record `local_archive` provenance for an image that is already in the local cache, so sandbox create reuses it offline instead of contacting a registry. This repairs an image loaded from a local archive before v0.8 recorded provenance for it.
+
+<CodeGroup>
+```bash Shell
+msb image mark-local my-image:latest
+msb image mark-local my-image:latest --materialize flat
+```
+</CodeGroup>
+
+The command is offline and never contacts a registry. It refuses an entry recorded as `authenticated`, and it refuses an entry whose cached artifacts are incomplete for the selected materialization. It targets the default cache only; caches isolated per sandbox with `image_cache_dir` are not covered.
+
+| Flag | Description |
+|------|-------------|
+| `--materialize <MODE>` | Rootfs representation to validate: `layered`, `flat`, or `all` |
+
+`--materialize` defaults to the configured sandbox default, the layout create uses unless the sandbox overrides it. Pass the layout matching the sandbox's `oci.root_disk` when it differs from the global default. The command prints the materialization it validated.
+
 ## msb save
 
 Save one or more cached images as a Docker-compatible archive or OCI Image Layout archive.
