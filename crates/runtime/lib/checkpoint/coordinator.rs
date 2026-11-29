@@ -1765,14 +1765,8 @@ impl CheckpointCoordinator {
                 let bytes = serde_json::to_vec(&state).map_err(CheckpointFailure::resumable)?;
                 // This handoff has no snapshot root or RAM object manifest. Child-owned disk
                 // links and bounded metadata are installed before acknowledging the capture.
-                let branch_path = staging.join("branch.json");
-                let mut branch = microsandbox_utils::private_file::create_new(&branch_path)
+                publish_local_branch(staging, final_path, &bytes)
                     .map_err(CheckpointFailure::resumable)?;
-                branch
-                    .write_all(&bytes)
-                    .and_then(|()| branch.sync_all())
-                    .map_err(CheckpointFailure::resumable)?;
-                std::fs::rename(staging, final_path).map_err(CheckpointFailure::resumable)?;
                 tracing::info!(target: "microsandbox_checkpoint_timing", operation = "local_memory_capture", incremental, reflink, capture_us = timings.memory_capture_us, paused_prepare_us = timings.memory_paused_prepare_us, finish_us = timings.memory_finish_us, guest_bytes_read = stats.guest_bytes_read, unplugged_bytes_skipped = stats.unplugged_bytes_skipped);
                 Ok((memory, stats))
             })();
@@ -2546,6 +2540,15 @@ fn coalesce_extents(extents: Vec<MemoryExtent>) -> Vec<MemoryExtent> {
     output
 }
 
+fn publish_local_branch(staging: &Path, final_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut branch = microsandbox_utils::private_file::create_new(&staging.join("branch.json"))?;
+    branch.write_all(bytes)?;
+    branch.sync_all()?;
+    // Windows can refuse to rename the staging directory while branch.json is open.
+    drop(branch);
+    std::fs::rename(staging, final_path)
+}
+
 fn publish_root_last(
     staging: &Path,
     final_path: &Path,
@@ -2722,8 +2725,9 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 mod tests {
     use super::{
         FrozenWorkload, MemoryObjectSink, PendingDeviceState, WorkloadControl, overlay_extents,
-        persist_device_states, publish_root_last, publish_root_last_with_sync,
-        runtime_owned_fs_bindings, validate_vm_generation_state, validate_workload_reply,
+        persist_device_states, publish_local_branch, publish_root_last,
+        publish_root_last_with_sync, runtime_owned_fs_bindings, validate_vm_generation_state,
+        validate_workload_reply,
     };
     use std::collections::BTreeSet;
 
@@ -3062,6 +3066,23 @@ mod tests {
 
         assert!(!bindings.contains_key("virtio_fs0"));
         assert!(bindings.contains_key("virtio_fs1"));
+    }
+
+    #[test]
+    fn local_branch_publication_closes_metadata_before_renaming() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("branch.staging");
+        let published = temp.path().join("branch");
+        microsandbox_utils::private_file::create_private_directory(&staging).unwrap();
+        let metadata = br#"{"id":"branch_test"}"#;
+
+        publish_local_branch(&staging, &published, metadata).unwrap();
+
+        assert!(!staging.exists());
+        assert_eq!(
+            std::fs::read(published.join("branch.json")).unwrap(),
+            metadata
+        );
     }
 
     #[test]
