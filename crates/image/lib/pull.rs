@@ -52,6 +52,7 @@ pub struct PullOptions {
 }
 
 /// Result of a successful image pull.
+#[derive(Debug)]
 pub struct PullResult {
     /// Layer diff_ids in bottom-to-top order.
     pub layer_diff_ids: Vec<Digest>,

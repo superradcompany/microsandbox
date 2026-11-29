@@ -100,6 +100,21 @@ pub enum ImageError {
         provenance: crate::CacheAuthProvenance,
     },
 
+    /// A cached image with unverified (`unknown`) provenance could not be
+    /// revalidated against its registry, so its reuse remains unconfirmed.
+    #[error(
+        "cached image {reference} has unverified provenance and could not be revalidated against the registry"
+    )]
+    CacheProvenanceUnverified {
+        /// The image reference.
+        reference: String,
+        /// Whether the cached entry's backing artifacts were complete.
+        complete: bool,
+        /// The registry or revalidation error that prevented confirmation.
+        #[source]
+        source: Box<ImageError>,
+    },
+
     /// Invalid PEM certificate data.
     #[error("invalid PEM certificate: {0}")]
     InvalidCertificate(String),

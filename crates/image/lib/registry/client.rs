@@ -596,7 +596,6 @@ impl Registry {
             .await?;
         let pull_started_at = Instant::now();
         let ref_str: Arc<str> = reference.to_string().into();
-        let oci_ref = reference;
         let image_lock_path = self.cache.image_lock_path(reference);
         let image_lock_guard = CacheLockGuard::acquire_async(&image_lock_path).await?;
         // Lock files are intentionally never deleted — stable inodes prevent
@@ -648,6 +647,41 @@ impl Registry {
                 reference: reference.to_string(),
             });
         }
+
+        // A legacy `unknown` entry is never served by the unauthenticated fast
+        // path; revalidating it against the registry is what confirms its
+        // provenance. Record whether its backing artifacts are complete so a
+        // failed revalidation can explain what was actually reused.
+        let unknown_complete = match self.cache.read_image_entry_async(reference).await? {
+            Some(entry) if entry.pull_auth == CacheAuthProvenance::Unknown => {
+                Some(crate::provenance::cached_entry_is_complete(
+                    &self.cache,
+                    &entry.metadata,
+                    options.materialization,
+                    &self.platform,
+                )?)
+            }
+            _ => None,
+        };
+
+        self.pull_from_registry_scoped(reference, options, progress)
+            .await
+            .map_err(|error| attach_provenance_context(reference, unknown_complete, error))
+    }
+
+    /// Resolve and materialize a pull against the registry.
+    ///
+    /// Runs under the caller's image lock and reference lease; the caller adds
+    /// legacy-provenance context to failures.
+    async fn pull_from_registry_scoped(
+        &self,
+        reference: &oci_client::Reference,
+        options: &PullOptions,
+        progress: Option<PullProgressSender>,
+    ) -> ImageResult<(PullResult, CachedImageMetadata)> {
+        let pull_started_at = Instant::now();
+        let ref_str: Arc<str> = reference.to_string().into();
+        let oci_ref = reference;
 
         // Step 2: Resolve manifest.
         if let Some(ref p) = progress {
@@ -2031,6 +2065,23 @@ fn pull_auth_provenance(auth: &oci_client::secrets::RegistryAuth) -> CacheAuthPr
         CacheAuthProvenance::Authenticated
     } else {
         CacheAuthProvenance::Anonymous
+    }
+}
+
+/// Attach legacy-provenance context when revalidating an `unknown` cache entry
+/// failed. Passes the original error through untouched for other entries.
+fn attach_provenance_context(
+    reference: &oci_client::Reference,
+    unknown_complete: Option<bool>,
+    error: ImageError,
+) -> ImageError {
+    match unknown_complete {
+        Some(complete) => ImageError::CacheProvenanceUnverified {
+            reference: reference.to_string(),
+            complete,
+            source: Box::new(error),
+        },
+        None => error,
     }
 }
 
@@ -3483,8 +3534,7 @@ mod tests {
         let error = registry
             .pull(&reference, &PullOptions::default())
             .await
-            .err()
-            .expect("invalid manifest digest must be rejected");
+            .expect_err("invalid manifest digest must be rejected");
         assert!(
             matches!(
                 error,
@@ -3547,8 +3597,7 @@ mod tests {
             let error = registry
                 .pull(&reference, &PullOptions::default())
                 .await
-                .err()
-                .expect("invalid manifest digest must be rejected");
+                .expect_err("invalid manifest digest must be rejected");
             assert!(
                 matches!(
                     error,
@@ -3794,6 +3843,88 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn attach_provenance_context_passes_through_without_unknown_entry() {
+        let reference: oci_client::Reference = "example.com/a/b:v1".parse().unwrap();
+        let error = ImageError::NotCached {
+            reference: reference.to_string(),
+        };
+        assert!(matches!(
+            super::attach_provenance_context(&reference, None, error),
+            ImageError::NotCached { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn unknown_entry_failed_revalidation_reports_provenance_context() {
+        let server = MockOciRegistry::start(Some("Basic dGVuYW50LWE6c2VjcmV0LWE="));
+        let reference = server.reference("library/legacy:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            ..Default::default()
+        };
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let error = registry.pull(&reference, &options).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ImageError::CacheProvenanceUnverified { complete: true, .. }
+            ),
+            "expected complete provenance context, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_unknown_entry_failed_revalidation_reports_incomplete() {
+        let server = MockOciRegistry::start(Some("Basic dGVuYW50LWE6c2VjcmV0LWE="));
+        let reference = server.reference("library/legacy-partial:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true, false]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            ..Default::default()
+        };
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let error = registry.pull(&reference, &options).await.unwrap_err();
+        assert!(matches!(
+            error,
+            ImageError::CacheProvenanceUnverified {
+                complete: false,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
