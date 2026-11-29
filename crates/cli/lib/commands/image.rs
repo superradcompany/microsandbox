@@ -1106,6 +1106,38 @@ mod tests {
     }
 
     #[test]
+    fn image_mark_local_defaults_materialization_to_none() {
+        #[derive(Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: ImageArgs,
+        }
+
+        let harness = Harness::parse_from(["msb", "mark-local", "myimage:v1"]);
+
+        match harness.args.command {
+            ImageCommands::MarkLocal(args) => {
+                assert_eq!(args.reference, "myimage:v1");
+                assert_eq!(args.materialize, None);
+            }
+            _ => panic!("expected MarkLocal"),
+        }
+    }
+
+    #[test]
+    fn materialization_label_maps_every_variant() {
+        assert_eq!(
+            materialization_label(pull::PullMaterialization::Layered),
+            "layered"
+        );
+        assert_eq!(
+            materialization_label(pull::PullMaterialization::Flat),
+            "flat"
+        );
+        assert_eq!(materialization_label(pull::PullMaterialization::All), "all");
+    }
+
+    #[test]
     fn materialization_inherits_flat_only_when_not_explicit() {
         let defaults = microsandbox::config::OciSandboxDefaults {
             upper_size_mib: None,

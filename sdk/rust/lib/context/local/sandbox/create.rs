@@ -1998,8 +1998,9 @@ impl LocalContext {
         // Warm runs spend most of their time outside the guest, so avoid constructing
         // the registry client when the image is already complete in the selected cache.
         // A `local_archive` entry is served regardless of credentials because its
-        // provenance does not depend on registry authentication, whereas anonymous or
-        // authenticated cached entries are never served to a credentialed caller.
+        // provenance does not depend on registry authentication, whereas anonymous,
+        // authenticated, or unknown cached entries are never served to a credentialed
+        // caller.
         let explicit_auth = registry_overrides
             .auth
             .as_ref()
