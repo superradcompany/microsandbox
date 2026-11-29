@@ -675,17 +675,38 @@ impl Registry {
         // A legacy `unknown` entry is never served by the unauthenticated fast
         // path; revalidating it against the registry is what confirms its
         // provenance. Record whether its backing artifacts are complete so a
-        // failed revalidation can explain what was actually reused.
-        let unknown_complete = match self.cache.read_image_entry_async(reference).await? {
-            Some(entry) if entry.pull_auth == CacheAuthProvenance::Unknown => {
-                Some(crate::provenance::cached_entry_is_complete(
+        // failed revalidation can explain what was actually reused. This is a
+        // diagnostic only: a damaged cache artifact must not stop the pull from
+        // reaching the registry and repairing itself, so read failures downgrade
+        // to "completeness unknown" instead of aborting the pull.
+        let unknown_complete = match self.cache.read_image_entry_async(reference).await {
+            Ok(Some(entry)) if entry.pull_auth == CacheAuthProvenance::Unknown => {
+                match crate::provenance::cached_entry_is_complete(
                     &self.cache,
                     &entry.metadata,
                     options.materialization,
                     &self.platform,
-                )?)
+                ) {
+                    Ok(complete) => Some(complete),
+                    Err(error) => {
+                        tracing::warn!(
+                            reference = %reference,
+                            %error,
+                            "cannot assess legacy cache completeness; continuing pull"
+                        );
+                        None
+                    }
+                }
             }
-            _ => None,
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(
+                    reference = %reference,
+                    %error,
+                    "cannot read legacy cache entry; continuing pull"
+                );
+                None
+            }
         };
 
         self.pull_from_registry_scoped(reference, options, progress)
@@ -4269,6 +4290,50 @@ mod tests {
         assert!(
             message.contains("registry error"),
             "underlying registry cause missing from {message:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_flat_ref_does_not_block_legacy_entry_revalidation() {
+        let server = MockOciRegistry::start(Some("Basic dGVuYW50LWE6c2VjcmV0LWE="));
+        let reference = server.reference("library/legacy-corrupt-flat:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        // A flat reference that is not valid UTF-8 cannot be parsed. The
+        // completeness check is diagnostic only, so it must not turn the read
+        // failure into a pull failure; otherwise a pull could never reach the
+        // registry and repair the damaged entry.
+        let manifest_digest = parse_digest(&metadata.manifest_digest);
+        std::fs::write(
+            cache.flat_ref_path(&manifest_digest),
+            [0xff, 0xfe, 0x00, 0x01],
+        )
+        .unwrap();
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            materialization: RootfsMaterialization::Flat,
+            ..Default::default()
+        };
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let error = registry.pull(&reference, &options).await.unwrap_err();
+        assert!(
+            !matches!(error, ImageError::Cache { .. }),
+            "corrupt flat ref must not abort the pull before the registry: {error:?}"
         );
     }
 
