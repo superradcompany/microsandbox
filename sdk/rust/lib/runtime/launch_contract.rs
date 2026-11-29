@@ -690,6 +690,25 @@ fn register_runtime_at(path: &Path, advertise: fn() -> LaunchCapabilities) -> st
     Ok(())
 }
 
+// Bounded like a probe: the advertisement asks the host hypervisor. A
+// detached thread, not `spawn_blocking`: dropping a Tokio runtime waits for
+// its blocking tasks, so a stalled query would hang the CLI after the timeout.
+async fn bounded_advertise(
+    advertise: fn() -> LaunchCapabilities,
+    timeout: Duration,
+) -> MicrosandboxResult<LaunchCapabilities> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("msb-launch-advertise".into())
+        .spawn(move || {
+            let _ = sender.send(advertise());
+        })?;
+    tokio::time::timeout(timeout, receiver)
+        .await
+        .map_err(|_| MicrosandboxError::Runtime("runtime version probe timed out".into()))?
+        .map_err(|_| MicrosandboxError::Runtime("runtime version probe failed".into()))
+}
+
 /// Check launch intent before create can replace an existing sandbox.
 /// Host paths, named volumes and network slots are checked again in the final encoder.
 pub(crate) async fn validate_runtime_config(
@@ -1123,13 +1142,7 @@ async fn capabilities(path: &Path) -> MicrosandboxResult<Arc<LaunchCapabilities>
         .get()
         .filter(|own| own.path == path && own.identity == identity)
     {
-        // Bounded like a probe: the advertisement asks the host hypervisor.
-        let advertisement =
-            tokio::time::timeout(PROBE_TIMEOUT, tokio::task::spawn_blocking(own.advertise))
-                .await
-                .map_err(|_| MicrosandboxError::Runtime("runtime version probe timed out".into()))?
-                .map_err(|_| MicrosandboxError::Runtime("runtime version probe failed".into()))?;
-        Arc::new(advertisement)
+        Arc::new(bounded_advertise(own.advertise, PROBE_TIMEOUT).await?)
     } else {
         let capabilities = Arc::new(serde_json::from_slice::<LaunchCapabilities>(
             &bounded_probe(&path, "__launch-protocol").await?,
@@ -2159,6 +2172,47 @@ mod tests {
         // Existing strict readers receive no additional property on the unsupported path.
         let value = serde_json::to_value(LaunchConfig::default()).unwrap();
         assert!(value.get("retention_source").is_none());
+    }
+
+    static RELEASE_STALLED: (std::sync::Mutex<bool>, std::sync::Condvar) =
+        (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+    fn stalled_advertisement() -> LaunchCapabilities {
+        let (released, wake) = &RELEASE_STALLED;
+        let _released = wake
+            .wait_while(released.lock().unwrap(), |released| !*released)
+            .unwrap();
+        all_capabilities()
+    }
+
+    /// A stalled advertisement times out, and the CLI's runtime still shuts
+    /// down at once instead of waiting for the stuck query.
+    #[test]
+    fn a_stalled_advertisement_times_out_without_blocking_runtime_shutdown() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(bounded_advertise(
+            stalled_advertisement,
+            Duration::from_millis(50),
+        ));
+        assert!(outcome.unwrap_err().to_string().contains("timed out"));
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            let _ = done.send(());
+        });
+        let shut_down = finished.recv_timeout(Duration::from_secs(5));
+
+        let (released, wake) = &RELEASE_STALLED;
+        *released.lock().unwrap() = true;
+        wake.notify_all();
+        assert!(
+            shut_down.is_ok(),
+            "runtime shutdown waited for the stalled query"
+        );
     }
 
     /// Removes a runtime's cached advertisement (and its open handle) on drop,
