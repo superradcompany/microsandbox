@@ -369,9 +369,11 @@ impl LocalContext {
     async fn kill_sandbox(&self, name: &str, expected_id: Option<i32>) -> MicrosandboxResult<()> {
         let _transition =
             Self::acquire_sandbox_transition_guard(&self.config().run_dir(), name).await?;
-        let (model, pid) = self
+        let (model, run) = self
             .sandbox_handle_state_owned(name, expected_id, true)
             .await?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let pid = run.and_then(|run| run.pid);
         if !matches!(
             model.status,
             SandboxStatus::Starting | SandboxStatus::Running | SandboxStatus::Draining
@@ -383,7 +385,10 @@ impl LocalContext {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let all_dead = {
             let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            if let Some(departing) = self.signal_runtime(&model, pid, libc::SIGKILL).await? {
+            if let Some(departing) = self
+                .signal_runtime(&model, run.as_ref(), libc::SIGKILL)
+                .await?
+            {
                 tokio::time::timeout_at(exit_deadline, async {
                     while !departing.has_exited()? {
                         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -464,9 +469,11 @@ impl LocalContext {
     async fn drain_sandbox(&self, name: &str, expected_id: Option<i32>) -> MicrosandboxResult<()> {
         let _transition =
             Self::acquire_sandbox_transition_guard(&self.config().run_dir(), name).await?;
-        let (model, pid) = self
+        let (model, run) = self
             .sandbox_handle_state_owned(name, expected_id, true)
             .await?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let pid = run.and_then(|run| run.pid);
         if model.status != SandboxStatus::Running && model.status != SandboxStatus::Draining {
             return Ok(());
         }
@@ -505,7 +512,7 @@ impl LocalContext {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             if self
-                .signal_runtime(&model, pid, libc::SIGUSR1)
+                .signal_runtime(&model, run.as_ref(), libc::SIGUSR1)
                 .await?
                 .is_some()
             {
@@ -538,8 +545,10 @@ impl LocalContext {
         name: &str,
         expected_id: Option<i32>,
     ) -> MicrosandboxResult<(sandbox_entity::Model, Option<i32>)> {
-        self.sandbox_handle_state_owned(name, expected_id, false)
-            .await
+        let (model, run) = self
+            .sandbox_handle_state_owned(name, expected_id, false)
+            .await?;
+        Ok((model, run.and_then(|run| run.pid)))
     }
 
     async fn sandbox_handle_state_owned(
@@ -547,7 +556,7 @@ impl LocalContext {
         name: &str,
         expected_id: Option<i32>,
         transition_owned: bool,
-    ) -> MicrosandboxResult<(sandbox_entity::Model, Option<i32>)> {
+    ) -> MicrosandboxResult<(sandbox_entity::Model, Option<run_entity::Model>)> {
         let pools = self.db().await?;
         let model = microsandbox_db::catalog::sandbox_query(pools.read())
             .await?
@@ -564,8 +573,10 @@ impl LocalContext {
         )
         .await?;
         let run = Self::load_active_run(pools.read(), model.id).await?;
-        let pid = Self::pid_from_run(run.as_ref());
-        Ok((model, pid))
+        Ok((
+            model,
+            run.filter(|run| run.pid.is_some_and(Self::pid_is_alive)),
+        ))
     }
 
     /// Load one filtered page of local DB rows + their active PIDs.

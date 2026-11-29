@@ -826,6 +826,31 @@ fn run(
         Ok::<_, RuntimeError>((relay, db, run_db_id))
     })?;
 
+    #[cfg(target_os = "linux")]
+    let _run_owner = {
+        let lifecycle = crate::ipc::lifecycle_lock_path(&config.run_dir, &config.sandbox_name);
+        match crate::ipc::lock_run_owner(&lifecycle, run_db_id) {
+            Ok(file) => Some(file),
+            // Local filesystems normally support record locks. Keep the existing
+            // descriptor-based stop contract on mounts that cannot publish one.
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::ENOLCK | libc::EROFS | libc::ENOSYS)
+                ) =>
+            {
+                tracing::warn!(%error, "runtime owner record lock unavailable");
+                None
+            }
+            Err(error) => {
+                let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+                return Err(RuntimeError::Custom(format!(
+                    "cannot lock runtime ownership: {error}"
+                )));
+            }
+        }
+    };
+
     // This fence is durable before VM construction/activation or recovery can change guest
     // backing state. It does not change the shared catalog schema or active_config cleanup.
     let retention = (|| -> RuntimeResult<crate::retention::RetentionJournal> {
