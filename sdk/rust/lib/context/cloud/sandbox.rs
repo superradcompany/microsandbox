@@ -17,8 +17,9 @@ use crate::error::{Operation, UnsupportedReason};
 use crate::logs::{BootError, LogEntry, LogOptions, LogStreamOptions};
 use crate::sandbox::metrics::SandboxMetrics;
 use crate::sandbox::{
-    OciRootfsSource, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxListBuilder,
-    SandboxRecord, SandboxSpec, SandboxStatus,
+    OciRootfsSource, RestartOptions, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig,
+    SandboxListBuilder, SandboxRecord, SandboxSpec, SandboxStatus, get_identified_handle,
+    restart_by_stop_and_start,
 };
 use crate::{MicrosandboxError, MicrosandboxResult};
 use microsandbox_types::{
@@ -36,6 +37,9 @@ use microsandbox_types::{HttpDenyResponseFormat, RegistryAuth};
 /// reconciliation before reporting that a Cloud stop timed out.
 const DEFAULT_CLOUD_STOP_TIMEOUT: Duration = Duration::from_secs(360);
 
+/// Maximum stop budget accepted by the Cloud restart route, in whole seconds.
+const MAX_CLOUD_RESTART_TIMEOUT_SECS: u64 = 60;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -49,23 +53,40 @@ struct RemoteRuntimeInspection {
     env: Option<Vec<microsandbox_types::EnvVar>>,
 }
 
-/// Wire body for the cloud's create route: the shared sandbox spec, nested
-/// under `spec`, with the cloud-only create options beside it.
-#[derive(Debug, Clone, serde::Serialize)]
+/// Create request, retaining the flat contract unless compute selection requires
+/// the newer nested envelope. Both forms are accepted by the newer cloud API.
+#[derive(Debug, Clone)]
 pub(in crate::context) struct CloudCreateBody {
     /// The shared sandbox spec.
     pub spec: CloudCreateSandboxRequest,
     /// Requested globally-unique slug; the cloud assigns one when omitted.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub slug: Option<String>,
     /// Registry-credential selection for the image pull, derived from the
     /// config's [`RegistryAuth`]. Omitted (`None`) lets the cloud pick the
     /// stored credential configured for the image's registry host.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub registry: Option<CloudRegistrySelection>,
     /// Machine type for this creation; omitted to retain the server default.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub compute: Option<CloudCompute>,
+}
+
+/// Borrowed wire representation; no sandbox options are dropped or translated.
+#[derive(serde::Serialize)]
+struct CloudCreateWire<'a> {
+    #[serde(flatten)]
+    spec: CloudCreateSpec<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slug: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registry: &'a Option<CloudRegistrySelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compute: &'a Option<CloudCompute>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum CloudCreateSpec<'a> {
+    Flat(&'a CloudCreateSandboxRequest),
+    Nested { spec: &'a CloudCreateSandboxRequest },
 }
 
 /// Wire shape of the cloud's registry-credential selection.
@@ -259,6 +280,50 @@ impl RemoteContext {
         // The cloud worker resolves image metadata. Device policy is applied on this client.
         builder.finish_cloud(self.config_sources())
     }
+
+    async fn restart_running_sandbox(
+        &self,
+        backend: Arc<dyn Context>,
+        name: &str,
+        identity: SandboxIdentity,
+        options: RestartOptions,
+    ) -> MicrosandboxResult<Sandbox> {
+        // A zero budget must not dispatch shutdown, matching a timed stop.
+        if options.timeout.is_zero() {
+            return Err(stop_timed_out(name, &identity, options.timeout));
+        }
+
+        // The route takes whole seconds; round up so shutdown never gets less
+        // time than the caller asked for.
+        let timeout_secs = options
+            .timeout
+            .as_secs()
+            .saturating_add(u64::from(options.timeout.subsec_nanos() > 0));
+        if timeout_secs > MAX_CLOUD_RESTART_TIMEOUT_SECS {
+            return Err(MicrosandboxError::InvalidConfig(format!(
+                "Cloud restart timeout cannot exceed {MAX_CLOUD_RESTART_TIMEOUT_SECS} seconds"
+            )));
+        }
+
+        let id = cloud_identity(identity.clone())?;
+        let cloud = self
+            .restart_sandbox_by_id(&id, options.force, timeout_secs)
+            .await
+            .map_err(|error| match error {
+                // Only a graceful shutdown reports a timeout.
+                MicrosandboxError::CloudHttp {
+                    code: Some(ref code),
+                    ..
+                } if code == "restart_stop_timed_out" => {
+                    stop_timed_out(name, &identity, options.timeout)
+                }
+                error => error,
+            })?;
+        ensure_cloud_sandbox_ready(&cloud)?;
+
+        let config = sandbox_config_from_cloud(&cloud)?;
+        Ok(Sandbox::from_cloud(backend, cloud, config))
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -437,6 +502,54 @@ impl SandboxOps for RemoteContext {
         })
     }
 
+    fn restart_identified<'a>(
+        &'a self,
+        backend: Arc<dyn Context>,
+        name: &'a str,
+        identity: SandboxIdentity,
+        options: RestartOptions,
+    ) -> BoxFuture<'a, MicrosandboxResult<Sandbox>> {
+        // Cloud start is always detached, so `options.detached` changes nothing.
+        Box::pin(async move {
+            // The route's answer when the sandbox left Running after it was read.
+            let mut not_running = None;
+            loop {
+                let current = get_identified_handle(&backend, name, &identity).await?;
+                match current.status_snapshot() {
+                    SandboxStatus::Running => {
+                        if let Some(error) = not_running.take() {
+                            return Err(error);
+                        }
+                        match self
+                            .restart_running_sandbox(
+                                backend.clone(),
+                                name,
+                                identity.clone(),
+                                options,
+                            )
+                            .await
+                        {
+                            Err(error) if is_cloud_code(&error, "sandbox_not_running") => {
+                                not_running = Some(error);
+                            }
+                            result => return result,
+                        }
+                    }
+                    SandboxStatus::Created | SandboxStatus::Stopped | SandboxStatus::Crashed => {
+                        return current.start().await;
+                    }
+                    SandboxStatus::Starting => {
+                        not_running = None;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    SandboxStatus::Draining | SandboxStatus::Paused => {
+                        return restart_by_stop_and_start(backend, name, identity, options).await;
+                    }
+                }
+            }
+        })
+    }
+
     fn drain<'a>(
         &'a self,
         _backend: Arc<dyn Context>,
@@ -526,6 +639,29 @@ impl SandboxOps for RemoteContext {
     }
 }
 
+impl serde::Serialize for CloudCreateBody {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        // Production APIs predating the nested envelope require the source fields
+        // at the top level. Explicit compute selection must stay nested: those
+        // APIs ignore unknown flat fields and could silently select the wrong tier.
+        let spec = if self.compute.is_some() {
+            CloudCreateSpec::Nested { spec: &self.spec }
+        } else {
+            CloudCreateSpec::Flat(&self.spec)
+        };
+        CloudCreateWire {
+            spec,
+            slug: &self.slug,
+            registry: &self.registry,
+            compute: &self.compute,
+        }
+        .serialize(serializer)
+    }
+}
+
 impl TryFrom<SandboxConfig> for CloudCreateBody {
     type Error = MicrosandboxError;
 
@@ -554,6 +690,12 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
             return Err(MicrosandboxError::unsupported(
                 Operation::SandboxCreate,
                 UnsupportedReason::ConfigField("ca_certs"),
+            ));
+        }
+        if config.image_cache_dir.is_some() {
+            return Err(MicrosandboxError::unsupported(
+                Operation::SandboxCreate,
+                UnsupportedReason::ConfigField("image_cache_dir"),
             ));
         }
         reject_dropped_cloud_create_fields(&config)?;
@@ -633,6 +775,18 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+fn stop_timed_out(name: &str, identity: &SandboxIdentity, timeout: Duration) -> MicrosandboxError {
+    MicrosandboxError::StopTimeout {
+        name: name.to_string(),
+        identity: format!("{identity:?}"),
+        timeout,
+    }
+}
+
+fn is_cloud_code(error: &MicrosandboxError, code: &str) -> bool {
+    matches!(error, MicrosandboxError::CloudHttp { code: Some(actual), .. } if actual == code)
+}
 
 fn cloud_identity(identity: SandboxIdentity) -> MicrosandboxResult<String> {
     match identity {
@@ -1081,6 +1235,7 @@ mod tests {
     use microsandbox_types::CloudSnapshotLocation;
     use microsandbox_types::{HttpDenyResponseFormat, SandboxLogLevel};
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
 
     use super::super::ws_io::WsByteStream;
 
@@ -1295,7 +1450,7 @@ mod tests {
             } else {
                 assert!(body.get("compute").is_none());
             }
-            let body = &body["spec"];
+            let body = if explicit_max { &body["spec"] } else { &body };
             assert_eq!(body["resources"]["vcpus"], 2, "entry {entry}");
             assert_eq!(body["resources"]["memory_mib"], 1024, "entry {entry}");
             assert_eq!(body["runtime"]["workdir"], "/managed", "entry {entry}");
@@ -1418,6 +1573,413 @@ mod tests {
                 assert_unsupported_config_field(config, "network.http.deny_response (local-only)");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn running_cloud_restart_sends_force_and_timeout() {
+        let cases = [
+            (
+                RestartOptions::default(),
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/restart?force=false&timeout=10 HTTP/1.1",
+            ),
+            (
+                RestartOptions {
+                    force: true,
+                    timeout: Duration::from_millis(2500),
+                    detached: true,
+                },
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/restart?force=true&timeout=3 HTTP/1.1",
+            ),
+            (
+                RestartOptions {
+                    timeout: Duration::from_nanos(1),
+                    ..RestartOptions::default()
+                },
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/restart?force=false&timeout=1 HTTP/1.1",
+            ),
+            (
+                RestartOptions {
+                    timeout: Duration::from_millis(59_001),
+                    ..RestartOptions::default()
+                },
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/restart?force=false&timeout=60 HTTP/1.1",
+            ),
+            (
+                RestartOptions {
+                    timeout: Duration::from_secs(60),
+                    ..RestartOptions::default()
+                },
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/restart?force=false&timeout=60 HTTP/1.1",
+            ),
+        ];
+
+        for (options, expected_restart) in cases {
+            let server = ScriptedCloud::start(vec![
+                (200, cloud_response_json(CloudSandboxStatus::Running)),
+                (200, cloud_response_json(CloudSandboxStatus::Running)),
+            ])
+            .await;
+            let handle = server.handle(CloudSandboxStatus::Running);
+
+            let sandbox = handle.restart_with(options).await.unwrap();
+
+            assert_eq!(sandbox.name(), "agent-1");
+            assert_eq!(
+                server.finish().await,
+                [
+                    "GET /v1/sandboxes/by-name/agent-1 HTTP/1.1",
+                    expected_restart,
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_cloud_restart_starts_directly() {
+        let server = ScriptedCloud::start(vec![
+            (200, cloud_response_json(CloudSandboxStatus::Stopped)),
+            (200, cloud_response_json(CloudSandboxStatus::Stopped)),
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+        ])
+        .await;
+        let handle = server.handle(CloudSandboxStatus::Stopped);
+
+        let sandbox = handle
+            .restart_with(RestartOptions {
+                force: true,
+                ..RestartOptions::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(sandbox.name(), "agent-1");
+        assert_eq!(
+            server.finish().await,
+            [
+                "GET /v1/sandboxes/by-name/agent-1 HTTP/1.1",
+                "GET /v1/sandboxes/00000000-0000-0000-0000-000000000002 HTTP/1.1",
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/start?wait_for=running&wait_timeout=90 HTTP/1.1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn starting_cloud_restart_waits_then_restarts() {
+        let server = ScriptedCloud::start(vec![
+            (200, cloud_response_json(CloudSandboxStatus::Starting)),
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+        ])
+        .await;
+        let handle = server.handle(CloudSandboxStatus::Starting);
+
+        let _ = handle.restart().await.unwrap();
+
+        assert_eq!(
+            server.finish().await,
+            [
+                "GET /v1/sandboxes/by-name/agent-1 HTTP/1.1",
+                "GET /v1/sandboxes/by-name/agent-1 HTTP/1.1",
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/restart?force=false&timeout=10 HTTP/1.1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_restart_failures_carry_the_server_message() {
+        let boot_failed = r#"{"error":{"code":"restart_boot_failed","message":"the restart failed and the sandbox was stopped"}}"#;
+        let unconfirmed = r#"{"error":{"code":"orchestrator_unreachable","message":"could not confirm the restart; check the sandbox status before retrying"}}"#;
+
+        let server = ScriptedCloud::start(vec![
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+            (409, boot_failed.to_string()),
+        ])
+        .await;
+        let error = server
+            .handle(CloudSandboxStatus::Running)
+            .restart()
+            .await
+            .err()
+            .expect("restart must fail");
+        assert_eq!(
+            server.finish().await,
+            [
+                "GET /v1/sandboxes/by-name/agent-1 HTTP/1.1",
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/restart?force=false&timeout=10 HTTP/1.1",
+            ]
+        );
+
+        assert!(
+            matches!(
+                &error,
+                MicrosandboxError::CloudHttp {
+                    status: 409,
+                    code: Some(code),
+                    message,
+                } if code == "restart_boot_failed"
+                    && message.contains("the sandbox was stopped")
+            ),
+            "{error:?}"
+        );
+
+        let server = ScriptedCloud::start(vec![
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+            (503, unconfirmed.to_string()),
+        ])
+        .await;
+        let error = server
+            .handle(CloudSandboxStatus::Running)
+            .restart()
+            .await
+            .err()
+            .expect("restart must fail");
+        assert_eq!(
+            server.finish().await,
+            [
+                "GET /v1/sandboxes/by-name/agent-1 HTTP/1.1",
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/restart?force=false&timeout=10 HTTP/1.1",
+            ]
+        );
+
+        assert!(
+            matches!(
+                &error,
+                MicrosandboxError::Runtime(message)
+                    if message.contains("could not confirm the restart")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_restart_refuses_a_replaced_name_before_restarting() {
+        let server = ScriptedCloud::start(vec![(
+            200,
+            cloud_response_json(CloudSandboxStatus::Running),
+        )])
+        .await;
+        let mut stale = cloud_response(CloudSandboxStatus::Running);
+        stale.id = "00000000-0000-0000-0000-000000000009".into();
+        let handle = SandboxRecord::from_cloud(server.backend.clone(), stale).unwrap();
+
+        let error = handle.restart().await.err().expect("restart must fail");
+
+        assert!(
+            matches!(
+                &error,
+                MicrosandboxError::SandboxReplaced {
+                    name,
+                    expected,
+                    actual,
+                } if name == "agent-1"
+                    && expected == "cloud:00000000-0000-0000-0000-000000000009"
+                    && actual == "cloud:00000000-0000-0000-0000-000000000002"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            server.finish().await,
+            ["GET /v1/sandboxes/by-name/agent-1 HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_restart_with_zero_timeout_does_not_dispatch() {
+        let server = ScriptedCloud::start(vec![(
+            200,
+            cloud_response_json(CloudSandboxStatus::Running),
+        )])
+        .await;
+
+        let error = server
+            .handle(CloudSandboxStatus::Running)
+            .restart_with(RestartOptions {
+                timeout: Duration::ZERO,
+                ..RestartOptions::default()
+            })
+            .await
+            .err()
+            .expect("restart must fail");
+
+        assert!(
+            matches!(error, MicrosandboxError::StopTimeout { ref name, .. } if name == "agent-1"),
+            "{error:?}"
+        );
+        assert_eq!(
+            server.finish().await,
+            ["GET /v1/sandboxes/by-name/agent-1 HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_restart_rejects_timeout_above_server_limit_before_dispatch() {
+        for timeout in [
+            Duration::from_secs(60) + Duration::from_nanos(1),
+            Duration::from_secs(61),
+            Duration::MAX,
+        ] {
+            for force in [false, true] {
+                let server = ScriptedCloud::start(vec![(
+                    200,
+                    cloud_response_json(CloudSandboxStatus::Running),
+                )])
+                .await;
+                let handle = server.handle(CloudSandboxStatus::Running);
+
+                let error = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    handle.restart_with(RestartOptions {
+                        timeout,
+                        force,
+                        ..RestartOptions::default()
+                    }),
+                )
+                .await
+                .expect("invalid timeout must fail before sending a restart request")
+                .err()
+                .expect("restart must fail");
+
+                assert!(
+                    matches!(error, MicrosandboxError::InvalidConfig(ref message)
+                        if message == "Cloud restart timeout cannot exceed 60 seconds"),
+                    "{error:?}"
+                );
+                assert_eq!(
+                    server.finish().await,
+                    ["GET /v1/sandboxes/by-name/agent-1 HTTP/1.1"]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_restart_stop_timeout_is_the_local_stop_timeout() {
+        let timed_out = r#"{"error":{"code":"restart_stop_timed_out","message":"the sandbox did not stop within the timeout and was not restarted"}}"#;
+        let server = ScriptedCloud::start(vec![
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+            (409, timed_out.to_string()),
+        ])
+        .await;
+
+        let error = server
+            .handle(CloudSandboxStatus::Running)
+            .restart()
+            .await
+            .err()
+            .expect("restart must fail");
+
+        assert!(
+            matches!(
+                error,
+                MicrosandboxError::StopTimeout { ref name, timeout, .. }
+                    if name == "agent-1" && timeout == Duration::from_secs(10)
+            ),
+            "{error:?}"
+        );
+        assert_eq!(server.finish().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cloud_restart_starts_after_concurrent_stop() {
+        let not_running = r#"{"error":{"code":"sandbox_not_running","message":"cannot restart sandbox in 'stopped' state"}}"#;
+        let server = ScriptedCloud::start(vec![
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+            (409, not_running.to_string()),
+            (200, cloud_response_json(CloudSandboxStatus::Stopped)),
+            (200, cloud_response_json(CloudSandboxStatus::Stopped)),
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+        ])
+        .await;
+
+        let _ = server
+            .handle(CloudSandboxStatus::Running)
+            .restart()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            server.finish().await,
+            [
+                "GET /v1/sandboxes/by-name/agent-1 HTTP/1.1",
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/restart?force=false&timeout=10 HTTP/1.1",
+                "GET /v1/sandboxes/by-name/agent-1 HTTP/1.1",
+                "GET /v1/sandboxes/00000000-0000-0000-0000-000000000002 HTTP/1.1",
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/start?wait_for=running&wait_timeout=90 HTTP/1.1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_restart_reports_not_running_once_for_a_sandbox_still_running() {
+        let not_running =
+            r#"{"error":{"code":"sandbox_not_running","message":"sandbox is not running"}}"#;
+        let server = ScriptedCloud::start(vec![
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+            (409, not_running.to_string()),
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+        ])
+        .await;
+
+        let error = server
+            .handle(CloudSandboxStatus::Running)
+            .restart()
+            .await
+            .err()
+            .expect("restart must fail");
+
+        assert!(is_cloud_code(&error, "sandbox_not_running"), "{error:?}");
+        assert_eq!(
+            server.finish().await,
+            [
+                "GET /v1/sandboxes/by-name/agent-1 HTTP/1.1",
+                "POST /v1/sandboxes/00000000-0000-0000-0000-000000000002/restart?force=false&timeout=10 HTTP/1.1",
+                "GET /v1/sandboxes/by-name/agent-1 HTTP/1.1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_restart_without_api_support_is_unsupported() {
+        let server = ScriptedCloud::start(vec![
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+            (404, String::new()),
+        ])
+        .await;
+        let error = server
+            .handle(CloudSandboxStatus::Running)
+            .restart()
+            .await
+            .err()
+            .expect("restart must fail");
+        assert!(
+            matches!(
+                error,
+                MicrosandboxError::Unsupported {
+                    op: Operation::SandboxRestart,
+                    reason: UnsupportedReason::NotAvailable(_),
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(server.finish().await.len(), 2);
+
+        let missing = r#"{"error":{"code":"sandbox_not_found","message":"sandbox not found"}}"#;
+        let server = ScriptedCloud::start(vec![
+            (200, cloud_response_json(CloudSandboxStatus::Running)),
+            (404, missing.to_string()),
+        ])
+        .await;
+        let error = server
+            .handle(CloudSandboxStatus::Running)
+            .restart()
+            .await
+            .err()
+            .expect("restart must fail");
+        assert!(
+            matches!(error, MicrosandboxError::SandboxNotFound(_)),
+            "{error:?}"
+        );
+        assert_eq!(server.finish().await.len(), 2);
     }
 
     #[tokio::test]
@@ -1626,6 +2188,9 @@ mod tests {
                 let json = serde_json::to_value(request).unwrap();
                 assert_eq!(json["compute"], serde_json::json!({"type": expected}));
                 assert!(json["spec"].get("compute").is_none());
+                assert!(json["spec"].get("source").is_some());
+                assert!(json.get("source").is_none());
+                assert!(serde_json::from_value::<CloudCreateSandboxRequest>(json.clone()).is_err());
                 assert!(
                     serde_json::to_value(config)
                         .unwrap()
@@ -1637,7 +2202,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_create_body_serializes_create_options_beside_spec() {
+    fn cloud_create_body_preserves_flat_production_contract() {
         let mut config = base_cloud_config();
         config.slug = Some("brave-otter".into());
         config.registry_auth = Some(RegistryAuth::Anonymous);
@@ -1645,15 +2210,69 @@ mod tests {
         let req = CloudCreateBody::try_from(config).unwrap();
         let json = serde_json::to_value(&req).unwrap();
 
-        // The spec is nested under `spec`; the create options ride beside it.
+        // The deployed API requires source fields at the top level.
         // An anonymous registry_auth converts to the anonymous selection.
-        assert_eq!(json["spec"]["source"], "oci");
-        assert_eq!(json["spec"]["name"], "agent-1");
-        assert_eq!(json["spec"]["reference"], "python:3.12");
-        assert!(json["spec"].get("image").is_none());
-        assert!(json.get("source").is_none());
+        assert_eq!(json["source"], "oci");
+        assert_eq!(json["name"], "agent-1");
+        assert_eq!(json["reference"], "python:3.12");
+        assert!(json.get("image").is_none());
+        assert!(json.get("spec").is_none());
         assert_eq!(json["slug"], "brave-otter");
         assert_eq!(json["registry"]["mode"], "anonymous");
+
+        // Verify every sandbox option survives the envelope change, including
+        // fields not explicitly asserted above (network, mounts and lifecycle).
+        let mut spec = json;
+        spec.as_object_mut().unwrap().remove("slug");
+        spec.as_object_mut().unwrap().remove("registry");
+        assert_eq!(spec, serde_json::to_value(&req.spec).unwrap());
+        let decoded: CloudCreateSandboxRequest = serde_json::from_value(spec.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), spec);
+    }
+
+    #[tokio::test]
+    async fn cloud_release_smoke_sends_flat_create_body() {
+        use crate::test_support::fake_server::{FakeServer, respond};
+
+        let server = FakeServer::start(respond(201, None, CLOUD_SANDBOX_RESPONSE_FIXTURE)).await;
+        let backend = server.backend();
+        let _sandbox = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend
+                .sandboxes()
+                .builder("release-smoke-123-1")
+                .image("mirror.gcr.io/library/alpine:3.20")
+                .cpus(1)
+                .memory(512)
+                .ephemeral(true)
+                .max_duration(Duration::from_secs(600))
+                .idle_timeout(Duration::from_secs(120))
+                .create(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Exercise the HTTP path used by all language bindings, not only the
+        // serializer. Pin the same settings as the production release smoke.
+        let request = server.only_request();
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.target,
+            "/v1/sandboxes?start=true&wait_for=running&wait_timeout=90"
+        );
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        assert!(body.get("spec").is_none());
+        assert!(body.get("compute").is_none());
+        assert_eq!(body["source"], "oci");
+        assert_eq!(body["name"], "release-smoke-123-1");
+        assert_eq!(body["reference"], "mirror.gcr.io/library/alpine:3.20");
+        assert_eq!(body["resources"]["vcpus"], 1);
+        assert_eq!(body["resources"]["memory_mib"], 512);
+        assert_eq!(body["lifecycle"]["ephemeral"], true);
+        assert_eq!(body["lifecycle"]["max_duration_secs"], 600);
+        assert_eq!(body["lifecycle"]["idle_timeout_secs"], 120);
+        serde_json::from_value::<CloudCreateSandboxRequest>(body.clone()).unwrap();
     }
 
     #[test]
@@ -1678,7 +2297,6 @@ mod tests {
                 if id == "00000000-0000-0000-0000-000000000003"
         ));
         let json = serde_json::to_value(req).unwrap();
-        let json = &json["spec"];
         assert_eq!(json["source"], "disk_snapshot");
         assert!(json.get("image").is_none());
         assert!(json.get("patches").is_none());
@@ -1757,7 +2375,6 @@ mod tests {
 
         let request = CloudCreateBody::try_from(config).unwrap();
         let json = serde_json::to_value(request).unwrap();
-        let json = &json["spec"];
         assert_eq!(json["source"], "disk_snapshot");
         assert_eq!(json["resources"]["vcpus"], 2);
         assert_eq!(json["resources"]["memory_mib"], 1024);
@@ -1795,8 +2412,8 @@ mod tests {
                 .await
                 .unwrap();
             let body = serde_json::to_value(request).unwrap();
-            assert_eq!(body["spec"]["source"], source);
-            assert_eq!(body["spec"]["path"], path);
+            assert_eq!(body["source"], source);
+            assert_eq!(body["path"], path);
             match config.spec.image {
                 RootfsSource::Bind { path: retained, .. }
                 | RootfsSource::DiskImage { path: retained, .. } => {
@@ -1938,6 +2555,14 @@ mod tests {
         config
             .ca_certs
             .push(b"-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----".to_vec());
+        let err = CloudCreateBody::try_from(config).unwrap_err();
+        assert!(matches!(err, MicrosandboxError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn cloud_create_request_rejects_image_cache_dir() {
+        let mut config = base_cloud_config();
+        config.image_cache_dir = Some(std::path::PathBuf::from("/tmp/org-cache"));
         let err = CloudCreateBody::try_from(config).unwrap_err();
         assert!(matches!(err, MicrosandboxError::Unsupported { .. }));
     }
@@ -2106,8 +2731,8 @@ mod tests {
 
         let request = CloudCreateBody::try_from(config).unwrap();
         let body = serde_json::to_value(request).unwrap();
-        assert_eq!(body["spec"]["mounts"][0]["options"]["override_uid"], 1000);
-        assert_eq!(body["spec"]["mounts"][0]["options"]["override_gid"], 1000);
+        assert_eq!(body["mounts"][0]["options"]["override_uid"], 1000);
+        assert_eq!(body["mounts"][0]["options"]["override_gid"], 1000);
     }
 
     #[test]
@@ -2807,6 +3432,79 @@ mod tests {
                 reason: UnsupportedReason::ConfigField(field),
             } if field == expected
         ));
+    }
+
+    struct ScriptedCloud {
+        backend: Arc<dyn Context>,
+        server: JoinHandle<(Vec<String>, TcpListener)>,
+    }
+
+    impl ScriptedCloud {
+        async fn start(responses: Vec<(u16, String)>) -> Self {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut requests = Vec::new();
+                for (status, body) in responses {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut request_line = String::new();
+                    reader.read_line(&mut request_line).await.unwrap();
+                    let mut content_length = 0;
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                    let mut request_body = vec![0; content_length];
+                    reader.read_exact(&mut request_body).await.unwrap();
+
+                    let response = format!(
+                        "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    reader
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .unwrap();
+                    requests.push(request_line.trim_end().to_string());
+                }
+                (requests, listener)
+            });
+            let backend: Arc<dyn Context> =
+                Arc::new(test_support::cloud_backend(&url, "test-key").unwrap());
+
+            Self { backend, server }
+        }
+
+        fn handle(&self, status: CloudSandboxStatus) -> SandboxRecord {
+            SandboxRecord::from_cloud(self.backend.clone(), cloud_response(status)).unwrap()
+        }
+
+        async fn finish(self) -> Vec<String> {
+            let (requests, listener) = self.server.await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err(),
+                "unexpected extra request after {requests:?}"
+            );
+            requests
+        }
+    }
+
+    fn cloud_response_json(status: CloudSandboxStatus) -> String {
+        serde_json::to_string(&cloud_response(status)).unwrap()
     }
 
     /// Minimal response fixture for create-readiness assertions.

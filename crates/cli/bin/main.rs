@@ -416,6 +416,7 @@ fn main() {
                 serde_json::to_value(microsandbox_runtime::launch::LaunchCapabilities {
                     storage_reader: microsandbox_filesystem::agentd::EMBEDDED_STORAGE_READER,
                     protected_guest_state: true,
+                    header_fields: Some(cfg!(feature = "net")),
                     protocols: vec![2, 1],
                     required_restore_backing: true,
                     tcp_accept_queue_size: true,
@@ -431,6 +432,7 @@ fn main() {
                         microsandbox_runtime::nested_virt_supported().unwrap_or(false),
                     ),
                     exec_limits: true,
+                    multi_tenant: cfg!(feature = "net"),
                 })
                 .expect("serialize capabilities");
             capabilities["deferred_command_bindings"] = true.into();

@@ -108,7 +108,9 @@ msb create python --name shared-worker --deployment-profile multi-tenant
 
 <Accordion title="Deployment restrictions and operator settings">
 
-In `multi-tenant` mode, traffic must pass both the platform's public-network policy and the sandbox's policy. Custom DNS servers and interface overrides are removed; host CA import and published ports are disabled. The sandbox cannot relax these restrictions.
+In `multi-tenant` mode, traffic must pass both the platform's public-network policy and the sandbox's policy. The runtime ignores sandbox DNS and interface overrides and disables host CA import and published ports. The sandbox cannot relax these restrictions.
+
+The sandbox DNS gateway uses public resolvers by default on supporting runtimes. Older runtimes use host DNS when no list is configured. Operators can choose resolvers with [`dns.nameservers`](/configuration#dns).
 
 An operator can set `deployment_profile` in `~/.microsandbox/config.json` or on `LocalContext`. This overrides the sandbox's choice on create and restart. Managed cloud requests do not carry a deployment profile; the hosting driver selects it.
 
@@ -402,7 +404,9 @@ Domain and domain-suffix rules start with the hostname microsandbox can observe.
 
 For plaintext HTTP, microsandbox can inspect the `Host` header and require it to match the hostname that policy allowed. For HTTPS without TLS interception, or for a host that is configured to bypass interception, the HTTP `Host` header and HTTP/2 `:authority` value are encrypted. In that case microsandbox cannot prove which application hostname the request is using after the TLS session starts.
 
-Strict hostname policy mode is enabled by default: hostname allowlists fail closed unless microsandbox can inspect the request authority. In strict mode, hostname-based allow rules still work for plaintext HTTP and TLS-intercepted HTTPS. Non-intercepted HTTPS is denied when it would otherwise be allowed only by a hostname rule. IP, CIDR, group, and default allow rules are not treated as hostname-based allows. Set `--net-strict=false` or `network.strict: false` in sandbox configuration to opt out.
+Strict hostname policy mode is enabled by default: hostname allowlists fail closed unless microsandbox can inspect the request authority. In strict mode, hostname-based allow rules still work for plaintext HTTP and TLS-intercepted HTTPS. Non-intercepted HTTPS is denied when it would otherwise be allowed only by a hostname rule. Outside DNS forwarding, UDP traffic, including QUIC and HTTP/3, is also denied when the first matching rule allows it by hostname. IP, CIDR, group, and default allow rules are not treated as hostname-based allows. Set `--net-strict=false` or `network.strict: false` in sandbox configuration to opt out.
+
+The `msb` runtime enforces strict UDP policy. If you upgrade only the SDK, an older runtime keeps its previous UDP behavior. Upgrade `msb` and restart running sandboxes to apply the new enforcement.
 
 </Accordion>
 
