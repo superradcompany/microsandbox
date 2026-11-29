@@ -82,7 +82,7 @@ jobs:
         shell: bash
         run: >-
           python scripts/ci/test-live-release-install.py
-          --shell ${{ matrix.shell }} ${{ matrix.packages }}
+          --shell ${{ matrix.shell }} ${{ matrix.packages }} --skip-npm-latest
           --report "$RUNNER_TEMP/live-install/pr.json"
       # This audit intentionally does not gate PR code: deployment can lag it.
       # Keep failures visible in the step and report instead of treating the
@@ -101,3 +101,31 @@ jobs:
         with:
           name: live-install-${{ matrix.os }}-${{ matrix.shell }}
           path: ${{ runner.temp }}/live-install/*.json
+
+
+  published-npm:
+    name: Published npm @latest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # This independent check reports exactly what a new npm user gets today.
+      - name: Install public latest and start the bundled CLI and SDK
+        shell: bash
+        run: |
+          cd "$(mktemp -d)"
+          echo '{"name":"published-consumer","private":true}' > package.json
+          npm install --include=optional --no-audit --no-fund microsandbox@latest
+          export MSB_HOME="$PWD/home"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { RemoteContext } from "microsandbox";
+            assert.equal(new RemoteContext({apiKey:"fixture", url:"http://127.0.0.1:1"}).kind, "remote");
+          '
+          ./node_modules/.bin/msb --version
