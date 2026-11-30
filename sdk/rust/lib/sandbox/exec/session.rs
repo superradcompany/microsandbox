@@ -324,6 +324,26 @@ pub(crate) fn validate_rlimits(rlimits: &[Rlimit]) -> MicrosandboxResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DefaultEnvPolicy {
+    Keep,
+    Replace,
+}
+
+impl DefaultEnvPolicy {
+    pub(crate) fn for_context(backend: &dyn crate::context::Context) -> Self {
+        if replaces_default_env(backend) {
+            Self::Replace
+        } else {
+            Self::Keep
+        }
+    }
+
+    pub(crate) fn replaces_default_env(self) -> bool {
+        matches!(self, Self::Replace)
+    }
+}
+
 /// Whether exec requests from a [`Sandbox`](crate::Sandbox) of this backend ask agentd to drop
 /// boot env defaults the config no longer has. Only local: its config is the one
 /// the VM runs, so its env is complete; a cloud config is the curated spec, which
@@ -721,6 +741,13 @@ pub(crate) mod agent {
         exec_stream_with_pty_size(backend, name, config, cmd, opts, 24, 80).await
     }
 
+    pub(crate) struct ExecSessionSpec {
+        pub(crate) cmd: String,
+        pub(crate) opts: ExecOptions,
+        pub(crate) size: (u16, u16),
+        pub(crate) explicit_argv: bool,
+    }
+
     pub(crate) async fn exec_stream_with_pty_size(
         backend: &dyn crate::context::Context,
         name: &str,
@@ -736,74 +763,58 @@ pub(crate) mod agent {
             AgentConnection::fresh(client),
             name,
             config,
-            cmd,
-            opts,
-            (rows, cols),
-            true,
+            ExecSessionSpec {
+                cmd,
+                opts,
+                size: (rows, cols),
+                explicit_argv: true,
+            },
         )
         .await
     }
 
     #[cfg(feature = "ssh")]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn exec_stream_on_client(
         backend: &dyn crate::context::Context,
         client: Arc<AgentClient>,
         name: &str,
         config: &SandboxConfig,
-        cmd: String,
-        opts: ExecOptions,
-        size: (u16, u16),
-        explicit_argv: bool,
+        spec: ExecSessionSpec,
     ) -> MicrosandboxResult<ExecHandle> {
-        exec_stream_on_connection(
-            backend,
-            AgentConnection::shared(client),
-            name,
-            config,
-            cmd,
-            opts,
-            size,
-            explicit_argv,
-        )
-        .await
+        exec_stream_on_connection(backend, AgentConnection::shared(client), name, config, spec)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn exec_stream_on_connection(
         backend: &dyn crate::context::Context,
         connection: AgentConnection,
         name: &str,
         config: &SandboxConfig,
-        cmd: String,
-        opts: ExecOptions,
-        size: (u16, u16),
-        explicit_argv: bool,
+        spec: ExecSessionSpec,
     ) -> MicrosandboxResult<ExecHandle> {
         start_session(
-            super::replaces_default_env(backend),
+            super::DefaultEnvPolicy::for_context(backend),
             connection,
             name,
             config,
-            cmd,
-            opts,
-            size,
-            explicit_argv,
+            spec,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn start_session(
-        replace_default_env: bool,
+        default_env: super::DefaultEnvPolicy,
         connection: AgentConnection,
         name: &str,
         config: &SandboxConfig,
-        cmd: String,
-        opts: ExecOptions,
-        size: (u16, u16),
-        explicit_argv: bool,
+        spec: ExecSessionSpec,
     ) -> MicrosandboxResult<ExecHandle> {
+        let ExecSessionSpec {
+            cmd,
+            opts,
+            size,
+            explicit_argv,
+        } = spec;
         let client = Arc::new(connection);
         let (rows, cols) = size;
         let policy = client.ready()?.exec_limits;
@@ -862,19 +873,19 @@ pub(crate) mod agent {
             "exec_stream"
         );
 
-        let req = crate::sandbox::build_exec_request_with_replace_default_env(
-            replace_default_env,
+        let req = crate::sandbox::build_exec_request_from_spec(crate::sandbox::ExecRequestSpec {
+            default_env,
             config,
             cmd,
             args,
             cwd,
             user,
-            &env,
-            &rlimits,
+            env: &env,
+            rlimits: &rlimits,
             tty,
             rows,
             cols,
-        );
+        });
         let input_window = policy.filter(|_| controlled).map(|policy| {
             io::InputWindow::new(policy.input_limit, policy.stdin_chunk_size as usize)
         });
@@ -1936,14 +1947,16 @@ pub(crate) mod agent {
             let config = SandboxConfig::default();
 
             start_session(
-                false,
+                super::super::DefaultEnvPolicy::Keep,
                 connection,
                 "sandbox",
                 &config,
-                cmd.to_owned(),
-                opts,
-                (24, 80),
-                true,
+                ExecSessionSpec {
+                    cmd: cmd.to_owned(),
+                    opts,
+                    size: (24, 80),
+                    explicit_argv: true,
+                },
             )
             .await
             .unwrap()
@@ -2045,14 +2058,16 @@ pub(crate) mod agent {
                 ..Default::default()
             };
             let mut starting = Box::pin(start_session(
-                false,
+                super::super::DefaultEnvPolicy::Keep,
                 connection,
                 "sandbox",
                 &config,
-                "sleep".to_owned(),
-                opts,
-                (24, 80),
-                true,
+                ExecSessionSpec {
+                    cmd: "sleep".to_owned(),
+                    opts,
+                    size: (24, 80),
+                    explicit_argv: true,
+                },
             ));
 
             // The caller gives up while the request is still on its way out.

@@ -259,10 +259,12 @@ impl Sandbox {
                     lease.connection,
                     &self.name,
                     &lease.session.config,
-                    program,
-                    options,
-                    (24, 80),
-                    explicit_argv,
+                    agent::ExecSessionSpec {
+                        cmd: program,
+                        opts: options,
+                        size: (24, 80),
+                        explicit_argv,
+                    },
                 )
                 .await?;
                 execution.retain_runtime(lease.session);
@@ -302,10 +304,12 @@ impl Sandbox {
                     lease.connection,
                     &self.name,
                     &lease.session.config,
-                    program,
-                    options,
-                    (24, 80),
-                    explicit_argv,
+                    agent::ExecSessionSpec {
+                        cmd: program,
+                        opts: options,
+                        size: (24, 80),
+                        explicit_argv,
+                    },
                 )
                 .await?;
                 execution.retain_runtime(lease.session);

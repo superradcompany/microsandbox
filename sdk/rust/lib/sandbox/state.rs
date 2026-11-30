@@ -21,7 +21,7 @@ use crate::{Context, MicrosandboxError, MicrosandboxResult};
 /// Independent lookups create independent bindings and never inherit ownership.
 #[derive(Default)]
 pub(crate) struct SandboxBinding {
-    pub(super) preparation: Mutex<()>,
+    pub(crate) preparation: Mutex<()>,
     /// Held by one `modify` apply at a time, from reading the saved config to
     /// updating the retained session config, so a slower apply cannot overwrite
     /// a newer one.
@@ -148,7 +148,7 @@ impl SandboxBinding {
         }
     }
 
-    pub(super) fn publish(&self, session: Arc<RuntimeSession>) {
+    pub(crate) fn publish(&self, session: Arc<RuntimeSession>) {
         // No await separates successful startup from receiver ownership. If a
         // preparation future is dropped earlier, its unpublished owner drops too.
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(session);
@@ -160,10 +160,9 @@ impl SandboxBinding {
         Arc::clone(&self.modify).lock_owned().await
     }
 
-    /// Update the retained session's config after a live modify through this
-    /// sandbox, preserving its connection and lifecycle ownership.
     #[cfg(feature = "local")]
-    pub(crate) fn replace_config(&self, config: SandboxConfig) {
+    pub(crate) async fn replace_config(&self, config: SandboxConfig) {
+        let _preparing = self.preparation.lock().await;
         let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = current.as_ref() {
             *current = Some(Arc::new(RuntimeSession {

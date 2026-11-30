@@ -1288,10 +1288,12 @@ impl SshSession {
             client,
             self.settings.sandbox.name(),
             &runtime.config,
-            cmd,
-            opts,
-            (rows, cols),
-            true,
+            crate::sandbox::exec::agent::ExecSessionSpec {
+                cmd,
+                opts,
+                size: (rows, cols),
+                explicit_argv: true,
+            },
         )
         .await?;
         handle.retain_runtime(runtime);

@@ -251,6 +251,9 @@ impl SandboxConfig {
             ..Default::default()
         };
         self.config_patch_for_modification(&live).apply_to(self);
+        if let Some(origin) = &mut self.environment_provenance {
+            origin.retain_matching(&self.spec.env, self.spec.init.as_ref());
+        }
     }
 
     /// Validate and apply secret changes, then record the resulting secret and TLS overrides.
@@ -469,25 +472,35 @@ pub(super) async fn apply(
         }
         ports::preflight(&config, active.as_ref(), &builder.patch, status)?;
     }
+    enum LiveSpecCommit {
+        DesiredOnly,
+        Catalog,
+        Runtime {
+            owner: crate::context::local::control::LabelUpdateOwner,
+            include_exec_defaults: bool,
+        },
+    }
+
     let restart_required = plan_requires_restart(&plan) && running_status(status);
-    // Resolve ownership before the first mutation. A failed dispatched label update
-    // may already have applied and must never be retried through the catalog path.
-    // Runtime-owned label updates only apply labels to active_config; when the same
-    // patch also updates env or workdir live, commit all live spec changes together
-    // in persist_config so active_config never drops them.
-    let label_owner = if !restart_required
-        && has_live_label_change(&plan)
-        && !has_live_exec_default_change(&plan)
-    {
-        match &session {
+    let live_spec_commit = if restart_required || !has_live_spec_change(&plan) {
+        LiveSpecCommit::DesiredOnly
+    } else {
+        let include_exec_defaults = has_live_exec_default_change(&plan);
+        let owner = match &session {
             Some(session) => session
                 .label_update_owner()
                 .await
-                .map_err(MicrosandboxError::ControlClient)?,
+                .map_err(MicrosandboxError::ControlClient)?
+                .filter(|owner| !include_exec_defaults || owner.supports_exec_defaults()),
             None => None,
+        };
+        match owner {
+            Some(owner) => LiveSpecCommit::Runtime {
+                owner,
+                include_exec_defaults,
+            },
+            None => LiveSpecCommit::Catalog,
         }
-    } else {
-        None
     };
     if running_status(status)
         && !restart_required
@@ -760,13 +773,29 @@ pub(super) async fn apply(
     if !plan.changes.is_empty() {
         config.apply_modification(&builder.patch);
         config.update_secrets(&builder.patch)?;
-        let labels_persisted_by_runtime = label_owner.is_some();
-        let active_update = if !restart_required && has_live_spec_change(&plan) {
-            let (Some(active), Some(expected_json)) = (active.as_mut(), active_json.clone()) else {
-                return Err(MicrosandboxError::ControlStateChanged);
-            };
-            active.update_live_settings(&builder.patch);
-            if let Some(owner) = label_owner {
+        match live_spec_commit {
+            LiveSpecCommit::Runtime {
+                owner,
+                include_exec_defaults,
+            } => {
+                let (Some(active), Some(expected_json)) = (active.as_mut(), active_json.clone())
+                else {
+                    return Err(MicrosandboxError::ControlStateChanged);
+                };
+                active.update_live_settings(&builder.patch);
+                let exec_defaults =
+                    include_exec_defaults.then(|| {
+                        microsandbox_protocol::labels::ExecDefaultsUpdate {
+                            env_set: patched_env(&builder.patch)
+                                .filter(|var| !builder.patch.env_remove.contains(&var.key))
+                                .cloned()
+                                .collect(),
+                            env_remove: builder.patch.env_remove.clone(),
+                            workdir: builder.patch.workdir.clone().map(|path| {
+                                microsandbox_protocol::labels::WorkdirUpdate::Set { path }
+                            }),
+                        }
+                    });
                 control_session(&session)?
                     .update_labels(
                         owner,
@@ -775,23 +804,30 @@ pub(super) async fn apply(
                             .local_state()
                             .ok_or(MicrosandboxError::ControlStateChanged)?,
                         &config,
-                        builder.patch.labels.iter().cloned().collect(),
-                        builder.patch.labels_remove.clone(),
+                        crate::context::local::control::ActiveSpecPatch {
+                            labels_set: builder.patch.labels.iter().cloned().collect(),
+                            labels_remove: builder.patch.labels_remove.clone(),
+                            exec_defaults,
+                        },
                     )
                     .await
                     .map_err(MicrosandboxError::ControlClient)?;
-                None
-            } else {
-                Some(ActiveConfigUpdate {
+            }
+            LiveSpecCommit::Catalog => {
+                let (Some(active), Some(expected_json)) = (active.as_mut(), active_json.clone())
+                else {
+                    return Err(MicrosandboxError::ControlStateChanged);
+                };
+                active.update_live_settings(&builder.patch);
+                let active_update = Some(ActiveConfigUpdate {
                     expected_json,
                     active_config_json: serde_json::to_string(active)?,
-                })
+                });
+                persist_config(&builder.backend, &handle, &config, active_update).await?;
             }
-        } else {
-            None
-        };
-        if !labels_persisted_by_runtime {
-            persist_config(&builder.backend, &handle, &config, active_update).await?;
+            LiveSpecCommit::DesiredOnly => {
+                persist_config(&builder.backend, &handle, &config, None).await?;
+            }
         }
     }
     // Hand the sandbox object the config a fresh connect loads: the running
@@ -806,7 +842,8 @@ pub(super) async fn apply(
             .replace_config(SandboxConfig::running_or_saved(
                 active.filter(|_| keeps_running),
                 config,
-            ));
+            ))
+            .await;
     }
     if restart_required {
         start_after_modify(&handle).await?;
@@ -1089,6 +1126,9 @@ async fn live_control(
 ) -> MicrosandboxResult<(LiveControl, Option<ControlSession>)> {
     let needs_control = !patch.labels.is_empty()
         || !patch.labels_remove.is_empty()
+        || !patch.env.is_empty()
+        || !patch.env_remove.is_empty()
+        || patch.workdir.is_some()
         || patch.root_disk_size_mib.is_some()
         || patch.cpus.is_some()
         || patch.memory_mib.is_some()
@@ -2536,7 +2576,6 @@ mod tests {
     use super::super::SecretPatchBuilder;
     use super::*;
     use crate::context::LocalContext;
-    #[cfg(unix)]
     use crate::db::entity::run;
     use crate::size::SizeExt;
 
@@ -5100,6 +5139,98 @@ mod tests {
         let runtime_config = &sandbox.prepared_runtime().unwrap().config;
         assert!(runtime_config.spec.env.contains(&EnvVar::new("NEW", "1")));
         assert_eq!(rebuilt_workdir(runtime_config), None);
+    }
+
+    #[tokio::test]
+    async fn modify_during_first_preparation_replaces_published_session_config() {
+        let temp = tempdir().unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let backend: Arc<dyn Context> = backend;
+        let old_config = exec_default_config();
+        let json = serde_json::to_string(&old_config).unwrap();
+        let pools = local.db().await.unwrap();
+        let model = sandbox_entity::ActiveModel {
+            name: Set(old_config.spec.name.clone()),
+            config: Set(json.clone()),
+            active_config: Set(Some(json)),
+            status: Set(SandboxStatus::Running),
+            ephemeral: Set(false),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+        let run_id = seed_running_run(&local, model.id).await;
+
+        let sandbox = crate::sandbox::Sandbox::from_record(
+            backend
+                .sandbox_ops()
+                .get(backend.clone(), &old_config.spec.name)
+                .await
+                .unwrap(),
+        );
+        assert!(sandbox.prepared_runtime().is_err());
+
+        let preparing = sandbox.binding.preparation.lock().await;
+        let apply = tokio::spawn({
+            let sandbox = sandbox.clone();
+            async move { sandbox.modify().env("MODE", "live").apply().await }
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let row = sandbox_entity::Entity::find_by_id(model.id)
+                .one(pools.read())
+                .await
+                .unwrap()
+                .unwrap();
+            if row
+                .active_config
+                .as_deref()
+                .is_some_and(|s| s.contains("\"live\""))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "modify did not persist active_config in time"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::task::yield_now().await;
+        assert!(!apply.is_finished());
+
+        let (client, _relay) = idle_agent_client().await;
+        sandbox
+            .binding
+            .publish(Arc::new(crate::sandbox::state::RuntimeSession::new(
+                crate::context::SandboxInner::Local(Arc::new(crate::context::SandboxLocalState {
+                    db_id: model.id,
+                    run_id: Some(run_id),
+                    handle: None,
+                    cleanup: None,
+                    owned_run_id: None,
+                    client: Arc::new(client),
+                })),
+                old_config,
+            )));
+        drop(preparing);
+
+        apply.await.unwrap().unwrap();
+
+        let runtime_config = &sandbox.prepared_runtime().unwrap().config;
+        assert!(
+            runtime_config
+                .spec
+                .env
+                .contains(&EnvVar::new("MODE", "live"))
+        );
+        assert!(
+            !runtime_config
+                .spec
+                .env
+                .contains(&EnvVar::new("MODE", "dev"))
+        );
     }
 
     #[tokio::test]

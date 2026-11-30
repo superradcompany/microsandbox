@@ -1168,6 +1168,20 @@ pub(crate) fn create_spawn_mode(config: &SandboxConfig, requested: SpawnMode) ->
 ///
 /// Whether the request asks agentd to drop boot env defaults that `config` no
 /// longer has depends on `backend` (see [`replaces_default_env`](exec::replaces_default_env)).
+pub(crate) struct ExecRequestSpec<'a> {
+    pub(crate) default_env: exec::DefaultEnvPolicy,
+    pub(crate) config: &'a SandboxConfig,
+    pub(crate) cmd: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) user: Option<String>,
+    pub(crate) env: &'a [EnvVar],
+    pub(crate) rlimits: &'a [Rlimit],
+    pub(crate) tty: bool,
+    pub(crate) rows: u16,
+    pub(crate) cols: u16,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_exec_request(
     backend: &dyn crate::context::Context,
@@ -1182,8 +1196,8 @@ pub(crate) fn build_exec_request(
     rows: u16,
     cols: u16,
 ) -> ExecRequest {
-    build_exec_request_with_replace_default_env(
-        exec::replaces_default_env(backend),
+    build_exec_request_from_spec(ExecRequestSpec {
+        default_env: exec::DefaultEnvPolicy::for_context(backend),
         config,
         cmd,
         args,
@@ -1194,23 +1208,23 @@ pub(crate) fn build_exec_request(
         tty,
         rows,
         cols,
-    )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_exec_request_with_replace_default_env(
-    replace_default_env: bool,
-    config: &SandboxConfig,
-    cmd: String,
-    args: Vec<String>,
-    cwd: Option<String>,
-    user: Option<String>,
-    env: &[EnvVar],
-    rlimits: &[Rlimit],
-    tty: bool,
-    rows: u16,
-    cols: u16,
-) -> ExecRequest {
+pub(crate) fn build_exec_request_from_spec(spec: ExecRequestSpec<'_>) -> ExecRequest {
+    let ExecRequestSpec {
+        default_env,
+        config,
+        cmd,
+        args,
+        cwd,
+        user,
+        env,
+        rlimits,
+        tty,
+        rows,
+        cols,
+    } = spec;
     let merged = config::merge_env_pairs(&config.spec.env, env);
     let mut env: Vec<String> = merged
         .iter()
@@ -1242,7 +1256,7 @@ pub(crate) fn build_exec_request_with_replace_default_env(
         rows,
         cols,
         rlimits,
-        replace_default_env,
+        replace_default_env: default_env.replaces_default_env(),
     }
 }
 
