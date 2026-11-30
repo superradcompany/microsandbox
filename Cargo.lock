@@ -1729,9 +1729,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -2241,7 +2241,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519",
  "rand_core 0.10.1",
  "serde",
@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "age",
  "anyhow",
@@ -4126,7 +4126,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-agent-client"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "bytes",
  "ciborium",
@@ -4145,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-agentd"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4164,7 +4164,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-cli"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4212,7 +4212,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-control-client"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "ciborium",
  "microsandbox-protocol",
@@ -4228,7 +4228,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-db"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "libc",
@@ -4245,7 +4245,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-filesystem"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "bincode",
  "cap-primitives",
@@ -4268,7 +4268,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-go"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "base64 0.23.1",
  "cap-std",
@@ -4288,7 +4288,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-image"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "astral-tokio-tar",
  "async-compression",
@@ -4321,7 +4321,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-metrics"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "chrono",
  "libc",
@@ -4332,7 +4332,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-metrics-collector"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4360,7 +4360,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-migration"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "microsandbox-db",
  "microsandbox-types",
@@ -4371,7 +4371,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-network"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4404,6 +4404,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "sha2 0.11.1",
  "socket2",
  "system-configuration",
@@ -4420,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-node"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -4438,7 +4439,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -4455,7 +4456,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol-client"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "microsandbox-protocol",
  "serde",
@@ -4467,7 +4468,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-py"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "chrono",
  "futures",
@@ -4486,7 +4487,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-runtime"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "age",
  "base64 0.23.1",
@@ -4497,6 +4498,7 @@ dependencies = [
  "ciborium-ll",
  "clap",
  "crossbeam-queue",
+ "dirs",
  "hex",
  "libc",
  "microsandbox-agent-client",
@@ -4532,7 +4534,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "chrono",
  "dprint-plugin-typescript",
@@ -4553,7 +4555,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types-macros"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4562,7 +4564,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-utils"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "dirs",
  "libc",
@@ -4575,7 +4577,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-vsock"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "libc",
  "msb_krun",
@@ -6494,7 +6496,7 @@ dependencies = [
  "cipher 0.5.2",
  "crypto-bigint",
  "ctr",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "data-encoding",
  "delegate",
  "der",
@@ -8121,14 +8123,14 @@ dependencies = [
 
 [[package]]
 name = "test-init"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "test-macros"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8137,7 +8139,7 @@ dependencies = [
 
 [[package]]
 name = "test-utils"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "tempfile",
  "test-macros",

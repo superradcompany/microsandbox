@@ -82,7 +82,7 @@ jobs:
         shell: bash
         run: >-
           python scripts/ci/test-live-release-install.py
-          --shell ${{ matrix.shell }} ${{ matrix.packages }}
+          --shell ${{ matrix.shell }} ${{ matrix.packages }} --skip-npm-latest
           --report "$RUNNER_TEMP/live-install/pr.json"
       # This audit intentionally does not gate PR code: deployment can lag it.
       # Keep failures visible in the step and report instead of treating the

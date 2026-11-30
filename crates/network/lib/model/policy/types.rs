@@ -741,6 +741,9 @@ impl NetworkPolicy {
     /// An app may keep using an IP after its DNS answer expires. If the client
     /// sends an allowed hostname in SNI, look it up again and check the rules
     /// with the fresh answer. Without SNI, only unexpired DNS answers can help.
+    ///
+    /// Capture the winning rule together with the decision, including after DNS
+    /// revalidation. A second lookup could see an expired or replaced DNS pin.
     #[cfg(feature = "engine")]
     pub(crate) async fn evaluate_tcp_egress(
         &self,
@@ -748,10 +751,20 @@ impl NetworkPolicy {
         shared: &SharedState,
         source: HostnameSource<'_>,
         forwarder: &DnsForwarderHandle,
-    ) -> EgressEvaluation {
-        let evaluate = || self.evaluate_egress_with_source(dst, Protocol::Tcp, shared, source);
+    ) -> (EgressEvaluation, bool) {
+        let evaluate = || match self.egress_walk_outcome(
+            dst.ip(),
+            Some(dst.port()),
+            Protocol::Tcp,
+            shared,
+            source,
+        ) {
+            EgressWalk::Matched(decision) => (decision.action.into(), decision.allowed_by_hostname),
+            EgressWalk::Defer => (EgressEvaluation::DeferUntilHostname, false),
+            EgressWalk::Default => (self.default_egress.into(), false),
+        };
         let evaluation = evaluate();
-        if matches!(evaluation, EgressEvaluation::Allow) {
+        if matches!(evaluation.0, EgressEvaluation::Allow) {
             return evaluation;
         }
 
@@ -778,14 +791,14 @@ impl NetworkPolicy {
                 return evaluate();
             };
             if !forwarder.revalidate_hostname(hostname, dst.ip()).await {
-                return EgressEvaluation::Deny;
+                return (EgressEvaluation::Deny, false);
             }
             evaluate()
         };
 
         tokio::time::timeout(REVALIDATION_TIMEOUT, revalidate)
             .await
-            .unwrap_or(EgressEvaluation::Deny)
+            .unwrap_or((EgressEvaluation::Deny, false))
     }
 
     /// Check whether a TCP allow rule covers this hostname.

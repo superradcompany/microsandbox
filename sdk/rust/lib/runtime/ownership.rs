@@ -89,6 +89,10 @@ impl RuntimeProcess {
         }))
     }
 
+    pub(crate) fn pid(&self) -> i32 {
+        self.pid
+    }
+
     pub(crate) fn alive(&self) -> io::Result<bool> {
         // WAIT_FAILED is an observation error, never evidence of process exit.
         match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) } {

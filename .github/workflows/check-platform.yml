@@ -186,6 +186,8 @@ jobs:
           node scripts/prune-platform-optional-deps.mjs
           npm ci --ignore-scripts
           npm run build:ci
+      - name: Test a clean install of the candidate npm tarball
+        run: node sdk/node-ts/scripts/test-full-distribution.mjs
       - name: Stage Python runtime bundle
         run: |
           mkdir -p sdk/python/microsandbox/_bundled/bin sdk/python/microsandbox/_bundled/lib
