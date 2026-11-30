@@ -255,6 +255,9 @@ jobs:
 
   node:
     name: Node SDK (${{ inputs.target }})
+    env:
+      # Both the full and lean addons must load on Windows without a VC++ redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
     needs: runtime
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 120

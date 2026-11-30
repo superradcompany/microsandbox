@@ -139,7 +139,7 @@ struct MetricsReservation {
     shm_name: String,
     slot: u32,
     generation: u64,
-    registry: MetricsRegistry,
+    registry: Option<MetricsRegistry>,
 }
 
 #[cfg(unix)]
@@ -581,7 +581,7 @@ impl LocalContext {
             None,
             #[cfg(windows)]
             startup_pipe_name,
-        );
+        )?;
         tracing::debug!(
             per_disk_limit_bytes = ?writeback_limit_bytes,
             pool_bytes = ?writeback_pool_bytes,
@@ -849,13 +849,15 @@ impl LocalContext {
             parent_watchdog.map(|pipe| pipe.write_fd),
             #[cfg(windows)]
             child_job,
-            metrics_reservation.as_ref().map(|reservation| {
-                MetricsReservationCleanup::new(
-                    reservation.shm_name.clone(),
-                    reservation.slot,
-                    reservation.generation,
-                    Some(reservation.registry.clone()),
-                )
+            metrics_reservation.as_ref().and_then(|reservation| {
+                reservation.registry.as_ref().map(|registry| {
+                    MetricsReservationCleanup::new(
+                        reservation.shm_name.clone(),
+                        reservation.slot,
+                        reservation.generation,
+                        Some(registry.clone()),
+                    )
+                })
             }),
         ));
 
@@ -1354,6 +1356,27 @@ fn reserve_metrics_slot(
     config: &SandboxConfig,
     sandbox_id: i32,
 ) -> Option<MetricsReservation> {
+    let memory_limit_bytes = u64::from(config.spec.resources.memory_mib) * 1024 * 1024;
+    #[cfg(target_os = "linux")]
+    if local.config().runtime.private_metrics {
+        return match super::private_metrics::install(
+            &local.config().run_dir(),
+            sandbox_id,
+            &config.spec.name,
+            memory_limit_bytes,
+        ) {
+            Ok((shm_name, slot, generation)) => Some(MetricsReservation {
+                shm_name,
+                slot,
+                generation,
+                registry: None,
+            }),
+            Err(err) => {
+                tracing::warn!(error = %err, sandbox = %config.spec.name, "failed to install private metrics file");
+                None
+            }
+        };
+    }
     let shm_name = local.config().metrics_registry_shm_name();
     let capacity = local.config().metrics_registry_capacity();
     let registry = match MetricsRegistry::open_or_create(&shm_name, capacity) {
@@ -1363,7 +1386,6 @@ fn reserve_metrics_slot(
             return None;
         }
     };
-    let memory_limit_bytes = u64::from(config.spec.resources.memory_mib) * 1024 * 1024;
     match registry.reserve(ReserveSlot {
         sandbox_id,
         name: &config.spec.name,
@@ -1373,7 +1395,7 @@ fn reserve_metrics_slot(
             shm_name,
             slot,
             generation,
-            registry,
+            registry: Some(registry),
         }),
         Err(err) => {
             tracing::warn!(error = %err, sandbox = %config.spec.name, "failed to reserve metrics slot");
@@ -1665,10 +1687,10 @@ fn release_metrics_reservation(config: &SandboxConfig, reservation: Option<&Metr
     let Some(reservation) = reservation else {
         return;
     };
-    if let Err(err) = reservation
-        .registry
-        .release_reserved(reservation.slot, reservation.generation)
-    {
+    let Some(registry) = &reservation.registry else {
+        return;
+    };
+    if let Err(err) = registry.release_reserved(reservation.slot, reservation.generation) {
         tracing::debug!(error = %err, sandbox = %config.spec.name, "release: metrics slot release failed");
     }
 }
@@ -2285,7 +2307,7 @@ fn machine_cli_args(
     parent_watch_fd: Option<i32>,
     startup_fd: Option<i32>,
     startup_pipe: Option<&OsStr>,
-) -> (Vec<OsString>, LaunchConfig) {
+) -> MicrosandboxResult<(Vec<OsString>, LaunchConfig)> {
     // `visible` stays on the process argv: a small set of operator-readable
     // labels (name, id, sizing, fds) so the sandbox is identifiable in `ps`
     // and logs. Everything bulky, structured, or secret-bearing goes into the
@@ -2349,7 +2371,17 @@ fn machine_cli_args(
         sandboxes_dir: local.sandboxes_dir(),
         run_dir: local.config().run_dir(),
         cpu_lease_dir: local.config().run_dir().join("cpu-leases"),
-        writeback_lease_dir: local.config().run_dir().join("writeback-leases"),
+        writeback_lease_dir: {
+            #[cfg(target_os = "linux")]
+            let dir = if local.config().runtime.private_writeback_leases {
+                local.private_writeback_lease_dir(&config.spec.name)
+            } else {
+                local.config().run_dir().join("writeback-leases")
+            };
+            #[cfg(not(target_os = "linux"))]
+            let dir = local.config().run_dir().join("writeback-leases");
+            dir
+        },
         cpu_placement: config.spec.resources.cpu_placement,
         placement_profile_name: config.spec.resources.placement_profile.clone(),
         placement_profile: config
@@ -2434,9 +2466,18 @@ fn machine_cli_args(
                 });
             // Derive VMDK + upper paths from the stored manifest digest.
             } else if let Some(ref digest_str) = config.manifest_digest {
-                let cache_dir = local.cache_dir();
-                let cache = GlobalCache::new(&cache_dir).expect("cache init");
-                let digest: Digest = digest_str.parse().expect("invalid manifest digest");
+                let cache_dir = local.resolve_image_cache_dir(config.image_cache_dir.as_deref())?;
+                let cache = GlobalCache::new(&cache_dir).map_err(|error| {
+                    MicrosandboxError::Custom(format!(
+                        "image cache unavailable at {}: {error}",
+                        cache_dir.display()
+                    ))
+                })?;
+                let digest: Digest = digest_str.parse().map_err(|error| {
+                    MicrosandboxError::InvalidConfig(format!(
+                        "invalid manifest digest '{digest_str}': {error}"
+                    ))
+                })?;
                 let vmdk_path = cache.vmdk_path(&digest);
 
                 // VMDK (fsmeta + layers) read-only.
@@ -2729,7 +2770,7 @@ fn machine_cli_args(
         launch.sandbox_slot = network_slot.get();
     }
 
-    (visible, launch)
+    Ok((visible, launch))
 }
 
 /// Build guest settings shared by launch preflight and the final payload.
@@ -3613,7 +3654,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .unwrap();
         launch
     }
 
@@ -3863,7 +3905,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .unwrap();
         visible
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -3929,7 +3972,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .unwrap();
         visible
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -3961,7 +4005,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .unwrap();
         visible
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -4047,7 +4092,8 @@ mod tests {
             None,
             Some(microsandbox_runtime::vm::STARTUP_FD),
             None,
-        );
+        )
+        .unwrap();
 
         // The startup fd is an operator-visible label, so it stays on argv.
         assert!(visible.windows(2).any(|pair| pair
@@ -4128,7 +4174,8 @@ mod tests {
             None,
             None,
             Some(OsStr::new(r"\\.\pipe\msb-startup-test")),
-        );
+        )
+        .unwrap();
 
         assert!(visible.windows(2).any(|pair| pair
             == [

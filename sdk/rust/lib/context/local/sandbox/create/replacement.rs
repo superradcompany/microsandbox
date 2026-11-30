@@ -124,15 +124,14 @@ impl LocalContext {
                 )));
             }
             let run_dir = self.config().run_dir();
-            let pid = match current {
-                Some(id) => Self::load_latest_run(pools.read(), id)
-                    .await?
-                    .and_then(|run| run.pid),
+            let run = match current {
+                Some(id) => Self::load_latest_run(pools.read(), id).await?,
                 None => None,
             };
+            let pid = run.as_ref().and_then(|run| run.pid);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let departing = super::super::process_exit::RuntimeExit::capture(
-                pid,
+            let departing = super::super::signals::capture_run_exit(
+                run.as_ref(),
                 &microsandbox_runtime::ipc::lifecycle_lock_path(&run_dir, name),
             )?;
             let _runtime =

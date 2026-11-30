@@ -623,6 +623,20 @@ jobs:
           Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
           cargo +stable test --no-default-features --features net,runner -p microsandbox-runtime --lib --target ${{ matrix.rust_target }} test_bind_rootfs_backend_exposes_host_file_and_init
 
+      - name: Test runtime checkpoint and branch publication
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
+          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
+          foreach ($filter in @(
+            'checkpoint::coordinator::tests',
+            'checkpoint::local_memory::tests'
+          )) {
+            cargo +stable test --no-default-features --features net,runner -p microsandbox-runtime --lib --target ${{ matrix.rust_target }} $filter
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Test bind rootfs patches
         shell: pwsh
         run: |
@@ -661,23 +675,31 @@ jobs:
           Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
           foreach ($filter in @(
             'image::cleanup::tests',
+            'context::local::snapshot::group::capture::tests',
             'context::local::snapshot::store::tests',
+            'checkpoint_store',
+            'consumed_capture',
+            'full_snapshot_publication_removes_its_capture_directory',
             'external_import_alias_has_one_row_and_preserves_distinct_copies',
             'import_requires_durable_ownership_and_recovers_failed_completion',
             'storage::usage::local_usage::tests',
-            'stopped_memory_sweep_registration_clears_on_runtime_shutdown'
+            'stopped_memory_sweep_registration_clears_on_runtime_shutdown',
+            'legacy_terminal_row_waits_for_exact_process_even_without_its_sidecar',
+            'modern_lifecycle_lock_release_still_waits_for_recorded_process_exit'
           )) {
             cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} $filter
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Test Windows DNS resolver
+      - name: Test Windows DNS resolver and strict UDP egress
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
           Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
           cargo +stable test -p microsandbox-network --lib --target ${{ matrix.rust_target }} dns::windows_resolver::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test -p microsandbox-network --lib --target ${{ matrix.rust_target }} strict_udp
 
       - name: Test Windows filesystem DAX mappings
         shell: pwsh
@@ -830,6 +852,48 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/smoke/cli/runtime-discovery.py --msb build/msb.exe --libkrunfw build/libkrunfw.dll
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.component == 'CLI'
+        with:
+          node-version: 22
+
+      - name: Build and test the Windows npm candidate
+        if: matrix.component == 'CLI'
+        shell: pwsh
+        working-directory: sdk/node-ts
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $ErrorActionPreference = "Stop"
+          . "$env:GITHUB_WORKSPACE/vendor/libkrunfw/scripts/msvc-env.ps1"
+          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
+          node scripts/prune-platform-optional-deps.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm ci --ignore-scripts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build:native:ci -- --target ${{ matrix.rust_target }}
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build:ts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $addon = (Get-ChildItem native/microsandbox.*.node).FullName
+          $imports = dumpbin.exe /nologo /dependents $addon
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($imports -match '^\s*(?:VCRUNTIME|MSVCP|CONCRT)[\w.]*\.dll\s*$') {
+            throw "The Windows addon imports the redistributable MSVC runtime"
+          }
+          node scripts/test-full-distribution.mjs "$env:RUNNER_TEMP/npm-candidate"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item scripts/pack-full-distribution.mjs,scripts/test-full-distribution.mjs "$env:RUNNER_TEMP/npm-candidate"
+
+      - name: Upload tested Windows npm tarballs
+        if: matrix.component == 'CLI' && matrix.target == 'windows-x86_64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-npm-candidate-x86_64
+          path: ${{ runner.temp }}/npm-candidate/
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Build Windows WHP test bundle
         if: matrix.component == 'CLI' && matrix.target == 'windows-x86_64'
         shell: pwsh
@@ -917,6 +981,19 @@ jobs:
         with:
           name: windows-whp-tests-x86_64
           path: whp
+      - name: Download the same-build npm candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-npm-candidate-x86_64
+          path: npm-candidate
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install and exercise the SDK on a fresh Windows image
+        shell: pwsh
+        run: node npm-candidate/test-full-distribution.mjs --install-only npm-candidate --boot
+
       - name: Verify nested virtualization and run Windows tests
         shell: pwsh
         run: ./whp/run-windows-whp-tests.ps1 -ArtifactDirectory "$env:GITHUB_WORKSPACE/whp" -Revision $env:GITHUB_SHA
@@ -1067,6 +1144,9 @@ jobs:
           node scripts/prune-platform-optional-deps.mjs
           npm ci --ignore-scripts
           npm run build:ci
+
+      - name: Test a clean install of the candidate npm tarball
+        run: node sdk/node-ts/scripts/test-full-distribution.mjs
 
       - name: Build and test MCP server
         working-directory: mcp
@@ -1355,8 +1435,8 @@ jobs:
       - name: Check the standalone Ruby SDK pin
         run: scripts/ci/check-ruby-standalone-pin.sh
 
-  ruby-platform-extension:
-    name: Build Ruby extension / ${{ matrix.platform }} / Ruby ${{ matrix.ruby }}
+  ruby-platform:
+    name: Ruby platform gem / ${{ matrix.platform }}
     needs: [build-agentd-aarch64, build-agentd-x86_64, changes]
     if: needs.changes.outputs.ruby_platform == 'true'
     runs-on: ${{ matrix.runner }}
@@ -1367,8 +1447,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [x86_64-linux-gnu, aarch64-linux-gnu, arm64-darwin, x64-mingw-ucrt]
-        ruby: ["3.3", "3.4", "4.0"]
         include:
           # The platform label carries no glibc version, so the build host is
           # the compatibility floor. Keep the audit below in sync with these
@@ -1389,8 +1467,9 @@ jobs:
             agentd: x86_64
     env:
       CARGO_INCREMENTAL: "0"
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ruby-platform-${{ matrix.platform }}-${{ matrix.ruby }}
-      RB_SYS_CARGO_TARGET_DIR: ${{ github.workspace }}/target/ruby-platform-${{ matrix.platform }}-${{ matrix.ruby }}
+      RB_SYS_CARGO_PROFILE: ci
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ruby-platform-${{ matrix.platform }}
+      RB_SYS_CARGO_TARGET_DIR: ${{ github.workspace }}/target/ruby-platform-${{ matrix.platform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1398,8 +1477,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
-          workspaces: . -> target/ruby-platform-${{ matrix.platform }}-${{ matrix.ruby }}
-          key: ruby-platform-${{ matrix.platform }}-${{ matrix.ruby }}
+          workspaces: . -> target/ruby-platform-${{ matrix.platform }}
+          key: ruby-platform-${{ matrix.platform }}-ci
           cache-bin: false
           cache-targets: true
 
@@ -1417,18 +1496,20 @@ jobs:
           name: agentd-${{ matrix.agentd }}-linux-musl
           path: build/
 
+      # Build all supported Ruby ABIs in one job so shared Rust dependencies
+      # compile once and macOS/Windows do not burn 7 separate runner slots.
       - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
         if: "!contains(matrix.platform, 'mingw')"
         with:
-          ruby-version: ${{ matrix.ruby }}
+          ruby-version: "3.3"
 
       - uses: oxidize-rb/actions/setup-ruby-and-rust@ec90b4aa48795518d79be3f5cc478d1d7ccd02a8 # v1.5.0
         if: contains(matrix.platform, 'mingw')
         with:
-          ruby-version: ${{ matrix.ruby }}
+          ruby-version: "3.3"
           cargo-cache: false
 
-      - name: Build and stage the extension
+      - name: Build and stage Ruby 3.3 extension
         working-directory: sdk/ruby
         run: |
           gem install rake rake-compiler rb_sys --no-document
@@ -1437,6 +1518,47 @@ jobs:
       - name: Assert the extension uses the checkout Rust SDK
         working-directory: sdk/ruby
         run: cargo tree --manifest-path ext/microsandbox/Cargo.toml --depth 1 | grep "sdk.rust)"
+
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
+        if: "!contains(matrix.platform, 'mingw')"
+        with:
+          ruby-version: "3.4"
+
+      - uses: oxidize-rb/actions/setup-ruby-and-rust@ec90b4aa48795518d79be3f5cc478d1d7ccd02a8 # v1.5.0
+        if: contains(matrix.platform, 'mingw')
+        with:
+          ruby-version: "3.4"
+          cargo-cache: false
+
+      - name: Build and stage Ruby 3.4 extension
+        working-directory: sdk/ruby
+        run: |
+          rm -f lib/microsandbox/microsandbox.*
+          gem install rake rake-compiler rb_sys --no-document
+          rake version_check gem:stage
+
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
+        if: "!contains(matrix.platform, 'mingw')"
+        with:
+          ruby-version: "4.0"
+
+      - uses: oxidize-rb/actions/setup-ruby-and-rust@ec90b4aa48795518d79be3f5cc478d1d7ccd02a8 # v1.5.0
+        if: contains(matrix.platform, 'mingw')
+        with:
+          ruby-version: "4.0"
+          cargo-cache: false
+
+      - name: Build and stage Ruby 4.0 extension
+        working-directory: sdk/ruby
+        run: |
+          rm -f lib/microsandbox/microsandbox.*
+          gem install rake rake-compiler rb_sys --no-document
+          rake version_check gem:stage
+
+      - name: Restore standalone Ruby lockfile
+        if: always()
+        working-directory: sdk/ruby
+        run: rake cargo:unpatch_workspace
 
       - name: Audit the glibc symbol floor
         if: contains(matrix.platform, 'linux')
@@ -1450,57 +1572,6 @@ jobs:
               exit 1
             fi
           done
-
-      - name: Upload the staged extension
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ruby-extension-${{ matrix.platform }}-${{ matrix.ruby }}
-          # Preserve the Ruby version directory when merging the artifacts.
-          path: sdk/ruby/lib/microsandbox/*/microsandbox.*
-          if-no-files-found: error
-
-      - name: Restore standalone Ruby lockfile
-        if: always()
-        working-directory: sdk/ruby
-        run: rake cargo:unpatch_workspace
-
-  ruby-platform-gem:
-    name: Package Ruby platform gem / ${{ matrix.platform }}
-    needs: [ruby-platform-extension, changes]
-    if: needs.changes.outputs.ruby_platform == 'true'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-    defaults:
-      run:
-        shell: bash
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: x86_64-linux-gnu
-            runner: ubuntu-22.04
-          - platform: aarch64-linux-gnu
-            runner: ubuntu-22.04-arm
-          - platform: arm64-darwin
-            runner: macos-15
-          - platform: x64-mingw-ucrt
-            runner: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
-        with:
-          ruby-version: "4.0"
-
-      - name: Install Ruby packaging dependencies
-        run: gem install rake rake-compiler --no-document
-
-      - name: Download the staged extensions
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: ruby-extension-${{ matrix.platform }}-*
-          path: sdk/ruby/lib/microsandbox/
-          merge-multiple: true
 
       - name: Package the platform gem
         working-directory: sdk/ruby
@@ -1537,43 +1608,35 @@ jobs:
           name: ruby-sdk-${{ matrix.platform }}
           path: sdk/ruby/pkg/*.gem
 
-  ruby-platform-smoke:
-    name: Smoke Ruby platform gem / ${{ matrix.platform }} / Ruby ${{ matrix.ruby }}
-    needs: [changes, ruby-platform-gem]
-    if: needs.changes.outputs.ruby_platform == 'true'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-    defaults:
-      run:
-        shell: bash
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [x86_64-linux-gnu, aarch64-linux-gnu, arm64-darwin, x64-mingw-ucrt]
-        ruby: ["3.3", "3.4", "4.0"]
-        include:
-          - platform: x86_64-linux-gnu
-            runner: ubuntu-22.04
-          - platform: aarch64-linux-gnu
-            runner: ubuntu-22.04-arm
-          - platform: arm64-darwin
-            runner: macos-15
-          - platform: x64-mingw-ucrt
-            runner: windows-latest
-    steps:
+      - name: Smoke test platform gem (Ruby 4.0)
+        run: |
+          gem install --local sdk/ruby/pkg/microsandbox-*.gem --no-document
+          # shellcheck disable=SC2016
+          ruby -e 'require "microsandbox"
+            loaded = $LOADED_FEATURES.grep(%r{microsandbox/\d+\.\d+/microsandbox\.(so|bundle)$})
+            abort "precompiled ABI binary not used: #{$LOADED_FEATURES.grep(/microsandbox/).inspect}" if loaded.empty?
+            abort "native/ruby version mismatch" unless Microsandbox.version == Microsandbox::VERSION'
+
       - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
         with:
-          ruby-version: ${{ matrix.ruby }}
+          ruby-version: "3.4"
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ruby-sdk-${{ matrix.platform }}
-
-      - name: Install the platform gem
-        run: gem install --local ./microsandbox-*.gem --no-document
-
-      - name: Assert the precompiled binary is what loads
+      - name: Smoke test platform gem (Ruby 3.4)
         run: |
+          gem install --local sdk/ruby/pkg/microsandbox-*.gem --no-document
+          # shellcheck disable=SC2016
+          ruby -e 'require "microsandbox"
+            loaded = $LOADED_FEATURES.grep(%r{microsandbox/\d+\.\d+/microsandbox\.(so|bundle)$})
+            abort "precompiled ABI binary not used: #{$LOADED_FEATURES.grep(/microsandbox/).inspect}" if loaded.empty?
+            abort "native/ruby version mismatch" unless Microsandbox.version == Microsandbox::VERSION'
+
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
+        with:
+          ruby-version: "3.3"
+
+      - name: Smoke test platform gem (Ruby 3.3)
+        run: |
+          gem install --local sdk/ruby/pkg/microsandbox-*.gem --no-document
           # shellcheck disable=SC2016
           ruby -e 'require "microsandbox"
             loaded = $LOADED_FEATURES.grep(%r{microsandbox/\d+\.\d+/microsandbox\.(so|bundle)$})
@@ -1582,7 +1645,7 @@ jobs:
 
   ruby-platform-smoke-clean:
     name: Smoke Ruby platform gem / x86_64-linux-gnu / clean container
-    needs: [changes, ruby-platform-gem]
+    needs: [changes, ruby-platform]
     if: needs.changes.outputs.ruby_platform == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1631,7 +1694,8 @@ jobs:
         run: |
           go build ./...
           go vet ./...
-          go test -count=1 .
+          go test -count=1 . ./internal/ffi
+          MSB_READINESS_NATIVE_LIBRARY="$MICROSANDBOX_FFI_PATH" go test -tags readiness_native -run '^TestConfiguredContextNative$' -count=1 -timeout 2m .
           go test -tags "smoke microsandbox_ffi_path" -count=1 -timeout 2m .
 
   # ---------------------------------------------------------------------------
@@ -2473,9 +2537,7 @@ jobs:
       - ruby-sdk
       - ruby-source-gem
       - ruby-standalone-pin
-      - ruby-platform-extension
-      - ruby-platform-gem
-      - ruby-platform-smoke
+      - ruby-platform
       - ruby-platform-smoke-clean
       - go-quality
       - previous-release-upgrade-smoke
