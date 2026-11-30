@@ -248,8 +248,6 @@ pub struct RuntimeStateFiles {
 /// directories, global metrics names and sibling roots cannot reach the engine through this
 /// type. Resource paths inside VmConfig still require capability projection before jailed use.
 struct VmBuildConfig<'a> {
-    #[cfg(windows)]
-    supervised: bool,
     vm: &'a mut VmConfig,
     #[cfg(target_os = "linux")]
     prepared_restore_memory: Option<crate::checkpoint::PreparedRestoreMemory>,
@@ -555,8 +553,6 @@ impl Config {
     #[cfg(test)]
     fn vm_build_config(&mut self) -> VmBuildConfig<'_> {
         VmBuildConfig {
-            #[cfg(windows)]
-            supervised: self.runtime_supervision.is_some(),
             vm: &mut self.vm,
             #[cfg(target_os = "linux")]
             prepared_restore_memory: None,
@@ -581,8 +577,6 @@ impl Config {
 impl ExecutionConfig {
     fn vm_build_config(&mut self) -> VmBuildConfig<'_> {
         VmBuildConfig {
-            #[cfg(windows)]
-            supervised: self.runtime_supervision.is_some(),
             vm: &mut self.vm,
             #[cfg(target_os = "linux")]
             prepared_restore_memory: self.prepared_restore_memory.take(),
@@ -839,6 +833,9 @@ fn run_engine(
     failure_channel: &super::progress::StartupFailureChannel,
 ) -> RuntimeResult<std::convert::Infallible> {
     let prepared_bootstrap = !host.is_direct();
+    #[cfg(target_os = "linux")]
+    let jailed =
+        matches!(&host, RunBootstrap::Prepared(resources) if resources.jail_identity.is_some());
     #[cfg(target_os = "linux")]
     if prepared_bootstrap
         && config
@@ -1211,6 +1208,8 @@ fn run_engine(
         VmBuildRuntime {
             tokio_handle: tokio_rt.handle().clone(),
             startup_progress: startup_progress.clone(),
+            #[cfg(target_os = "linux")]
+            jailed,
         },
         host_placement,
         writeback_limit.as_ref(),
@@ -1994,6 +1993,8 @@ fn agent_primary_queue_size(has_dedicated_bulk_port: bool) -> u16 {
 struct VmBuildRuntime {
     tokio_handle: tokio::runtime::Handle,
     startup_progress: crate::startup_progress::StartupProgressCallback,
+    #[cfg(target_os = "linux")]
+    jailed: bool,
 }
 
 /// Build the VM from resource configuration and resolved placement, never an allocator handle.
@@ -2019,6 +2020,8 @@ fn build_vm(
     let VmBuildRuntime {
         tokio_handle,
         startup_progress,
+        #[cfg(target_os = "linux")]
+        jailed,
     } = runtime;
     let AgentConsoleBackends {
         control: console_backend,
@@ -4663,6 +4666,8 @@ mod tests {
             super::VmBuildRuntime {
                 tokio_handle: tokio_rt.handle().clone(),
                 startup_progress: Arc::new(|_| {}),
+                #[cfg(target_os = "linux")]
+                jailed: false,
             },
             crate::cpu::PreparedCpuPlacement::default(),
             None,
@@ -4730,6 +4735,8 @@ mod tests {
             super::VmBuildRuntime {
                 tokio_handle: tokio_rt.handle().clone(),
                 startup_progress: Arc::new(|_| {}),
+                #[cfg(target_os = "linux")]
+                jailed: false,
             },
             crate::cpu::PreparedCpuPlacement::default(),
             None,

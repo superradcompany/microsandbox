@@ -140,6 +140,7 @@ pub struct MachineArgs {
 }
 
 /// Host authority and prepared capabilities are disjoint, not optional catalog fields.
+#[allow(clippy::large_enum_variant)]
 enum LaunchOwnership {
     Direct {
         host: Box<HostLaunch>,

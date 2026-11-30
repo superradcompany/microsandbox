@@ -143,6 +143,9 @@ fn vmm_rules(scoped_unix: bool) -> Vec<SyscallRule> {
         libc::SYS_mprotect,
         libc::SYS_mremap,
         libc::SYS_madvise,
+        // Upstream msb_krun_vmm samples live host-resident guest memory with mincore(2).
+        // Remove once upstream libkrun exposes a /proc/self/pagemap residency sampler.
+        libc::SYS_mincore,
         libc::SYS_msync,
         libc::SYS_brk,
         libc::SYS_mlock,

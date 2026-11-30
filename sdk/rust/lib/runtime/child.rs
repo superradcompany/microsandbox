@@ -20,7 +20,7 @@ pub(crate) enum RuntimeChild {
         readiness: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
         // The exact cgroup and staging pins outlive every pending child wait. Once committed,
         // durable host reconciliation owns removal; dropping an SDK handle does not remove them.
-        _resources: super::jail::JailResources,
+        _resources: Box<super::jail::JailResources>,
     },
 }
 
@@ -51,7 +51,7 @@ impl RuntimeChild {
                 .map_err(io::Error::from)?,
             expected,
             readiness,
-            _resources: resources,
+            _resources: Box::new(resources),
         })
     }
 

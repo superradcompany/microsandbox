@@ -158,7 +158,7 @@ impl PreparedLaunch {
                     .runtime_supervision
                     .expect("checked identity")
                     .runtime_boot_id
-                || producer.length != super::log_spool::SPOOL_BYTES as u64
+                || producer.length != super::log_spool::SPOOL_BYTES
             {
                 return Err("jailed log producer does not belong to the admitted boot".into());
             }

@@ -102,7 +102,14 @@ pub fn activate_bound_unix_stream_listener(socket: BorrowedFd<'_>) -> std::io::R
 /// The host must separately authorize the exact descriptor and own endpoint publication.
 #[cfg(unix)]
 pub fn validate_unix_stream_listener(listener: BorrowedFd<'_>) -> std::io::Result<()> {
-    for (option, expected) in [(libc::SO_TYPE, libc::SOCK_STREAM), (libc::SO_ACCEPTCONN, 1)] {
+    #[cfg(target_os = "linux")]
+    let options: &[(libc::c_int, libc::c_int)] =
+        &[(libc::SO_TYPE, libc::SOCK_STREAM), (libc::SO_ACCEPTCONN, 1)];
+    // Darwin returns ENOPROTOOPT for SO_ACCEPTCONN on AF_UNIX sockets; check socket type here
+    // and confirm the descriptor is a bound, unconnected AF_UNIX socket below.
+    #[cfg(not(target_os = "linux"))]
+    let options: &[(libc::c_int, libc::c_int)] = &[(libc::SO_TYPE, libc::SOCK_STREAM)];
+    for &(option, expected) in options {
         let mut value: libc::c_int = 0;
         let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
         // SAFETY: the borrowed descriptor stays live and the integer output buffer is exact.
@@ -119,6 +126,24 @@ pub fn validate_unix_stream_listener(listener: BorrowedFd<'_>) -> std::io::Resul
             return Err(std::io::Error::last_os_error());
         }
         if value != expected || length as usize != std::mem::size_of_val(&value) {
+            return Err(std::io::Error::other(
+                "capability is not a listening stream socket",
+            ));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Reject connected stream sockets (e.g. socketpair) when SO_ACCEPTCONN is unavailable.
+        let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut peer_len = std::mem::size_of_val(&peer) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getpeername(
+                listener.as_raw_fd(),
+                (&mut peer as *mut libc::sockaddr_storage).cast(),
+                &mut peer_len,
+            )
+        };
+        if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOTCONN) {
             return Err(std::io::Error::other(
                 "capability is not a listening stream socket",
             ));
@@ -200,7 +225,15 @@ pub fn validate_prepared_runtime_state_files(
     validate_state_objects(files, true)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+/// Admit fresh private Windows state handles prepared by the host launcher.
+pub fn validate_prepared_runtime_state_files(
+    files: [&File; 3],
+) -> Result<(), RuntimeStateCapabilityError> {
+    validate_runtime_state_files(files)
+}
+
+#[cfg(not(any(unix, windows)))]
 /// This capability bootstrap is unavailable without exact handle inspection.
 pub fn validate_prepared_runtime_state_files(
     _files: [&File; 3],

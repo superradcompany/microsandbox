@@ -11,7 +11,7 @@ use std::path::Path;
 /// Pins the departing runtime, not a shared disk which another sandbox may acquire next.
 pub(super) enum RuntimeExit {
     Legacy(OwnedFd),
-    Supervised(microsandbox_runtime::supervised_host::HostRunExit),
+    Supervised(Box<microsandbox_runtime::supervised_host::HostRunExit>),
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -39,20 +39,9 @@ impl RuntimeExit {
         .await
         .map_err(|error| std::io::Error::other(error.to_string()))?
         {
-            return Ok(Some(Self::Supervised(owner)));
+            return Ok(Some(Self::Supervised(Box::new(owner))));
         }
-        Self::capture(pid, lifecycle)
-    }
-
-    /// Return true when exact host authority handled force-stop, including an already-dead run.
-    pub(super) fn kill_supervised(&self) -> std::io::Result<bool> {
-        match self {
-            Self::Supervised(owner) => {
-                owner.kill()?;
-                Ok(true)
-            }
-            Self::Legacy(_) => Ok(false),
-        }
+        Self::capture_for_run(pid, lifecycle, run_id)
     }
 
     /// The caller holds the sandbox transition guard across selection and dispatch.

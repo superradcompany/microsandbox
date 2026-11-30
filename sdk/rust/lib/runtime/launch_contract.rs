@@ -1028,7 +1028,7 @@ pub(crate) async fn require_runtime_supervision(path: &Path) -> MicrosandboxResu
         path,
         |capabilities| {
             capabilities.runtime_supervision
-                && capabilities.supervised_logs
+                && (!cfg!(unix) || capabilities.supervised_logs)
                 && (!cfg!(target_os = "linux")
                     || (capabilities.sealed_log_recovery
                         && capabilities.bounded_runtime_state

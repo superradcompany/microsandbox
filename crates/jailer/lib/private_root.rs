@@ -337,10 +337,11 @@ impl PrivateRootPlan {
                     return Err(io::Error::last_os_error());
                 }
                 let stat = unsafe { stat.assume_init() };
-                if stat.f_type as u64 != libc::TMPFS_MAGIC as u64
-                    || (stat.f_blocks as u64).checked_mul(stat.f_bsize as u64)
-                        != Some(limits.temporary_bytes)
-                {
+                #[allow(clippy::unnecessary_cast)]
+                let matches_tmpfs = stat.f_type as u64 == libc::TMPFS_MAGIC as u64
+                    && (stat.f_blocks as u64).checked_mul(stat.f_bsize as u64)
+                        == Some(limits.temporary_bytes);
+                if !matches_tmpfs {
                     return Err(io::Error::other(
                         "runtime scratch mount does not match its admitted size",
                     ));

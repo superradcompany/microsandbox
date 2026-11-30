@@ -139,6 +139,7 @@ impl Compiler {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
         file: File,

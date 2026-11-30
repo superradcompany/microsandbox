@@ -88,9 +88,10 @@ fn confined_file_open_uses_known_abi_and_init_needs_no_memfd_authority() {
                 expected
             );
         }
+        // Upstream msb_krun_vmm samples host-resident guest memory with mincore(2).
         assert_eq!(
             evaluate(&policy, arch, libc::SYS_mincore as u32, [0; 6]),
-            KILL
+            ALLOW
         );
     }
 }

@@ -512,8 +512,9 @@ mod tests {
 
     use crate::control::{ControlResponse, RuntimeControlState};
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn prepared_files(files: RuntimeStateFiles) -> RuntimeStateFiles {
+        #[cfg(unix)]
         crate::runtime_capability::prepare_runtime_state_files([
             &files.journal,
             &files.projection_a,
@@ -679,10 +680,7 @@ mod tests {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            let file = options.open(directory.path().join(name)).unwrap();
-            #[cfg(windows)]
-            microsandbox_utils::private_file::harden(&file, false).unwrap();
-            file
+            options.open(directory.path().join(name)).unwrap()
         };
         let journal = private_file("runtime.journal");
         // The host reader is outside the runtime authority represented by
@@ -785,10 +783,7 @@ mod tests {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            let file = options.open(directory.path().join(name)).unwrap();
-            #[cfg(windows)]
-            microsandbox_utils::private_file::harden(&file, false).unwrap();
-            file
+            options.open(directory.path().join(name)).unwrap()
         };
         let files = RuntimeStateFiles {
             journal: open("runtime.journal"),

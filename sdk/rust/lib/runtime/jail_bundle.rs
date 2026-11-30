@@ -106,7 +106,7 @@ impl Store {
         })
     }
 
-    fn from_path(&self, source: &Path, target: &Path) -> io::Result<BundleFile> {
+    fn publish_path(&self, source: &Path, target: &Path) -> io::Result<BundleFile> {
         let source = source.canonicalize()?;
         let input = File::options()
             .read(true)
@@ -119,7 +119,7 @@ impl Store {
         })
     }
 
-    fn from_bytes(&self, bytes: &[u8], target: &Path) -> io::Result<BundleFile> {
+    fn publish_bytes(&self, bytes: &[u8], target: &Path) -> io::Result<BundleFile> {
         if bytes.is_empty() || bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(invalid("invalid bundle payload size"));
         }
@@ -259,7 +259,7 @@ pub(super) fn prepare_bundle(
         return Err(invalid("static helper exceeds its admitted byte bound"));
     }
     let mut budget = helper_size;
-    let helper = store.from_path(stage1, Path::new("/bundle/msb-jailer"))?;
+    let helper = store.publish_path(stage1, Path::new("/bundle/msb-jailer"))?;
     microsandbox_jailer::verify_static_stage1(&helper.file, helper.digest)?;
     let identity = probe_identity(&helper.file, &["--bundle-identity"])?;
     let mut expected = JailerBundleIdentity::current()?;
@@ -297,7 +297,7 @@ pub(super) fn prepare_bundle(
             return Err(invalid("runtime bundle has too many members"));
         }
         admit_bytes(&mut budget, fs::metadata(&source)?.len())?;
-        let member = store.from_path(&source, &target)?;
+        let member = store.publish_path(&source, &target)?;
         if target == Path::new("/bundle/msb")
             && probe_identity(&member.file, &["machine", "--jail-runtime-identity"])? != expected
         {
@@ -334,7 +334,7 @@ pub(super) fn prepare_bundle(
         };
         if !members.contains_key(&target) {
             admit_bytes(&mut budget, fs::metadata(&source)?.len())?;
-            let member = store.from_path(&source, &target)?;
+            let member = store.publish_path(&source, &target)?;
             let elf = parse_elf(&member.file)?;
             for needed in elf.needed {
                 let (_, dependency) = resolve_library(
@@ -353,7 +353,7 @@ pub(super) fn prepare_bundle(
         }
     }
     admit_bytes(&mut budget, agentd.len() as u64)?;
-    let agent = store.from_bytes(agentd, Path::new("/bundle/agentd"))?;
+    let agent = store.publish_bytes(agentd, Path::new("/bundle/agentd"))?;
     // Agentd executes inside the guest, so its host ELF dependencies must not be imported.
     parse_elf(&agent.file)?;
     members.insert(agent.target.clone(), agent);
@@ -511,10 +511,8 @@ fn parse_elf(file: &File) -> io::Result<Elf> {
             let path = PathBuf::from(value);
             require_bundle_alias(&path)?;
             elf.interpreter = Some(path);
-        } else if segment.kind == 2 {
-            if dynamic.replace(segment).is_some() {
-                return Err(invalid("duplicate ELF dynamic table"));
-            }
+        } else if segment.kind == 2 && dynamic.replace(segment).is_some() {
+            return Err(invalid("duplicate ELF dynamic table"));
         }
     }
     let Some(dynamic) = dynamic else {
@@ -819,6 +817,7 @@ mod tests {
     #[test]
     fn mutable_cached_object_never_becomes_a_verity_fallback() {
         let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let store = Store::open(root.path()).unwrap();
         let bytes = b"fake immutable bytes";
         let digest: [u8; 32] = Sha256::digest(bytes).into();

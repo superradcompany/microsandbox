@@ -30,7 +30,7 @@ pub(super) enum RunBootstrap {
 pub(super) enum RunServices {
     Direct(Box<HostRun>),
     #[cfg(target_os = "linux")]
-    Prepared(PreparedRun),
+    Prepared(Box<PreparedRun>),
 }
 
 pub(super) enum EndpointPublication {
@@ -106,7 +106,7 @@ impl RunServices {
             RunBootstrap::Prepared(resources) => {
                 let (run, relay) =
                     PreparedRun::prepare(*resources, execution, shared, bulk_shared)?;
-                Ok((Self::Prepared(run), relay))
+                Ok((Self::Prepared(Box::new(run)), relay))
             }
         }
     }

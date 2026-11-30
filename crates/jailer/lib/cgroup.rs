@@ -34,6 +34,8 @@ pub struct CgroupLimits {
     pub tasks: u32,
 }
 
+type DiskLimitRule = ((u32, u32), [Option<u64>; 4]);
+
 /// Host-only authority to one already-created, verified per-run cgroup.
 ///
 /// Drop closes the handle; it must not kill a VM merely because its coordinator disappeared.
@@ -41,7 +43,7 @@ pub struct CgroupLimits {
 pub struct RunCgroup {
     directory: OwnedFd,
     cpu: crate::JailCpuBudget,
-    disk: Option<((u32, u32), [Option<u64>; 4])>,
+    disk: Option<DiskLimitRule>,
 }
 
 //--------------------------------------------------------------------------------------------------

@@ -165,7 +165,7 @@ impl RecoveryIdentity {
             boot: self.boot,
             device: self.device,
             inode: self.inode,
-            length: log_spool::SPOOL_BYTES as u64,
+            length: log_spool::SPOOL_BYTES,
         }
     }
 }
@@ -178,7 +178,7 @@ impl LogRingIdentity {
             || self.boot == [0; 16]
             || self.device != metadata.dev()
             || self.inode != metadata.ino()
-            || self.length != log_spool::SPOOL_BYTES as u64
+            || self.length != log_spool::SPOOL_BYTES
             || metadata.len() != self.length
         {
             return Err(invalid());
