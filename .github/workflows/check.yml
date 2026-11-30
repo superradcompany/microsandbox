@@ -833,6 +833,48 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/smoke/cli/runtime-discovery.py --msb build/msb.exe --libkrunfw build/libkrunfw.dll
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.component == 'CLI'
+        with:
+          node-version: 22
+
+      - name: Build and test the Windows npm candidate
+        if: matrix.component == 'CLI'
+        shell: pwsh
+        working-directory: sdk/node-ts
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $ErrorActionPreference = "Stop"
+          . "$env:GITHUB_WORKSPACE/vendor/libkrunfw/scripts/msvc-env.ps1"
+          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
+          node scripts/prune-platform-optional-deps.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm ci --ignore-scripts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build:native:ci -- --target ${{ matrix.rust_target }}
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build:ts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $addon = (Get-ChildItem native/microsandbox.*.node).FullName
+          $imports = dumpbin.exe /nologo /dependents $addon
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($imports -match '^\s*(?:VCRUNTIME|MSVCP|CONCRT)[\w.]*\.dll\s*$') {
+            throw "The Windows addon imports the redistributable MSVC runtime"
+          }
+          node scripts/test-full-distribution.mjs "$env:RUNNER_TEMP/npm-candidate"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item scripts/pack-full-distribution.mjs,scripts/test-full-distribution.mjs "$env:RUNNER_TEMP/npm-candidate"
+
+      - name: Upload tested Windows npm tarballs
+        if: matrix.component == 'CLI' && matrix.target == 'windows-x86_64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-npm-candidate-x86_64
+          path: ${{ runner.temp }}/npm-candidate/
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Build Windows WHP test bundle
         if: matrix.component == 'CLI' && matrix.target == 'windows-x86_64'
         shell: pwsh
@@ -920,6 +962,19 @@ jobs:
         with:
           name: windows-whp-tests-x86_64
           path: whp
+      - name: Download the same-build npm candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-npm-candidate-x86_64
+          path: npm-candidate
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install and exercise the SDK on a fresh Windows image
+        shell: pwsh
+        run: node npm-candidate/test-full-distribution.mjs --install-only npm-candidate --boot
+
       - name: Verify nested virtualization and run Windows tests
         shell: pwsh
         run: ./whp/run-windows-whp-tests.ps1 -ArtifactDirectory "$env:GITHUB_WORKSPACE/whp" -Revision $env:GITHUB_SHA
@@ -1070,6 +1125,9 @@ jobs:
           node scripts/prune-platform-optional-deps.mjs
           npm ci --ignore-scripts
           npm run build:ci
+
+      - name: Test a clean install of the candidate npm tarball
+        run: node sdk/node-ts/scripts/test-full-distribution.mjs
 
       - name: Build and test MCP server
         working-directory: mcp
