@@ -7,6 +7,7 @@ members = [
     "crates/db",
     "crates/filesystem",
     "crates/image",
+    "crates/jailer",
     "crates/metrics",
     "crates/metrics-collector",
     "packages/agent-client/rust",
@@ -96,6 +97,7 @@ microsandbox-migration = { version = "=0.8.4", path = "crates/migration" }
 microsandbox-network = { version = "=0.8.4", path = "crates/network", default-features = false }
 microsandbox-protocol = { version = "=0.8.4", path = "crates/protocol" }
 microsandbox-runtime = { version = "=0.8.4", path = "crates/runtime", default-features = false }
+microsandbox-jailer = { version = "=0.8.4", path = "crates/jailer" }
 microsandbox-supervisor = { version = "=0.8.4", path = "crates/supervisor", default-features = false }
 microsandbox-utils = { version = "=0.8.4", path = "crates/utils" }
 microsandbox-vsock = { version = "=0.8.4", path = "crates/vsock" }

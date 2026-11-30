@@ -3727,9 +3727,9 @@ dependencies = [
 
 [[package]]
 name = "kvm-bindings"
-version = "0.14.2"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3819cba3d5b448587dbed4b186fb61b0a8d02c5eb88846c9463aa514afe61a8"
+checksum = "4b3c06ff73c7ce03e780887ec2389d62d2a2a9ddf471ab05c2ff69207cd3f3b4"
 dependencies = [
  "serde",
  "vmm-sys-util",
@@ -3738,9 +3738,9 @@ dependencies = [
 
 [[package]]
 name = "kvm-ioctls"
-version = "0.25.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7a59b7ac62625a405112180b56a99acb4498e1d18f5a7c0cd0916c79a076b0a"
+checksum = "333f77a20344a448f3f70664918135fddeb804e938f28a99d685bd92926e0b19"
 dependencies = [
  "bitflags 2.13.2",
  "kvm-bindings",
@@ -4082,6 +4082,7 @@ dependencies = [
  "microsandbox-db",
  "microsandbox-filesystem",
  "microsandbox-image",
+ "microsandbox-jailer",
  "microsandbox-metrics",
  "microsandbox-migration",
  "microsandbox-network",
@@ -4184,6 +4185,7 @@ dependencies = [
  "microsandbox-db",
  "microsandbox-filesystem",
  "microsandbox-image",
+ "microsandbox-jailer",
  "microsandbox-migration",
  "microsandbox-network",
  "microsandbox-protocol",
@@ -4323,6 +4325,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "microsandbox-jailer"
+version = "0.8.3"
+dependencies = [
+ "ciborium-ll",
+ "kvm-bindings",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "microsandbox-metrics"
 version = "0.8.4"
 dependencies = [
@@ -4406,11 +4422,13 @@ dependencies = [
  "rustls-pki-types",
  "rustls-platform-verifier",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.1",
  "socket2",
  "system-configuration",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -4498,17 +4516,21 @@ dependencies = [
  "cap-primitives",
  "chacha20poly1305",
  "chrono",
+ "ciborium",
  "ciborium-ll",
  "clap",
  "crossbeam-queue",
  "dirs",
  "hex",
+ "hmac 0.13.0",
  "libc",
+ "memmap2",
  "microsandbox-agent-client",
  "microsandbox-control-client",
  "microsandbox-db",
  "microsandbox-filesystem",
  "microsandbox-image",
+ "microsandbox-jailer",
  "microsandbox-metrics",
  "microsandbox-migration",
  "microsandbox-network",
@@ -4556,6 +4578,7 @@ dependencies = [
  "rand 0.10.4",
  "sea-orm",
  "serde",
+ "serde_json",
  "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",

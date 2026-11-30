@@ -52,6 +52,10 @@ use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+#[cfg(target_os = "linux")]
+#[path = "isolated.rs"]
+mod isolated;
+
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
@@ -204,6 +208,10 @@ pub struct GuestMemoryValidity {
 }
 
 struct RegistryInner {
+    // A runtime retains its one-run descriptor for authenticated supervisor reconnection.
+    // Named/global registries never expose a descriptor through this capability API.
+    #[cfg(target_os = "linux")]
+    capability: Option<File>,
     // Kept alive so a future explicit `unlink` API has the resolved name.
     // Currently only used for the open path; suppress the dead-code warning.
     #[allow(dead_code)]
@@ -465,6 +473,7 @@ impl MetricsRegistry {
                 name: cname,
                 mapping,
                 capacity: 1,
+                capability: None,
             }),
         })
     }
@@ -543,6 +552,8 @@ impl MetricsRegistry {
                     name: CString::new("file-snapshot").unwrap(),
                     mapping,
                     capacity: 1,
+                    #[cfg(target_os = "linux")]
+                    capability: None,
                 }),
             });
         }
@@ -656,6 +667,52 @@ impl MetricsRegistry {
                 ))
             })?;
 
+        Ok(MetricsSlotWriter {
+            registry: self.clone(),
+            slot: spec.slot,
+            generation: spec.generation,
+        })
+    }
+
+    /// Activate or resume the host's aggregation writer after exclusive supervisor replacement.
+    /// The caller must exclude the former writer. Active identity must match exactly; stale or
+    /// reused slots are never revived. All later writes retain the original generation fence.
+    pub fn resume_writer(&self, spec: ActivateSlot) -> MetricsResult<MetricsSlotWriter> {
+        let slot = self.try_slot(spec.slot)?;
+        let state = slot.state.load(Ordering::Acquire);
+        if slot.generation.load(Ordering::Acquire) != spec.generation
+            || !matches!(state, SLOT_RESERVED | SLOT_ACTIVE)
+            || (state == SLOT_ACTIVE
+                && (slot.run_id.load(Ordering::Acquire) != spec.run_id
+                    || slot.pid.load(Ordering::Acquire) != spec.pid))
+        {
+            return Err(MetricsError::Custom(
+                "metrics aggregation identity changed".into(),
+            ));
+        }
+        let sequence = slot.seq.load(Ordering::Acquire);
+        if sequence & 1 != 0 {
+            // The singleton's old publisher is already excluded by the caller. A killed
+            // publisher can leave odd parity even while its VM remains alive. Discard its
+            // partial sample before restoring parity; do not present torn data as a sample.
+            slot.sampled_at_unix_ms.store(0, Ordering::Relaxed);
+            slot.sample_flags.store(0, Ordering::Relaxed);
+            slot.seq
+                .compare_exchange(
+                    sequence,
+                    sequence.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .map_err(|_| {
+                    MetricsError::Custom(
+                        "aggregation publication changed during exclusive recovery".into(),
+                    )
+                })?;
+        }
+        if state == SLOT_RESERVED {
+            return self.activate_writer(spec);
+        }
         Ok(MetricsSlotWriter {
             registry: self.clone(),
             slot: spec.slot,
@@ -1432,6 +1489,8 @@ fn try_open_existing(
     validate_header(header_ref, Some(expected_capacity))?;
 
     let inner = RegistryInner {
+        #[cfg(target_os = "linux")]
+        capability: None,
         name: name.to_owned(),
         mapping,
         capacity: header_ref.capacity,
@@ -1472,10 +1531,20 @@ fn create_and_init(
 ) -> MetricsResult<MetricsRegistry> {
     let mapping = create_region(name, map_len)?;
 
+    initialize_region(name, mapping, capacity)
+}
+
+/// Initialize newly allocated, exclusively owned zero-filled storage. Never call on a mapping
+/// already handed to another process; ordinary named registries and isolated grants share the ABI.
+fn initialize_region(
+    name: &std::ffi::CStr,
+    mapping: MappedRegion,
+    capacity: u32,
+) -> MetricsResult<MetricsRegistry> {
     // Initialize header and slots while the state is still UNINIT/INITIALIZING.
     let header = unsafe { &mut *(mapping.ptr.as_ptr() as *mut Header) };
     // SAFETY: just-truncated memory is zero-filled. We're the exclusive
-    // initializer thanks to O_EXCL.
+    // initializer: O_EXCL for named objects, or an unpublished fresh memfd for isolated storage.
     header
         .state
         .store(HEADER_STATE_INITIALIZING, Ordering::Release);
@@ -1491,6 +1560,8 @@ fn create_and_init(
     header.state.store(HEADER_STATE_READY, Ordering::Release);
 
     let inner = RegistryInner {
+        #[cfg(target_os = "linux")]
+        capability: None,
         name: name.to_owned(),
         mapping,
         capacity,
@@ -2600,6 +2671,54 @@ mod tests {
             "accepted a torn sample: {inconsistent:?}"
         );
         assert!(accepted > 0, "no complete samples were observed");
+    }
+
+    #[test]
+    fn resumed_aggregation_never_relabels_another_active_owner() {
+        let name = unique_name("resume");
+        let registry = MetricsRegistry::open_or_create(&name, 1).unwrap();
+        let slot = registry
+            .reserve(ReserveSlot {
+                sandbox_id: 7,
+                name: "owned",
+                memory_limit_bytes: 1024,
+            })
+            .unwrap();
+        let spec = ActivateSlot {
+            slot: slot.slot,
+            generation: slot.generation,
+            run_id: 11,
+            pid: alive_pid(),
+            started_at: Utc::now(),
+        };
+        let original = registry.resume_writer(spec.clone()).unwrap();
+        assert!(
+            registry
+                .resume_writer(ActivateSlot {
+                    run_id: 12,
+                    ..spec.clone()
+                })
+                .is_err()
+        );
+        assert_eq!(registry.slot(slot.slot).run_id.load(Ordering::Acquire), 11);
+        assert!(registry.resume_writer(spec.clone()).is_ok());
+        registry.slot(slot.slot).seq.store(7, Ordering::Release);
+        registry
+            .slot(slot.slot)
+            .sampled_at_unix_ms
+            .store(123, Ordering::Release);
+        assert!(registry.resume_writer(spec.clone()).is_ok());
+        assert_eq!(registry.slot(slot.slot).seq.load(Ordering::Acquire), 8);
+        assert_eq!(
+            registry
+                .slot(slot.slot)
+                .sampled_at_unix_ms
+                .load(Ordering::Acquire),
+            0
+        );
+        original.release(ReleaseMode::Stale).unwrap();
+        assert!(registry.resume_writer(spec).is_err());
+        cleanup(&name);
     }
 
     #[test]

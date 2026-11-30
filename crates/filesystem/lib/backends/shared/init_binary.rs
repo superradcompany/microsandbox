@@ -78,6 +78,10 @@ pub(crate) fn init_entry(entry_timeout: Duration, attr_timeout: Duration) -> Ent
 ///
 /// This file is stored in `PassthroughFs` and used by `read_init` via `write_from`.
 pub(crate) fn create_init_file() -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    if let Some(init) = crate::agentd::jailed_init() {
+        return init.try_clone();
+    }
     create_init_file_with(agentd_bytes())
 }
 
@@ -85,6 +89,10 @@ pub(crate) fn create_init_file() -> io::Result<File> {
 /// (`inject_init = false`). Nothing reads it, so it does not require the Agentd
 /// payload to be available.
 pub(crate) fn create_empty_init_file() -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    if crate::agentd::jailed_init().is_some() {
+        return tempfile::tempfile_in("/tmp");
+    }
     create_init_file_with(&[])
 }
 

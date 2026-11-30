@@ -1,0 +1,39 @@
+name: Jailer admission
+
+on:
+  pull_request:
+    # Run for stacked PRs as well as main. No VMM, KVM, or privileged runner is needed.
+    paths:
+      - "crates/jailer/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/jailer-admission.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jailer-admission-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  admission:
+    name: Admission (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt -p microsandbox-jailer -- --check
+      - name: Lint admission code and tests
+        run: cargo clippy -p microsandbox-jailer --all-targets --locked -- -D warnings
+      - name: Exercise kernel descriptor and memfd admission
+        run: cargo test -p microsandbox-jailer --locked

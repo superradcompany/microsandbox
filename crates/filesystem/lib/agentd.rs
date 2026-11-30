@@ -14,6 +14,8 @@ use sha2::{Digest as _, Sha256};
 //--------------------------------------------------------------------------------------------------
 
 static AGENTD_PAYLOAD: OnceLock<AgentdPayload> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static JAILED_INIT: OnceLock<std::fs::File> = OnceLock::new();
 
 /// Build-time capability of the actual embedded agent. Runtime overrides cannot grant it.
 pub const EMBEDDED_STORAGE_READER: bool = cfg!(msb_embedded_storage_reader_v1);
@@ -83,7 +85,7 @@ impl AgentdPayload {
     }
 
     /// Load an explicit runtime override, or fall back to the compiled payload.
-    fn resolve_from(path: Option<PathBuf>) -> Result<Self, AgentdPayloadError> {
+    pub fn resolve_from(path: Option<PathBuf>) -> Result<Self, AgentdPayloadError> {
         if let Some(path) = path {
             let bytes = std::fs::read(&path).map_err(|source| AgentdPayloadError::Read {
                 path: path.clone(),
@@ -136,6 +138,48 @@ pub fn agentd_bytes() -> &'static [u8] {
     initialize_agentd_payload()
         .expect("agentd payload must be available before filesystem construction")
         .as_bytes()
+}
+
+/// Select the immutable init backing already mounted by stage one. Only the private jail
+/// entry calls this; direct and embedded callers retain their own existing init-file policy.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn pin_jailed_init() -> std::io::Result<()> {
+    use std::{
+        io,
+        os::unix::fs::{FileExt, OpenOptionsExt},
+    };
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open("/bundle/agentd")?;
+    let selected = agentd_bytes();
+    if file.metadata()?.len() != selected.len() as u64 {
+        return Err(io::Error::other(
+            "jailed init size differs from selected guest reader",
+        ));
+    }
+    // In particular, protected restores must not swap the required embedded reader for an
+    // override of the same length. Compare through the retained inode, without another copy.
+    let mut scratch = [0u8; 8192];
+    let mut offset = 0;
+    for part in selected.chunks(scratch.len()) {
+        file.read_exact_at(&mut scratch[..part.len()], offset)?;
+        if &scratch[..part.len()] != part {
+            return Err(io::Error::other(
+                "jailed init differs from selected guest reader",
+            ));
+        }
+        offset += part.len() as u64;
+    }
+    JAILED_INIT
+        .set(file)
+        .map_err(|_| io::Error::other("jailed init already pinned"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn jailed_init() -> Option<&'static std::fs::File> {
+    JAILED_INIT.get()
 }
 
 /// Return the embedded Agentd payload, when this build contains one.
