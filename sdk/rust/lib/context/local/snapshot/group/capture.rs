@@ -249,9 +249,15 @@ fn retire_empty(directory: &Path, token: &str) -> MicrosandboxResult<()> {
         .parent()
         .ok_or_else(|| super::integrity("capture group has no parent".into()))?;
     let retired = parent.join(format!(".capture-aborted-{:032x}", rand::random::<u128>()));
+    // Windows rejects renaming a directory while any handle to a file inside it is still open.
+    // Callers already hold the external `WriterLease`, and NTFS will still reject the rename if
+    // a concurrent reader reopens `.group.lock` before publication completes.
+    #[cfg(windows)]
+    drop(lock);
     fs::rename(directory, &retired)
         .map_err(|e| path_error("retire aborted snapshot group", directory, e))?;
     super::sync_directory(parent)?;
+    #[cfg(not(windows))]
     drop(lock);
     fs::remove_dir_all(&retired)
         .map_err(|e| path_error("remove retired snapshot group", &retired, e))?;
