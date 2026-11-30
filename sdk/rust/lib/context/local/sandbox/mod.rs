@@ -404,7 +404,42 @@ impl LocalContext {
             }
             true
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        let all_dead = {
+            let captured = pid
+                .map(crate::runtime::ownership::RuntimeProcess::capture)
+                .transpose()?
+                .flatten();
+            let signaled_pid = captured
+                .as_ref()
+                .filter(|process| process.alive().unwrap_or(false))
+                .map(|process| process.pid());
+            if let Some(pid) = signaled_pid {
+                if let Err(error) = Self::kill_pid(pid)
+                    && captured
+                        .as_ref()
+                        .is_some_and(|process| process.alive().unwrap_or(true))
+                {
+                    return Err(error);
+                }
+                let timeout = Duration::from_secs(5);
+                let start = std::time::Instant::now();
+                let poll_interval = Duration::from_millis(50);
+                while start.elapsed() < timeout {
+                    if captured
+                        .as_ref()
+                        .is_none_or(|process| !process.alive().unwrap_or(true))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(poll_interval).await;
+                }
+            }
+            captured
+                .as_ref()
+                .is_none_or(|process| !process.alive().unwrap_or(true))
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let all_dead = {
             let signaled_pid = pid.filter(|p| Self::pid_is_alive(*p));
             if let Some(pid) = signaled_pid {
@@ -456,6 +491,10 @@ impl LocalContext {
             {
                 tracing::warn!(sandbox = %name, error = %e, "failed to update sandbox status after kill");
             }
+            // Release sandbox transition ownership before scheduling memory reclamation
+            // so force-stop and `msb remove --force` reclaim orphaned branch RAM files.
+            drop(_transition);
+            self.schedule_stopped_storage_cleanup(name);
         }
 
         Ok(())

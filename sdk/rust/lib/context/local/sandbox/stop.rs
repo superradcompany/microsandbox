@@ -311,8 +311,15 @@ impl LocalContext {
             #[cfg(windows)]
             let process_released = !owner
                 .as_ref()
-                .filter(|owner| !owner.lifecycle_lock)
-                .and_then(|owner| owner.process.as_ref())
+                .and_then(|owner| {
+                    let process = owner.process.as_ref()?;
+                    // Modern runtimes hold the lifecycle lock, but `_exit()` closes the
+                    // Windows handle table incrementally: the lock handle can close before
+                    // branch RAM or disk handles are released. Still wait for the recorded
+                    // child process object to signal exit (never self in unit-test fixtures).
+                    (!owner.lifecycle_lock || process.pid() != std::process::id() as i32)
+                        .then_some(process)
+                })
                 .map(|process| process.alive())
                 .transpose()?
                 .unwrap_or(false);
@@ -321,8 +328,9 @@ impl LocalContext {
             if process_released
                 && let Some(_ownership) = try_acquire_lifecycle_guard(&run_dir, name)?
             {
-                // Both guards fence cooperative restart/removal. Legacy Windows additionally
-                // requires the retained process object to exit; its unused lock proves nothing.
+                // Both guards fence cooperative restart/removal. Windows additionally
+                // requires the retained process object to exit so kernel handle teardown
+                // finishes releasing branch memory and disk locks before stop returns.
                 let _disk_guards = if let Some(model) = model.as_ref() {
                     let config: crate::sandbox::SandboxConfig =
                         serde_json::from_str::<SandboxConfig>(&model.config)?;
@@ -1554,6 +1562,55 @@ mod tests {
         assert!(
             pending,
             "a terminal row and an unused lock cannot prove legacy process exit"
+        );
+        tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn modern_lifecycle_lock_release_still_waits_for_recorded_process_exit() {
+        use std::process::{Command, Stdio};
+        let (_home, backend, id, run_id) = fixture("modern-exit").await;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::ownership::tests::ownership_child",
+                "--ignored",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = crate::runtime::ownership::RuntimeProcess::capture(child.id() as i32)
+            .unwrap()
+            .unwrap();
+        let directory = backend.sandboxes_dir().join("modern-exit").join("runtime");
+        run::Entity::update_many()
+            .col_expr(
+                run::Column::Pid,
+                sea_orm::sea_query::Expr::value(child.id() as i32),
+            )
+            .filter(run::Column::Id.eq(run_id))
+            .exec(backend.db().await.unwrap().write())
+            .await
+            .unwrap();
+        let run = backend.latest_stop_run(id).await.unwrap().unwrap();
+        process.publish(&directory, &run, true).unwrap();
+        let owner = crate::runtime::ownership::recorded_owner(&directory, &run).unwrap();
+        let mut wait =
+            Box::pin(backend.wait_stop_complete("modern-exit", id, Some(run_id), false, owner));
+        let pending = tokio::time::timeout(Duration::from_millis(80), &mut wait)
+            .await
+            .is_err();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            pending,
+            "releasing the lifecycle lock before process exit must not complete Windows stop"
         );
         tokio::time::timeout(Duration::from_secs(2), wait)
             .await
