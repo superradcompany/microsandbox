@@ -66,6 +66,7 @@ impl SandboxConfig {
     /// The config a connected sandbox holds: the running copy, carrying the saved
     /// config's caller overrides so a rebuild from it keeps the caller's choices,
     /// or the saved config when no running copy is given.
+    #[cfg(feature = "local")]
     pub(crate) fn running_or_saved(active: Option<Self>, saved: Self) -> Self {
         match active {
             Some(mut active) => {
