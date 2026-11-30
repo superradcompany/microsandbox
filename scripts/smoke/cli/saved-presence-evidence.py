@@ -161,44 +161,127 @@ def main():
                 # launch admission is qualified separately from retained-source evidence.
                 old_env = dict(env, MSB_PATH=str(previous_writer))
                 old = history.Runner(previous_writer, old_env, args.output / "old-writer")
-                old.run("inspect", "inspect", "presence", "--format", "json")
-                old.run("modify", "modify", "presence", "--cpus", "2", "--format", "json")
-                # A new runtime owns this mutation even when the requester is old. It
-                # advances its journal and retains evidence only for unchanged fields.
-                changed = journal()
-                assert changed["confirmed"]["owner"] == first["confirmed"]["owner"]
-                assert changed["confirmed"]["generation"] > first["confirmed"]["generation"]
-                assert changed["confirmed"]["source"]["resources"]["cpus"] == 2
-                check_presence(changed["confirmed"]["source"])
-                active = json.loads(rows("SELECT active_config FROM sandbox WHERE name='presence'")[0][0])
-                # Legacy catalog writers can drop unknown evidence. Capture's existing
-                # exact-source guard then rejects this journal/catalog mismatch.
-                row["legacy_active_config_matches_journal"] = active == changed["confirmed"]["source"]
-                save_source("runtime-modified-source", changed["confirmed"]["source"])
-                save_source("old-modified-config", config())
-                assert "field_presence" not in config()
-                old.run("exec", "exec", "presence", "--", "cat", "/root/presence-marker")
-                old.run("stop", "stop", "presence")
-                old.run("start", "start", "presence")
-                # The released runtime cannot update private evidence. Its new run
-                # must not be confused with the previous runtime's retained source.
-                latest_run = rows("SELECT id FROM run ORDER BY id DESC LIMIT 1")[0][0]
-                assert journal()["confirmed"]["owner"]["run_id"] != latest_run
-                pids.update(pid for (pid,) in rows("SELECT pid FROM run") if pid)
-                old.run("exec-restarted", "exec", "presence", "--", "cat", "/root/presence-marker")
-                check_mount("mount-old-restarted", old)
-                old.run("stop2", "stop", "presence")
-                runner.run("start-after-old", "start", "presence")
-                # A current restart must not promote missing private evidence.
-                source = journal()["confirmed"]["source"]
-                assert source is not None
-                assert source.get("field_presence", {}).get("thp") is None
-                assert "dns" not in source.get("field_presence", {}).get("absent_network", [])
-                assert not source.get("field_presence", {}).get("default_mount_ownership")
-                if args.with_network_defaults:
-                    assert not source.get("field_presence", {}).get("nested_network")
-                save_source("new-after-old-source", source)
-                row["runtime_tracks_old_request_and_old_restart_loses_evidence"] = True
+                inspect_exit = old.run("inspect", "inspect", "presence", "--format", "json", required=False)
+                if inspect_exit == 0:
+                    old.run("modify", "modify", "presence", "--cpus", "2", "--format", "json")
+                    # A new runtime owns this mutation even when the requester is old. It
+                    # advances its journal and retains evidence only for unchanged fields.
+                    changed = journal()
+                    assert changed["confirmed"]["owner"] == first["confirmed"]["owner"]
+                    assert changed["confirmed"]["generation"] > first["confirmed"]["generation"]
+                    assert changed["confirmed"]["source"]["resources"]["cpus"] == 2
+                    check_presence(changed["confirmed"]["source"])
+                    active = json.loads(rows("SELECT active_config FROM sandbox WHERE name='presence'")[0][0])
+                    # Legacy catalog writers can drop unknown evidence. Capture's existing
+                    # exact-source guard then rejects this journal/catalog mismatch.
+                    row["legacy_active_config_matches_journal"] = active == changed["confirmed"]["source"]
+                    save_source("runtime-modified-source", changed["confirmed"]["source"])
+                    save_source("old-modified-config", config())
+                    assert "field_presence" not in config()
+                    old.run("exec", "exec", "presence", "--", "cat", "/root/presence-marker")
+                    old.run("stop", "stop", "presence")
+                    old.run("start", "start", "presence")
+                    # The released runtime cannot update private evidence. Its new run
+                    # must not be confused with the previous runtime's retained source.
+                    latest_run = rows("SELECT id FROM run ORDER BY id DESC LIMIT 1")[0][0]
+                    assert journal()["confirmed"]["owner"]["run_id"] != latest_run
+                    pids.update(pid for (pid,) in rows("SELECT pid FROM run") if pid)
+                    old.run("exec-restarted", "exec", "presence", "--", "cat", "/root/presence-marker")
+                    check_mount("mount-old-restarted", old)
+                    old.run("stop2", "stop", "presence")
+                    runner.run("start-after-old", "start", "presence")
+                    # A current restart must not promote missing private evidence.
+                    source = journal()["confirmed"]["source"]
+                    assert source is not None
+                    assert source.get("field_presence", {}).get("thp") is None
+                    assert "dns" not in source.get("field_presence", {}).get("absent_network", [])
+                    assert not source.get("field_presence", {}).get("default_mount_ownership")
+                    if args.with_network_defaults:
+                        assert not source.get("field_presence", {}).get("nested_network")
+                    save_source("new-after-old-source", source)
+                    row["runtime_tracks_old_request_and_old_restart_loses_evidence"] = True
+                else:
+                    # Newer schema migrations cause older CLIs to refuse opening the upgraded
+                    # catalog. Verify that downgrade refusal, check current runtime mutation,
+                    # and collect genuine old-writer + upgraded-catalog evidence from a
+                    # separate home created by the released CLI and upgraded in place.
+                    refusal = (old.output / "inspect.stderr").read_text()
+                    assert "newer or unrecognized database schema" in refusal, refusal
+                    row["old_writer_schema_refusal_verified"] = True
+                    runner.run("modify", "modify", "presence", "--cpus", "2", "--format", "json")
+                    changed = journal()
+                    assert changed["confirmed"]["owner"] == first["confirmed"]["owner"]
+                    assert changed["confirmed"]["generation"] > first["confirmed"]["generation"]
+                    assert changed["confirmed"]["source"]["resources"]["cpus"] == 2
+                    check_presence(changed["confirmed"]["source"])
+                    save_source("runtime-modified-source", changed["confirmed"]["source"])
+
+                    legacy_home = Path(tempfile.mkdtemp(prefix="presence-legacy-", dir=args.temp_root))
+                    legacy_old_env = history.environment(previous_writer, args.firmware, legacy_home, args.agent)
+                    legacy_new_env = history.environment(args.binary, args.firmware, legacy_home, args.agent)
+                    legacy_old = history.Runner(previous_writer, legacy_old_env, args.output / "old-writer-home")
+                    legacy_new = history.Runner(args.binary, legacy_new_env, args.output / "upgraded-from-old")
+                    legacy_pids = set()
+
+                    def legacy_rows(sql):
+                        with sqlite3.connect((legacy_home / "db/msb.db").as_uri() + "?mode=ro", uri=True) as db:
+                            return db.execute(sql).fetchall()
+
+                    try:
+                        legacy_old.run("load", "image", "load", "--input", args.image)
+                        legacy_old.run(
+                            "create", "create", image, "--name", "presence", "--memory", "256M",
+                            "--max-memory", "256M", "--cpus", "1", "--max-cpus", "2",
+                            "--root-disk", "512M", "--max-duration", "5m",
+                            *(["--tmpfs", "/presence:16M"] if args.with_mount else []),
+                        )
+                        legacy_pids.update(pid for (pid,) in legacy_rows("SELECT pid FROM run") if pid)
+                        legacy_old.run("seed", "exec", "presence", "--", "sh", "-ec",
+                                       "echo retained >/root/presence-marker; sync")
+                        legacy_old.run("modify", "modify", "presence", "--cpus", "2", "--format", "json")
+                        legacy_config = json.loads(
+                            legacy_rows("SELECT config FROM sandbox WHERE name='presence'")[0][0]
+                        )
+                        assert "field_presence" not in legacy_config
+                        save_source("old-modified-config", legacy_config)
+                        legacy_old.run("exec", "exec", "presence", "--", "cat", "/root/presence-marker")
+                        legacy_old.run("stop", "stop", "presence")
+                        legacy_new.run("start-after-old", "start", "presence")
+                        legacy_pids.update(pid for (pid,) in legacy_rows("SELECT pid FROM run") if pid)
+                        upgraded_journal = json.loads(
+                            (legacy_home / "sandboxes/presence/last-active/state.json").read_text()
+                        )
+                        source = upgraded_journal["confirmed"]["source"]
+                        assert source is not None
+                        assert source.get("field_presence", {}).get("thp") is None
+                        assert "dns" not in source.get("field_presence", {}).get("absent_network", [])
+                        assert not source.get("field_presence", {}).get("default_mount_ownership")
+                        if args.with_network_defaults:
+                            assert not source.get("field_presence", {}).get("nested_network")
+                        save_source("new-after-old-source", source)
+                        legacy_new.run("check", "exec", "presence", "--", "sh", "-ec",
+                                       'test "$(cat /root/presence-marker)" = retained')
+                        check_mount("mount-upgraded", legacy_new)
+                        post_upgrade_exit = legacy_old.run(
+                            "inspect-after-upgrade", "inspect", "presence", "--format", "json", required=False
+                        )
+                        assert post_upgrade_exit != 0
+                        post_upgrade_refusal = (legacy_old.output / "inspect-after-upgrade.stderr").read_text()
+                        assert "newer or unrecognized database schema" in post_upgrade_refusal, post_upgrade_refusal
+                        row["upgraded_legacy_home_preserves_unknowns_and_refuses_downgrade"] = True
+                    finally:
+                        if (legacy_home / "db/msb.db").exists():
+                            legacy_pids.update(pid for (pid,) in legacy_rows("SELECT pid FROM run") if pid)
+                        history.cleanup(legacy_new, "legacy", "presence", force=True)
+                        if (legacy_home / "db/msb.db").exists():
+                            assert legacy_rows("SELECT count(*) FROM sandbox")[0][0] == 0
+                            assert legacy_rows("SELECT count(*) FROM run WHERE terminated_at IS NULL")[0][0] == 0
+                        for pid in legacy_pids:
+                            try:
+                                os.kill(pid, 0)
+                            except ProcessLookupError:
+                                continue
+                            raise RuntimeError(f"legacy home cleanup left live runtime pid {pid}")
             else:
                 runner.run("stop", "stop", "presence")
                 runner.run("start", "start", "presence")

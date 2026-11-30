@@ -2590,6 +2590,8 @@ mod tests {
 
         let producer = MetricsRegistry {
             inner: Arc::new(RegistryInner {
+                #[cfg(target_os = "linux")]
+                capability: None,
                 name: CString::new("mapped-file-producer").unwrap(),
                 mapping: MappedRegion {
                     ptr: NonNull::new(ptr.cast()).unwrap(),

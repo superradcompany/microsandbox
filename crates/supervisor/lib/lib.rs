@@ -27,5 +27,5 @@ pub use reconcile::{
 pub use server::{SupervisorServer, supervisor_home_digest, supervisor_socket_path};
 pub use store::{
     AcceptedMutation, ClaimedCleanup, ClaimedOperation, CleanupResolution, ExecutedEffect,
-    MonitoredRuntime, ObservedRuntime, RetainedCatalogBatch, SupervisorStore,
+    MonitoredRuntime, ObservedChildRuntime, ObservedRuntime, RetainedCatalogBatch, SupervisorStore,
 };

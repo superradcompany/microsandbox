@@ -199,8 +199,9 @@ impl SandboxBuilder {
     }
 
     /// Select direct or supervised local lifecycle ownership as one nested configuration.
-    /// Omission selects supervised autostart unless global supervision is disabled. An explicit
-    /// supervised request cannot override that disable; direct mode is always selectable.
+    /// Omission selects direct (daemonless) mode by default. Opting into supervised mode
+    /// requires global supervision to remain enabled; an explicit supervised request cannot
+    /// override a disabled host policy.
     pub fn mode<R>(mut self, configure: impl FnOnce(SandboxModeBuilder) -> R) -> Self
     where
         R: Into<SandboxMode>,

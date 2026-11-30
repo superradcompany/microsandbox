@@ -23,7 +23,8 @@ use microsandbox_runtime::maintenance::CleanupOutcome;
 
 use crate::{
     BorrowedTransientInputs, ClaimedCleanup, ClaimedOperation, CleanupResolution, ExecutedEffect,
-    ObservedRuntime, SupervisorServiceResult, SupervisorStore, TransientInputLeases,
+    ObservedChildRuntime, ObservedRuntime, SupervisorServiceResult, SupervisorStore,
+    TransientInputLeases,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -315,10 +316,10 @@ impl SupervisorEffectExecutor for BackendEffectExecutor {
         Box::pin(async move {
             let isolation = self.validate_launch_isolation(operation).await?;
             let direct_handoff = transfers_to_direct(operation).map_err(sdk_error)?;
-            let (result, runtime) = if direct_handoff {
+            let (result, runtime, child_runtimes) = if direct_handoff {
                 // Releasing ownership has no host-side effect. The requesting SDK starts the
                 // sandbox directly only after the store commits the direct/stopped handoff.
-                (empty_result(), None)
+                (empty_result(), None, Vec::new())
             } else {
                 let result = microsandbox::with_supervisor_effect_scope_for_isolation(
                     operation.operation_id.0,
@@ -341,7 +342,8 @@ impl SupervisorEffectExecutor for BackendEffectExecutor {
                 } else {
                     self.observe_runtime(operation).await.map_err(sdk_error)?
                 };
-                (result, runtime)
+                let child_runtimes = self.observe_fork_child_runtimes(operation, &result).await?;
+                (result, runtime, child_runtimes)
             };
             if !direct_handoff && requires_runtime_observation(&operation.kind) && runtime.is_none()
             {
@@ -349,7 +351,11 @@ impl SupervisorEffectExecutor for BackendEffectExecutor {
                     "the lifecycle effect completed but its active runtime could not be observed",
                 ));
             }
-            let effect = ExecutedEffect { result, runtime };
+            let effect = ExecutedEffect {
+                result,
+                runtime,
+                child_runtimes,
+            };
             self.store
                 .record_effect_execution_receipt(operation, &effect)
                 .await
@@ -531,6 +537,7 @@ impl BackendEffectExecutor {
             return Ok(ExecutedEffect {
                 result: empty_result(),
                 runtime: None,
+                child_runtimes: Vec::new(),
             });
         }
         let local = self.backend.as_local().ok_or_else(|| {
@@ -611,6 +618,7 @@ impl BackendEffectExecutor {
         Ok(ExecutedEffect {
             result: empty_result(),
             runtime,
+            child_runtimes: Vec::new(),
         })
     }
 
@@ -618,12 +626,19 @@ impl BackendEffectExecutor {
         &self,
         operation: &ClaimedOperation,
     ) -> microsandbox::MicrosandboxResult<Option<ObservedRuntime>> {
+        self.observe_sandbox_runtime(&operation.sandbox_name).await
+    }
+
+    async fn observe_sandbox_runtime(
+        &self,
+        sandbox_name: &str,
+    ) -> microsandbox::MicrosandboxResult<Option<ObservedRuntime>> {
         let local = self.backend.as_local().ok_or_else(|| {
             microsandbox::MicrosandboxError::Runtime(
                 "supervisor effect backend is not local".into(),
             )
         })?;
-        let Some(observed) = local.runtime_observation(&operation.sandbox_name).await? else {
+        let Some(observed) = local.runtime_observation(sandbox_name).await? else {
             return Ok(None);
         };
         let boot_hex = observed
@@ -648,6 +663,45 @@ impl BackendEffectExecutor {
             pid: observed.pid,
             agent_endpoint: observed.agent_endpoint.to_string_lossy().into_owned(),
         }))
+    }
+
+    async fn observe_fork_child_runtimes(
+        &self,
+        operation: &ClaimedOperation,
+        result: &VersionedDocument,
+    ) -> Result<Vec<ObservedChildRuntime>, SupervisorError> {
+        if operation.kind != "sandbox.fork" {
+            return Ok(Vec::new());
+        }
+        let request: Mutation<ForkSandboxIntent> =
+            decode(&operation.canonical_intent).map_err(sdk_error)?;
+        let fork_result: ForkSandboxResult = wire::decode_record(&result.cbor)
+            .map_err(|error| internal_error(format!("invalid fork effect result: {error}")))?;
+        let mut child_runtimes = Vec::new();
+        for child in &request.intent.children {
+            let child_succeeded = fork_result
+                .children
+                .iter()
+                .any(|outcome| outcome.name == child.name && outcome.error.is_none());
+            if !child_succeeded {
+                continue;
+            }
+            let runtime = self
+                .observe_sandbox_runtime(&child.name)
+                .await
+                .map_err(sdk_error)?
+                .ok_or_else(|| {
+                    uncertain_error(format!(
+                        "fork child {:?} succeeded but its active runtime could not be observed",
+                        child.name
+                    ))
+                })?;
+            child_runtimes.push(ObservedChildRuntime {
+                sandbox_lineage_id: child.sandbox_lineage_id,
+                runtime,
+            });
+        }
+        Ok(child_runtimes)
     }
 
     async fn create_detached_with_progress(
@@ -1388,6 +1442,7 @@ mod tests {
                 Ok(ExecutedEffect {
                     result: empty_result(),
                     runtime: None,
+                    child_runtimes: Vec::new(),
                 })
             })
         }
@@ -1411,6 +1466,7 @@ mod tests {
                 Ok(ExecutedEffect {
                     result: empty_result(),
                     runtime: None,
+                    child_runtimes: Vec::new(),
                 })
             })
         }

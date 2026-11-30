@@ -1392,14 +1392,14 @@ fn spawn(
         command.creation_flags(
             DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
         );
-        return match command.spawn() {
+        match command.spawn() {
             Ok(child) => Ok(child),
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
                 command.spawn().map_err(Into::into)
             }
             Err(error) => Err(error.into()),
-        };
+        }
     }
     #[cfg(not(windows))]
     command.spawn().map_err(Into::into)

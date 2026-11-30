@@ -27,6 +27,7 @@ mod sandbox;
 #[cfg(test)]
 mod sharing;
 pub(crate) mod snapshot;
+mod supervisor_integration;
 pub(crate) mod volume;
 
 #[cfg(feature = "fuzzing")]
@@ -34,6 +35,8 @@ pub(crate) mod volume;
 pub use snapshot::archive::fuzz_unpack_local_snapshot_archive;
 #[doc(hidden)]
 pub use snapshot::downgrade as snapshot_downgrade;
+#[doc(hidden)]
+pub use supervisor_integration::LocalRuntimeObservation;
 
 pub(crate) use control::ControlSession;
 
@@ -88,27 +91,6 @@ struct LocalContextInner {
     metrics_lookup: metrics_lookup::MetricsLookup,
     pub(crate) metrics_registry_names: Vec<String>,
     patch_staging: PatchStaging,
-}
-
-/// Exact identity and control state observed from one verified local runtime.
-///
-/// This is an internal integration surface for the home supervisor. It is public only because
-/// the supervisor is deliberately kept in a separate crate from the SDK.
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalRuntimeObservation {
-    /// Database identity of the active run row.
-    pub run_id: i32,
-    /// Host process identity verified while opening the control connection.
-    pub pid: i32,
-    /// Runtime-generated boot identity returned by framed control generation three.
-    pub runtime_boot_id: String,
-    /// Monotonic successful-mutation revision within the runtime boot.
-    pub runtime_revision: u64,
-    /// Framed runtime lifecycle name.
-    pub lifecycle: &'static str,
-    /// Canonical agent endpoint for the verified runtime.
-    pub agent_endpoint: PathBuf,
 }
 
 /// Fluent builder for [`LocalContext`]. Construct via [`LocalContext::builder`].
@@ -229,14 +211,6 @@ impl LocalContext {
     /// Return the resolved backend configuration, including managed overrides.
     pub fn config(&self) -> &GlobalConfig {
         self.inner.config.resolved_config()
-    }
-
-    /// Compare context-specific operator policy at the home supervisor boundary.
-    #[doc(hidden)]
-    pub fn supervisor_host_policy(
-        &self,
-    ) -> MicrosandboxResult<microsandbox_protocol::supervisor::SupervisorHostPolicy> {
-        self.inner.config.supervisor_host_policy()
     }
 
     /// Borrow the captured settings to obtain operation layers with managed policy included.

@@ -236,7 +236,7 @@ The `msb` CLI provides a complete interface for managing sandboxes, snapshots, i
 
 ## <a href="./#gh-dark-mode-only" target="_blank"><img height="18" src="https://octicons-col.vercel.app/package-dependencies/ffffff" alt="sdk-dark"></a><a href="./#gh-light-mode-only" target="_blank"><img height="18" src="https://octicons-col.vercel.app/package-dependencies/000000" alt="sdk"></a>&nbsp;&nbsp;SDK
 
-The SDK lets you create and control sandboxes directly from your application. By default, `Sandbox.builder("...").create()` autostarts the home-scoped supervisor and gives it lifecycle ownership of the microVM; guest operations still use the sandbox's direct agent connection. Select direct mode explicitly for the original child-process lifecycle. No separately installed service is required.
+The SDK lets you create and control sandboxes directly from your application. By default, `Sandbox.builder("...").create()` runs in direct (daemonless) mode with caller-owned child-process lifecycle. Opt into supervised mode (`.mode(|m| m.supervised())` or `--supervised`) to autostart the home-scoped supervisor for durable lifecycle ownership while keeping guest operations on the sandbox's direct agent connection. No separately installed service is required.
 
 #### <img height="14" src="https://octicons-col.vercel.app/play/A770EF">&nbsp;&nbsp;Run Code in a Sandbox
 

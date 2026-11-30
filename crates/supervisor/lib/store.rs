@@ -134,6 +134,15 @@ pub struct ObservedRuntime {
     pub agent_endpoint: String,
 }
 
+/// Verified child runtime attached to one forked child lineage.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObservedChildRuntime {
+    /// Stable lineage identity of the forked child.
+    pub sandbox_lineage_id: SandboxLineageId,
+    /// Verified runtime state observed for the child.
+    pub runtime: ObservedRuntime,
+}
+
 /// Successful effect result plus optional proof of the runtime left active by it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutedEffect {
@@ -141,6 +150,9 @@ pub struct ExecutedEffect {
     pub result: VersionedDocument,
     /// Verified runtime state, when an active runtime exists after the effect.
     pub runtime: Option<ObservedRuntime>,
+    /// Verified child runtimes left active by a multi-sandbox effect such as `sandbox.fork`.
+    #[serde(default)]
+    pub child_runtimes: Vec<ObservedChildRuntime>,
 }
 
 /// Transactional access to the supervisor-owned records in `msb.db`.
@@ -2459,6 +2471,11 @@ impl SupervisorStore {
                 async move {
                     let revision = next_catalog_revision(&transaction).await?;
                     let observed_runtime = outcome.as_ref().ok().and_then(|effect| effect.runtime.clone());
+                    let observed_child_runtimes = outcome
+                        .as_ref()
+                        .ok()
+                        .map(|effect| effect.child_runtimes.clone())
+                        .unwrap_or_default();
                     let uncertain = outcome
                         .as_ref()
                         .err()
@@ -2583,6 +2600,34 @@ impl SupervisorStore {
                                         "UPDATE sandbox_local_control SET sandbox_id = ?, observed_lifecycle = ?, updated_at = CURRENT_TIMESTAMP WHERE sandbox_lineage_id = ?",
                                         vec![sandbox_id.into(), if child_succeeded { "running" } else { "failed" }.into(), child.sandbox_lineage_id.0.to_vec().into()],
                                     )).await?;
+                                    if child_succeeded
+                                        && let Some(child_runtime) = observed_child_runtimes
+                                            .iter()
+                                            .find(|entry| {
+                                                entry.sandbox_lineage_id
+                                                    == child.sandbox_lineage_id
+                                            })
+                                            .map(|entry| &entry.runtime)
+                                    {
+                                        transaction.execute_raw(statement(
+                                            "UPDATE supervisor_run SET observed_lifecycle = 'terminated', terminal_at = CURRENT_TIMESTAMP, terminal_disposition = 'superseded' WHERE sandbox_lineage_id = ? AND terminal_at IS NULL AND runtime_boot_id != ?",
+                                            vec![child.sandbox_lineage_id.0.to_vec().into(), child_runtime.runtime_boot_id.0.to_vec().into()],
+                                        )).await?;
+                                        transaction.execute_raw(statement(
+                                            "INSERT INTO supervisor_run (run_id, sandbox_lineage_id, control_mode, runtime_boot_id, launch_attempt_id, observed_lifecycle, active_config_generation, runtime_revision, process_identity, agent_endpoint, activated_at) VALUES (?, ?, 'supervised', ?, ?, ?, (SELECT desired_config_generation FROM sandbox_local_control WHERE sandbox_lineage_id = ?), ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(runtime_boot_id) DO UPDATE SET run_id = excluded.run_id, observed_lifecycle = excluded.observed_lifecycle, active_config_generation = excluded.active_config_generation, runtime_revision = excluded.runtime_revision, process_identity = COALESCE(supervisor_run.process_identity, excluded.process_identity), agent_endpoint = excluded.agent_endpoint, terminal_at = NULL, terminal_disposition = NULL",
+                                            vec![
+                                                child_runtime.run_id.into(),
+                                                child.sandbox_lineage_id.0.to_vec().into(),
+                                                child_runtime.runtime_boot_id.0.to_vec().into(),
+                                                Some(effect_id.clone()).into(),
+                                                child_runtime.lifecycle.clone().into(),
+                                                child.sandbox_lineage_id.0.to_vec().into(),
+                                                child_runtime.runtime_revision.into(),
+                                                child_runtime.pid.to_be_bytes().to_vec().into(),
+                                                child_runtime.agent_endpoint.clone().into(),
+                                            ],
+                                        )).await?;
+                                    }
                                 } else {
                                     transaction.execute_raw(statement(
                                         "DELETE FROM sandbox_local_control WHERE sandbox_lineage_id = ? AND sandbox_id IS NULL",
@@ -3492,6 +3537,7 @@ mod tests {
                 cbor: wire::encode(&microsandbox_protocol::supervisor::Empty {}).unwrap(),
             },
             runtime: None,
+            child_runtimes: Vec::new(),
         }
     }
 
@@ -4162,6 +4208,7 @@ mod tests {
                         pid: 4321,
                         agent_endpoint: "/tmp/observed.agent.sock".into(),
                     }),
+                    child_runtimes: Vec::new(),
                 }),
             )
             .await
@@ -4610,6 +4657,7 @@ mod tests {
                         pid: 4545,
                         agent_endpoint: "/tmp/stop-cleanup.agent.sock".into(),
                     }),
+                    child_runtimes: Vec::new(),
                 }),
             )
             .await
@@ -5277,5 +5325,136 @@ mod tests {
             1
         );
         assert_eq!(store.oldest_catalog_revision().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn fork_completion_records_child_supervisor_runs_for_exit_monitoring() {
+        let store = store().await;
+        let parent_lineage = SandboxLineageId([60; 16]);
+        let child_lineage = SandboxLineageId([61; 16]);
+        let create = Mutation {
+            supervisor_request_id: request_id(60),
+            expected_catalog_revision: None,
+            intent: CreateSandboxIntent {
+                sandbox_lineage_id: parent_lineage,
+                name: "fork-parent".into(),
+                spec: VersionedDocument {
+                    schema_generation: 1,
+                    cbor: vec![0xa0],
+                },
+                create_options: microsandbox_protocol::supervisor::SandboxCreateOptions::default(),
+                isolation_profile: "none".into(),
+            },
+        };
+        store.accept_create(&durable(create)).await.unwrap();
+        store
+            .write
+            .execute_unprepared(
+                "INSERT INTO sandbox (name, config, status, ephemeral) VALUES ('fork-parent', '{}', 'Running', 0); INSERT INTO run (sandbox_id, pid, status) SELECT id, 6001, 'Running' FROM sandbox WHERE name = 'fork-parent'",
+            )
+            .await
+            .unwrap();
+        let parent_run_id = scalar_u64(&store.read, "SELECT id AS value FROM run WHERE pid = 6001")
+            .await
+            .unwrap() as i32;
+        let claimed = store.claim_next_operation().await.unwrap().unwrap();
+        store.mark_effect_issued(&claimed.effect_id).await.unwrap();
+        let parent_runtime = ObservedRuntime {
+            run_id: parent_run_id,
+            runtime_boot_id: RuntimeBootId([62; 16]),
+            runtime_revision: 1,
+            lifecycle: "running".into(),
+            pid: 6001,
+            agent_endpoint: "/tmp/fork-parent.agent.sock".into(),
+        };
+        store
+            .complete_effect(
+                &claimed,
+                Ok(ExecutedEffect {
+                    result: success_result().result,
+                    runtime: Some(parent_runtime.clone()),
+                    child_runtimes: Vec::new(),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let fork = Mutation {
+            supervisor_request_id: request_id(61),
+            expected_catalog_revision: None,
+            intent: ForkSandboxIntent {
+                sandbox: SandboxLocator::Lineage {
+                    lineage_id: parent_lineage,
+                },
+                children: vec![microsandbox_protocol::supervisor::ForkChild {
+                    sandbox_lineage_id: child_lineage,
+                    name: "fork-child".into(),
+                    patch: Some(VersionedDocument {
+                        schema_generation: 1,
+                        cbor: vec![0xa0],
+                    }),
+                }],
+                options: microsandbox_protocol::supervisor::ForkSandboxOptions {
+                    guest_flush: microsandbox_types::GuestFlush::Auto,
+                    record_integrity: false,
+                },
+            },
+        };
+        let payload = wire::encode(&fork).unwrap();
+        store.accept_fork(&fork, &payload).await.unwrap();
+        store
+            .write
+            .execute_unprepared(
+                "INSERT INTO sandbox (name, config, status, ephemeral) VALUES ('fork-child', '{}', 'Running', 0); INSERT INTO run (sandbox_id, pid, status) SELECT id, 6002, 'Running' FROM sandbox WHERE name = 'fork-child'",
+            )
+            .await
+            .unwrap();
+        let child_run_id = scalar_u64(&store.read, "SELECT id AS value FROM run WHERE pid = 6002")
+            .await
+            .unwrap() as i32;
+        let fork_claimed = store.claim_next_operation().await.unwrap().unwrap();
+        store
+            .mark_effect_issued(&fork_claimed.effect_id)
+            .await
+            .unwrap();
+        let fork_result = ForkSandboxResult {
+            children: vec![microsandbox_protocol::supervisor::ForkChildResult {
+                name: "fork-child".into(),
+                error: None,
+            }],
+        };
+        store
+            .complete_effect(
+                &fork_claimed,
+                Ok(ExecutedEffect {
+                    result: VersionedDocument {
+                        schema_generation: 1,
+                        cbor: wire::encode(&fork_result).unwrap(),
+                    },
+                    runtime: Some(parent_runtime),
+                    child_runtimes: vec![ObservedChildRuntime {
+                        sandbox_lineage_id: child_lineage,
+                        runtime: ObservedRuntime {
+                            run_id: child_run_id,
+                            runtime_boot_id: RuntimeBootId([63; 16]),
+                            runtime_revision: 1,
+                            lifecycle: "running".into(),
+                            pid: 6002,
+                            agent_endpoint: "/tmp/fork-child.agent.sock".into(),
+                        },
+                    }],
+                }),
+            )
+            .await
+            .unwrap();
+
+        let monitors = store.active_runtime_monitors().await.unwrap();
+        let child_monitor = monitors
+            .iter()
+            .find(|monitor| monitor.sandbox_name == "fork-child")
+            .expect("fork child should be registered in supervisor_run for exit monitoring");
+        assert_eq!(child_monitor.run_id, child_run_id);
+        assert_eq!(child_monitor.pid, Some(6002));
+        assert_eq!(child_monitor.sandbox_lineage_id, child_lineage);
     }
 }

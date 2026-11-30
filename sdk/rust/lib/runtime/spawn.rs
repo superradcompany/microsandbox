@@ -391,6 +391,13 @@ impl LocalContext {
                 .resolve(&EnvNetworkSecretResolver)
                 .map_err(|error| MicrosandboxError::InvalidConfig(error.to_string()))?
         };
+        #[cfg(feature = "net")]
+        if jailed && resolved_network.config().enabled && resolved_network.config().tls.enabled {
+            return Err(MicrosandboxError::InvalidConfig(
+                "TLS interception is not yet supported under linux-jail-v1 because CA signing keys cannot enter the jail"
+                    .into(),
+            ));
+        }
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_guest_clock(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_fs_state_limit(&resolved_runtime.msb_path, global).await?;
@@ -746,6 +753,7 @@ impl LocalContext {
                 launch,
                 recovery,
                 lifecycle_guard.as_raw_fd(),
+                jailed,
             )
             .await
             {

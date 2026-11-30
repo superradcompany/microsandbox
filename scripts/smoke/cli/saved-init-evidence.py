@@ -125,7 +125,12 @@ def main():
                        'echo retained >/root/provenance-marker; sync; tr "\\000" " " </proc/1/cmdline')
             if selected:
                 assert "/sbin/init" in (runner.output / (label + "-exec.stdout")).read_text()
-            old.run(label + "-inspect", "inspect", name, "--format", "json")
+            old_inspect_exit = old.run(label + "-inspect", "inspect", name, "--format", "json", required=False)
+            old_schema_refused = old_inspect_exit != 0
+            if old_schema_refused:
+                refusal = (old.output / (label + "-inspect.stderr")).read_text()
+                assert "newer or unrecognized database schema" in refusal, refusal
+                row["old_writer_schema_refusal_verified"] = True
             runner.run(label + "-modify", "modify", name, "--cpus", "2", "--format", "json")
             row["modified"] = verify(name, kind, path)
             # The init fixture is not a shutdown-aware service; force-stop it deliberately.
@@ -154,14 +159,22 @@ def main():
             fd = os.open(args.output / (label + "-source.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as output:
                 json.dump(evidence, output)
-            # Released SDK requests still work; absence of private origin evidence must
-            # stay unavailable when the old writer replaces the local configuration.
-            old.run(label + "-start", "start", name)
-            old.run(label + "-exec", "exec", name, "--", "sh", "-ec", check)
-            latest_run = rows("SELECT id FROM run WHERE sandbox_id=(SELECT id FROM sandbox WHERE name=?) ORDER BY id DESC LIMIT 1", (name,))[0][0]
-            # A released runtime leaves stale evidence, never evidence for its new run.
-            assert state(name)[1]["confirmed"]["owner"]["run_id"] != latest_run
-            old.run(label + "-stop", "stop", *stop, name)
+            if old_schema_refused:
+                # Released CLIs predating newer schema migrations must refuse to start or
+                # rewrite sandboxes in an upgraded catalog.
+                old_start_exit = old.run(label + "-start", "start", name, required=False)
+                assert old_start_exit != 0
+                start_refusal = (old.output / (label + "-start.stderr")).read_text()
+                assert "newer or unrecognized database schema" in start_refusal, start_refusal
+            else:
+                # Released SDK requests still work; absence of private origin evidence must
+                # stay unavailable when the old writer replaces the local configuration.
+                old.run(label + "-start", "start", name)
+                old.run(label + "-exec", "exec", name, "--", "sh", "-ec", check)
+                latest_run = rows("SELECT id FROM run WHERE sandbox_id=(SELECT id FROM sandbox WHERE name=?) ORDER BY id DESC LIMIT 1", (name,))[0][0]
+                # A released runtime leaves stale evidence, never evidence for its new run.
+                assert state(name)[1]["confirmed"]["owner"]["run_id"] != latest_run
+                old.run(label + "-stop", "stop", *stop, name)
             runner.run(label + "-rm", "rm", name)
             names.remove(name)
             row["status"] = "passed"

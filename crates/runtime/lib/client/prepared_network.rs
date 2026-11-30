@@ -118,6 +118,23 @@ impl PreparedNetwork {
         Ok(public)
     }
 
+    /// Decode a jailed network capability that carries no interception CA material and project it
+    /// into the runtime network resource type without ever decoding the key-bearing schema.
+    pub fn adopt_jailed_without_ca(
+        descriptor: PreparedNetworkDescriptor,
+        boot: [u8; 16],
+        file: File,
+    ) -> io::Result<PreparedNetworkResources> {
+        let public = Self::adopt_jailed(descriptor, boot, file, None)?;
+        Ok(PreparedNetworkResources {
+            routes: public.routes,
+            nameservers: public.nameservers,
+            native_roots: public.native_roots,
+            extra_roots: public.extra_roots,
+            intercept_ca: None,
+        })
+    }
+
     fn read_sealed<T: serde::de::DeserializeOwned>(
         descriptor: PreparedNetworkDescriptor,
         boot: [u8; 16],
@@ -257,6 +274,33 @@ mod tests {
                 .windows(key.len())
                 .any(|window| window == key.as_bytes())
         );
+        // Key-free adoption rejects both legacy key-bearing payloads and CA-bearing jailed payloads.
+        assert!(
+            PreparedNetwork::adopt_jailed_without_ca(
+                old.descriptor.clone(),
+                boot,
+                old.file.try_clone().unwrap(),
+            )
+            .is_err()
+        );
+        assert!(
+            PreparedNetwork::adopt_jailed_without_ca(
+                new.descriptor.clone(),
+                boot,
+                new.file.try_clone().unwrap(),
+            )
+            .is_err()
+        );
+        let (no_ca, no_signer) = PreparedNetwork::create_jailed(boot, resources()).unwrap();
+        assert!(no_signer.is_none());
+        let adopted = PreparedNetwork::adopt_jailed_without_ca(
+            no_ca.descriptor.clone(),
+            boot,
+            no_ca.file.try_clone().unwrap(),
+        )
+        .unwrap();
+        assert!(adopted.intercept_ca.is_none());
+        assert_eq!(adopted.native_roots[0].0, [1, 2, 3]);
     }
 
     #[test]

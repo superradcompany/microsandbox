@@ -966,16 +966,22 @@ fn load_prepared_launch(args: &MachineArgs) -> Result<(ExecutionLaunch, LaunchOw
             use microsandbox_runtime::prepared_launch::NETWORK_FD;
             validate_regular_file_fd(NETWORK_FD, NETWORK_FD, "prepared-network")?;
             let file = unsafe { File::from_raw_fd(NETWORK_FD) };
-            let resources = microsandbox_runtime::prepared_network::PreparedNetwork::adopt(
-                descriptor,
-                prepared
-                    .execution
-                    .runtime_supervision
-                    .expect("decoded identity")
-                    .runtime_boot_id,
-                file,
-            )
-            .map_err(|error| error.to_string())?;
+            let boot_id = prepared
+                .execution
+                .runtime_supervision
+                .expect("decoded identity")
+                .runtime_boot_id;
+            let resources = if args.jailed_host {
+                microsandbox_runtime::prepared_network::PreparedNetwork::adopt_jailed_without_ca(
+                    descriptor, boot_id, file,
+                )
+                .map_err(|error| error.to_string())?
+            } else {
+                microsandbox_runtime::prepared_network::PreparedNetwork::adopt(
+                    descriptor, boot_id, file,
+                )
+                .map_err(|error| error.to_string())?
+            };
             resources
                 .validate_for(
                     prepared

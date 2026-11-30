@@ -1707,6 +1707,8 @@ class Sandboxes:
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
         secret_violation_action: ViolationAction | None = None,
+        mode: Literal["supervised", "direct"] = "direct",
+        supervisor_start_policy: Literal["autostart", "require_running"] | None = None,
         detached: bool = False,
     ) -> PullSession: ...
     @property
@@ -1755,6 +1757,8 @@ class Sandboxes:
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
         secret_violation_action: ViolationAction | None = None,
+        mode: Literal["supervised", "direct"] = "direct",
+        supervisor_start_policy: Literal["autostart", "require_running"] | None = None,
         detached: bool = False,
     ) -> Sandbox: ...
     async def connect_or_create(
@@ -1801,6 +1805,8 @@ class Sandboxes:
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
         secret_violation_action: ViolationAction | None = None,
+        mode: Literal["supervised", "direct"] = "direct",
+        supervisor_start_policy: Literal["autostart", "require_running"] | None = None,
         detached: bool = False,
     ) -> Sandbox: ...
     async def get(self, name: str) -> Sandbox: ...

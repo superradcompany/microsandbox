@@ -92,6 +92,7 @@ impl PreparedHandoff {
         launch: LaunchConfig,
         recovery: &mut PreparedLogRecovery,
         lifecycle_fd: i32,
+        jailed: bool,
     ) -> MicrosandboxResult<(Self, Vec<u8>)> {
         let (mut execution, host) = launch.into_execution();
         let identity = execution.runtime_supervision.ok_or_else(|| {
@@ -116,6 +117,12 @@ impl PreparedHandoff {
             .as_ref()
             .filter(|network| network.config().enabled)
         {
+            if jailed && network.config().tls.enabled {
+                return Err(MicrosandboxError::InvalidConfig(
+                    "TLS interception is not yet supported under linux-jail-v1 because CA signing keys cannot enter the jail"
+                        .into(),
+                ));
+            }
             let resources =
                 microsandbox_network::host_resources::PreparedNetworkResources::prepare_with_operator_dns(
                     network.config(),
@@ -123,15 +130,30 @@ impl PreparedHandoff {
                     (execution.deployment_profile == microsandbox_types::DeploymentProfile::MultiTenant).then_some(&execution.multi_tenant),
                 )
                 .await?;
-            Some(
+            let prepared = if jailed {
+                let (prepared, signer) =
+                    microsandbox_runtime::prepared_network::PreparedNetwork::create_jailed(
+                        identity.runtime_boot_id,
+                        resources,
+                    )?;
+                if signer.is_some() {
+                    return Err(MicrosandboxError::Runtime(
+                        "jailed network handoff unexpectedly produced a host CA signer".into(),
+                    ));
+                }
+                prepared
+            } else {
                 microsandbox_runtime::prepared_network::PreparedNetwork::create(
                     identity.runtime_boot_id,
                     &resources,
-                )?,
-            )
+                )?
+            };
+            Some(prepared)
         } else {
             None
         };
+        #[cfg(not(feature = "net"))]
+        let _ = jailed;
         // RAM-sized cache work belongs to preparation, before spawning and before the bounded
         // initial-reply/activation deadline. Cancellation retains its lifecycle witness in the
         // worker until all cache I/O and immutable publication have actually finished.

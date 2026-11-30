@@ -9,24 +9,51 @@ use super::SnapshotCaptureOptions;
 // Types: Identities
 //--------------------------------------------------------------------------------------------------
 
-fixed_bytes!(/// One SDK or CLI process participating in setup diagnostics.
-    ClientInstanceId, 16);
-fixed_bytes!(/// One running supervisor process, replaced on every restart.
-    SupervisorInstanceId, 16);
-fixed_bytes!(/// Stable lineage identity retained across runtime restarts.
-    SandboxLineageId, 16);
-fixed_bytes!(/// Identity of one concrete runtime boot.
-    RuntimeBootId, 16);
-fixed_bytes!(/// Idempotency identity of one mutating supervisor request.
-    SupervisorRequestId, 16);
-fixed_bytes!(/// Durable asynchronous supervisor operation identity.
-    OperationId, 16);
-fixed_bytes!(/// Process-local identity of one transient input delivery attempt.
-    InputDeliveryId, 16);
-fixed_bytes!(/// Digest of one canonical microsandbox home path.
-    HomeDigest, 32);
-fixed_bytes!(/// Fingerprint of a non-secret host policy setting. Never an authorization token.
-    PolicyDigest, 32);
+fixed_bytes!(
+    /// One SDK or CLI process participating in setup diagnostics.
+    ClientInstanceId,
+    16
+);
+fixed_bytes!(
+    /// One running supervisor process, replaced on every restart.
+    SupervisorInstanceId,
+    16
+);
+fixed_bytes!(
+    /// Stable lineage identity retained across runtime restarts.
+    SandboxLineageId,
+    16
+);
+fixed_bytes!(
+    /// Identity of one concrete runtime boot.
+    RuntimeBootId,
+    16
+);
+fixed_bytes!(
+    /// Idempotency identity of one mutating supervisor request.
+    SupervisorRequestId,
+    16
+);
+fixed_bytes!(
+    /// Durable asynchronous supervisor operation identity.
+    OperationId,
+    16
+);
+fixed_bytes!(
+    /// Process-local identity of one transient input delivery attempt.
+    InputDeliveryId,
+    16
+);
+fixed_bytes!(
+    /// Digest of one canonical microsandbox home path.
+    HomeDigest,
+    32
+);
+fixed_bytes!(
+    /// Fingerprint of a non-secret host policy setting. Never an authorization token.
+    PolicyDigest,
+    32
+);
 
 /// Named fingerprints let a context reject the wrong host configuration without exposing values.
 pub type SupervisorHostPolicy = std::collections::BTreeMap<String, PolicyDigest>;
