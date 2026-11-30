@@ -79,6 +79,7 @@ pub(crate) fn bindings(
             file.write_all(&serde_json::to_vec(&record).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
             super::replace_file(&temporary, &sandbox_dir.join("external-mounts.json"))
                 .map_err(|e| e.to_string())?;
             record
