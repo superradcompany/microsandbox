@@ -5,7 +5,7 @@ import {
   readRecord, readUint, required, type ByteTransport,
 } from "@microsandbox/protocol-client";
 import {
-  CreateSandbox, SupervisorClient, SupervisorClientError, decodeCatalogEvent, decodeOperationAccepted, decodeWelcome,
+  CreateSandbox, ProvideInputs, SupervisorClient, SupervisorClientError, decodeCatalogEvent, decodeOperationAccepted, decodeRevisionCompactedDetails, decodeWelcome,
   type SupervisorClientConfig, type SupervisorHello,
 } from "../src/index.js";
 
@@ -22,7 +22,7 @@ const hello: SupervisorHello = {
   protocol: "msb.supervisor", min_generation: 1, max_generation: 1,
   implementation_version: "0.7.6", client_instance_id: new Uint8Array(16).fill(0x11),
   canonical_home_digest: new Uint8Array(32).fill(0x44),
-  requested_limits: { max_frame_size: 256 * 1024, max_in_flight: 32, max_watches: 8 },
+  requested_limits: { max_frame_size: 256 * 1024, max_in_flight: 1_024, max_watches: 256 },
   resume_catalog_revision: 41n,
 };
 
@@ -38,10 +38,10 @@ describe("generation-one Rust and TypeScript wire agreement", () => {
   it("decodes the pinned welcome, accepted mutation, and watch event", () => {
     expect(decodeWelcome(frame("welcome").payload, hello)).toMatchObject({
       generation: 1, current_catalog_revision: 42n, oldest_catalog_revision: 7n,
-      launch_profile: "jailed_linux_v1",
+      launch_profile: "service_managed",
     });
     expect(decodeOperationAccepted(frame("operation_accepted").payload)).toMatchObject({
-      catalog_revision: 43n, replayed: false,
+      catalog_revision: 43n, lifecycle: "pending", already_terminal: false,
     });
     expect(decodeCatalogEvent(frame("catalog_event"))).toMatchObject({
       catalog_revision: 44n, sandbox: { name: "demo", desired_state: "running", observed_state: "starting" },
@@ -49,7 +49,7 @@ describe("generation-one Rust and TypeScript wire agreement", () => {
     const codec = new CborEnvelopeCodec();
     const error = codec.decode({ id: 19, flags: 1, body: encodeEnvelope({
       v: 1, t: "supervisor.error", p: encodeRecord({
-        code: "catalog_compacted", message: "resume later", retry_class: "after_correction",
+        code: "revision_compacted", retry_class: "after_revision", safe_action: "wait_for_revision", message: "resume later",
       }),
     }) });
     expect(() => decodeCatalogEvent(error)).toThrow(SupervisorClientError);
@@ -57,16 +57,63 @@ describe("generation-one Rust and TypeScript wire agreement", () => {
 
   it("pins a portable create intent without JSON conversion", () => {
     const request = new CreateSandbox({
-      supervisor_request_id: requestId, expected_catalog_revision: 42n,
-      intent: { name: "demo", spec: { schema_generation: 1, cbor: Uint8Array.of(0xa0) }, isolation_profile: "linux-v1" },
+      durable: { mutation: {
+        supervisor_request_id: requestId, expected_catalog_revision: 42n,
+        intent: {
+          sandbox_lineage_id: new Uint8Array(16).fill(0x33), name: "demo",
+          spec: { schema_generation: 1, cbor: Uint8Array.of(0xa0) },
+          create_options: {
+            registry_insecure: true, registry_ca_certs: [Uint8Array.of(0x30, 0x31)],
+            replace_existing: true, replace_timeout_ms: 5_000n,
+          },
+          isolation_profile: "linux-v1",
+        },
+      } },
     });
     const message = request.message();
     const encoded = encodeFrame({ id: 17, flags: 0, body: encodeEnvelope({ v: 1, t: message.type, p: message.payload }) });
     expect(Buffer.from(encoded).toString("hex")).toBe(byName("sandbox_create").frame_hex);
     expect(() => new CreateSandbox({
-      supervisor_request_id: new Uint8Array(16),
-      intent: { name: "invalid", spec: { schema_generation: 1, cbor: Uint8Array.of(0xa0) }, isolation_profile: "linux-v1" },
+      durable: { mutation: {
+        supervisor_request_id: new Uint8Array(16),
+        intent: {
+          sandbox_lineage_id: new Uint8Array(16).fill(0x33), name: "invalid",
+          spec: { schema_generation: 1, cbor: Uint8Array.of(0xa0) },
+          create_options: { registry_insecure: false, replace_existing: false, replace_timeout_ms: 0n },
+          isolation_profile: "linux-v1",
+        },
+      } },
     })).toThrow();
+  });
+
+  it("pins transient input delivery without JSON conversion", () => {
+    const request = new ProvideInputs({
+      operation_id: new Uint8Array(16).fill(0x22),
+      origin_supervisor_request_id: requestId,
+      delivery: {
+        input_delivery_id: new Uint8Array(16).fill(0x66),
+        inputs: [{
+          kind: "registry_auth", slot_id: 1,
+          auth: { username: "fixture-user", password: "fixture-token" },
+        }],
+      },
+    });
+    const message = request.message();
+    const encoded = encodeFrame({ id: 21, flags: 0, body: encodeEnvelope({ v: 1, t: message.type, p: message.payload }) });
+    expect(Buffer.from(encoded).toString("hex")).toBe(byName("operation_provide_inputs").frame_hex);
+  });
+
+  it("decodes typed catalog-compaction recovery details", () => {
+    const details = decodeRevisionCompactedDetails(encodeRecord({
+      oldest_available_revision: 7n,
+      current_catalog_revision: 44n,
+      compact_snapshot_token: Uint8Array.of(1, 2, 3),
+    }));
+    expect(details).toEqual({
+      oldest_available_revision: 7n,
+      current_catalog_revision: 44n,
+      compact_snapshot_token: Uint8Array.of(1, 2, 3),
+    });
   });
 });
 
@@ -103,7 +150,7 @@ it("clamps default watches to the configured in-flight ceiling", async () => {
       supervisor_instance_id: new Uint8Array(16).fill(0x55),
       canonical_home_digest: hello.canonical_home_digest,
       effective_limits: { max_frame_size: 256 * 1024, max_in_flight: 4, max_watches: 4 },
-      current_catalog_revision: 0n, oldest_catalog_revision: 0n, launch_profile: "supervised",
+      current_catalog_revision: 0n, oldest_catalog_revision: 0n, launch_profile: "autostarted",
     }),
   }) });
   let offset = 0;

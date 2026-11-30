@@ -4,6 +4,7 @@
 //! exchange. Both formats dispatch through the same serialized host operations.
 
 mod dispatch;
+mod durable;
 mod handler;
 mod resize;
 mod resize_memory;

@@ -16,7 +16,7 @@ const DEFAULT_PROGRESS_CHANNEL_CAPACITY: usize = 1024;
 //--------------------------------------------------------------------------------------------------
 
 /// Progress events emitted during image pull and EROFS materialization.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PullProgress {
     /// Resolving the image reference.

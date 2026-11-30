@@ -33,6 +33,13 @@ pub const CONFIG_FD: i32 = 96;
 /// Fixed descriptor carrying sealed Linux local-branch memory into the child runtime.
 pub const BRANCH_MEMORY_FD: i32 = 95;
 
+/// Fixed descriptor carrying the supervised runtime's append-only control journal.
+pub const RUNTIME_JOURNAL_FD: i32 = 92;
+/// Fixed descriptor carrying supervised projection slot A.
+pub const RUNTIME_PROJECTION_A_FD: i32 = 93;
+/// Fixed descriptor carrying supervised projection slot B.
+pub const RUNTIME_PROJECTION_B_FD: i32 = 94;
+
 /// Fixed fd used to pass the attached-parent watchdog pipe into `msb machine`.
 pub const PARENT_WATCH_FD: i32 = 97;
 
@@ -127,6 +134,9 @@ pub struct LaunchCapabilities {
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub multi_tenant: bool,
+    /// Pre-opened supervised runtime-control state files are supported.
+    #[serde(default)]
+    pub runtime_supervision: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.
@@ -172,6 +182,11 @@ pub struct LaunchConfig {
     pub protected_guest_state: bool,
     /// Required execution intent. Restore intent must never be inferred from optional hints.
     pub execution: ExecutionIntent,
+
+    /// Durable control-state identity and capability handoff for a supervisor-owned runtime.
+    /// Direct launches omit this field and retain their existing daemonless behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_supervision: Option<RuntimeSupervisionConfig>,
 
     /// Path to the sandbox database file.
     pub db_path: PathBuf,
@@ -310,6 +325,16 @@ pub struct LaunchConfig {
     /// Construction-only checkpoint restore source, if this launch is a clone/rollback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_restore: Option<CheckpointRestoreConfig>,
+}
+
+/// Identity bound into every record written through the pre-opened runtime-state files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSupervisionConfig {
+    /// Stable identity of the logical sandbox across runtime boots.
+    pub sandbox_lineage_id: [u8; 16],
+    /// Identity allocated for exactly this runtime process boot.
+    pub runtime_boot_id: [u8; 16],
 }
 
 /// Pinned child-owned checkpoint closure delivered to the sandbox process.
@@ -507,6 +532,14 @@ impl LaunchConfig {
                 ));
             }
         }
+        if let Some(supervision) = config.runtime_supervision {
+            if supervision.sandbox_lineage_id == [0; 16] || supervision.runtime_boot_id == [0; 16] {
+                return Err("runtime supervision identities must be nonzero".into());
+            }
+            if !cfg!(unix) {
+                return Err("runtime supervision descriptors are unavailable on this host".into());
+            }
+        }
         #[cfg(feature = "net")]
         if let Some(network) = &config.network {
             network
@@ -639,6 +672,23 @@ mod tests {
         assert!(decode(serde_json::to_value(LaunchConfig::default()).unwrap()).is_ok());
         let restored = decode(restore_request()).unwrap();
         assert!(restored.checkpoint_restore.unwrap().forked);
+    }
+
+    #[test]
+    fn supervised_launch_requires_nonzero_bound_identities() {
+        let mut launch = LaunchConfig {
+            runtime_supervision: Some(RuntimeSupervisionConfig {
+                sandbox_lineage_id: [1; 16],
+                runtime_boot_id: [2; 16],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            LaunchConfig::decode(&serde_json::to_vec(&launch).unwrap()).is_ok(),
+            cfg!(unix)
+        );
+        launch.runtime_supervision.as_mut().unwrap().runtime_boot_id = [0; 16];
+        assert!(LaunchConfig::decode(&serde_json::to_vec(&launch).unwrap()).is_err());
     }
 
     #[test]

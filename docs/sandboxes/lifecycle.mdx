@@ -9,7 +9,7 @@ Create a sandbox, stop and restart it as needed, and remove it when you are fini
 ## Create a sandbox
 
 <Note>
-By default, sandboxes created through a local SDK stop when your application exits. To keep one running, [detach it](#keep-a-sandbox-running). Cloud sandboxes keep running until stopped or removed, subject to their lifetime limits.
+New local sandboxes use direct (daemonless) mode by default, following process-owned behavior unless [detached](#keep-a-sandbox-running). Opt into [supervised mode](/operations/supervisor) (`--supervised` or `.mode(|m| m.supervised())`) when you want the home-scoped supervisor to own lifecycle and keep sandboxes running across client disconnects or restarts. Cloud sandboxes keep running until stopped or removed, subject to their lifetime limits.
 </Note>
 
 Creating a sandbox starts it and waits until it is ready for commands. Give it a name so you can find it later. Names must be non-empty and no longer than 128 UTF-8 bytes.
@@ -280,7 +280,7 @@ Use the running-sandbox lookup to combine lookup and startup without creating a 
 
 ## Keep a sandbox running
 
-Detach a local sandbox when it should keep running after the client process exits. You can reconnect to it later by name. On Linux, the SDK collects the VM’s exit status after it stops, including while you retain the detached object. This cleanup does not stop a running detached sandbox.
+Detach a direct-mode local sandbox when it should keep running after the client process exits. You can reconnect to it later by name. On Linux, the SDK collects the VM’s exit status after it stops, including while you retain the detached object. This cleanup does not stop a running detached sandbox. Supervised local sandboxes already keep running when a client disconnects.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -318,7 +318,7 @@ msb run -d python --name worker
 ```
 </CodeGroup>
 
-Detach an existing sandbox to let it keep running after its handle is released:
+Detach an existing direct-mode sandbox to let it keep running after its handle is released. Dropping a supervised SDK handle only disconnects that client; it never transfers or releases supervisor ownership:
 
 ## List and inspect
 

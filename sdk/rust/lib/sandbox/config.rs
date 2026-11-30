@@ -668,6 +668,25 @@ impl SandboxConfig {
         self.restored_exec_limits = None;
     }
 
+    /// Rehydrate non-persisted local create behavior after supervisor admission.
+    #[doc(hidden)]
+    pub fn apply_supervised_create_options(
+        &mut self,
+        options: microsandbox_protocol::supervisor::SandboxCreateOptions,
+    ) {
+        if options.registry_anonymous {
+            self.registry_auth = Some(microsandbox_types::RegistryAuth::Anonymous);
+        }
+        self.insecure = options.registry_insecure;
+        self.ca_certs = options
+            .registry_ca_certs
+            .into_iter()
+            .map(|certificate| certificate.into_vec())
+            .collect();
+        self.replace_existing = options.replace_existing;
+        self.replace_with_timeout = std::time::Duration::from_millis(options.replace_timeout_ms);
+    }
+
     /// Apply the composed patches, then resolve sandbox defaults that depend on the final values.
     pub(super) fn apply_layers(
         &mut self,
@@ -3235,6 +3254,7 @@ mod layering_tests {
             database: _,
             paths: _,
             runtime: _,
+            supervisor: _,
             registries: _,
             ssh: _,
             metrics: _,
@@ -3368,6 +3388,7 @@ mod layering_tests {
             json!({"database":{"max_connections":11}}),
             json!({"paths":{"msb":"/host/msb"}}),
             json!({"runtime":{"block_writeback":{"mode":"off"}}}),
+            json!({"supervisor":{"enabled":false}}),
             json!({"registries":{"ca_certs":"/host/ca.pem"}}),
             json!({"ssh":{"inactivity_timeout_secs":30}}),
             json!({"metrics":{"capacity":128}}),

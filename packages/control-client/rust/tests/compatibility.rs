@@ -168,7 +168,10 @@ async fn generation_one_welcome(peer: &mut DuplexStream) {
     let raw = codec::read_raw_frame(peer).await.unwrap();
     let envelope = Envelope::decode(&raw.body).unwrap();
     let hello: ControlHello = envelope.payload().unwrap();
-    assert_eq!((hello.min_generation, hello.max_generation), (1, 2));
+    assert_eq!(
+        (hello.min_generation, hello.max_generation),
+        (1, CONTROL_GENERATION)
+    );
     let selected = ControlWelcome {
         protocol: CONTROL_PROTOCOL.into(),
         generation: 1,

@@ -28,6 +28,12 @@ pub enum SupervisorMessageType {
     /// Facility result.
     #[strum(serialize = "supervisor.capabilities.result")]
     CapabilitiesResult,
+    /// Request an ordinary zero-obligation supervisor shutdown.
+    #[strum(serialize = "supervisor.stop")]
+    Stop,
+    /// Ordinary shutdown admission result.
+    #[strum(serialize = "supervisor.stop.result")]
+    StopResult,
     /// Durable catalog watch.
     #[strum(serialize = "supervisor.watch")]
     Watch,
@@ -52,6 +58,9 @@ pub enum SupervisorMessageType {
     /// Sandbox graceful-stop mutation.
     #[strum(serialize = "sandbox.stop")]
     SandboxStop,
+    /// Sandbox graceful-drain mutation.
+    #[strum(serialize = "sandbox.drain")]
+    SandboxDrain,
     /// Sandbox forced-stop mutation.
     #[strum(serialize = "sandbox.kill")]
     SandboxKill,
@@ -64,6 +73,21 @@ pub enum SupervisorMessageType {
     /// Sandbox modification mutation.
     #[strum(serialize = "sandbox.modify")]
     SandboxModify,
+    /// Pause a resident sandbox runtime.
+    #[strum(serialize = "sandbox.pause")]
+    SandboxPause,
+    /// Resume a resident sandbox runtime.
+    #[strum(serialize = "sandbox.resume")]
+    SandboxResume,
+    /// Refresh durable sandbox activity.
+    #[strum(serialize = "sandbox.touch")]
+    SandboxTouch,
+    /// Fork one or many sandbox children.
+    #[strum(serialize = "sandbox.fork")]
+    SandboxFork,
+    /// Compact root or owned sandbox disks.
+    #[strum(serialize = "sandbox.compact")]
+    SandboxCompact,
     /// Sandbox inspection query.
     #[strum(serialize = "sandbox.inspect")]
     SandboxInspect,
@@ -76,6 +100,15 @@ pub enum SupervisorMessageType {
     /// Paginated sandbox list result.
     #[strum(serialize = "sandbox.list.result")]
     SandboxListResult,
+    /// Capture a snapshot from a supervised sandbox.
+    #[strum(serialize = "snapshot.create")]
+    SnapshotCreate,
+    /// Capture a snapshot archive from a supervised sandbox.
+    #[strum(serialize = "snapshot.create_archive")]
+    SnapshotCreateArchive,
+    /// Restore a snapshot into a supervised sandbox.
+    #[strum(serialize = "snapshot.restore")]
+    SnapshotRestore,
     /// Accepted mutation result.
     #[strum(serialize = "operation.accepted")]
     OperationAccepted,
@@ -100,6 +133,9 @@ pub enum SupervisorMessageType {
     /// Operation retry request.
     #[strum(serialize = "operation.retry")]
     OperationRetry,
+    /// Attach refreshed transient authority to a blocked operation.
+    #[strum(serialize = "operation.provide_inputs")]
+    OperationProvideInputs,
     /// Cancel or retry result.
     #[strum(serialize = "operation.action.result")]
     OperationActionResult,

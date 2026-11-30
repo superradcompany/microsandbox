@@ -41,6 +41,7 @@ pub mod ssh;
 pub mod start;
 pub mod stop;
 pub mod storage;
+pub mod supervisor;
 pub mod touch;
 pub mod uninstall;
 pub mod volume;

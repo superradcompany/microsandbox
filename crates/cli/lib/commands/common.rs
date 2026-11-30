@@ -153,6 +153,18 @@ pub struct SandboxOpts {
     #[arg(short, long)]
     pub name: Option<String>,
 
+    /// Use daemonless direct lifecycle ownership (the default for new local sandboxes).
+    #[arg(long, conflicts_with = "supervised")]
+    pub direct: bool,
+
+    /// Opt into durable supervisor lifecycle ownership for this new sandbox.
+    #[arg(long, conflicts_with = "direct")]
+    pub supervised: bool,
+
+    /// Require the home supervisor to already be running.
+    #[arg(long, requires = "supervised")]
+    pub require_running: bool,
+
     /// Number of virtual CPUs to allocate.
     #[arg(short = 'c', long)]
     pub cpus: Option<u8>,
@@ -1149,6 +1161,9 @@ impl SandboxOpts {
     /// Returns true if any creation-time configuration flag was set.
     pub fn has_creation_flags(&self) -> bool {
         let base = self.cpus.is_some()
+            || self.direct
+            || self.supervised
+            || self.require_running
             || self.max_cpus.is_some()
             || self.cpu_placement.is_some()
             || self.placement_profile.is_some()
@@ -1424,6 +1439,15 @@ fn apply_sandbox_opts_inner(
     opts: &SandboxOpts,
     _apply_cli_network_policy: bool,
 ) -> anyhow::Result<SandboxBuilder> {
+    if opts.direct {
+        builder = builder.mode(|mode| mode.direct());
+    } else if opts.supervised {
+        builder = if opts.require_running {
+            builder.mode(|mode| mode.supervised().require_running())
+        } else {
+            builder.mode(|mode| mode.supervised())
+        };
+    }
     // --- Basic resources ---
     if let Some(cpus) = opts.cpus {
         builder = builder.cpus(cpus);
@@ -3801,6 +3825,24 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn require_running_is_scoped_to_explicit_supervised_mode() {
+        let matches = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from(["test", "--supervised", "--require-running"])
+            .unwrap();
+        let opts = SandboxOpts::from_arg_matches(&matches).unwrap();
+        assert!(opts.supervised);
+        assert!(opts.require_running);
+
+        let error = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from(["test", "--require-running"])
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
 
     #[cfg(feature = "net")]
     #[tokio::test]

@@ -63,7 +63,9 @@ use microsandbox_protocol::{
     exec::ExecRlimit,
 };
 use microsandbox_runtime::ipc::SandboxLifecycleGuard;
-use microsandbox_runtime::launch::{FileMountConfig, LaunchConfig, Lifecycle};
+use microsandbox_runtime::launch::{
+    FileMountConfig, LaunchConfig, Lifecycle, RuntimeSupervisionConfig,
+};
 use microsandbox_runtime::vm::{MetricsSlotHandoff, StartupCommand};
 #[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
@@ -325,6 +327,14 @@ impl LocalContext {
         let launch_contract = launch_contract::resolve(&resolved_runtime.msb_path).await?;
         let retention_supported = launch_contract.machine
             && launch_contract::supports_configuration_retention(&resolved_runtime.msb_path).await;
+        let runtime_supervision =
+            crate::supervisor::current_effect_lineage().map(|lineage| RuntimeSupervisionConfig {
+                sandbox_lineage_id: lineage,
+                runtime_boot_id: rand::random(),
+            });
+        if runtime_supervision.is_some() {
+            launch_contract::require_runtime_supervision(&resolved_runtime.msb_path).await?;
+        }
         // A stopped sandbox may have been edited without a runtime installed, or
         // the selected executable may have changed since creation. Validate its
         // effective configuration here for both initial launch and later starts.
@@ -411,6 +421,11 @@ impl LocalContext {
         let sandbox_dir = global.sandboxes_dir().join(&config.spec.name);
         let log_dir = sandbox_dir.join("logs");
         let runtime_dir = sandbox_dir.join("runtime");
+        #[cfg(unix)]
+        let runtime_state_files = runtime_supervision
+            .as_ref()
+            .map(|supervision| prepare_runtime_state_files(&runtime_dir, supervision))
+            .transpose()?;
         let db_dir = global.home().join(DB_SUBDIR);
         let db_path = db_dir.join(DB_FILENAME);
 
@@ -597,6 +612,7 @@ impl LocalContext {
         } else {
             None
         };
+        launch.runtime_supervision = runtime_supervision;
         #[cfg(target_os = "linux")]
         let branch_memory_fd = config
             .branch_memory
@@ -714,6 +730,13 @@ impl LocalContext {
                 .map(|pipe| pipe.read_fd.as_raw_fd());
             let startup_write_fd = startup_pipe.as_ref().map(|pipe| pipe.write_fd.as_raw_fd());
             let lifecycle_lock_fd = lifecycle_guard.as_raw_fd();
+            let runtime_state_fds = runtime_state_files.as_ref().map(|files| {
+                [
+                    files[0].as_raw_fd(),
+                    files[1].as_raw_fd(),
+                    files[2].as_raw_fd(),
+                ]
+            });
             // Parent descriptors remain CLOEXEC; only this child admits its own locks.
             let mut disk_lock_fds: Vec<i32> = disk_locks.iter().map(AsRawFd::as_raw_fd).collect();
             unsafe {
@@ -734,6 +757,22 @@ impl LocalContext {
                         lifecycle_lock_fd,
                         microsandbox_runtime::vm::LIFECYCLE_LOCK_FD,
                     );
+                    let mut runtime_state_mappings = runtime_state_fds.map(|fds| {
+                        [
+                            InheritedFdMapping::new(
+                                fds[0],
+                                microsandbox_runtime::launch::RUNTIME_JOURNAL_FD,
+                            ),
+                            InheritedFdMapping::new(
+                                fds[1],
+                                microsandbox_runtime::launch::RUNTIME_PROJECTION_A_FD,
+                            ),
+                            InheritedFdMapping::new(
+                                fds[2],
+                                microsandbox_runtime::launch::RUNTIME_PROJECTION_B_FD,
+                            ),
+                        ]
+                    });
                     #[cfg(target_os = "linux")]
                     let mut memory_mapping = branch_memory_fd.map(|fd| {
                         InheritedFdMapping::new(fd, microsandbox_runtime::vm::BRANCH_MEMORY_FD)
@@ -743,7 +782,9 @@ impl LocalContext {
                     // open files that pipe/tempfile allocation lands on one of the
                     // fixed inherited fd numbers. Move those sources away before
                     // any dup2 call can overwrite a later source fd.
-                    let mut next_spare_fd = microsandbox_runtime::vm::LIFECYCLE_LOCK_FD + 1;
+                    let mut next_spare_fd = microsandbox_runtime::launch::RUNTIME_PROJECTION_B_FD
+                        .max(microsandbox_runtime::vm::LIFECYCLE_LOCK_FD)
+                        + 1;
                     move_reserved_source_fd(&mut config_mapping, &mut next_spare_fd)?;
                     if let Some(mapping) = parent_watch_mapping.as_mut() {
                         move_reserved_source_fd(mapping, &mut next_spare_fd)?;
@@ -752,6 +793,11 @@ impl LocalContext {
                         move_reserved_source_fd(mapping, &mut next_spare_fd)?;
                     }
                     move_reserved_source_fd(&mut lifecycle_mapping, &mut next_spare_fd)?;
+                    if let Some(mappings) = runtime_state_mappings.as_mut() {
+                        for mapping in mappings {
+                            move_reserved_source_fd(mapping, &mut next_spare_fd)?;
+                        }
+                    }
                     #[cfg(target_os = "linux")]
                     if let Some(mapping) = memory_mapping.as_mut() {
                         move_reserved_source_fd(mapping, &mut next_spare_fd)?;
@@ -768,6 +814,11 @@ impl LocalContext {
                         dup_inherited_fd(mapping.src, mapping.dst)?;
                     }
                     dup_inherited_fd(lifecycle_mapping.src, lifecycle_mapping.dst)?;
+                    if let Some(mappings) = runtime_state_mappings {
+                        for mapping in mappings {
+                            dup_inherited_fd(mapping.src, mapping.dst)?;
+                        }
+                    }
                     #[cfg(target_os = "linux")]
                     if let Some(mapping) = memory_mapping {
                         dup_inherited_fd(mapping.src, mapping.dst)?;
@@ -1586,12 +1637,56 @@ fn inherited_fd_source_needs_spare(src: i32, dst: i32) -> bool {
     src != dst
         && matches!(
             src,
-            microsandbox_runtime::vm::CONFIG_FD
+            microsandbox_runtime::launch::RUNTIME_JOURNAL_FD
+                | microsandbox_runtime::launch::RUNTIME_PROJECTION_A_FD
+                | microsandbox_runtime::launch::RUNTIME_PROJECTION_B_FD
+                | microsandbox_runtime::vm::CONFIG_FD
                 | microsandbox_runtime::vm::BRANCH_MEMORY_FD
                 | microsandbox_runtime::vm::PARENT_WATCH_FD
                 | microsandbox_runtime::vm::STARTUP_FD
                 | microsandbox_runtime::vm::LIFECYCLE_LOCK_FD
         )
+}
+
+/// Create a run-private state set before the sandbox process loses directory authority.
+#[cfg(unix)]
+fn prepare_runtime_state_files(
+    runtime_dir: &Path,
+    supervision: &RuntimeSupervisionConfig,
+) -> MicrosandboxResult<[File; 3]> {
+    let state_dir = microsandbox_runtime::runtime_capability::runtime_state_directory(
+        runtime_dir,
+        &supervision.runtime_boot_id,
+        true,
+    )
+    .map_err(MicrosandboxError::Runtime)?;
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
+
+    let open = |name: &str| -> std::io::Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(state_dir.join(name))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    };
+
+    // A random boot identity makes collisions exceptional. Refusing `create_new` collisions keeps
+    // old evidence immutable instead of silently recycling another run's state capability.
+    let files = [
+        open("runtime.journal")?,
+        open("runtime.projection.a")?,
+        open("runtime.projection.b")?,
+    ];
+    microsandbox_runtime::runtime_capability::validate_runtime_state_files([
+        &files[0], &files[1], &files[2],
+    ])
+    .map_err(|error| MicrosandboxError::Runtime(error.to_string()))?;
+    Ok(files)
 }
 
 /// Select disk-lock inheritance only in the forked child, before reserved fd mappings.

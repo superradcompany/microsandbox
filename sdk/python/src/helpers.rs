@@ -21,6 +21,8 @@ use crate::snapshot::PySnapshot;
 /// Lifecycle mode is retained on the builder for every creation terminal.
 const KNOWN_CREATE_KWARGS: &[&str] = &[
     "image",
+    "mode",
+    "supervisor_start_policy",
     "memory",
     "cpus",
     "max_memory",
@@ -360,6 +362,8 @@ pub(crate) fn restore_builder_from_reference(
             "external_mount_policy",
             "dangerously_inherit_resources",
             "allow_missing_resources",
+            "mode",
+            "supervisor_start_policy",
         ]
         .contains(&key.as_str())
         {
@@ -370,6 +374,40 @@ pub(crate) fn restore_builder_from_reference(
     }
     if let Some(cpus) = extract_opt::<u8>(kwargs, "cpus")? {
         builder = builder.cpus(cpus);
+    }
+    let mode = extract_opt::<String>(kwargs, "mode")?;
+    let start_policy = extract_opt::<String>(kwargs, "supervisor_start_policy")?;
+    if start_policy
+        .as_deref()
+        .is_some_and(|value| value != "autostart" && value != "require_running")
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "supervisor_start_policy must be autostart or require_running",
+        ));
+    }
+    // Preserve omission for global policy; a start policy explicitly requests supervision.
+    if mode.is_some() || start_policy.is_some() {
+        builder = match mode.as_deref().unwrap_or("supervised") {
+            "direct" if start_policy.is_some() => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "supervisor_start_policy is only valid in supervised mode",
+                ));
+            }
+            "direct" => builder.mode(|mode| mode.direct()),
+            "supervised" => builder.mode(|mode| {
+                let supervised = mode.supervised();
+                if start_policy.as_deref() == Some("require_running") {
+                    supervised.require_running()
+                } else {
+                    supervised
+                }
+            }),
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "mode must be supervised or direct",
+                ));
+            }
+        };
     }
     if let Some(memory) = extract_memory_mib(kwargs, "memory")? {
         builder = builder.memory(memory);
@@ -653,6 +691,42 @@ pub(crate) fn sandbox_builder_with_context(
     let mut builder = microsandbox::Sandbox::ctx(context.as_ref()).builder(name);
     if let Some(detached) = kwargs.get_item("detached")? {
         builder = builder.detached(detached.extract::<bool>()?);
+    }
+    let mode = extract_opt::<String>(kwargs, "mode")?;
+    let start_policy = extract_opt::<String>(kwargs, "supervisor_start_policy")?;
+    // Preserve omission for global policy; a start policy explicitly requests supervision.
+    if mode.is_some() || start_policy.is_some() {
+        builder = match mode.as_deref().unwrap_or("supervised") {
+            "direct" if start_policy.is_some() => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "supervisor_start_policy is only valid in supervised mode",
+                ));
+            }
+            "direct" => builder.mode(|mode| mode.direct()),
+            "supervised" => {
+                if start_policy
+                    .as_deref()
+                    .is_some_and(|value| value != "autostart" && value != "require_running")
+                {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "supervisor_start_policy must be autostart or require_running",
+                    ));
+                }
+                builder.mode(|mode| {
+                    let supervised = mode.supervised();
+                    if start_policy.as_deref() == Some("require_running") {
+                        supervised.require_running()
+                    } else {
+                        supervised
+                    }
+                })
+            }
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "mode must be supervised or direct",
+                ));
+            }
+        };
     }
 
     {

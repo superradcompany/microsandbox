@@ -321,8 +321,8 @@ fn neutral_envelope_preserves_existing_agent_encoding() {
         assert_eq!(agent_bytes, neutral_bytes, "agent generation {generation}");
     }
     assert_eq!(
-        CONTROL_GENERATION, 2,
-        "agent observations must not bump control generation"
+        CONTROL_GENERATION, 3,
+        "control peaks at fenced runtime execution, independently of agent observations"
     );
 }
 
@@ -454,7 +454,7 @@ fn handshake_limits_and_generation_are_validated_in_both_directions() {
             welcome.max_frame_size,
             welcome.max_in_flight
         ),
-        (2, 8192, 4)
+        (CONTROL_GENERATION, 8192, 4)
     );
     welcome.validate_for(&hello).unwrap();
     let mut bad = welcome.clone();
@@ -466,7 +466,7 @@ fn handshake_limits_and_generation_are_validated_in_both_directions() {
     bad = welcome;
     bad.generation = 8;
     assert!(bad.validate_for(&hello).is_err());
-    hello.min_generation = 3;
+    hello.min_generation = CONTROL_GENERATION + 1;
     assert_eq!(
         ControlWelcome::negotiate(&hello, 64).unwrap_err().code,
         "unsupported_generation"
@@ -661,6 +661,36 @@ fn generation_two_inventory_and_requests_are_additive() {
         generation_one.v = 1;
         assert!(ControlOperation::from_envelope(&generation_one, 1).is_err());
     }
+}
+
+#[test]
+fn generation_three_fencing_inventory_is_additive() {
+    let mut names = CONTROL_GENERATION_THREE_MESSAGES.to_vec();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), CONTROL_GENERATION_THREE_MESSAGES.len());
+    assert!(
+        names
+            .iter()
+            .all(|name| control_message_min_generation(name) == Some(3))
+    );
+
+    let command = Envelope::new(2, "control.pause", &Pause::default())
+        .unwrap()
+        .encode()
+        .unwrap();
+    let request = FencedRequest {
+        request_id: "request-1".into(),
+        runtime_boot_id: "boot-1".into(),
+        expected_revision: Some(u64::MAX),
+        operation_id: Some("operation-1".into()),
+        command,
+    };
+    let envelope = Envelope::new(3, "control.execute", &request).unwrap();
+    assert!(matches!(
+        ControlOperation::from_envelope(&envelope, 3).unwrap(),
+        ControlOperation::Fenced(decoded) if decoded == request
+    ));
 }
 
 #[test]

@@ -19,6 +19,7 @@ members = [
     "crates/migration",
     "crates/protocol",
     "crates/runtime",
+    "crates/supervisor",
     "crates/testing/init",
     "crates/testing/macros",
     "crates/testing/utils",
@@ -95,6 +96,7 @@ microsandbox-migration = { version = "=0.8.4", path = "crates/migration" }
 microsandbox-network = { version = "=0.8.4", path = "crates/network", default-features = false }
 microsandbox-protocol = { version = "=0.8.4", path = "crates/protocol" }
 microsandbox-runtime = { version = "=0.8.4", path = "crates/runtime", default-features = false }
+microsandbox-supervisor = { version = "=0.8.4", path = "crates/supervisor", default-features = false }
 microsandbox-utils = { version = "=0.8.4", path = "crates/utils" }
 microsandbox-vsock = { version = "=0.8.4", path = "crates/vsock" }
 # Keep runtime APIs and shared metrics types on the same published release.

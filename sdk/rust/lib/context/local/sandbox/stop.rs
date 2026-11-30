@@ -97,6 +97,9 @@ impl LocalContext {
         id: i32,
         ephemeral: bool,
     ) -> MicrosandboxResult<()> {
+        if let Some(sandbox) = crate::supervisor::supervised_locator(self, name, Some(id)).await? {
+            return crate::supervisor::stop(self, name, sandbox).await;
+        }
         self.stop_complete_generation(name, id, ephemeral, None)
             .await
     }

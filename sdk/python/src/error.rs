@@ -224,9 +224,10 @@ pub fn to_py_err(err: microsandbox::MicrosandboxError) -> PyErr {
         let (cls_name, msg) = match &err {
             RuntimeNotInstalled(_) => ("RuntimeNotInstalledError", err.to_string()),
             RuntimeIncomplete(_) => ("RuntimeIncompleteError", err.to_string()),
-            InvalidConfig(_) | InvalidWorkdir { .. } | MissingRestoreBindings { .. } => {
-                ("InvalidConfigError", err.to_string())
-            }
+            SupervisorDisabled
+            | InvalidConfig(_)
+            | InvalidWorkdir { .. }
+            | MissingRestoreBindings { .. } => ("InvalidConfigError", err.to_string()),
             NoDefaultCommand => ("NoDefaultCommandError", err.to_string()),
             CloudHttp { .. } => ("CloudHttpError", err.to_string()),
             ModificationNotConfirmed { .. } => ("ModificationNotConfirmedError", err.to_string()),
@@ -385,6 +386,24 @@ mod tests {
             .unwrap()
             .set_item("microsandbox", package)
             .unwrap();
+    }
+
+    #[test]
+    fn supervisor_optout_keeps_its_configuration_error_class() {
+        Python::initialize();
+        Python::attach(|py| {
+            import_source_errors(py);
+            let error = microsandbox::MicrosandboxError::SupervisorDisabled;
+            let message = error.to_string();
+            let raised = to_py_err(error);
+            let class = py
+                .import("microsandbox.errors")
+                .unwrap()
+                .getattr("InvalidConfigError")
+                .unwrap();
+            assert!(raised.value(py).is_instance(&class).unwrap());
+            assert_eq!(raised.value(py).str().unwrap().to_string(), message);
+        });
     }
 
     #[test]

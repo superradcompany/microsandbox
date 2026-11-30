@@ -66,6 +66,57 @@ func TestRestoreOmittedControlsRemainAbsent(t *testing.T) {
 	}
 }
 
+func TestRestoreModeOptionsReachFFI(t *testing.T) {
+	cases := []struct {
+		name        string
+		option      RestoreOption
+		mode        string
+		startPolicy string
+	}{
+		{"direct", WithRestoreDirectMode(), "direct", ""},
+		{"supervised", WithRestoreSupervisedMode(SupervisorRequireRunning), "supervised", "require_running"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			var config RestoreConfig
+			test.option(&config)
+			if err := validateRestoreConfig(config); err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := json.Marshal(buildFFIRestoreOptions("baseline", config))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(encoded, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got["mode"] != test.mode {
+				t.Fatalf("mode = %v, want %q", got["mode"], test.mode)
+			}
+			if test.startPolicy == "" {
+				if _, present := got["supervisor_start_policy"]; present {
+					t.Fatalf("direct restore emitted supervisor start policy: %s", encoded)
+				}
+			} else if got["supervisor_start_policy"] != test.startPolicy {
+				t.Fatalf("supervisor_start_policy = %v, want %q", got["supervisor_start_policy"], test.startPolicy)
+			}
+		})
+	}
+}
+
+func TestRestoreModeValidationRejectsInvalidCombinations(t *testing.T) {
+	for _, config := range []RestoreConfig{
+		{Mode: SandboxModeDirect, SupervisorStartPolicy: SupervisorAutostart},
+		{Mode: SandboxMode("unknown")},
+		{Mode: SandboxModeSupervised, SupervisorStartPolicy: SupervisorStartPolicy("unknown")},
+	} {
+		if err := validateRestoreConfig(config); err == nil {
+			t.Fatalf("invalid restore mode configuration was accepted: %#v", config)
+		}
+	}
+}
+
 func TestRestoreConnectionLimitsPreserveExplicitZero(t *testing.T) {
 	for _, tcp := range []struct {
 		name   string

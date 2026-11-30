@@ -224,6 +224,10 @@ impl BackendConfig {
             higher = patch.clone().overlay(higher);
         }
         self.defaults = Self::compose_defaults(builtins, self.defaults, builder, runtime.paths);
+        let supervisor = super::SupervisorConfigPatch::from_env(&self.managed.supervisor)?;
+        self.defaults = self
+            .defaults
+            .overlay(GlobalConfigPatch::new().supervisor(supervisor));
         let mut resolved = self.global_layers().build().into_config();
         super::runtime_paths::resolve(&mut resolved)?;
         resolved.validate_sandbox_defaults()?;

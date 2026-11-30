@@ -413,6 +413,11 @@ impl SnapshotOps for LocalContext {
         mut config: SnapshotConfig,
     ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
         Box::pin(async move {
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(self, &config.source_sandbox, None).await?
+            {
+                return crate::supervisor::create_snapshot(backend, self, sandbox, config).await;
+            }
             config.dest_dir = config.dest_dir.map(std::path::absolute).transpose()?;
             from_artifact(backend, create::create_checkpoint(self, config).await?)
         })
@@ -424,6 +429,11 @@ impl SnapshotOps for LocalContext {
         mut config: SnapshotConfig,
     ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
         Box::pin(async move {
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(self, &config.source_sandbox, None).await?
+            {
+                return crate::supervisor::create_snapshot(backend, self, sandbox, config).await;
+            }
             config.dest_dir = config.dest_dir.map(std::path::absolute).transpose()?;
             from_artifact(backend, create::create_snapshot(self, config).await?)
         })
@@ -436,6 +446,16 @@ impl SnapshotOps for LocalContext {
         expected: &'a crate::sandbox::SandboxId,
     ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
         Box::pin(async move {
+            let expected_id = expected
+                .as_str()
+                .strip_prefix("local:")
+                .and_then(|value| value.parse::<i32>().ok());
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(self, &config.source_sandbox, expected_id)
+                    .await?
+            {
+                return crate::supervisor::create_snapshot(backend, self, sandbox, config).await;
+            }
             config.dest_dir = config.dest_dir.map(std::path::absolute).transpose()?;
             from_artifact(
                 backend,
@@ -452,6 +472,14 @@ impl SnapshotOps for LocalContext {
     ) -> BoxFuture<'a, MicrosandboxResult<SnapshotArchive>> {
         Box::pin(async move {
             let out = std::path::absolute(out)?;
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(self, &config.source_sandbox, None).await?
+            {
+                return crate::supervisor::create_snapshot_archive(
+                    self, sandbox, config, &out, plain_tar,
+                )
+                .await;
+            }
             create::create_snapshot_archive(self, config, &out, plain_tar).await
         })
     }

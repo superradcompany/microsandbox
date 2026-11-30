@@ -14,6 +14,64 @@ pub type DiskCompactionResult = microsandbox_types::DiskCompactionResult;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Empty {}
 
+/// Runtime lifecycle projected alongside every fenced control response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeLifecycleState {
+    /// Guest vCPUs and admitted workers may run.
+    Running,
+    /// One executor-owned operation is establishing a quiesced boundary.
+    Quiescing,
+    /// Execution is paused and externally visible writers remain fenced.
+    Quiesced,
+    /// Runtime is permanently fenced from further work.
+    Retiring,
+}
+
+/// Immutable runtime incarnation and its monotonic successful-mutation revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeState {
+    /// Identity generated once for this runtime process boot.
+    pub runtime_boot_id: String,
+    /// Successful-mutation revision within this runtime boot.
+    pub revision: u64,
+    /// Current executor lifecycle.
+    pub lifecycle: RuntimeLifecycleState,
+}
+
+/// Generation-three wrapper for an exact, typed generation-one or generation-two operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FencedRequest {
+    /// Caller-generated idempotency identity scoped to this runtime boot.
+    pub request_id: String,
+    /// Exact runtime incarnation this request is allowed to mutate.
+    pub runtime_boot_id: String,
+    /// Optional compare-and-swap against the runtime mutation revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    /// Stable supervisor operation identity, when the effect belongs to one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    /// Exact encoded nested control envelope. Its name and payload still pass normal typed dispatch.
+    #[serde(with = "serde_bytes")]
+    pub command: Vec<u8>,
+}
+
+/// Generation-three reply preserving the exact typed nested operation response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FencedResult {
+    /// Correlated idempotency identity.
+    pub request_id: String,
+    /// Runtime identity and revision observed after execution.
+    pub runtime: RuntimeState,
+    /// Exact encoded nested response envelope.
+    #[serde(with = "serde_bytes")]
+    pub response: Vec<u8>,
+}
+
 /// Facilities available for this runtime and VM configuration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {

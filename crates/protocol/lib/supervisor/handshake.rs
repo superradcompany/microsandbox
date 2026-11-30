@@ -24,10 +24,10 @@ pub const MAX_SUPERVISOR_FRAME_SIZE: u32 = 1024 * 1024;
 pub const MAX_SUPERVISOR_HANDSHAKE_FRAME_SIZE: u32 = 16 * 1024;
 /// Default application frame ceiling requested by clients.
 pub const DEFAULT_SUPERVISOR_FRAME_SIZE: u32 = 256 * 1024;
-/// Default number of concurrent correlation IDs.
-pub const DEFAULT_SUPERVISOR_MAX_IN_FLIGHT: u32 = 32;
-/// Default number of concurrent watch streams.
-pub const DEFAULT_SUPERVISOR_MAX_WATCHES: u32 = 8;
+/// Default negotiated concurrent-correlation ceiling; it does not eagerly allocate slots.
+pub const DEFAULT_SUPERVISOR_MAX_IN_FLIGHT: u32 = 1_024;
+/// Default negotiated watch ceiling within `max_in_flight`; it does not eagerly allocate slots.
+pub const DEFAULT_SUPERVISOR_MAX_WATCHES: u32 = 256;
 /// Deadline for dial plus preamble and framed negotiation.
 pub const DEFAULT_SUPERVISOR_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Default local unary wait; it never implies cancellation or retry.
@@ -49,14 +49,16 @@ pub struct SupervisorLimits {
     pub max_watches: u32,
 }
 
-/// Supervisor launch policy reported to clients.
+/// Immutable lifetime policy of the connected supervisor process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchProfile {
-    /// Sandboxes are supervised without a host jail profile.
-    Supervised,
-    /// Sandboxes are supervised and launched with the initial Linux jail profile.
-    JailedLinuxV1,
+    /// A client started the supervisor and it may exit after an idle grace period.
+    Autostarted,
+    /// An administrator explicitly started the supervisor for this login session.
+    Explicit,
+    /// An operating-system service manager owns the supervisor lifetime.
+    ServiceManaged,
 }
 
 /// Opening client offer, always carried in a generation-one envelope.

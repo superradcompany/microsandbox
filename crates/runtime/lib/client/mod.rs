@@ -19,5 +19,7 @@ pub mod maintenance;
 pub mod memory_handoff;
 pub mod restored_exec_limits;
 pub mod retention;
+pub mod runtime_capability;
+pub mod runtime_state;
 pub mod startup_progress;
 pub mod writeback_recovery;

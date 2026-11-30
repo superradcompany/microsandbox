@@ -4,8 +4,8 @@ import {
   CborEnvelopeCodec, WireError, decodeEnvelope, decodeFrame, encodeEnvelope, encodeRecord,
 } from "@microsandbox/protocol-client";
 import {
-  CompactDisks, ControlClientError, CreateBranch, CreateCheckpoint, CreateDiskCheckpoint,
-  GetCapabilities, GetCpuState, GetMemoryState, GetPauseState, GetRuntimeCapabilities,
+  CompactDisks, ControlClientError, CreateBranch, CreateCheckpoint, CreateDiskCheckpoint, Fenced,
+  GetCapabilities, GetCpuState, GetMemoryState, GetPauseState, GetRuntimeCapabilities, GetRuntimeState,
   GrowRootDisk, PauseRuntime, ResumeRuntime, SetCpuTarget, SetMemoryTarget, UpdateSecrets,
   MiB, GiB, KiB, decodeCapabilities, decodeControlError, decodeCpuState, decodeHello,
   decodeMemoryState, decodeSecretsResult, decodeSecretsUpdate, decodeWelcome,
@@ -183,4 +183,28 @@ it("rejects malformed generation-two requests before transport admission", () =>
   expect(() => new CompactDisks({
     target: { kind: "disk", guest_path: "bad\ud800" }, dry_run: false,
   })).toThrow(WireError);
+});
+
+it("preserves typed generation-two operations inside generation-three fences", () => {
+  const state = { runtime_boot_id: "boot-1", revision: 7, lifecycle: "running" as const };
+  expect(new GetRuntimeState().decode(frame("control.runtime.state", state, 1, 3))).toEqual({
+    ...state, revision: 7n,
+  });
+
+  const request = new Fenced(new PauseRuntime(), "request-1", "boot-1", 7n, "operation-1");
+  const outer = request.message();
+  expect(outer.type).toBe("control.execute");
+  const nestedResponse = encodeEnvelope({
+    v: 2,
+    t: "control.pause.state",
+    p: encodeRecord({ paused: true, recovery_required: false }),
+  });
+  expect(request.decode(frame("control.execute.result", {
+    request_id: "request-1",
+    runtime: { ...state, revision: 8 },
+    response: nestedResponse,
+  }, 1, 3))).toEqual([
+    { paused: true, recovery_required: false },
+    { ...state, revision: 8n },
+  ]);
 });

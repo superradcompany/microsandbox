@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BranchCreate, CheckpointCreate, ControlRequest, CpuTarget, DiskCheckpointCreate, DiskCompact,
-    Empty, MemoryTarget, Pause, RootDiskGrow, SecretsResult, SecretsUpdate,
+    Empty, FencedRequest, MemoryTarget, Pause, RootDiskGrow, SecretsResult, SecretsUpdate,
 };
 use crate::wire::{Envelope, WireError, decode_value, validate_record};
 
@@ -31,6 +31,13 @@ pub const CONTROL_GENERATION_TWO_MESSAGES: &[&str] = &[
     "control.root-disk.state",
     "control.disk.compact",
     "control.disk.compact.result",
+];
+
+/// Application messages introduced by framed control generation three.
+pub const CONTROL_GENERATION_THREE_MESSAGES: &[&str] = &[
+    "control.runtime.state",
+    "control.execute",
+    "control.execute.result",
 ];
 
 //--------------------------------------------------------------------------------------------------
@@ -109,6 +116,10 @@ pub enum ControlOperation {
     RootDiskGrow(RootDiskGrow),
     /// Compact selected owned disk chains.
     DiskCompact(DiskCompact),
+    /// Inspect the runtime boot identity and mutation revision.
+    RuntimeState,
+    /// Execute one nested typed operation with boot, revision, and replay fencing.
+    Fenced(FencedRequest),
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -147,6 +158,11 @@ impl ControlOperation {
             return Err(WireError::InvalidRecord);
         }
         let operation = match envelope.t.as_str() {
+            "control.runtime.state" if generation >= 3 => {
+                envelope.payload::<Empty>()?;
+                Self::RuntimeState
+            }
+            "control.execute" if generation >= 3 => Self::Fenced(envelope.payload()?),
             "control.checkpoint.create" if generation >= 2 => {
                 Self::CheckpointCreate(envelope.payload()?)
             }
@@ -200,6 +216,9 @@ pub fn control_message_min_generation(name: &str) -> Option<u8> {
             | "control.labels.result"
     ) {
         return Some(2);
+    }
+    if CONTROL_GENERATION_THREE_MESSAGES.contains(&name) {
+        return Some(3);
     }
     if CONTROL_GENERATION_TWO_MESSAGES.contains(&name) {
         return Some(2);

@@ -4,7 +4,7 @@ import {
   type SendMetadata, type RawFrame,
 } from "@microsandbox/protocol-client";
 import {
-  CONTROL_GENERATION, CONTROL_GENERATION_TWO_MESSAGES, CONTROL_HANDSHAKE_GENERATION,
+  CONTROL_GENERATION, CONTROL_GENERATION_THREE_MESSAGES, CONTROL_GENERATION_TWO_MESSAGES, CONTROL_HANDSHAKE_GENERATION,
   CONTROL_PROTOCOL, DEFAULT_MAX_IN_FLIGHT, DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SETUP_TIMEOUT_MS,
   MAX_HANDSHAKE_FRAME_SIZE, MIN_CONTROL_GENERATION, decodeControlError, decodeWelcome, validateHello,
   type ControlHello, type ControlWelcome,
@@ -68,5 +68,6 @@ function decodeOpening(codec: CborEnvelopeCodec, raw: RawFrame, hello: ControlHe
 }
 
 function messageMinGeneration(name: string): number {
+  if (CONTROL_GENERATION_THREE_MESSAGES.some(message => message === name)) return 3;
   return CONTROL_GENERATION_TWO_MESSAGES.some(message => message === name) ? 2 : 1;
 }

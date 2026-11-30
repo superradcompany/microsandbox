@@ -1,0 +1,46 @@
+[package]
+name = "microsandbox-supervisor"
+description = "Durable local supervisor service for microsandbox."
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[lib]
+name = "microsandbox_supervisor"
+path = "lib/lib.rs"
+
+[features]
+default = ["net"]
+net = ["microsandbox/net", "microsandbox-runtime/net"]
+
+[dependencies]
+blake3.workspace = true
+futures.workspace = true
+hex.workspace = true
+microsandbox = { workspace = true, features = ["local"] }
+microsandbox-db.workspace = true
+microsandbox-image.workspace = true
+microsandbox-protocol.workspace = true
+microsandbox-runtime = { workspace = true, features = ["client"] }
+microsandbox-types.workspace = true
+microsandbox-utils.workspace = true
+rand.workspace = true
+sea-orm.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+ciborium.workspace = true
+microsandbox-migration.workspace = true
+microsandbox-supervisor-client.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

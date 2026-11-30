@@ -33,6 +33,26 @@ pub mod service;
 pub mod setup;
 pub mod snapshot;
 pub mod storage;
+#[cfg(feature = "local")]
+mod supervisor;
+#[doc(hidden)]
+#[cfg(feature = "local")]
+pub use sandbox::branch::execute_supervised_fork_many;
+#[cfg(feature = "local")]
+#[doc(hidden)]
+pub use supervisor::scan_supervised_runtime_state;
+#[cfg(feature = "local")]
+#[doc(hidden)]
+pub use supervisor::snapshot_capture_config as supervised_snapshot_capture_config;
+#[cfg(feature = "local")]
+#[doc(hidden)]
+pub use supervisor::with_effect_scope as with_supervisor_effect_scope;
+#[cfg(feature = "local")]
+#[doc(hidden)]
+pub use supervisor::with_effect_scope_for_lineage as with_supervisor_effect_scope_for_lineage;
+#[cfg(feature = "local")]
+#[doc(hidden)]
+pub use supervisor::{supervisor_construction_config, supervisor_construction_document};
 pub mod volume;
 
 pub use agent::{
@@ -72,6 +92,9 @@ pub use microsandbox_protocol as protocol;
 pub use microsandbox_types::RegistryAuth;
 pub use microsandbox_types::SandboxLogLevel as LogLevel;
 pub use microsandbox_utils::size;
+#[cfg(feature = "local")]
+#[doc(hidden)]
+pub use progress::attach_supervised_observer;
 pub use progress::{CreationProgress, CreationProgressHandle, StartupPhase, StartupProgress};
 pub use sandbox::exec::{ExecControl, ExecEvent, ExecHandle};
 pub use sandbox::jobs;
@@ -101,9 +124,10 @@ pub use sandbox::{
     ExecOutput, ExternalMountRestorePolicy, ExternalMountWarning, MAX_HOSTNAME_BYTES,
     MAX_SANDBOX_NAME_BYTES, NetworkSpecPatch, Sandbox, SandboxConfig, SandboxConfigInspection,
     SandboxConfigPatch, SandboxInfo, SandboxInspectedSettings, SandboxLaunchInfo,
-    SandboxListBuilder, SandboxMetrics, SandboxPage, SandboxPingResult, SandboxPolicyPatch,
-    SandboxResourcesPatch, SandboxRuntimeOptionsPatch, SandboxSpecPatch, SandboxTouchResult,
-    StorageRecovery, StorageRecoveryOptions, StorageRecoverySelection, VsockSpecPatch,
+    SandboxListBuilder, SandboxMetrics, SandboxMode, SandboxModeBuilder, SandboxPage,
+    SandboxPingResult, SandboxPolicyPatch, SandboxResourcesPatch, SandboxRuntimeOptionsPatch,
+    SandboxSpecPatch, SandboxTouchResult, StorageRecovery, StorageRecoveryOptions,
+    StorageRecoverySelection, SupervisedMode, SupervisorStartPolicy, VsockSpecPatch,
     validate_sandbox_name,
 };
 #[cfg(feature = "local")]

@@ -3,10 +3,14 @@
 use microsandbox_protocol::{
     message::FLAG_TERMINAL,
     supervisor::{
-        CreateSandboxIntent, Empty, GetRequest, InspectSandbox, ListSandboxes, ModifySandboxIntent,
-        Mutation, OperationAccepted, OperationRecord, OperationSelector, RequestRecord,
-        SandboxActionIntent, SandboxList, SandboxRecord, SupervisorCapabilities, SupervisorError,
-        SupervisorStatus, WatchCatalog, WatchEnd,
+        CompactSandboxIntent, CreateSandboxIntent, CreateSnapshotArchiveIntent,
+        CreateSnapshotIntent, Empty, ForkSandboxIntent, GetRequest, InspectSandbox, ListSandboxes,
+        ModifySandboxIntent, Mutation, MutationSubmission, OperationAccepted, OperationRecord,
+        OperationSelector, ProvideOperationInputs, RequestDisposition, ResidentStateIntent,
+        RestartSandboxIntent, RestoreSnapshotIntent, SandboxActionIntent, SandboxList,
+        SandboxRecord, StartSandboxIntent, StopSupervisorIntent, StopSupervisorResult,
+        SupervisorCapabilities, SupervisorError, SupervisorStatus, TouchSandboxIntent,
+        WatchCatalog, WatchEnd, WatchOperationRequest,
     },
     wire,
 };
@@ -25,6 +29,9 @@ pub struct GetSupervisorStatus;
 /// Query generation-one supervisor facilities.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GetSupervisorCapabilities;
+/// Request ordinary supervisor shutdown after zero-obligation admission.
+#[derive(Debug, Clone, Copy)]
+pub struct StopSupervisor(pub StopSupervisorIntent);
 /// Look up a durable idempotent request.
 #[derive(Debug, Clone, Copy)]
 pub struct LookupRequest(pub GetRequest);
@@ -36,25 +43,52 @@ pub struct GetSandbox(pub InspectSandbox);
 pub struct GetSandboxes(pub ListSandboxes);
 /// Create durable sandbox state.
 #[derive(Debug, Clone)]
-pub struct CreateSandbox(pub Mutation<CreateSandboxIntent>);
+pub struct CreateSandbox(pub MutationSubmission<CreateSandboxIntent>);
 /// Start a sandbox runtime.
 #[derive(Debug, Clone)]
-pub struct StartSandbox(pub Mutation<SandboxActionIntent>);
+pub struct StartSandbox(pub Mutation<StartSandboxIntent>);
 /// Gracefully stop a sandbox runtime.
 #[derive(Debug, Clone)]
 pub struct StopSandbox(pub Mutation<SandboxActionIntent>);
+/// Request a graceful guest-aware runtime drain.
+#[derive(Debug, Clone)]
+pub struct DrainSandbox(pub Mutation<SandboxActionIntent>);
 /// Force-stop a sandbox runtime.
 #[derive(Debug, Clone)]
 pub struct KillSandbox(pub Mutation<SandboxActionIntent>);
 /// Restart a sandbox runtime.
 #[derive(Debug, Clone)]
-pub struct RestartSandbox(pub Mutation<SandboxActionIntent>);
+pub struct RestartSandbox(pub Mutation<RestartSandboxIntent>);
 /// Remove sandbox state.
 #[derive(Debug, Clone)]
 pub struct RemoveSandbox(pub Mutation<SandboxActionIntent>);
 /// Apply a portable sandbox modification.
 #[derive(Debug, Clone)]
 pub struct ModifySandbox(pub Mutation<ModifySandboxIntent>);
+/// Pause a resident sandbox runtime.
+#[derive(Debug, Clone)]
+pub struct PauseSandbox(pub Mutation<ResidentStateIntent>);
+/// Resume a resident sandbox runtime.
+#[derive(Debug, Clone)]
+pub struct ResumeSandbox(pub Mutation<ResidentStateIntent>);
+/// Refresh durable sandbox activity.
+#[derive(Debug, Clone)]
+pub struct TouchSandbox(pub Mutation<TouchSandboxIntent>);
+/// Fork one or many sandbox children.
+#[derive(Debug, Clone)]
+pub struct ForkSandbox(pub Mutation<ForkSandboxIntent>);
+/// Plan or apply sandbox disk compaction.
+#[derive(Debug, Clone)]
+pub struct CompactSandbox(pub Mutation<CompactSandboxIntent>);
+/// Capture a disk-only or full snapshot.
+#[derive(Debug, Clone)]
+pub struct CreateSnapshot(pub Mutation<CreateSnapshotIntent>);
+/// Capture a direct archive from a supervised sandbox.
+#[derive(Debug, Clone)]
+pub struct CreateSnapshotArchive(pub Mutation<CreateSnapshotArchiveIntent>);
+/// Restore a snapshot into a new supervised sandbox.
+#[derive(Debug, Clone)]
+pub struct RestoreSnapshot(pub MutationSubmission<RestoreSnapshotIntent>);
 /// Look up one asynchronous operation.
 #[derive(Debug, Clone, Copy)]
 pub struct GetOperation(pub OperationSelector);
@@ -64,12 +98,15 @@ pub struct CancelOperation(pub Mutation<OperationSelector>);
 /// Request an idempotent retry of a failed operation.
 #[derive(Debug, Clone)]
 pub struct RetryOperation(pub Mutation<OperationSelector>);
+/// Attach refreshed transient authority to a blocked operation.
+#[derive(Debug, Clone)]
+pub struct ProvideInputs(pub ProvideOperationInputs);
 /// Prepare a catalog watch opening for [`microsandbox_protocol_client::Client::stream`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct WatchSupervisor(pub WatchCatalog);
 /// Prepare an operation watch opening.
 #[derive(Debug, Clone, Copy)]
-pub struct WatchOperation(pub OperationSelector);
+pub struct WatchOperation(pub WatchOperationRequest);
 
 //--------------------------------------------------------------------------------------------------
 // Methods
@@ -109,6 +146,20 @@ pub fn decode_catalog_watch_end(response: Message) -> SupervisorClientResult<Wat
 /// Decode the terminal record for an operation watch.
 pub fn decode_operation_watch_end(response: Message) -> SupervisorClientResult<WatchEnd> {
     checked(response, true, "operation.watch.end")
+}
+
+/// Decode typed recovery details from a `revision_compacted` supervisor error.
+pub fn decode_revision_compacted_details(
+    error: &SupervisorError,
+) -> SupervisorClientResult<microsandbox_protocol::supervisor::RevisionCompactedDetails> {
+    if error.code != "revision_compacted" {
+        return Err(SupervisorClientError::Client(
+            microsandbox_protocol_client::ClientError::new(
+                microsandbox_protocol_client::ErrorKind::InvalidData,
+            ),
+        ));
+    }
+    wire::decode_record(&error.details).map_err(Into::into)
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -169,6 +220,26 @@ macro_rules! unary_mutation {
     };
 }
 
+macro_rules! unary_submission {
+    ($request:ty, $response:ty, $request_name:literal, $response_name:literal) => {
+        impl Request<SupervisorProtocol> for $request {
+            type Response = $response;
+            type Error = SupervisorClientError;
+
+            fn message(&self) -> SupervisorClientResult<EncodedMessage> {
+                if !self.0.validate() {
+                    return Err(microsandbox_protocol::wire::WireError::InvalidRecord.into());
+                }
+                prepared($request_name, &self.0)
+            }
+
+            fn decode(&self, response: Message) -> SupervisorClientResult<Self::Response> {
+                checked(response, true, $response_name)
+            }
+        }
+    };
+}
+
 unary_empty!(
     GetSupervisorStatus,
     SupervisorStatus,
@@ -182,8 +253,14 @@ unary_empty!(
     "supervisor.capabilities.result"
 );
 unary_tuple!(
+    StopSupervisor,
+    StopSupervisorResult,
+    "supervisor.stop",
+    "supervisor.stop.result"
+);
+unary_tuple!(
     LookupRequest,
-    RequestRecord,
+    RequestDisposition,
     "request.get",
     "request.get.result"
 );
@@ -199,7 +276,7 @@ unary_tuple!(
     "sandbox.list",
     "sandbox.list.result"
 );
-unary_mutation!(
+unary_submission!(
     CreateSandbox,
     OperationAccepted,
     "sandbox.create",
@@ -215,6 +292,12 @@ unary_mutation!(
     StopSandbox,
     OperationAccepted,
     "sandbox.stop",
+    "operation.accepted"
+);
+unary_mutation!(
+    DrainSandbox,
+    OperationAccepted,
+    "sandbox.drain",
     "operation.accepted"
 );
 unary_mutation!(
@@ -241,6 +324,54 @@ unary_mutation!(
     "sandbox.modify",
     "operation.accepted"
 );
+unary_mutation!(
+    PauseSandbox,
+    OperationAccepted,
+    "sandbox.pause",
+    "operation.accepted"
+);
+unary_mutation!(
+    ResumeSandbox,
+    OperationAccepted,
+    "sandbox.resume",
+    "operation.accepted"
+);
+unary_mutation!(
+    TouchSandbox,
+    OperationAccepted,
+    "sandbox.touch",
+    "operation.accepted"
+);
+unary_mutation!(
+    ForkSandbox,
+    OperationAccepted,
+    "sandbox.fork",
+    "operation.accepted"
+);
+unary_mutation!(
+    CompactSandbox,
+    OperationAccepted,
+    "sandbox.compact",
+    "operation.accepted"
+);
+unary_mutation!(
+    CreateSnapshot,
+    OperationAccepted,
+    "snapshot.create",
+    "operation.accepted"
+);
+unary_mutation!(
+    CreateSnapshotArchive,
+    OperationAccepted,
+    "snapshot.create_archive",
+    "operation.accepted"
+);
+unary_submission!(
+    RestoreSnapshot,
+    OperationAccepted,
+    "snapshot.restore",
+    "operation.accepted"
+);
 unary_tuple!(
     GetOperation,
     OperationRecord,
@@ -257,6 +388,12 @@ unary_mutation!(
     RetryOperation,
     OperationRecord,
     "operation.retry",
+    "operation.action.result"
+);
+unary_tuple!(
+    ProvideInputs,
+    OperationRecord,
+    "operation.provide_inputs",
     "operation.action.result"
 );
 

@@ -13,7 +13,7 @@ use microsandbox_cli::{
         sandbox::{self, SandboxCommands},
         self_cmd, service,
         snapshot::{self, SnapshotCommands},
-        storage, uninstall, volume,
+        storage, supervisor, uninstall, volume,
     },
     log_args::{self, LogArgs},
     machine_cmd::{self, MachineArgs},
@@ -43,6 +43,10 @@ const TOP_LEVEL_COMMAND_GROUPS: &[CommandGroup] = &[
     CommandGroup {
         heading: "Services",
         commands: &["service"],
+    },
+    CommandGroup {
+        heading: "Runtime",
+        commands: &["supervisor"],
     },
     CommandGroup {
         heading: "Installation",
@@ -205,6 +209,9 @@ enum Commands {
     /// Manage the msb installation.
     #[command(name = "self")]
     Self_(self_cmd::SelfArgs),
+
+    /// Manage the home-scoped sandbox supervisor.
+    Supervisor(supervisor::SupervisorArgs),
 
     /// Generate a shell completion script.
     Completion(completion::CompletionArgs),
@@ -433,6 +440,7 @@ fn main() {
                     ),
                     exec_limits: true,
                     multi_tenant: cfg!(feature = "net"),
+                    runtime_supervision: cfg!(unix),
                 })
                 .expect("serialize capabilities");
             capabilities["deferred_command_bindings"] = true.into();
@@ -840,6 +848,13 @@ fn run_async_command_anyhow(
             // Resolve once before dispatch so an invalid selection fails before any
             // command can touch a local catalog or contact a remote provider.
             let backend = microsandbox::context::resolve_cli_context(selected)?;
+            // Reject explicit supervision before catalog migration/preparation can have effects.
+            // The SDK repeats the gate at its own boundary; this preserves CLI ordering too.
+            if explicitly_requires_supervisor(&command)
+                && let Some(local) = backend.as_local()
+            {
+                local.config().supervisor.require_enabled()?;
+            }
             if requires_current_catalog(&command)
                 && let Some(local) = backend.as_local()
             {
@@ -898,6 +913,7 @@ fn run_async_command_anyhow(
             Commands::Update(args) => self_cmd::run_update(args).await,
             Commands::Downgrade(args) => self_cmd::run_downgrade(args).await,
             Commands::Self_(args) => self_cmd::run(args).await,
+            Commands::Supervisor(args) => supervisor::run(args).await,
             Commands::Completion(args) => completion::run(args, Cli::command()),
         };
         // A CLI runtime would cancel the deferred worker when this function returns.
@@ -910,6 +926,29 @@ fn run_async_command_anyhow(
         }
         result
     })
+}
+
+// Inspect only explicit mode intent: persisted ownership is resolved by the SDK, never inferred
+// from this global policy. Omitted create/restore mode can still select the direct path.
+fn explicitly_requires_supervisor(command: &Commands) -> bool {
+    match command {
+        Commands::Sandbox(args) => match &args.command {
+            SandboxCommands::Run(args) => args.sandbox.supervised,
+            SandboxCommands::Create(args) => args.sandbox.supervised,
+            SandboxCommands::Restore(args) => args.supervised,
+            SandboxCommands::Start(args) => args.supervised,
+            _ => false,
+        },
+        Commands::Snapshot(args) => match &args.command {
+            SnapshotCommands::Restore(args) => args.supervised,
+            _ => false,
+        },
+        Commands::Supervisor(args) => matches!(
+            args.command,
+            supervisor::SupervisorCommands::Start | supervisor::SupervisorCommands::Serve { .. }
+        ),
+        _ => false,
+    }
 }
 
 // Control and diagnostic operations must remain available so users can stop
@@ -1317,6 +1356,25 @@ mod command_tests {
                 command: sandbox::SandboxCommands::Modify(_)
             })
         ));
+    }
+
+    #[test]
+    fn supervisor_lifecycle_commands_parse() {
+        for arguments in [
+            vec!["msb", "supervisor", "start"],
+            vec!["msb", "supervisor", "status", "--json"],
+            vec!["msb", "supervisor", "stop"],
+            vec![
+                "msb",
+                "supervisor",
+                "serve",
+                "--launch-profile",
+                "service-managed",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(arguments).unwrap();
+            assert!(matches!(cli.command, Commands::Supervisor(_)));
+        }
     }
 
     #[test]

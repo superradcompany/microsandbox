@@ -16,13 +16,17 @@ use super::resize::ResizeTracker;
 use super::resize_observer::ResizeObserver;
 use crate::checkpoint::{CheckpointCoordinator, CheckpointResult, UserPause};
 use crate::control::*;
+use crate::launch::RuntimeSupervisionConfig;
 use crate::metrics::ConfirmedMemoryLimit;
 use crate::relay::RelayIdleState;
 use crate::runner::jobs::JobManager;
+use crate::vm::RuntimeStateFiles;
 use crate::vm::VmConfig;
 
 #[path = "executor/labels.rs"]
 mod labels;
+
+use super::durable::{ReplayLookup, RuntimeDurableState};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -62,15 +66,25 @@ pub(super) struct ExecutorState {
     pub(super) lifecycle: RuntimeLifecycle,
     dedup: BTreeMap<String, DedupEntry>,
     dedup_order: VecDeque<String>,
+    framed_dedup: BTreeMap<String, FramedDedupEntry>,
+    framed_dedup_order: VecDeque<String>,
     checkpoint: CheckpointCoordinator,
     pub(super) user_pause: Option<UserPause>,
     retention: crate::retention::RetentionJournal,
+    durable: Option<RuntimeDurableState>,
+    durability_degraded: Option<String>,
 }
 
 #[derive(Clone)]
 struct DedupEntry {
     fingerprint: [u8; 32],
     response: ControlEnvelopeResponse,
+}
+
+#[derive(Clone)]
+struct FramedDedupEntry {
+    fingerprint: [u8; 32],
+    result: microsandbox_protocol::control::FencedResult,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -91,6 +105,8 @@ impl RuntimeControlExecutor {
             microsandbox_network::secrets::handle::SecretsHandle,
         >,
         runtime_dir: &Path,
+        runtime_supervision: Option<RuntimeSupervisionConfig>,
+        runtime_state_files: Option<RuntimeStateFiles>,
         vm_config: &VmConfig,
         guest_bootstrap: &GuestBootstrap,
         runtime: tokio::runtime::Handle,
@@ -106,7 +122,23 @@ impl RuntimeControlExecutor {
         retention: crate::retention::RetentionJournal,
         retention_db: microsandbox_db::DbWriteConnection,
     ) -> Result<Self, String> {
-        let runtime_boot_id = retention.record().owner.runtime_boot_id.clone();
+        let runtime_boot_id = runtime_supervision
+            .map(|supervision| format!("boot_{}", hex::encode(supervision.runtime_boot_id)))
+            .unwrap_or_else(|| retention.record().owner.runtime_boot_id.clone());
+        let durable = match (runtime_supervision, runtime_state_files) {
+            (Some(identity), Some(files)) => Some(RuntimeDurableState::new(
+                files,
+                identity,
+                runtime_boot_id.clone(),
+            )?),
+            (None, None) => None,
+            _ => {
+                return Err(
+                    "supervised runtime identity and state descriptors must be supplied together"
+                        .into(),
+                );
+            }
+        };
         let jobs = crate::runner::jobs::JobManager::open(
             runtime_boot_id.clone(),
             runtime_dir
@@ -165,9 +197,13 @@ impl RuntimeControlExecutor {
                 lifecycle: RuntimeLifecycle::Running,
                 dedup: BTreeMap::new(),
                 dedup_order: VecDeque::new(),
+                framed_dedup: BTreeMap::new(),
+                framed_dedup_order: VecDeque::new(),
                 checkpoint,
                 user_pause: None,
                 retention,
+                durable,
+                durability_degraded: None,
             }),
         })
     }
@@ -212,8 +248,18 @@ impl RuntimeControlExecutor {
 
     /// Execute a fenced, idempotent control request.
     pub fn execute(&self, envelope: ControlEnvelope) -> ControlEnvelopeResponse {
-        let fingerprint = fingerprint(&envelope);
         let mut state = self.state.lock().unwrap();
+        let fingerprint = match fingerprint(&envelope) {
+            Ok(fingerprint) => fingerprint,
+            Err(message) => {
+                return envelope_error(
+                    &state,
+                    envelope.request_id,
+                    "request_encoding_failed",
+                    message,
+                );
+            }
+        };
         if let Some(cached) = state.dedup.get(&envelope.request_id) {
             if cached.fingerprint == fingerprint {
                 return cached.response.clone();
@@ -224,6 +270,29 @@ impl RuntimeControlExecutor {
                 "request_id_conflict",
                 "request id was already used for different command bytes",
             );
+        }
+        if let Some(durable) = state.durable.as_mut() {
+            match durable.replay(&envelope.request_id, fingerprint) {
+                Ok(ReplayLookup::Result(response)) => return *response,
+                Ok(ReplayLookup::Conflict) => {
+                    return envelope_error(
+                        &state,
+                        envelope.request_id,
+                        "request_id_conflict",
+                        "request id was already used for different command bytes",
+                    );
+                }
+                Ok(ReplayLookup::Missing) => {}
+                Err(error) => {
+                    state.durability_degraded = Some(error.clone());
+                    return envelope_error(
+                        &state,
+                        envelope.request_id,
+                        "runtime_durability_degraded",
+                        error,
+                    );
+                }
+            }
         }
         if envelope.protocol_version != CONTROL_PROTOCOL_VERSION {
             return envelope_error(
@@ -269,16 +338,224 @@ impl RuntimeControlExecutor {
             );
         }
 
+        if let Some(error) = &state.durability_degraded {
+            return envelope_error(
+                &state,
+                envelope.request_id,
+                "runtime_durability_degraded",
+                error.clone(),
+            );
+        }
+
+        let revision = state.revision;
+        if let Some(durable) = state.durable.as_mut()
+            && let Err(error) = durable.record_accepted(
+                &envelope.request_id,
+                envelope.operation_id.as_deref(),
+                fingerprint,
+                revision,
+            )
+        {
+            state.durability_degraded = Some(error.clone());
+            return envelope_error(
+                &state,
+                envelope.request_id,
+                "runtime_durability_degraded",
+                error,
+            );
+        }
+
         let request_id = envelope.request_id;
         let response = self.execute_locked(&mut state, envelope.command, None);
         *self.pause_observation.write().unwrap() = pause_response(&state);
-        let response = ControlEnvelopeResponse {
+        let mut response = ControlEnvelopeResponse {
             request_id: request_id.clone(),
             runtime: snapshot_state(&state),
             response,
         };
+        if let Some(durable) = state.durable.as_mut()
+            && let Err(error) = durable.record_result(fingerprint, &response)
+        {
+            // The external mutation may already have happened. Cache and return an explicit
+            // uncertain durability failure so an exact in-process retry cannot apply it twice.
+            state.durability_degraded = Some(error.clone());
+            response = envelope_error(
+                &state,
+                request_id.clone(),
+                "runtime_durability_degraded",
+                error,
+            );
+        }
         remember_response(&mut state, request_id, fingerprint, response.clone());
         response
+    }
+
+    /// Execute a fenced framed-only request (such as labels or tracked resize) under the same
+    /// boot identity, revision fence, deduplication, and durable journal guarantees as `execute`.
+    pub(super) fn execute_fenced_framed<F>(
+        &self,
+        request: &microsandbox_protocol::control::FencedRequest,
+        execute: F,
+    ) -> Result<microsandbox_protocol::control::FencedResult, FramedControlError>
+    where
+        F: FnOnce(&mut ExecutorState) -> Result<(bool, Vec<u8>), FramedControlError>,
+    {
+        let mut state = self.state.lock().unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(b"framed-fenced-v1\0");
+        hasher.update(&request.command);
+        let fingerprint: [u8; 32] = hasher.finalize().into();
+
+        if let Some(cached) = state.framed_dedup.get(&request.request_id) {
+            if cached.fingerprint == fingerprint {
+                return Ok(cached.result.clone());
+            }
+            return Err(FramedControlError::rejected(
+                "request_id_conflict",
+                "request id was already used for different command bytes",
+            ));
+        }
+        if state.dedup.contains_key(&request.request_id) {
+            return Err(FramedControlError::rejected(
+                "request_id_conflict",
+                "request id was already used for different command bytes",
+            ));
+        }
+        if let Some(durable) = state.durable.as_mut() {
+            match durable.replay(&request.request_id, fingerprint) {
+                Ok(ReplayLookup::Result(_)) => {
+                    return Err(FramedControlError {
+                        code: "replay_unavailable".into(),
+                        message: "request was already executed and its framed response was evicted"
+                            .into(),
+                        effect: microsandbox_protocol::control::ErrorEffect::Unknown,
+                    });
+                }
+                Ok(ReplayLookup::Conflict) => {
+                    return Err(FramedControlError::rejected(
+                        "request_id_conflict",
+                        "request id was already used for different command bytes",
+                    ));
+                }
+                Ok(ReplayLookup::Missing) => {}
+                Err(error) => {
+                    state.durability_degraded = Some(error.clone());
+                    return Err(FramedControlError::rejected(
+                        "runtime_durability_degraded",
+                        error,
+                    ));
+                }
+            }
+        }
+        if !valid_control_id(&request.request_id)
+            || request
+                .operation_id
+                .as_deref()
+                .is_some_and(|id| !valid_control_id(id))
+        {
+            return Err(FramedControlError::rejected(
+                "invalid_identifier",
+                "control identifiers must be non-empty printable ASCII and at most 128 bytes",
+            ));
+        }
+        if request.runtime_boot_id != state.runtime_boot_id {
+            return Err(FramedControlError::rejected(
+                "stale_runtime_boot",
+                "request targets a different runtime boot",
+            ));
+        }
+        if request
+            .expected_revision
+            .is_some_and(|expected| expected != state.revision)
+        {
+            return Err(FramedControlError::rejected(
+                "revision_conflict",
+                "runtime revision changed before the request was applied",
+            ));
+        }
+        if let Some(error) = &state.durability_degraded {
+            return Err(FramedControlError::rejected(
+                "runtime_durability_degraded",
+                error.clone(),
+            ));
+        }
+
+        let revision = state.revision;
+        if let Some(durable) = state.durable.as_mut()
+            && let Err(error) = durable.record_accepted(
+                &request.request_id,
+                request.operation_id.as_deref(),
+                fingerprint,
+                revision,
+            )
+        {
+            state.durability_degraded = Some(error.clone());
+            return Err(FramedControlError::rejected(
+                "runtime_durability_degraded",
+                error,
+            ));
+        }
+
+        let (inner_ok, response_bytes) = execute(&mut state)?;
+        *self.pause_observation.write().unwrap() = pause_response(&state);
+        let runtime = snapshot_state(&state);
+        let journal_envelope = ControlEnvelopeResponse {
+            request_id: request.request_id.clone(),
+            runtime: runtime.clone(),
+            response: ControlResponse {
+                ok: inner_ok,
+                ..Default::default()
+            },
+        };
+        if let Some(durable) = state.durable.as_mut()
+            && let Err(error) = durable.record_result(fingerprint, &journal_envelope)
+        {
+            state.durability_degraded = Some(error.clone());
+            return Err(FramedControlError {
+                code: "runtime_durability_degraded".into(),
+                message: error,
+                effect: microsandbox_protocol::control::ErrorEffect::Unknown,
+            });
+        }
+
+        let fenced = microsandbox_protocol::control::FencedResult {
+            request_id: request.request_id.clone(),
+            runtime: microsandbox_protocol::control::RuntimeState {
+                runtime_boot_id: runtime.runtime_boot_id,
+                revision: runtime.revision,
+                lifecycle: match runtime.lifecycle {
+                    RuntimeLifecycle::Running => {
+                        microsandbox_protocol::control::RuntimeLifecycleState::Running
+                    }
+                    RuntimeLifecycle::Quiescing => {
+                        microsandbox_protocol::control::RuntimeLifecycleState::Quiescing
+                    }
+                    RuntimeLifecycle::Quiesced => {
+                        microsandbox_protocol::control::RuntimeLifecycleState::Quiesced
+                    }
+                    RuntimeLifecycle::Retiring => {
+                        microsandbox_protocol::control::RuntimeLifecycleState::Retiring
+                    }
+                },
+            },
+            response: response_bytes,
+        };
+        while state.framed_dedup.len() >= MAX_DEDUP_RESPONSES {
+            if let Some(oldest) = state.framed_dedup_order.pop_front() {
+                state.framed_dedup.remove(&oldest);
+            }
+        }
+        state
+            .framed_dedup_order
+            .push_back(request.request_id.clone());
+        state.framed_dedup.insert(
+            request.request_id.clone(),
+            FramedDedupEntry {
+                fingerprint,
+                result: fenced.clone(),
+            },
+        );
+        Ok(fenced)
     }
 
     /// Read or apply an operation under the same authority as legacy setters.
@@ -287,6 +564,14 @@ impl RuntimeControlExecutor {
         request: ResizeRequest,
     ) -> Result<ResizeResponse, FramedControlError> {
         let mut state = self.state.lock().unwrap();
+        self.resize_request_locked(&mut state, request)
+    }
+
+    pub(super) fn resize_request_locked(
+        &self,
+        state: &mut ExecutorState,
+        request: ResizeRequest,
+    ) -> Result<ResizeResponse, FramedControlError> {
         let (boot, id) = match &request {
             ResizeRequest::Hello => (None, None),
             ResizeRequest::Read {
@@ -328,7 +613,7 @@ impl RuntimeControlExecutor {
         let operations = match request {
             ResizeRequest::Hello => Vec::new(),
             ResizeRequest::Apply { target, .. } => {
-                vec![self.apply_tracked_target(&mut state, target)?]
+                vec![self.apply_tracked_target(state, target)?]
             }
             ResizeRequest::ApplyPair {
                 online, total_mib, ..
@@ -352,17 +637,15 @@ impl RuntimeControlExecutor {
                 }
                 // The memory setter checks fresh pressure before touching either device.
                 // Keep the lock through both admissions so no control request interleaves.
-                let memory = self.apply_tracked_target(&mut state, memory)?;
-                let cpu = self
-                    .apply_tracked_target(&mut state, cpu)
-                    .map_err(|mut error| {
-                        error.effect = microsandbox_protocol::control::ErrorEffect::Unknown;
-                        error.message = format!(
-                            "memory target was accepted before CPU update failed: {}",
-                            error.message
-                        );
-                        error
-                    })?;
+                let memory = self.apply_tracked_target(state, memory)?;
+                let cpu = self.apply_tracked_target(state, cpu).map_err(|mut error| {
+                    error.effect = microsandbox_protocol::control::ErrorEffect::Unknown;
+                    error.message = format!(
+                        "memory target was accepted before CPU update failed: {}",
+                        error.message
+                    );
+                    error
+                })?;
                 vec![cpu, memory]
             }
             ResizeRequest::Read { id, .. } => {
@@ -497,6 +780,17 @@ impl RuntimeControlExecutor {
         // No lifecycle lock crosses this wait: snapshot gates still apply inside relay admission.
         self.signal_runtime
             .block_on(writer.exec_controls.signal(&writer, request))
+    }
+
+    /// Synchronize an orderly terminal disposition before the VMM calls `_exit()`.
+    pub(crate) fn record_terminal(&self, disposition: &str, exit_code: i32) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        state.lifecycle = RuntimeLifecycle::Retiring;
+        let revision = state.revision;
+        match state.durable.as_mut() {
+            Some(durable) => durable.record_terminal(revision, disposition, exit_code),
+            None => Ok(()),
+        }
     }
 
     fn execute_locked(
@@ -1398,9 +1692,10 @@ fn valid_control_id(id: &str) -> bool {
         && id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-fn fingerprint(envelope: &ControlEnvelope) -> [u8; 32] {
-    let bytes = serde_json::to_vec(envelope).unwrap_or_default();
-    Sha256::digest(bytes).into()
+fn fingerprint(envelope: &ControlEnvelope) -> Result<[u8; 32], String> {
+    let bytes = microsandbox_protocol::wire::encode(envelope)
+        .map_err(|_| "control request could not be encoded deterministically".to_string())?;
+    Ok(Sha256::digest(bytes).into())
 }
 
 fn snapshot_state(state: &ExecutorState) -> RuntimeControlState {

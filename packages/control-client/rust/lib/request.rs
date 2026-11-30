@@ -5,7 +5,7 @@ use microsandbox_protocol::{
         BranchCreate, BranchResult, Capabilities, CheckpointCreate, CheckpointResult, ControlError,
         CpuState, CpuTarget, DiskCheckpointCreate, DiskCheckpointState, DiskCompact, Empty,
         MemoryState, MemoryTarget, Pause, PauseState, RootDiskGrow, RootDiskState,
-        RuntimeCapabilities, SecretChange, SecretsResult,
+        RuntimeCapabilities, RuntimeState, SecretChange, SecretsResult,
     },
     wire,
 };
@@ -76,6 +76,23 @@ pub struct GrowRootDisk(pub RootDiskGrow);
 /// Compact selected owned disk chains.
 #[derive(Debug, Clone)]
 pub struct CompactDisks(pub DiskCompact);
+/// Inspect the runtime incarnation without mutating it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GetRuntimeState;
+/// Execute one ordinary typed request with runtime-boot, revision, and replay fencing.
+#[derive(Debug, Clone)]
+pub struct Fenced<'a, R> {
+    /// Nested typed operation.
+    pub request: &'a R,
+    /// Caller-generated replay identity.
+    pub request_id: String,
+    /// Exact runtime boot allowed to execute the operation.
+    pub runtime_boot_id: String,
+    /// Optional runtime revision compare-and-swap.
+    pub expected_revision: Option<u64>,
+    /// Stable supervisor operation identity, when present.
+    pub operation_id: Option<String>,
+}
 
 /// Capability-probed managed-job extension. No legacy mutation fallback exists.
 #[derive(Debug, Clone)]
@@ -116,6 +133,35 @@ impl UpdateSecrets {
     /// Prepare a caller-ordered batch without performing I/O.
     pub fn new(changes: Vec<SecretChange>) -> Self {
         Self { changes }
+    }
+}
+
+impl<'a, R> Fenced<'a, R> {
+    /// Bind an operation to one runtime boot and caller-generated replay identity.
+    pub fn new(
+        request: &'a R,
+        request_id: impl Into<String>,
+        runtime_boot_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            request,
+            request_id: request_id.into(),
+            runtime_boot_id: runtime_boot_id.into(),
+            expected_revision: None,
+            operation_id: None,
+        }
+    }
+
+    /// Require the runtime mutation revision observed by the caller.
+    pub fn expected_revision(mut self, revision: u64) -> Self {
+        self.expected_revision = Some(revision);
+        self
+    }
+
+    /// Associate the effect with its durable supervisor operation.
+    pub fn operation_id(mut self, operation_id: impl Into<String>) -> Self {
+        self.operation_id = Some(operation_id.into());
+        self
     }
 }
 
@@ -381,6 +427,69 @@ impl Request<ControlProtocol> for GetPauseState {
 
     fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
         checked(response, 2, "control.pause.state")
+    }
+}
+
+impl Request<ControlProtocol> for GetRuntimeState {
+    type Response = RuntimeState;
+    type Error = ControlClientError;
+
+    fn message(&self) -> ControlClientResult<EncodedMessage> {
+        prepared("control.runtime.state", &Empty {})
+    }
+
+    fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
+        checked(response, 3, "control.runtime.state")
+    }
+}
+
+impl<R> Request<ControlProtocol> for Fenced<'_, R>
+where
+    R: Request<ControlProtocol, Error = ControlClientError>,
+{
+    type Response = (R::Response, RuntimeState);
+    type Error = ControlClientError;
+
+    fn message(&self) -> ControlClientResult<EncodedMessage> {
+        let nested = self.request.message()?;
+        let command = microsandbox_protocol::wire::Envelope {
+            v: 2,
+            t: nested.message_type,
+            p: nested.payload,
+        }
+        .encode()?;
+        prepared(
+            "control.execute",
+            &microsandbox_protocol::control::FencedRequest {
+                request_id: self.request_id.clone(),
+                runtime_boot_id: self.runtime_boot_id.clone(),
+                expected_revision: self.expected_revision,
+                operation_id: self.operation_id.clone(),
+                command,
+            },
+        )
+    }
+
+    fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
+        let outer_id = response.id;
+        let result: microsandbox_protocol::control::FencedResult =
+            checked(response, 3, "control.execute.result")?;
+        if result.request_id != self.request_id {
+            return Err(ControlClientError::InvalidFencedResponse);
+        }
+        let envelope = microsandbox_protocol::wire::Envelope::decode(&result.response)?;
+        if envelope.v != 2 {
+            return Err(ControlClientError::InvalidFencedResponse);
+        }
+        let nested = Message::new(
+            microsandbox_protocol::codec::RawFrame {
+                id: outer_id,
+                flags: 1,
+                body: result.response,
+            },
+            envelope,
+        );
+        Ok((self.request.decode(nested)?, result.runtime))
     }
 }
 

@@ -3,6 +3,7 @@
 pub mod copy;
 pub mod extent;
 pub mod format;
+pub mod home_identity;
 pub mod log_text;
 pub mod private_file;
 pub mod process;

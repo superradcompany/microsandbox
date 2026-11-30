@@ -129,18 +129,21 @@ async fn framed_setup_is_direct_and_multiple_operations_share_one_connection() {
 }
 
 #[tokio::test]
-async fn generation_two_is_negotiated_and_carries_typed_operations() {
+async fn current_generation_is_negotiated_and_carries_generation_two_operations() {
     let (stream, mut server) = tokio::io::duplex(8192);
     let peer = tokio::spawn(async move {
         welcome(&mut server, 64).await;
         let request = codec::read_raw_frame(&mut server).await.unwrap();
         let envelope = Envelope::decode(&request.body).unwrap();
-        assert_eq!((envelope.v, envelope.t.as_str()), (2, "control.pause"));
+        assert_eq!(
+            (envelope.v, envelope.t.as_str()),
+            (CONTROL_GENERATION, "control.pause")
+        );
         assert_eq!(envelope.payload::<Pause>().unwrap(), Pause::default());
         codec::write_raw_frame(
             &mut server,
             &Envelope::new(
-                2,
+                CONTROL_GENERATION,
                 "control.pause.state",
                 &PauseState {
                     paused: true,
@@ -156,7 +159,7 @@ async fn generation_two_is_negotiated_and_carries_typed_operations() {
         .unwrap();
     });
     let client = ControlClient::connect_stream(stream).await.unwrap();
-    assert_eq!(client.ready().welcome.generation, 2);
+    assert_eq!(client.ready().welcome.generation, CONTROL_GENERATION);
     assert!(
         client
             .request_typed(&PauseRuntime::default())
@@ -164,6 +167,90 @@ async fn generation_two_is_negotiated_and_carries_typed_operations() {
             .unwrap()
             .paused
     );
+    client.close().await;
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn generation_three_preserves_typed_operations_inside_runtime_fences() {
+    let (stream, mut server) = tokio::io::duplex(16 * 1024);
+    let peer = tokio::spawn(async move {
+        welcome(&mut server, 64).await;
+
+        let state_request = codec::read_raw_frame(&mut server).await.unwrap();
+        let state_envelope = Envelope::decode(&state_request.body).unwrap();
+        assert_eq!(
+            (state_envelope.v, state_envelope.t.as_str()),
+            (3, "control.runtime.state")
+        );
+        let state = RuntimeState {
+            runtime_boot_id: "boot-1".into(),
+            revision: 7,
+            lifecycle: RuntimeLifecycleState::Running,
+        };
+        codec::write_raw_frame(
+            &mut server,
+            &Envelope::new(3, "control.runtime.state", &state)
+                .unwrap()
+                .frame(state_request.id, 1)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let execute_request = codec::read_raw_frame(&mut server).await.unwrap();
+        let execute_envelope = Envelope::decode(&execute_request.body).unwrap();
+        let fenced: FencedRequest = execute_envelope.payload().unwrap();
+        assert_eq!(fenced.request_id, "request-1");
+        assert_eq!(fenced.runtime_boot_id, "boot-1");
+        assert_eq!(fenced.expected_revision, Some(7));
+        let command = Envelope::decode(&fenced.command).unwrap();
+        assert_eq!((command.v, command.t.as_str()), (2, "control.pause"));
+        assert_eq!(command.payload::<Pause>().unwrap(), Pause::default());
+
+        let nested = Envelope::new(
+            2,
+            "control.pause.state",
+            &PauseState {
+                paused: true,
+                recovery_required: false,
+                capture_unavailable: None,
+            },
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        codec::write_raw_frame(
+            &mut server,
+            &Envelope::new(
+                3,
+                "control.execute.result",
+                &FencedResult {
+                    request_id: fenced.request_id,
+                    runtime: RuntimeState {
+                        revision: 8,
+                        ..state
+                    },
+                    response: nested,
+                },
+            )
+            .unwrap()
+            .frame(execute_request.id, 1)
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = ControlClient::connect_stream(stream).await.unwrap();
+    let state = client.request_typed(&GetRuntimeState).await.unwrap();
+    let pause = PauseRuntime::default();
+    let request = Fenced::new(&pause, "request-1", &state.runtime_boot_id)
+        .expected_revision(state.revision)
+        .operation_id("operation-1");
+    let (paused, state) = client.request_typed(&request).await.unwrap();
+    assert!(paused.paused);
+    assert_eq!(state.revision, 8);
     client.close().await;
     peer.await.unwrap();
 }
@@ -226,7 +313,7 @@ async fn invalid_welcome_never_admits_an_application_request() {
             let mut generation = 1;
             match case {
                 0 => selected.protocol = "other".into(),
-                1 => selected.generation = 3,
+                1 => selected.generation = CONTROL_GENERATION + 1,
                 2 => selected.max_frame_size = 4095,
                 3 => selected.max_frame_size = 4 * 1024 * 1024 + 1,
                 4 => selected.max_in_flight = 65,

@@ -78,6 +78,10 @@ type SandboxConfig struct {
 	Secrets             []SecretEntry
 	Patches             []PatchConfig
 	Volumes             map[string]MountConfig // guest path → mount config
+	// Mode selects local lifecycle ownership. Omission defaults to direct mode.
+	Mode SandboxMode
+	// SupervisorStartPolicy is meaningful only when Mode is supervised.
+	SupervisorStartPolicy SupervisorStartPolicy
 }
 
 // SnapshotSeed is accepted by RestoreSandbox. Passing a Snapshot or
@@ -89,6 +93,38 @@ type SnapshotSeed interface {
 
 // SandboxOption is a functional option for configuring a sandbox.
 type SandboxOption func(*SandboxConfig)
+
+// SandboxMode selects who owns local sandbox lifecycle convergence.
+type SandboxMode string
+
+const (
+	SandboxModeSupervised SandboxMode = "supervised"
+	SandboxModeDirect     SandboxMode = "direct"
+)
+
+// SupervisorStartPolicy controls how supervised creation resolves the home supervisor.
+type SupervisorStartPolicy string
+
+const (
+	SupervisorAutostart      SupervisorStartPolicy = "autostart"
+	SupervisorRequireRunning SupervisorStartPolicy = "require_running"
+)
+
+// WithDirectMode opts into daemonless direct lifecycle ownership.
+func WithDirectMode() SandboxOption {
+	return func(config *SandboxConfig) {
+		config.Mode = SandboxModeDirect
+		config.SupervisorStartPolicy = ""
+	}
+}
+
+// WithSupervisedMode selects supervisor ownership and its startup policy.
+func WithSupervisedMode(policy SupervisorStartPolicy) SandboxOption {
+	return func(config *SandboxConfig) {
+		config.Mode = SandboxModeSupervised
+		config.SupervisorStartPolicy = policy
+	}
+}
 
 // CPUPlacement controls how sandbox vCPU threads are placed on host processors.
 type CPUPlacement string
@@ -842,8 +878,9 @@ func WithReplaceWithTimeout(timeout time.Duration) SandboxOption {
 	}
 }
 
-// WithDetached creates the sandbox in detached mode. The sandbox continues
-// running after the Go process exits. Reattach via GetSandbox.
+// WithDetached creates a direct-mode sandbox without caller lifecycle ownership.
+// Supervised sandboxes already survive the creating process, so the option is a
+// compatibility no-op for their ownership semantics. Reattach via GetSandbox.
 func WithDetached() SandboxOption {
 	return func(o *SandboxConfig) { o.Detached = true }
 }

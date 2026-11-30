@@ -75,6 +75,8 @@ pub const VOLUME_CREATION_MIGRATION_ID: &str = "m20261029_000001_volume_creation
 
 /// Migration that excludes old tools from protected sandbox state.
 pub const PROTECTED_SANDBOX_STATE_MIGRATION_ID: &str = "m20261030_000001_protected_sandbox_state";
+/// Migration that introduces durable supervisor ownership, operations, and recovery records.
+pub const SUPERVISOR_CORE_MIGRATION_ID: &str = "m20261002_000001_supervisor_core";
 
 /// Frozen migration baseline for the transitional 0.6.0 release.
 ///
@@ -336,6 +338,13 @@ pub const MIGRATION_METADATA: &[MigrationMetadata] = &[
         affects_user_data: true,
         summary: "refuse downgrade while protected or migrating sandboxes remain",
     },
+    MigrationMetadata {
+        id: SUPERVISOR_CORE_MIGRATION_ID,
+        reversible: true,
+        affects_cache: false,
+        affects_user_data: true,
+        summary: "remove supervisor state only when no supervised ownership or durable obligation remains",
+    },
 ];
 
 //--------------------------------------------------------------------------------------------------
@@ -422,6 +431,7 @@ mod tests {
     #[test]
     fn canonical_applied_prefix_uses_metadata_order() {
         let applied = [
+            SUPERVISOR_CORE_MIGRATION_ID,
             PROTECTED_SANDBOX_STATE_MIGRATION_ID,
             VOLUME_CREATION_MIGRATION_ID,
             SANDBOX_CREATION_MIGRATION_ID,
@@ -520,6 +530,7 @@ mod tests {
                 SANDBOX_CREATION_MIGRATION_ID,
                 VOLUME_CREATION_MIGRATION_ID,
                 PROTECTED_SANDBOX_STATE_MIGRATION_ID,
+                SUPERVISOR_CORE_MIGRATION_ID,
             ],
         );
         assert!(canonical_applied_prefix(released).is_some());

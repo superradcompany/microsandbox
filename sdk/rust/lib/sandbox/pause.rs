@@ -200,6 +200,22 @@ async fn lifecycle(
     let SandboxIdentity::Local(expected_id) = identity else {
         return Err(MicrosandboxError::local_only(operation));
     };
+    let guest_flush = match request {
+        ControlRequest::PauseWithGuestFlush { guest_flush } => Some(guest_flush),
+        _ => None,
+    };
+    if !matches!(request, ControlRequest::PauseState)
+        && let Some(sandbox) =
+            crate::supervisor::supervised_locator(local, name, Some(expected_id)).await?
+    {
+        let paused = !matches!(request, ControlRequest::Resume);
+        crate::supervisor::resident_state(local, name, sandbox, paused, guest_flush).await?;
+        return Ok(SandboxPauseState {
+            paused,
+            recovery_required: false,
+            capture_unavailable: None,
+        });
+    }
     let _transition =
         LocalContext::acquire_sandbox_transition_guard(&local.config().run_dir(), name).await?;
     let run = local.control_run_identity(name, expected_id).await?;

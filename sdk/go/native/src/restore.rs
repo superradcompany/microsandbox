@@ -23,6 +23,8 @@ pub(super) struct RestoreOptions {
     snapshot: String,
     pull_policy: Option<String>,
     snapshot_reference_kind: Option<String>,
+    mode: Option<String>,
+    supervisor_start_policy: Option<String>,
     cpus: Option<u8>,
     memory_mib: Option<u32>,
     max_cpus: Option<u8>,
@@ -116,6 +118,41 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
     let mut builder = Sandbox::ctx(context.as_ref())
         .restore_ref(reference)
         .name(name);
+    // Preserve omission for global policy; a start policy explicitly requests supervision.
+    if opts.mode.is_some() || opts.supervisor_start_policy.is_some() {
+        builder = match opts.mode.as_deref().unwrap_or("supervised") {
+            "direct" if opts.supervisor_start_policy.is_some() => {
+                return Err(FfiError::invalid_argument(
+                    "supervisor_start_policy is only valid in supervised mode",
+                ));
+            }
+            "direct" => builder.mode(|mode| mode.direct()),
+            "supervised" => {
+                let policy = opts
+                    .supervisor_start_policy
+                    .as_deref()
+                    .unwrap_or("autostart");
+                if !matches!(policy, "autostart" | "require_running") {
+                    return Err(FfiError::invalid_argument(
+                        "supervisor_start_policy must be autostart or require_running",
+                    ));
+                }
+                builder.mode(|mode| {
+                    let supervised = mode.supervised();
+                    if policy == "require_running" {
+                        supervised.require_running()
+                    } else {
+                        supervised
+                    }
+                })
+            }
+            _ => {
+                return Err(FfiError::invalid_argument(
+                    "mode must be supervised or direct",
+                ));
+            }
+        };
+    }
     if let Some(cpus) = opts.cpus {
         builder = builder.cpus(cpus);
     }
@@ -473,6 +510,26 @@ mod tests {
             assert_eq!(options.max_cpus, Some(cpus));
             assert_eq!(options.max_memory_mib, Some(memory));
             assert!(builder("child".into(), &options).is_ok());
+        }
+    }
+
+    #[test]
+    fn restore_parses_control_mode_without_permitting_invalid_combinations() {
+        for value in [
+            serde_json::json!({"snapshot":"saved", "mode":"direct"}),
+            serde_json::json!({"snapshot":"saved", "mode":"supervised", "supervisor_start_policy":"require_running"}),
+        ] {
+            let options: RestoreOptions = serde_json::from_value(value).unwrap();
+            assert!(builder("destination".into(), &options).is_ok());
+        }
+
+        for value in [
+            serde_json::json!({"snapshot":"saved", "mode":"direct", "supervisor_start_policy":"autostart"}),
+            serde_json::json!({"snapshot":"saved", "mode":"unknown"}),
+            serde_json::json!({"snapshot":"saved", "mode":"supervised", "supervisor_start_policy":"unknown"}),
+        ] {
+            let options: RestoreOptions = serde_json::from_value(value).unwrap();
+            assert!(builder("destination".into(), &options).is_err());
         }
     }
 

@@ -57,13 +57,13 @@ use crate::heartbeat::{self, HeartbeatDecision, HeartbeatReader};
 use crate::ipc::RuntimeSocketPaths;
 #[cfg(unix)]
 use crate::launch::BOOTSTRAP_ROOTFS_DIR;
-use crate::launch::FileMountConfig;
 #[cfg(unix)]
 pub use crate::launch::LIFECYCLE_LOCK_FD;
 pub use crate::launch::{
     BRANCH_MEMORY_FD, CONFIG_FD, MetricsSlotHandoff, PARENT_WATCH_DETACH, PARENT_WATCH_FD,
     STARTUP_FD, StartupCommand,
 };
+use crate::launch::{FileMountConfig, RuntimeSupervisionConfig};
 use crate::logging::LogLevel;
 use crate::metrics::{ConfirmedMemoryLimit, run_metrics_sampler};
 use crate::relay::{self, AgentRelay};
@@ -154,6 +154,12 @@ pub struct Config {
     /// Runtime directory (scripts, heartbeat).
     pub runtime_dir: PathBuf,
 
+    /// Supervisor-owned identity for this boot, absent for direct mode.
+    pub runtime_supervision: Option<RuntimeSupervisionConfig>,
+
+    /// Pre-opened files are the runtime's complete durable-state write capability.
+    pub runtime_state_files: Option<RuntimeStateFiles>,
+
     /// Root directory holding every sandbox's persisted state
     /// (`<sandboxes_dir>/<name>`). Passed explicitly so runtime-owned
     /// lifecycle maintenance can remove ephemeral sandbox directories without
@@ -219,6 +225,17 @@ pub struct Config {
 
     /// VM hardware and rootfs configuration.
     pub vm: VmConfig,
+}
+
+/// Independent pre-opened files used by one supervised runtime boot.
+#[derive(Debug)]
+pub struct RuntimeStateFiles {
+    /// Append-only decisive control journal.
+    pub journal: std::fs::File,
+    /// Double-buffered projection slot A.
+    pub projection_a: std::fs::File,
+    /// Double-buffered projection slot B.
+    pub projection_b: std::fs::File,
 }
 
 #[cfg(unix)]
@@ -792,7 +809,10 @@ fn run(
     socket_paths.prepare_canonical_directory(&config.agent_sock_path)?;
 
     // Create the relay and persist the run record with a single runtime hop.
-    let boot_id = super::control::RuntimeControlExecutor::new_boot_identity();
+    let boot_id = config
+        .runtime_supervision
+        .map(|supervision| format!("boot_{}", hex::encode(supervision.runtime_boot_id)))
+        .unwrap_or_else(super::control::RuntimeControlExecutor::new_boot_identity);
     let (mut relay, db, run_db_id) = tokio_rt.block_on(async {
         let relay = async {
             if config.vm.checkpoint_restore.is_some() {
@@ -1052,6 +1072,10 @@ fn run(
     let exit_metrics_writer = metrics_writer.clone();
     let exit_cpu_guard = Arc::clone(&cpu_guard);
     let exit_writeback_guard = Arc::clone(&writeback_guard);
+    let exit_control_executor = Arc::new(std::sync::Mutex::new(
+        None::<Arc<super::control::RuntimeControlExecutor>>,
+    ));
+    let exit_control_executor_for_observer = Arc::clone(&exit_control_executor);
     let placement_rt_handle = tokio_rt.handle().clone();
     let placement_db = db.clone();
     let placement_cpu_guard = Arc::clone(&cpu_guard);
@@ -1103,6 +1127,12 @@ fn run(
                 tracing::error!(sandbox = %exit_sandbox_name, "guest kernel reported a panic");
             }
             let reason = termination_reason(reason_tag, exit_code, panicked);
+
+            if let Some(executor) = exit_control_executor_for_observer.lock().unwrap().as_ref()
+                && let Err(error) = executor.record_terminal(&format!("{reason:?}"), exit_code)
+            {
+                tracing::warn!(%error, "synchronize terminal runtime disposition");
+            }
 
             rt_handle.block_on(async {
                 let now = chrono::Utc::now().naive_utc();
@@ -1174,12 +1204,10 @@ fn run(
                     Err(error) => tracing::warn!(%error, "terminal sandbox update failed"),
                 }
 
-                // Self-clean: if this sandbox was created ephemeral, drop its
-                // persisted row + directory now that it is terminal. Reads
-                // `sandbox.ephemeral` from the DB (the runtime is handed
-                // discrete flags, not the full policy) and no-ops for
-                // persistent sandboxes. Best-effort; recovery sweeps from
-                // other runtimes cover any failure here.
+                // Direct-mode self-clean drops terminal ephemeral state. The cleanup helper
+                // rechecks catalog authority under the lifecycle guard and deliberately leaves a
+                // supervisor-owned lane for its durable cleanup worker. Reads `sandbox.ephemeral`
+                // from the DB because the runtime receives discrete flags, not the full policy.
                 match crate::maintenance::cleanup_terminal_ephemeral_sandbox_owned(
                     &exit_db,
                     &exit_sandboxes_dir,
@@ -1324,6 +1352,7 @@ fn run(
         u64::from(config.vm.memory_mib) << 20,
         krun_metrics_handle.clone(),
     );
+    let runtime_state_files = config.runtime_state_files;
     let (restore_endpoint_publication, activation_control, managed_jobs) = {
         let control = vm.control_handle();
         #[cfg(feature = "net")]
@@ -1336,6 +1365,8 @@ fn run(
             #[cfg(feature = "net")]
             secrets,
             &config.runtime_dir,
+            config.runtime_supervision,
+            runtime_state_files,
             &config.vm,
             &resolved_bootstrap,
             tokio_rt.handle().clone(),
@@ -1355,7 +1386,11 @@ fn run(
         );
         let context = super::control::ControlContext {
             executor: match executor {
-                Ok(executor) => Arc::new(executor),
+                Ok(executor) => {
+                    let executor = Arc::new(executor);
+                    *exit_control_executor.lock().unwrap() = Some(Arc::clone(&executor));
+                    executor
+                }
                 Err(error) => {
                     let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
                     return Err(RuntimeError::Custom(format!(
@@ -4711,6 +4746,8 @@ mod tests {
         shape_rootfs(&mut vm);
         super::Config {
             retention_source: None,
+            runtime_supervision: None,
+            runtime_state_files: None,
             agent_transport: AgentTransportProfile::default(),
             sandbox_name: "trampoline-test".into(),
             sandbox_id: 1,

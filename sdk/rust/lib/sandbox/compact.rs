@@ -104,6 +104,30 @@ impl DiskCompactionBuilder {
                 "disk compaction is only supported by the local backend".into(),
             )
         })?;
+        let expected_id = match self.identity.as_ref().map(super::SandboxId::as_str) {
+            Some(id) if id.starts_with("local:") => id
+                .strip_prefix("local:")
+                .and_then(|value| value.parse::<i32>().ok()),
+            Some(id) if id.starts_with("cloud:") => {
+                return Err(MicrosandboxError::InvalidConfig(
+                    "disk compaction is only supported by the local backend".into(),
+                ));
+            }
+            _ => None,
+        };
+        if let Some(sandbox) =
+            crate::supervisor::supervised_locator(local, &self.name, expected_id).await?
+        {
+            return crate::supervisor::compact(
+                local,
+                &self.name,
+                sandbox,
+                target,
+                self.layers,
+                dry_run,
+            )
+            .await;
+        }
         let transition = crate::LocalContext::acquire_sandbox_transition_guard(
             &local.config().run_dir(),
             &self.name,

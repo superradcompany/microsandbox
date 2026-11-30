@@ -37,6 +37,14 @@ impl RuntimeControlExecutor {
         request: LabelsRequest,
     ) -> Result<LabelsResponse, ControlError> {
         let mut state = self.state.lock().unwrap();
+        self.labels_request_locked(&mut state, request)
+    }
+
+    pub(in super::super) fn labels_request_locked(
+        &self,
+        state: &mut super::ExecutorState,
+        request: LabelsRequest,
+    ) -> Result<LabelsResponse, ControlError> {
         let runtime_boot_id = state.runtime_boot_id.clone();
         let (expected_boot, expected_active_sha256, desired, set, remove) = match &request {
             LabelsRequest::Hello => {

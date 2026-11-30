@@ -175,6 +175,19 @@ pub fn run(args: MachineArgs) -> ! {
         }
     };
     #[cfg(unix)]
+    let runtime_state_files = match launch.runtime_supervision {
+        Some(_) => match runtime_state_files_from_fds() {
+            Ok(files) => Some(files),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    #[cfg(not(unix))]
+    let runtime_state_files = None;
+    #[cfg(unix)]
     let parent_watchdog = match args
         .parent_watch_fd
         .map(parent_watchdog_from_fd)
@@ -389,6 +402,8 @@ pub fn run(args: MachineArgs) -> ! {
         sandbox_db_connect_timeout_secs: launch.db_connect_timeout_secs,
         log_dir: launch.log_dir,
         runtime_dir: launch.runtime_dir,
+        runtime_supervision: launch.runtime_supervision,
+        runtime_state_files,
         sandboxes_dir: launch.sandboxes_dir,
         run_dir,
         lifecycle_guard,
@@ -416,6 +431,48 @@ pub fn run(args: MachineArgs) -> ! {
     };
 
     microsandbox_runtime::vm::enter(config)
+}
+
+/// Adopt the three fixed regular-file descriptors only after the launch payload opts in.
+#[cfg(unix)]
+fn runtime_state_files_from_fds() -> Result<microsandbox_runtime::vm::RuntimeStateFiles, String> {
+    let adopt = |fd: i32, name: &str| -> Result<File, String> {
+        validate_regular_file_fd(fd, fd, name)?;
+        Ok(unsafe { File::from_raw_fd(fd) })
+    };
+    let files = microsandbox_runtime::vm::RuntimeStateFiles {
+        journal: adopt(
+            microsandbox_runtime::launch::RUNTIME_JOURNAL_FD,
+            "runtime-journal-fd",
+        )?,
+        projection_a: adopt(
+            microsandbox_runtime::launch::RUNTIME_PROJECTION_A_FD,
+            "runtime-projection-a-fd",
+        )?,
+        projection_b: adopt(
+            microsandbox_runtime::launch::RUNTIME_PROJECTION_B_FD,
+            "runtime-projection-b-fd",
+        )?,
+    };
+    microsandbox_runtime::runtime_capability::validate_runtime_state_files([
+        &files.journal,
+        &files.projection_a,
+        &files.projection_b,
+    ])
+    .map_err(|error| error.to_string())?;
+    // These were inheritable only for this private bootstrap. Future host children must not
+    // retain the journal or projection authority after the runtime has adopted it.
+    for fd in [
+        microsandbox_runtime::launch::RUNTIME_JOURNAL_FD,
+        microsandbox_runtime::launch::RUNTIME_PROJECTION_A_FD,
+        microsandbox_runtime::launch::RUNTIME_PROJECTION_B_FD,
+    ] {
+        // SAFETY: each descriptor is owned by `files` and remains open through this call.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err("failed to restrict runtime state descriptor inheritance".into());
+        }
+    }
+    Ok(files)
 }
 
 /// Resolve the runtime artifact root across launch-config generations.
@@ -543,6 +600,25 @@ fn validate_pipe_fd(fd: i32, expected_fd: i32, arg_name: &str) -> Result<(), Str
         return Err(format!("invalid --{arg_name} {fd}: fd is not a pipe"));
     }
 
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_regular_file_fd(fd: i32, expected_fd: i32, name: &str) -> Result<(), String> {
+    validate_open_fd(fd, expected_fd, name)?;
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(format!(
+            "invalid {name} {fd}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let stat = unsafe { stat.assume_init() };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(format!(
+            "invalid {name} {fd}: descriptor is not a regular file"
+        ));
+    }
     Ok(())
 }
 

@@ -4088,6 +4088,7 @@ dependencies = [
  "microsandbox-protocol",
  "microsandbox-protocol-client",
  "microsandbox-runtime",
+ "microsandbox-supervisor-client",
  "microsandbox-types",
  "microsandbox-utils",
  "nix 0.31.4",
@@ -4187,6 +4188,8 @@ dependencies = [
  "microsandbox-network",
  "microsandbox-protocol",
  "microsandbox-runtime",
+ "microsandbox-supervisor",
+ "microsandbox-supervisor-client",
  "microsandbox-types",
  "microsandbox-types-macros",
  "microsandbox-utils",
@@ -4533,8 +4536,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "microsandbox-supervisor"
+version = "0.8.3"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "futures",
+ "hex",
+ "libc",
+ "microsandbox",
+ "microsandbox-db",
+ "microsandbox-image",
+ "microsandbox-migration",
+ "microsandbox-protocol",
+ "microsandbox-runtime",
+ "microsandbox-supervisor-client",
+ "microsandbox-types",
+ "microsandbox-utils",
+ "rand 0.10.4",
+ "sea-orm",
+ "serde",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "microsandbox-supervisor-client"
-version = "0.7.15"
+version = "0.8.3"
 dependencies = [
  "ciborium",
  "microsandbox-protocol",
@@ -4581,6 +4613,7 @@ dependencies = [
  "dirs",
  "libc",
  "reflink-copy",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
  "ureq",

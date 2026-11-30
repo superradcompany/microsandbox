@@ -1,9 +1,9 @@
 import {
-  MAX_FRAME_SIZE, WireError, readArray, readBool, readRecord, readText, readUint, required,
+  MAX_FRAME_SIZE, WireError, readArray, readBool, readBytes, readRecord, readText, readUint, required,
 } from "@microsandbox/protocol-client";
 
 export const MIN_CONTROL_GENERATION = 1;
-export const CONTROL_GENERATION = 2;
+export const CONTROL_GENERATION = 3;
 /** Hello and welcome envelopes keep their generation-one bootstrap encoding. */
 export const CONTROL_HANDSHAKE_GENERATION = 1;
 export const CONTROL_PROTOCOL = "msb.control";
@@ -18,6 +18,10 @@ export const CONTROL_GENERATION_TWO_MESSAGES = [
   "control.branch.create", "control.branch.result", "control.pause", "control.resume",
   "control.pause.state", "control.root-disk.grow", "control.root-disk.state",
   "control.disk.compact", "control.disk.compact.result",
+] as const;
+/** Application messages introduced by framed control generation three. */
+export const CONTROL_GENERATION_THREE_MESSAGES = [
+  "control.runtime.state", "control.execute", "control.execute.result",
 ] as const;
 
 export type ControlHello = {
@@ -102,6 +106,17 @@ export type DiskCompactionResult = {
   materialized_bytes: bigint; total_us: bigint; pause_us: bigint;
   disks: readonly DiskCompactionDiskResult[];
 };
+export type RuntimeLifecycleState = "running" | "quiescing" | "quiesced" | "retiring";
+export type RuntimeState = {
+  runtime_boot_id: string; revision: bigint; lifecycle: RuntimeLifecycleState;
+};
+export type FencedRequest = {
+  request_id: string; runtime_boot_id: string; expected_revision?: bigint;
+  operation_id?: string; command: Uint8Array;
+};
+export type FencedResult = {
+  request_id: string; runtime: RuntimeState; response: Uint8Array;
+};
 
 /** Names are a convenience; open native/encoded message names remain supported. */
 export const ControlMessageType = {
@@ -115,6 +130,7 @@ export const ControlMessageType = {
   Pause: "control.pause", Resume: "control.resume", PauseState: "control.pause.state",
   RootDiskGrow: "control.root-disk.grow", RootDiskState: "control.root-disk.state",
   DiskCompact: "control.disk.compact", DiskCompactResult: "control.disk.compact.result",
+  RuntimeState: "control.runtime.state", Execute: "control.execute", ExecuteResult: "control.execute.result",
 } as const;
 
 type Fields = Map<string, Uint8Array>;
@@ -202,6 +218,23 @@ export function decodeControlError(bytes: Uint8Array): ControlError {
   const effect = text(fields, "effect");
   if (effect !== "none" && effect !== "unknown") throw new WireError("invalid_record");
   return { code: text(fields, "code"), message: text(fields, "message"), effect };
+}
+export function decodeRuntimeState(bytes: Uint8Array): RuntimeState {
+  const fields = readRecord(bytes), lifecycle = text(fields, "lifecycle");
+  if (lifecycle !== "running" && lifecycle !== "quiescing" && lifecycle !== "quiesced" && lifecycle !== "retiring") throw new WireError("invalid_record");
+  return {
+    runtime_boot_id: text(fields, "runtime_boot_id"),
+    revision: readUint(required(fields, "revision"), 64),
+    lifecycle,
+  };
+}
+export function decodeFencedResult(bytes: Uint8Array): FencedResult {
+  const fields = readRecord(bytes);
+  return {
+    request_id: text(fields, "request_id"),
+    runtime: decodeRuntimeState(required(fields, "runtime")),
+    response: readBytes(required(fields, "response")),
+  };
 }
 export function decodeSecretsResult(bytes: Uint8Array): SecretsResult {
   const fields = readRecord(bytes), outcome = text(fields, "outcome"), applied_count = uint(fields, "applied_count");

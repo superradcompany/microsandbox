@@ -101,6 +101,7 @@ module Microsandbox
       image cpus max_cpus memory max_memory nested_virt workdir shell hostname user
       detached ephemeral max_duration idle_timeout replace root_disk
       disable_network intercept_tls quiet_logs entrypoint init proxy vsock vsock_dgram
+      direct
     ].each do |name|
       define_method(name) do |*args|
         public_send(:"#{name}!", *args)
@@ -110,6 +111,11 @@ module Microsandbox
 
     def env(key, value)
       env!(key, value)
+      self
+    end
+
+    def supervised(require_running = false)
+      supervised!(require_running)
       self
     end
 

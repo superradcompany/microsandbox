@@ -6,6 +6,7 @@ use microsandbox_protocol::{
     wire::Envelope,
 };
 use serde_json::{Value as JsonValue, json};
+use zeroize::Zeroizing;
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -52,37 +53,77 @@ fn fixtures() -> JsonValue {
         effective_limits: SupervisorLimits::default(),
         current_catalog_revision: 42,
         oldest_catalog_revision: 7,
-        launch_profile: LaunchProfile::JailedLinuxV1,
+        launch_profile: LaunchProfile::ServiceManaged,
     };
-    let create = Mutation {
-        supervisor_request_id: request_id,
-        expected_catalog_revision: Some(42),
-        intent: CreateSandboxIntent {
-            name: "demo".into(),
-            spec: VersionedDocument {
-                schema_generation: 1,
-                cbor: vec![0xa0],
+    let create = MutationSubmission {
+        durable: DurableMutation {
+            mutation: Mutation {
+                supervisor_request_id: request_id,
+                expected_catalog_revision: Some(42),
+                intent: CreateSandboxIntent {
+                    sandbox_lineage_id: lineage_id,
+                    name: "demo".into(),
+                    spec: VersionedDocument {
+                        schema_generation: 1,
+                        cbor: vec![0xa0],
+                    },
+                    create_options: SandboxCreateOptions {
+                        registry_anonymous: false,
+                        registry_insecure: true,
+                        registry_ca_certs: vec![serde_bytes::ByteBuf::from(vec![0x30, 0x31])],
+                        replace_existing: true,
+                        replace_timeout_ms: 5_000,
+                    },
+                    isolation_profile: "linux-v1".into(),
+                },
             },
-            isolation_profile: "linux-v1".into(),
+            input_requirements: Vec::new(),
         },
+        transient_inputs: None,
     };
     let accepted = OperationAccepted {
         operation_id,
         supervisor_request_id: request_id,
+        sandbox_lineage_id: lineage_id,
+        intent_revision: 1,
         catalog_revision: 43,
-        replayed: false,
+        lifecycle: OperationLifecycle::Pending,
+        current_phase: "accepted".into(),
+        already_terminal: false,
+    };
+    let provide_inputs = ProvideOperationInputs {
+        operation_id,
+        origin_supervisor_request_id: request_id,
+        delivery: TransientInputDelivery {
+            input_delivery_id: InputDeliveryId([0x66; 16]),
+            inputs: vec![TransientInput::RegistryAuth {
+                slot_id: InputSlotId(1),
+                auth: SensitiveRegistryAuth {
+                    username: Zeroizing::new("fixture-user".into()),
+                    password: Zeroizing::new("fixture-token".into()),
+                },
+            }],
+        },
     };
     let event = CatalogEvent {
         catalog_revision: 44,
         sandbox: Some(SandboxRecord {
             lineage_id,
             name: "demo".into(),
+            control_mode: LocalControlMode::Supervised,
             desired_state: DesiredSandboxState::Running,
             observed_state: ObservedSandboxState::Starting,
+            intent_revision: 1,
+            desired_config_generation: 1,
             runtime_boot_id: None,
+            endpoints: None,
+            isolation_profile: "linux-v1".into(),
+            active_operation_id: Some(operation_id),
+            recovery_error: None,
             catalog_revision: 44,
         }),
         operation: None,
+        event_kind: "sandbox.lifecycle".into(),
     };
     json!({
         "protocol": SUPERVISOR_PROTOCOL,
@@ -93,6 +134,7 @@ fn fixtures() -> JsonValue {
             case("welcome", Envelope::new(1, "supervisor.welcome", &welcome).unwrap(), 0, 1),
             case("sandbox_create", Envelope::new(1, "sandbox.create", &create).unwrap(), 17, 0),
             case("operation_accepted", Envelope::new(1, "operation.accepted", &accepted).unwrap(), 17, 1),
+            case("operation_provide_inputs", Envelope::new(1, "operation.provide_inputs", &provide_inputs).unwrap(), 21, 0),
             case("catalog_event", Envelope::new(1, "supervisor.event", &event).unwrap(), 19, 0),
         ],
     })
@@ -132,6 +174,21 @@ fn identities_are_byte_strings_and_locators_are_unambiguous() {
 }
 
 #[test]
+fn transient_input_debug_output_redacts_credentials() {
+    let input = TransientInput::RegistryAuth {
+        slot_id: InputSlotId(1),
+        auth: SensitiveRegistryAuth {
+            username: Zeroizing::new("debug-user".into()),
+            password: Zeroizing::new("debug-secret".into()),
+        },
+    };
+    let debug = format!("{input:?}");
+    assert!(!debug.contains("debug-user"));
+    assert!(!debug.contains("debug-secret"));
+    assert!(debug.contains("REDACTED"));
+}
+
+#[test]
 fn welcome_cannot_cross_home_or_expand_the_offer() {
     let hello = SupervisorHello {
         protocol: SUPERVISOR_PROTOCOL.into(),
@@ -152,7 +209,7 @@ fn welcome_cannot_cross_home_or_expand_the_offer() {
         effective_limits: hello.requested_limits,
         current_catalog_revision: 1,
         oldest_catalog_revision: 0,
-        launch_profile: LaunchProfile::Supervised,
+        launch_profile: LaunchProfile::Autostarted,
     };
     assert!(welcome.validate_for(&hello).is_ok());
     welcome.canonical_home_digest = HomeDigest([9; 32]);
@@ -184,6 +241,7 @@ fn every_known_message_is_generation_one() {
     for name in [
         "supervisor.status",
         "supervisor.capabilities",
+        "supervisor.stop",
         "supervisor.watch",
         "request.get",
         "sandbox.create",
@@ -193,12 +251,20 @@ fn every_known_message_is_generation_one() {
         "sandbox.restart",
         "sandbox.remove",
         "sandbox.modify",
+        "sandbox.pause",
+        "sandbox.resume",
+        "sandbox.touch",
+        "sandbox.fork",
+        "sandbox.compact",
         "sandbox.inspect",
         "sandbox.list",
+        "snapshot.create",
+        "snapshot.restore",
         "operation.get",
         "operation.watch",
         "operation.cancel",
         "operation.retry",
+        "operation.provide_inputs",
     ] {
         assert_eq!(supervisor_message_min_generation(name), Some(1));
     }
@@ -208,4 +274,46 @@ fn every_known_message_is_generation_one() {
         flags: 0,
         body: Vec::new(),
     };
+}
+
+#[test]
+fn transient_delivery_must_target_a_declared_slot_of_the_same_kind() {
+    let mut submission = MutationSubmission {
+        durable: DurableMutation {
+            mutation: Mutation {
+                supervisor_request_id: SupervisorRequestId([
+                    0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+                expected_catalog_revision: None,
+                intent: Empty {},
+            },
+            input_requirements: vec![InputRequirement::RegistryAuth {
+                slot_id: InputSlotId(1),
+                registry_reference: "registry.example/image:latest".into(),
+            }],
+        },
+        transient_inputs: Some(TransientInputDelivery {
+            input_delivery_id: InputDeliveryId([2; 16]),
+            inputs: vec![TransientInput::RegistryAuth {
+                slot_id: InputSlotId(1),
+                auth: SensitiveRegistryAuth {
+                    username: Zeroizing::new("user".into()),
+                    password: Zeroizing::new("token".into()),
+                },
+            }],
+        }),
+    };
+    assert!(submission.validate());
+
+    let Some(delivery) = submission.transient_inputs.as_mut() else {
+        unreachable!("test submission carries transient input")
+    };
+    delivery.inputs[0] = TransientInput::RegistryAuth {
+        slot_id: InputSlotId(2),
+        auth: SensitiveRegistryAuth {
+            username: Zeroizing::new("user".into()),
+            password: Zeroizing::new("token".into()),
+        },
+    };
+    assert!(!submission.validate());
 }

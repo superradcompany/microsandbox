@@ -35,6 +35,7 @@ ssh = ["microsandbox/ssh", "dep:russh"]
 net = [
     "dep:microsandbox-network",
     "microsandbox-runtime/net",
+    "microsandbox-supervisor/net",
     "microsandbox/net",
     "dep:ipnetwork",
     "dep:thiserror",
@@ -64,6 +65,8 @@ microsandbox-migration.workspace = true
 microsandbox-network = { workspace = true, features = ["engine"], optional = true }
 microsandbox-protocol.workspace = true
 microsandbox-runtime = { workspace = true, features = ["runner"] }
+microsandbox-supervisor.workspace = true
+microsandbox-supervisor-client.workspace = true
 microsandbox-types.workspace = true
 microsandbox-types-macros.workspace = true
 microsandbox-utils.workspace = true

@@ -25,6 +25,8 @@ type RestoreOptions struct {
 	Labels                      map[string]string     `json:"labels,omitempty"`
 	Snapshot                    string                `json:"snapshot"`
 	SnapshotReferenceKind       string                `json:"snapshot_reference_kind,omitempty"`
+	Mode                        string                `json:"mode,omitempty"`
+	SupervisorStartPolicy       string                `json:"supervisor_start_policy,omitempty"`
 	CPUs                        *uint8                `json:"cpus,omitempty"`
 	MemoryMiB                   *uint32               `json:"memory_mib,omitempty"`
 	NetworkPolicy               *CustomNetworkPolicy  `json:"network_policy,omitempty"`

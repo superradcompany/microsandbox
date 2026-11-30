@@ -69,7 +69,8 @@ mod tests {
         db.execute_unprepared("INSERT INTO sandbox (id, name, config, status, ephemeral) VALUES (1, 'protected', '{}', 'Stopped', 0);
             INSERT INTO protected_sandbox_state VALUES (1, 1);").await.unwrap();
         assert!(
-            Migrator::down(&db, Some(1))
+            Migration
+                .down(&SchemaManager::new(&db))
                 .await
                 .unwrap_err()
                 .to_string()
@@ -82,6 +83,6 @@ mod tests {
         db.execute_unprepared("DELETE FROM sandbox WHERE id=1")
             .await
             .unwrap();
-        Migrator::down(&db, Some(1)).await.unwrap();
+        Migration.down(&SchemaManager::new(&db)).await.unwrap();
     }
 }

@@ -197,7 +197,8 @@ fn core_error_class_name(error: &MicrosandboxError) -> &'static str {
     match error {
         MicrosandboxError::RuntimeNotInstalled(_) => "RuntimeNotInstalledError",
         MicrosandboxError::RuntimeIncomplete(_) => "RuntimeIncompleteError",
-        MicrosandboxError::InvalidConfig(_)
+        MicrosandboxError::SupervisorDisabled
+        | MicrosandboxError::InvalidConfig(_)
         | MicrosandboxError::InvalidWorkdir { .. }
         | MicrosandboxError::MissingRestoreBindings { .. } => "InvalidConfigError",
         MicrosandboxError::NoDefaultCommand => "NoDefaultCommandError",
@@ -803,6 +804,8 @@ fn apply_builder_options(
 ) -> Result<SandboxBuilder, Error> {
     const ALLOWED: &[&str] = &[
         "image",
+        "mode",
+        "supervisor_start_policy",
         "cpus",
         "max_cpus",
         "memory",
@@ -835,6 +838,43 @@ fn apply_builder_options(
         "slug",
     ];
     reject_unknown_keywords(ruby, kwargs, ALLOWED)?;
+
+    let mode = keyword::<String>(kwargs, "mode")?;
+    let start_policy = keyword::<String>(kwargs, "supervisor_start_policy")?;
+    // Preserve omission for global policy; a start policy explicitly requests supervision.
+    if mode.is_some() || start_policy.is_some() {
+        builder = match mode.as_deref().unwrap_or("supervised") {
+            "direct" if start_policy.is_some() => {
+                return Err(argument_error(
+                    ruby,
+                    "supervisor_start_policy is only valid in supervised mode",
+                ));
+            }
+            "direct" => builder.mode(|mode| mode.direct()),
+            "supervised" => {
+                if start_policy
+                    .as_deref()
+                    .is_some_and(|policy| !matches!(policy, "autostart" | "require_running"))
+                {
+                    return Err(argument_error(
+                        ruby,
+                        "supervisor_start_policy must be autostart or require_running",
+                    ));
+                }
+                builder.mode(|mode| {
+                    let supervised = mode.supervised();
+                    if start_policy.as_deref() == Some("require_running") {
+                        supervised.require_running()
+                    } else {
+                        supervised
+                    }
+                })
+            }
+            _ => {
+                return Err(argument_error(ruby, "mode must be supervised or direct"));
+            }
+        };
+    }
 
     if let Some(v) = keyword::<String>(kwargs, "image")? {
         builder = builder.image(v);
@@ -1147,6 +1187,21 @@ where
 }
 
 impl RubySandboxBuilder {
+    fn direct(this: typed_data::Obj<Self>) -> Result<(), Error> {
+        put_builder(&this, |b| b.mode(|mode| mode.direct()))
+    }
+    fn supervised(this: typed_data::Obj<Self>, require_running: bool) -> Result<(), Error> {
+        put_builder(&this, |b| {
+            b.mode(|mode| {
+                let supervised = mode.supervised();
+                if require_running {
+                    supervised.require_running()
+                } else {
+                    supervised
+                }
+            })
+        })
+    }
     fn image(this: typed_data::Obj<Self>, v: String) -> Result<(), Error> {
         put_builder(&this, |b| b.image(v))
     }
@@ -2761,6 +2816,8 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     // -- SandboxBuilder ------------------------------------------------------
     let builder = module.define_class("SandboxBuilder", ruby.class_object())?;
     builder.define_method("image!", method!(RubySandboxBuilder::image, 1))?;
+    builder.define_method("direct!", method!(RubySandboxBuilder::direct, 0))?;
+    builder.define_method("supervised!", method!(RubySandboxBuilder::supervised, 1))?;
     builder.define_method("cpus!", method!(RubySandboxBuilder::cpus, 1))?;
     builder.define_method("max_cpus!", method!(RubySandboxBuilder::max_cpus, 1))?;
     builder.define_method("memory!", method!(RubySandboxBuilder::memory, 1))?;

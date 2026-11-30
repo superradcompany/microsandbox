@@ -57,6 +57,30 @@ impl Drop for SessionGuard {
 pub fn spawn_control_listener(socket_path: PathBuf, context: ControlContext) -> io::Result<()> {
     let _ = std::fs::remove_file(&socket_path);
     let listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
+    spawn_prebound_control_listener(listener, context)
+}
+
+/// Serve an already-bound control capability without opening or removing any filesystem path.
+///
+/// The launcher owns endpoint permissions, publication, and cleanup. In particular, restoring a
+/// runtime must not call this until the activation barrier permits accepting control requests.
+/// This is the same protocol server as the direct path; it does not itself establish confinement.
+#[cfg(unix)]
+pub fn spawn_prebound_control_listener(
+    listener: std::os::unix::net::UnixListener,
+    context: ControlContext,
+) -> io::Result<()> {
+    spawn_bound_listener(listener, Arc::new(context), CancellationToken::new()).map(|_| ())
+}
+
+/// Keep endpoint ownership separate from protocol dispatch. The stop token also lets tests join
+/// the listener thread without leaving persistent workers behind in the test process.
+#[cfg(unix)]
+fn spawn_bound_listener(
+    listener: std::os::unix::net::UnixListener,
+    handler: Arc<dyn super::handler::Handler>,
+    stop: CancellationToken,
+) -> io::Result<std::thread::JoinHandle<()>> {
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -72,14 +96,19 @@ pub fn spawn_control_listener(socket_path: PathBuf, context: ControlContext) -> 
                         return;
                     }
                 };
-                let dispatcher = Dispatcher::new(Arc::new(context));
-                tokio::spawn(Arc::clone(&dispatcher).run());
-                if let Err(error) = listen_unix(listener, dispatcher).await {
-                    tracing::warn!("control: accept failed: {error}");
+                let dispatcher = Dispatcher::new(handler);
+                let worker = tokio::spawn(Arc::clone(&dispatcher).run());
+                tokio::select! {
+                    _ = stop.cancelled() => {}
+                    result = listen_unix(listener, dispatcher) => {
+                        if let Err(error) = result {
+                            tracing::warn!("control: accept failed: {error}");
+                        }
+                    }
                 }
+                worker.abort();
             });
-        })?;
-    Ok(())
+        })
 }
 
 /// Serve the existing byte-mode Windows pipe name, including zero-byte probes.
@@ -470,6 +499,58 @@ fn expired() -> io::Error {
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
+
+#[cfg(all(test, unix))]
+mod prebound_tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+
+    use super::super::handler::{Handler, Response};
+    use super::*;
+
+    struct ProbeHandler;
+
+    impl Handler for ProbeHandler {
+        fn handle(&self, _: ControlOperation, _: u8) -> Response {
+            panic!("this test uses the legacy probe path")
+        }
+
+        fn handle_json(&self, _: serde_json::Value) -> Vec<u8> {
+            b"{\"ok\":true}\n".to_vec()
+        }
+    }
+
+    #[test]
+    fn prebound_listener_keeps_its_object_when_the_public_path_is_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // A client already queued on the original object must survive transfer. The runtime
+        // must not reopen this path, unlink its replacement, or acquire the new listener.
+        let mut client = UnixStream::connect(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement owned by the launcher").unwrap();
+
+        let stop = CancellationToken::new();
+        let thread = spawn_bound_listener(listener, Arc::new(ProbeHandler), stop.clone()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(b"{\"op\":\"capabilities\"}\n").unwrap();
+        let mut response = String::new();
+        let read = client.read_to_string(&mut response);
+        stop.cancel();
+        thread.join().unwrap();
+
+        read.unwrap();
+        assert_eq!(response, "{\"ok\":true}\n");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"replacement owned by the launcher"
+        );
+    }
+}
 
 #[cfg(all(test, target_os = "linux"))]
 mod descriptor_tests {

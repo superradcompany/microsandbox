@@ -31,6 +31,9 @@ pub enum ControlClientError {
         /// Original response remains inspectable without re-encoding.
         response: Box<Message>,
     },
+    /// The generation-three wrapper did not correlate or contain a valid nested response.
+    #[error("invalid fenced control operation response")]
+    InvalidFencedResponse,
     /// Raw/encoded framed access is unavailable in legacy JSON mode.
     #[error("operation requires framed control (delivery: NotSent)")]
     UnsupportedMode,
@@ -68,6 +71,7 @@ impl ControlClientError {
             Self::Wire(_) | Self::UnsupportedMode | Self::RuntimeChanged => Delivery::NotSent,
             Self::Peer { .. }
             | Self::InvalidResponse { .. }
+            | Self::InvalidFencedResponse
             | Self::LegacyRemote { .. }
             | Self::InvalidJsonResponse { .. } => Delivery::Unknown,
         }

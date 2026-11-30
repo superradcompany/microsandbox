@@ -221,6 +221,30 @@ impl ForkManyBuilder {
     /// Validation/capture failures fail the batch; later child failures do not recapture.
     pub async fn fork(mut self) -> MicrosandboxResult<Vec<ForkOutcome>> {
         let child_config = self.config.prepare()?;
+        #[cfg(feature = "local")]
+        if let Some(local) = self.config.backend.as_local() {
+            let SandboxIdentity::Local(expected_id) = self.config.identity else {
+                return Err(MicrosandboxError::InvalidConfig(
+                    "supervised forking requires a local source".into(),
+                ));
+            };
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(local, &self.config.source, Some(expected_id))
+                    .await?
+            {
+                return crate::supervisor::fork_many(
+                    self.config.backend.clone(),
+                    local,
+                    &self.config.source,
+                    sandbox,
+                    child_config,
+                    self.config.record_integrity,
+                    self.names,
+                    self.config.guest_flush,
+                )
+                .await;
+            }
+        }
         super::branch_batch::branch_many(
             self.config.backend,
             &self.config.source,
@@ -279,6 +303,32 @@ impl ForkBuilder {
     /// Capture source execution and start an independent child; preserve source running/paused state.
     pub async fn fork(mut self) -> MicrosandboxResult<Sandbox> {
         let child_config = self.config.prepare()?;
+        let child_name = child_config.spec.name.clone();
+        #[cfg(feature = "local")]
+        if let Some(local) = self.config.backend.as_local() {
+            let SandboxIdentity::Local(expected_id) = self.config.identity else {
+                return Err(MicrosandboxError::InvalidConfig(
+                    "supervised forking requires a local source".into(),
+                ));
+            };
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(local, &self.config.source, Some(expected_id))
+                    .await?
+            {
+                let mut outcomes = crate::supervisor::fork_many(
+                    self.config.backend.clone(),
+                    local,
+                    &self.config.source,
+                    sandbox,
+                    child_config,
+                    self.config.record_integrity,
+                    vec![child_name],
+                    self.config.guest_flush,
+                )
+                .await?;
+                return outcomes.remove(0).result;
+            }
+        }
         branch(
             self.config.backend,
             &self.config.source,
@@ -310,6 +360,36 @@ impl ForkBuilder {
         });
         Ok((handle, task))
     }
+}
+
+/// Execute a supervisor-owned capture through the existing direct fork implementation.
+#[doc(hidden)]
+#[cfg(feature = "local")]
+pub async fn execute_supervised_fork_many(
+    backend: Arc<dyn Context>,
+    source: &str,
+    options: SandboxConfig,
+    record_integrity: bool,
+    names: Vec<String>,
+    guest_flush: microsandbox_types::GuestFlush,
+) -> MicrosandboxResult<Vec<ForkOutcome>> {
+    let identity = backend
+        .sandbox_ops()
+        .get(backend.clone(), source)
+        .await?
+        .identity();
+    // Keep the capture/startup state machine out of the supervisor worker's enclosing
+    // future. It is much larger than an ordinary control operation in debug builds.
+    Box::pin(super::branch_batch::branch_many(
+        backend,
+        source,
+        identity,
+        options,
+        record_integrity,
+        names,
+        guest_flush,
+    ))
+    .await
 }
 
 //--------------------------------------------------------------------------------------------------

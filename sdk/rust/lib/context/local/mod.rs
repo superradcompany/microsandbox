@@ -90,6 +90,27 @@ struct LocalContextInner {
     patch_staging: PatchStaging,
 }
 
+/// Exact identity and control state observed from one verified local runtime.
+///
+/// This is an internal integration surface for the home supervisor. It is public only because
+/// the supervisor is deliberately kept in a separate crate from the SDK.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalRuntimeObservation {
+    /// Database identity of the active run row.
+    pub run_id: i32,
+    /// Host process identity verified while opening the control connection.
+    pub pid: i32,
+    /// Runtime-generated boot identity returned by framed control generation three.
+    pub runtime_boot_id: String,
+    /// Monotonic successful-mutation revision within the runtime boot.
+    pub runtime_revision: u64,
+    /// Framed runtime lifecycle name.
+    pub lifecycle: &'static str,
+    /// Canonical agent endpoint for the verified runtime.
+    pub agent_endpoint: PathBuf,
+}
+
 /// Fluent builder for [`LocalContext`]. Construct via [`LocalContext::builder`].
 ///
 /// All fields are optional. [`build`](Self::build) validates configuration
@@ -1205,9 +1226,21 @@ mod tests {
             "run",
             "sandbox",
             "sandbox_labels",
+            "sandbox_local_control",
             "sandbox_rootfs",
             "snapshot_artifact_migration",
             "snapshot_index",
+            "supervisor_catalog",
+            "supervisor_catalog_event",
+            "supervisor_cleanup_obligation",
+            "supervisor_deletion_tombstone",
+            "supervisor_effect",
+            "supervisor_input_requirement",
+            "supervisor_operation",
+            "supervisor_operation_attempt",
+            "supervisor_replacement",
+            "supervisor_request_replay",
+            "supervisor_run",
             "volume",
             "volume_attach",
             "writeback_allocation",

@@ -18,6 +18,7 @@ mod dns;
 pub(crate) mod layers;
 mod persistence;
 mod registry;
+mod supervisor;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -205,6 +206,10 @@ pub struct GlobalConfig {
     /// Host runtime performance policy.
     #[config_patch(nested)]
     pub runtime: RuntimeConfig,
+
+    /// Local supervisor availability. Disabling preserves existing sandbox ownership.
+    #[config_patch(nested)]
+    pub supervisor: SupervisorConfig,
 
     /// Registry authentication configuration.
     #[config_patch(nested)]
@@ -911,6 +916,7 @@ pub use registry::{
     RegistryCredentialStore, RegistryEntry, RegistryEntryPatch, RegistryOptions,
     delete_registry_keyring_auth, get_registry_keyring_auth, set_registry_keyring_auth,
 };
+pub use supervisor::{SupervisorConfig, SupervisorConfigPatch};
 
 pub(crate) use runtime_paths::sdk_packaged_msb_path;
 pub use runtime_paths::set_sdk_packaged_msb_path;
@@ -1015,7 +1021,8 @@ mod tests {
             "ssh": {"inactivity_timeout_secs": 45},
             "metrics": {"capacity": 128},
             "snapshots": {"max_filesystem_state_mib": 64, "copy_files": true},
-            "dns": {"nameservers": ["9.9.9.9", "2620:fe::fe"]}
+            "dns": {"nameservers": ["9.9.9.9", "2620:fe::fe"]},
+            "supervisor": {"enabled": false}
         });
         let mut previous = expected.clone();
         previous["allowed_backends"] = serde_json::json!(["local", "cloud"]);

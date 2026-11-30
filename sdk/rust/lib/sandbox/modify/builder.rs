@@ -43,6 +43,9 @@ pub struct SandboxModificationBuilder {
     pub(super) name: String,
     pub(super) patch: SandboxModificationPatch,
     pub(super) policy: ModificationPolicy,
+    /// Retain local identity across supervisor dispatch, including same-name replacement.
+    #[cfg(feature = "local")]
+    local_id: Option<i32>,
     /// The Cloud sandbox this builder was taken from; requests address it by id.
     #[cfg(feature = "cloud")]
     cloud_id: Option<String>,
@@ -72,6 +75,8 @@ impl SandboxModificationBuilder {
             name: name.into(),
             patch: SandboxModificationPatch::default(),
             policy: ModificationPolicy::NoRestart,
+            #[cfg(feature = "local")]
+            local_id: None,
             #[cfg(feature = "cloud")]
             cloud_id: None,
         }
@@ -80,6 +85,13 @@ impl SandboxModificationBuilder {
     /// Bind the builder to the sandbox it was taken from, so a Cloud request
     /// addresses that sandbox by id and never a replacement that reused its name.
     pub(crate) fn bound_to(self, identity: SandboxIdentity) -> Self {
+        #[cfg(feature = "local")]
+        if let SandboxIdentity::Local(id) = identity {
+            return Self {
+                local_id: Some(id),
+                ..self
+            };
+        }
         #[cfg(feature = "cloud")]
         if let SandboxIdentity::Cloud(id) = identity {
             return Self {
@@ -311,6 +323,14 @@ impl SandboxModificationBuilder {
     /// within seconds, starting the sandbox is refused.
     /// Every other error means nothing was changed.
     pub async fn apply(self) -> MicrosandboxResult<SandboxModificationPlan> {
+        #[cfg(feature = "local")]
+        if let Some(local) = self.backend.as_local()
+            && let Some(sandbox) =
+                crate::supervisor::supervised_locator(local, &self.name, self.local_id).await?
+        {
+            return crate::supervisor::modify(local, &self.name, sandbox, self.patch, self.policy)
+                .await;
+        }
         #[cfg(feature = "cloud")]
         if let Some(cloud) = self.backend.as_cloud() {
             return cloud

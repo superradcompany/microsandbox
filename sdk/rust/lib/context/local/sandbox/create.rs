@@ -118,6 +118,23 @@ pub(crate) struct SandboxTransitionGuard {
 //--------------------------------------------------------------------------------------------------
 
 impl LocalContext {
+    /// Execute a supervisor-owned detached create while preserving image-pull telemetry.
+    ///
+    /// This is an internal integration seam for the unjailed supervisor effect executor. The
+    /// effect scope still prevents the direct backend from recursively re-admitting the create.
+    #[doc(hidden)]
+    pub async fn create_supervised_detached(
+        &self,
+        backend: Arc<dyn Context>,
+        config: SandboxConfig,
+        progress: PullProgressSender,
+    ) -> MicrosandboxResult<Sandbox> {
+        self.config().supervisor.require_enabled()?;
+        // The local create state machine is intentionally large. Keep it behind a heap boundary
+        // here just as the public builder path does, otherwise composing it inside the supervisor
+        // reconciler can overflow an ordinary Tokio worker stack before the VM is launched.
+        Box::pin(self.create_sandbox(backend, config, SpawnMode::Detached, Some(progress))).await
+    }
     /// Local create path. Returns a complete [`Sandbox`] wrapping the supplied
     /// backend Arc.
     ///
@@ -274,6 +291,14 @@ impl LocalContext {
         validate_volume_mounts(&mut config.spec.mounts)?;
         if let Some(init) = &config.spec.init {
             crate::sandbox::init::validate(init)?;
+        }
+
+        // Preserve the create API's validation boundary: malformed final configuration must fail
+        // without initializing the catalog. Once validation succeeds, direct callers must prove
+        // that they are not replacing supervisor-owned state before target mutation begins.
+        if crate::supervisor::current_effect_lineage().is_none() {
+            Self::reject_direct_create_over_supervised_owner(self.db().await?, &config.spec.name)
+                .await?;
         }
 
         // Fresh OCI creates already checked for conflicts before pulling. Snapshot
@@ -2103,6 +2128,34 @@ impl LocalContext {
         Ok(())
     }
 
+    /// Refuse a direct replacement before image, volume, or filesystem preparation begins.
+    ///
+    /// Supervisor effects carry an effect scope and are allowed to materialize the supervisor's
+    /// already-admitted replacement. Every other direct create must respect the persisted owner
+    /// instead of reaching behind the supervisor through the legacy local create path.
+    async fn reject_direct_create_over_supervised_owner(
+        pools: &DbPools,
+        name: &str,
+    ) -> MicrosandboxResult<()> {
+        let row = pools
+            .read()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT preferred_control_mode FROM sandbox_local_control WHERE sandbox_name = ?",
+                [name.into()],
+            ))
+            .await?;
+        if row.is_some_and(|row| {
+            row.try_get::<String>("", "preferred_control_mode")
+                .is_ok_and(|mode| mode == "supervised")
+        }) {
+            return Err(crate::MicrosandboxError::SandboxAlreadyExists(format!(
+                "sandbox '{name}' is supervisor-owned; replace it through supervised mode"
+            )));
+        }
+        Ok(())
+    }
+
     /// Clear the way for a create: reject conflicting persisted state, or
     /// (with `.replace()`) stop and remove the prior sandbox.
     async fn prepare_create_target(
@@ -2868,7 +2921,9 @@ mod tests {
     use microsandbox_migration::{Migrator, MigratorTrait};
     #[cfg(unix)]
     use microsandbox_runtime::ipc::RuntimeSocketPaths;
-    use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
+    use sea_orm::{
+        ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Set, Statement,
+    };
     use tempfile::tempdir;
 
     use super::{check_workdir, sandbox_entity, sandbox_label_entity};
@@ -4471,8 +4526,30 @@ esac
             .await
             .unwrap()
             .unwrap();
+        let ownership = pools
+            .read()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT preferred_control_mode, observed_lifecycle FROM sandbox_local_control WHERE sandbox_id = ?",
+                [sandbox_id.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
 
         assert_eq!(row.status, SandboxStatus::Starting);
+        assert_eq!(
+            ownership
+                .try_get::<String>("", "preferred_control_mode")
+                .unwrap(),
+            "direct"
+        );
+        assert_eq!(
+            ownership
+                .try_get::<String>("", "observed_lifecycle")
+                .unwrap(),
+            "starting"
+        );
         assert!(
             LocalContext::compare_and_set_sandbox_status(
                 pools.write(),
@@ -4489,6 +4566,45 @@ esac
             .unwrap()
             .unwrap();
         assert_eq!(ready.status, SandboxStatus::Running);
+        let ownership = pools
+            .read()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT observed_lifecycle FROM sandbox_local_control WHERE sandbox_id = ?",
+                [sandbox_id.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ownership
+                .try_get::<String>("", "observed_lifecycle")
+                .unwrap(),
+            "running"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_create_cannot_replace_a_supervisor_owned_name() {
+        let temp = tempdir().unwrap();
+        let pools = open_test_pools(&temp.path().join("test.db")).await;
+        pools
+            .write()
+            .execute_unprepared(
+                "INSERT INTO sandbox (name, config, status, ephemeral) VALUES ('owned', '{}', 'Stopped', 0);
+                 UPDATE sandbox_local_control SET sandbox_lineage_id = X'01010101010101010101010101010101', preferred_control_mode = 'supervised' WHERE sandbox_name = 'owned';",
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            LocalContext::reject_direct_create_over_supervised_owner(&pools, "owned").await,
+            Err(crate::MicrosandboxError::SandboxAlreadyExists(message))
+                if message.contains("supervisor-owned")
+        ));
+        LocalContext::reject_direct_create_over_supervised_owner(&pools, "free")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

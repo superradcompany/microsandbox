@@ -58,6 +58,18 @@ describe("native Sandbox lifecycle contract", () => {
     expect(proto.fromSnapshotRef).toBeUndefined();
   });
 
+  it("exports fluent lifecycle ownership controls for create and restore", () => {
+    const create = new napi.SandboxBuilder("ownership-create");
+    expect(create.direct()).toBe(create);
+    expect(create.supervised()).toBe(create);
+    expect(create.supervised(true)).toBe(create);
+
+    const restore = new napi.RestoreBuilder("snapshot").name("ownership-restore");
+    expect(restore.direct()).toBe(restore);
+    expect(restore.supervised()).toBe(restore);
+    expect(restore.supervised(true)).toBe(restore);
+  });
+
   it("accepts strings and typed snapshot references through dedicated restore", () => {
     expect(() => Sandbox.restore("nightly").name("from-string")).not.toThrow();
     expect(() => Sandbox.restore({ reference: "snapshot-id", referenceKind: "id" }).name("from-id")).not.toThrow();
