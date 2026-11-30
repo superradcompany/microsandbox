@@ -10,7 +10,6 @@ import {
   DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SETUP_TIMEOUT_MS,
   type Capabilities, type RuntimeCapabilities,
 } from "./records.js";
-import { GetRuntimeCapabilities } from "./request.js";
 import { ControlProtocol } from "./protocol.js";
 import { GetRuntimeCapabilities } from "./request.js";
 

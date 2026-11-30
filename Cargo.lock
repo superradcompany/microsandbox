@@ -4326,7 +4326,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-jailer"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "ciborium-ll",
  "kvm-bindings",
@@ -4559,7 +4559,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-supervisor"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "blake3",
  "ciborium",
@@ -4589,7 +4589,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-supervisor-client"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "ciborium",
  "microsandbox-protocol",
