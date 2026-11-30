@@ -359,7 +359,7 @@ mod tests {
         db.execute_unprepared("INSERT INTO sandbox (name, config, status, ephemeral) VALUES ('new', '{}', 'Stopped', 0); UPDATE sandbox_local_control SET sandbox_lineage_id = X'01010101010101010101010101010101', preferred_control_mode = 'supervised' WHERE sandbox_name = 'new'")
             .await
             .unwrap();
-        let error = Migrator::down(&db, Some(1)).await.unwrap_err();
+        let error = Migration.down(&SchemaManager::new(&db)).await.unwrap_err();
         assert!(error.to_string().contains("supervised ownership"));
         let row = db
             .query_one_raw(Statement::from_string(

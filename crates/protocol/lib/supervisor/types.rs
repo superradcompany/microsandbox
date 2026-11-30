@@ -25,6 +25,11 @@ fixed_bytes!(/// Process-local identity of one transient input delivery attempt.
     InputDeliveryId, 16);
 fixed_bytes!(/// Digest of one canonical microsandbox home path.
     HomeDigest, 32);
+fixed_bytes!(/// Fingerprint of a non-secret host policy setting. Never an authorization token.
+    PolicyDigest, 32);
+
+/// Named fingerprints let a context reject the wrong host configuration without exposing values.
+pub type SupervisorHostPolicy = std::collections::BTreeMap<String, PolicyDigest>;
 
 /// Operation-scoped identity of one declared transient input requirement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -81,6 +86,11 @@ pub struct Mutation<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InputRequirement {
+    /// Replace the inline value of the one-based secret patch entry at this slot.
+    InlineSecret {
+        /// One-based index into the durable secret patch.
+        slot_id: InputSlotId,
+    },
     /// One-shot basic authentication used only while preparing an OCI image.
     RegistryAuth {
         /// Operation-scoped slot identity.
@@ -103,6 +113,13 @@ pub struct SensitiveRegistryAuth {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TransientInput {
+    /// Value retained only until the corresponding supervisor effect consumes the lease.
+    InlineSecret {
+        /// One-based index into the durable secret patch.
+        slot_id: InputSlotId,
+        /// Cleared when this delivery or its lease is dropped.
+        value: Zeroizing<String>,
+    },
     /// One-shot OCI registry authentication.
     RegistryAuth {
         /// Requirement slot receiving this value.
@@ -389,6 +406,12 @@ pub struct SandboxRecord {
     pub endpoints: Option<RuntimeEndpoints>,
     /// Selected local isolation profile.
     pub isolation_profile: String,
+    /// Explicit choices retained for this lineage, distinct from boot evidence.
+    #[serde(default, skip_serializing_if = "super::JailLimitRequest::is_empty")]
+    pub jail_limits_requested: super::JailLimitRequest,
+    /// Verified effective settings of the indicated boot. No receipt means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jail_limits_applied: Option<super::JailLimitRequest>,
     /// Operation currently converging this lineage, when any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_operation_id: Option<OperationId>,
@@ -517,6 +540,9 @@ pub struct OperationAccepted {
 /// Durable host-side options needed to reproduce direct local creation semantics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxCreateOptions {
+    /// Required per-run limits. Never send nonempty limits to a profile-only endpoint.
+    #[serde(default, skip_serializing_if = "super::JailLimitRequest::is_empty")]
+    pub jail_limits: super::JailLimitRequest,
     /// Explicitly avoid ambient registry credentials for this operation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub registry_anonymous: bool,
@@ -545,7 +571,7 @@ pub struct CreateSandboxIntent {
     pub spec: VersionedDocument,
     /// Non-secret host-side behavior omitted from the persisted sandbox specification.
     pub create_options: SandboxCreateOptions,
-    /// Named launch isolation profile, such as `none` or `linux-v1`.
+    /// Exact launch isolation profile, such as `none` or `linux-jail-v1`.
     pub isolation_profile: String,
 }
 
@@ -585,6 +611,9 @@ pub struct StartSandboxIntent {
 /// Sandbox modification intent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModifySandboxIntent {
+    /// Return exact runtime resize operation identities when requested by a binding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub track_resize: bool,
     /// Target sandbox.
     pub sandbox: SandboxLocator,
     /// Portable SDK-owned modification patch.
@@ -901,7 +930,7 @@ impl InputRequirement {
     /// Return the operation-scoped slot identity.
     pub fn slot_id(&self) -> InputSlotId {
         match self {
-            Self::RegistryAuth { slot_id, .. } => *slot_id,
+            Self::RegistryAuth { slot_id, .. } | Self::InlineSecret { slot_id, .. } => *slot_id,
         }
     }
 
@@ -909,6 +938,7 @@ impl InputRequirement {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::RegistryAuth { .. } => "registry_auth",
+            Self::InlineSecret { .. } => "inline_secret",
         }
     }
 
@@ -919,6 +949,7 @@ impl InputRequirement {
                 Self::RegistryAuth {
                     registry_reference, ..
                 } => !registry_reference.is_empty(),
+                Self::InlineSecret { .. } => true,
             }
     }
 }
@@ -927,7 +958,7 @@ impl TransientInput {
     /// Return the requirement slot receiving this value.
     pub fn slot_id(&self) -> InputSlotId {
         match self {
-            Self::RegistryAuth { slot_id, .. } => *slot_id,
+            Self::RegistryAuth { slot_id, .. } | Self::InlineSecret { slot_id, .. } => *slot_id,
         }
     }
 
@@ -935,6 +966,7 @@ impl TransientInput {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::RegistryAuth { .. } => "registry_auth",
+            Self::InlineSecret { .. } => "inline_secret",
         }
     }
 
@@ -942,6 +974,7 @@ impl TransientInput {
     pub fn sensitive_bytes(&self) -> usize {
         match self {
             Self::RegistryAuth { auth, .. } => auth.username.len() + auth.password.len(),
+            Self::InlineSecret { value, .. } => value.len(),
         }
     }
 }
@@ -955,15 +988,16 @@ impl TransientInputDelivery {
             return false;
         }
         let mut slots = std::collections::HashSet::with_capacity(self.inputs.len());
-        self.inputs
+        self.inputs.iter().all(|input| {
+            input.slot_id().0 != 0
+                && slots.insert(input.slot_id())
+                && !matches!(input, TransientInput::InlineSecret { value, .. } if value.is_empty())
+        }) && self
+            .inputs
             .iter()
-            .all(|input| input.slot_id().0 != 0 && slots.insert(input.slot_id()))
-            && self
-                .inputs
-                .iter()
-                .map(TransientInput::sensitive_bytes)
-                .sum::<usize>()
-                <= MAX_SECRET_BYTES
+            .map(TransientInput::sensitive_bytes)
+            .sum::<usize>()
+            <= MAX_SECRET_BYTES
     }
 }
 
@@ -1008,6 +1042,10 @@ impl std::fmt::Debug for SensitiveRegistryAuth {
 impl std::fmt::Debug for TransientInput {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InlineSecret { slot_id, .. } => formatter
+                .debug_struct("InlineSecret")
+                .field("slot_id", slot_id)
+                .finish_non_exhaustive(),
             Self::RegistryAuth { slot_id, .. } => formatter
                 .debug_struct("RegistryAuth")
                 .field("slot_id", slot_id)

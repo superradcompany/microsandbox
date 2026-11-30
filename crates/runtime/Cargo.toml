@@ -15,7 +15,7 @@ path = "lib/lib.rs"
 default = ["download-binaries", "embed-binaries", "net", "runner"]
 # Opt-in disposable-VM qualification only; normal/release builds contain no fault hooks.
 retention-test-hooks = []
-client = ["dep:hex", "dep:microsandbox-image", "dep:rand", "dep:tempfile", "dep:tokio"]
+client = ["dep:hex", "dep:microsandbox-control-client", "dep:microsandbox-image", "dep:microsandbox-metrics", "dep:rand", "dep:tempfile", "dep:tokio"]
 runner = [
     "client",
     "dep:bytes",
@@ -25,6 +25,7 @@ runner = [
     "dep:microsandbox-image",
     "dep:microsandbox-agent-client",
     "dep:microsandbox-filesystem",
+    "dep:microsandbox-jailer",
     "dep:microsandbox-metrics",
     "dep:microsandbox-vsock",
     "dep:msb_krun",
@@ -37,7 +38,7 @@ runner = [
 download-binaries = ["runner", "microsandbox-filesystem/download-binaries"]
 embed-binaries = ["runner", "microsandbox-filesystem/embed-binaries"]
 encrypted-snapshot-identity = ["net", "dep:age"]
-net = ["dep:chacha20poly1305", "dep:microsandbox-network", "microsandbox-network/intercept-identity", "msb_krun?/net"]
+net = ["dep:chacha20poly1305", "dep:microsandbox-network", "microsandbox-network/intercept-identity", "microsandbox-network/host-resources", "msb_krun?/net"]
 
 [dependencies]
 age = { workspace = true, optional = true }
@@ -45,6 +46,7 @@ chacha20poly1305 = { version = "0.10", optional = true }
 base64.workspace = true
 cap-primitives.workspace = true
 ciborium-ll.workspace = true
+ciborium.workspace = true
 bytes = { workspace = true, optional = true }
 chrono.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
@@ -52,6 +54,7 @@ hex = { workspace = true, optional = true }
 crossbeam-queue = { workspace = true, optional = true }
 libc.workspace = true
 microsandbox-agent-client = { workspace = true, optional = true }
+microsandbox-control-client = { workspace = true, optional = true }
 microsandbox-db.workspace = true
 microsandbox-image = { workspace = true, optional = true }
 microsandbox-filesystem = { workspace = true, optional = true }
@@ -76,17 +79,25 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+microsandbox-jailer = { workspace = true, optional = true }
+hmac = "=0.13.0"
+memmap2.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 dirs.workspace = true
 windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [target.'cfg(unix)'.dependencies]
-microsandbox-agent-client = { workspace = true, features = ["uds"], optional = true }
+microsandbox-agent-client = { workspace = true, features = ["uds", "stream"], optional = true }
 
 [target.'cfg(windows)'.dependencies.microsandbox-agent-client]
 workspace = true
 features = ["named-pipe"]
 optional = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+microsandbox-jailer.workspace = true
 
 [dev-dependencies]
 microsandbox-protocol-client.workspace = true

@@ -137,6 +137,20 @@ pub struct LaunchCapabilities {
     /// Pre-opened supervised runtime-control state files are supported.
     #[serde(default)]
     pub runtime_supervision: bool,
+    /// Bounded per-run logs with host-owned collection and outage gap reporting.
+    #[serde(default)]
+    pub supervised_logs: bool,
+    /// Linux sealed logs with authenticated recovery of retained handles.
+    #[serde(default)]
+    pub sealed_log_recovery: bool,
+    /// Linux supervised receipts use fixed persistent mappings and close their
+    /// backing-file handles before VM entry. This is not a jail attestation.
+    #[serde(default)]
+    pub bounded_runtime_state: bool,
+    /// Linux launch uses supervisor-owned catalog, placement, endpoints and metrics resources.
+    /// This does not advertise or attest kernel confinement.
+    #[serde(default)]
+    pub prepared_host: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.
@@ -187,6 +201,13 @@ pub struct LaunchConfig {
     /// Direct launches omit this field and retain their existing daemonless behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_supervision: Option<RuntimeSupervisionConfig>,
+    /// Opt into the private fixed-descriptor log transport. Omitted for direct launches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supervised_logs: bool,
+    /// Private Linux recovery identity, omitted from every direct launch.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_log_recovery: Option<super::handle_recovery::RecoveryIdentity>,
 
     /// Path to the sandbox database file.
     pub db_path: PathBuf,
@@ -532,14 +553,6 @@ impl LaunchConfig {
                 ));
             }
         }
-        if let Some(supervision) = config.runtime_supervision {
-            if supervision.sandbox_lineage_id == [0; 16] || supervision.runtime_boot_id == [0; 16] {
-                return Err("runtime supervision identities must be nonzero".into());
-            }
-            if !cfg!(any(unix, windows)) {
-                return Err("runtime supervision descriptors are unavailable on this host".into());
-            }
-        }
         #[cfg(feature = "net")]
         if let Some(network) = &config.network {
             network
@@ -586,6 +599,15 @@ impl LaunchConfig {
             }
             _ => return Err("execution intent and checkpoint restore source disagree".into()),
         }
+        validate_execution(
+            config.fs_state_limit_bytes,
+            config.runtime_supervision,
+            #[cfg(feature = "net")]
+            config.network.as_ref(),
+            config.execution,
+            config.checkpoint_restore.as_ref(),
+            config.startup.is_some(),
+        )?;
         Ok(config)
     }
 
@@ -599,6 +621,72 @@ impl LaunchConfig {
         let config = compat::decode(bytes)?;
         Self::decode(&serde_json::to_vec(&config).map_err(|e| e.to_string())?)
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Shared validation prevents the prepared and released readers from accepting different intent.
+pub(crate) fn validate_execution(
+    fs_state_limit_bytes: Option<u64>,
+    runtime_supervision: Option<RuntimeSupervisionConfig>,
+    #[cfg(feature = "net")] network: Option<&ResolvedNetworkConfig>,
+    execution: ExecutionIntent,
+    checkpoint_restore: Option<&CheckpointRestoreConfig>,
+    has_startup: bool,
+) -> Result<(), String> {
+    if let Some(bytes) = fs_state_limit_bytes {
+        const MIB: u64 = 1024 * 1024;
+        let range =
+            u64::from(FS_STATE_LIMIT_MIN_MIB) * MIB..=u64::from(FS_STATE_LIMIT_MAX_MIB) * MIB;
+        if !range.contains(&bytes) {
+            return Err(format!(
+                "filesystem state budget must be between {FS_STATE_LIMIT_MIN_MIB} MiB and \
+                     {FS_STATE_LIMIT_MAX_MIB} MiB, got {bytes} bytes"
+            ));
+        }
+    }
+    if let Some(supervision) = runtime_supervision {
+        if supervision.sandbox_lineage_id == [0; 16] || supervision.runtime_boot_id == [0; 16] {
+            return Err("runtime supervision identities must be nonzero".into());
+        }
+        if !cfg!(any(unix, windows)) {
+            return Err("runtime supervision descriptors are unavailable on this host".into());
+        }
+    }
+    #[cfg(feature = "net")]
+    if let Some(network) = network {
+        network
+            .config()
+            .secrets
+            .validate()
+            .map_err(|error| format!("invalid secret configuration: {error}"))?;
+    }
+    match (execution, checkpoint_restore) {
+        (ExecutionIntent::Boot, None) => {}
+        (ExecutionIntent::Restore, Some(restore)) => {
+            if restore.closure.as_os_str().is_empty()
+                || (!restore.local_branch && restore.checkpoint_root.is_empty())
+                || restore.checkpoint_id.is_empty()
+            {
+                return Err("restore requires a complete checkpoint source".into());
+            }
+            if restore.local_branch && (!restore.forked || !restore.checkpoint_root.is_empty()) {
+                return Err(
+                    "local branch requires private memory and no durable checkpoint root".into(),
+                );
+            }
+            if has_startup {
+                return Err("restore cannot execute a fresh startup command".into());
+            }
+            if restore.memory_descriptor && (!restore.local_branch || !cfg!(target_os = "linux")) {
+                return Err("memory descriptor requires a Linux local branch".into());
+            }
+        }
+        _ => return Err("execution intent and checkpoint restore source disagree".into()),
+    }
+    Ok(())
 }
 
 //--------------------------------------------------------------------------------------------------

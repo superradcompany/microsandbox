@@ -1,13 +1,12 @@
 //! Startup workload execution for detached `msb run -- CMD`.
 
-use std::path::Path;
-
-use microsandbox_agent_client::{AgentClient, OutputAcknowledgements, TypedMessage};
+use microsandbox_agent_client::{OutputAcknowledgements, TypedMessage};
 use microsandbox_protocol::{
     exec::{ExecExited, ExecFailed, ExecOutputAck, ExecRequest, ExecStderr, ExecStdout},
     message::MessageType,
 };
 
+use super::agent_connection::AgentConnector;
 use crate::vm::StartupCommand;
 use crate::{RuntimeError, RuntimeResult};
 
@@ -29,10 +28,11 @@ pub(crate) enum StartupCommandExit {
 //--------------------------------------------------------------------------------------------------
 
 pub(crate) async fn run_startup_command(
-    agent_sock_path: &Path,
+    connector: &AgentConnector,
     command: StartupCommand,
 ) -> RuntimeResult<StartupCommandExit> {
-    let client = AgentClient::connect(agent_sock_path)
+    let client = connector
+        .connect()
         .await
         .map_err(|err| RuntimeError::Custom(format!("startup command connect: {err}")))?;
 

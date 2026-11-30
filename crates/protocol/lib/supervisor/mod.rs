@@ -7,6 +7,7 @@
 mod macros;
 mod construction;
 mod handshake;
+mod isolation;
 mod message;
 mod snapshot;
 mod types;
@@ -17,6 +18,7 @@ mod types;
 
 pub use construction::*;
 pub use handshake::*;
+pub use isolation::{HostIsolationProfile, JailLimitRequest};
 pub use message::*;
 pub use snapshot::*;
 pub use types::*;

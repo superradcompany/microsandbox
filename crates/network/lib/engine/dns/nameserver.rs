@@ -12,6 +12,7 @@ use resolv_conf::Config as ResolvConfig;
 use crate::dns::Nameserver;
 
 #[cfg(target_os = "macos")]
+#[path = "nameserver/scdynamicstore.rs"]
 mod scdynamicstore;
 
 //--------------------------------------------------------------------------------------------------

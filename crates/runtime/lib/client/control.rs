@@ -223,6 +223,9 @@ pub enum SecretLiveChange {
 /// The reply to any control request.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ControlResponse {
+    /// Private durable receipt for a framed-only scoped capture. No JSON opcode can create it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_branch: Option<microsandbox_protocol::control::BranchCaptureScopedResult>,
     /// In-process completion metadata for the framed adapter; never emitted in JSON.
     #[serde(skip)]
     pub secret_result: Option<microsandbox_protocol::control::SecretsResult>,

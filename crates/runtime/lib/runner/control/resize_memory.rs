@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use microsandbox_agent_client::AgentClient;
 use microsandbox_protocol::resize::ResizeObservation;
 use microsandbox_protocol::resources::{
     GuestMemoryPressure, MemoryReadiness, ObservationUnavailable, ResourceObservation,
@@ -39,11 +38,7 @@ impl super::executor::RuntimeControlExecutor {
         let pressure = self.signal_runtime.block_on(async {
             let budget = Duration::from_secs(1);
             tokio::time::timeout(budget, async {
-                let client = AgentClient::connect_with(&self.agent_sock, |options| {
-                    options.setup_timeout(budget)
-                })
-                .await
-                .ok()?;
+                let client = self.agent.connect_with_timeout(budget).await.ok()?;
                 let report = microsandbox_agent_client::resources::observe_memory_pressure(
                     &client,
                     rand::random(),

@@ -31,6 +31,7 @@ use super::capture_pipeline::{MEMORY_OBJECT_PACK_SIZE, MemoryObjectSink};
 use super::disk::RuntimeOwnedRootDisk;
 use super::local_memory::{LocalMemoryCapture, LocalMemoryPin};
 use crate::retention::{ConfigurationCaptureContext, PreparedConfigurationReceipt};
+use crate::runner::agent_connection::AgentConnector;
 use crate::runner::workload_control::{InputGate, WorkloadControl};
 use crate::vm::VmConfig;
 
@@ -67,7 +68,7 @@ pub(crate) struct CheckpointCoordinator {
     root: PathBuf,
     store: LocalObjectStore,
     runtime: tokio::runtime::Handle,
-    agent_sock: PathBuf,
+    agent: AgentConnector,
     workload_control: Arc<WorkloadControl>,
     root_disk: Option<RuntimeOwnedRootDisk>,
     additional_disks: BTreeMap<String, RuntimeOwnedAdditionalDisk>,
@@ -321,10 +322,10 @@ impl CheckpointCoordinator {
             .ok_or_else(|| Failure::pre_rebind("root is not runtime-owned"))?;
         let client = self
             .runtime
-            .block_on(AgentClient::connect_with_timeout(
-                &self.agent_sock,
-                WORKLOAD_CONTROL_TIMEOUT,
-            ))
+            .block_on(
+                self.agent
+                    .connect_optimized_with_timeout(WORKLOAD_CONTROL_TIMEOUT),
+            )
             .map_err(Failure::pre_rebind)?;
         // Gate the protocol and validate ext4 before mutating either disk or recovery state.
         let request = microsandbox_protocol::core::RootDiskGrow { size_bytes };
@@ -377,12 +378,14 @@ impl CheckpointCoordinator {
     }
 
     /// Open the per-runtime object store and managed root-disk state.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         runtime_dir: &Path,
         vm: &VmConfig,
+        defer_memory_cache: bool,
         guest_bootstrap: &GuestBootstrap,
         runtime: tokio::runtime::Handle,
-        agent_sock: &Path,
+        agent: AgentConnector,
         workload_control: Arc<WorkloadControl>,
         device_bindings: CheckpointDeviceBindings,
     ) -> Result<Self, String> {
@@ -478,7 +481,7 @@ impl CheckpointCoordinator {
             root,
             store,
             runtime,
-            agent_sock: agent_sock.to_path_buf(),
+            agent,
             workload_control,
             root_disk,
             additional_disks,
@@ -489,10 +492,11 @@ impl CheckpointCoordinator {
             network_resource_binding,
             previous_memory: None,
             previous_memory_objects: Vec::new(),
-            memory_cache: if vm
-                .checkpoint_restore
-                .as_ref()
-                .is_some_and(|restore| restore.forked)
+            memory_cache: if !defer_memory_cache
+                && vm
+                    .checkpoint_restore
+                    .as_ref()
+                    .is_some_and(|restore| restore.forked)
             {
                 Some(
                     super::MemoryCache::open(vm.memory_cache_dir.as_ref().ok_or_else(|| {
@@ -732,6 +736,8 @@ impl CheckpointCoordinator {
             record_integrity,
             guest_flush,
             configuration,
+            #[cfg(target_os = "linux")]
+            None,
         )
     }
 
@@ -806,6 +812,33 @@ impl CheckpointCoordinator {
             record_integrity,
             guest_flush,
             None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    /// Capture only into the source's authenticated private operation directory. The host
+    /// independently adopts this closure before any sibling can receive it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn branch_scoped(
+        &mut self,
+        vm: &msb_krun::VmControl,
+        grant: &crate::client::branch_grant::BranchGrant,
+        user_pause: Option<&UserPause>,
+    ) -> Result<CheckpointResult, CheckpointFailure> {
+        let request = &grant.descriptor.request;
+        let destination = grant.output_path().join("capture");
+        self.capture_to(
+            vm,
+            &request.branch_id,
+            CaptureIntent::FullSnapshot,
+            user_pause,
+            Some(&destination),
+            grant.memory.as_ref(),
+            request.record_integrity,
+            request.guest_flush,
+            None,
+            Some(grant),
         )
     }
 
@@ -822,6 +855,7 @@ impl CheckpointCoordinator {
         record_integrity: bool,
         guest_flush: Option<microsandbox_types::GuestFlush>,
         configuration: Option<&ConfigurationCaptureContext<'_>>,
+        #[cfg(target_os = "linux")] scoped_grant: Option<&crate::client::branch_grant::BranchGrant>,
     ) -> Result<CheckpointResult, CheckpointFailure> {
         // The backend owns execution-state support. Refuse unsupported captures
         // before preparing storage, flushing the guest, or pausing the source.
@@ -908,6 +942,16 @@ impl CheckpointCoordinator {
                 .map(|baseline| baseline.capacity())
                 .transpose()
                 .and_then(|capacity| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(grant) = scoped_grant {
+                        return LocalMemoryCapture::prepare_scoped(
+                            &grant.output,
+                            checkpoint_id,
+                            baseline,
+                            grant.memory.as_ref(),
+                            grant.descriptor.reservation,
+                        );
+                    }
                     #[cfg(target_os = "linux")]
                     return LocalMemoryCapture::prepare_with_backing(
                         self.local_cache_root
@@ -1096,6 +1140,8 @@ impl CheckpointCoordinator {
         }
         let thaw_us = thaw_started.elapsed().as_micros();
         let workload_unavailable_us = workload_unavailable_started.elapsed().as_micros();
+        // Direct runtimes retain the original cache path. Prepared runtimes never open the
+        // global cache: the supervisor warms this immutable closure after control returns.
         if let (Some(cache), Some(memory_manifest)) =
             (&self.memory_cache, &captured.memory_manifest)
         {
@@ -1708,6 +1754,15 @@ impl CheckpointCoordinator {
                             .reset_to_full()
                             .map_err(CheckpointFailure::resumable)?;
                         prepared
+                    }
+                    #[cfg(target_os = "linux")]
+                    Some(previous) if previous.is_scoped() => {
+                        // A scoped capture cannot regain global cache authority during a
+                        // topology change. Disk restarts remain in the same granted directory;
+                        // an incompatible fixed RAM extent is a refusal, not an uncharged fallback.
+                        previous
+                            .reprepare_scoped_full(checkpoint_id)
+                            .map_err(CheckpointFailure::resumable)?
                     }
                     previous => {
                         // A different topology invalidates both bytes and the RAM reservation.

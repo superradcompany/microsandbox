@@ -3,7 +3,7 @@ import {
 } from "@microsandbox/protocol-client";
 
 export const MIN_CONTROL_GENERATION = 1;
-export const CONTROL_GENERATION = 3;
+export const CONTROL_GENERATION = 4;
 /** Hello and welcome envelopes keep their generation-one bootstrap encoding. */
 export const CONTROL_HANDSHAKE_GENERATION = 1;
 export const CONTROL_PROTOCOL = "msb.control";
@@ -23,6 +23,10 @@ export const CONTROL_GENERATION_TWO_MESSAGES = [
 export const CONTROL_GENERATION_THREE_MESSAGES = [
   "control.runtime.state", "control.execute", "control.execute.result",
 ] as const;
+/** Fenced capability-consuming branch capture; never routed through legacy JSON. */
+export const CONTROL_GENERATION_FOUR_MESSAGES = [
+  "control.branch.capture-scoped", "control.branch.capture-scoped.result",
+] as const;
 
 export type ControlHello = {
   protocol: string; min_generation: number; max_generation: number;
@@ -40,6 +44,7 @@ export type RuntimeCapabilities = Capabilities & {
   configuration_storage?: boolean;
   guest_flush_policy?: boolean; optional_disk_integrity?: boolean; branch_create?: boolean;
   branch_memfd?: boolean; pause_resume?: boolean; disk_compact?: boolean;
+  branch_capture_scoped?: boolean;
   disk_compact_owned?: boolean; checkpoint_create?: boolean; disk_checkpoint_create?: boolean;
 };
 /** Every memory observation is bigint, including zero and small values. */
@@ -86,6 +91,14 @@ export type BranchCreate = {
   child_name: string; memory_cache_dir: string;
 };
 export type BranchResult = { path: string };
+export type BranchCaptureScoped = {
+  request_id: string; runtime_boot_id: string; expected_revision: bigint; operation_id: string;
+  grant_id: string; branch_id: string; guest_flush?: GuestFlush; record_integrity: boolean;
+};
+export type BranchCaptureScopedResult = {
+  request_id: string; operation_id: string; grant_id: string; branch_id: string;
+  grant_digest: Uint8Array; runtime: RuntimeState;
+};
 export type Pause = { guest_flush?: GuestFlush };
 export type PauseState = { paused: boolean; recovery_required: boolean; capture_unavailable?: string };
 export type RootDiskGrow = { size_bytes: bigint };
@@ -127,6 +140,7 @@ export const ControlMessageType = {
   CheckpointCreate: "control.checkpoint.create", CheckpointResult: "control.checkpoint.result",
   DiskCheckpointCreate: "control.disk.checkpoint.create", DiskCheckpointResult: "control.disk.checkpoint.result",
   BranchCreate: "control.branch.create", BranchResult: "control.branch.result",
+  BranchCaptureScoped: "control.branch.capture-scoped", BranchCaptureScopedResult: "control.branch.capture-scoped.result",
   Pause: "control.pause", Resume: "control.resume", PauseState: "control.pause.state",
   RootDiskGrow: "control.root-disk.grow", RootDiskState: "control.root-disk.state",
   DiskCompact: "control.disk.compact", DiskCompactResult: "control.disk.compact.result",
@@ -196,6 +210,7 @@ export function decodeRuntimeCapabilities(bytes: Uint8Array): RuntimeCapabilitie
     root_disk_grow: optional("root_disk_grow"), guest_flush_policy: optional("guest_flush_policy"),
     optional_disk_integrity: optional("optional_disk_integrity"), branch_create: optional("branch_create"),
     branch_memfd: optional("branch_memfd"), pause_resume: optional("pause_resume"),
+    branch_capture_scoped: optional("branch_capture_scoped"),
     disk_compact: optional("disk_compact"), disk_compact_owned: optional("disk_compact_owned"),
     cpu_resize: readBool(required(fields, "cpu_resize")), memory_resize: readBool(required(fields, "memory_resize")),
     secrets_update: readBool(required(fields, "secrets_update")), checkpoint_create: optional("checkpoint_create"),
@@ -234,6 +249,16 @@ export function decodeFencedResult(bytes: Uint8Array): FencedResult {
     request_id: text(fields, "request_id"),
     runtime: decodeRuntimeState(required(fields, "runtime")),
     response: readBytes(required(fields, "response")),
+  };
+}
+export function decodeBranchCaptureScopedResult(bytes: Uint8Array): BranchCaptureScopedResult {
+  const fields = readRecord(bytes);
+  const grant_digest = readBytes(required(fields, "grant_digest"));
+  if (grant_digest.length !== 32) throw new WireError("invalid_record");
+  return {
+    request_id: text(fields, "request_id"), operation_id: text(fields, "operation_id"),
+    grant_id: text(fields, "grant_id"), branch_id: text(fields, "branch_id"), grant_digest,
+    runtime: decodeRuntimeState(required(fields, "runtime")),
   };
 }
 export function decodeSecretsResult(bytes: Uint8Array): SecretsResult {

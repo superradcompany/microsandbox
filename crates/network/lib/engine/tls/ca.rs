@@ -14,6 +14,7 @@ pub struct CertAuthority {
     /// CA issuer handle for signing leaf certificates.
     pub issuer: Issuer<'static, KeyPair>,
     /// DER-encoded CA certificate.
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub cert_der: CertificateDer<'static>,
     /// PEM-encoded CA certificate (for guest installation).
     cert_pem: String,
@@ -111,7 +112,7 @@ mod tests {
     use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection};
 
     use super::CertAuthority;
-    use crate::engine::tls::certgen::generate_domain_cert;
+    use crate::domain_certificate::generate_domain_cert;
 
     /// Exercise certificate verification, rather than only comparing serialized PEM.
     /// The guest retains its original trust anchor while the host makes a fresh leaf.

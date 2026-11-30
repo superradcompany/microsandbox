@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use microsandbox_db::DbWriteConnection;
 use microsandbox_db::entity::{cpu_allocation, cpu_allocation_cpu, memory_allocation_node};
+use microsandbox_db::reservation::{self, ReservationOwner, ResourceKind};
 use microsandbox_utils::process_lock;
+#[cfg(feature = "runner")]
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
 
@@ -31,11 +33,13 @@ const PLANNER_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(2);
 //--------------------------------------------------------------------------------------------------
 
 pub(crate) struct AllocationLease {
-    allocation_id: String,
+    pub(super) allocation_id: String,
     lease_path: PathBuf,
-    file: File,
+    file: Option<File>,
     released: AtomicBool,
+    #[cfg(feature = "runner")]
     shared: bool,
+    pub(super) owner: Option<ReservationOwner>,
 }
 
 /// Short-lived cross-process lock covering the allocation snapshot, plan, and catalog commit.
@@ -57,11 +61,19 @@ struct StaleAllocation {
 //--------------------------------------------------------------------------------------------------
 
 impl AllocationLease {
+    #[cfg(feature = "runner")]
     pub(crate) async fn reconcile(
         &self,
         db: &DbWriteConnection,
         report: &msb_krun::PlacementReport,
     ) -> RuntimeResult<()> {
+        if self.owner.is_some() {
+            // Until host-side placement reconciliation is wired, preserve the full reservation.
+            // A runtime observation cannot by itself authorize shrinking durable capacity.
+            return Err(RuntimeError::Custom(
+                "supervised CPU placement requires host reconciliation".into(),
+            ));
+        }
         if self.released.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -182,6 +194,11 @@ impl AllocationLease {
     }
 
     pub(crate) async fn release(&self, db: &DbWriteConnection) -> RuntimeResult<()> {
+        let file = self.file.as_ref().ok_or_else(|| {
+            RuntimeError::Custom(
+                "supervised CPU reservation requires exact-runtime host reconciliation".into(),
+            )
+        })?;
         if self.released.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -190,7 +207,7 @@ impl AllocationLease {
             .filter(cpu_allocation::Column::Id.eq(self.allocation_id.clone()))
             .exec(db)
             .await?;
-        process_lock::unlock(&self.file)?;
+        process_lock::unlock(file)?;
         self.released.store(true, Ordering::Release);
         if let Err(error) = std::fs::remove_file(&self.lease_path)
             && error.kind() != io::ErrorKind::NotFound
@@ -217,12 +234,24 @@ impl Drop for AllocationPlannerLock {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+#[cfg(any(feature = "runner", test))]
 pub(crate) async fn acquire(
     db: &DbWriteConnection,
     run_id: i32,
     lease_dir: &Path,
     topology: &CpuTopology,
     request: PlacementRequest,
+) -> RuntimeResult<(AllocationLease, ResolvedPlacement, usize)> {
+    acquire_with_owner(db, run_id, lease_dir, topology, request, None).await
+}
+
+pub(super) async fn acquire_with_owner(
+    db: &DbWriteConnection,
+    run_id: i32,
+    lease_dir: &Path,
+    topology: &CpuTopology,
+    request: PlacementRequest,
+    owner: Option<ReservationOwner>,
 ) -> RuntimeResult<(AllocationLease, ResolvedPlacement, usize)> {
     prepare_lease_dir(lease_dir)?;
     let planner_lock = process_lock::open_lock_file(&lease_dir.join(PLANNER_LOCK_NAME))?;
@@ -231,8 +260,23 @@ pub(crate) async fn acquire(
     let allocation_id = format!("{:032x}", rand::random::<u128>());
     let lease_name = format!("{allocation_id}.lock");
     let lease_path = lease_dir.join(&lease_name);
-    let file = process_lock::create_new_lock_file(&lease_path)?;
-    process_lock::lock_exclusive(&file)?;
+    let file = if owner.is_some() {
+        // Historical allocators retain missing/unverifiable leases as occupied. Never create
+        // a file that could become unlocked and be mistaken for a dead supervised runtime.
+        match std::fs::symlink_metadata(&lease_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(RuntimeError::Custom(
+                    "supervised CPU lease path already exists".into(),
+                ));
+            }
+        }
+    } else {
+        let file = process_lock::create_new_lock_file(&lease_path)?;
+        process_lock::lock_exclusive(&file)?;
+        Some(file)
+    };
 
     let attempt = 0;
     let snapshot_started = Instant::now();
@@ -372,6 +416,10 @@ pub(crate) async fn acquire(
                     .exec(&transaction)
                     .await?;
                 }
+                if let Some(owner) = owner {
+                    reservation::claim(&transaction, ResourceKind::Cpu, &allocation_id, owner)
+                        .await?;
+                }
                 Ok::<_, RuntimeError>((transaction, ()))
             }
         })
@@ -392,7 +440,9 @@ pub(crate) async fn acquire(
                     lease_path,
                     file,
                     released: AtomicBool::new(false),
+                    #[cfg(feature = "runner")]
                     shared: resolved.shared,
+                    owner,
                 },
                 resolved,
                 attempt,
@@ -471,7 +521,8 @@ fn clean_stale_files(stale: Vec<StaleAllocation>) {
     }
 }
 
-fn clean_unpublished_lease(file: &File, lease_path: &Path) {
+fn clean_unpublished_lease(file: &Option<File>, lease_path: &Path) {
+    let Some(file) = file else { return };
     let _ = process_lock::unlock(file);
     if let Err(error) = std::fs::remove_file(lease_path)
         && error.kind() != io::ErrorKind::NotFound
@@ -508,11 +559,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use microsandbox_db::DbWriteConnection;
-    use microsandbox_db::entity::{
-        cpu_allocation, cpu_allocation_cpu, memory_allocation_node, run, sandbox,
-    };
+    #[cfg(feature = "runner")]
+    use microsandbox_db::entity::{cpu_allocation, memory_allocation_node};
+    use microsandbox_db::entity::{cpu_allocation_cpu, run, sandbox};
     use microsandbox_migration::{Migrator, MigratorTrait};
-    use microsandbox_types::{CpuPlacement, MemoryPlacement, NumaPlacement, PlacementProfile};
+    use microsandbox_types::CpuPlacement;
+    #[cfg(feature = "runner")]
+    use microsandbox_types::{MemoryPlacement, NumaPlacement, PlacementProfile};
     use microsandbox_utils::process_lock;
     use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 
@@ -639,6 +692,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "runner")]
     async fn placement_ack_keeps_successful_pins_and_releases_fallback_capacity() {
         let dir = tempfile::tempdir().unwrap();
         let db = DbWriteConnection::open(

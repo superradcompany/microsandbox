@@ -13,10 +13,16 @@ use std::os::unix::fs::MetadataExt;
 
 use microsandbox_db::DbWriteConnection;
 use microsandbox_db::entity::writeback_allocation;
+use microsandbox_db::reservation::{self, ReservationOwner, ResourceKind};
 use microsandbox_utils::process_lock;
+#[cfg(feature = "runner")]
 use msb_krun::WritebackLimit;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+#[cfg(target_os = "linux")]
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
+#[cfg(not(feature = "runner"))]
+use super::limit::WritebackLimit;
 #[cfg(target_os = "linux")]
 use crate::writeback_recovery::{current_boot_id, device_id};
 use crate::writeback_recovery::{is_valid_lease_name, recover_stale_allocation};
@@ -26,8 +32,10 @@ use crate::{RuntimeError, RuntimeResult};
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Process-held membership in the host-global buffered-writeback pool.
-pub(crate) struct WritebackPressureGuard {
+/// Direct process-held membership or a host-prepared durable writeback reservation.
+///
+/// The latter must be retired by verified host reconciliation; dropping this value cannot free it.
+pub struct WritebackPressureGuard {
     lease: Option<AllocationLease>,
     limit: Option<WritebackLimit>,
 }
@@ -35,7 +43,7 @@ pub(crate) struct WritebackPressureGuard {
 struct AllocationLease {
     allocation_id: String,
     lease_path: PathBuf,
-    file: File,
+    file: Option<File>,
     backing_files: Vec<File>,
     released: AtomicBool,
 }
@@ -58,17 +66,29 @@ struct RecoveryIdentity {
 //--------------------------------------------------------------------------------------------------
 
 impl WritebackPressureGuard {
-    pub(crate) fn is_managed(&self) -> bool {
+    /// Immutable admitted per-disk ceiling. None means writeback limiting is disabled.
+    pub fn maximum_bytes(&self) -> Option<u64> {
+        self.limit.as_ref().map(WritebackLimit::maximum_bytes)
+    }
+
+    /// Current host-computed per-disk target, suitable for a boot-bound capability update.
+    pub fn target_bytes(&self) -> Option<u64> {
+        self.limit.as_ref().map(WritebackLimit::target_bytes)
+    }
+
+    /// Whether this guard retains membership in the shared pressure pool.
+    pub fn is_managed(&self) -> bool {
         self.lease.is_some()
     }
 
     /// Returns the live limit shared by every eligible disk in this VM.
+    #[cfg(any(feature = "runner", test))]
     pub(crate) fn limit(&self) -> Option<WritebackLimit> {
         self.limit.clone()
     }
 
     /// Refreshes this VM's per-disk target from the current host-wide fair share.
-    pub(crate) async fn refresh(&self, db: &DbWriteConnection) -> RuntimeResult<()> {
+    pub async fn refresh(&self, db: &DbWriteConnection) -> RuntimeResult<()> {
         let (Some(lease), Some(limit)) = (&self.lease, &self.limit) else {
             return Ok(());
         };
@@ -91,14 +111,15 @@ impl WritebackPressureGuard {
     }
 
     /// Moves this VM to its smallest forward-progress target after coordination fails.
-    pub(crate) fn fail_closed(&self) {
+    pub fn fail_closed(&self) {
         if let Some(limit) = &self.limit {
             let _ = limit.set_target_bytes(1);
         }
     }
 
-    /// Removes catalog state and releases the process-held pressure lease.
-    pub(crate) async fn release(&self, db: &DbWriteConnection) -> RuntimeResult<()> {
+    /// Remove a direct process-held pressure lease. Durable supervised reservations are never
+    /// retired by this method; they require exact-run host reconciliation and retain capacity.
+    pub async fn release(&self, db: &DbWriteConnection) -> RuntimeResult<()> {
         if let Some(lease) = &self.lease {
             lease.release(db).await?;
         }
@@ -108,6 +129,12 @@ impl WritebackPressureGuard {
 
 impl AllocationLease {
     async fn release(&self, db: &DbWriteConnection) -> RuntimeResult<()> {
+        let file = self.file.as_ref().ok_or_else(|| {
+            RuntimeError::Custom(
+                "supervised writeback reservation requires exact-runtime host reconciliation"
+                    .into(),
+            )
+        })?;
         if self.released.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -121,7 +148,7 @@ impl AllocationLease {
             .filter(writeback_allocation::Column::Id.eq(self.allocation_id.clone()))
             .exec(db)
             .await?;
-        process_lock::unlock(&self.file)?;
+        process_lock::unlock(file)?;
         self.released.store(true, Ordering::Release);
         if let Err(error) = std::fs::remove_file(&self.lease_path)
             && error.kind() != io::ErrorKind::NotFound
@@ -137,6 +164,7 @@ impl AllocationLease {
 //--------------------------------------------------------------------------------------------------
 
 /// Registers every eligible disk and initializes this VM's live fair-share target.
+#[cfg(any(feature = "runner", test))]
 pub(crate) async fn acquire(
     db: &DbWriteConnection,
     run_id: i32,
@@ -144,6 +172,99 @@ pub(crate) async fn acquire(
     pool_bytes: Option<u64>,
     per_disk_limit_bytes: Option<u64>,
     disk_paths: &[PathBuf],
+) -> RuntimeResult<WritebackPressureGuard> {
+    acquire_with_owner(
+        db,
+        run_id,
+        lease_dir,
+        pool_bytes,
+        per_disk_limit_bytes,
+        disk_paths,
+        None,
+    )
+    .await
+}
+
+/// Prepare durable writeback membership outside a supervised runtime.
+///
+/// Dropping this handle retains the membership. The host must independently prove termination
+/// and synchronize backing before retiring it. No lease descriptor is handed to the runtime.
+/// This API prepares resources only; it does not install a runtime update channel or confinement.
+pub async fn reserve_supervised_writeback(
+    db: &DbWriteConnection,
+    owner: ReservationOwner,
+    lease_dir: &Path,
+    pool_bytes: Option<u64>,
+    per_disk_limit_bytes: Option<u64>,
+    disk_paths: &[PathBuf],
+) -> RuntimeResult<WritebackPressureGuard> {
+    acquire_with_owner(
+        db,
+        owner.run_id,
+        lease_dir,
+        pool_bytes,
+        per_disk_limit_bytes,
+        disk_paths,
+        Some(owner),
+    )
+    .await
+}
+
+/// Recompute a durable member's fair share after coordinator replacement. The exact owner
+/// must still hold the membership; a run ID alone never authorizes pressure publication.
+#[cfg(target_os = "linux")]
+pub async fn supervised_target(
+    db: &DbWriteConnection,
+    owner: ReservationOwner,
+    maximum: u64,
+) -> RuntimeResult<u64> {
+    let allocation = supervised_allocation(db, owner).await?;
+    if allocation.per_disk_limit_bytes != i64::try_from(maximum).unwrap_or(-1) {
+        return Err(RuntimeError::Custom(
+            "writeback recovery maximum changed".into(),
+        ));
+    }
+    fair_target_bytes(
+        &allocation.id,
+        &writeback_allocation::Entity::find().all(db).await?,
+    )
+}
+
+/// Synchronize the recorded backing filesystems before retiring a proven-dead supervised boot.
+/// This deliberately does not inspect liveness: that proof belongs to the host coordinator.
+#[cfg(target_os = "linux")]
+pub async fn synchronize_supervised_backing(
+    db: &DbWriteConnection,
+    owner: ReservationOwner,
+) -> RuntimeResult<()> {
+    recover_stale_allocation(&supervised_allocation(db, owner).await?)
+}
+
+#[cfg(target_os = "linux")]
+async fn supervised_allocation(
+    db: &DbWriteConnection,
+    owner: ReservationOwner,
+) -> RuntimeResult<writeback_allocation::Model> {
+    let row = db.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "SELECT allocation_id FROM supervisor_resource_reservation WHERE resource_kind = 'writeback' AND run_id = ? AND sandbox_lineage_id = ? AND runtime_boot_id = ?",
+        [owner.run_id.into(), owner.sandbox_lineage_id.to_vec().into(), owner.runtime_boot_id.to_vec().into()],
+    )).await?.ok_or_else(|| RuntimeError::Custom("writeback recovery owner is missing".into()))?;
+    let id: String = row.try_get("", "allocation_id")?;
+    writeback_allocation::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| RuntimeError::Custom("writeback recovery allocation is missing".into()))
+}
+
+async fn acquire_with_owner(
+    db: &DbWriteConnection,
+    run_id: i32,
+    lease_dir: &Path,
+    pool_bytes: Option<u64>,
+    per_disk_limit_bytes: Option<u64>,
+    disk_paths: &[PathBuf],
+    owner: Option<ReservationOwner>,
 ) -> RuntimeResult<WritebackPressureGuard> {
     let Some(per_disk_limit_bytes) = per_disk_limit_bytes else {
         return Ok(WritebackPressureGuard {
@@ -172,8 +293,23 @@ pub(crate) async fn acquire(
     let allocation_id = format!("{:032x}", rand::random::<u128>());
     let lease_name = format!("{allocation_id}.lock");
     let lease_path = lease_dir.join(&lease_name);
-    let file = process_lock::create_new_lock_file(&lease_path)?;
-    process_lock::lock_exclusive(&file)?;
+    let file = if owner.is_some() {
+        // Missing lease files remain occupied to older direct readers, even after coordinator
+        // death. Do not temporarily create an unlockable file before publishing the owner.
+        match std::fs::symlink_metadata(&lease_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(RuntimeError::Custom(
+                    "supervised writeback lease path already exists".into(),
+                ));
+            }
+        }
+    } else {
+        let file = process_lock::create_new_lock_file(&lease_path)?;
+        process_lock::lock_exclusive(&file)?;
+        Some(file)
+    };
 
     let started = Instant::now();
     let allocations = match writeback_allocation::Entity::find().all(db).await {
@@ -233,6 +369,15 @@ pub(crate) async fn acquire(
                 .exec(&transaction)
                 .await?;
 
+                if let Some(owner) = owner {
+                    reservation::claim(
+                        &transaction,
+                        ResourceKind::Writeback,
+                        &allocation_id,
+                        owner,
+                    )
+                    .await?;
+                }
                 let active = writeback_allocation::Entity::find()
                     .all(&transaction)
                     .await?;
@@ -530,7 +675,8 @@ fn clean_stale_files(stale: Vec<StaleAllocation>) {
     }
 }
 
-fn clean_unpublished_lease(file: &File, lease_path: &Path) {
+fn clean_unpublished_lease(file: &Option<File>, lease_path: &Path) {
+    let Some(file) = file else { return };
     let _ = process_lock::unlock(file);
     if let Err(error) = std::fs::remove_file(lease_path)
         && error.kind() != io::ErrorKind::NotFound

@@ -78,6 +78,7 @@ async fn executor(root: &Path, socket: &Path) -> Arc<RuntimeControlExecutor> {
         run_started_at: "fixture".into(),
         runtime_boot_id: new_runtime_boot_id(),
     };
+    let boot = owner.runtime_boot_id.clone();
     let retention = crate::retention::RetentionJournal::begin_start(root, owner).unwrap();
     Arc::new(
         RuntimeControlExecutor::new(
@@ -88,9 +89,10 @@ async fn executor(root: &Path, socket: &Path) -> Arc<RuntimeControlExecutor> {
             None,
             None,
             &config,
+            false,
             &GuestBootstrap::default(),
             tokio::runtime::Handle::current(),
-            socket,
+            crate::runner::agent_connection::AgentConnector::path(socket),
             Arc::new(crate::runner::relay::RelayIdleState::default()),
             WorkloadControl::new(),
             Arc::new(AtomicBool::new(false)),
@@ -99,8 +101,10 @@ async fn executor(root: &Path, socket: &Path) -> Arc<RuntimeControlExecutor> {
             ConfirmedMemoryLimit::boot(256 << 20, vm.metrics_handle()),
             None,
             Default::default(),
-            retention,
-            db,
+            Some((retention, db)),
+            boot,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .unwrap(),
     )
@@ -248,6 +252,7 @@ async fn fenced_labels_and_resize_requests_honor_boot_revision_and_dedup() {
     let executor = executor(root.path(), &root.path().join("missing.sock")).await;
     let state = executor.state();
     let context = ControlContext {
+        supervisor_owns_labels: false,
         executor: Arc::clone(&executor),
     };
 

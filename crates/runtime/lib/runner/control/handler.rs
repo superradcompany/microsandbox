@@ -12,6 +12,8 @@ use microsandbox_protocol::{
 /// Host-only VM control and secret state; never exposed to the guest agent.
 #[derive(Clone)]
 pub struct ControlContext {
+    /// Set by the trusted launcher, never inferred from a client's requested profile.
+    pub(crate) supervisor_owns_labels: bool,
     /// Shared authority for lifecycle, revision fencing, and host mutations.
     pub executor: std::sync::Arc<super::executor::RuntimeControlExecutor>,
 }
@@ -106,6 +108,7 @@ pub(crate) enum Reply {
     Checkpoint(CheckpointResult),
     DiskCheckpoint(DiskCheckpointState),
     Branch(BranchResult),
+    ScopedBranch(BranchCaptureScopedResult),
     Pause(PauseState),
     RootDisk(RootDiskState),
     DiskCompact(DiskCompactionResult),
@@ -168,6 +171,9 @@ impl Reply {
                 Envelope::new(generation, "control.disk.checkpoint.result", value)
             }
             Self::Branch(value) => Envelope::new(generation, "control.branch.result", value),
+            Self::ScopedBranch(value) => {
+                Envelope::new(generation, "control.branch.capture-scoped.result", value)
+            }
             Self::Pause(value) => Envelope::new(generation, "control.pause.state", value),
             Self::RootDisk(value) => Envelope::new(generation, "control.root-disk.state", value),
             Self::DiskCompact(value) => {
@@ -195,6 +201,15 @@ impl ControlContext {
         if command_envelope.t == microsandbox_protocol::labels::LABELS_REQUEST
             && command_generation >= 2
         {
+            if self.supervisor_owns_labels {
+                return Response::error(
+                    ControlError::rejected(
+                        "supervisor_required",
+                        "jailed label edits require the owning supervisor",
+                    ),
+                    "jailed label edits require the owning supervisor",
+                );
+            }
             let Ok(labels_request) =
                 microsandbox_protocol::labels::decode_request(&command_envelope)
             else {
@@ -334,6 +349,14 @@ impl Handler for ControlContext {
         &self,
         request: microsandbox_protocol::labels::LabelsRequest,
     ) -> Result<microsandbox_protocol::labels::LabelsResponse, ControlError> {
+        // This includes Hello: "unsupported_operation" invites compatibility clients
+        // to attempt a legacy catalog write. This is an ownership rule, not lack of support.
+        if self.supervisor_owns_labels {
+            return Err(ControlError::rejected(
+                "supervisor_required",
+                "jailed label edits require the owning supervisor",
+            ));
+        }
         self.executor.labels_request(request)
     }
 
@@ -369,6 +392,13 @@ impl Handler for ControlContext {
                 framed: Reply::RuntimeState(runtime_state(self.executor.state())),
             },
             ControlOperation::Fenced(request) => self.handle_fenced(request),
+            ControlOperation::BranchCaptureScoped(request) => {
+                let result = self.executor.execute_scoped(request);
+                Response {
+                    json: JsonControlResponse::default(),
+                    framed: result_to_reply(result.response, true, generation),
+                }
+            }
             request => handle_operation(self, request, generation),
         }
     }
@@ -391,7 +421,11 @@ fn handle_operation(
         Err(error) => return Response::error(error, "invalid control request payload"),
     };
     let result = context.executor.execute_legacy(command);
-    let framed = result_to_reply(result, mutation, generation);
+    let mut framed = result_to_reply(result, mutation, generation);
+    if let Reply::RuntimeCapabilities(capabilities) = &mut framed {
+        capabilities.branch_capture_scoped =
+            generation >= 4 && context.executor.supports_scoped_branch();
+    }
     Response {
         json: JsonControlResponse::default(),
         framed,
@@ -470,6 +504,8 @@ fn result_to_reply(
         })
     } else if !result.ok {
         Reply::Error(error())
+    } else if let Some(scoped) = result.scoped_branch {
+        Reply::ScopedBranch(scoped)
     } else if let Some(caps) = result.capabilities {
         let capabilities = RuntimeCapabilities {
             resize_operations: caps.resize_operations,
@@ -483,6 +519,7 @@ fn result_to_reply(
             optional_disk_integrity: caps.optional_disk_integrity,
             branch_create: caps.branch_create,
             branch_memfd: caps.branch_memfd,
+            branch_capture_scoped: false,
             pause_resume: caps.pause_resume,
             disk_compact: caps.disk_compact,
             disk_compact_owned: caps.disk_compact_owned,
@@ -627,7 +664,9 @@ fn operation_to_legacy(
                 })?,
             dry_run: request.dry_run,
         },
-        ControlOperation::RuntimeState | ControlOperation::Fenced(_) => {
+        ControlOperation::RuntimeState
+        | ControlOperation::Fenced(_)
+        | ControlOperation::BranchCaptureScoped(_) => {
             return Err(ControlError::rejected(
                 "invalid_request",
                 "control wrapper cannot be nested as an operation",

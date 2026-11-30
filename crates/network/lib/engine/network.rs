@@ -5,12 +5,12 @@
 //! type the runtime creates from config, wires into the VM builder, and starts
 //! the networking stack.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use if_addrs::{IfAddr, get_if_addrs};
+use crate::host_resources::routes::HostRoutes;
 use ipnetwork::{Ipv4Network, Ipv6Network};
 use microsandbox_protocol::bootstrap::{
     BootstrapEnvVar, BootstrapIpv4, BootstrapIpv6, BootstrapNetwork,
@@ -42,17 +42,6 @@ const DEFAULT_MULTI_TENANT_MAX_TCP_CONNECTIONS: NonZeroUsize = NonZeroUsize::new
 
 /// Default UDP cap for multi-tenant deployments; explicit settings override it.
 const DEFAULT_MULTI_TENANT_MAX_UDP_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
-
-/// Public resolvers used by multi-tenant deployments unless the operator
-/// overrides them. Multi-tenant sandboxes never use the host's own resolvers,
-/// which may answer for private infrastructure names.
-const DEFAULT_MULTI_TENANT_NAMESERVERS: [IpAddr; 2] = [
-    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-    IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
-];
-
-/// Port used for multi-tenant upstream resolvers.
-const MULTI_TENANT_DNS_PORT: u16 = 53;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -87,24 +76,19 @@ pub struct SmoltcpNetwork {
 
     // TLS state (if enabled). Created in new(), used for ca_cert_pem().
     tls_state: Option<Arc<TlsState>>,
+    // A prepared runtime never consults host DNS/certificate paths after activation.
+    prepared_resources: Option<Arc<crate::host_resources::PreparedNetworkResources>>,
 
     // Live-swappable secrets view shared with the poll loop and TLS state.
     secrets: SecretsHandle,
 }
 
-#[derive(Clone, Default)]
-struct HostRoutes {
-    ipv4: bool,
-    ipv6: bool,
-    host_ipv4: Vec<Ipv4Addr>,
-    host_ipv4_networks: Vec<Ipv4Network>,
-    host_ipv6: Vec<Ipv6Addr>,
-    host_ipv6_networks: Vec<Ipv6Network>,
-}
-
 /// Errors that prevent the smoltcp network from being created safely.
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkInitError {
+    /// The launch did not provide the exact configured DNS/trust inputs.
+    #[error("invalid prepared network resources: {0}")]
+    Prepared(std::io::Error),
     /// A checkpoint supplied an unusable virtual gateway Ethernet address.
     #[error("captured gateway MAC must be a nonzero unicast address distinct from the guest")]
     InvalidGatewayMac,
@@ -183,85 +167,14 @@ struct NetworkActivationGate {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
-impl HostRoutes {
-    fn detect() -> Self {
-        let mut routes = Self {
-            ipv4: host_has_ipv4_route(),
-            ipv6: host_has_ipv6_route(),
-            ..Self::default()
-        };
-        let interfaces = match get_if_addrs() {
-            Ok(interfaces) => interfaces,
-            Err(_) => {
-                // Interface discovery is security-sensitive. If IPv6 routing
-                // exists but enumeration fails, fail closed for IPv6 policy
-                // classification rather than treating every destination as
-                // public.
-                if routes.ipv6 {
-                    routes.host_ipv6_networks.push(
-                        Ipv6Network::new(Ipv6Addr::UNSPECIFIED, 0)
-                            .expect("unspecified IPv6 /0 must be valid"),
-                    );
-                }
-                return routes;
-            }
-        };
-
-        for interface in interfaces {
-            match interface.addr {
-                IfAddr::V4(addr) => {
-                    routes.host_ipv4.push(addr.ip);
-                    if addr.prefixlen > 0
-                        && let Ok(network) = Ipv4Network::new(addr.ip, addr.prefixlen)
-                    {
-                        routes.host_ipv4_networks.push(network);
-                    }
-                }
-                IfAddr::V6(addr) => {
-                    routes.host_ipv6.push(addr.ip);
-                    // Most hosts advertise a /64 while cloud guests can expose
-                    // a /128 address with a wider on-link route. Use the
-                    // reported prefix when available and conservatively model
-                    // a /64 for that cloud form.
-                    let prefix_len = if addr.prefixlen == 128 {
-                        64
-                    } else {
-                        addr.prefixlen
-                    };
-                    if prefix_len > 0
-                        && let Ok(network) = Ipv6Network::new(addr.ip, prefix_len)
-                    {
-                        routes.host_ipv6_networks.push(network);
-                    }
-                }
-            }
-        }
-
-        if routes.ipv6 && routes.host_ipv6_networks.is_empty() {
-            routes.host_ipv6_networks.push(
-                Ipv6Network::new(Ipv6Addr::UNSPECIFIED, 0)
-                    .expect("unspecified IPv6 /0 must be valid"),
-            );
-        }
-
-        routes
-    }
-}
-
 impl MultiTenantConfig {
     /// Use the operator's resolver list, or the built-in public resolvers.
     fn resolve_nameservers(&self) -> Result<Vec<Nameserver>, NetworkInitError> {
-        let addresses = self
-            .nameservers
-            .as_deref()
-            .unwrap_or(&DEFAULT_MULTI_TENANT_NAMESERVERS);
-        if addresses.is_empty() {
-            return Err(NetworkInitError::EmptyMultiTenantNameservers);
-        }
-
-        Ok(addresses
-            .iter()
-            .map(|ip| Nameserver::Addr(SocketAddr::new(*ip, MULTI_TENANT_DNS_PORT)))
+        Ok(self
+            .operator_nameservers()
+            .ok_or(NetworkInitError::EmptyMultiTenantNameservers)?
+            .into_iter()
+            .map(Nameserver::Addr)
             .collect())
     }
 }
@@ -319,13 +232,60 @@ impl SmoltcpNetwork {
     }
 
     fn build(
-        mut config: ResolvedNetworkConfig,
+        config: ResolvedNetworkConfig,
         slot: u16,
         deployment_profile: DeploymentProfile,
         multi_tenant: &MultiTenantConfig,
         host_routes: HostRoutes,
     ) -> Result<Self, NetworkInitError> {
+        Self::build_with_resources(
+            config,
+            slot,
+            deployment_profile,
+            multi_tenant,
+            host_routes,
+            None,
+        )
+    }
+
+    /// Create a network instance using only immutable host-prepared DNS and trust material.
+    pub fn new_prepared(
+        config: ResolvedNetworkConfig,
+        slot: u16,
+        deployment_profile: DeploymentProfile,
+        multi_tenant: &MultiTenantConfig,
+        resources: Arc<crate::host_resources::PreparedNetworkResources>,
+    ) -> Result<Self, NetworkInitError> {
+        resources
+            .validate_for(config.config())
+            .map_err(NetworkInitError::Prepared)?;
+        Self::build_with_resources(
+            config,
+            slot,
+            deployment_profile,
+            multi_tenant,
+            resources.routes.clone(),
+            Some(resources),
+        )
+    }
+
+    fn build_with_resources(
+        mut config: ResolvedNetworkConfig,
+        slot: u16,
+        deployment_profile: DeploymentProfile,
+        multi_tenant: &MultiTenantConfig,
+        host_routes: HostRoutes,
+        prepared_resources: Option<Arc<crate::host_resources::PreparedNetworkResources>>,
+    ) -> Result<Self, NetworkInitError> {
         enforce_deployment_profile(&mut config, deployment_profile, multi_tenant)?;
+        if deployment_profile == DeploymentProfile::MultiTenant
+            && let Some(resources) = &prepared_resources
+            && Some(&resources.nameservers) != multi_tenant.operator_nameservers().as_ref()
+        {
+            return Err(NetworkInitError::Prepared(std::io::Error::other(
+                "prepared DNS differs from operator policy",
+            )));
+        }
         let platform_policy = Self::platform_policy(deployment_profile);
         let resolved_config = config;
         let config = resolved_config.config();
@@ -434,10 +394,12 @@ impl SmoltcpNetwork {
 
         let secrets = SecretsHandle::new(config.secrets.clone());
         let tls_state = if config.tls.enabled {
-            Some(Arc::new(TlsState::new(
-                config.tls.clone(),
-                secrets.clone(),
-            )?))
+            Some(Arc::new(match &prepared_resources {
+                Some(resources) => {
+                    TlsState::new_prepared(config.tls.clone(), secrets.clone(), resources)?
+                }
+                None => TlsState::new(config.tls.clone(), secrets.clone())?,
+            }))
         } else {
             None
         };
@@ -457,6 +419,7 @@ impl SmoltcpNetwork {
             guest_ipv6,
             gateway_ipv6,
             tls_state,
+            prepared_resources,
             secrets,
         })
     }
@@ -522,6 +485,7 @@ impl SmoltcpNetwork {
         let platform_policy = self.platform_policy.clone();
         let dns_config = config.dns.clone();
         let tls_state = self.tls_state.clone();
+        let prepared_resources = self.prepared_resources.clone();
         let tcp_accept_queue_size = config.tcp_accept_queue_size.unwrap_or_default();
         let published_ports = BoundPublishedPorts::bind(
             &config.ports,
@@ -562,6 +526,7 @@ impl SmoltcpNetwork {
                         tokio_handle,
                         secrets,
                         outbound_proxy,
+                        prepared_resources,
                     );
                 })
                 .expect("failed to spawn smoltcp poll thread"),
@@ -686,7 +651,10 @@ impl SmoltcpNetwork {
         if !self.config.config().trust_host_cas {
             return None;
         }
-        crate::engine::tls::host_cas::collect_host_cas()
+        match &self.prepared_resources {
+            Some(resources) => resources.guest_roots_pem(),
+            None => crate::engine::tls::host_cas::collect_host_cas(),
+        }
     }
 
     /// Create a handle for wiring runtime termination into the network stack.
@@ -915,26 +883,6 @@ fn format_mac(mac: [u8; 6]) -> String {
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     )
-}
-
-/// Returns true if the host kernel can select an IPv4 route.
-///
-/// `UdpSocket::connect` performs a local routing-table lookup against the
-/// TEST-NET-1 (`192.0.2.1`) address; it does not send packets or wait on
-/// the network.
-fn host_has_ipv4_route() -> bool {
-    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .and_then(|socket| socket.connect((Ipv4Addr::new(192, 0, 2, 1), 443)))
-        .is_ok()
-}
-
-/// Returns true if the host kernel can select an IPv6 route. Probes a
-/// `2001:db8::/32` documentation address via `UdpSocket::connect` (no packet
-/// is sent).
-fn host_has_ipv6_route() -> bool {
-    UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
-        .and_then(|socket| socket.connect((Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 443)))
-        .is_ok()
 }
 
 //--------------------------------------------------------------------------------------------------

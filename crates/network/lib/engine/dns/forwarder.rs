@@ -538,7 +538,23 @@ impl DnsForwarder {
             UpstreamDecision::Configured => UpstreamChoice::Configured,
             UpstreamDecision::PolicyDenied => UpstreamChoice::PolicyDenied,
             UpstreamDecision::Direct(addr) => {
-                match build_direct_client(addr, transport, sni, self.config.query_timeout).await {
+                if transport == Transport::Dot
+                    && self.config.prepared_network.is_some()
+                    && self.config.prepared_dot.is_none()
+                {
+                    // An incomplete internal prepared state is an error, not permission to
+                    // initialize the ambient process-global native-root cache.
+                    return UpstreamChoice::ServFail;
+                }
+                match build_direct_client(
+                    addr,
+                    transport,
+                    sni,
+                    self.config.query_timeout,
+                    self.config.prepared_dot.clone(),
+                )
+                .await
+                {
                     Some(client) => UpstreamChoice::Direct(client),
                     None => UpstreamChoice::ServFail,
                 }
@@ -723,7 +739,13 @@ impl DnsForwarder {
         shared: Arc<SharedState>,
         gateway: GatewayIps,
     ) -> Option<Arc<Self>> {
-        let configured = if !config.nameservers.is_empty() {
+        let configured = if let Some(resources) = &config.prepared_network {
+            // Even an empty captured list is authoritative: never reopen host resolv.conf.
+            ConfiguredResolver::Direct(
+                Self::build_direct_upstreams(resources.nameservers.clone(), config.query_timeout)
+                    .await?,
+            )
+        } else if !config.nameservers.is_empty() {
             match resolve_nameservers(&config.nameservers).await {
                 Ok(upstreams) if !upstreams.is_empty() => ConfiguredResolver::Direct(
                     Self::build_direct_upstreams(upstreams, config.query_timeout).await?,
@@ -1202,6 +1224,8 @@ mod tests {
     /// the gateway path uses it. No microVM or host resolver involved.
     async fn forwarder_over(upstreams: &[SocketAddr]) -> Arc<DnsForwarder> {
         let config = Arc::new(NormalizedDnsConfig {
+            prepared_network: None,
+            prepared_dot: None,
             rebind_protection: false,
             nameservers: Vec::new(),
             query_timeout: Duration::from_millis(300),
@@ -1272,6 +1296,8 @@ mod tests {
     fn with_rebind_protection(forwarder: &mut Arc<DnsForwarder>) -> &mut DnsForwarder {
         let forwarder_mut = Arc::get_mut(forwarder).expect("unique test forwarder");
         forwarder_mut.config = Arc::new(NormalizedDnsConfig {
+            prepared_network: None,
+            prepared_dot: None,
             rebind_protection: true,
             nameservers: Vec::new(),
             query_timeout: Duration::from_millis(300),
@@ -1425,6 +1451,8 @@ mod tests {
         let forwarder_mut = Arc::get_mut(&mut forwarder).expect("unique test forwarder");
         forwarder_mut.network_policy = Arc::new(NetworkPolicy::none());
         forwarder_mut.config = Arc::new(NormalizedDnsConfig {
+            prepared_network: None,
+            prepared_dot: None,
             rebind_protection: true,
             nameservers: Vec::new(),
             query_timeout: Duration::from_millis(300),
@@ -1461,6 +1489,48 @@ mod tests {
             1,
             "the working upstream should have been queried exactly once"
         );
+    }
+
+    #[tokio::test]
+    async fn prepared_dns_uses_captured_addresses_and_never_reopens_host_configuration() {
+        let expected = Ipv4Addr::new(93, 184, 216, 34);
+        let (live, hits) = responding_udp(expected).await;
+        let base = forwarder_over(&[]).await;
+        for upstreams in [vec![live], Vec::new()] {
+            let prepared = crate::host_resources::PreparedNetworkResources {
+                routes: Default::default(),
+                nameservers: upstreams.clone(),
+                native_roots: Vec::new(),
+                extra_roots: std::collections::BTreeMap::new(),
+                intercept_ca: None,
+            };
+            let config = Arc::new(NormalizedDnsConfig {
+                // This would require ambient resolution if the prepared branch were ignored.
+                nameservers: vec!["must-not-resolve.invalid:53".parse().unwrap()],
+                prepared_network: Some(Arc::new(prepared)),
+                prepared_dot: None,
+                rebind_protection: false,
+                query_timeout: Duration::from_millis(300),
+            });
+            let result = DnsForwarder::build(
+                config,
+                base.gateway_ips.clone(),
+                base.network_policy.clone(),
+                None,
+                base.shared.clone(),
+                base.gateway,
+            )
+            .await;
+            if upstreams.is_empty() {
+                assert!(
+                    result.is_none(),
+                    "empty capture must not select any ambient resolver"
+                );
+            } else {
+                assert_eq!(resolve_via_gateway(&result.unwrap()).await, Some(expected));
+            }
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     /// The other half of the reported reproduction: with the order
@@ -1672,6 +1742,8 @@ mod tests {
                 }
                 inner.network_policy = Arc::new(policy.clone());
                 inner.config = Arc::new(NormalizedDnsConfig {
+                    prepared_network: None,
+                    prepared_dot: None,
                     rebind_protection: outcome == "rebind",
                     nameservers: Vec::new(),
                     query_timeout: Duration::from_millis(300),

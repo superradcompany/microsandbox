@@ -20,7 +20,6 @@ pub mod labels;
 pub mod labels_delta;
 /// Operation-bound CPU and memory resize tracking over host control.
 pub mod resize;
-/// Home-wide supervisor control protocol (`MSBS`).
 pub mod supervisor;
 
 //--------------------------------------------------------------------------------------------------

@@ -4,6 +4,8 @@
 //! and runtime so the unjailed supervised path establishes the same state boundary as a jail.
 
 use std::fs::File;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -42,6 +44,109 @@ pub enum RuntimeStateCapabilityError {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Activate an already-bound Unix stream socket in the runtime process. On Linux the listen
+/// call establishes the server credentials observed by SO_PEERCRED; listening in the host
+/// would make otherwise correct identity checks see the supervisor instead of the runtime.
+#[cfg(target_os = "linux")]
+pub fn activate_bound_unix_stream_listener(socket: BorrowedFd<'_>) -> std::io::Result<()> {
+    for (option, expected) in [(libc::SO_TYPE, libc::SOCK_STREAM), (libc::SO_ACCEPTCONN, 0)] {
+        let mut value: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&mut value as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if value != expected || length as usize != std::mem::size_of_val(&value) {
+            return Err(std::io::Error::other(
+                "capability is not a bound, unlistened stream socket",
+            ));
+        }
+    }
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
+    if unsafe {
+        libc::getsockname(
+            socket.as_raw_fd(),
+            (&mut address as *mut libc::sockaddr_un).cast(),
+            &mut length,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if i32::from(address.sun_family) != libc::AF_UNIX
+        || length as usize <= std::mem::offset_of!(libc::sockaddr_un, sun_path)
+        || length as usize > std::mem::size_of_val(&address)
+        || address.sun_path[0] == 0
+    {
+        return Err(std::io::Error::other(
+            "capability is not a named, bound Unix stream socket",
+        ));
+    }
+    // No bind or pathname lookup occurs in the child. Publication remains the host's job.
+    if unsafe { libc::listen(socket.as_raw_fd(), 128) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    validate_unix_stream_listener(socket)
+}
+
+/// Validate an inherited stream-listener object without resolving or modifying its name.
+/// The host must separately authorize the exact descriptor and own endpoint publication.
+#[cfg(unix)]
+pub fn validate_unix_stream_listener(listener: BorrowedFd<'_>) -> std::io::Result<()> {
+    for (option, expected) in [(libc::SO_TYPE, libc::SOCK_STREAM), (libc::SO_ACCEPTCONN, 1)] {
+        let mut value: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
+        // SAFETY: the borrowed descriptor stays live and the integer output buffer is exact.
+        if unsafe {
+            libc::getsockopt(
+                listener.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&mut value as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if value != expected || length as usize != std::mem::size_of_val(&value) {
+            return Err(std::io::Error::other(
+                "capability is not a listening stream socket",
+            ));
+        }
+    }
+    // SAFETY: sockaddr_storage is an integer/byte UAPI buffer; all-zero is valid storage.
+    let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
+    // SAFETY: storage covers every native socket address. No pathname from it is opened.
+    if unsafe {
+        libc::getsockname(
+            listener.as_raw_fd(),
+            (&mut address as *mut libc::sockaddr_storage).cast(),
+            &mut length,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if length as usize > std::mem::size_of_val(&address)
+        || (length as usize) < std::mem::size_of::<libc::sa_family_t>()
+        || i32::from(address.ss_family) != libc::AF_UNIX
+    {
+        return Err(std::io::Error::other("capability is not a Unix listener"));
+    }
+    Ok(())
+}
+
 /// Resolve host-only run evidence after protected-layout admission. Never reuse the historical
 /// guest-writable runtime directory or accept a symlink in the new state namespace.
 pub fn runtime_state_directory(
@@ -51,8 +156,14 @@ pub fn runtime_state_directory(
 ) -> Result<PathBuf, String> {
     use crate::checkpoint::layout;
     layout::require_ready(runtime_dir)?;
+    #[cfg(target_os = "linux")]
+    let directory = super::supervised_storage::evidence_directory(runtime_dir, boot_id, create)
+        .map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "linux"))]
     let root = layout::host_root(runtime_dir)?.join("supervised-runs");
+    #[cfg(not(target_os = "linux"))]
     layout::real_directory(&root, create)?;
+    #[cfg(not(target_os = "linux"))]
     let directory = root.join(hex::encode(boot_id));
     layout::real_directory(&directory, create)?;
     Ok(directory)
@@ -65,6 +176,49 @@ pub fn runtime_state_directory(
 /// validation nor rejection changes contents, offsets, access flags, or ownership of the handles.
 #[cfg(unix)]
 pub fn validate_runtime_state_files(files: [&File; 3]) -> Result<(), RuntimeStateCapabilityError> {
+    validate_state_objects(files, false)
+}
+
+/// Allocate the fixed receipt extents in the host before any runtime is launched. On non-Linux
+/// hosts the existing positional writer still uses fresh files. No released direct path changes.
+#[cfg(unix)]
+pub fn prepare_runtime_state_files(files: [&File; 3]) -> std::io::Result<()> {
+    validate_runtime_state_files(files).map_err(std::io::Error::other)?;
+    #[cfg(target_os = "linux")]
+    for (file, capacity) in files.into_iter().zip(state_capacities()) {
+        super::bounded_state::prepare(file, capacity)?;
+    }
+    Ok(())
+}
+
+/// Admit the exact host-prepared empty generation without allocating, truncating or resetting
+/// state in the runtime. A receipt from an earlier launch is never silently reused.
+#[cfg(unix)]
+pub fn validate_prepared_runtime_state_files(
+    files: [&File; 3],
+) -> Result<(), RuntimeStateCapabilityError> {
+    validate_state_objects(files, true)
+}
+
+#[cfg(not(unix))]
+/// This capability bootstrap is unavailable without exact handle inspection.
+pub fn validate_prepared_runtime_state_files(
+    _files: [&File; 3],
+) -> Result<(), RuntimeStateCapabilityError> {
+    Err(RuntimeStateCapabilityError::Unsupported)
+}
+
+#[cfg(target_os = "linux")]
+fn state_capacities() -> [usize; 3] {
+    // Logical journal bound and projection header + payload, excluding MSBMAP01's prefix.
+    [64 * 1024 * 1024, 64 + 256 * 1024, 64 + 256 * 1024]
+}
+
+#[cfg(unix)]
+fn validate_state_objects(
+    files: [&File; 3],
+    prepared: bool,
+) -> Result<(), RuntimeStateCapabilityError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
 
@@ -78,7 +232,18 @@ pub fn validate_runtime_state_files(files: [&File; 3]) -> Result<(), RuntimeStat
         if !metadata.is_file() {
             return Err(RuntimeStateCapabilityError::FileType);
         }
-        if metadata.len() != 0 {
+        #[cfg(target_os = "linux")]
+        let fresh = if prepared {
+            super::bounded_state::validate_prepared(file, state_capacities()[slot]).is_ok()
+        } else {
+            metadata.len() == 0
+        };
+        #[cfg(not(target_os = "linux"))]
+        let fresh = {
+            let _ = prepared;
+            metadata.len() == 0
+        };
+        if !fresh {
             return Err(RuntimeStateCapabilityError::NotFresh);
         }
         if metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
@@ -188,6 +353,81 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runtime_activates_only_bound_unlistened_unix_streams() {
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("prepared.sock");
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0);
+        let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+        // An unbound object has no host-authorized publication location.
+        assert!(activate_bound_unix_stream_listener(socket.as_fd()).is_err());
+        let bytes = path.as_os_str().as_bytes();
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        assert!(bytes.len() < address.sun_path.len());
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (target, source) in address.sun_path.iter_mut().zip(bytes) {
+            *target = *source as libc::c_char;
+        }
+        let length = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
+            as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    socket.as_raw_fd(),
+                    (&address as *const libc::sockaddr_un).cast(),
+                    length,
+                )
+            },
+            0
+        );
+        assert!(validate_unix_stream_listener(socket.as_fd()).is_err());
+        assert!(UnixStream::connect(&path).is_err());
+        activate_bound_unix_stream_listener(socket.as_fd()).unwrap();
+        validate_unix_stream_listener(socket.as_fd()).unwrap();
+        let _client = UnixStream::connect(&path).unwrap();
+        // A second activation would hide a host-created listener's wrong peer credentials.
+        assert!(activate_bound_unix_stream_listener(socket.as_fd()).is_err());
+        let listened = UnixListener::bind(root.path().join("listened.sock")).unwrap();
+        assert!(activate_bound_unix_stream_listener(listened.as_fd()).is_err());
+        let datagram = UnixDatagram::bind(root.path().join("datagram.sock")).unwrap();
+        assert!(activate_bound_unix_stream_listener(datagram.as_fd()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_prepares_exact_extents_and_runtime_refuses_reuse_or_partial_state() {
+        use std::os::unix::fs::FileExt;
+
+        let files: [File; 3] = std::array::from_fn(|_| {
+            let file = tempfile::tempfile().unwrap();
+            file.set_permissions(Permissions::from_mode(0o600)).unwrap();
+            file
+        });
+        let refs = [&files[0], &files[1], &files[2]];
+        assert!(validate_prepared_runtime_state_files(refs).is_err());
+        prepare_runtime_state_files(refs).unwrap();
+        validate_prepared_runtime_state_files(refs).unwrap();
+        for (file, capacity) in files.iter().zip(state_capacities()) {
+            assert_eq!(file.metadata().unwrap().len(), (4096 + capacity) as u64);
+        }
+        // Refuse a second preparation rather than resetting the prior empty generation.
+        assert!(prepare_runtime_state_files(refs).is_err());
+        files[0].write_all_at(&2u64.to_be_bytes(), 128).unwrap();
+        assert!(validate_prepared_runtime_state_files(refs).is_err());
+        let mut observed = [0; 8];
+        files[0].read_exact_at(&mut observed, 128).unwrap();
+        assert_eq!(observed, 2u64.to_be_bytes());
+        files[0].write_all_at(&[0; 8], 128).unwrap();
+        files[1].set_len(0).unwrap();
+        assert!(validate_prepared_runtime_state_files(refs).is_err());
+    }
+
     #[test]
     fn run_evidence_uses_only_the_protected_host_namespace() {
         let sandbox = tempfile::tempdir().unwrap();
@@ -244,6 +484,9 @@ mod tests {
             tempfile::tempfile().unwrap(),
         ];
         for file in &mut files {
+            // Linux O_TMPFILE creation can retain the process umask-derived mode. Model the
+            // launcher's explicit 0600 preparation, not an environment-dependent fixture.
+            file.set_permissions(Permissions::from_mode(0o600)).unwrap();
             file.seek(std::io::SeekFrom::Start(17)).unwrap();
         }
         validate_runtime_state_files([&files[0], &files[1], &files[2]]).unwrap();

@@ -321,8 +321,8 @@ fn neutral_envelope_preserves_existing_agent_encoding() {
         assert_eq!(agent_bytes, neutral_bytes, "agent generation {generation}");
     }
     assert_eq!(
-        CONTROL_GENERATION, 3,
-        "control peaks at fenced runtime execution, independently of agent observations"
+        CONTROL_GENERATION, 4,
+        "control peaks at scoped branch capture, independently of agent observations"
     );
 }
 
@@ -691,6 +691,85 @@ fn generation_three_fencing_inventory_is_additive() {
         ControlOperation::from_envelope(&envelope, 3).unwrap(),
         ControlOperation::Fenced(decoded) if decoded == request
     ));
+}
+
+#[test]
+fn generation_four_scoped_capture_is_explicitly_fenced_and_not_legacy() {
+    let request = BranchCaptureScoped {
+        request_id: "request-1".into(),
+        runtime_boot_id: "boot_22222222222222222222222222222222".into(),
+        expected_revision: u64::MAX,
+        operation_id: "operation-1".into(),
+        grant_id: "11111111111111111111111111111111".into(),
+        branch_id: "branch_33333333333333333333333333333333".into(),
+        guest_flush: None,
+        record_integrity: false,
+    };
+    for generation in 1..=4 {
+        let envelope =
+            Envelope::new(generation, "control.branch.capture-scoped", &request).unwrap();
+        assert_eq!(
+            ControlOperation::from_envelope(&envelope, generation).is_ok(),
+            generation == 4
+        );
+    }
+    for name in CONTROL_GENERATION_FOUR_MESSAGES {
+        assert_eq!(control_message_min_generation(name), Some(4));
+    }
+    let bytes = wire::encode(&request).unwrap();
+    let Value::Map(mut fields) = wire::decode_value(&bytes).unwrap() else {
+        panic!()
+    };
+    fields.retain(|(key, _)| key.as_text() != Some("operation_id"));
+    let missing = Envelope {
+        v: 4,
+        t: "control.branch.capture-scoped".into(),
+        p: wire::encode(&Value::Map(fields)).unwrap(),
+    };
+    assert!(ControlOperation::from_envelope(&missing, 4).is_err());
+}
+
+#[test]
+fn generation_four_scoped_bytes_match_cross_language_fixtures() {
+    let request = BranchCaptureScoped {
+        request_id: "request-1".into(),
+        runtime_boot_id: "boot_22222222222222222222222222222222".into(),
+        expected_revision: u64::MAX,
+        operation_id: "operation-1".into(),
+        grant_id: "11111111111111111111111111111111".into(),
+        branch_id: "branch_33333333333333333333333333333333".into(),
+        guest_flush: None,
+        record_integrity: false,
+    };
+    let result = BranchCaptureScopedResult {
+        request_id: request.request_id.clone(),
+        operation_id: request.operation_id.clone(),
+        grant_id: request.grant_id.clone(),
+        branch_id: request.branch_id.clone(),
+        grant_digest: (0..32).collect(),
+        runtime: RuntimeState {
+            runtime_boot_id: request.runtime_boot_id.clone(),
+            revision: u64::MAX,
+            lifecycle: RuntimeLifecycleState::Running,
+        },
+    };
+    let fixtures = json!({ "cases": [
+        case("scoped-request", Envelope::new(4, "control.branch.capture-scoped", &request).unwrap(), 1, 0),
+        case("scoped-result", Envelope::new(4, "control.branch.capture-scoped.result", &result).unwrap(), 1, 1),
+    ] });
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/control-v4.json");
+    if std::env::var_os("UPDATE_CONTROL_SCOPED_FIXTURES").is_some() {
+        let encoded = format!("{}\n", serde_json::to_string_pretty(&fixtures).unwrap());
+        std::fs::write(&path, &encoded).unwrap();
+        std::fs::write(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packages/protocol-fixtures/control-v4.json"),
+            encoded,
+        )
+        .unwrap();
+    }
+    let expected: JsonValue = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(fixtures, expected);
 }
 
 #[test]

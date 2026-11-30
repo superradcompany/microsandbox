@@ -15,6 +15,8 @@ mod writer;
 
 pub use engine::{MigrationPlan, inspect, plan, plan_selected};
 pub use namespace::open_preview_cache_file;
+#[cfg(all(windows, feature = "client"))]
+pub(crate) use namespace::pin_spool_parent;
 pub use preview::{
     RecoveryPreview, capture_preview, plan_previewed, private_preview_parent, private_reader_home,
 };

@@ -33,7 +33,7 @@ pub async fn install(
     Ok(())
 }
 
-#[cfg(feature = "runner")]
+#[cfg(any(feature = "runner", target_os = "linux"))]
 pub(crate) async fn admit(
     txn: &DatabaseTransaction,
     sandbox_id: i32,
@@ -72,7 +72,7 @@ pub(crate) async fn admit(
     Ok(Some(policy))
 }
 
-#[cfg(feature = "runner")]
+#[cfg(any(feature = "runner", target_os = "linux"))]
 pub(crate) async fn set_admitting(
     txn: &DatabaseTransaction,
     sandbox_id: i32,

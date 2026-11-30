@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::RuntimeControlExecutor;
 use crate::control::RuntimeLifecycle;
-use crate::retention::{RetentionJournal, RetentionTransition, catalog_file_identity};
+use crate::retention::{RetentionJournal, catalog_file_identity};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -45,6 +45,10 @@ impl RuntimeControlExecutor {
         state: &mut super::ExecutorState,
         request: LabelsRequest,
     ) -> Result<LabelsResponse, ControlError> {
+        let db = self
+            .retention_db
+            .as_ref()
+            .ok_or_else(|| error("unsupported_operation", "runtime has no local catalog"))?;
         let runtime_boot_id = state.runtime_boot_id.clone();
         let (expected_boot, expected_active_sha256, desired, set, remove) = match &request {
             LabelsRequest::Hello => {
@@ -99,9 +103,7 @@ impl RuntimeControlExecutor {
                 "label update belongs to another runtime",
             ));
         }
-        if state.lifecycle != RuntimeLifecycle::Running
-            || state.retention.record().pending == Some(RetentionTransition::Start)
-        {
+        if state.lifecycle != RuntimeLifecycle::Running || !state.activation_confirmed {
             return Err(error(
                 "runtime_busy",
                 "runtime cannot currently accept label updates",
@@ -113,9 +115,13 @@ impl RuntimeControlExecutor {
                 "runtime mutation revision is exhausted",
             )
         })?;
+        let journal = state
+            .retention
+            .as_mut()
+            .ok_or_else(|| error("unsupported_operation", "runtime has no local catalog"))?;
         let result = self.signal_runtime.block_on(update_labels_plan(
-            &mut state.retention,
-            &self.retention_db,
+            journal,
+            db,
             expected_active_sha256,
             desired,
             set,
@@ -134,7 +140,12 @@ impl RuntimeControlExecutor {
         result?;
         Ok(LabelsResponse::Updated {
             runtime_boot_id,
-            generation: state.retention.record().generation,
+            generation: state
+                .retention
+                .as_ref()
+                .expect("validated local journal")
+                .record()
+                .generation,
         })
     }
 }

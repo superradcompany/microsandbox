@@ -1,16 +1,18 @@
 //! Topology-aware cooperative host CPU placement.
 
-mod allocation;
-mod planner;
-mod topology;
-
+#[cfg(feature = "runner")]
 use std::path::Path;
+#[cfg(feature = "runner")]
 use std::time::Instant;
 
 use microsandbox_db::DbWriteConnection;
-use microsandbox_types::{CpuPlacement, MemoryPlacement, NumaPlacement, PlacementProfile};
+use microsandbox_types::{CpuPlacement, PlacementProfile};
+#[cfg(feature = "runner")]
+use microsandbox_types::{MemoryPlacement, NumaPlacement};
 
-pub(crate) use self::topology::LogicalCpuId;
+#[cfg(feature = "runner")]
+use super::topology;
+use super::{allocation, planner};
 use crate::RuntimeResult;
 
 //--------------------------------------------------------------------------------------------------
@@ -19,18 +21,23 @@ use crate::RuntimeResult;
 
 /// Process-held placement reservation and resolved vCPU target map.
 pub struct CpuPlacementGuard {
-    lease: Option<allocation::AllocationLease>,
-    resolved: Option<planner::ResolvedPlacement>,
+    pub(super) lease: Option<allocation::AllocationLease>,
+    pub(super) resolved: Option<planner::ResolvedPlacement>,
 }
 
 /// Effective CPU and memory capacity requested from the host placement planner.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PlacementRequest {
-    pub(crate) policy: CpuPlacement,
-    pub(crate) max_vcpus: u8,
-    pub(crate) boot_memory_mib: u32,
-    pub(crate) max_memory_mib: u32,
-    pub(crate) profile: Option<PlacementProfile>,
+pub struct PlacementRequest {
+    /// Requested CPU placement policy.
+    pub policy: CpuPlacement,
+    /// Maximum vCPU count, including future hotplug.
+    pub max_vcpus: u8,
+    /// Initial guest memory in MiB.
+    pub boot_memory_mib: u32,
+    /// Maximum guest memory in MiB, including future hotplug.
+    pub max_memory_mib: u32,
+    /// Optional NUMA and memory-placement requirements.
+    pub profile: Option<PlacementProfile>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -38,9 +45,22 @@ pub(crate) struct PlacementRequest {
 //--------------------------------------------------------------------------------------------------
 
 impl CpuPlacementGuard {
+    /// Exact host reservation identity. None identifies inherited/direct placement, not an
+    /// authorization to release another run's capacity. Runtime bootstrap never receives it.
+    pub fn reservation_owner(&self) -> Option<microsandbox_db::reservation::ReservationOwner> {
+        self.lease.as_ref().and_then(|lease| lease.owner)
+    }
+
+    /// Host-only catalog allocation identifier retained for exact-run reconciliation.
+    pub fn allocation_id(&self) -> Option<&str> {
+        self.lease
+            .as_ref()
+            .map(|lease| lease.allocation_id.as_str())
+    }
     /// Reconciles tentative coordination rows with placement confirmed by libkrun's startup
     /// barrier. Successful vCPU pins remain reserved; inherited vCPUs and memory fallbacks stop
     /// consuming cooperative capacity.
+    #[cfg(feature = "runner")]
     pub(crate) async fn reconcile(
         &self,
         db: &DbWriteConnection,
@@ -52,77 +72,9 @@ impl CpuPlacementGuard {
         Ok(())
     }
 
-    /// Returns the resolved host processor-group coordinate for every possible vCPU.
-    pub(crate) fn vcpu_targets(&self) -> Option<&[LogicalCpuId]> {
-        self.resolved
-            .as_ref()
-            .map(|resolved| resolved.vcpu_targets.as_slice())
-    }
-
-    /// Returns the policy selected by the planner.
+    /// Returns the policy selected by the host planner.
     pub fn resolved_policy(&self) -> Option<CpuPlacement> {
         self.resolved.as_ref().map(|resolved| resolved.resolved)
-    }
-
-    /// Returns whether placement enforcement is an explicit launch requirement.
-    pub(crate) fn placement_required(&self) -> bool {
-        self.resolved
-            .as_ref()
-            .and_then(|resolved| resolved.numa.as_ref())
-            .is_some_and(|numa| numa.required)
-    }
-
-    /// Returns the concrete topology libkrun must realize for this allocation.
-    pub(crate) fn numa_topology(&self) -> Option<msb_krun::NumaTopology> {
-        let numa = self.resolved.as_ref()?.numa.as_ref()?;
-        Some(msb_krun::NumaTopology {
-            nodes: numa
-                .nodes
-                .iter()
-                .map(|node| msb_krun::NumaNodeConfig {
-                    guest_node_id: node.guest_node_id,
-                    vcpu_indices: node.vcpu_indices.clone(),
-                    memory_mib: node.boot_memory_mib as usize,
-                    max_memory_mib: node.max_memory_mib as usize,
-                    host_memory: match numa.memory {
-                        MemoryPlacement::Inherit => msb_krun::HostMemoryPolicy::Inherit,
-                        MemoryPlacement::FollowCpu => {
-                            #[cfg(target_os = "linux")]
-                            {
-                                if numa.required {
-                                    msb_krun::HostMemoryPolicy::Bind {
-                                        host_nodes: vec![node.host_node_id],
-                                    }
-                                } else {
-                                    msb_krun::HostMemoryPolicy::PreferredMany {
-                                        host_nodes: vec![node.host_node_id],
-                                    }
-                                }
-                            }
-                            #[cfg(target_os = "windows")]
-                            {
-                                if numa.required {
-                                    msb_krun::HostMemoryPolicy::Preferred {
-                                        host_node: node.host_node_id,
-                                    }
-                                } else {
-                                    msb_krun::HostMemoryPolicy::Inherit
-                                }
-                            }
-                            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-                            {
-                                msb_krun::HostMemoryPolicy::Inherit
-                            }
-                        }
-                    },
-                })
-                .collect(),
-            distances: numa
-                .distances
-                .iter()
-                .map(|&(from, to, value)| msb_krun::NumaDistance { from, to, value })
-                .collect(),
-        })
     }
 
     /// Removes coordination state and releases the process-held lease.
@@ -139,6 +91,7 @@ impl CpuPlacementGuard {
 //--------------------------------------------------------------------------------------------------
 
 /// Resolves and reserves host placement for a sandbox run.
+#[cfg(feature = "runner")]
 pub(crate) async fn acquire(
     db: &DbWriteConnection,
     run_id: i32,

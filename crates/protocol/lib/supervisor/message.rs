@@ -52,6 +52,9 @@ pub enum SupervisorMessageType {
     /// Sandbox creation mutation.
     #[strum(serialize = "sandbox.create")]
     SandboxCreate,
+    /// Create requiring explicit per-run jail limits; never retry as plain create.
+    #[strum(serialize = "sandbox.create.limited")]
+    SandboxCreateLimited,
     /// Sandbox start mutation.
     #[strum(serialize = "sandbox.start")]
     SandboxStart,
@@ -109,6 +112,9 @@ pub enum SupervisorMessageType {
     /// Restore a snapshot into a supervised sandbox.
     #[strum(serialize = "snapshot.restore")]
     SnapshotRestore,
+    /// Restore requiring explicit per-run jail limits.
+    #[strum(serialize = "snapshot.restore.limited")]
+    SnapshotRestoreLimited,
     /// Accepted mutation result.
     #[strum(serialize = "operation.accepted")]
     OperationAccepted,

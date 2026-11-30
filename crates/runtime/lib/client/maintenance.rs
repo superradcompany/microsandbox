@@ -3,8 +3,9 @@
 //! Each direct-mode `msb machine` process self-cleans its own ephemeral sandbox when the VM reaches
 //! a terminal status (see [`cleanup_terminal_ephemeral_sandbox`]), and on startup performs a cheap,
 //! bounded, opportunistic sweep of direct-mode leftovers from runtimes that died before they could
-//! self-clean ([`run_startup_maintenance`]). Supervisor-owned lanes instead retain their row and
-//! filesystem state until the supervisor consumes a durable cleanup obligation.
+//! self-clean ([`run_startup_maintenance`]). Supervised runtimes do neither: their rows and
+//! filesystem state remain until the supervisor consumes a durable cleanup obligation.
+//! The supervisor does not run the direct-mode sweep on their behalf.
 //!
 //! Coordination uses a single-row `maintenance_lease` table as a read-gated,
 //! non-blocking lease: a runtime first reads the lease row and skips entirely
@@ -494,6 +495,16 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
     }
 
     let dir = sandboxes_dir.join(&sandbox.name);
+    #[cfg(target_os = "linux")]
+    if matches!(authority, CleanupAuthority::Supervisor(_)) {
+        super::supervised_storage::preserve_detached_history_before_removal(
+            db,
+            &dir,
+            sandbox.id,
+            &sandbox.name,
+        )
+        .await?;
+    }
     if let Err(err) = SandboxSocketPaths::new(run_dir, &dir, &sandbox.name).remove_artifacts() {
         tracing::warn!(
             sandbox = %sandbox.name,
@@ -1071,7 +1082,9 @@ mod tests {
         #[cfg(unix)]
         let dir = tempfile::Builder::new()
             .prefix("msb-maint")
-            .tempdir_in("/tmp")
+            // Preserve short socket paths unless the test runner explicitly selects
+            // another short filesystem (for example, when /tmp has a user quota).
+            .tempdir_in(std::env::var_os("MSB_TEST_TMPDIR").unwrap_or_else(|| "/tmp".into()))
             .unwrap();
         #[cfg(not(unix))]
         let dir = tempfile::tempdir().unwrap();

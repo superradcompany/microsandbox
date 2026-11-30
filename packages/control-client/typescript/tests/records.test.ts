@@ -4,12 +4,32 @@ import {
   CborEnvelopeCodec, WireError, decodeEnvelope, decodeFrame, encodeEnvelope, encodeRecord,
 } from "@microsandbox/protocol-client";
 import {
-  CompactDisks, ControlClientError, CreateBranch, CreateCheckpoint, CreateDiskCheckpoint, Fenced,
+  CaptureBranchScoped, CompactDisks, ControlClientError, CreateBranch, CreateCheckpoint, CreateDiskCheckpoint, Fenced,
   GetCapabilities, GetCpuState, GetMemoryState, GetPauseState, GetRuntimeCapabilities, GetRuntimeState,
   GrowRootDisk, PauseRuntime, ResumeRuntime, SetCpuTarget, SetMemoryTarget, UpdateSecrets,
   MiB, GiB, KiB, decodeCapabilities, decodeControlError, decodeCpuState, decodeHello,
   decodeMemoryState, decodeSecretsResult, decodeSecretsUpdate, decodeWelcome,
 } from "../src/index.js";
+
+it("matches generation-four Rust bytes and rejects mismatched scoped receipts", () => {
+  const scoped = JSON.parse(readFileSync(new URL("../../../protocol-fixtures/control-v4.json", import.meta.url), "utf8")) as {
+    cases: Array<{ name: string; type: string; frame_hex: string; payload_hex: string }>;
+  };
+  const digest = Uint8Array.from({ length: 32 }, (_, index) => index);
+  const request = new CaptureBranchScoped({
+    request_id: "request-1", runtime_boot_id: "boot_22222222222222222222222222222222",
+    expected_revision: 0xffffffffffffffffn, operation_id: "operation-1",
+    grant_id: "11111111111111111111111111111111", branch_id: "branch_33333333333333333333333333333333",
+    record_integrity: false,
+  }, digest);
+  const message = request.message();
+  expect(Buffer.from(message.payload).toString("hex")).toBe(scoped.cases[0]!.payload_hex);
+  const frame = new CborEnvelopeCodec().decode(decodeFrame(Buffer.from(scoped.cases[1]!.frame_hex, "hex")));
+  expect(request.decode(frame).grant_digest).toEqual(digest);
+  expect(() => request.jsonRequest()).toThrow(ControlClientError);
+  const wrong = new CaptureBranchScoped({ ...request.value, operation_id: "wrong-operation" }, digest);
+  expect(() => wrong.decode(frame)).toThrow(ControlClientError);
+});
 
 const fixtures = JSON.parse(readFileSync(new URL("../../../protocol-fixtures/control-v1.json", import.meta.url), "utf8")) as {
   cases: Array<{ name: string; type: string; frame_hex: string; payload_hex: string }>;

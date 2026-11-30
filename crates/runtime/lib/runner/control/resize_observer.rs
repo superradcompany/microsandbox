@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use microsandbox_agent_client::{AgentClient, ClientResult, ErrorKind};
+use microsandbox_agent_client::{ClientResult, ErrorKind};
 use microsandbox_protocol::resize::{
     ResizeObservation, ResizeOperation, ResizeOutcome, ResizeTarget,
 };
@@ -120,10 +120,11 @@ impl RuntimeControlExecutor {
 
         let started = Instant::now();
         let query = tokio::time::timeout(QUERY_DEADLINE, async {
-            let client = AgentClient::connect_with(&self.agent_sock, |options| {
-                options.setup_timeout(Duration::from_secs(1))
-            })
-            .await?;
+            let client = self
+                .agent
+                .connect_with_timeout(Duration::from_secs(1))
+                .await
+                .map_err(|_| microsandbox_agent_client::ClientError::new(ErrorKind::Closed))?;
             // The typed client checks both relay and guest support before sending. Legacy
             // peers never receive a new message just because a background observer exists.
             let report = microsandbox_agent_client::resources::observe_resources(

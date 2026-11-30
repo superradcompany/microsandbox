@@ -1,4 +1,4 @@
-//! Host CPU topology discovery.
+//! Host-only CPU topology discovery.
 
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]

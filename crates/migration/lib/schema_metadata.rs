@@ -78,6 +78,14 @@ pub const PROTECTED_SANDBOX_STATE_MIGRATION_ID: &str = "m20261030_000001_protect
 /// Migration that introduces durable supervisor ownership, operations, and recovery records.
 pub const SUPERVISOR_CORE_MIGRATION_ID: &str = "m20261002_000001_supervisor_core";
 
+/// Migration that preserves supervised CPU and writeback ownership across coordinator loss.
+pub const SUPERVISED_RESERVATIONS_MIGRATION_ID: &str = "m20261116_000001_supervised_reservations";
+
+/// Sparse lineage requests and separately verified run evidence.
+pub const JAIL_LIMITS_MIGRATION_ID: &str = "m20261127_000001_jail_limits";
+/// Host-private, boot-bound jailed snapshot binding inventory.
+pub const JAIL_RECEIPTS_MIGRATION_ID: &str = "m20261127_000002_jailed_snapshot_receipts";
+
 /// Frozen migration baseline for the transitional 0.6.0 release.
 ///
 /// The released 0.6.0 binary predates `msb __schema-baseline --json`, so
@@ -345,6 +353,27 @@ pub const MIGRATION_METADATA: &[MigrationMetadata] = &[
         affects_user_data: true,
         summary: "remove supervisor state only when no supervised ownership or durable obligation remains",
     },
+    MigrationMetadata {
+        id: SUPERVISED_RESERVATIONS_MIGRATION_ID,
+        reversible: true,
+        affects_cache: false,
+        affects_user_data: true,
+        summary: "remove reservation ownership only after exact-runtime resource reconciliation",
+    },
+    MigrationMetadata {
+        id: JAIL_LIMITS_MIGRATION_ID,
+        reversible: true,
+        affects_cache: false,
+        affects_user_data: true,
+        summary: "remove jail limit columns only when no requests or boot evidence remain",
+    },
+    MigrationMetadata {
+        id: JAIL_RECEIPTS_MIGRATION_ID,
+        reversible: true,
+        affects_cache: false,
+        affects_user_data: true,
+        summary: "remove jailed snapshot binding inventory only when no evidence remains",
+    },
 ];
 
 //--------------------------------------------------------------------------------------------------
@@ -431,6 +460,9 @@ mod tests {
     #[test]
     fn canonical_applied_prefix_uses_metadata_order() {
         let applied = [
+            JAIL_RECEIPTS_MIGRATION_ID,
+            JAIL_LIMITS_MIGRATION_ID,
+            SUPERVISED_RESERVATIONS_MIGRATION_ID,
             SUPERVISOR_CORE_MIGRATION_ID,
             PROTECTED_SANDBOX_STATE_MIGRATION_ID,
             VOLUME_CREATION_MIGRATION_ID,
@@ -531,6 +563,9 @@ mod tests {
                 VOLUME_CREATION_MIGRATION_ID,
                 PROTECTED_SANDBOX_STATE_MIGRATION_ID,
                 SUPERVISOR_CORE_MIGRATION_ID,
+                SUPERVISED_RESERVATIONS_MIGRATION_ID,
+                JAIL_LIMITS_MIGRATION_ID,
+                JAIL_RECEIPTS_MIGRATION_ID,
             ],
         );
         assert!(canonical_applied_prefix(released).is_some());

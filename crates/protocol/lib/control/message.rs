@@ -4,8 +4,9 @@ use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BranchCreate, CheckpointCreate, ControlRequest, CpuTarget, DiskCheckpointCreate, DiskCompact,
-    Empty, FencedRequest, MemoryTarget, Pause, RootDiskGrow, SecretsResult, SecretsUpdate,
+    BranchCaptureScoped, BranchCreate, CheckpointCreate, ControlRequest, CpuTarget,
+    DiskCheckpointCreate, DiskCompact, Empty, FencedRequest, MemoryTarget, Pause, RootDiskGrow,
+    SecretsResult, SecretsUpdate,
 };
 use crate::wire::{Envelope, WireError, decode_value, validate_record};
 
@@ -38,6 +39,12 @@ pub const CONTROL_GENERATION_THREE_MESSAGES: &[&str] = &[
     "control.runtime.state",
     "control.execute",
     "control.execute.result",
+];
+
+/// Authenticated capability-consuming operations introduced by control generation four.
+pub const CONTROL_GENERATION_FOUR_MESSAGES: &[&str] = &[
+    "control.branch.capture-scoped",
+    "control.branch.capture-scoped.result",
 ];
 
 //--------------------------------------------------------------------------------------------------
@@ -106,6 +113,8 @@ pub enum ControlOperation {
     DiskCheckpointCreate(DiskCheckpointCreate),
     /// Create one direct local branch without descriptor transfer.
     BranchCreate(BranchCreate),
+    /// Fenced-only capture using an authenticated, one-use operation grant.
+    BranchCaptureScoped(BranchCaptureScoped),
     /// Pause, optionally with an explicit guest-writeback policy.
     Pause(Pause),
     /// Resume a resident pause.
@@ -158,6 +167,9 @@ impl ControlOperation {
             return Err(WireError::InvalidRecord);
         }
         let operation = match envelope.t.as_str() {
+            "control.branch.capture-scoped" if generation >= 4 => {
+                Self::BranchCaptureScoped(envelope.payload()?)
+            }
             "control.runtime.state" if generation >= 3 => {
                 envelope.payload::<Empty>()?;
                 Self::RuntimeState
@@ -206,6 +218,9 @@ impl ControlOperation {
 ///
 /// Unknown extension names remain caller-owned and therefore return `None`.
 pub fn control_message_min_generation(name: &str) -> Option<u8> {
+    if CONTROL_GENERATION_FOUR_MESSAGES.contains(&name) {
+        return Some(4);
+    }
     if matches!(
         name,
         "control.jobs"

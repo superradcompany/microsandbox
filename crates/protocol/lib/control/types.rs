@@ -125,6 +125,9 @@ pub struct RuntimeCapabilities {
     /// Linux descriptor-backed branching is available through the legacy transport exception.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub branch_memfd: bool,
+    /// Fenced branch capture into authenticated per-operation capabilities is available.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branch_capture_scoped: bool,
     /// Resident pause and resume are available.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pause_resume: bool,
@@ -293,6 +296,51 @@ pub struct BranchCreate {
 pub struct BranchResult {
     /// Runtime-owned handoff closure path.
     pub path: PathBuf,
+}
+
+/// Capture into an authenticated operation grant, never a caller-selected sibling pathname.
+///
+/// Unlike released branch requests this operation is fenced by construction. It has no legacy
+/// JSON representation, and every identity must match the separately authenticated grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchCaptureScoped {
+    /// Unique request identity used by the runtime's durable replay journal.
+    pub request_id: String,
+    /// Exact source runtime incarnation.
+    pub runtime_boot_id: String,
+    /// Revision observed while holding the source transition lease.
+    pub expected_revision: u64,
+    /// Durable host operation identity; mandatory for capability-consuming mutations.
+    pub operation_id: String,
+    /// Random identifier of the one-use authenticated output grant.
+    pub grant_id: String,
+    /// Immutable branch generation identity.
+    pub branch_id: String,
+    /// Optional guest writeback policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_flush: Option<microsandbox_types::GuestFlush>,
+    /// Whether disk content hashes are recorded.
+    pub record_integrity: bool,
+}
+
+/// Completed scoped capture. Output locations remain host-owned and are never returned as paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchCaptureScopedResult {
+    /// Replayed or completed request identity.
+    pub request_id: String,
+    /// Durable host operation identity.
+    pub operation_id: String,
+    /// Grant consumed by the capture.
+    pub grant_id: String,
+    /// Captured immutable generation.
+    pub branch_id: String,
+    /// SHA-256 of the canonical typed request, bound by the authenticated grant.
+    #[serde(with = "serde_bytes")]
+    pub grant_digest: Vec<u8>,
+    /// Exact source boot and revision after completion.
+    pub runtime: RuntimeState,
 }
 
 /// Pause the runtime, optionally requiring guest writeback first.

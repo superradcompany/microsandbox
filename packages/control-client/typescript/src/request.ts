@@ -11,11 +11,11 @@ import {
   type ExtendedLegacyControlRequest, type LegacyControlRequest,
 } from "./legacy-request.js";
 import {
-  CONTROL_GENERATION, checkedUint, decodeBranchResult, decodeCapabilities, decodeCheckpointResult,
+  CONTROL_GENERATION, checkedUint, decodeBranchResult, decodeBranchCaptureScopedResult, decodeCapabilities, decodeCheckpointResult,
   decodeControlError, decodeCpuState, decodeDiskCheckpointState, decodeDiskCompactionResult,
   decodeFencedResult, decodeMemoryState, decodePauseState, decodeRootDiskState, decodeRuntimeCapabilities,
   decodeRuntimeState,
-  decodeSecretsResult, type BranchCreate, type BranchResult, type Capabilities,
+  decodeSecretsResult, type BranchCaptureScoped, type BranchCaptureScopedResult, type BranchCreate, type BranchResult, type Capabilities,
   type CheckpointCreate, type CheckpointResult, type CpuState, type DiskCheckpointCreate,
   type DiskCheckpointState, type DiskCompact, type DiskCompactionResult, type MemoryState,
   type Pause, type PauseState, type RootDiskGrow, type RootDiskState, type RuntimeCapabilities,
@@ -41,6 +41,37 @@ export class GetCapabilities implements CheckedControlRequest<Capabilities> {
   decode(frame: InboundFrame): Capabilities { return checked(frame, "control.capabilities.result", decodeCapabilities); }
   jsonRequest(): LegacyControlRequest { return { op: "capabilities" }; }
   decodeJson(reply: JsonReply): Capabilities { return reply.checked(value => jsonCapabilities(value.get("capabilities"))); }
+}
+
+/** Fenced by construction; capability grants are authenticated outside this byte-stream client. */
+export class CaptureBranchScoped implements CompatibleControlRequest<BranchCaptureScopedResult> {
+  readonly minGeneration = 4;
+  readonly value: BranchCaptureScoped;
+  readonly #digest: Uint8Array;
+  constructor(value: BranchCaptureScoped, grantDigest: Uint8Array) {
+    if (grantDigest.length !== 32) throw new WireError("invalid_record");
+    this.#digest = grantDigest.slice();
+    this.value = {
+      request_id: text(value.request_id), runtime_boot_id: text(value.runtime_boot_id),
+      expected_revision: checkedUint(value.expected_revision, 64), operation_id: text(value.operation_id),
+      grant_id: text(value.grant_id), branch_id: text(value.branch_id),
+      ...(value.guest_flush === undefined ? {} : { guest_flush: guestFlush(value.guest_flush) }),
+      record_integrity: bool(value.record_integrity),
+    };
+  }
+  message(): EncodedMessage { return encodedMessage("control.branch.capture-scoped", encodeRecord(compact(this.value))); }
+  decode(frame: InboundFrame): BranchCaptureScopedResult {
+    const result = checked(frame, "control.branch.capture-scoped.result", decodeBranchCaptureScopedResult, 4);
+    if (result.request_id !== this.value.request_id || result.operation_id !== this.value.operation_id
+      || result.grant_id !== this.value.grant_id || result.branch_id !== this.value.branch_id
+      || result.runtime.runtime_boot_id !== this.value.runtime_boot_id
+      || result.grant_digest.some((byte, index) => byte !== this.#digest[index])) {
+      throw new ControlClientError("invalid_response", frame);
+    }
+    return result;
+  }
+  jsonRequest(): LegacyControlRequest { throw new ControlClientError("unsupported_mode"); }
+  decodeJson(): BranchCaptureScopedResult { throw new ControlClientError("unsupported_mode"); }
 }
 export class GetRuntimeCapabilities implements CompatibleControlRequest<RuntimeCapabilities> {
   readonly minGeneration = 2;

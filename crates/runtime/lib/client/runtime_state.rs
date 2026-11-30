@@ -153,29 +153,42 @@ pub enum RuntimeJournalError {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+fn read_state_bytes(
+    file: &mut File,
+    maximum: usize,
+) -> Result<(Vec<u8>, bool), RuntimeJournalError> {
+    if let Some(committed) = super::bounded_state::read_committed(file, maximum)? {
+        return Ok(committed);
+    }
+    // Preserve the existing journal bytes written by non-Linux and earlier
+    // private runtimes. A recognized but malformed mapped container never gets
+    // retried as this legacy format.
+    let length = file.metadata()?.len();
+    if length > maximum as u64 {
+        return Err(RuntimeJournalError::TooLarge);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(maximum as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > maximum {
+        return Err(RuntimeJournalError::TooLarge);
+    }
+    Ok((bytes, false))
+}
+
 /// Validate the complete record chain while tolerating only a final incomplete crash tail.
 pub fn scan_runtime_journal(
     file: &mut File,
     expected_lineage_id: [u8; 16],
     expected_runtime_boot_id: &str,
 ) -> Result<RuntimeJournalScan, RuntimeJournalError> {
-    let length = file.metadata()?.len();
-    if length > MAX_JOURNAL_BYTES {
-        return Err(RuntimeJournalError::TooLarge);
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::with_capacity(length as usize);
-    // Bound the read itself: a runtime can still append after the metadata check.
-    file.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
-        return Err(RuntimeJournalError::TooLarge);
-    }
+    let (bytes, mut discarded_incomplete_tail) =
+        read_state_bytes(file, MAX_JOURNAL_BYTES as usize)?;
 
     let mut offset = 0_usize;
     let mut next_sequence = 1_u64;
     let mut previous_digest = [0_u8; 32];
     let mut records = Vec::new();
-    let mut discarded_incomplete_tail = false;
     while offset < bytes.len() {
         if bytes.len() - offset < JOURNAL_HEADER_BYTES {
             discarded_incomplete_tail = true;
@@ -341,23 +354,33 @@ fn read_projection_slot(
     expected_runtime_boot_id: &str,
     last_journal_sequence: u64,
 ) -> Result<Option<(u64, RuntimeProjection)>, RuntimeJournalError> {
-    let length = file.metadata()?.len();
-    if length == 0 {
+    let (bytes, incomplete) = read_state_bytes(file, PROJECTION_HEADER_BYTES + MAX_PAYLOAD_BYTES)
+        .map_err(|error| {
+        // Projections are replaceable hints, unlike the journal authority.
+        // Preserve fallback to the other slot when one bounded container
+        // is malformed/torn; real storage I/O errors still propagate.
+        match error {
+            RuntimeJournalError::TooLarge => {
+                RuntimeJournalError::Corrupt("projection exceeds size limit")
+            }
+            RuntimeJournalError::Io(ref io)
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                RuntimeJournalError::Corrupt("invalid bounded projection")
+            }
+            other => other,
+        }
+    })?;
+    if incomplete {
+        return Err(RuntimeJournalError::Corrupt(
+            "projection publication is incomplete",
+        ));
+    }
+    if bytes.is_empty() {
         return Ok(None);
-    }
-    if length > (PROJECTION_HEADER_BYTES + MAX_PAYLOAD_BYTES) as u64 {
-        return Err(RuntimeJournalError::Corrupt(
-            "projection exceeds size limit",
-        ));
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::with_capacity(length as usize);
-    file.take((PROJECTION_HEADER_BYTES + MAX_PAYLOAD_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > PROJECTION_HEADER_BYTES + MAX_PAYLOAD_BYTES {
-        return Err(RuntimeJournalError::Corrupt(
-            "projection exceeds size limit",
-        ));
     }
     if bytes.len() < PROJECTION_HEADER_BYTES {
         return Err(RuntimeJournalError::Corrupt(

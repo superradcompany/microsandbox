@@ -6,14 +6,22 @@ import {
 import {
   DEFAULT_SUPERVISOR_REQUEST_TIMEOUT_MS, DEFAULT_SUPERVISOR_SETUP_TIMEOUT_MS,
   MAX_SUPERVISOR_HANDSHAKE_FRAME_SIZE, SUPERVISOR_HANDSHAKE_GENERATION, SUPERVISOR_MAGIC,
-  decodeSupervisorError, decodeWelcome, validateHello, type SupervisorHello, type SupervisorWelcome,
+  decodeSupervisorError, decodeWelcome, validateHello, type SupervisorHello, type SupervisorHostPolicy, type SupervisorWelcome,
 } from "./records.js";
+import { SupervisorPolicyMismatch } from "./error.js";
 
 export type SupervisorReady = { welcome: SupervisorWelcome; frame: InboundFrame };
 
 /** Configured MSBS setup followed by the common framed router. */
 export class SupervisorProtocol implements Protocol<SupervisorReady> {
-  constructor(readonly hello: SupervisorHello) { validateHello(hello); }
+  private readonly expectedPolicy?: SupervisorHostPolicy;
+  constructor(readonly hello: SupervisorHello, expectedPolicy?: SupervisorHostPolicy) {
+    validateHello(hello);
+    // Capture the expectation before setup yields: the caller may later reuse its config.
+    if (expectedPolicy !== undefined) this.expectedPolicy = new Map(
+      [...expectedPolicy].map(([key, value]) => [key, Uint8Array.from(value)] as const)
+    );
+  }
 
   async establish(transport: ByteTransport, context: EstablishContext): Promise<Established<SupervisorReady>> {
     const opening = encodeFrame({ id: 0, flags: 0, body: encodeEnvelope({
@@ -40,6 +48,15 @@ export class SupervisorProtocol implements Protocol<SupervisorReady> {
     }
     if (frame.type !== "supervisor.welcome") throw new ClientError("invalid_data");
     const welcome = decodeWelcome(frame.payload, this.hello);
+    if (this.expectedPolicy) {
+      for (const [key, expected] of this.expectedPolicy) {
+        const actual = welcome.host_policy.get(key);
+        if (!actual || expected.length !== 32 || !actual.every((v, i) => v === expected[i])) {
+          throw new SupervisorPolicyMismatch(key);
+        }
+      }
+      if (this.expectedPolicy.size !== welcome.host_policy.size) throw new SupervisorPolicyMismatch("host policy schema");
+    }
     return {
       transport, codec, ids: { start: 1, endExclusive: 0x100000000 }, ready: { welcome, frame },
       limits: {

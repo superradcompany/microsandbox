@@ -115,8 +115,8 @@ impl MemoryCache {
         }
     }
 
-    /// Attach the nonblocking runtime telemetry producer.
-    #[cfg(any(feature = "runner", test))]
+    /// Attach nonblocking telemetry from either runtime or Linux host preparation.
+    #[cfg(any(feature = "runner", target_os = "linux", test))]
     pub(crate) fn with_progress(
         mut self,
         progress: crate::startup_progress::StartupProgressCallback,
@@ -453,7 +453,7 @@ fn write_object_slices(
     Ok(())
 }
 
-fn memory_regions(
+pub(super) fn memory_regions(
     manifest: &MemoryManifest,
     page_size: u64,
 ) -> io::Result<Vec<CachedMemoryRegion>> {

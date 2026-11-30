@@ -6,6 +6,8 @@ The client writes the `MSBS` selector, negotiates generation 1 with CBOR hello/w
 
 Enable the `uds` feature for Unix socket paths or `named-pipe` for Windows pipe paths. Caller-owned transports and connectors remain available without either native transport feature.
 
+The home digest identifies the endpoint, not its configuration. Clients representing an SDK context must immediately call `bind_host_policy` with that context's expected host policy, on every connection including reconnect. A mismatch drops the connection before an operation is sent and reports the setting name, not its value. A raw client without a local SDK context operates under the server's existing policy; it cannot set the server's policy in the handshake.
+
 ```rust,no_run
 use microsandbox_supervisor_client::{GetSupervisorStatus, SupervisorClient, SupervisorClientConfig};
 

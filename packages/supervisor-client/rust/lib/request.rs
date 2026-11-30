@@ -64,7 +64,7 @@ pub struct RestartSandbox(pub Mutation<RestartSandboxIntent>);
 pub struct RemoveSandbox(pub Mutation<SandboxActionIntent>);
 /// Apply a portable sandbox modification.
 #[derive(Debug, Clone)]
-pub struct ModifySandbox(pub Mutation<ModifySandboxIntent>);
+pub struct ModifySandbox(pub MutationSubmission<ModifySandboxIntent>);
 /// Pause a resident sandbox runtime.
 #[derive(Debug, Clone)]
 pub struct PauseSandbox(pub Mutation<ResidentStateIntent>);
@@ -221,7 +221,7 @@ macro_rules! unary_mutation {
 }
 
 macro_rules! unary_submission {
-    ($request:ty, $response:ty, $request_name:literal, $response_name:literal) => {
+    ($request:ty, $response:ty, $request_name:literal, $limited_name:literal, $response_name:literal) => {
         impl Request<SupervisorProtocol> for $request {
             type Response = $response;
             type Error = SupervisorClientError;
@@ -230,7 +230,19 @@ macro_rules! unary_submission {
                 if !self.0.validate() {
                     return Err(microsandbox_protocol::wire::WireError::InvalidRecord.into());
                 }
-                prepared($request_name, &self.0)
+                let intent = &self.0.durable.mutation.intent;
+                let name = if intent.create_options.jail_limits.is_empty() {
+                    $request_name
+                } else if intent.isolation_profile
+                    == microsandbox_protocol::supervisor::HostIsolationProfile::LinuxJailV1.as_str()
+                {
+                    // Even a replay to an older supervisor must be an unknown operation, not a
+                    // successful create that happened to skip unfamiliar fields.
+                    $limited_name
+                } else {
+                    return Err(microsandbox_protocol::wire::WireError::InvalidRecord.into());
+                };
+                prepared(name, &self.0)
             }
 
             fn decode(&self, response: Message) -> SupervisorClientResult<Self::Response> {
@@ -280,6 +292,7 @@ unary_submission!(
     CreateSandbox,
     OperationAccepted,
     "sandbox.create",
+    "sandbox.create.limited",
     "operation.accepted"
 );
 unary_mutation!(
@@ -370,6 +383,7 @@ unary_submission!(
     RestoreSnapshot,
     OperationAccepted,
     "snapshot.restore",
+    "snapshot.restore.limited",
     "operation.accepted"
 );
 unary_tuple!(

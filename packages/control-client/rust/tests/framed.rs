@@ -54,6 +54,22 @@ fn memory() -> MemoryState {
     }
 }
 
+fn scoped() -> CaptureBranchScoped {
+    CaptureBranchScoped {
+        request: BranchCaptureScoped {
+            request_id: "request-1".into(),
+            runtime_boot_id: "boot_22222222222222222222222222222222".into(),
+            expected_revision: 7,
+            operation_id: "operation-1".into(),
+            grant_id: "11111111111111111111111111111111".into(),
+            branch_id: "branch_33333333333333333333333333333333".into(),
+            guest_flush: None,
+            record_integrity: false,
+        },
+        grant_digest: [9; 32],
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -175,7 +191,18 @@ async fn current_generation_is_negotiated_and_carries_generation_two_operations(
 async fn generation_three_preserves_typed_operations_inside_runtime_fences() {
     let (stream, mut server) = tokio::io::duplex(16 * 1024);
     let peer = tokio::spawn(async move {
-        welcome(&mut server, 64).await;
+        let offer = hello(&mut server).await;
+        let mut selected = ControlWelcome::negotiate(&offer, 64).unwrap();
+        selected.generation = 3;
+        codec::write_raw_frame(
+            &mut server,
+            &Envelope::new(1, "control.welcome", &selected)
+                .unwrap()
+                .frame(0, 1)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
 
         let state_request = codec::read_raw_frame(&mut server).await.unwrap();
         let state_envelope = Envelope::decode(&state_request.body).unwrap();
@@ -299,6 +326,84 @@ async fn generation_one_rejects_generation_two_operations_before_writing() {
         if error.kind == ErrorKind::UnsupportedOperation && error.delivery == Delivery::NotSent));
     client.close().await;
     peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_branch_is_rejected_before_bytes_for_every_older_generation() {
+    for generation in 1..=3 {
+        let (stream, mut server) = tokio::io::duplex(8192);
+        let peer = tokio::spawn(async move {
+            let offer = hello(&mut server).await;
+            let mut selected = ControlWelcome::negotiate(&offer, 64).unwrap();
+            selected.generation = generation;
+            codec::write_raw_frame(
+                &mut server,
+                &Envelope::new(1, "control.welcome", &selected)
+                    .unwrap()
+                    .frame(0, 1)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            let mut byte = [0];
+            assert_eq!(server.read(&mut byte).await.unwrap(), 0);
+        });
+        let client = ControlClient::connect_stream(stream).await.unwrap();
+        let error = client.request_typed(&scoped()).await.unwrap_err();
+        assert!(
+            matches!(error, ControlClientError::Client(error) if error.kind == ErrorKind::UnsupportedOperation && error.delivery == Delivery::NotSent)
+        );
+        client.close().await;
+        peer.await.unwrap();
+    }
+    assert!(scoped().compatibility_json_bytes().is_err());
+}
+
+#[test]
+fn scoped_branch_results_bind_request_operation_grant_digest_and_boot() {
+    let request = scoped();
+    let result = BranchCaptureScopedResult {
+        request_id: request.request.request_id.clone(),
+        operation_id: request.request.operation_id.clone(),
+        grant_id: request.request.grant_id.clone(),
+        branch_id: request.request.branch_id.clone(),
+        grant_digest: request.grant_digest.to_vec(),
+        runtime: RuntimeState {
+            runtime_boot_id: request.request.runtime_boot_id.clone(),
+            revision: 8,
+            lifecycle: RuntimeLifecycleState::Running,
+        },
+    };
+    assert_eq!(
+        request
+            .decode(message_at(
+                4,
+                "control.branch.capture-scoped.result",
+                &result
+            ))
+            .unwrap(),
+        result
+    );
+    for changed in 0..6 {
+        let mut value = result.clone();
+        match changed {
+            0 => value.request_id.push('x'),
+            1 => value.operation_id.push('x'),
+            2 => value.grant_id.push('x'),
+            3 => value.branch_id.push('x'),
+            4 => value.grant_digest[0] ^= 1,
+            _ => value.runtime.runtime_boot_id.push('x'),
+        }
+        assert!(
+            request
+                .decode(message_at(
+                    4,
+                    "control.branch.capture-scoped.result",
+                    &value
+                ))
+                .is_err()
+        );
+    }
 }
 
 #[tokio::test]

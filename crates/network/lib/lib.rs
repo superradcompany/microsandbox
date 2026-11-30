@@ -14,8 +14,28 @@
     clippy::manual_c_str_literals
 )]
 
+#[cfg(feature = "host-resources")]
+#[path = "engine/tls/ca.rs"]
+pub(crate) mod certificate_authority;
+#[cfg(any(
+    feature = "engine",
+    feature = "jailed-tls-responder",
+    all(test, feature = "host-resources")
+))]
+#[path = "engine/tls/certgen.rs"]
+pub(crate) mod domain_certificate;
+#[cfg(any(feature = "engine", feature = "jailed-tls-responder"))]
+mod domain_pattern;
 #[cfg(feature = "engine")]
 mod engine;
+#[cfg(feature = "host-resources")]
+#[path = "engine/dns/nameserver.rs"]
+pub(crate) mod host_nameservers;
+#[cfg(feature = "host-resources")]
+pub mod host_resources;
+#[cfg(any(feature = "engine", feature = "jailed-tls-responder"))]
+#[path = "engine/http_deny.rs"]
+pub mod http_deny;
 #[cfg(feature = "intercept-identity")]
 #[doc(hidden)]
 pub mod identity;
@@ -25,7 +45,7 @@ pub mod proxy;
 #[cfg(feature = "engine")]
 pub(crate) use engine::addr;
 #[cfg(feature = "engine")]
-pub use engine::{http_deny, icmp, netstack, network, ports, tcp, udp};
+pub use engine::{icmp, netstack, network, ports, tcp, udp};
 pub use model::{config, dns, policy, secrets, tls};
 
 //--------------------------------------------------------------------------------------------------

@@ -80,6 +80,7 @@ pub(super) async fn build_dot_client(
     addr: SocketAddr,
     sni: String,
     timeout: Duration,
+    prepared: Option<Arc<ClientConfig>>,
 ) -> Option<Client> {
     use hickory_net::tls::tls_client_connect;
     use rustls::pki_types::ServerName;
@@ -91,7 +92,7 @@ pub(super) async fn build_dot_client(
             return None;
         }
     };
-    let client_config = match dot_upstream_client_config() {
+    let client_config = match prepared.map_or_else(dot_upstream_client_config, Ok) {
         Ok(config) => config,
         Err(error) => {
             tracing::warn!(upstream = %addr, %error, "failed to configure DoT certificate verification");
@@ -126,6 +127,7 @@ pub(super) async fn build_direct_client(
     transport: Transport,
     sni: Option<&str>,
     timeout: Duration,
+    prepared: Option<Arc<ClientConfig>>,
 ) -> Option<Client> {
     match transport {
         Transport::Udp => build_udp_client(addr, timeout).await,
@@ -134,7 +136,7 @@ pub(super) async fn build_direct_client(
             let sni = sni
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| addr.ip().to_string());
-            build_dot_client(addr, sni, timeout).await
+            build_dot_client(addr, sni, timeout, prepared).await
         }
     }
 }
@@ -142,6 +144,21 @@ pub(super) async fn build_direct_client(
 //--------------------------------------------------------------------------------------------------
 // Functions: Internal
 //--------------------------------------------------------------------------------------------------
+
+/// Parse prepared trust roots once per network instance, not once per guest DNS query.
+pub(super) fn prepared_dot_config(
+    resources: &crate::host_resources::PreparedNetworkResources,
+) -> Arc<ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in &resources.native_roots {
+        let _ = roots.add(rustls::pki_types::CertificateDer::from(cert.0.clone()));
+    }
+    Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
 
 /// Build the rustls `ClientConfig` for upstream DoT connections.
 /// Uses native Windows chain validation, including automatic trusted-root retrieval.
@@ -255,14 +272,14 @@ mod tests {
         // so the negative assertion cannot pass merely because the network is unavailable.
         let accepted = tokio::time::timeout(
             timeout,
-            build_dot_client(address, "1.1.1.1".to_owned(), timeout),
+            build_dot_client(address, "1.1.1.1".to_owned(), timeout, None),
         )
         .await
         .unwrap();
         assert!(accepted.is_some(), "valid resolver certificate must verify");
         let rejected = tokio::time::timeout(
             timeout,
-            build_dot_client(address, "wrong-resolver.invalid".to_owned(), timeout),
+            build_dot_client(address, "wrong-resolver.invalid".to_owned(), timeout, None),
         )
         .await
         .unwrap();

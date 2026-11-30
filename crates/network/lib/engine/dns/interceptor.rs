@@ -100,6 +100,7 @@ impl DnsInterceptor {
         gateway: GatewayIps,
         gateway_mac: [u8; 6],
         guest_mac: [u8; 6],
+        prepared_network: Option<Arc<crate::host_resources::PreparedNetworkResources>>,
     ) -> (Self, DnsForwarderHandle) {
         // Create and bind the smoltcp UDP socket.
         let rx_meta = vec![PacketMetadata::EMPTY; DNS_SOCKET_PACKET_SLOTS];
@@ -123,7 +124,12 @@ impl DnsInterceptor {
         // Create channel.
         let (query_tx, query_rx) = mpsc::channel(CHANNEL_CAPACITY);
 
-        let normalized = Arc::new(NormalizedDnsConfig::from_config(dns_config));
+        let mut normalized = NormalizedDnsConfig::from_config(dns_config);
+        normalized.prepared_dot = prepared_network
+            .as_ref()
+            .map(|resources| super::client::prepared_dot_config(resources));
+        normalized.prepared_network = prepared_network;
+        let normalized = Arc::new(normalized);
 
         // Start the forwarder initializer, then schedule the UDP proxy
         // that waits for its shared handle and drains intercepted queries.

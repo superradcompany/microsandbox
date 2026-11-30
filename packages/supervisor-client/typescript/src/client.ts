@@ -4,12 +4,14 @@ import {
   DEFAULT_SUPERVISOR_FRAME_SIZE, DEFAULT_SUPERVISOR_MAX_IN_FLIGHT,
   DEFAULT_SUPERVISOR_MAX_WATCHES, DEFAULT_SUPERVISOR_SETUP_TIMEOUT_MS,
   MIN_SUPERVISOR_GENERATION, SUPERVISOR_GENERATION, SUPERVISOR_PROTOCOL,
-  type ClientInstanceId, type HomeDigest, type SupervisorHello,
+  type ClientInstanceId, type HomeDigest, type SupervisorHello, type SupervisorHostPolicy,
 } from "./records.js";
 
 export type SupervisorClientConfig = {
   implementationVersion: string; clientInstanceId: ClientInstanceId; canonicalHomeDigest: HomeDigest;
   resumeCatalogRevision?: bigint; maxWatches?: number;
+  /** Context-bound clients must provide their independently captured host policy. */
+  expectedHostPolicy?: SupervisorHostPolicy;
 };
 export type SupervisorClient = Client<SupervisorProtocol>;
 
@@ -27,7 +29,7 @@ function protocol(config: SupervisorClientConfig, options: ConnectOptions): Supe
     },
     ...(config.resumeCatalogRevision === undefined ? {} : { resume_catalog_revision: config.resumeCatalogRevision }),
   };
-  return new SupervisorProtocol(hello);
+  return new SupervisorProtocol(hello, config.expectedHostPolicy);
 }
 
 /** Configured browser-safe connection entry points. */

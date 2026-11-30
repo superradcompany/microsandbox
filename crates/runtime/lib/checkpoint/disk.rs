@@ -823,6 +823,98 @@ impl std::error::Error for RootDiskRolloverError {}
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Validate a jailed runtime's root journal before a host-side stopped operation follows it.
+///
+/// The caller must establish exact process/cgroup death and retain transition, lifecycle and
+/// storage ownership through the subsequent operation. The runtime may forge this whole journal:
+/// paths are data, not authority. Direct-mode readers deliberately retain their existing contract.
+#[cfg(target_os = "linux")]
+pub fn validate_jailed_root_scope(runtime_dir: &Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::fs::OpenOptions;
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Component;
+
+    let root = super::layout::host_root(runtime_dir)?;
+    let state_path = root.join(ROOT_DISK_STATE_FILE);
+    let Some(bytes) = super::layout::read_optional(&state_path)? else {
+        return Ok(());
+    };
+    let state: RootDiskState = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse jailed root-disk state: {error}"))?;
+    state.validate()?;
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
+        .map_err(|error| error.to_string())?;
+    // A runtime can create aliases after launch. Recount the complete execution tree after
+    // exact cgroup death; prelaunch admission alone cannot authorize later host maintenance.
+    // Contained links (for example a rollover's old name) retain their existing semantics.
+    microsandbox_utils::inode_links::validate(directory.as_fd())
+        .map_err(|error| format!("jailed backing scope: {error}"))?;
+    for layer in &state.layers {
+        let relative = layer
+            .path
+            .strip_prefix(root)
+            .map_err(|_| "jailed root journal selects a path outside its execution storage")?;
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return Err("jailed root journal has a non-canonical layer path".into());
+        }
+        // openat2 anchors every component beneath the retained directory. In particular, an
+        // intermediate symlink cannot turn a lexically local layer into sibling/catalog access.
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        let how = OpenHow {
+            flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: 0x08 | 0x04 | 0x02, // BENEATH | NO_SYMLINKS | NO_MAGICLINKS
+        };
+        let name = CString::new(relative.as_os_str().as_encoded_bytes())
+            .map_err(|_| "invalid jailed layer path")?;
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                &how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "jailed layer scope: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let file = unsafe { File::from_raw_fd(fd as i32) };
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        if !metadata.is_file() {
+            return Err("jailed root layer is not a regular file".into());
+        }
+    }
+    // This identity survives compaction even when its original inode no longer exists. It
+    // cannot grant a new path outside this execution tree when a later launch compares it.
+    if let Some(base) = &state.launch_base
+        && (base.strip_prefix(root).is_err()
+            || base
+                .components()
+                .any(|component| matches!(component, Component::ParentDir)))
+    {
+        return Err("jailed root launch identity escapes execution storage".into());
+    }
+    Ok(())
+}
+
 /// Seed a new child's journal from disk admission already completed in this runtime process.
 /// The existing journal remains authoritative. Transformed or copied files start without a
 /// cached root rather than inheriting an identity belonging to their source representation.
@@ -864,18 +956,12 @@ pub(crate) fn recover_runtime_owned_root(
         return Ok(());
     }
     let state = read_state(&state_path)?;
-    if configured_layout(vm) != Some(state.layout) {
-        return Err("root-disk journal does not match the configured root layout".into());
-    }
     let configured = configured_layers(vm, state.layout)?;
-    let configured_base = configured.first().map(|layer| &layer.path);
-    let journal_base = state
-        .launch_base
-        .as_ref()
-        .or_else(|| state.layers.first().map(|layer| &layer.path));
-    if configured_base != journal_base {
-        return Err("root-disk journal does not match the configured base layer".into());
-    }
+    validate_root_binding(
+        &state,
+        configured_layout(vm),
+        configured.first().map(|layer| &layer.path),
+    )?;
     match state.layout {
         RootDiskLayout::ManagedUpper => {
             vm.rootfs_upper = None;
@@ -888,6 +974,50 @@ pub(crate) fn recover_runtime_owned_root(
         }
     }
     Ok(())
+}
+
+/// Resolve the same authoritative root chain used by runtime restart, without changing files.
+/// The caller must retain stopped lifecycle ownership. Host resource admission must use the
+/// journal's current writable head, not the nominal raw base retained in saved configuration.
+pub fn resolve_runtime_owned_root_layers(
+    runtime_dir: &Path,
+    root: &crate::launch::RootfsConfig,
+) -> Result<Option<Vec<RuntimeOwnedRootLayer>>, String> {
+    let state_path = super::layout::host_root(runtime_dir)?.join(ROOT_DISK_STATE_FILE);
+    if !state_path.exists() {
+        return Ok(None);
+    }
+    let state = read_state(&state_path)?;
+    let (layout, base) = if root.disk_format.as_deref() == Some("vmdk") {
+        (
+            Some(RootDiskLayout::ManagedUpper),
+            root.upper_layers
+                .first()
+                .map(|layer| &layer.path)
+                .or(root.upper.as_ref()),
+        )
+    } else if root.disk_runtime_owned {
+        (
+            Some(RootDiskLayout::FlatRoot),
+            root.disk_layers
+                .first()
+                .map(|layer| &layer.path)
+                .or(root.disk.as_ref()),
+        )
+    } else {
+        (None, None)
+    };
+    validate_root_binding(&state, layout, base)?;
+    Ok(Some(
+        state
+            .layers
+            .into_iter()
+            .map(|layer| RuntimeOwnedRootLayer {
+                path: layer.path,
+                format: layer.format.as_str().into(),
+            })
+            .collect(),
+    ))
 }
 
 /// Read the authoritative root-disk chain after the caller has proven the sandbox stopped.
@@ -1073,6 +1203,24 @@ pub fn compact_stopped_root(
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
+
+fn validate_root_binding(
+    state: &RootDiskState,
+    configured_layout: Option<RootDiskLayout>,
+    configured_base: Option<&PathBuf>,
+) -> Result<(), String> {
+    if configured_layout != Some(state.layout) {
+        return Err("root-disk journal does not match the configured root layout".into());
+    }
+    let journal_base = state
+        .launch_base
+        .as_ref()
+        .or_else(|| state.layers.first().map(|layer| &layer.path));
+    if configured_base != journal_base {
+        return Err("root-disk journal does not match the configured base layer".into());
+    }
+    Ok(())
+}
 
 #[cfg(feature = "runner")]
 fn configured_layout(vm: &VmConfig) -> Option<RootDiskLayout> {
@@ -2576,6 +2724,70 @@ mod tests {
             std::fs::read(canary).unwrap(),
             b"host-only authority canary"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn jailed_root_scope_rejects_escape_aliases_and_nonregular_objects() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let sandbox = directory.path().join("jailed");
+        let runtime = sandbox.join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let own = sandbox.join("upper.ext4");
+        let sibling = directory.path().join("sibling.ext4");
+        std::fs::write(&own, b"own immutable test content").unwrap();
+        std::fs::write(&sibling, b"sibling canary").unwrap();
+        let write = |path: PathBuf| {
+            write_state(
+                &sandbox.join(ROOT_DISK_STATE_FILE),
+                &RootDiskState {
+                    schema: ROOT_DISK_STATE_SCHEMA.into(),
+                    volume_id: new_id("vol"),
+                    device_id: MANAGED_ROOT_DEVICE_ID.into(),
+                    layout: RootDiskLayout::ManagedUpper,
+                    published_generation: 0,
+                    launch_base: None,
+                    growth_target: None,
+                    layers: vec![RootDiskLayer {
+                        layer_id: new_id("layer"),
+                        path,
+                        format: RootDiskFormat::Raw,
+                        integrity_root: None,
+                    }],
+                },
+            )
+            .unwrap();
+        };
+        write(own.clone());
+        validate_jailed_root_scope(&runtime).unwrap();
+        for path in [
+            sibling.clone(),
+            sandbox.join("../sibling.ext4"),
+            runtime.clone(),
+        ] {
+            write(path);
+            assert!(validate_jailed_root_scope(&runtime).is_err());
+        }
+        let linked = sandbox.join("link.ext4");
+        symlink(&sibling, &linked).unwrap();
+        write(linked);
+        assert!(validate_jailed_root_scope(&runtime).is_err());
+        let alias = sandbox.join("alias");
+        symlink(directory.path(), &alias).unwrap();
+        write(alias.join("sibling.ext4"));
+        assert!(validate_jailed_root_scope(&runtime).is_err());
+        let shared = sandbox.join("shared.ext4");
+        std::fs::hard_link(&sibling, &shared).unwrap();
+        write(shared);
+        assert!(
+            validate_jailed_root_scope(&runtime)
+                .unwrap_err()
+                .contains("shared inode")
+        );
+        assert_eq!(std::fs::read(sibling).unwrap(), b"sibling canary");
+        assert_eq!(std::fs::read(own).unwrap(), b"own immutable test content");
     }
 
     #[test]

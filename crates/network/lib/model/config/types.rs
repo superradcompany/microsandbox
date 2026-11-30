@@ -272,6 +272,20 @@ impl TcpAcceptQueueSize {
 }
 
 impl MultiTenantConfig {
+    /// Host-owned DNS endpoints. Never consult tenant configuration or the OS resolver.
+    pub fn operator_nameservers(&self) -> Option<Vec<std::net::SocketAddr>> {
+        const PUBLIC: [IpAddr; 2] = [
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
+        ];
+        let ips = self.nameservers.as_deref().unwrap_or(&PUBLIC);
+        (!ips.is_empty()).then(|| {
+            ips.iter()
+                .map(|ip| std::net::SocketAddr::new(*ip, 53))
+                .collect()
+        })
+    }
+
     /// Whether every operator setting uses its built-in default.
     pub fn is_default(&self) -> bool {
         self == &Self::default()

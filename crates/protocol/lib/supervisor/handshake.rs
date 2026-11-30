@@ -96,6 +96,8 @@ pub struct SupervisorWelcome {
     pub supervisor_instance_id: SupervisorInstanceId,
     /// Digest of the canonical home owned by this endpoint.
     pub canonical_home_digest: HomeDigest,
+    /// Authority captured at server startup, never supplied or overridden by a mutation.
+    pub host_policy: super::SupervisorHostPolicy,
     /// Effective connection and watch ceilings.
     pub effective_limits: SupervisorLimits,
     /// Latest committed catalog revision.
@@ -156,6 +158,23 @@ pub fn select_supervisor_generation(
 }
 
 impl SupervisorWelcome {
+    /// Validate the context before handing the connection to any operation. Report only a
+    /// locally known setting name, never a peer-supplied string or a setting's value.
+    pub fn check_host_policy<'a>(
+        &self,
+        expected: &'a super::SupervisorHostPolicy,
+    ) -> Result<(), &'a str> {
+        for (key, value) in expected {
+            if self.host_policy.get(key) != Some(value) {
+                return Err(key);
+            }
+        }
+        if self.host_policy.len() != expected.len() {
+            return Err("host policy schema");
+        }
+        Ok(())
+    }
+
     /// Verify server selection against the exact client offer.
     pub fn validate_for(&self, hello: &SupervisorHello) -> Result<(), InvalidSupervisorHandshake> {
         hello.validate()?;

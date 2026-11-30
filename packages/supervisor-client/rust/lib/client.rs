@@ -76,6 +76,25 @@ impl SupervisorClientConfig {
 }
 
 impl SupervisorClient {
+    /// Consume a newly connected client. On mismatch there is no request-capable handle
+    /// to accidentally use or retry against the wrong supervisor.
+    pub fn bind_host_policy(
+        self,
+        expected: &microsandbox_protocol::supervisor::SupervisorHostPolicy,
+    ) -> Result<Self, &str> {
+        self.ready().welcome.check_host_policy(expected)?;
+        Ok(self)
+    }
+
+    /// Probe a home supervisor for discovery/start policy. Absence is reported immediately;
+    /// an occupied Windows pipe still waits within the normal setup deadline.
+    pub async fn discover(
+        path: impl AsRef<Path>,
+        config: SupervisorClientConfig,
+    ) -> ClientResult<Self> {
+        Self::connect_connector(&LocalConnector::for_discovery(path), config).await
+    }
+
     /// Connect a Unix socket or Windows named pipe using default transport options.
     pub async fn connect(
         path: impl AsRef<Path>,

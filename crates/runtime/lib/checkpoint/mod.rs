@@ -2,7 +2,10 @@
 
 #[cfg(feature = "runner")]
 mod additional_disk;
+#[cfg(target_os = "linux")]
+mod branch_adoption;
 mod cache_storage;
+mod cache_warmer;
 #[cfg(feature = "runner")]
 mod capture_pipeline;
 mod compaction;
@@ -27,8 +30,14 @@ pub mod migration;
 mod network;
 mod object_pipeline;
 mod owned_disk;
+#[cfg(target_os = "linux")]
+mod prepared_branch_memory;
+#[cfg(target_os = "linux")]
+mod prepared_memory;
 #[cfg(feature = "runner")]
 mod restore;
+#[cfg(target_os = "linux")]
+mod supervised_memory_budget;
 #[cfg(feature = "net")]
 #[doc(hidden)]
 pub mod tls_identity;
@@ -43,10 +52,16 @@ mod tls_storage;
 #[doc(hidden)]
 pub use tls_storage::remove_sandbox_identity;
 
+#[cfg(target_os = "linux")]
+pub use branch_adoption::{
+    BranchAdoptionLimits, adopt_legacy_branch_memory, adopt_prepared_branch,
+    adopt_prepared_branch_memory,
+};
 pub use cache_storage::{
     MemoryCacheEntry, MemoryCacheKind, MemoryCacheReport, MemoryCacheState, MemoryPruneOptions,
     MemoryPruneSession, inspect_memory_cache, prune_memory_cache,
 };
+pub use cache_warmer::{MemoryCacheWarmResult, MemoryCacheWarmer};
 pub use compaction::compact_stopped_disks;
 #[cfg(feature = "runner")]
 pub(crate) use coordinator::{
@@ -54,9 +69,12 @@ pub(crate) use coordinator::{
 };
 #[cfg(feature = "runner")]
 pub(crate) use disk::recover_runtime_owned_root;
+#[cfg(target_os = "linux")]
+pub use disk::validate_jailed_root_scope;
 pub use disk::{
     DiskCompactionResult, RuntimeOwnedRootChain, RuntimeOwnedRootLayer, compact_stopped_root,
     grow_stopped_root, load_runtime_owned_root_chain, recover_stopped_root_growth,
+    resolve_runtime_owned_root_layers,
 };
 pub use execution::captured_nested_virt;
 pub use external_mounts::ExternalMountAuthorization;
@@ -65,10 +83,21 @@ pub use local_memory::{LocalMemory, LocalMemoryPin, LocalMemoryReservation};
 pub use memory_cache::{CachedMemory, CachedMemoryRegion, MemoryCache};
 pub use network::captured_gateway_mac;
 pub use owned_disk::{
-    capture_stopped_owned_disk, load_runtime_owned_disk_chain, seed_runtime_owned_disk_chain,
+    capture_stopped_owned_disk, load_runtime_owned_disk_chain, resolve_runtime_owned_disk_layers,
+    seed_runtime_owned_disk_chain,
 };
+#[cfg(target_os = "linux")]
+pub use prepared_branch_memory::{
+    PreparedBranchMemory, PreparedBranchMemoryDescriptor, PreparedBranchMemoryKind,
+};
+#[cfg(target_os = "linux")]
+pub use prepared_memory::{PreparedMemoryDescriptor, PreparedRestoreMemory};
 #[cfg(feature = "runner")]
 pub(crate) use restore::{ExternalMountReport, PreparedCheckpointRestore, RestoredAgentState};
+#[cfg(target_os = "linux")]
+pub use supervised_memory_budget::{
+    HostMemoryReservation, MemoryReservationHolder, MemoryReservationIdentity,
+};
 
 //--------------------------------------------------------------------------------------------------
 // Functions

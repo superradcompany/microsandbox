@@ -858,7 +858,17 @@ fn is_legacy_agent_socket(path: &Path) -> bool {
 fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // A failed create can leave a non-directory at the fallback socket's
+        // parent. No endpoint can exist below it. Leave the obstruction itself to
+        // the creation owner; do not swallow a permission error or a symlink loop.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(())
+        }
         Err(error) => Err(error),
     }
 }
@@ -1115,6 +1125,15 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    fn short_test_root() -> PathBuf {
+        // Keep the established short macOS socket paths by default, while allowing
+        // isolated Linux test runners to avoid a quota-limited /tmp filesystem.
+        std::env::var_os("MSB_TEST_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+    }
+
     // Keep a task runnable so Tokio does not advance the paused clock while
     // real filesystem work runs on the blocking pool. Only deadline tests advance time.
     #[cfg(unix)]
@@ -1159,7 +1178,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
             return;
         }
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let home = tempfile::tempdir_in(short_test_root()).unwrap();
         let run_dir = home.path().join("run");
         let sandbox_dir = home.path().join("sandbox");
         let paths = RuntimeSocketPaths::new(&run_dir, "worker");
@@ -1221,7 +1240,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn endpoint_probe_skips_overlong_paths_and_checks_reachable_fallback() {
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let home = tempfile::tempdir_in(short_test_root()).unwrap();
         let run_dir = home.path().join("x".repeat(128));
         let paths = SandboxSocketPaths::new(&run_dir, home.path(), "worker");
         std::fs::create_dir_all(&paths.runtime.canonical_dir).unwrap();
@@ -1238,7 +1257,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn endpoint_probe_checks_missing_paths_with_a_busy_blocking_pool() {
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let home = tempfile::tempdir_in(short_test_root()).unwrap();
         let paths = SandboxSocketPaths::new(home.path(), home.path(), "worker");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1423,7 +1442,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
             return;
         }
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let home = tempfile::tempdir_in(short_test_root()).unwrap();
         let paths = SandboxSocketPaths::new(home.path(), home.path(), "worker");
         let path = &paths.runtime.legacy_agent;
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1588,7 +1607,7 @@ mod tests {
 
         let temp = tempfile::Builder::new()
             .prefix("msb-lifecycle")
-            .tempdir_in("/tmp")
+            .tempdir_in(short_test_root())
             .unwrap();
         let run_dir = temp.path().join("run");
         let launcher = acquire_lifecycle_guard(&run_dir, "worker").unwrap();
@@ -1650,7 +1669,7 @@ mod tests {
     fn compatibility_links_reach_canonical_unix_sockets() {
         let temp = tempfile::Builder::new()
             .prefix("msb-ipc")
-            .tempdir_in("/tmp")
+            .tempdir_in(short_test_root())
             .unwrap();
         let run_dir = temp.path().join("run");
         let paths = RuntimeSocketPaths::new(&run_dir, "compat");
@@ -1682,7 +1701,7 @@ mod tests {
     fn compatibility_publication_never_replaces_a_live_legacy_socket() {
         let temp = tempfile::Builder::new()
             .prefix("msb-ipc")
-            .tempdir_in("/tmp")
+            .tempdir_in(short_test_root())
             .unwrap();
         let run_dir = temp.path().join("run");
         let paths = RuntimeSocketPaths::new(&run_dir, "collision");
@@ -1708,7 +1727,7 @@ mod tests {
     fn new_runtime_accepts_legacy_paths_supplied_by_an_old_launcher() {
         let temp = tempfile::Builder::new()
             .prefix("msb-ipc")
-            .tempdir_in("/tmp")
+            .tempdir_in(short_test_root())
             .unwrap();
         let run_dir = temp.path().join("run");
         let paths = RuntimeSocketPaths::new(&run_dir, "old-launcher");
@@ -1744,7 +1763,7 @@ mod tests {
     fn sandbox_cleanup_removes_canonical_and_compatibility_artifacts() {
         let temp = tempfile::Builder::new()
             .prefix("msb-ipc")
-            .tempdir_in("/tmp")
+            .tempdir_in(short_test_root())
             .unwrap();
         let run_dir = temp.path().join("run");
         let paths = RuntimeSocketPaths::new(&run_dir, "cleanup");
@@ -1768,12 +1787,26 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn failed_child_cleanup_skips_unreachable_fallback_endpoints() {
+        let temp = tempfile::tempdir().unwrap();
+        let child = temp.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let runtime = child.join("runtime");
+        std::fs::write(&runtime, b"not an endpoint").unwrap();
+        let paths = SandboxSocketPaths::new(&temp.path().join("run"), &child, "child");
+
+        paths.remove_artifacts().unwrap();
+        assert_eq!(std::fs::read(&runtime).unwrap(), b"not an endpoint");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn sandbox_cleanup_does_not_follow_a_canonical_directory_symlink() {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::Builder::new()
             .prefix("msb-ipc")
-            .tempdir_in("/tmp")
+            .tempdir_in(short_test_root())
             .unwrap();
         let run_dir = temp.path().join("run");
         let paths = RuntimeSocketPaths::new(&run_dir, "symlink");
@@ -1796,7 +1829,7 @@ mod tests {
 
         let temp = tempfile::Builder::new()
             .prefix("msb-ipc")
-            .tempdir_in("/tmp")
+            .tempdir_in(short_test_root())
             .unwrap();
         let run_dir = temp.path().join("run");
         let paths = RuntimeSocketPaths::new(&run_dir, "parent-symlinks");

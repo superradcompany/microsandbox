@@ -12,7 +12,7 @@ use crate::codec::MAX_FRAME_SIZE;
 /// Oldest framed host-control generation retained for released 0.7.x peers.
 pub const MIN_CONTROL_GENERATION: u8 = 1;
 /// Current framed host-control generation.
-pub const CONTROL_GENERATION: u8 = 3;
+pub const CONTROL_GENERATION: u8 = 4;
 /// Stable generation of hello, welcome, and setup errors.
 pub const CONTROL_HANDSHAKE_GENERATION: u8 = 1;
 /// Stable protocol discriminator; it does not authenticate a peer.

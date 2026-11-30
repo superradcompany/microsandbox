@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -81,21 +83,24 @@ fn spawn_bound_listener(
     handler: Arc<dyn super::handler::Handler>,
     stop: CancellationToken,
 ) -> io::Result<std::thread::JoinHandle<()>> {
+    // linux-jail-v1 accepts only inspected Linux descriptors. Darwin does not support this
+    // SO_ACCEPTCONN query on Unix sockets; keep its existing direct listener path unchanged.
+    #[cfg(target_os = "linux")]
+    crate::runtime_capability::validate_unix_stream_listener(listener.as_fd())?;
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    // Register before returning success. Deferring this fallible step into the worker would
+    // acknowledge a usable control capability even when reactor registration failed.
+    let listener = {
+        let _entered = runtime.enter();
+        tokio::net::UnixListener::from_std(listener)?
+    };
     std::thread::Builder::new()
         .name("msb-control".into())
         .spawn(move || {
             runtime.block_on(async move {
-                let listener = match tokio::net::UnixListener::from_std(listener) {
-                    Ok(listener) => listener,
-                    Err(error) => {
-                        tracing::warn!("control: listener initialization failed: {error}");
-                        return;
-                    }
-                };
                 let dispatcher = Dispatcher::new(handler);
                 let worker = tokio::spawn(Arc::clone(&dispatcher).run());
                 tokio::select! {
@@ -503,6 +508,8 @@ fn expired() -> io::Error {
 #[cfg(all(test, unix))]
 mod prebound_tests {
     use std::io::{Read, Write};
+    #[cfg(target_os = "linux")]
+    use std::os::fd::{FromRawFd, IntoRawFd};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::time::Duration;
 
@@ -518,6 +525,23 @@ mod prebound_tests {
 
         fn handle_json(&self, _: serde_json::Value) -> Vec<u8> {
             b"{\"ok\":true}\n".to_vec()
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn prebound_control_rejects_wrong_objects_before_spawning_a_server() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let file = tempfile::tempfile().unwrap();
+        for fd in [stream.into_raw_fd(), tcp.into_raw_fd(), file.into_raw_fd()] {
+            // SAFETY: each descriptor is freshly transferred once. The deliberately wrong
+            // type models a substituted inherited descriptor; validation must reject it.
+            let listener = unsafe { UnixListener::from_raw_fd(fd) };
+            assert!(
+                spawn_bound_listener(listener, Arc::new(ProbeHandler), CancellationToken::new(),)
+                    .is_err()
+            );
         }
     }
 

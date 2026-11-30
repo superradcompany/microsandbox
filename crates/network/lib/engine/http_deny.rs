@@ -30,6 +30,28 @@ pub(crate) const SECRET_HTTP_DENY_MESSAGE: &str = "Request blocked by secret pol
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Render the operator-configured denial identically for direct and jailed endpoints.
+pub(crate) fn network_response(
+    config: Option<&microsandbox_types::HttpConfig>,
+    host: &str,
+) -> Vec<u8> {
+    if let Some(config) = config
+        && config.deny_response_format == microsandbox_types::HttpDenyResponseFormat::Json
+    {
+        return json_http_forbidden_response(
+            config
+                .network_deny_message
+                .as_deref()
+                .unwrap_or(NETWORK_JSON_DENY_MESSAGE),
+            host,
+        );
+    }
+    let template = config
+        .and_then(|http| http.deny_message.as_deref())
+        .unwrap_or(DEFAULT_HTTP_DENY_MESSAGE);
+    http_forbidden_response(&render_http_deny_message(template, host))
+}
+
 /// Classify a denied first flight as HTTP/1.x, another protocol, or incomplete.
 /// A method prefix alone is not enough to choose a response protocol.
 pub(crate) fn classify_http_request(buf: &[u8]) -> Option<bool> {

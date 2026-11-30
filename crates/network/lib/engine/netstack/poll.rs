@@ -249,6 +249,7 @@ pub fn smoltcp_poll_loop(
     tokio_handle: tokio::runtime::Handle,
     secrets: SecretsHandle,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
+    prepared_network: Option<Arc<crate::host_resources::PreparedNetworkResources>>,
 ) {
     let mut device = SmoltcpDevice::new(shared.clone(), config.mtu);
     let mut iface = create_interface(&mut device, &config);
@@ -286,6 +287,7 @@ pub fn smoltcp_poll_loop(
         config.gateway,
         config.gateway_mac,
         config.guest_mac,
+        prepared_network,
     );
     let mut port_publisher = PortPublisher::new(
         published_ports,
@@ -1653,6 +1655,7 @@ mod tests {
                 handle,
                 SecretsHandle::new(Default::default()),
                 None,
+                None,
             );
         });
         for frame in [
@@ -2628,6 +2631,7 @@ mod tests {
                 handle,
                 SecretsHandle::new(Default::default()),
                 None,
+                None,
             );
         });
         let send = |guest_port, control, seq, ack, payload: &[u8]| {
@@ -2775,6 +2779,7 @@ mod tests {
                 None,
                 handle,
                 SecretsHandle::new(Default::default()),
+                None,
                 None,
             );
         });

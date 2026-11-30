@@ -12,6 +12,7 @@ import {
 } from "./records.js";
 import { GetRuntimeCapabilities } from "./request.js";
 import { ControlProtocol } from "./protocol.js";
+import { GetRuntimeCapabilities } from "./request.js";
 
 export type ControlReply = { kind: "cbor"; frame: InboundFrame } | { kind: "json"; reply: JsonReply };
 type Session = {
@@ -35,7 +36,9 @@ export class ControlConnection {
     let framed: ControlClient | undefined;
     let transport: ByteTransport | undefined;
     try {
-      const { mode, capabilities } = await json.discover(attempt);
+      const discovery = await json.discover(attempt);
+      const mode = discovery.mode;
+      let capabilities = discovery.capabilities;
       if (mode === "cbor") {
         // Discovery finishes and closes its JSON stream. Positive advertisement
         // requires a fresh framed handshake; failures must never downgrade.
@@ -46,6 +49,14 @@ export class ControlConnection {
         attempt.check();
         framed = await Client.fromEstablished(protocol, established);
         transport = undefined; // The generic reader/writer now own the stream.
+        // New framed-only facilities must be observed on the negotiated peer. Keep older
+        // generations' discovery exchange unchanged and retain the original setup deadline.
+        if (framed.ready.welcome.generation >= 4) {
+          const client = framed;
+          capabilities = await attempt.run(() => client.requestTyped(new GetRuntimeCapabilities(), {
+            signal: attempt.signal, requestTimeoutMs: attempt.remaining(),
+          }));
+        }
       }
       attempt.check();
       const generationOne = {

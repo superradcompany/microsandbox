@@ -1,4 +1,4 @@
-//! Portable CPU placement planning.
+//! Portable host-side CPU placement planning.
 
 use std::collections::{BTreeMap, HashSet};
 

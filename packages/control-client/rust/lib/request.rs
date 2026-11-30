@@ -2,10 +2,11 @@
 
 use microsandbox_protocol::{
     control::{
-        BranchCreate, BranchResult, Capabilities, CheckpointCreate, CheckpointResult, ControlError,
-        CpuState, CpuTarget, DiskCheckpointCreate, DiskCheckpointState, DiskCompact, Empty,
-        MemoryState, MemoryTarget, Pause, PauseState, RootDiskGrow, RootDiskState,
-        RuntimeCapabilities, RuntimeState, SecretChange, SecretsResult,
+        BranchCaptureScoped, BranchCaptureScopedResult, BranchCreate, BranchResult, Capabilities,
+        CheckpointCreate, CheckpointResult, ControlError, CpuState, CpuTarget,
+        DiskCheckpointCreate, DiskCheckpointState, DiskCompact, Empty, MemoryState, MemoryTarget,
+        Pause, PauseState, RootDiskGrow, RootDiskState, RuntimeCapabilities, RuntimeState,
+        SecretChange, SecretsResult,
     },
     wire,
 };
@@ -61,6 +62,14 @@ pub struct CreateDiskCheckpoint(pub DiskCheckpointCreate);
 /// Create one direct local branch without descriptor transfer.
 #[derive(Debug, Clone)]
 pub struct CreateBranch(pub BranchCreate);
+/// Generation-four fenced-only branch capture. No legacy JSON conversion is available.
+#[derive(Debug, Clone)]
+pub struct CaptureBranchScoped {
+    /// Exact typed request authenticated by the host's operation grant.
+    pub request: BranchCaptureScoped,
+    /// Expected authenticated grant digest, checked again on replayed responses.
+    pub grant_digest: [u8; 32],
+}
 /// Pause the runtime, optionally requiring guest writeback.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PauseRuntime(pub Pause);
@@ -183,6 +192,42 @@ impl Request<ControlProtocol> for ManageResize {
 impl CompatibleControlRequest for ManageResize {
     fn min_generation(&self) -> u8 {
         2
+    }
+    fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
+        Err(ControlClientError::UnsupportedMode)
+    }
+    fn decode_compatibility_json(&self, _reply: JsonReply) -> ControlClientResult<Self::Response> {
+        Err(ControlClientError::UnsupportedMode)
+    }
+}
+
+impl Request<ControlProtocol> for CaptureBranchScoped {
+    type Response = BranchCaptureScopedResult;
+    type Error = ControlClientError;
+
+    fn message(&self) -> ControlClientResult<EncodedMessage> {
+        prepared("control.branch.capture-scoped", &self.request)
+    }
+
+    fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
+        let result: BranchCaptureScopedResult =
+            checked(response, 4, "control.branch.capture-scoped.result")?;
+        if result.request_id != self.request.request_id
+            || result.operation_id != self.request.operation_id
+            || result.grant_id != self.request.grant_id
+            || result.branch_id != self.request.branch_id
+            || result.runtime.runtime_boot_id != self.request.runtime_boot_id
+            || result.grant_digest != self.grant_digest
+        {
+            return Err(ControlClientError::InvalidFencedResponse);
+        }
+        Ok(result)
+    }
+}
+
+impl CompatibleControlRequest for CaptureBranchScoped {
+    fn min_generation(&self) -> u8 {
+        4
     }
     fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
         Err(ControlClientError::UnsupportedMode)

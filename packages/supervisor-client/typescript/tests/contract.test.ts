@@ -5,7 +5,7 @@ import {
   readRecord, readUint, required, type ByteTransport,
 } from "@microsandbox/protocol-client";
 import {
-  CreateSandbox, ProvideInputs, SupervisorClient, SupervisorClientError, decodeCatalogEvent, decodeOperationAccepted, decodeRevisionCompactedDetails, decodeWelcome,
+  CreateSandbox, ModifySandbox, RestoreSnapshot, ProvideInputs, SupervisorClient, SupervisorClientError, decodeCatalogEvent, decodeOperationAccepted, decodeRevisionCompactedDetails, decodeWelcome,
   type SupervisorClientConfig, type SupervisorHello,
 } from "../src/index.js";
 
@@ -103,6 +103,42 @@ describe("generation-one Rust and TypeScript wire agreement", () => {
     expect(Buffer.from(encoded).toString("hex")).toBe(byName("operation_provide_inputs").frame_hex);
   });
 
+  it("encodes inline rotation values only in the transient part of a mixed modification", () => {
+    const sentinel = "test-only-inline-rotation";
+    const message = new ModifySandbox({
+      durable: {
+        mutation: { supervisor_request_id: requestId, intent: {
+          sandbox: {kind: "name", name: "compiler"}, apply_policy: "no_restart",
+          patch: {schema_generation: 1, cbor: encodeRecord({labels: [["team", "ci"]], secrets: [{name: "TOKEN"}]})},
+        } },
+        input_requirements: [{kind: "inline_secret", slot_id: 1}],
+      },
+      transient_inputs: {input_delivery_id: new Uint8Array(16).fill(0x66),
+        inputs: [{kind: "inline_secret", slot_id: 1, value: sentinel}]},
+    }).message();
+    expect(message.type).toBe("sandbox.modify");
+    const fields = readRecord(message.payload);
+    expect(Buffer.from(required(fields, "durable")).includes(sentinel)).toBe(false);
+    expect(Buffer.from(required(fields, "transient_inputs")).includes(sentinel)).toBe(true);
+  });
+
+  it("never sends explicit limits as a profile-only create or restore", () => {
+    const spec = { schema_generation: 1, cbor: Uint8Array.of(0xa0) };
+    for (const jail_limits of [undefined, { runtime_scratch_mib: 32, max_open_files: 8192 }, { max_tasks: 0 },
+      { disk_read_bytes_per_sec: 1n << 34n, disk_read_iops: 8192n }]) {
+      for (const profile of ["none", "linux-jail-v1"]) {
+        const intent = { name: "compiler", sandbox_lineage_id: new Uint8Array(16).fill(1),
+          create_options: { registry_insecure:false, replace_existing:false, replace_timeout_ms:0n, ...(jail_limits ? {jail_limits} : {}) }, isolation_profile:profile };
+        const create = () => new CreateSandbox({ durable: { mutation: { supervisor_request_id:requestId, intent: {...intent, spec} } } }).message();
+        const restore = () => new RestoreSnapshot({ durable: { mutation: { supervisor_request_id:requestId, intent: {...intent, options:spec} } } }).message();
+        if (profile === "none" && jail_limits) { expect(create).toThrow(); expect(restore).toThrow(); continue; }
+        const suffix = jail_limits ? ".limited" : "";
+        expect(create().type).toBe("sandbox.create" + suffix);
+        expect(restore().type).toBe("snapshot.restore" + suffix);
+      }
+    }
+  });
+
   it("decodes typed catalog-compaction recovery details", () => {
     const details = decodeRevisionCompactedDetails(encodeRecord({
       oldest_available_revision: 7n,
@@ -135,12 +171,19 @@ it("performs MSBS setup with caller identity and canonical-home binding", async 
   const config: SupervisorClientConfig = {
     implementationVersion: "0.7.6", clientInstanceId: hello.client_instance_id,
     canonicalHomeDigest: hello.canonical_home_digest, resumeCatalogRevision: 41n,
+    expectedHostPolicy: new Map([["deployment_profile", new Uint8Array(32).fill(0x66)]]),
   };
   const client = await SupervisorClient.connectTransport(transport, config);
   expect(Buffer.from(writes[0]!).toString("hex")).toBe(fixtures.preamble_hex);
   expect(Buffer.from(writes[1]!).toString("hex")).toBe(byName("hello").frame_hex);
   expect(client.ready.welcome.supervisor_instance_id).toEqual(new Uint8Array(16).fill(0x55));
   await client.close();
+  offset = 0;
+  writes.length = 0;
+  await expect(SupervisorClient.connectTransport(transport, {
+    ...config, expectedHostPolicy: new Map([["deployment_profile", new Uint8Array(32).fill(0x77)]]),
+  })).rejects.toMatchObject({code: "invalid_options", delivery: "not_sent", message: expect.stringContaining("deployment_profile")});
+  expect(writes).toHaveLength(2); // MSBS + hello, no application frame or retry.
 });
 
 it("clamps default watches to the configured in-flight ceiling", async () => {
@@ -151,6 +194,7 @@ it("clamps default watches to the configured in-flight ceiling", async () => {
       canonical_home_digest: hello.canonical_home_digest,
       effective_limits: { max_frame_size: 256 * 1024, max_in_flight: 4, max_watches: 4 },
       current_catalog_revision: 0n, oldest_catalog_revision: 0n, launch_profile: "autostarted",
+      host_policy: {},
     }),
   }) });
   let offset = 0;

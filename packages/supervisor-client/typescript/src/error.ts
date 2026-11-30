@@ -1,7 +1,18 @@
-import type { InboundFrame } from "@microsandbox/protocol-client";
+import { ClientError, type Delivery, type InboundFrame } from "@microsandbox/protocol-client";
 import type { SupervisorError } from "./records.js";
 
 export type SupervisorClientErrorCode = "peer" | "invalid_response";
+
+/** Setup refused locally; the setting is a caller-owned key, never a value from the peer. */
+export class SupervisorPolicyMismatch extends ClientError {
+  constructor(readonly setting: string, delivery: Delivery = "not_sent") {
+    super("invalid_options", delivery);
+    this.message += ": home supervisor configuration differs at " + setting;
+  }
+  override withDelivery(delivery: Delivery): SupervisorPolicyMismatch {
+    return new SupervisorPolicyMismatch(this.setting, delivery);
+  }
+}
 
 /** Checked-operation failure retaining the exact peer response. */
 export class SupervisorClientError extends Error {

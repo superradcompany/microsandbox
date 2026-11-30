@@ -71,7 +71,16 @@ export class GetSandboxes extends Unary<SandboxList> {
   constructor(value: ListSandboxes) { super("sandbox.list", "sandbox.list.result", value, decodeSandboxList); }
 }
 export class CreateSandbox extends Unary<OperationAccepted> {
-  constructor(value: MutationSubmission<CreateSandboxIntent>) { super("sandbox.create", "operation.accepted", submission(value), decodeOperationAccepted); }
+  constructor(value: MutationSubmission<CreateSandboxIntent>) { super(creationKind("sandbox.create", value), "operation.accepted", submission(value), decodeOperationAccepted); }
+}
+
+// Do not let a peer that understands only the legacy opcode silently ignore a required limit.
+function creationKind(kind: string, value: MutationSubmission<CreateSandboxIntent | RestoreSnapshotIntent>): string {
+  const intent = value.durable.mutation.intent;
+  const limits = intent.create_options.jail_limits;
+  if (limits === undefined || Object.keys(limits).length === 0) return kind;
+  if (intent.isolation_profile !== "linux-jail-v1") throw new WireError("invalid_record");
+  return kind + ".limited";
 }
 export class StartSandbox extends Unary<OperationAccepted> {
   constructor(value: Mutation<StartSandboxIntent>) { super("sandbox.start", "operation.accepted", mutation(value), decodeOperationAccepted); }
@@ -92,7 +101,7 @@ export class RemoveSandbox extends Unary<OperationAccepted> {
   constructor(value: Mutation<SandboxActionIntent>) { super("sandbox.remove", "operation.accepted", mutation(value), decodeOperationAccepted); }
 }
 export class ModifySandbox extends Unary<OperationAccepted> {
-  constructor(value: Mutation<ModifySandboxIntent>) { super("sandbox.modify", "operation.accepted", mutation(value), decodeOperationAccepted); }
+  constructor(value: MutationSubmission<ModifySandboxIntent>) { super("sandbox.modify", "operation.accepted", submission(value), decodeOperationAccepted); }
 }
 export class PauseSandbox extends Unary<OperationAccepted> {
   constructor(value: Mutation<ResidentStateIntent>) { super("sandbox.pause", "operation.accepted", mutation(value), decodeOperationAccepted); }
@@ -116,7 +125,7 @@ export class CreateSnapshotArchive extends Unary<OperationAccepted> {
   constructor(value: Mutation<CreateSnapshotArchiveIntent>) { super("snapshot.create_archive", "operation.accepted", mutation(value), decodeOperationAccepted); }
 }
 export class RestoreSnapshot extends Unary<OperationAccepted> {
-  constructor(value: MutationSubmission<RestoreSnapshotIntent>) { super("snapshot.restore", "operation.accepted", submission(value), decodeOperationAccepted); }
+  constructor(value: MutationSubmission<RestoreSnapshotIntent>) { super(creationKind("snapshot.restore", value), "operation.accepted", submission(value), decodeOperationAccepted); }
 }
 export class GetOperation extends Unary<OperationRecord> {
   constructor(value: OperationSelector) { super("operation.get", "operation.get.result", value, decodeOperationRecord); }

@@ -25,6 +25,7 @@ export type OperationId = Uint8Array;
 export type InputDeliveryId = Uint8Array;
 export type InputSlotId = number;
 export type HomeDigest = Uint8Array;
+export type SupervisorHostPolicy = ReadonlyMap<string, Uint8Array>;
 
 export type SupervisorLimits = { max_frame_size: number; max_in_flight: number; max_watches: number };
 export type LaunchProfile = "autostarted" | "explicit" | "service_managed";
@@ -36,6 +37,7 @@ export type SupervisorHello = {
 export type SupervisorWelcome = {
   protocol: string; generation: number; implementation_version: string;
   supervisor_instance_id: SupervisorInstanceId; canonical_home_digest: HomeDigest;
+  host_policy: SupervisorHostPolicy;
   effective_limits: SupervisorLimits; current_catalog_revision: bigint;
   oldest_catalog_revision: bigint; launch_profile: LaunchProfile;
 };
@@ -65,9 +67,9 @@ export type SandboxLocator =
   | { kind: "lineage"; lineage_id: SandboxLineageId }
   | { kind: "name"; name: string };
 export type Mutation<T> = { supervisor_request_id: SupervisorRequestId; expected_catalog_revision?: bigint; intent: T };
-export type InputRequirement = { kind: "registry_auth"; slot_id: InputSlotId; registry_reference: string };
+export type InputRequirement = { kind: "registry_auth"; slot_id: InputSlotId; registry_reference: string } | { kind: "inline_secret"; slot_id: InputSlotId };
 export type SensitiveRegistryAuth = { username: string; password: string };
-export type TransientInput = { kind: "registry_auth"; slot_id: InputSlotId; auth: SensitiveRegistryAuth };
+export type TransientInput = { kind: "registry_auth"; slot_id: InputSlotId; auth: SensitiveRegistryAuth } | { kind: "inline_secret"; slot_id: InputSlotId; value: string };
 export type TransientInputDelivery = { input_delivery_id: InputDeliveryId; inputs: readonly TransientInput[] };
 export type DurableMutation<T> = { mutation: Mutation<T>; input_requirements?: readonly InputRequirement[] };
 export type MutationSubmission<T> = { durable: DurableMutation<T>; transient_inputs?: TransientInputDelivery };
@@ -102,6 +104,7 @@ export type SandboxRecord = {
   desired_state: DesiredSandboxState; observed_state: ObservedSandboxState; intent_revision: bigint;
   desired_config_generation: bigint; runtime_boot_id?: RuntimeBootId; endpoints?: RuntimeEndpoints;
   isolation_profile: string; active_operation_id?: OperationId; recovery_error?: SupervisorError;
+  jail_limits_requested?: JailLimitRequest; jail_limits_applied?: JailLimitRequest;
   catalog_revision: bigint;
 };
 export type OperationAction = "cancel" | "retry" | "inspect" | "operator_action" | "resubmit_inputs";
@@ -124,9 +127,16 @@ export type OperationAccepted = {
   already_terminal: boolean;
 };
 export type SandboxCreateOptions = {
+  jail_limits?: JailLimitRequest;
   registry_anonymous?: boolean;
   registry_insecure: boolean; registry_ca_certs?: readonly Uint8Array[];
   replace_existing: boolean; replace_timeout_ms: bigint;
+};
+export type JailLimitRequest = {
+  runtime_scratch_mib?: number; max_tasks?: number; max_open_files?: number;
+  cpu_quota_millicores?: number; cpu_weight?: number;
+  disk_read_bytes_per_sec?: bigint;
+  disk_read_iops?: bigint;
 };
 export type CreateSandboxIntent = {
   sandbox_lineage_id: SandboxLineageId; name: string; spec: VersionedDocument;
@@ -136,7 +146,7 @@ export type SandboxActionIntent = { sandbox: SandboxLocator };
 export type RestartSandboxIntent = { sandbox: SandboxLocator; force: boolean; timeout_ms: bigint; detached: boolean };
 export type StartSandboxIntent = { sandbox: SandboxLocator; control_mode?: LocalControlMode; isolation_profile?: string };
 export type ModificationPolicy = "no_restart" | "next_start" | "restart";
-export type ModifySandboxIntent = { sandbox: SandboxLocator; patch: VersionedDocument; apply_policy: ModificationPolicy };
+export type ModifySandboxIntent = { sandbox: SandboxLocator; patch: VersionedDocument; apply_policy: ModificationPolicy; track_resize?: boolean };
 export type ResidentStateIntent = { sandbox: SandboxLocator; expected_runtime_boot_id?: RuntimeBootId; expected_pause_generation?: bigint; guest_flush?: "auto" | "required" | "skip" };
 export type TouchSandboxIntent = { sandbox: SandboxLocator; observed_at_unix_ms: bigint };
 export type TouchSandboxResult = { activity_seq: bigint };
@@ -180,7 +190,7 @@ export const SupervisorMessageType = {
   Stop: "supervisor.stop", StopResult: "supervisor.stop.result",
   Watch: "supervisor.watch", Event: "supervisor.event", WatchEnd: "supervisor.watch.end",
   RequestGet: "request.get", RequestGetResult: "request.get.result",
-  SandboxCreate: "sandbox.create", SandboxStart: "sandbox.start", SandboxStop: "sandbox.stop",
+  SandboxCreate: "sandbox.create", SandboxCreateLimited: "sandbox.create.limited", SandboxStart: "sandbox.start", SandboxStop: "sandbox.stop",
   SandboxDrain: "sandbox.drain",
   SandboxKill: "sandbox.kill", SandboxRestart: "sandbox.restart", SandboxRemove: "sandbox.remove",
   SandboxModify: "sandbox.modify", SandboxPause: "sandbox.pause", SandboxResume: "sandbox.resume",
@@ -189,7 +199,7 @@ export const SupervisorMessageType = {
   SandboxInspectResult: "sandbox.inspect.result", SandboxList: "sandbox.list",
   SandboxListResult: "sandbox.list.result", SnapshotCreate: "snapshot.create",
   SnapshotCreateArchive: "snapshot.create_archive",
-  SnapshotRestore: "snapshot.restore", OperationAccepted: "operation.accepted",
+  SnapshotRestore: "snapshot.restore", SnapshotRestoreLimited: "snapshot.restore.limited", OperationAccepted: "operation.accepted",
   OperationGet: "operation.get", OperationGetResult: "operation.get.result",
   OperationWatch: "operation.watch", OperationEvent: "operation.event",
   OperationWatchEnd: "operation.watch.end", OperationCancel: "operation.cancel",
@@ -236,12 +246,14 @@ export function decodeWelcome(payload: Uint8Array, hello: SupervisorHello): Supe
     max_watches: Number(uint(limitsFields, "max_watches", 32)),
   };
   const profile = text(fields, "launch_profile");
+  const fingerprints = readRecord(required(fields, "host_policy"));
+  const host_policy = new Map([...fingerprints.keys()].map(key => [key, bytes(fingerprints, key, 32)] as const));
   if (profile !== "autostarted" && profile !== "explicit" && profile !== "service_managed") throw new WireError("invalid_record");
   const welcome: SupervisorWelcome = {
     protocol: text(fields, "protocol"), generation: Number(uint(fields, "generation", 8)),
     implementation_version: text(fields, "implementation_version"),
     supervisor_instance_id: bytes(fields, "supervisor_instance_id", 16),
-    canonical_home_digest: bytes(fields, "canonical_home_digest", 32), effective_limits,
+    canonical_home_digest: bytes(fields, "canonical_home_digest", 32), host_policy, effective_limits,
     current_catalog_revision: uint(fields, "current_catalog_revision", 64),
     oldest_catalog_revision: uint(fields, "oldest_catalog_revision", 64), launch_profile: profile,
   };
@@ -342,6 +354,18 @@ export function decodeStopSupervisorResult(payload: Uint8Array): StopSupervisorR
   };
 }
 
+function decodeJailLimits(payload: Uint8Array): JailLimitRequest {
+  const fields = readRecord(payload);
+  const limits: JailLimitRequest = {};
+  for (const key of ["runtime_scratch_mib", "max_tasks", "max_open_files", "cpu_quota_millicores", "cpu_weight"] as const) {
+    if (fields.has(key)) limits[key] = Number(uint(fields, key, 32));
+  }
+  for (const key of ["disk_read_bytes_per_sec", "disk_read_iops"] as const) {
+    if (fields.has(key)) limits[key] = uint(fields, key, 64);
+  }
+  return limits;
+}
+
 export function decodeSandboxRecord(payload: Uint8Array): SandboxRecord {
   const fields = readRecord(payload);
   let endpoints: RuntimeEndpoints | undefined;
@@ -363,6 +387,8 @@ export function decodeSandboxRecord(payload: Uint8Array): SandboxRecord {
     ...(fields.has("runtime_boot_id") ? { runtime_boot_id: optionalBytes(fields, "runtime_boot_id", 16) } : {}),
     ...(endpoints ? { endpoints } : {}),
     isolation_profile: text(fields, "isolation_profile"),
+    ...(fields.has("jail_limits_requested") ? { jail_limits_requested: decodeJailLimits(required(fields, "jail_limits_requested")) } : {}),
+    ...(fields.has("jail_limits_applied") ? { jail_limits_applied: decodeJailLimits(required(fields, "jail_limits_applied")) } : {}),
     ...(fields.has("active_operation_id") ? { active_operation_id: optionalBytes(fields, "active_operation_id", 16) } : {}),
     ...(fields.has("recovery_error") ? { recovery_error: decodeSupervisorError(required(fields, "recovery_error")) } : {}),
     catalog_revision: uint(fields, "catalog_revision", 64),

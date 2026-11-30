@@ -134,6 +134,8 @@ pub(crate) fn capabilities(value: &JsonValue) -> Option<RuntimeCapabilities> {
         configuration_exec_limits: optional("configuration_exec_limits")?,
         configuration_freeze_resources: optional("configuration_freeze_resources")?,
         configuration_storage: optional("configuration_storage")?,
+        // A JSON response can never authorize capability-consuming framed-only operations.
+        branch_capture_scoped: false,
         root_disk_grow: optional("root_disk_grow")?,
         guest_flush_policy: optional("guest_flush_policy")?,
         optional_disk_integrity: optional("optional_disk_integrity")?,
