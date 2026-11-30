@@ -80,6 +80,8 @@ Keep the Windows profile when you need to restart these sandboxes or restore sna
 
 Use the updated CLI to remove a sandbox created before the drive became shared. If `msb remove` can't verify the old key's folder, it removes the sandbox and prints the path of the key it left behind. You can review that file without changing permissions on the drive.
 
+When a local snapshot capture fails, the CLI prints its destination. A storage permission error also names the folder whose permissions failed verification. For example, a full snapshot written to another drive can still report a problem reading the TLS key folder under the sandbox home.
+
 ## Updates and reinstalls
 
 `msb self update` stages and verifies the new Windows release before scheduling the installed files for replacement. The command can exit while another `msb` or `microsandbox` process still has an executable locked. The background task keeps retrying and writes its progress to the log path printed by the command.

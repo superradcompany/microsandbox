@@ -44,7 +44,12 @@ fn wrapping_key(home: &Path, create: bool) -> Result<WrappingKey, String> {
         // Reopen the existing private key by handle. Generating a second key
         // would split old and new receipts when the home becomes private again.
         return Ok(WrappingKey {
-            bytes: read_wrapping_key(&namespace::legacy_tls_store(home, STORE)?)?,
+            bytes: read_wrapping_key(&namespace::legacy_tls_store(home, STORE)?).map_err(|e| {
+                format!(
+                    "read snapshot wrapping key in '{}': {e}",
+                    home.join(STORE).display()
+                )
+            })?,
             legacy_home: true,
         });
     }
@@ -58,8 +63,10 @@ fn wrapping_key(home: &Path, create: bool) -> Result<WrappingKey, String> {
         return Err(error);
     }
     let _store = namespace::acquire_parents(vec![store.clone()], true, true)?;
-    let directory = io::directory(&store)?;
-    microsandbox_utils::private_file::verify(&directory).map_err(|e| e.to_string())?;
+    let directory = io::directory(&store)
+        .map_err(|e| format!("open snapshot key directory '{}': {e}", store.display()))?;
+    microsandbox_utils::private_file::verify(&directory)
+        .map_err(|e| format!("verify snapshot key directory '{}': {e}", store.display()))?;
     let destination = store.join(KEY);
     if create
         && matches!(destination.symlink_metadata(), Err(ref e) if e.kind()==ErrorKind::NotFound)
@@ -87,7 +94,8 @@ fn wrapping_key(home: &Path, create: bool) -> Result<WrappingKey, String> {
         directory.sync_all().map_err(|e| e.to_string())?;
     }
     Ok(WrappingKey {
-        bytes: read_wrapping_key(&directory)?,
+        bytes: read_wrapping_key(&directory)
+            .map_err(|e| format!("read snapshot wrapping key in '{}': {e}", store.display()))?,
         legacy_home: false,
     })
 }

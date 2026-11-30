@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use microsandbox_utils::process_lock;
 
+use super::super::copy::path_error;
 use super::super::source::Source;
 use super::super::writer::WriterLease;
 use super::{MicrosandboxError, MicrosandboxResult};
@@ -147,12 +148,13 @@ pub(super) fn claim(
     source: Source,
 ) -> MicrosandboxResult<CaptureReservation> {
     super::validate_group_name(name)?;
-    fs::create_dir_all(root)?;
-    super::require_directory(root)?;
-    let creation = process_lock::open_lock_file(&root.join(".groups.lock"))?;
-    process_lock::lock_exclusive(&creation)?;
-    let directory = root.canonicalize()?.join(name);
-    let writer = WriterLease::try_reserve(&directory)?
+    let _creation = super::create_and_lock_store(root)?;
+    let directory = root
+        .canonicalize()
+        .map_err(|e| path_error("resolve snapshot directory", root, e))?
+        .join(name);
+    let writer = WriterLease::try_reserve(&directory)
+        .map_err(|e| path_error("reserve snapshot group writer for", &directory, e))?
         .ok_or_else(|| MicrosandboxError::SnapshotAlreadyExists(name.into()))?;
     if super::path_exists(&directory)? {
         super::require_directory(&directory)?;
@@ -163,7 +165,13 @@ pub(super) fn claim(
                 &directory.join(OWNER_FILENAME),
                 128,
             )?)?;
-            retire_empty(&directory, &token)?;
+            retire_empty(&directory, &token).map_err(|e| {
+                super::super::create::capture_step(
+                    "recover previous snapshot creation in",
+                    &directory,
+                    e,
+                )
+            })?;
         }
         if super::path_exists(&directory)? {
             return Err(MicrosandboxError::SnapshotAlreadyExists(name.into()));
@@ -171,7 +179,8 @@ pub(super) fn claim(
     }
     let staged = tempfile::Builder::new()
         .prefix(".group-new-")
-        .tempdir_in(root)?;
+        .tempdir_in(root)
+        .map_err(|e| path_error("stage new snapshot group in", root, e))?;
     let token = format!("{:032x}", rand::random::<u128>());
     super::write_json(
         staged.path(),
@@ -186,7 +195,8 @@ pub(super) fn claim(
     super::write_json(staged.path(), OWNER_FILENAME, &token)?;
     process_lock::create_new_lock_file(&staged.path().join(".group.lock"))?.sync_all()?;
     super::sync_directory(staged.path())?;
-    fs::rename(staged.path(), &directory)?;
+    fs::rename(staged.path(), &directory)
+        .map_err(|e| path_error("install new snapshot group at", &directory, e))?;
     let reservation = CaptureReservation {
         inner: Arc::new(Reservation {
             directory,
@@ -212,8 +222,12 @@ fn retire_empty(directory: &Path, token: &str) -> MicrosandboxResult<()> {
     if current != token {
         return Ok(());
     }
-    let lock = process_lock::open_existing_lock_file(&directory.join(".group.lock"))?;
-    if !process_lock::try_lock_exclusive(&lock)? {
+    let path = directory.join(".group.lock");
+    let lock = process_lock::open_existing_lock_file(&path)
+        .map_err(|e| path_error("open snapshot recovery lock", &path, e))?;
+    if !process_lock::try_lock_exclusive(&lock)
+        .map_err(|e| path_error("lock snapshot group for recovery", &path, e))?
+    {
         return Err(super::integrity(
             "capture reservation is still in use; cleanup will retry".into(),
         ));
@@ -235,10 +249,12 @@ fn retire_empty(directory: &Path, token: &str) -> MicrosandboxResult<()> {
         .parent()
         .ok_or_else(|| super::integrity("capture group has no parent".into()))?;
     let retired = parent.join(format!(".capture-aborted-{:032x}", rand::random::<u128>()));
-    fs::rename(directory, &retired)?;
+    fs::rename(directory, &retired)
+        .map_err(|e| path_error("retire aborted snapshot group", directory, e))?;
     super::sync_directory(parent)?;
     drop(lock);
-    fs::remove_dir_all(retired)?;
+    fs::remove_dir_all(&retired)
+        .map_err(|e| path_error("remove retired snapshot group", &retired, e))?;
     super::sync_directory(parent)?;
     Ok(())
 }
@@ -253,6 +269,21 @@ mod tests {
 
     use super::super::tests::{descriptor, id, stage};
     use super::*;
+
+    #[test]
+    fn opening_a_blocked_snapshot_store_names_the_lock_path() {
+        let store = tempfile::tempdir().unwrap();
+        let path = store.path().join(".groups.lock");
+        fs::create_dir(&path).unwrap();
+
+        let error = super::super::lock_store(store.path()).unwrap_err();
+        assert!(matches!(error, MicrosandboxError::Io(_)));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("open snapshot store lock '{}'", path.display()))
+        );
+    }
 
     async fn source(home: &Path) -> Source {
         let local = crate::test_support::local_backend_builder(home)

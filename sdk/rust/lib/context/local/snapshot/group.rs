@@ -381,10 +381,7 @@ pub(super) async fn capture_source(
         // Group creation uses the same root lock. Without it, directory iteration could
         // miss a concurrently added second association and choose an arbitrary default.
         let _creation = if path_exists(&root)? {
-            require_directory(&root)?;
-            let lock = process_lock::open_lock_file(&root.join(".groups.lock"))?;
-            process_lock::lock_exclusive(&lock)?;
-            Some(lock)
+            Some(lock_store(&root)?)
         } else { None };
         let entries = match fs::read_dir(&root) {
             Ok(entries) => Some(entries),
@@ -427,6 +424,24 @@ pub(super) async fn ensure_import(
     prepare_destination(root, name, true, None, false).await
 }
 
+/// Group creation and checkpoint publication coordinate on the same root lock.
+fn create_and_lock_store(root: &Path) -> MicrosandboxResult<File> {
+    fs::create_dir_all(root)
+        .map_err(|e| super::copy::path_error("create snapshot directory", root, e))?;
+    lock_store(root)
+}
+
+fn lock_store(root: &Path) -> MicrosandboxResult<File> {
+    use super::copy::path_error;
+
+    require_directory(root)?;
+    let path = root.join(".groups.lock");
+    let file = process_lock::open_lock_file(&path)
+        .map_err(|e| path_error("open snapshot store lock", &path, e))?;
+    process_lock::lock_exclusive(&file).map_err(|e| path_error("lock snapshot store", &path, e))?;
+    Ok(file)
+}
+
 async fn prepare_destination(
     root: &Path,
     name: Option<&str>,
@@ -438,10 +453,7 @@ async fn prepare_destination(
     let name = name.map(str::to_owned);
     blocking(move || {
         if let Some(name) = &name { validate_group_name(name)?; }
-        fs::create_dir_all(&root)?;
-        require_directory(&root)?;
-        let creation_lock = process_lock::open_lock_file(&root.join(".groups.lock"))?;
-        process_lock::lock_exclusive(&creation_lock)?;
+        let creation_lock = create_and_lock_store(&root)?;
         let name = match name {
             Some(name) => name,
             None => loop {
@@ -1624,7 +1636,9 @@ fn read_regular(path: &Path, maximum: usize) -> MicrosandboxResult<Vec<u8>> {
 }
 
 fn require_directory(path: &Path) -> MicrosandboxResult<()> {
-    if !fs::symlink_metadata(path)?.file_type().is_dir() {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| super::copy::path_error("inspect snapshot directory", path, e))?;
+    if !metadata.file_type().is_dir() {
         return Err(integrity(format!(
             "snapshot group path is not a regular directory: {}",
             path.display()
@@ -1637,7 +1651,7 @@ fn path_exists(path: &Path) -> MicrosandboxResult<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(super::copy::path_error("inspect snapshot entry", path, error).into()),
     }
 }
 

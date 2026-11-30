@@ -84,7 +84,8 @@ pub(super) fn captured_identity(
     if !key_path.ends_with(entry.join("ca.key")) || !cert_path.ends_with(entry.join("ca.crt")) {
         return Ok(None);
     }
-    let canonical = std::fs::canonicalize(home).map_err(|e| format!("resolve TLS storage: {e}"))?;
+    let canonical = std::fs::canonicalize(home)
+        .map_err(|e| format!("resolve TLS storage '{}': {e}", home.display()))?;
     let source_path = identity_path(&canonical, source);
     let store = home.join(STORE);
     #[cfg(windows)]
@@ -94,8 +95,8 @@ pub(super) fn captured_identity(
         let Some(profile) = dirs::data_local_dir() else {
             return Ok(None);
         };
-        let profile =
-            std::fs::canonicalize(profile).map_err(|e| format!("resolve TLS profile: {e}"))?;
+        let profile = std::fs::canonicalize(&profile)
+            .map_err(|e| format!("resolve TLS profile '{}': {e}", profile.display()))?;
         if !key_path.starts_with(profile.join(PROFILE_STORE)) {
             return Ok(None);
         }
@@ -116,20 +117,24 @@ pub(super) fn captured_identity(
         return Ok(None);
     };
     let authority = namespace::acquire_parents(vec![store], true, true);
+    let read_identity = |directory: Result<std::fs::File, String>| {
+        directory
+            .and_then(|file| read_managed(&file))
+            .map_err(|e| format!("read TLS identity from '{}': {e}", source_path.display()))
+    };
     #[cfg(windows)]
     let identity = match authority {
-        Ok(_guard) => read_managed(&io::directory(&source_path)?)?,
+        Ok(_guard) => read_identity(io::directory(&source_path))?,
         Err(_) if source_path == identity_path(&canonical, source) => {
             let store = namespace::legacy_tls_store(home, STORE)?;
-            let directory = io::subdirectory(&store, Path::new(&source.to_string()))?;
-            read_managed(&directory)?
+            read_identity(io::subdirectory(&store, Path::new(&source.to_string())))?
         }
         Err(error) => return Err(error),
     };
     #[cfg(not(windows))]
     let identity = {
         let _guard = authority?;
-        read_managed(&io::directory(&source_path)?)?
+        read_identity(io::directory(&source_path))?
     };
 
     let fingerprint = microsandbox_network::identity::verify_dedicated_ca(

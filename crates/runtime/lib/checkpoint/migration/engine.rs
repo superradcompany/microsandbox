@@ -1184,7 +1184,7 @@ mod tests {
         let original = fs::read(&bindings.root.as_ref().unwrap().path).unwrap();
         fs::set_permissions(sandbox, fs::Permissions::from_mode(0o777)).unwrap();
         let error = plan(&runtime, &bindings).err().unwrap();
-        assert!(error.contains("destination namespace"), "{error}");
+        assert!(error.contains("verify storage permissions on"), "{error}");
         assert!(!sandbox.join(DIRECTORY).exists());
         assert!(!sandbox.join("state-layout.json").exists());
         assert!(!runtime.join("root-disk.json").exists());
@@ -1200,7 +1200,7 @@ mod tests {
         fs::write(&record, b"untrusted malformed record").unwrap();
         fs::set_permissions(sandbox, fs::Permissions::from_mode(0o777)).unwrap();
         let error = plan(&runtime, &bindings).err().unwrap();
-        assert!(error.contains("destination namespace"), "{error}");
+        assert!(error.contains("verify storage permissions on"), "{error}");
         assert_eq!(fs::read(&record).unwrap(), b"untrusted malformed record");
         assert!(!sandbox.join("state-layout.json").exists());
         assert_eq!(
@@ -1228,7 +1228,7 @@ mod tests {
         });
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
         let error = plan(&runtime, &bindings).err().unwrap();
-        assert!(error.contains("destination namespace"), "{error}");
+        assert!(error.contains("verify storage permissions on"), "{error}");
         assert!(!sandbox.join(DIRECTORY).exists());
         assert_eq!(fs::read(path).unwrap(), vec![71; 131072]);
     }
@@ -1272,7 +1272,7 @@ mod tests {
             .unwrap()
             .stdout;
         let error = plan(&runtime, &bindings).err().unwrap();
-        assert!(error.contains("destination namespace"), "{error}");
+        assert!(error.contains("verify storage permissions on"), "{error}");
         assert!(!sandbox.join(DIRECTORY).exists());
         assert!(!sandbox.join("state-layout.json").exists());
         let after = Command::new("ls")
@@ -1307,7 +1307,7 @@ mod tests {
         let original = fs::read(&bindings.root.as_ref().unwrap().path).unwrap();
         grant(sandbox);
         let error = plan(&runtime, &bindings).err().unwrap();
-        assert!(error.contains("destination namespace"), "{error}");
+        assert!(error.contains("verify storage permissions on"), "{error}");
         assert!(!sandbox.join(DIRECTORY).exists());
         assert!(!sandbox.join("state-layout.json").exists());
         assert_eq!(
@@ -1322,7 +1322,7 @@ mod tests {
         fs::write(&record, b"untrusted malformed record").unwrap();
         grant(sandbox);
         let error = plan(&runtime, &bindings).err().unwrap();
-        assert!(error.contains("destination namespace"), "{error}");
+        assert!(error.contains("verify storage permissions on"), "{error}");
         assert_eq!(fs::read(&record).unwrap(), b"untrusted malformed record");
         assert!(!sandbox.join("state-layout.json").exists());
         assert_eq!(

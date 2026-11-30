@@ -13,7 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use microsandbox_utils::copy::copy_file_handles;
 use microsandbox_utils::private_file;
@@ -26,8 +26,34 @@ use crate::snapshot::{Manifest, SnapshotId, SnapshotState};
 use crate::{MicrosandboxError, MicrosandboxResult, Operation, UnsupportedReason};
 
 //--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+#[error("{operation} '{}': {source}", path.display())]
+struct SnapshotIoError {
+    operation: &'static str,
+    path: PathBuf,
+    #[source]
+    source: io::Error,
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// Keep the native cause and I/O kind so callers can still distinguish, for example,
+/// a vanished directory from a permission failure.
+pub(super) fn path_error(operation: &'static str, path: &Path, source: io::Error) -> io::Error {
+    io::Error::new(
+        source.kind(),
+        SnapshotIoError {
+            operation,
+            path: std::path::absolute(path).unwrap_or_else(|_| path.to_owned()),
+            source,
+        },
+    )
+}
 
 /// Start staging with restricted permissions and clear inherited ACLs before placing data inside.
 pub(super) fn private_staging(parent: &Path, prefix: &str, suffix: &str) -> io::Result<TempDir> {
@@ -37,8 +63,11 @@ pub(super) fn private_staging(parent: &Path, prefix: &str, suffix: &str) -> io::
     #[cfg(unix)]
     builder.permissions(Permissions::from_mode(0o700));
 
-    let stage = builder.tempdir_in(parent)?;
-    private_file::harden_existing_directory(stage.path())?;
+    let stage = builder
+        .tempdir_in(parent)
+        .map_err(|e| path_error("create snapshot staging directory in", parent, e))?;
+    private_file::harden_existing_directory(stage.path())
+        .map_err(|e| path_error("protect snapshot staging directory", stage.path(), e))?;
 
     Ok(stage)
 }
