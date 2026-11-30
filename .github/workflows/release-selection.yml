@@ -43,6 +43,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: ./scripts/ci/test-install-selection.ps1
+      - name: Install ACL test tools
+        if: runner.os == 'Linux'
+        run: scripts/ci/install-apt-packages.sh acl
       - name: Test Unix installer and release selection
         if: runner.os != 'Windows'
         run: |

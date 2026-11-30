@@ -70,12 +70,42 @@ need_cmd() {
     fi
 }
 
+ensure_private_dir() {
+    # Create each missing directory component with mode 700 so neither a
+    # permissive umask nor an inherited Linux default ACL can leave a newly
+    # created root or intermediate ancestor writable by other accounts.
+    # Existing directories and symlink targets are left untouched.
+    _target=$1
+    _rest=${_target#/}
+    _cur=""
+
+    (
+        umask 077
+        while [ -n "$_rest" ]; do
+            case "$_rest" in
+                */*)
+                    _part=${_rest%%/*}
+                    _rest=${_rest#*/}
+                    ;;
+                *)
+                    _part=$_rest
+                    _rest=""
+                    ;;
+            esac
+            [ -n "$_part" ] || continue
+            _cur="${_cur}/${_part}"
+            if [ ! -d "$_cur" ]; then
+                mkdir -m 700 "$_cur" 2>/dev/null || [ -d "$_cur" ] || mkdir -m 700 "$_cur"
+            fi
+        done
+    )
+}
+
 prepare_install_dir() {
     # The install root also contains the private catalog. Do not let the
-    # caller's umask or an inherited default ACL make a new root writable by
-    # other accounts. -m bounds inherited ACL access on the new root; -p leaves
-    # existing directories unchanged. Keep the umask for any missing parents.
-    (umask 077; mkdir -p -m 700 "$INSTALL_DIR")
+    # caller's umask or an inherited default ACL make a new root or any newly
+    # created intermediate parent writable by other accounts.
+    ensure_private_dir "$INSTALL_DIR"
 
     # Existing roots may be shared or symlinked custom locations. Leave their
     # permissions alone and explain the repair instead of silently chmod'ing them.
@@ -607,8 +637,10 @@ main() {
 
     # Install binaries.
     # install(1) unlinks the target first, so the binary gets a fresh inode
-    # even if a previous version is running.
-    mkdir -p "$BIN_DIR"
+    # even if a previous version is running. Bound newly created bin/lib dirs
+    # to 0755 so a permissive umask or inherited ACL cannot make them
+    # group-writable inside an existing 0755 install root.
+    (umask 022; mkdir -p -m 755 "$BIN_DIR")
     install -m 755 msb "$BIN_DIR/msb"
 
     # Also expose the binary as `microsandbox` so users can invoke it under
@@ -618,7 +650,7 @@ main() {
     # Install libkrunfw. Use install(1) on Linux (handles running binaries).
     # On macOS, cp+mv for a fresh inode — macOS caches code signatures on the
     # vnode, so overwriting a running library in-place can cause issues.
-    mkdir -p "$LIB_DIR"
+    (umask 022; mkdir -p -m 755 "$LIB_DIR")
     if [ "$OS" = "linux" ]; then
         install -m 644 "$LIBKRUNFW_FILE" "$LIB_DIR/$LIBKRUNFW_FILE"
         ln -sf "$LIBKRUNFW_FILE" "$LIB_DIR/libkrunfw.so.${LIBKRUNFW_ABI}"
