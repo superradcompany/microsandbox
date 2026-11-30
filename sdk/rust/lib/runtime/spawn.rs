@@ -421,7 +421,7 @@ impl LocalContext {
         let sandbox_dir = global.sandboxes_dir().join(&config.spec.name);
         let log_dir = sandbox_dir.join("logs");
         let runtime_dir = sandbox_dir.join("runtime");
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let runtime_state_files = runtime_supervision
             .as_ref()
             .map(|supervision| prepare_runtime_state_files(&runtime_dir, supervision))
@@ -716,7 +716,12 @@ impl LocalContext {
         // mode, which corrupts the parent's terminal output (\n without \r).
         cmd.stdin(Stdio::null());
         #[cfg(windows)]
-        if launch_contract.machine && !disk_locks.is_empty() {
+        if launch_contract.machine && runtime_state_files.is_some() {
+            // Supervised runtimes receive both the 3 durable state handles and any sidecar disk
+            // lock handles over the same private non-terminal startup pipe.
+            cmd.arg("--runtime-state-stdin");
+            cmd.stdin(Stdio::piped());
+        } else if launch_contract.machine && !disk_locks.is_empty() {
             // A private startup pipe is not a terminal. Only modern runtimes adopt these
             // handles; historical runtimes retain the existing launcher-owned locks.
             cmd.arg("--disk-locks-stdin");
@@ -941,12 +946,14 @@ impl LocalContext {
         if launch_contract.machine {
             let handoff = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
-                startup_process.handle_mut().handoff_disk_locks(),
+                startup_process
+                    .handle_mut()
+                    .handoff_startup_handles(runtime_state_files),
             )
             .await
             .unwrap_or_else(|_| {
                 Err(MicrosandboxError::Runtime(
-                    "sandbox startup timeout during disk ownership handoff".into(),
+                    "sandbox startup timeout during handle ownership handoff".into(),
                 ))
             });
             if let Err(error) = handoff {
@@ -1677,6 +1684,41 @@ fn prepare_runtime_state_files(
 
     // A random boot identity makes collisions exceptional. Refusing `create_new` collisions keeps
     // old evidence immutable instead of silently recycling another run's state capability.
+    let files = [
+        open("runtime.journal")?,
+        open("runtime.projection.a")?,
+        open("runtime.projection.b")?,
+    ];
+    microsandbox_runtime::runtime_capability::validate_runtime_state_files([
+        &files[0], &files[1], &files[2],
+    ])
+    .map_err(|error| MicrosandboxError::Runtime(error.to_string()))?;
+    Ok(files)
+}
+
+/// Create a run-private state set on Windows before duplicating non-inheritable handles to the VM.
+#[cfg(windows)]
+fn prepare_runtime_state_files(
+    runtime_dir: &Path,
+    supervision: &RuntimeSupervisionConfig,
+) -> MicrosandboxResult<[File; 3]> {
+    let state_dir = microsandbox_runtime::runtime_capability::runtime_state_directory(
+        runtime_dir,
+        &supervision.runtime_boot_id,
+        true,
+    )
+    .map_err(MicrosandboxError::Runtime)?;
+    microsandbox_utils::private_file::harden_existing_directory(&state_dir)?;
+
+    let open = |name: &str| -> std::io::Result<File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(state_dir.join(name))
+    };
+
     let files = [
         open("runtime.journal")?,
         open("runtime.projection.a")?,

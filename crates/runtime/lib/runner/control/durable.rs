@@ -450,14 +450,27 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn journal_replays_results_beyond_the_hot_cache_without_reissuing_or_appending() {
+        let directory = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        microsandbox_utils::private_file::harden_existing_directory(directory.path()).unwrap();
+        let open = |name: &str| {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(directory.path().join(name)).unwrap()
+        };
         let boot = format!("boot_{}", hex::encode([0x22; 16]));
         let mut durable = RuntimeDurableState::new(
             RuntimeStateFiles {
-                journal: tempfile::tempfile().unwrap(),
-                projection_a: tempfile::tempfile().unwrap(),
-                projection_b: tempfile::tempfile().unwrap(),
+                journal: open("runtime.journal"),
+                projection_a: open("runtime.projection.a"),
+                projection_b: open("runtime.projection.b"),
             },
             RuntimeSupervisionConfig {
                 sandbox_lineage_id: [0x11; 16],
@@ -529,19 +542,20 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn accepted_and_result_records_are_synced_before_projection_publication() {
-        use std::os::unix::fs::OpenOptionsExt;
-
         let directory = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        microsandbox_utils::private_file::harden_existing_directory(directory.path()).unwrap();
         let open = |name: &str| {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(directory.path().join(name))
-                .unwrap()
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(directory.path().join(name)).unwrap()
         };
         let files = RuntimeStateFiles {
             journal: open("runtime.journal"),

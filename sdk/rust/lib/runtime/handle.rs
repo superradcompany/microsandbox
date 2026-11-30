@@ -171,56 +171,85 @@ impl StartupProcess {
 
 impl ProcessHandle {
     /// Transfer sidecar ownership while startup cancellation still owns and can reap the child.
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     pub(crate) async fn handoff_disk_locks(&mut self) -> MicrosandboxResult<()> {
+        self.handoff_startup_handles(None).await
+    }
+
+    /// Transfer startup-only disk locks and optional supervised runtime state handles into the
+    /// exact child process before booting the VM.
+    #[cfg(windows)]
+    pub(crate) async fn handoff_startup_handles(
+        &mut self,
+        runtime_state_files: Option<[File; 3]>,
+    ) -> MicrosandboxResult<()> {
         use std::os::windows::io::AsRawHandle;
         use tokio::io::AsyncWriteExt;
         use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-        if self._disk_locks.is_empty() {
+        if runtime_state_files.is_none() && self._disk_locks.is_empty() {
             return Ok(());
         }
-        let process = self
-            .child
-            .raw_handle()
-            .ok_or_else(|| std::io::Error::other("runtime exited before disk ownership handoff"))?;
-        let mut handles = Vec::with_capacity(self._disk_locks.len());
-        for lock in &self._disk_locks {
-            let mut duplicate = std::ptr::null_mut();
-            // No inheritable handles are created in either process. Other concurrent spawns
-            // cannot steal these locks. Partial failure leaves duplicates owned by the child;
-            // the startup guard must terminate/reap it before storage cleanup.
-            if unsafe {
-                DuplicateHandle(
-                    GetCurrentProcess(),
-                    lock.as_raw_handle(),
-                    process,
-                    &mut duplicate,
-                    0,
-                    0,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            } == 0
-            {
-                return Err(std::io::Error::last_os_error().into());
+        let bytes = {
+            let process = self.child.raw_handle().ok_or_else(|| {
+                std::io::Error::other("runtime exited before startup handle handoff")
+            })?;
+            let duplicate_into_child = |file: &File| -> MicrosandboxResult<usize> {
+                let mut duplicate = std::ptr::null_mut();
+                // No inheritable handles are created in either process. Other concurrent spawns
+                // cannot steal these handles. Partial failure leaves duplicates owned by the child;
+                // the startup guard must terminate/reap it before storage cleanup.
+                if unsafe {
+                    DuplicateHandle(
+                        GetCurrentProcess(),
+                        file.as_raw_handle(),
+                        process,
+                        &mut duplicate,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                } == 0
+                {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                Ok(duplicate as usize)
+            };
+            let mut disk_lock_handles = Vec::with_capacity(self._disk_locks.len());
+            for lock in &self._disk_locks {
+                disk_lock_handles.push(duplicate_into_child(lock)?);
             }
-            handles.push(duplicate as usize);
-        }
-        let bytes = serde_json::to_vec(&handles)?;
+            if let Some(state_files) = &runtime_state_files {
+                let runtime_state = [
+                    duplicate_into_child(&state_files[0])?,
+                    duplicate_into_child(&state_files[1])?,
+                    duplicate_into_child(&state_files[2])?,
+                ];
+                serde_json::to_vec(
+                    &microsandbox_runtime::disk_lock_handoff::SupervisedHandoff {
+                        runtime_state,
+                        disk_locks: disk_lock_handles,
+                    },
+                )?
+            } else {
+                serde_json::to_vec(&disk_lock_handles)?
+            }
+        };
         if bytes.len() > microsandbox_runtime::disk_lock_handoff::MAX_MESSAGE_BYTES {
-            return Err(std::io::Error::other("disk lock handoff exceeds startup limit").into());
+            return Err(std::io::Error::other("startup handle handoff exceeds limit").into());
         }
         let mut stdin = self
             .child
             .stdin
             .take()
-            .ok_or_else(|| std::io::Error::other("missing disk ownership startup pipe"))?;
+            .ok_or_else(|| std::io::Error::other("missing startup handle handoff pipe"))?;
         stdin.write_all(&bytes).await?;
         stdin.shutdown().await?;
         drop(stdin); // EOF commits the complete message; the child cannot boot before it.
         // The duplicates already hold the same file objects, even if the child has not yet
         // read its message. Closing our copies never opens an ownership gap.
+        drop(runtime_state_files);
         self._disk_locks.clear();
         Ok(())
     }

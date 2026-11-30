@@ -157,6 +157,24 @@ async fn start(backend: &LocalContext) -> anyhow::Result<()> {
             Ok(())
         });
     }
+    #[cfg(windows)]
+    let mut child = {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        command.creation_flags(
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+        );
+        match command.spawn() {
+            Ok(child) => child,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+                command.spawn().context("starting the supervisor process")?
+            }
+            Err(error) => return Err(error).context("starting the supervisor process"),
+        }
+    };
+    #[cfg(not(windows))]
     let mut child = command.spawn().context("starting the supervisor process")?;
 
     let deadline = Instant::now() + START_TIMEOUT;
@@ -230,7 +248,21 @@ async fn connect_client(
     let home = backend.config().home();
     let config =
         SupervisorClientConfig::new(new_client_instance_id(), supervisor_home_digest(&home)?);
-    Ok(SupervisorClient::connect(supervisor_socket_path(&home), config).await)
+    let endpoint = supervisor_socket_path(&home);
+    #[cfg(windows)]
+    {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint) {
+            Ok(stream) => Ok(SupervisorClient::connect_stream(stream, config).await),
+            Err(error) if error.raw_os_error() == Some(231) => {
+                Ok(SupervisorClient::connect(&endpoint, config).await)
+            }
+            Err(error) => Ok(Err(ClientError::from(error))),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(SupervisorClient::connect(endpoint, config).await)
+    }
 }
 
 fn autostartable_connection_failure(kind: ErrorKind) -> bool {

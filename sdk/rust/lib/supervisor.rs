@@ -309,7 +309,7 @@ pub(crate) fn current_effect_lineage() -> Option<[u8; 16]> {
 
 /// Open and validate one run-private journal without granting recovery directory authority to the
 /// runtime process itself.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[doc(hidden)]
 pub fn scan_supervised_runtime_state(
     local: &LocalBackend,
@@ -326,17 +326,38 @@ pub fn scan_supervised_runtime_state(
     .map_err(MicrosandboxError::Runtime)?;
     let open = |name: &str| -> MicrosandboxResult<std::fs::File> {
         let path = directory.join(name);
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(&path)
-            .map_err(|error| {
-                MicrosandboxError::Runtime(format!(
-                    "open supervised runtime state {}: {error}",
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let file = options.open(&path).map_err(|error| {
+            MicrosandboxError::Runtime(format!(
+                "open supervised runtime state {}: {error}",
+                path.display()
+            ))
+        })?;
+        let metadata = file.metadata()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            {
+                return Err(MicrosandboxError::Runtime(format!(
+                    "supervised runtime state is a reparse point: {}",
                     path.display()
-                ))
-            })?;
-        if !file.metadata()?.file_type().is_file() {
+                )));
+            }
+        }
+        if !metadata.file_type().is_file() {
             return Err(MicrosandboxError::Runtime(format!(
                 "supervised runtime state is not a regular file: {}",
                 path.display()
@@ -372,8 +393,8 @@ pub fn scan_supervised_runtime_state(
     })
 }
 
-/// Supervised descriptor journals are not yet a launch capability on non-Unix hosts.
-#[cfg(not(unix))]
+/// Supervised descriptor journals are not yet a launch capability on other hosts.
+#[cfg(not(any(unix, windows)))]
 #[doc(hidden)]
 pub fn scan_supervised_runtime_state(
     _local: &LocalBackend,
@@ -1183,6 +1204,25 @@ fn spawn(
             Ok(())
         });
     }
+    #[cfg(windows)]
+    {
+        // Match Unix setsid(): keep the home supervisor alive after the launching SDK exits.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        command.creation_flags(
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+        );
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+                return command.spawn().map_err(Into::into);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    #[cfg(not(windows))]
     command.spawn().map_err(Into::into)
 }
 
@@ -1195,7 +1235,24 @@ async fn connect(backend: &LocalBackend) -> Result<SupervisorClient, ClientError
                 .map_err(ClientError::from)?,
         ),
     );
-    SupervisorClient::connect(supervisor_endpoint(&home), config).await
+    let endpoint = supervisor_endpoint(&home);
+    #[cfg(windows)]
+    {
+        // On Windows, LocalConnector retries ERROR_FILE_NOT_FOUND until setup_timeout expires,
+        // turning an absent supervisor into ErrorKind::Timeout instead of NotFound. Probe once so
+        // autostart detects an absent pipe immediately while still retrying ERROR_PIPE_BUSY (231).
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint) {
+            Ok(stream) => SupervisorClient::connect_stream(stream, config).await,
+            Err(error) if error.raw_os_error() == Some(231) => {
+                SupervisorClient::connect(&endpoint, config).await
+            }
+            Err(error) => Err(ClientError::from(error)),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        SupervisorClient::connect(endpoint, config).await
+    }
 }
 
 fn autostartable_connection_failure(kind: ErrorKind) -> bool {
@@ -1516,12 +1573,14 @@ mod tests {
 
     #[test]
     fn supervised_create_options_round_trip_non_persisted_local_behavior() {
-        let mut source = SandboxConfig::default();
-        source.insecure = true;
-        source.registry_auth = Some(RegistryAuth::Anonymous);
-        source.ca_certs = vec![b"test-ca".to_vec()];
-        source.replace_existing = true;
-        source.replace_with_timeout = Duration::from_millis(1_234);
+        let mut source = SandboxConfig {
+            insecure: true,
+            registry_auth: Some(RegistryAuth::Anonymous),
+            ca_certs: vec![b"test-ca".to_vec()],
+            replace_existing: true,
+            replace_with_timeout: Duration::from_millis(1_234),
+            ..Default::default()
+        };
 
         let options = take_create_options(&mut source);
         let (requirements, inputs) = take_registry_auth(&mut source).unwrap();

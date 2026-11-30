@@ -91,6 +91,11 @@ pub struct MachineArgs {
     #[arg(long = "disk-locks-stdin", hide = true)]
     pub disk_locks_stdin: bool,
 
+    /// Adopt launcher-transferred supervised runtime state files and disk locks from stdin.
+    #[cfg(windows)]
+    #[arg(long = "runtime-state-stdin", hide = true)]
+    pub runtime_state_stdin: bool,
+
     /// Forward VM console output to stdout.
     #[arg(long = "forward")]
     pub forward_output: bool,
@@ -156,16 +161,42 @@ pub fn run(args: MachineArgs) -> ! {
     // Keep these sidecar handles on this never-returning stack until process teardown. They
     // are non-inheritable, so unrelated descendants cannot extend the sandbox's ownership.
     #[cfg(windows)]
-    let _disk_locks = if args.disk_locks_stdin {
+    let (_disk_locks, windows_runtime_state_files) = if args.disk_locks_stdin
+        && args.runtime_state_stdin
+    {
+        eprintln!("cannot combine --disk-locks-stdin and --runtime-state-stdin");
+        std::process::exit(2);
+    } else if args.runtime_state_stdin {
         // SAFETY: the private startup pipe carries handles duplicated exclusively into this
         // process by the launcher. No other runtime code has adopted them.
-        unsafe { microsandbox_runtime::disk_lock_handoff::receive(std::io::stdin().lock()) }
-            .unwrap_or_else(|error| {
-                eprintln!("failed to receive disk ownership: {error}");
+        match unsafe {
+            microsandbox_runtime::disk_lock_handoff::receive_supervised(std::io::stdin().lock())
+        } {
+            Ok((disk_locks, [journal, projection_a, projection_b])) => (
+                disk_locks,
+                Some(microsandbox_runtime::vm::RuntimeStateFiles {
+                    journal,
+                    projection_a,
+                    projection_b,
+                }),
+            ),
+            Err(error) => {
+                eprintln!("failed to receive supervised runtime handles: {error}");
                 std::process::exit(2);
-            })
+            }
+        }
+    } else if args.disk_locks_stdin {
+        // SAFETY: the private startup pipe carries handles duplicated exclusively into this
+        // process by the launcher. No other runtime code has adopted them.
+        let locks =
+            unsafe { microsandbox_runtime::disk_lock_handoff::receive(std::io::stdin().lock()) }
+                .unwrap_or_else(|error| {
+                    eprintln!("failed to receive disk ownership: {error}");
+                    std::process::exit(2);
+                });
+        (locks, None)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let launch = match load_launch_config(&args) {
         Ok(launch) => launch,
@@ -185,7 +216,32 @@ pub fn run(args: MachineArgs) -> ! {
         },
         None => None,
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let runtime_state_files = match (launch.runtime_supervision, windows_runtime_state_files) {
+        (Some(_), Some(files)) => {
+            if let Err(err) =
+                microsandbox_runtime::runtime_capability::validate_runtime_state_files([
+                    &files.journal,
+                    &files.projection_a,
+                    &files.projection_b,
+                ])
+            {
+                eprintln!("{err}");
+                std::process::exit(2);
+            }
+            Some(files)
+        }
+        (None, None) => None,
+        (Some(_), None) => {
+            eprintln!("supervised runtime launch requires --runtime-state-stdin");
+            std::process::exit(2);
+        }
+        (None, Some(_)) => {
+            eprintln!("--runtime-state-stdin requires supervised runtime launch config");
+            std::process::exit(2);
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
     let runtime_state_files = None;
     #[cfg(unix)]
     let parent_watchdog = match args

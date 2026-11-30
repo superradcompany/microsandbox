@@ -440,7 +440,7 @@ fn main() {
                     ),
                     exec_limits: true,
                     multi_tenant: cfg!(feature = "net"),
-                    runtime_supervision: cfg!(unix),
+                    runtime_supervision: cfg!(any(unix, windows)),
                 })
                 .expect("serialize capabilities");
             capabilities["deferred_command_bindings"] = true.into();

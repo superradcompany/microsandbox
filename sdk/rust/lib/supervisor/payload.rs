@@ -289,10 +289,12 @@ mod tests {
 
     #[test]
     fn restore_keeps_source_and_mode_but_never_transports_prepared_files() {
-        let mut config = SandboxConfig::default();
-        config.snapshot_restore_mode = SnapshotRestoreMode::DiskOnly;
-        config.snapshot_upper_source = Some("/caller/prepared/disk".into());
-        config.snapshot_base = Some("base:one".into());
+        let config = SandboxConfig {
+            snapshot_restore_mode: SnapshotRestoreMode::DiskOnly,
+            snapshot_upper_source: Some("/caller/prepared/disk".into()),
+            snapshot_base: Some("base:one".into()),
+            ..Default::default()
+        };
         let wire = supervisor_construction_document(
             &config,
             Some(SnapshotReference::Id("snap:one".into())),

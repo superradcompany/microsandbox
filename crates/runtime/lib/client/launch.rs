@@ -536,7 +536,7 @@ impl LaunchConfig {
             if supervision.sandbox_lineage_id == [0; 16] || supervision.runtime_boot_id == [0; 16] {
                 return Err("runtime supervision identities must be nonzero".into());
             }
-            if !cfg!(unix) {
+            if !cfg!(any(unix, windows)) {
                 return Err("runtime supervision descriptors are unavailable on this host".into());
             }
         }
@@ -685,7 +685,7 @@ mod tests {
         };
         assert_eq!(
             LaunchConfig::decode(&serde_json::to_vec(&launch).unwrap()).is_ok(),
-            cfg!(unix)
+            cfg!(any(unix, windows))
         );
         launch.runtime_supervision.as_mut().unwrap().runtime_boot_id = [0; 16];
         assert!(LaunchConfig::decode(&serde_json::to_vec(&launch).unwrap()).is_err());
