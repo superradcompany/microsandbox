@@ -25,6 +25,10 @@ In v0.8.2 and later, strict hostname policy also applies to UDP egress. The `msb
 
 In v0.8.2 and later, cached images record how they were pulled, and unauthenticated pulls reuse only public or locally loaded entries. Images cached by an older release are checked against the registry once, on the first pull that would reuse them. On multi-tenant hosts, clear or rotate any private layers already in `$MSB_HOME/cache`. The `"multi-tenant"` [`deployment_profile`](/configuration) also turns on `snapshots.copy_files` and, on Unix, `runtime.strict_host_files` and `runtime.patches` staging.
 
+In v0.8.4 and later, strict hostname policy also rejects non-HTTP payloads on intercepted TLS and plain TCP connections that only a hostname rule allows. WebSocket frames pass after the upstream server confirms the upgrade. The `msb` runtime enforces this, so upgrade `msb` and restart running sandboxes to apply it. To keep another protocol to such a destination, allow it with an IP, CIDR or group rule, or set `network.strict: false`. See [hostname rules and HTTPS](/networking/overview#hostname-rules-and-https).
+
+In v0.8.4 and later on Linux, stop and kill can verify a runtime whose `/proc` descriptors the caller cannot inspect, for example a runtime that holds `CAP_NET_BIND_SERVICE`. Runtimes from v0.8.3 and earlier do not publish the ownership record this fallback needs. If the updated SDK or CLI refuses to stop such a sandbox, shut it down gracefully with `request_stop`, then start it again with the updated runtime. See [wait for a state](/sandboxes/lifecycle#wait-for-a-state).
+
 ## SDK API migration
 
 Resource lookups return objects you can use directly. In the snapshot API, `Snapshot` represents a history and `Checkpoint` represents one immutable capture. Existing checkpoint IDs continue to identify the same artifacts.

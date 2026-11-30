@@ -1,0 +1,92 @@
+---
+title: "v0.8.4"
+sidebarTitle: "v0.8.4"
+description: "Prepare flat root disks from local image archives, and fix index-pinned pulls, guest device access, strict hostname enforcement and Linux shutdown."
+icon: "bolt"
+---
+
+November 30, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.8.4) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.8.3...v0.8.4)
+
+## New features
+
+**Boot flat root disks from local archives.** `msb load` and `msb image load` accept `--materialize layered|flat|all`, the same modes as `msb pull`. Without the flag, both commands follow the configured `sandbox_defaults.oci.root_disk.kind`. An image you build locally can now go straight from a Docker or OCI archive into a flat-root sandbox. Reloading the same archive can add a missing layout from layers already on disk. [Use local images](/how-to/docker/local-images)
+
+```bash
+msb load --input my-image.tar --materialize flat
+msb create my-image:latest --root-disk flat:2G --pull never
+```
+
+## Fixes
+
+- Pulls pinned to a multi-platform index digest work again. They failed with a digest mismatch in v0.8.2 and v0.8.3.
+- A Docker credential helper that returns an empty username and secret counts as no credentials. Pulls check the remaining registry aliases, then fall back to anonymous access.
+- Removing a checkpoint or snapshot group reclaims unused memory objects from its stopped source sandbox. Objects still linked by another snapshot or recovery capture are kept. [Snapshot commands](/cli/snapshot-commands)
+- A file mount over an existing file inside a read-only directory mount no longer stops the sandbox from starting.
+- Non-root guest processes can open `/dev/fuse` and `/dev/net/tun` in both security profiles. Kernel capability checks still apply. [Isolation](/security/isolation)
+- Traffic allowed by an address or group rule no longer goes through HTTP authority checks, so line protocols such as NATS work when the policy also has domain rules.
+- Strict hostname policy rejects non-HTTP payloads on intercepted TLS and plain TCP connections allowed only by a hostname rule. WebSocket frames pass after the upstream server confirms the upgrade. Secrets are no longer substituted into non-HTTP streams. [Hostname rules and HTTPS](/networking/overview#hostname-rules-and-https)
+- On Linux, stop and kill work when the caller cannot inspect the runtime's `/proc` descriptors, for example when the runtime holds `CAP_NET_BIND_SERVICE`.
+- A clean install of the `microsandbox` npm package includes the native addon, CLI and firmware for the current host again.
+- The installer replaces an existing `msb` or `microsandbox` command symlink that points to a directory instead of following it.
+- On Windows, local forks publish successfully, batch `msb fork --names` no longer overflows the stack, and stop waits for the runtime to exit before reclaiming memory files. Failed branch and checkpoint control requests are logged to `runtime.log`.
+
+## Before upgrading
+
+- **Strict hostname policy and non-HTTP traffic.** Non-HTTP protocols to destinations allowed only by hostname are now rejected under strict mode. [Before upgrading](/migrations/v0.8#before-upgrading)
+- **Linux runtimes from v0.8.3 and earlier.** Older runtimes lack the new ownership fallback for stop and kill. [Before upgrading](/migrations/v0.8#before-upgrading)
+- **Coming from v0.7?** Follow the [v0.7 to v0.8 migration guide](/migrations/v0.8).
+
+## Contributors
+
+Thank you to everyone who contributed to this release.
+
+<ul className="msb-release-contributors not-prose">
+  <li>
+    <a href="https://github.com/0xpolarzero">
+      <img src="https://avatars.githubusercontent.com/u/99199454?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@0xpolarzero</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/1AbdullahButt">
+      <img src="https://avatars.githubusercontent.com/u/168034895?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@1AbdullahButt</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/appcypher">
+      <img src="https://avatars.githubusercontent.com/u/20358651?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@appcypher</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/calmera">
+      <img src="https://avatars.githubusercontent.com/u/1478058?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@calmera</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/gezerui888">
+      <img src="https://avatars.githubusercontent.com/u/17674876?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@gezerui888</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/jackiectl2">
+      <img src="https://avatars.githubusercontent.com/u/305351710?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@jackiectl2</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/wasabihu">
+      <img src="https://avatars.githubusercontent.com/u/973168?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@wasabihu</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/ZainnQureshii">
+      <img src="https://avatars.githubusercontent.com/u/43629888?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@ZainnQureshii</span>
+    </a>
+  </li>
+</ul>
