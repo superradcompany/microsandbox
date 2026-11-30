@@ -18,7 +18,7 @@ use rand::Rng;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, Statement};
 use sha2::{Digest as _, Sha256};
 
-use crate::isolation::validate_profile;
+use crate::isolation::IsolationSupport;
 use crate::{
     SupervisorServiceError, SupervisorServiceResult, new_operation_id, new_supervisor_instance_id,
 };
@@ -57,6 +57,7 @@ pub struct RetainedCatalogBatch {
 }
 
 /// One durably claimed operation and its prepared external-effect identity.
+#[derive(Clone)]
 pub struct ClaimedOperation {
     /// Operation being reconciled.
     pub operation_id: OperationId,
@@ -148,9 +149,11 @@ pub struct SupervisorStore {
     write: DbWriteConnection,
     instance_id: microsandbox_protocol::supervisor::SupervisorInstanceId,
     cursor_key: [u8; 32],
+    isolation: IsolationSupport,
 }
 
 struct ResolvedSandbox {
+    jail_limits: microsandbox_protocol::supervisor::JailLimitRequest,
     lineage_id: SandboxLineageId,
     sandbox_name: String,
     intent_revision: u64,
@@ -163,11 +166,57 @@ struct ReplacementTarget {
     sandbox_id: Option<i32>,
 }
 
+/// A catalog-selected log source, not authority derived from a reusable sandbox name.
+pub(crate) struct LogOwner {
+    pub run_record: i64,
+    pub sandbox_id: i32,
+    pub name: String,
+    pub lineage: Vec<u8>,
+    pub boot: [u8; 16],
+}
+
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
 
 impl SupervisorStore {
+    /// Page through exact current-lineage boots, including stopped boots awaiting collection.
+    pub(crate) async fn log_owners(&self, after: i64) -> SupervisorServiceResult<Vec<LogOwner>> {
+        let rows = self.read.query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT sr.id, s.id AS sandbox_id, c.sandbox_name, c.sandbox_lineage_id, sr.runtime_boot_id FROM sandbox_local_control c JOIN sandbox s ON s.id = c.sandbox_id AND s.name = c.sandbox_name JOIN supervisor_run sr ON sr.sandbox_lineage_id = c.sandbox_lineage_id WHERE c.preferred_control_mode = 'supervised' AND sr.id > ? ORDER BY sr.id LIMIT 256",
+            [after.into()],
+        )).await?;
+        rows.into_iter()
+            .map(|row| {
+                let bytes: Vec<u8> = row.try_get("", "runtime_boot_id")?;
+                let boot: [u8; 16] = bytes.try_into().map_err(|_| {
+                    SupervisorServiceError::Backend("invalid runtime log boot identity".into())
+                })?;
+                Ok(LogOwner {
+                    run_record: row.try_get("", "id")?,
+                    sandbox_id: row.try_get("", "sandbox_id")?,
+                    name: row.try_get("", "sandbox_name")?,
+                    lineage: row.try_get("", "sandbox_lineage_id")?,
+                    boot,
+                })
+            })
+            .collect()
+    }
+
+    /// Call again under the name-transition guard before opening the output directory. A
+    /// historical boot may remain after deletion; it must never write into a replacement name.
+    pub(crate) async fn log_owner_is_current(
+        &self,
+        owner: &LogOwner,
+    ) -> SupervisorServiceResult<bool> {
+        Ok(self.read.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT 1 FROM sandbox_local_control c JOIN sandbox s ON s.id = c.sandbox_id AND s.name = c.sandbox_name JOIN supervisor_run sr ON sr.sandbox_lineage_id = c.sandbox_lineage_id WHERE s.id = ? AND s.name = ? AND c.sandbox_lineage_id = ? AND c.preferred_control_mode = 'supervised' AND sr.id = ? AND sr.runtime_boot_id = ?",
+            vec![owner.sandbox_id.into(), owner.name.clone().into(), owner.lineage.clone().into(), owner.run_record.into(), owner.boot.to_vec().into()],
+        )).await?.is_some())
+    }
+
     /// Wrap migrated catalog pools for one supervisor process.
     pub fn from_pools(pools: &DbPools) -> Self {
         let mut cursor_key = [0; 32];
@@ -177,7 +226,46 @@ impl SupervisorStore {
             write: pools.write().clone(),
             instance_id: new_supervisor_instance_id(),
             cursor_key,
+            isolation: IsolationSupport::default(),
         }
+    }
+
+    /// Construct only from an opaque proof produced by the same backend's enforcing route.
+    /// Ordinary callers and in-memory tests remain none-only through `from_pools`.
+    #[doc(hidden)]
+    pub fn from_pools_with_jailer_readiness(
+        pools: &DbPools,
+        readiness: microsandbox::runtime::SupervisorJailerReadiness,
+    ) -> Self {
+        Self {
+            isolation: IsolationSupport::from_readiness(readiness),
+            ..Self::from_pools(pools)
+        }
+    }
+
+    pub(crate) fn validate_isolation(&self, profile: &str) -> SupervisorServiceResult<()> {
+        self.isolation.validate(profile)
+    }
+
+    pub(crate) fn validate_jail_request(
+        &self,
+        profile: &str,
+        request: microsandbox_protocol::supervisor::JailLimitRequest,
+    ) -> SupervisorServiceResult<()> {
+        self.isolation.validate_request(profile, request)
+    }
+
+    pub(crate) fn isolation_profiles(&self) -> Vec<String> {
+        self.isolation.profiles()
+    }
+
+    pub(crate) fn with_isolation(mut self, isolation: IsolationSupport) -> Self {
+        self.isolation = isolation;
+        self
+    }
+
+    pub(crate) async fn wait_for_jail_probe(&self) {
+        self.isolation.wait_for_probe().await;
     }
 
     /// Return the process identity used by handshakes and status projections.
@@ -388,8 +476,16 @@ impl SupervisorStore {
         &self,
         durable: &DurableMutation<CreateSandboxIntent>,
     ) -> SupervisorServiceResult<AcceptedMutation> {
-        validate_profile(&durable.mutation.intent.isolation_profile)?;
-        if !durable.validate() {
+        self.isolation.validate_request(
+            &durable.mutation.intent.isolation_profile,
+            durable.mutation.intent.create_options.jail_limits,
+        )?;
+        if !durable.validate()
+            || durable
+                .input_requirements
+                .iter()
+                .any(|r| !matches!(r, InputRequirement::RegistryAuth { .. }))
+        {
             return Err(SupervisorServiceError::InvalidRequest(
                 "create mutation or transient input requirements are invalid".into(),
             ));
@@ -409,6 +505,21 @@ impl SupervisorStore {
             SupervisorServiceError::InvalidRequest("create intent could not be encoded".into())
         })?;
         let fingerprint = request_fingerprint("sandbox.create", &durable_payload);
+        if let Some(proof) = self.isolation.disk_proof(
+            &mutation.intent.isolation_profile,
+            mutation.intent.create_options.jail_limits,
+        )? {
+            // Replay does not depend on the continued existence of an old restore archive
+            // or bind source. The writer repeats deduplication before reserving anything.
+            if let Some(previous) =
+                replayed_acceptance(&self.read, mutation.supervisor_request_id, &fingerprint)
+                    .await?
+            {
+                return Ok(previous);
+            }
+            check_disk_document(&proof, &mutation.intent.spec, &mutation.intent.name, false)
+                .await?;
+        }
         let request_id = mutation.supervisor_request_id;
         let intent = mutation.intent.clone();
         let expected_revision = mutation.expected_catalog_revision;
@@ -437,8 +548,8 @@ impl SupervisorStore {
                     let observed = if requirements.is_empty() { "creating" } else { "absent" };
                     if replacement.is_none() {
                         transaction.execute_raw(statement(
-                            "INSERT INTO sandbox_local_control (sandbox_lineage_id, sandbox_name, preferred_control_mode, desired_lifecycle, observed_lifecycle, intent_revision, desired_config_generation, isolation_profile) VALUES (?, ?, 'supervised', 'running', ?, 1, 1, ?)",
-                            vec![intent.sandbox_lineage_id.0.to_vec().into(), intent.name.clone().into(), observed.into(), intent.isolation_profile.clone().into()],
+                            "INSERT INTO sandbox_local_control (sandbox_lineage_id, sandbox_name, preferred_control_mode, desired_lifecycle, observed_lifecycle, intent_revision, desired_config_generation, isolation_profile, jail_limits_requested) VALUES (?, ?, 'supervised', 'running', ?, 1, 1, ?, ?)",
+                            vec![intent.sandbox_lineage_id.0.to_vec().into(), intent.name.clone().into(), observed.into(), intent.isolation_profile.clone().into(), encode_jail_request(&intent.create_options.jail_limits)?.into()],
                         )).await?;
                     }
                     let accepted = accepted_operation(
@@ -464,6 +575,7 @@ impl SupervisorStore {
                             accepted.operation_id,
                             &replaced,
                             &intent.isolation_profile,
+                            &intent.create_options.jail_limits,
                         )
                         .await?;
                     }
@@ -484,8 +596,16 @@ impl SupervisorStore {
         &self,
         durable: &DurableMutation<RestoreSnapshotIntent>,
     ) -> SupervisorServiceResult<AcceptedMutation> {
-        validate_profile(&durable.mutation.intent.isolation_profile)?;
-        if !durable.validate() {
+        self.isolation.validate_request(
+            &durable.mutation.intent.isolation_profile,
+            durable.mutation.intent.create_options.jail_limits,
+        )?;
+        if !durable.validate()
+            || durable
+                .input_requirements
+                .iter()
+                .any(|r| !matches!(r, InputRequirement::RegistryAuth { .. }))
+        {
             return Err(SupervisorServiceError::InvalidRequest(
                 "restore mutation or transient input requirements are invalid".into(),
             ));
@@ -505,6 +625,26 @@ impl SupervisorStore {
             SupervisorServiceError::InvalidRequest("restore intent could not be encoded".into())
         })?;
         let fingerprint = request_fingerprint("snapshot.restore", &durable_payload);
+        if let Some(proof) = self.isolation.disk_proof(
+            &mutation.intent.isolation_profile,
+            mutation.intent.create_options.jail_limits,
+        )? {
+            // Replay does not depend on the continued existence of an old restore archive
+            // or bind source. The writer repeats deduplication before reserving anything.
+            if let Some(previous) =
+                replayed_acceptance(&self.read, mutation.supervisor_request_id, &fingerprint)
+                    .await?
+            {
+                return Ok(previous);
+            }
+            check_disk_document(
+                &proof,
+                &mutation.intent.options,
+                &mutation.intent.name,
+                true,
+            )
+            .await?;
+        }
         let request_id = mutation.supervisor_request_id;
         let intent = mutation.intent.clone();
         let expected_revision = mutation.expected_catalog_revision;
@@ -533,8 +673,8 @@ impl SupervisorStore {
                     let observed = if requirements.is_empty() { "creating" } else { "absent" };
                     if replacement.is_none() {
                         transaction.execute_raw(statement(
-                            "INSERT INTO sandbox_local_control (sandbox_lineage_id, sandbox_name, preferred_control_mode, desired_lifecycle, observed_lifecycle, intent_revision, desired_config_generation, isolation_profile) VALUES (?, ?, 'supervised', 'running', ?, 1, 1, ?)",
-                            vec![intent.sandbox_lineage_id.0.to_vec().into(), intent.name.clone().into(), observed.into(), intent.isolation_profile.clone().into()],
+                            "INSERT INTO sandbox_local_control (sandbox_lineage_id, sandbox_name, preferred_control_mode, desired_lifecycle, observed_lifecycle, intent_revision, desired_config_generation, isolation_profile, jail_limits_requested) VALUES (?, ?, 'supervised', 'running', ?, 1, 1, ?, ?)",
+                            vec![intent.sandbox_lineage_id.0.to_vec().into(), intent.name.clone().into(), observed.into(), intent.isolation_profile.clone().into(), encode_jail_request(&intent.create_options.jail_limits)?.into()],
                         )).await?;
                     }
                     let accepted = accepted_operation(
@@ -560,6 +700,7 @@ impl SupervisorStore {
                             accepted.operation_id,
                             &replaced,
                             &intent.isolation_profile,
+                            &intent.create_options.jail_limits,
                         )
                         .await?;
                     }
@@ -614,7 +755,14 @@ impl SupervisorStore {
                     assert_catalog_revision(&transaction, expected_revision).await?;
                     let source = resolve_sandbox(&transaction, &intent.sandbox).await?;
                     // Children inherit the source policy; reject before reserving any child.
-                    validate_profile(&source.isolation_profile)?;
+                    self.isolation.validate_request(&source.isolation_profile, source.jail_limits)?;
+                    if let Some(proof) = self.isolation.disk_proof(&source.isolation_profile, source.jail_limits)? {
+                        check_disk_record(&proof, &transaction, &source.sandbox_name).await?;
+                        for child in &intent.children {
+                            let spec = child.patch.as_ref().ok_or_else(|| SupervisorServiceError::InvalidJailLimits("cannot verify missing fork storage layout".into()))?;
+                            check_disk_document(&proof, spec, &child.name, false).await?;
+                        }
+                    }
                     for child in &intent.children {
                         assert_lineage_available(
                             &transaction,
@@ -641,8 +789,8 @@ impl SupervisorStore {
                     )).await?;
                     for child in &intent.children {
                         transaction.execute_raw(statement(
-                            "INSERT INTO sandbox_local_control (sandbox_lineage_id, sandbox_name, preferred_control_mode, desired_lifecycle, observed_lifecycle, intent_revision, desired_config_generation, isolation_profile) VALUES (?, ?, 'supervised', 'running', 'creating', 1, 1, ?)",
-                            vec![child.sandbox_lineage_id.0.to_vec().into(), child.name.clone().into(), source.isolation_profile.clone().into()],
+                            "INSERT INTO sandbox_local_control (sandbox_lineage_id, sandbox_name, preferred_control_mode, desired_lifecycle, observed_lifecycle, intent_revision, desired_config_generation, isolation_profile, jail_limits_requested) VALUES (?, ?, 'supervised', 'running', 'creating', 1, 1, ?, ?)",
+                            vec![child.sandbox_lineage_id.0.to_vec().into(), child.name.clone().into(), source.isolation_profile.clone().into(), encode_jail_request(&source.jail_limits)?.into()],
                         )).await?;
                     }
                     let accepted = accepted_operation(
@@ -719,7 +867,10 @@ impl SupervisorStore {
                     assert_catalog_revision(&transaction, expected_revision).await?;
                     let target = resolve_sandbox(&transaction, &locator).await?;
                     if matches!(kind, "sandbox.start" | "sandbox.restart") {
-                        validate_profile(&target.isolation_profile)?;
+                        self.validate_jail_request(&target.isolation_profile, target.jail_limits)?;
+                        if let Some(proof) = self.isolation.disk_proof(&target.isolation_profile, target.jail_limits)? {
+                            check_disk_record(&proof, &transaction, &target.sandbox_name).await?;
+                        }
                     }
                     let revision = next_catalog_revision(&transaction).await?;
                     let intent_revision = target.intent_revision + 1;
@@ -775,7 +926,7 @@ impl SupervisorStore {
             ));
         }
         if let Some(profile) = &mutation.intent.isolation_profile {
-            validate_profile(profile)?;
+            self.validate_isolation(profile)?;
         }
         let fingerprint = request_fingerprint("sandbox.start", exact_payload);
         let request_id = mutation.supervisor_request_id;
@@ -794,11 +945,11 @@ impl SupervisorStore {
                     assert_catalog_revision(&transaction, expected_revision).await?;
                     let query = match &intent.sandbox {
                         SandboxLocator::Lineage { lineage_id } => statement(
-                            "SELECT sandbox_lineage_id, sandbox_name, intent_revision, preferred_control_mode, observed_lifecycle, isolation_profile FROM sandbox_local_control WHERE sandbox_lineage_id = ?",
+                            "SELECT sandbox_lineage_id, sandbox_name, intent_revision, preferred_control_mode, observed_lifecycle, isolation_profile, jail_limits_requested FROM sandbox_local_control WHERE sandbox_lineage_id = ?",
                             vec![lineage_id.0.to_vec().into()],
                         ),
                         SandboxLocator::Name { name } => statement(
-                            "SELECT sandbox_lineage_id, sandbox_name, intent_revision, preferred_control_mode, observed_lifecycle, isolation_profile FROM sandbox_local_control WHERE sandbox_name = ?",
+                            "SELECT sandbox_lineage_id, sandbox_name, intent_revision, preferred_control_mode, observed_lifecycle, isolation_profile, jail_limits_requested FROM sandbox_local_control WHERE sandbox_name = ?",
                             vec![name.clone().into()],
                         ),
                     };
@@ -835,6 +986,19 @@ impl SupervisorStore {
                     // completion commits the direct/stopped state atomically.
                     let direct_handoff = existing_control_mode == "supervised"
                         && requested_control_mode == "direct";
+                    let recorded_profile: String = row.try_get("", "isolation_profile")?;
+                    if recorded_profile != crate::isolation::NONE && intent.isolation_profile.as_ref().is_some_and(|next| next != &recorded_profile) {
+                        return Err(SupervisorServiceError::Conflict("isolation is pinned to this lineage; create a new sandbox to change it".into()));
+                    }
+                    // Direct launch cannot enforce the host jail. A simultaneous request to
+                    // clear the profile must not turn this ownership transfer into a downgrade.
+                    if requested_control_mode == "direct" && (recorded_profile != "none"
+                        || intent.isolation_profile.as_deref().is_some_and(|profile| profile != "none")) {
+                        self.validate_isolation(&recorded_profile)?;
+                        return Err(SupervisorServiceError::Conflict(
+                            "direct mode cannot enforce the sandbox isolation profile".into(),
+                        ));
+                    }
                     let control_mode = if direct_handoff {
                         existing_control_mode
                     } else {
@@ -844,10 +1008,14 @@ impl SupervisorStore {
                     let observed_lifecycle = if direct_handoff { "stopped" } else { "starting" };
                     let isolation_profile = intent
                         .isolation_profile
-                        .unwrap_or(row.try_get("", "isolation_profile")?);
+                        .unwrap_or(recorded_profile);
                     // Omission preserves the recorded policy, never an implicit downgrade.
                     // This also prevents an unsupported policy escaping via direct handoff.
-                    validate_profile(&isolation_profile)?;
+                    let limits = decode_optional(row.try_get("", "jail_limits_requested")?, "requested jail limits")?.unwrap_or_default();
+                    self.validate_jail_request(&isolation_profile, limits)?;
+                    if let Some(proof) = self.isolation.disk_proof(&isolation_profile, limits)? {
+                        check_disk_record(&proof, &transaction, &row.try_get::<String>("", "sandbox_name")?).await?;
+                    }
                     let revision = next_catalog_revision(&transaction).await?;
                     let updated = transaction.execute_raw(statement(
                         "UPDATE sandbox_local_control SET preferred_control_mode = ?, isolation_profile = ?, desired_lifecycle = ?, observed_lifecycle = ?, intent_revision = ?, updated_at = CURRENT_TIMESTAMP WHERE sandbox_lineage_id = ? AND observed_lifecycle IN ('stopped', 'failed')",
@@ -896,12 +1064,85 @@ impl SupervisorStore {
         locator: &SandboxLocator,
         exact_payload: &[u8],
     ) -> SupervisorServiceResult<AcceptedMutation> {
+        if kind == "sandbox.modify" {
+            return Err(SupervisorServiceError::InvalidRequest(
+                "modify requires typed transient-input admission".into(),
+            ));
+        }
+        self.accept_scoped_with_inputs(
+            kind,
+            request_id,
+            expected_revision,
+            locator,
+            exact_payload,
+            exact_payload,
+            &[],
+        )
+        .await
+    }
+
+    /// Validate and normalize the inner document before SQLite sees any application bytes.
+    /// The replay fingerprint covers the durable declaration, never a transient delivery.
+    pub(crate) async fn accept_modify(
+        &self,
+        durable: &DurableMutation<microsandbox_protocol::supervisor::ModifySandboxIntent>,
+    ) -> SupervisorServiceResult<AcceptedMutation> {
+        let invalid = || {
+            SupervisorServiceError::InvalidRequest(
+                "invalid secret slots or modification patch".into(),
+            )
+        };
+        let mut mutation = durable.mutation.clone();
+        if !durable.validate() || mutation.intent.patch.schema_generation != 1 {
+            return Err(invalid());
+        }
+        let patch: microsandbox_types::SandboxModificationPatch =
+            wire::decode_record(&mutation.intent.patch.cbor).map_err(|_| invalid())?;
+        if patch.secrets.iter().any(|s| !s.value.is_empty()) {
+            return Err(invalid());
+        }
+        for requirement in &durable.input_requirements {
+            let InputRequirement::InlineSecret { slot_id } = requirement else {
+                return Err(invalid());
+            };
+            let Some(secret) = patch.secrets.get((slot_id.0 - 1) as usize) else {
+                return Err(invalid());
+            };
+            if secret.name.is_empty() || secret.source.is_some() {
+                return Err(invalid());
+            }
+        }
+        // Discard unknown inner fields, including any sender-provided opaque bytes.
+        mutation.intent.patch.cbor = wire::encode(&patch).map_err(|_| invalid())?;
+        self.accept_scoped_with_inputs(
+            "sandbox.modify",
+            mutation.supervisor_request_id,
+            mutation.expected_catalog_revision,
+            &mutation.intent.sandbox,
+            &wire::encode(&mutation).map_err(|_| invalid())?,
+            &wire::encode(durable).map_err(|_| invalid())?,
+            &durable.input_requirements,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn accept_scoped_with_inputs(
+        &self,
+        kind: &'static str,
+        request_id: SupervisorRequestId,
+        expected_revision: Option<u64>,
+        locator: &SandboxLocator,
+        exact_payload: &[u8],
+        fingerprint_payload: &[u8],
+        requirements: &[InputRequirement],
+    ) -> SupervisorServiceResult<AcceptedMutation> {
         if !request_id.is_uuid_v7() {
             return Err(SupervisorServiceError::InvalidRequest(
                 "supervisor_request_id must be a UUIDv7".into(),
             ));
         }
-        let fingerprint = request_fingerprint(kind, exact_payload);
+        let fingerprint = request_fingerprint(kind, fingerprint_payload);
         let locator = locator.clone();
         self.write
             .transaction(|transaction| {
@@ -928,7 +1169,7 @@ impl SupervisorStore {
                         target.lineage_id,
                         intent_revision,
                         revision,
-                        false,
+                        !requirements.is_empty(),
                     );
                     persist_acceptance(
                         &transaction,
@@ -937,7 +1178,7 @@ impl SupervisorStore {
                         &fingerprint,
                         &accepted,
                         &target.sandbox_name,
-                        &[],
+                        requirements,
                     )
                     .await?;
                     Ok((
@@ -959,11 +1200,11 @@ impl SupervisorStore {
     ) -> SupervisorServiceResult<SandboxRecord> {
         let statement = match locator {
             SandboxLocator::Lineage { lineage_id } => statement(
-                "SELECT c.sandbox_lineage_id, c.sandbox_name, c.preferred_control_mode, c.desired_lifecycle, c.observed_lifecycle, c.intent_revision, c.desired_config_generation, c.isolation_profile, (SELECT r.runtime_boot_id FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS runtime_boot_id, (SELECT r.agent_endpoint FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS agent_endpoint, (SELECT o.operation_id FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND o.lifecycle IN ('pending', 'running', 'blocked', 'recovering') ORDER BY o.created_at, o.rowid LIMIT 1) AS active_operation_id, (SELECT COALESCE(o.blocker, o.terminal_result_or_error) FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND (o.blocker IS NOT NULL OR (o.lifecycle = 'failed' AND o.terminal_result_or_error IS NOT NULL)) ORDER BY o.updated_at DESC, o.rowid DESC LIMIT 1) AS recovery_error FROM sandbox_local_control c WHERE c.sandbox_lineage_id = ?",
+                "SELECT c.sandbox_lineage_id, c.sandbox_name, c.preferred_control_mode, c.desired_lifecycle, c.observed_lifecycle, c.intent_revision, c.desired_config_generation, c.isolation_profile, c.jail_limits_requested, (SELECT r.jail_limits_applied FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS jail_limits_applied, (SELECT r.runtime_boot_id FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS runtime_boot_id, (SELECT r.agent_endpoint FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS agent_endpoint, (SELECT o.operation_id FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND o.lifecycle IN ('pending', 'running', 'blocked', 'recovering') ORDER BY o.created_at, o.rowid LIMIT 1) AS active_operation_id, (SELECT COALESCE(o.blocker, o.terminal_result_or_error) FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND (o.blocker IS NOT NULL OR (o.lifecycle = 'failed' AND o.terminal_result_or_error IS NOT NULL)) ORDER BY o.updated_at DESC, o.rowid DESC LIMIT 1) AS recovery_error FROM sandbox_local_control c WHERE c.sandbox_lineage_id = ?",
                 vec![lineage_id.0.to_vec().into()],
             ),
             SandboxLocator::Name { name } => statement(
-                "SELECT c.sandbox_lineage_id, c.sandbox_name, c.preferred_control_mode, c.desired_lifecycle, c.observed_lifecycle, c.intent_revision, c.desired_config_generation, c.isolation_profile, (SELECT r.runtime_boot_id FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS runtime_boot_id, (SELECT r.agent_endpoint FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS agent_endpoint, (SELECT o.operation_id FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND o.lifecycle IN ('pending', 'running', 'blocked', 'recovering') ORDER BY o.created_at, o.rowid LIMIT 1) AS active_operation_id, (SELECT COALESCE(o.blocker, o.terminal_result_or_error) FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND (o.blocker IS NOT NULL OR (o.lifecycle = 'failed' AND o.terminal_result_or_error IS NOT NULL)) ORDER BY o.updated_at DESC, o.rowid DESC LIMIT 1) AS recovery_error FROM sandbox_local_control c WHERE c.sandbox_name = ?",
+                "SELECT c.sandbox_lineage_id, c.sandbox_name, c.preferred_control_mode, c.desired_lifecycle, c.observed_lifecycle, c.intent_revision, c.desired_config_generation, c.isolation_profile, c.jail_limits_requested, (SELECT r.jail_limits_applied FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS jail_limits_applied, (SELECT r.runtime_boot_id FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS runtime_boot_id, (SELECT r.agent_endpoint FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS agent_endpoint, (SELECT o.operation_id FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND o.lifecycle IN ('pending', 'running', 'blocked', 'recovering') ORDER BY o.created_at, o.rowid LIMIT 1) AS active_operation_id, (SELECT COALESCE(o.blocker, o.terminal_result_or_error) FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND (o.blocker IS NOT NULL OR (o.lifecycle = 'failed' AND o.terminal_result_or_error IS NOT NULL)) ORDER BY o.updated_at DESC, o.rowid DESC LIMIT 1) AS recovery_error FROM sandbox_local_control c WHERE c.sandbox_name = ?",
                 vec![name.clone().into()],
             ),
         };
@@ -1002,7 +1243,7 @@ impl SupervisorStore {
         let rows = self
             .read
             .query_all_raw(statement(
-                "SELECT c.rowid AS cursor_rowid, c.sandbox_lineage_id, c.sandbox_name, c.preferred_control_mode, c.desired_lifecycle, c.observed_lifecycle, c.intent_revision, c.desired_config_generation, c.isolation_profile, (SELECT r.runtime_boot_id FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS runtime_boot_id, (SELECT r.agent_endpoint FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS agent_endpoint, (SELECT o.operation_id FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND o.lifecycle IN ('pending', 'running', 'blocked', 'recovering') ORDER BY o.created_at, o.rowid LIMIT 1) AS active_operation_id, (SELECT COALESCE(o.blocker, o.terminal_result_or_error) FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND (o.blocker IS NOT NULL OR (o.lifecycle = 'failed' AND o.terminal_result_or_error IS NOT NULL)) ORDER BY o.updated_at DESC, o.rowid DESC LIMIT 1) AS recovery_error FROM sandbox_local_control c WHERE c.rowid > ? ORDER BY c.rowid LIMIT ?",
+                "SELECT c.rowid AS cursor_rowid, c.sandbox_lineage_id, c.sandbox_name, c.preferred_control_mode, c.desired_lifecycle, c.observed_lifecycle, c.intent_revision, c.desired_config_generation, c.isolation_profile, c.jail_limits_requested, (SELECT r.jail_limits_applied FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS jail_limits_applied, (SELECT r.runtime_boot_id FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS runtime_boot_id, (SELECT r.agent_endpoint FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS agent_endpoint, (SELECT o.operation_id FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND o.lifecycle IN ('pending', 'running', 'blocked', 'recovering') ORDER BY o.created_at, o.rowid LIMIT 1) AS active_operation_id, (SELECT COALESCE(o.blocker, o.terminal_result_or_error) FROM supervisor_operation o WHERE o.sandbox_name = c.sandbox_name AND (o.blocker IS NOT NULL OR (o.lifecycle = 'failed' AND o.terminal_result_or_error IS NOT NULL)) ORDER BY o.updated_at DESC, o.rowid DESC LIMIT 1) AS recovery_error FROM sandbox_local_control c WHERE c.rowid > ? ORDER BY c.rowid LIMIT ?",
                 vec![after_rowid.into(), (i64::from(limit) + 1).into()],
             ))
             .await?;
@@ -1523,7 +1764,7 @@ impl SupervisorStore {
                     ).await?;
                     let issued = transaction.query_all_raw(Statement::from_string(
                         DatabaseBackend::Sqlite,
-                        "SELECT e.effect_id, e.operation_id, e.sandbox_lineage_id, e.external_receipt_or_evidence, o.sandbox_name, r.replaced_lineage_id, r.replaced_sandbox_id, r.new_isolation_profile FROM supervisor_effect e JOIN supervisor_operation o ON o.operation_id = e.operation_id LEFT JOIN supervisor_replacement r ON r.operation_id = e.operation_id AND r.state = 'staged' WHERE e.state = 'issued'",
+                        "SELECT e.effect_id, e.operation_id, e.sandbox_lineage_id, e.external_receipt_or_evidence, o.sandbox_name, r.replaced_lineage_id, r.replaced_sandbox_id, r.new_isolation_profile, r.jail_limits_requested FROM supervisor_effect e JOIN supervisor_operation o ON o.operation_id = e.operation_id LEFT JOIN supervisor_replacement r ON r.operation_id = e.operation_id AND r.state = 'staged' WHERE e.state = 'issued'",
                     )).await?;
                     for row in issued {
                         let effect_id: Vec<u8> = row.try_get("", "effect_id")?;
@@ -1564,13 +1805,14 @@ impl SupervisorStore {
                                 )).await?;
                             } else {
                                 let isolation_profile: String = row.try_get("", "new_isolation_profile")?;
+                                let replacement_limits: Option<Vec<u8>> = row.try_get("", "jail_limits_requested")?;
                                 transaction.execute_raw(statement(
                                     "DELETE FROM sandbox_local_control WHERE sandbox_lineage_id = ?",
                                     vec![replaced_lineage.0.to_vec().into()],
                                 )).await?;
                                 transaction.execute_raw(statement(
-                                    "INSERT INTO sandbox_local_control (sandbox_lineage_id, sandbox_id, sandbox_name, preferred_control_mode, desired_lifecycle, observed_lifecycle, intent_revision, desired_config_generation, isolation_profile) VALUES (?, (SELECT id FROM sandbox WHERE name = ?), ?, 'supervised', 'running', 'uncertain', 1, 1, ?)",
-                                    vec![lineage_id.0.to_vec().into(), sandbox_name.clone().into(), sandbox_name.clone().into(), isolation_profile.into()],
+                                    "INSERT INTO sandbox_local_control (sandbox_lineage_id, sandbox_id, sandbox_name, preferred_control_mode, desired_lifecycle, observed_lifecycle, intent_revision, desired_config_generation, isolation_profile, jail_limits_requested) VALUES (?, (SELECT id FROM sandbox WHERE name = ?), ?, 'supervised', 'running', 'uncertain', 1, 1, ?, ?)",
+                                    vec![lineage_id.0.to_vec().into(), sandbox_name.clone().into(), sandbox_name.clone().into(), isolation_profile.into(), replacement_limits.into()],
                                 )).await?;
                                 transaction.execute_raw(statement(
                                     "UPDATE supervisor_replacement SET state = 'failed_after_commit', resolved_at = CURRENT_TIMESTAMP WHERE operation_id = ? AND state = 'staged'",
@@ -1708,8 +1950,8 @@ impl SupervisorStore {
 
     /// Return active supervised runtimes that have no lifecycle operation in flight.
     ///
-    /// The caller must still prove that both the name transition and runtime lifecycle locks are
-    /// free. A `Running` database row alone is deliberately not evidence that a process is alive.
+    /// The caller must also observe process termination while holding both lifecycle locks.
+    /// Neither a `Running` row nor a released lock is a kernel process-liveness observation.
     pub async fn active_runtime_monitors(&self) -> SupervisorServiceResult<Vec<MonitoredRuntime>> {
         let rows = self
             .read
@@ -1732,7 +1974,7 @@ impl SupervisorStore {
             .collect()
     }
 
-    /// Commit one exact runtime as crashed after kernel-observed exit and free ownership locks.
+    /// Commit one exact legacy supervised runtime after kernel-observed exit and free locks.
     ///
     /// Every identity and ownership predicate is rechecked inside the transaction. This makes a
     /// stale observation harmless if a replacement boot, ownership handoff, or operation won the
@@ -1748,7 +1990,7 @@ impl SupervisorStore {
                 async move {
                 let row = transaction
                     .query_one_raw(statement(
-                        "SELECT c.desired_lifecycle, s.ephemeral FROM supervisor_run sr JOIN run r ON r.id = sr.run_id JOIN sandbox_local_control c ON c.sandbox_lineage_id = sr.sandbox_lineage_id JOIN sandbox s ON s.id = c.sandbox_id WHERE sr.id = ? AND sr.run_id = ? AND sr.sandbox_lineage_id = ? AND sr.terminal_at IS NULL AND sr.control_mode = 'supervised' AND r.status = 'Running' AND c.sandbox_id = ? AND c.sandbox_name = ? AND c.preferred_control_mode = 'supervised' AND r.pid IS ? AND NOT EXISTS (SELECT 1 FROM supervisor_operation o WHERE o.sandbox_lineage_id = sr.sandbox_lineage_id AND o.lifecycle IN ('pending', 'running', 'blocked', 'recovering'))",
+                        "SELECT c.desired_lifecycle, s.ephemeral FROM supervisor_run sr JOIN run r ON r.id = sr.run_id JOIN sandbox_local_control c ON c.sandbox_lineage_id = sr.sandbox_lineage_id JOIN sandbox s ON s.id = c.sandbox_id WHERE sr.id = ? AND sr.run_id = ? AND sr.sandbox_lineage_id = ? AND sr.terminal_at IS NULL AND sr.control_mode = 'supervised' AND r.status = 'Running' AND c.sandbox_id = ? AND c.sandbox_name = ? AND c.preferred_control_mode = 'supervised' AND r.pid IS ? AND sr.jail_plan_digest IS NULL AND (sr.process_identity IS NULL OR substr(sr.process_identity, 1, 8) != X'4d5342484f535431') AND NOT EXISTS (SELECT 1 FROM supervisor_resource_reservation reservation WHERE reservation.run_id = sr.run_id) AND NOT EXISTS (SELECT 1 FROM supervisor_operation o WHERE o.sandbox_lineage_id = sr.sandbox_lineage_id AND o.lifecycle IN ('pending', 'running', 'blocked', 'recovering'))",
                         vec![
                             runtime.supervisor_run_id.into(),
                             runtime.run_id.into(),
@@ -1766,8 +2008,9 @@ impl SupervisorStore {
                 let ephemeral: bool = row.try_get("", "ephemeral")?;
                 let stopped = desired_lifecycle != "running";
 
-                // The released lifecycle lock is the process-death proof. Keep the conditional
-                // write as a final fence against any catalog repair outside this transaction.
+                // The caller checked kernel exit, not merely a released lock. This legacy path
+                // must never retire a jailed/prepared run: those additionally require exact
+                // cgroup emptiness and backing reconciliation before host reservations retire.
                 let update = transaction
                     .execute_raw(statement(
                         "UPDATE run SET status = 'Terminated', termination_reason = 'InternalError', termination_detail = 'supervisor observed released runtime ownership', terminated_at = CURRENT_TIMESTAMP WHERE id = ? AND sandbox_id = ? AND status = 'Running'",
@@ -2257,13 +2500,14 @@ impl SupervisorStore {
                         vec![lifecycle.into(), operation_id.0.to_vec().into()],
                     )).await?;
                     let replacement = transaction.query_one_raw(statement(
-                        "SELECT replaced_lineage_id, replaced_sandbox_id, new_isolation_profile FROM supervisor_replacement WHERE operation_id = ? AND state = 'staged'",
+                        "SELECT replaced_lineage_id, replaced_sandbox_id, new_isolation_profile, jail_limits_requested FROM supervisor_replacement WHERE operation_id = ? AND state = 'staged'",
                         vec![operation_id.0.to_vec().into()],
                     )).await?;
                     if let Some(replacement) = &replacement {
                         let replaced_lineage = fixed_16(replacement.try_get("", "replaced_lineage_id")?)?;
                         let replaced_sandbox_id: Option<i32> = replacement.try_get("", "replaced_sandbox_id")?;
                         let isolation_profile: String = replacement.try_get("", "new_isolation_profile")?;
+                        let replacement_limits: Option<Vec<u8>> = replacement.try_get("", "jail_limits_requested")?;
                         let prior_identity_survived = if let Some(replaced_sandbox_id) = replaced_sandbox_id {
                             transaction.query_one_raw(statement(
                                 "SELECT 1 AS present FROM sandbox WHERE id = ? AND name = ?",
@@ -2280,8 +2524,8 @@ impl SupervisorStore {
                                 vec![replaced_lineage.0.to_vec().into()],
                             )).await?;
                             transaction.execute_raw(statement(
-                                "INSERT INTO sandbox_local_control (sandbox_lineage_id, sandbox_id, sandbox_name, preferred_control_mode, desired_lifecycle, observed_lifecycle, intent_revision, desired_config_generation, isolation_profile) VALUES (?, (SELECT id FROM sandbox WHERE name = ?), ?, 'supervised', 'running', ?, 1, 1, ?)",
-                                vec![sandbox_lineage_id.0.to_vec().into(), sandbox_name.clone().into(), sandbox_name.clone().into(), if lifecycle == "succeeded" { "running" } else { "failed" }.into(), isolation_profile.into()],
+                                "INSERT INTO sandbox_local_control (sandbox_lineage_id, sandbox_id, sandbox_name, preferred_control_mode, desired_lifecycle, observed_lifecycle, intent_revision, desired_config_generation, isolation_profile, jail_limits_requested) VALUES (?, (SELECT id FROM sandbox WHERE name = ?), ?, 'supervised', 'running', ?, 1, 1, ?, ?)",
+                                vec![sandbox_lineage_id.0.to_vec().into(), sandbox_name.clone().into(), sandbox_name.clone().into(), if lifecycle == "succeeded" { "running" } else { "failed" }.into(), isolation_profile.into(), replacement_limits.into()],
                             )).await?;
                             transaction.execute_raw(statement(
                                 "UPDATE supervisor_replacement SET state = ?, resolved_at = CURRENT_TIMESTAMP WHERE operation_id = ? AND state = 'staged'",
@@ -2358,7 +2602,7 @@ impl SupervisorStore {
                             let launch_attempt = matches!(operation_kind.as_str(), "sandbox.create" | "sandbox.start" | "sandbox.restart" | "snapshot.restore")
                                 .then(|| effect_id.clone());
                             transaction.execute_raw(statement(
-                                "INSERT INTO supervisor_run (run_id, sandbox_lineage_id, control_mode, runtime_boot_id, launch_attempt_id, observed_lifecycle, active_config_generation, runtime_revision, process_identity, agent_endpoint, activated_at) VALUES (?, ?, 'supervised', ?, ?, ?, (SELECT desired_config_generation FROM sandbox_local_control WHERE sandbox_lineage_id = ?), ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(runtime_boot_id) DO UPDATE SET run_id = excluded.run_id, observed_lifecycle = excluded.observed_lifecycle, active_config_generation = excluded.active_config_generation, runtime_revision = excluded.runtime_revision, process_identity = excluded.process_identity, agent_endpoint = excluded.agent_endpoint, terminal_at = NULL, terminal_disposition = NULL",
+                                "INSERT INTO supervisor_run (run_id, sandbox_lineage_id, control_mode, runtime_boot_id, launch_attempt_id, observed_lifecycle, active_config_generation, runtime_revision, process_identity, agent_endpoint, activated_at) VALUES (?, ?, 'supervised', ?, ?, ?, (SELECT desired_config_generation FROM sandbox_local_control WHERE sandbox_lineage_id = ?), ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(runtime_boot_id) DO UPDATE SET run_id = excluded.run_id, observed_lifecycle = excluded.observed_lifecycle, active_config_generation = excluded.active_config_generation, runtime_revision = excluded.runtime_revision, process_identity = COALESCE(supervisor_run.process_identity, excluded.process_identity), agent_endpoint = excluded.agent_endpoint, terminal_at = NULL, terminal_disposition = NULL",
                                 vec![runtime.run_id.into(), claimed.sandbox_lineage_id.0.to_vec().into(), runtime.runtime_boot_id.0.to_vec().into(), launch_attempt.into(), runtime.lifecycle.clone().into(), claimed.sandbox_lineage_id.0.to_vec().into(), runtime.runtime_revision.into(), runtime.pid.to_be_bytes().to_vec().into(), runtime.agent_endpoint.clone().into()],
                             )).await?;
                         }
@@ -2493,7 +2737,7 @@ impl SupervisorStore {
         let row = self
             .read
             .query_one_raw(statement(
-                "SELECT c.sandbox_lineage_id, c.sandbox_name, c.preferred_control_mode, c.desired_lifecycle, c.observed_lifecycle, c.intent_revision, c.desired_config_generation, c.isolation_profile, (SELECT r.runtime_boot_id FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS runtime_boot_id, (SELECT r.agent_endpoint FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS agent_endpoint, (SELECT o.operation_id FROM supervisor_operation o WHERE o.sandbox_lineage_id = c.sandbox_lineage_id AND o.lifecycle IN ('pending', 'running', 'blocked', 'recovering') ORDER BY o.created_at, o.rowid LIMIT 1) AS active_operation_id, (SELECT COALESCE(o.blocker, o.terminal_result_or_error) FROM supervisor_operation o WHERE o.sandbox_lineage_id = c.sandbox_lineage_id AND (o.blocker IS NOT NULL OR (o.lifecycle = 'failed' AND o.terminal_result_or_error IS NOT NULL)) ORDER BY o.updated_at DESC, o.rowid DESC LIMIT 1) AS recovery_error FROM sandbox_local_control c WHERE c.sandbox_lineage_id = ?",
+                "SELECT c.sandbox_lineage_id, c.sandbox_name, c.preferred_control_mode, c.desired_lifecycle, c.observed_lifecycle, c.intent_revision, c.desired_config_generation, c.isolation_profile, c.jail_limits_requested, (SELECT r.jail_limits_applied FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS jail_limits_applied, (SELECT r.runtime_boot_id FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS runtime_boot_id, (SELECT r.agent_endpoint FROM supervisor_run r WHERE r.sandbox_lineage_id = c.sandbox_lineage_id AND r.terminal_at IS NULL ORDER BY r.id DESC LIMIT 1) AS agent_endpoint, (SELECT o.operation_id FROM supervisor_operation o WHERE o.sandbox_lineage_id = c.sandbox_lineage_id AND o.lifecycle IN ('pending', 'running', 'blocked', 'recovering') ORDER BY o.created_at, o.rowid LIMIT 1) AS active_operation_id, (SELECT COALESCE(o.blocker, o.terminal_result_or_error) FROM supervisor_operation o WHERE o.sandbox_lineage_id = c.sandbox_lineage_id AND (o.blocker IS NOT NULL OR (o.lifecycle = 'failed' AND o.terminal_result_or_error IS NOT NULL)) ORDER BY o.updated_at DESC, o.rowid DESC LIMIT 1) AS recovery_error FROM sandbox_local_control c WHERE c.sandbox_lineage_id = ?",
                 vec![lineage_id.0.to_vec().into()],
             ))
             .await?;
@@ -2599,7 +2843,7 @@ fn accepted_operation(
 }
 
 async fn replayed_acceptance(
-    transaction: &DatabaseTransaction,
+    transaction: &impl ConnectionTrait,
     request_id: SupervisorRequestId,
     fingerprint: &[u8],
 ) -> SupervisorServiceResult<Option<AcceptedMutation>> {
@@ -2702,17 +2946,70 @@ async fn query_operation(
         .await?)
 }
 
+async fn check_disk_document(
+    proof: &crate::isolation::DiskPolicy,
+    doc: &VersionedDocument,
+    name: &str,
+    restore: bool,
+) -> SupervisorServiceResult<()> {
+    let config = microsandbox::supervisor_construction_config(doc, restore).map_err(|_| {
+        SupervisorServiceError::InvalidJailLimits(
+            "cannot verify sandbox storage configuration".into(),
+        )
+    })?;
+    proof
+        .jail
+        .check_disk_layout(config, name, proof.request)
+        .await
+        .map_err(|e| SupervisorServiceError::InvalidJailLimits(e.to_string()))
+}
+
+async fn check_disk_record(
+    proof: &crate::isolation::DiskPolicy,
+    tx: &DatabaseTransaction,
+    name: &str,
+) -> SupervisorServiceResult<()> {
+    let row = tx
+        .query_one_raw(statement(
+            "SELECT config, active_config FROM sandbox WHERE name = ?",
+            vec![name.to_owned().into()],
+        ))
+        .await?
+        .ok_or_else(|| {
+            SupervisorServiceError::InvalidJailLimits(
+                "no stored sandbox layout for disk limits".into(),
+            )
+        })?;
+    for raw in [
+        Some(row.try_get::<String>("", "config")?),
+        row.try_get::<Option<String>>("", "active_config")?,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let config = serde_json::from_str(&raw).map_err(|_| {
+            SupervisorServiceError::InvalidJailLimits("cannot verify stored disk layout".into())
+        })?;
+        proof
+            .jail
+            .check_disk_layout(config, name, proof.request)
+            .await
+            .map_err(|e| SupervisorServiceError::InvalidJailLimits(e.to_string()))?;
+    }
+    Ok(())
+}
+
 async fn resolve_sandbox(
     transaction: &DatabaseTransaction,
     locator: &SandboxLocator,
 ) -> SupervisorServiceResult<ResolvedSandbox> {
     let query = match locator {
         SandboxLocator::Lineage { lineage_id } => statement(
-            "SELECT sandbox_lineage_id, sandbox_name, intent_revision, isolation_profile FROM sandbox_local_control WHERE sandbox_lineage_id = ? AND preferred_control_mode = 'supervised'",
+            "SELECT sandbox_lineage_id, sandbox_name, intent_revision, isolation_profile, jail_limits_requested FROM sandbox_local_control WHERE sandbox_lineage_id = ? AND preferred_control_mode = 'supervised'",
             vec![lineage_id.0.to_vec().into()],
         ),
         SandboxLocator::Name { name } => statement(
-            "SELECT sandbox_lineage_id, sandbox_name, intent_revision, isolation_profile FROM sandbox_local_control WHERE sandbox_name = ? AND preferred_control_mode = 'supervised'",
+            "SELECT sandbox_lineage_id, sandbox_name, intent_revision, isolation_profile, jail_limits_requested FROM sandbox_local_control WHERE sandbox_name = ? AND preferred_control_mode = 'supervised'",
             vec![name.clone().into()],
         ),
     };
@@ -2721,6 +3018,8 @@ async fn resolve_sandbox(
         .await?
         .ok_or(SupervisorServiceError::SandboxNotFound)?;
     Ok(ResolvedSandbox {
+        jail_limits: decode_optional(row.try_get("", "jail_limits_requested")?, "jail limits")?
+            .unwrap_or_default(),
         lineage_id: fixed_16(row.try_get("", "sandbox_lineage_id")?)?,
         sandbox_name: row.try_get("", "sandbox_name")?,
         intent_revision: row.try_get::<i64>("", "intent_revision")? as u64,
@@ -2800,15 +3099,17 @@ async fn persist_replacement(
     operation_id: OperationId,
     replaced: &ReplacementTarget,
     new_isolation_profile: &str,
+    requested: &microsandbox_protocol::supervisor::JailLimitRequest,
 ) -> SupervisorServiceResult<()> {
     transaction
         .execute_raw(statement(
-            "INSERT INTO supervisor_replacement (operation_id, replaced_lineage_id, replaced_sandbox_id, new_isolation_profile) VALUES (?, ?, ?, ?)",
+            "INSERT INTO supervisor_replacement (operation_id, replaced_lineage_id, replaced_sandbox_id, new_isolation_profile, jail_limits_requested) VALUES (?, ?, ?, ?, ?)",
             vec![
                 operation_id.0.to_vec().into(),
                 replaced.lineage_id.0.to_vec().into(),
                 replaced.sandbox_id.into(),
                 new_isolation_profile.into(),
+                encode_jail_request(requested)?.into(),
             ],
         ))
         .await?;
@@ -2972,6 +3273,15 @@ fn sandbox_record(
         runtime_boot_id,
         endpoints,
         isolation_profile: row.try_get("", "isolation_profile")?,
+        jail_limits_requested: decode_optional(
+            row.try_get("", "jail_limits_requested")?,
+            "requested jail limits",
+        )?
+        .unwrap_or_default(),
+        jail_limits_applied: decode_optional(
+            row.try_get("", "jail_limits_applied")?,
+            "applied jail limits",
+        )?,
         active_operation_id: row
             .try_get::<Option<Vec<u8>>>("", "active_operation_id")?
             .map(fixed_operation_id)
@@ -3068,6 +3378,17 @@ fn operation_record(
     })
 }
 
+fn encode_jail_request(
+    request: &microsandbox_protocol::supervisor::JailLimitRequest,
+) -> SupervisorServiceResult<Option<Vec<u8>>> {
+    if request.is_empty() {
+        return Ok(None);
+    }
+    wire::encode(request)
+        .map(Some)
+        .map_err(|_| SupervisorServiceError::InvalidRequest("could not encode jail limits".into()))
+}
+
 fn decode_optional<T: serde::de::DeserializeOwned>(
     bytes: Option<Vec<u8>>,
     label: &str,
@@ -3123,6 +3444,9 @@ async fn scalar_u64(connection: &impl ConnectionTrait, sql: &str) -> SupervisorS
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
+
+#[path = "store/snapshot_receipts.rs"]
+mod snapshot_receipts;
 
 #[cfg(test)]
 #[path = "store/isolation_tests.rs"]
@@ -3915,6 +4239,23 @@ mod tests {
         let monitored = store.active_runtime_monitors().await.unwrap();
         assert_eq!(monitored.len(), 1);
         assert_eq!(monitored[0].sandbox_name, "crashed-runtime");
+        store
+            .write
+            .execute_unprepared("UPDATE run SET pid = 4748 WHERE pid = 4747")
+            .await
+            .unwrap();
+        assert!(!store.finalize_unowned_runtime(&monitored[0]).await.unwrap());
+        store
+            .write
+            .execute_unprepared("UPDATE run SET pid = 4747 WHERE pid = 4748")
+            .await
+            .unwrap();
+        store.write.execute_unprepared("UPDATE supervisor_run SET jail_plan_digest = X'01' WHERE agent_endpoint = '/tmp/crashed-runtime.agent.sock'").await.unwrap();
+        assert!(
+            !store.finalize_unowned_runtime(&monitored[0]).await.unwrap(),
+            "jailed runs need the host cgroup/backing fence, not legacy finalization"
+        );
+        store.write.execute_unprepared("UPDATE supervisor_run SET jail_plan_digest = NULL WHERE agent_endpoint = '/tmp/crashed-runtime.agent.sock'").await.unwrap();
         assert!(store.finalize_unowned_runtime(&monitored[0]).await.unwrap());
         assert!(!store.finalize_unowned_runtime(&monitored[0]).await.unwrap());
 

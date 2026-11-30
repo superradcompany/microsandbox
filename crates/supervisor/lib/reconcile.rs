@@ -95,6 +95,41 @@ pub struct Reconciler<E: SupervisorEffectExecutor> {
 //--------------------------------------------------------------------------------------------------
 
 impl BackendEffectExecutor {
+    /// Commit the binding cut before exposing a group member or archive. A crash after
+    /// the barrier can leave an unused digest receipt, never an unreceipted published artifact.
+    async fn run_snapshot_capture<T>(
+        &self,
+        operation: &ClaimedOperation,
+        capture: impl std::future::Future<Output = microsandbox::MicrosandboxResult<T>>,
+    ) -> microsandbox::MicrosandboxResult<T> {
+        let fail = |e: crate::SupervisorServiceError| {
+            microsandbox::MicrosandboxError::Runtime(e.to_string())
+        };
+        let Some(cut) = self
+            .store
+            .begin_snapshot_bindings(operation)
+            .await
+            .map_err(fail)?
+        else {
+            return capture.await;
+        };
+        let store = self.store.clone();
+        let operation = Arc::new(operation.clone());
+        microsandbox::with_snapshot_sealer(
+            move |digest| {
+                let (store, operation, cut) = (store.clone(), operation.clone(), cut.clone());
+                async move {
+                    store
+                        .finish_snapshot_bindings(&operation, Some(cut), &digest)
+                        .await
+                        .map_err(fail)
+                }
+            },
+            capture,
+        )
+        .await
+    }
+
     /// Bind effects to the exact local backend owned by the supervisor process.
     pub fn new(backend: Arc<dyn Context>, store: Arc<SupervisorStore>) -> Self {
         Self { backend, store }
@@ -278,18 +313,19 @@ impl SupervisorEffectExecutor for BackendEffectExecutor {
         progress: EffectProgressReporter,
     ) -> BoxFuture<'a, Result<ExecutedEffect, SupervisorError>> {
         Box::pin(async move {
-            self.validate_launch_isolation(operation).await?;
+            let isolation = self.validate_launch_isolation(operation).await?;
             let direct_handoff = transfers_to_direct(operation).map_err(sdk_error)?;
             let (result, runtime) = if direct_handoff {
                 // Releasing ownership has no host-side effect. The requesting SDK starts the
                 // sandbox directly only after the store commits the direct/stopped handoff.
                 (empty_result(), None)
             } else {
-                let result = microsandbox::with_supervisor_effect_scope_for_lineage(
+                let result = microsandbox::with_supervisor_effect_scope_for_isolation(
                     operation.operation_id.0,
                     operation.effect_id.clone(),
                     operation.sandbox_lineage_id.0,
-                    self.execute_inner(operation, inputs, &progress),
+                    isolation,
+                    self.select_effect(operation, inputs, &progress),
                 )
                 .await
                 .map_err(sdk_error)?;
@@ -365,6 +401,12 @@ impl SupervisorEffectExecutor for BackendEffectExecutor {
             })?;
             let run_dir = local.config().run_dir();
             let mut reconciled = 0_u64;
+            #[cfg(target_os = "linux")]
+            {
+                microsandbox::reconcile_prepared_runtime_hosts(local)
+                    .await
+                    .map_err(|error| internal_error(error.to_string()))?;
+            }
             for runtime in self
                 .store
                 .active_runtime_monitors()
@@ -429,8 +471,8 @@ impl SupervisorEffectExecutor for BackendEffectExecutor {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Conservative observation for the runtime monitor. Locks serialize transitions; they are not
-/// process-death attestation on their own.
+/// Conservative observation for the legacy, unjailed runtime monitor. This is not sufficient to
+/// reclaim prepared resources: descendants and backing writes require the separate host fence.
 fn runtime_process_exited(pid: Option<i32>) -> bool {
     let Some(pid) = pid.filter(|pid| *pid > 0) else {
         return false;
@@ -496,6 +538,21 @@ impl BackendEffectExecutor {
                 "supervisor effect backend is not local".into(),
             )
         })?;
+        #[cfg(target_os = "linux")]
+        if matches!(
+            operation.kind.as_str(),
+            "sandbox.create" | "snapshot.restore"
+        ) {
+            // A ready surviving guest can still have unfinished host-side validation.
+            // Recover only that exact prepared creation; this neither replays launch nor
+            // treats an authenticated control endpoint alone as successful publication.
+            local
+                .recover_prepared_supervised_creation(
+                    &operation.sandbox_name,
+                    operation.sandbox_lineage_id.0,
+                )
+                .await?;
+        }
         let runtime = self.observe_runtime(operation).await?;
         let journal = match &runtime {
             Some(runtime) => {
@@ -638,33 +695,85 @@ impl BackendEffectExecutor {
     /// Old development builds could persist unsupported policies. Admission checks alone
     /// cannot protect their queued effects after restart; fail before any backend operation,
     /// including restart's stop phase and the ownership handoff to a direct launcher.
+    async fn checked_runtime_profile(
+        &self,
+        profile: &str,
+        limits: microsandbox_protocol::supervisor::JailLimitRequest,
+    ) -> Result<microsandbox::SupervisorRuntimeIsolation, SupervisorError> {
+        // Recovery can see previously admitted jail effects before the cold probe completes.
+        // Ordinary supervised effects have no dependency on a configured jail.
+        if profile == crate::isolation::LINUX_JAIL_V1 {
+            self.store.wait_for_jail_probe().await;
+        }
+        self.store
+            .validate_jail_request(profile, limits)
+            .map_err(|error| error.public_error())?;
+        match profile {
+            crate::isolation::NONE => Ok(microsandbox::SupervisorRuntimeIsolation::None),
+            crate::isolation::LINUX_JAIL_V1 => Ok(
+                microsandbox::SupervisorRuntimeIsolation::LinuxJailV1(limits),
+            ),
+            _ => Err(internal_error(
+                "unsupported admitted isolation profile".into(),
+            )),
+        }
+    }
+
     async fn validate_launch_isolation(
         &self,
         operation: &ClaimedOperation,
-    ) -> Result<(), SupervisorError> {
-        let validate = |profile: &str| {
-            crate::isolation::validate_profile(profile).map_err(|error| error.public_error())
-        };
+    ) -> Result<microsandbox::SupervisorRuntimeIsolation, SupervisorError> {
         match operation.kind.as_str() {
             "sandbox.create" => {
                 let request: Mutation<CreateSandboxIntent> =
                     decode(&operation.canonical_intent).map_err(sdk_error)?;
-                return validate(&request.intent.isolation_profile);
+                return self
+                    .checked_runtime_profile(
+                        &request.intent.isolation_profile,
+                        request.intent.create_options.jail_limits,
+                    )
+                    .await;
             }
             "snapshot.restore" => {
                 let request: Mutation<RestoreSnapshotIntent> =
                     decode(&operation.canonical_intent).map_err(sdk_error)?;
-                return validate(&request.intent.isolation_profile);
+                return self
+                    .checked_runtime_profile(
+                        &request.intent.isolation_profile,
+                        request.intent.create_options.jail_limits,
+                    )
+                    .await;
             }
             "sandbox.start" => {
                 let request: Mutation<StartSandboxIntent> =
                     decode(&operation.canonical_intent).map_err(sdk_error)?;
                 if let Some(profile) = &request.intent.isolation_profile {
-                    validate(profile)?;
+                    self.checked_runtime_profile(profile, Default::default())
+                        .await?;
                 }
             }
-            "sandbox.restart" | "sandbox.fork" => {}
-            _ => return Ok(()),
+            "sandbox.restart" | "sandbox.fork" | "sandbox.modify" => {}
+            "snapshot.create" | "snapshot.create_archive" => {
+                // Capture consumes an existing boot, not a launcher. Keep its host ownership
+                // even if a future boot could not pass the current host policy probe.
+                let source = self
+                    .store
+                    .inspect(&SandboxLocator::Lineage {
+                        lineage_id: operation.sandbox_lineage_id,
+                    })
+                    .await
+                    .map_err(|e| e.public_error())?;
+                return match source.isolation_profile.as_str() {
+                    crate::isolation::LINUX_JAIL_V1 => {
+                        Ok(microsandbox::SupervisorRuntimeIsolation::LinuxJailV1(
+                            source.jail_limits_requested,
+                        ))
+                    }
+                    crate::isolation::NONE => Ok(microsandbox::SupervisorRuntimeIsolation::None),
+                    _ => Err(internal_error("unknown snapshot source isolation".into())),
+                };
+            }
+            _ => return Ok(microsandbox::SupervisorRuntimeIsolation::None),
         }
         let record = self
             .store
@@ -673,7 +782,9 @@ impl BackendEffectExecutor {
             })
             .await
             .map_err(|error| error.public_error())?;
-        validate(&record.isolation_profile)?;
+        let isolation = self
+            .checked_runtime_profile(&record.isolation_profile, record.jail_limits_requested)
+            .await?;
         if operation.kind == "sandbox.fork" {
             let request: Mutation<ForkSandboxIntent> =
                 decode(&operation.canonical_intent).map_err(sdk_error)?;
@@ -685,10 +796,95 @@ impl BackendEffectExecutor {
                     })
                     .await
                     .map_err(|error| error.public_error())?;
-                validate(&record.isolation_profile)?;
+                if self
+                    .checked_runtime_profile(
+                        &record.isolation_profile,
+                        record.jail_limits_requested,
+                    )
+                    .await?
+                    != isolation
+                {
+                    return Err(internal_error(
+                        "fork child isolation differs from its source".into(),
+                    ));
+                }
             }
         }
-        Ok(())
+        Ok(isolation)
+    }
+
+    // Fork polls child creation on this worker. Select its future before entering the
+    // general-purpose dispatcher so the two large poll frames never nest.
+    fn select_effect<'a>(
+        &'a self,
+        operation: &'a ClaimedOperation,
+        inputs: &'a BorrowedTransientInputs,
+        progress: &'a EffectProgressReporter,
+    ) -> BoxFuture<'a, microsandbox::MicrosandboxResult<VersionedDocument>> {
+        if operation.kind == "sandbox.fork" {
+            Box::pin(self.execute_fork(operation, progress))
+        } else {
+            Box::pin(self.execute_inner(operation, inputs, progress))
+        }
+    }
+
+    async fn execute_fork(
+        &self,
+        operation: &ClaimedOperation,
+        progress: &EffectProgressReporter,
+    ) -> microsandbox::MicrosandboxResult<VersionedDocument> {
+        let request: Mutation<ForkSandboxIntent> = decode(&operation.canonical_intent)?;
+        let fork_options: ForkSandboxOptions = request.intent.options;
+        let template = request
+            .intent
+            .children
+            .first()
+            .and_then(|child| child.patch.as_ref())
+            .ok_or_else(|| {
+                microsandbox::MicrosandboxError::InvalidConfig(
+                    "supervised fork is missing its child configuration".into(),
+                )
+            })?;
+        let mut options = microsandbox::supervisor_construction_config(template, false)?;
+        let names = request
+            .intent
+            .children
+            .iter()
+            .map(|child| (child.name.clone(), child.sandbox_lineage_id.0))
+            .collect();
+        let (mut startup_events, startup_sender) =
+            microsandbox::attach_supervised_observer(&mut options);
+        let execute = async {
+            let result = Box::pin(microsandbox::execute_supervised_fork_many(
+                self.backend.clone(),
+                &operation.sandbox_name,
+                options,
+                fork_options.record_integrity,
+                names,
+                fork_options.guest_flush,
+            ))
+            .await;
+            // The child configurations retain weak senders, so this guard defines the
+            // terminal boundary for the supervisor operation's progress stream.
+            drop(startup_sender);
+            result
+        };
+        let forward = async {
+            while let Some(event) = startup_events.recv().await {
+                progress.report(&event);
+            }
+        };
+        let (outcomes, ()) = tokio::join!(execute, forward);
+        let outcomes = outcomes?;
+        encode_result(&ForkSandboxResult {
+            children: outcomes
+                .into_iter()
+                .map(|outcome| ForkChildResult {
+                    name: outcome.name,
+                    error: outcome.result.err().map(sdk_error),
+                })
+                .collect(),
+        })
     }
 
     async fn execute_inner(
@@ -850,7 +1046,35 @@ impl BackendEffectExecutor {
             }
             "sandbox.modify" => {
                 let request: Mutation<ModifySandboxIntent> = decode(&operation.canonical_intent)?;
-                let patch = decode(&request.intent.patch.cbor)?;
+                let mut patch: microsandbox_types::SandboxModificationPatch =
+                    decode(&request.intent.patch.cbor)?;
+                for requirement in &operation.input_requirements {
+                    let microsandbox_protocol::supervisor::InputRequirement::InlineSecret {
+                        slot_id,
+                    } = requirement
+                    else {
+                        return Err(microsandbox::MicrosandboxError::InvalidConfig(
+                            "invalid modify input kind".into(),
+                        ));
+                    };
+                    let entry = slot_id
+                        .0
+                        .checked_sub(1)
+                        .and_then(|i| patch.secrets.get_mut(i as usize))
+                        .ok_or_else(|| {
+                            microsandbox::MicrosandboxError::InvalidConfig(
+                                "invalid modify input slot".into(),
+                            )
+                        })?;
+                    entry.value = inputs
+                        .inline_secret(*slot_id)
+                        .ok_or_else(|| {
+                            microsandbox::MicrosandboxError::InvalidConfig(
+                                "missing inline secret lease".into(),
+                            )
+                        })?
+                        .clone();
+                }
                 let policy = request.intent.apply_policy;
                 let mut builder = self
                     .backend
@@ -864,8 +1088,15 @@ impl BackendEffectExecutor {
                     microsandbox::ModificationPolicy::NextStart => builder.next_start(),
                     microsandbox::ModificationPolicy::Restart => builder.restart(),
                 };
-                let plan = builder.apply().await?;
-                encode_result(&plan)
+                let result = if request.intent.track_resize {
+                    builder.apply_with_resize_tracking().await?
+                } else {
+                    microsandbox::sandbox::SandboxModificationResult {
+                        plan: builder.apply().await?,
+                        resize_operations: None,
+                    }
+                };
+                encode_result(&result)
             }
             "sandbox.compact" => {
                 let request: Mutation<CompactSandboxIntent> = decode(&operation.canonical_intent)?;
@@ -903,9 +1134,12 @@ impl BackendEffectExecutor {
                     operation.sandbox_name.clone(),
                 )?;
                 let snapshot = self
-                    .backend
-                    .snapshot_ops()
-                    .create(self.backend.clone(), config)
+                    .run_snapshot_capture(
+                        operation,
+                        self.backend
+                            .snapshot_ops()
+                            .create(self.backend.clone(), config),
+                    )
                     .await?;
                 let artifact_path = match snapshot.reference() {
                     microsandbox::snapshot::SnapshotReference::Path(path) => path,
@@ -925,12 +1159,13 @@ impl BackendEffectExecutor {
                     operation.sandbox_name.clone(),
                 )?;
                 let archive = self
-                    .backend
-                    .snapshot_ops()
-                    .create_archive(
-                        config,
-                        std::path::Path::new(&request.intent.output_path),
-                        request.intent.plain_tar,
+                    .run_snapshot_capture(
+                        operation,
+                        self.backend.snapshot_ops().create_archive(
+                            config,
+                            std::path::Path::new(&request.intent.output_path),
+                            request.intent.plain_tar,
+                        ),
                     )
                     .await?;
                 encode_result(&CreateSnapshotArchiveResult {
@@ -938,60 +1173,6 @@ impl BackendEffectExecutor {
                     descriptor_digest: archive.descriptor_digest().into(),
                     manifest: encode_result(archive.manifest())?,
                     labels: archive.labels().clone(),
-                })
-            }
-            "sandbox.fork" => {
-                let request: Mutation<ForkSandboxIntent> = decode(&operation.canonical_intent)?;
-                let fork_options: ForkSandboxOptions = request.intent.options;
-                let template = request
-                    .intent
-                    .children
-                    .first()
-                    .and_then(|child| child.patch.as_ref())
-                    .ok_or_else(|| {
-                        microsandbox::MicrosandboxError::InvalidConfig(
-                            "supervised fork is missing its child configuration".into(),
-                        )
-                    })?;
-                let mut options = microsandbox::supervisor_construction_config(template, false)?;
-                let names = request
-                    .intent
-                    .children
-                    .iter()
-                    .map(|child| child.name.clone())
-                    .collect();
-                let (mut startup_events, startup_sender) =
-                    microsandbox::attach_supervised_observer(&mut options);
-                let execute = async {
-                    let result = Box::pin(microsandbox::execute_supervised_fork_many(
-                        self.backend.clone(),
-                        &operation.sandbox_name,
-                        options,
-                        fork_options.record_integrity,
-                        names,
-                        fork_options.guest_flush,
-                    ))
-                    .await;
-                    // The child configurations retain weak senders, so this guard defines the
-                    // terminal boundary for the supervisor operation's progress stream.
-                    drop(startup_sender);
-                    result
-                };
-                let forward = async {
-                    while let Some(event) = startup_events.recv().await {
-                        progress.report(&event);
-                    }
-                };
-                let (outcomes, ()) = tokio::join!(execute, forward);
-                let outcomes = outcomes?;
-                encode_result(&ForkSandboxResult {
-                    children: outcomes
-                        .into_iter()
-                        .map(|outcome| ForkChildResult {
-                            name: outcome.name,
-                            error: outcome.result.err().map(sdk_error),
-                        })
-                        .collect(),
                 })
             }
             kind => Err(microsandbox::MicrosandboxError::Custom(format!(
@@ -1087,7 +1268,16 @@ fn recovery_outcome_is_proven(
     runtime: &Option<ObservedRuntime>,
 ) -> bool {
     match kind {
-        "sandbox.create" | "sandbox.start" | "snapshot.restore" => runtime.is_some(),
+        // Guest readiness alone does not prove host-side creation checks completed. In
+        // particular, a surviving boot can still be Starting after its supervisor died
+        // before workdir validation, restore finalization, or catalog publication. Never
+        // manufacture a successful effect receipt from that live process alone.
+        "sandbox.create" | "sandbox.start" | "snapshot.restore" => {
+            status == Some("running")
+                && runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.lifecycle == "running")
+        }
         "sandbox.pause" => runtime.as_ref().is_some_and(|runtime| {
             runtime.lifecycle == "paused" && Some(runtime.runtime_boot_id) == target_runtime_boot_id
         }),
@@ -1096,7 +1286,9 @@ fn recovery_outcome_is_proven(
                 && Some(runtime.runtime_boot_id) == target_runtime_boot_id
         }),
         "sandbox.restart" => runtime.as_ref().is_some_and(|runtime| {
-            target_runtime_boot_id.is_some()
+            status == Some("running")
+                && runtime.lifecycle == "running"
+                && target_runtime_boot_id.is_some()
                 && Some(runtime.runtime_boot_id) != target_runtime_boot_id
         }),
         "sandbox.stop" | "sandbox.drain" | "sandbox.kill" => {
@@ -1283,6 +1475,53 @@ mod tests {
             Some(RuntimeBootId([1; 16])),
             &observed("running")
         ));
+    }
+
+    #[test]
+    fn launch_recovery_requires_published_host_and_running_guest_state() {
+        for kind in [
+            "sandbox.create",
+            "sandbox.start",
+            "snapshot.restore",
+            "sandbox.restart",
+        ] {
+            let previous_boot = Some(RuntimeBootId([2; 16]));
+            assert!(recovery_outcome_is_proven(
+                kind,
+                Some("running"),
+                previous_boot,
+                &observed("running"),
+            ));
+            for status in [
+                None,
+                Some("starting"),
+                Some("created"),
+                Some("crashed"),
+                Some("stopped"),
+            ] {
+                assert!(
+                    !recovery_outcome_is_proven(kind, status, previous_boot, &observed("running")),
+                    "{kind} must not infer completed host validation from a live boot with catalog {status:?}",
+                );
+            }
+            for lifecycle in ["starting", "paused", "stopped", "crashed"] {
+                assert!(
+                    !recovery_outcome_is_proven(
+                        kind,
+                        Some("running"),
+                        previous_boot,
+                        &observed(lifecycle)
+                    ),
+                    "{kind} must not infer guest readiness from lifecycle {lifecycle:?}",
+                );
+            }
+            assert!(!recovery_outcome_is_proven(
+                kind,
+                Some("running"),
+                previous_boot,
+                &None
+            ));
+        }
     }
 
     #[tokio::test]
@@ -1487,6 +1726,8 @@ mod tests {
         assert!(!runtime_process_exited(Some(-1)));
         assert!(!runtime_process_exited(Some(0)));
         assert!(!runtime_process_exited(Some(std::process::id() as i32)));
+        // An owned child exercises pidfd readiness independently of catalog/lock state. Even
+        // after it exits, this observation alone is not a descendant/backing cleanup grant.
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -1534,22 +1775,14 @@ mod tests {
 
         // A process which releases its lifecycle fd is still alive. Reconciliation must not
         // turn that into restart/cleanup permission, even when no lifecycle operation is active.
-        pools
-            .write()
-            .execute_unprepared(&format!(
-                "UPDATE run SET pid = {} WHERE sandbox_id = (SELECT id FROM sandbox WHERE name = 'owned-runtime')",
-                std::process::id(),
-            ))
-            .await
-            .unwrap();
+        pools.write().execute_unprepared(&format!(
+            "UPDATE run SET pid = {} WHERE sandbox_id = (SELECT id FROM sandbox WHERE name = 'owned-runtime')",
+            std::process::id(),
+        )).await.unwrap();
         assert_eq!(executor.reconcile_runtime_exits().await.unwrap(), 0);
-        pools
-            .write()
-            .execute_unprepared(
-                "UPDATE run SET pid = 2147483647 WHERE sandbox_id = (SELECT id FROM sandbox WHERE name = 'owned-runtime')",
-            )
-            .await
-            .unwrap();
+        pools.write().execute_unprepared(
+            "UPDATE run SET pid = 2147483647 WHERE sandbox_id = (SELECT id FROM sandbox WHERE name = 'owned-runtime')",
+        ).await.unwrap();
         assert_eq!(executor.reconcile_runtime_exits().await.unwrap(), 1);
 
         let state = pools

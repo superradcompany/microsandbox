@@ -1,7 +1,10 @@
 //! Captured host policy for local supervision, independent of per-sandbox mode selection.
 
+use super::JailerConfig;
+use microsandbox_protocol::supervisor::{PolicyDigest, SupervisorHostPolicy};
 use microsandbox_types::ConfigPatch;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{MicrosandboxError, MicrosandboxResult, sandbox::SandboxMode};
 
@@ -16,11 +19,84 @@ use crate::{MicrosandboxError, MicrosandboxResult, sandbox::SandboxMode};
 pub struct SupervisorConfig {
     /// Allow supervised ownership and supervisor startup. Defaults to true.
     pub enabled: bool,
+    /// Host-owned prerequisites and finite bounds for explicit `linux-jail-v1` launches.
+    /// Omission never requests an unconfined fallback for a sandbox requiring that profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jailer: Option<JailerConfig>,
 }
 
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl super::GlobalConfig {
+    /// Summarize the host-owned settings used by the supervisor. Never serialize the
+    /// whole configuration: it may contain registry credentials or cloud profiles.
+    pub(crate) fn supervisor_host_policy(
+        &self,
+        managed: &super::GlobalConfigPatch,
+    ) -> MicrosandboxResult<SupervisorHostPolicy> {
+        let mut policy = SupervisorHostPolicy::new();
+        let mut setting = |name: &'static str, bytes: &[u8]| {
+            let mut hash = Sha256::new();
+            hash.update(b"MSBS host policy v1\0");
+            hash.update(name.as_bytes());
+            hash.update([0]);
+            hash.update(bytes);
+            policy.insert(name.to_owned(), PolicyDigest(hash.finalize().into()));
+        };
+        for (name, path) in [
+            ("paths.sandboxes", self.sandboxes_dir()),
+            ("paths.snapshots", self.snapshots_dir()),
+            ("paths.volumes", self.volumes_dir()),
+            ("paths.cache", self.cache_dir()),
+            ("paths.logs", self.logs_dir()),
+            ("paths.secrets", self.secrets_dir()),
+        ] {
+            // Do not follow symlinks, open directories, or collapse ".." across a symlink.
+            let path = std::path::absolute(path)?;
+            #[cfg(unix)]
+            setting(
+                name,
+                std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()),
+            );
+            #[cfg(windows)]
+            setting(
+                name,
+                &std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str())
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        macro_rules! capture {
+            ($name:literal, $value:expr) => {{
+                let mut value = serde_json::to_value(&$value).map_err(|_| {
+                    MicrosandboxError::InvalidConfig(concat!("invalid ", $name).into())
+                })?;
+                value.sort_all_objects();
+                setting($name, value.to_string().as_bytes());
+            }};
+        }
+        capture!("deployment_profile", self.deployment_profile);
+        // A managed value and an ordinary default can resolve identically now but behave
+        // differently when a restore or per-operation override is supplied. Compare the
+        // operator layer separately. These structs hold references, never resolved passwords.
+        capture!("managed.sandbox_defaults", managed.sandbox_defaults);
+        capture!("managed.deployment_profile", managed.deployment_profile);
+        capture!("managed.registries", managed.registries);
+        capture!("registries", self.registries);
+        capture!("dns.nameservers", self.dns.nameservers);
+        capture!("runtime", self.runtime);
+        capture!("snapshots", self.snapshots);
+        capture!("supervisor.jailer", self.supervisor.jailer);
+        capture!("paths.msb", self.paths.msb);
+        capture!("paths.libkrunfw", self.paths.libkrunfw);
+        capture!("paths.agentd", self.paths.agentd);
+        #[cfg(feature = "local")]
+        capture!("metrics.capacity", self.metrics_registry_capacity());
+        Ok(policy)
+    }
+}
 
 impl SupervisorConfig {
     /// Refuse supervised use before connecting, initializing state, or spawning a process.
@@ -32,12 +108,18 @@ impl SupervisorConfig {
         }
     }
 
-    /// Omitted mode defaults to direct; an explicit supervised request requires supervision enabled.
+    /// Omitted mode follows global policy; an explicit request cannot override a disable.
     pub(crate) fn resolve_mode(
         &self,
         requested: Option<SandboxMode>,
     ) -> MicrosandboxResult<SandboxMode> {
-        let mode = requested.unwrap_or_default();
+        let mode = requested.unwrap_or_else(|| {
+            if self.enabled {
+                SandboxMode::default()
+            } else {
+                SandboxMode::Direct
+            }
+        });
         if matches!(mode, SandboxMode::Supervised(_)) {
             self.require_enabled()?;
         }
@@ -78,7 +160,10 @@ impl SupervisorConfigPatch {
 
 impl Default for SupervisorConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            jailer: None,
+        }
     }
 }
 
@@ -89,6 +174,35 @@ impl Default for SupervisorConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_home_compares_resolved_paths_and_host_policy_not_context_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::config::GlobalConfig {
+            home: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let managed = super::super::GlobalConfigPatch::default();
+        let expected = base.supervisor_host_policy(&managed).unwrap();
+        let mut other = base.clone();
+        other.paths.sandboxes = Some(base.sandboxes_dir());
+        other.active_profile = Some("another-context-label".into());
+        assert_eq!(other.supervisor_host_policy(&managed).unwrap(), expected);
+        other.paths.sandboxes = Some(dir.path().join("elsewhere"));
+        other.deployment_profile = Some(microsandbox_types::DeploymentProfile::MultiTenant);
+        other.dns.nameservers = Some(vec!["192.0.2.53".parse().unwrap()]);
+        let actual = other.supervisor_host_policy(&managed).unwrap();
+        let changed: Vec<_> = expected
+            .iter()
+            .filter(|(key, value)| actual.get(*key) != Some(*value))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(
+            changed,
+            ["deployment_profile", "dns.nameservers", "paths.sandboxes"]
+        );
+        assert!(!dir.path().join("elsewhere").exists());
+    }
 
     #[test]
     fn supervisor_optout_layers_in_isolated_process() {
@@ -158,14 +272,24 @@ mod tests {
     #[test]
     fn mode_matrix_preserves_explicit_intent() {
         for enabled in [false, true] {
-            let config = SupervisorConfig { enabled };
-            assert_eq!(config.resolve_mode(None).unwrap(), SandboxMode::Direct);
+            let config = SupervisorConfig {
+                enabled,
+                ..Default::default()
+            };
+            assert_eq!(
+                config.resolve_mode(None).unwrap(),
+                if enabled {
+                    SandboxMode::default()
+                } else {
+                    SandboxMode::Direct
+                }
+            );
             assert_eq!(
                 config.resolve_mode(Some(SandboxMode::Direct)).unwrap(),
                 SandboxMode::Direct
             );
             for request in [
-                SandboxMode::from(crate::sandbox::SandboxModeBuilder.supervised()),
+                crate::sandbox::SandboxModeBuilder.supervised().into(),
                 crate::sandbox::SandboxModeBuilder
                     .supervised()
                     .require_running()

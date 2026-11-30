@@ -16,6 +16,14 @@ The default `Autostart` policy first connects to the home-derived `supervisor.so
 
 An autostarted supervisor exits after an idle grace period only when it has no active runtimes, non-terminal operations, transient-input leases, cleanup obligations, or unresolved effect authority. An explicitly started supervisor remains until an accepted `msb supervisor stop` or process termination.
 
+## Request Linux host confinement
+
+Supervised ownership does not by itself jail the VM process. On create or restore, use `.mode(|m| m.supervised().linux_jail_v1())` in the Rust SDK or `--supervised --isolation-profile linux-jail-v1` in the CLI. Omitting the profile retains the current `none` behavior. A jail request is local-only and cannot be combined with direct mode or used to attach by name to an existing guest.
+
+The supervisor validates the requested profile before reserving a name or accepting work. An unsupported request returns `unsupported_isolation_profile`; the only durable result is the rejected request receipt. It does not retry with `none`. On Linux, readiness checks both namespace roles, delegated cgroup limits, and the immutable runtime and launcher bundle. A runtime with an unsupported ELF library search path is ineligible even if it runs in direct mode.
+
+For each admitted jailed boot, the supervisor starts the recovery broker and VM process behind separate gates. It records both process identities before releasing the broker. The VM gate opens only after the broker acknowledges that boot and its expected syscall policies over a private pipe. The VM receives a grant socket, not the recovery listener or authentication key. A failed or missing acknowledgment fails the launch.
+
 ## Ownership and socket routing
 
 The three local sockets have separate jobs:

@@ -27,6 +27,7 @@ struct Cursor {
 }
 
 /// Holds the per-source capture sequencer without holding a VM pause or database transaction.
+#[derive(Clone)]
 pub(crate) struct CaptureLineage {
     _lock: Arc<File>,
     path: PathBuf,
@@ -212,6 +213,48 @@ mod tests {
 
     fn id(value: u128) -> SnapshotId {
         SnapshotId::new(format!("snap_{value:032x}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cloned_source_guard_survives_cancelled_optional_cache_wait() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock_path = directory.path().join(".snapshot-lineage.lock");
+        let lock = microsandbox_utils::process_lock::open_lock_file(&lock_path).unwrap();
+        microsandbox_utils::process_lock::lock_exclusive(&lock).unwrap();
+        let lineage = CaptureLineage {
+            _lock: Arc::new(lock),
+            path: directory.path().join("snapshot-lineage.json"),
+            sandbox_id: 1,
+            parent: None,
+        };
+        let worker_guard = lineage.clone();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let (started, wait_started) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _guard = worker_guard;
+            started.send(()).unwrap();
+            wait_release.recv().unwrap();
+        });
+        wait_started.await.unwrap();
+        // Dropping a blocking worker's awaiting handle cannot cancel already-running I/O.
+        // The copied source guard must therefore outlive both this handle and the caller.
+        drop(worker);
+        drop(lineage);
+        let observer =
+            microsandbox_utils::process_lock::open_existing_lock_file(&lock_path).unwrap();
+        let retained = !microsandbox_utils::process_lock::try_lock_exclusive(&observer).unwrap();
+        release.send(()).unwrap();
+        assert!(
+            retained,
+            "cancelled cache wait released the source retention lock"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !microsandbox_utils::process_lock::try_lock_exclusive(&observer).unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

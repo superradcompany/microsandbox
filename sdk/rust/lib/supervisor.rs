@@ -35,17 +35,20 @@ use microsandbox_supervisor_client::{
 use rand::Rng;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
-use crate::context::{Context as Backend, LocalContext as LocalBackend};
 use crate::sandbox::RootfsSource;
 use crate::{
     MicrosandboxError, MicrosandboxResult, RegistryAuth, Sandbox, SandboxConfig,
     SupervisorStartPolicy,
+    context::{Context as Backend, LocalContext as LocalBackend},
 };
 
 mod payload;
+mod snapshot_publication;
 pub use payload::{
     snapshot_capture_config, supervisor_construction_config, supervisor_construction_document,
 };
+pub use snapshot_publication::with_snapshot_sealer;
+pub(crate) use snapshot_publication::{seal_before_publication, verify_local_snapshot_bindings};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -82,7 +85,19 @@ struct EffectScope {
     operation_id: [u8; 16],
     effect_id: Vec<u8>,
     sandbox_lineage_id: Option<[u8; 16]>,
-    next_request: AtomicU64,
+    isolation: SupervisorRuntimeIsolation,
+    next_request: Arc<AtomicU64>,
+}
+
+/// Executor-selected confinement for an already admitted effect, never inferred from errors.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SupervisorRuntimeIsolation {
+    /// Supervisor ownership without additional host-process confinement.
+    #[default]
+    None,
+    /// Mandatory capability-only Linux bootstrap, private root and kernel enforcement.
+    LinuxJailV1(microsandbox_protocol::supervisor::JailLimitRequest),
 }
 
 #[derive(Clone, Default)]
@@ -157,13 +172,13 @@ pub(crate) async fn create(
     backend: Arc<dyn Backend>,
     local: &LocalBackend,
     mut config: SandboxConfig,
-    start_policy: SupervisorStartPolicy,
+    mode: crate::SupervisedMode,
     pull_progress: Option<microsandbox_image::PullProgressSender>,
 ) -> MicrosandboxResult<Sandbox> {
-    let client = resolve(local, start_policy).await?;
+    let client = resolve(local, mode.start_policy).await?;
     let name = config.spec.name.clone();
     let creation_progress = config.creation_progress.clone();
-    let create_options = take_create_options(&mut config);
+    let create_options = take_create_options(&mut config, mode.jail_limits);
     let (input_requirements, transient_inputs) = take_registry_auth(&mut config)?;
     let request = MutationSubmission {
         durable: DurableMutation {
@@ -175,7 +190,7 @@ pub(crate) async fn create(
                     name: name.clone(),
                     spec: supervisor_construction_document(&config, None)?,
                     create_options,
-                    isolation_profile: "none".into(),
+                    isolation_profile: mode.creation_profile().into(),
                 },
             },
             input_requirements,
@@ -208,13 +223,13 @@ pub(crate) async fn restore(
     local: &LocalBackend,
     mut config: SandboxConfig,
     source: crate::snapshot::SnapshotReference,
-    start_policy: SupervisorStartPolicy,
+    mode: crate::SupervisedMode,
     pull_progress: Option<microsandbox_image::PullProgressSender>,
 ) -> MicrosandboxResult<Sandbox> {
-    let client = resolve(local, start_policy).await?;
+    let client = resolve(local, mode.start_policy).await?;
     let name = config.spec.name.clone();
     let creation_progress = config.creation_progress.clone();
-    let create_options = take_create_options(&mut config);
+    let create_options = take_create_options(&mut config, mode.jail_limits);
     let (input_requirements, transient_inputs) = take_registry_auth(&mut config)?;
     let submission = RestoreSnapshot(MutationSubmission {
         durable: DurableMutation {
@@ -226,7 +241,7 @@ pub(crate) async fn restore(
                     name: name.clone(),
                     options: supervisor_construction_document(&config, Some(source))?,
                     create_options,
-                    isolation_profile: "none".into(),
+                    isolation_profile: mode.creation_profile().into(),
                 },
             },
             input_requirements,
@@ -268,7 +283,8 @@ pub async fn with_effect_scope<F: std::future::Future>(
                 operation_id,
                 effect_id,
                 sandbox_lineage_id: None,
-                next_request: AtomicU64::new(0),
+                isolation: SupervisorRuntimeIsolation::None,
+                next_request: Arc::new(AtomicU64::new(0)),
             },
             future,
         )
@@ -283,13 +299,33 @@ pub async fn with_effect_scope_for_lineage<F: std::future::Future>(
     sandbox_lineage_id: [u8; 16],
     future: F,
 ) -> F::Output {
+    with_effect_scope_for_isolation(
+        operation_id,
+        effect_id,
+        sandbox_lineage_id,
+        SupervisorRuntimeIsolation::None,
+        future,
+    )
+    .await
+}
+
+/// Preserve the admitted confinement requirement through the complete effect and child launches.
+#[doc(hidden)]
+pub async fn with_effect_scope_for_isolation<F: std::future::Future>(
+    operation_id: [u8; 16],
+    effect_id: Vec<u8>,
+    sandbox_lineage_id: [u8; 16],
+    isolation: SupervisorRuntimeIsolation,
+    future: F,
+) -> F::Output {
     EFFECT_SCOPE
         .scope(
             EffectScope {
                 operation_id,
                 effect_id,
                 sandbox_lineage_id: Some(sandbox_lineage_id),
-                next_request: AtomicU64::new(0),
+                isolation,
+                next_request: Arc::new(AtomicU64::new(0)),
             },
             future,
         )
@@ -305,6 +341,55 @@ pub(crate) fn current_effect_lineage() -> Option<[u8; 16]> {
         .try_with(|scope| scope.sandbox_lineage_id)
         .ok()
         .flatten()
+}
+
+pub(crate) fn current_effect_isolation() -> SupervisorRuntimeIsolation {
+    EFFECT_SCOPE
+        .try_with(|scope| scope.isolation)
+        .unwrap_or_default()
+}
+
+/// Only the already-issued jailed mutation may commit catalog-owned live labels.
+pub(crate) fn jailed_effect_identity() -> Option<([u8; 16], [u8; 16])> {
+    EFFECT_SCOPE
+        .try_with(|scope| match scope.isolation {
+            SupervisorRuntimeIsolation::LinuxJailV1(_) => {
+                scope.sandbox_lineage_id.map(|id| (scope.operation_id, id))
+            }
+            _ => None,
+        })
+        .ok()
+        .flatten()
+}
+
+/// Fork children own distinct admitted lanes, but all controls in one effect must continue
+/// sharing its monotonically allocated request IDs, including concurrent child startup.
+pub(crate) async fn with_child_effect_lineage<T>(
+    lineage: Option<[u8; 16]>,
+    future: impl std::future::Future<Output = MicrosandboxResult<T>>,
+) -> MicrosandboxResult<T> {
+    let Some(lineage) = lineage else {
+        return future.await;
+    };
+    let child = EFFECT_SCOPE
+        .try_with(|parent| EffectScope {
+            operation_id: parent.operation_id,
+            effect_id: parent.effect_id.clone(),
+            sandbox_lineage_id: Some(lineage),
+            isolation: parent.isolation,
+            next_request: Arc::clone(&parent.next_request),
+        })
+        .map_err(|_| MicrosandboxError::Runtime("supervised child has no owning effect".into()))?;
+    EFFECT_SCOPE.scope(child, future).await
+}
+
+/// Reconcile host-prepared Linux runs from the singleton's executor, never from a VM process.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub async fn reconcile_prepared_runtime_hosts(local: &LocalBackend) -> MicrosandboxResult<()> {
+    microsandbox_runtime::supervised_host::reconcile_host_runs(local.db().await?.write())
+        .await
+        .map_err(|error| MicrosandboxError::Runtime(error.to_string()))
 }
 
 /// Open and validate one run-private journal without granting recovery directory authority to the
@@ -462,6 +547,20 @@ pub(crate) async fn supervised_locator(
     Ok(Some(SandboxLocator::Lineage {
         lineage_id: SandboxLineageId(lineage_id),
     }))
+}
+
+/// A read-only inspection never starts a supervisor just to obtain evidence.
+pub(crate) async fn inspect_lineage(
+    local: &LocalBackend,
+    sandbox: SandboxLocator,
+) -> MicrosandboxResult<microsandbox_protocol::supervisor::SandboxRecord> {
+    let connection = resolve(local, SupervisorStartPolicy::RequireRunning).await?;
+    connection
+        .request_typed(&microsandbox_supervisor_client::GetSandbox(
+            microsandbox_protocol::supervisor::InspectSandbox { sandbox },
+        ))
+        .await
+        .map_err(client_error)
 }
 
 pub(crate) async fn start(
@@ -665,23 +764,79 @@ pub(crate) async fn modify(
     local: &LocalBackend,
     name: &str,
     sandbox: SandboxLocator,
-    patch: crate::SandboxModificationPatch,
+    mut patch: crate::SandboxModificationPatch,
     policy: crate::ModificationPolicy,
-) -> MicrosandboxResult<crate::SandboxModificationPlan> {
-    let client = resolve(local, SupervisorStartPolicy::Autostart).await?;
-    let request = ModifySandbox(Mutation {
-        supervisor_request_id: new_request_id(),
-        expected_catalog_revision: None,
-        intent: ModifySandboxIntent {
-            sandbox,
-            patch: document(&patch)?,
-            apply_policy: policy,
+    track_resize: bool,
+) -> MicrosandboxResult<crate::sandbox::SandboxModificationResult> {
+    // SDK mutations are pinned to the row's immutable lineage before reaching this point.
+    // Do not revive a stopped supervisor just to edit a jailed VM's host-owned labels.
+    let start_policy = if patch.labels.is_empty() && patch.labels_remove.is_empty() {
+        SupervisorStartPolicy::Autostart
+    } else {
+        let SandboxLocator::Lineage { lineage_id } = &sandbox else {
+            return Err(MicrosandboxError::InvalidConfig(
+                "label edits need a resolved sandbox lineage".into(),
+            ));
+        };
+        let row = local.db().await?.read().query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT isolation_profile FROM sandbox_local_control WHERE sandbox_lineage_id = ? AND preferred_control_mode = 'supervised'",
+            [lineage_id.0.to_vec().into()],
+        )).await?.ok_or_else(|| MicrosandboxError::SandboxNotFound(name.to_owned()))?;
+        if row.try_get::<String>("", "isolation_profile")? == "linux-jail-v1" {
+            SupervisorStartPolicy::RequireRunning
+        } else {
+            SupervisorStartPolicy::Autostart
+        }
+    };
+    let client = resolve(local, start_policy).await?;
+    let mut requirements = Vec::new();
+    let mut inputs = Vec::new();
+    for (index, secret) in patch.secrets.iter_mut().enumerate() {
+        if secret.value.is_empty() {
+            continue;
+        }
+        let slot_id = InputSlotId(
+            u32::try_from(index + 1)
+                .map_err(|_| MicrosandboxError::InvalidConfig("too many secret entries".into()))?,
+        );
+        requirements.push(InputRequirement::InlineSecret { slot_id });
+        inputs.push(TransientInput::InlineSecret {
+            slot_id,
+            value: std::mem::take(&mut secret.value),
+        });
+    }
+    let request = ModifySandbox(MutationSubmission {
+        durable: DurableMutation {
+            mutation: Mutation {
+                supervisor_request_id: new_request_id(),
+                expected_catalog_revision: None,
+                intent: ModifySandboxIntent {
+                    sandbox,
+                    patch: document(&patch)?,
+                    apply_policy: policy,
+                    track_resize,
+                },
+            },
+            input_requirements: requirements,
         },
+        transient_inputs: (!inputs.is_empty()).then(|| TransientInputDelivery {
+            input_delivery_id: InputDeliveryId(random_bytes()),
+            inputs,
+        }),
     });
     let (client, accepted) = admit_replayable_operation(local, client, &request).await?;
-    let result = wait_for_operation(local, client, accepted.operation_id, name, "modify")
-        .await?
-        .ok_or_else(|| MicrosandboxError::Runtime("supervised modify returned no result".into()))?;
+    let result = wait_for_replayable_operation(
+        local,
+        client,
+        &request,
+        accepted.operation_id,
+        name,
+        "modify",
+        ProgressObservers::default(),
+    )
+    .await?
+    .ok_or_else(|| MicrosandboxError::Runtime("supervised modify returned no result".into()))?;
     microsandbox_protocol::wire::decode_record(&result.cbor).map_err(|_| {
         MicrosandboxError::Runtime("supervised modify returned an invalid result".into())
     })
@@ -1071,6 +1226,27 @@ where
     loop {
         match client.request_typed(submission).await {
             Ok(accepted) => return Ok((client, accepted)),
+            // This is a conclusive, pre-admission rejection. Preserve the stable wire code
+            // for callers instead of collapsing it into an ambiguous transport error.
+            Err(SupervisorClientError::Peer { error, .. })
+                if error.code == "invalid_jail_limits" =>
+            {
+                // Surface the public range diagnostic, never the full CBOR response or request.
+                let diagnostic: String = error
+                    .message
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(512)
+                    .collect();
+                return Err(MicrosandboxError::InvalidConfig(diagnostic));
+            }
+            Err(SupervisorClientError::Peer { error, .. })
+                if error.code == "unsupported_isolation_profile" =>
+            {
+                return Err(MicrosandboxError::InvalidConfig(
+                    "unsupported_isolation_profile: supervisor cannot enforce the requested host isolation".into(),
+                ));
+            }
             Err(error) => {
                 // Peer rejections and malformed local/remote payloads are conclusive. Only a
                 // transport failure has ambiguous delivery and benefits from idempotent replay.
@@ -1110,9 +1286,12 @@ async fn resolve(
 ) -> MicrosandboxResult<SupervisorConnection> {
     // Every initial connection and reconnect/replay passes through this policy gate.
     backend.config().supervisor.require_enabled()?;
-    // Database initialization creates and migrates the home before canonical identity is hashed.
-    let _ = backend.db().await?;
-    let initial_error = match connect(backend).await {
+    // Discovery needs a home identity, not a migrated catalog. A context with a conflicting
+    // snapshots directory must not run catalog reconciliation before discovering the mismatch.
+    if start_policy == SupervisorStartPolicy::Autostart {
+        microsandbox_utils::private_file::create_private_dir_all(&backend.config().home())?;
+    }
+    let initial_error = match connect(backend).await? {
         Ok(client) => {
             return Ok(SupervisorConnection {
                 client,
@@ -1138,7 +1317,7 @@ async fn resolve(
     let mut child = spawn(backend, &executable)?;
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
-        match connect(backend).await {
+        match connect(backend).await? {
             Ok(client) => {
                 return Ok(SupervisorConnection {
                     client,
@@ -1151,7 +1330,7 @@ async fn resolve(
         if let Some(status) = child.try_wait()? {
             // A concurrent SDK may have won the singleton race. The shared endpoint, not this
             // child process, determines whether autostart succeeded.
-            if let Ok(client) = connect(backend).await {
+            if let Ok(client) = connect(backend).await? {
                 return Ok(SupervisorConnection {
                     client,
                     start_policy,
@@ -1190,6 +1369,7 @@ fn spawn(
     let mut command = tokio::process::Command::new(executable);
     command
         .args(["supervisor", "serve", "--launch-profile", "autostarted"])
+        .env("MSB_HOME", backend.config().home())
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
@@ -1206,53 +1386,61 @@ fn spawn(
     }
     #[cfg(windows)]
     {
-        // Match Unix setsid(): keep the home supervisor alive after the launching SDK exits.
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         command.creation_flags(
             DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
         );
-        match command.spawn() {
-            Ok(child) => return Ok(child),
+        return match command.spawn() {
+            Ok(child) => Ok(child),
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-                return command.spawn().map_err(Into::into);
+                command.spawn().map_err(Into::into)
             }
-            Err(error) => return Err(error.into()),
-        }
+            Err(error) => Err(error.into()),
+        };
     }
     #[cfg(not(windows))]
     command.spawn().map_err(Into::into)
 }
 
-async fn connect(backend: &LocalBackend) -> Result<SupervisorClient, ClientError> {
+async fn connect(
+    backend: &LocalBackend,
+) -> MicrosandboxResult<Result<SupervisorClient, ClientError>> {
     let home = backend.config().home();
-    let config = SupervisorClientConfig::new(
-        ClientInstanceId(random_bytes()),
-        HomeDigest(
-            microsandbox_utils::home_identity::canonical_home_digest(&home)
-                .map_err(ClientError::from)?,
-        ),
-    );
+    let digest = match microsandbox_utils::home_identity::canonical_home_digest(&home) {
+        Ok(digest) => HomeDigest(digest),
+        Err(error) => return Ok(Err(ClientError::from(error))),
+    };
+    let config = SupervisorClientConfig::new(ClientInstanceId(random_bytes()), digest);
     let endpoint = supervisor_endpoint(&home);
-    #[cfg(windows)]
-    {
-        // On Windows, LocalConnector retries ERROR_FILE_NOT_FOUND until setup_timeout expires,
-        // turning an absent supervisor into ErrorKind::Timeout instead of NotFound. Probe once so
-        // autostart detects an absent pipe immediately while still retrying ERROR_PIPE_BUSY (231).
-        match tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint) {
-            Ok(stream) => SupervisorClient::connect_stream(stream, config).await,
-            Err(error) if error.raw_os_error() == Some(231) => {
-                SupervisorClient::connect(&endpoint, config).await
+    let client = {
+        #[cfg(windows)]
+        {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint) {
+                Ok(stream) => SupervisorClient::connect_stream(stream, config).await,
+                Err(error) if error.raw_os_error() == Some(231) => {
+                    SupervisorClient::discover(&endpoint, config).await
+                }
+                Err(error) => Err(ClientError::from(error)),
             }
-            Err(error) => Err(ClientError::from(error)),
         }
-    }
-    #[cfg(not(windows))]
-    {
-        SupervisorClient::connect(endpoint, config).await
-    }
+        #[cfg(not(windows))]
+        {
+            SupervisorClient::discover(endpoint, config).await
+        }
+    };
+    let client = match client {
+        Err(error) => return Ok(Err(error)),
+        Ok(client) => client,
+    };
+    let expected = backend.supervisor_host_policy()?;
+    let client = client.bind_host_policy(&expected).map_err(|name|
+        MicrosandboxError::InvalidConfig(format!(
+            "home supervisor configuration differs at {name}; use matching settings or a separate MSB_HOME (delivery: NotSent)"
+        )))?;
+    Ok(Ok(client))
 }
 
 fn autostartable_connection_failure(kind: ErrorKind) -> bool {
@@ -1321,8 +1509,12 @@ fn take_registry_auth(
     ))
 }
 
-fn take_create_options(config: &mut SandboxConfig) -> SandboxCreateOptions {
+fn take_create_options(
+    config: &mut SandboxConfig,
+    jail_limits: microsandbox_protocol::supervisor::JailLimitRequest,
+) -> SandboxCreateOptions {
     SandboxCreateOptions {
+        jail_limits,
         registry_anonymous: matches!(config.registry_auth, Some(RegistryAuth::Anonymous)),
         registry_insecure: std::mem::take(&mut config.insecure),
         registry_ca_certs: std::mem::take(&mut config.ca_certs)
@@ -1404,6 +1596,70 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn confinement_requirement_follows_children_without_leaking_into_direct_calls() {
+        assert_eq!(current_effect_isolation(), SupervisorRuntimeIsolation::None);
+        with_effect_scope_for_isolation(
+            [1; 16],
+            vec![2; 16],
+            [3; 16],
+            SupervisorRuntimeIsolation::LinuxJailV1(Default::default()),
+            async {
+                assert_eq!(
+                    current_effect_isolation(),
+                    SupervisorRuntimeIsolation::LinuxJailV1(Default::default())
+                );
+                with_child_effect_lineage(Some([4; 16]), async {
+                    assert_eq!(current_effect_lineage(), Some([4; 16]));
+                    assert_eq!(
+                        current_effect_isolation(),
+                        SupervisorRuntimeIsolation::LinuxJailV1(Default::default())
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                // A distinct ordinary effect keeps its original semantics, then restores the
+                // surrounding jail requirement when its task-local scope returns.
+                with_effect_scope_for_lineage([5; 16], vec![6; 16], [7; 16], async {
+                    assert_eq!(current_effect_isolation(), SupervisorRuntimeIsolation::None);
+                })
+                .await;
+                assert_eq!(
+                    current_effect_isolation(),
+                    SupervisorRuntimeIsolation::LinuxJailV1(Default::default())
+                );
+            },
+        )
+        .await;
+        assert_eq!(current_effect_lineage(), None);
+        assert_eq!(current_effect_isolation(), SupervisorRuntimeIsolation::None);
+    }
+
+    #[tokio::test]
+    async fn fork_children_change_launch_lineage_without_reusing_effect_request_ids() {
+        with_effect_scope_for_lineage([1; 16], vec![2; 16], [3; 16], async {
+            let child = |lineage| async move {
+                with_child_effect_lineage(Some(lineage), async move {
+                    assert_eq!(current_effect_lineage(), Some(lineage));
+                    Ok(EFFECT_SCOPE
+                        .with(|scope| scope.next_request.fetch_add(1, Ordering::Relaxed)))
+                })
+                .await
+                .unwrap()
+            };
+            let (first, second) = tokio::join!(child([4; 16]), child([5; 16]));
+            assert_ne!(first, second);
+            assert_eq!(current_effect_lineage(), Some([3; 16]));
+            assert_eq!(
+                EFFECT_SCOPE.with(|scope| scope.next_request.load(Ordering::Relaxed)),
+                2
+            );
+        })
+        .await;
+        assert_eq!(current_effect_lineage(), None);
+    }
+
     /// Establish a real framed client, then remove its peer to exercise recovery paths.
     async fn disconnected_required_connection() -> SupervisorConnection {
         let (client_stream, mut peer) = tokio::io::duplex(16 * 1024);
@@ -1419,6 +1675,7 @@ mod tests {
                 implementation_version: "test".into(),
                 supervisor_instance_id: SupervisorInstanceId([5; 16]),
                 canonical_home_digest: home,
+                host_policy: Default::default(),
                 effective_limits: SupervisorLimits::default(),
                 current_catalog_revision: 0,
                 oldest_catalog_revision: 0,
@@ -1582,7 +1839,7 @@ mod tests {
             ..Default::default()
         };
 
-        let options = take_create_options(&mut source);
+        let options = take_create_options(&mut source, Default::default());
         let (requirements, inputs) = take_registry_auth(&mut source).unwrap();
         assert!(requirements.is_empty());
         assert!(inputs.is_none());

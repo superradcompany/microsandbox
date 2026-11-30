@@ -289,8 +289,67 @@ async fn rollback_schema_steps_through_latest_migrations() {
     .unwrap();
     Migrator::up(db.inner(), None).await.unwrap();
 
+    // Jailed snapshot receipts are the latest migration.
+    assert!(
+        microsandbox_db::catalog::has_table(&db, "supervisor_jailed_snapshot_receipt")
+            .await
+            .unwrap()
+    );
+    rollback_schema(db.inner(), 1).await.unwrap();
+    assert!(
+        !microsandbox_db::catalog::has_table(&db, "supervisor_jailed_snapshot_receipt")
+            .await
+            .unwrap()
+    );
+    assert!(
+        microsandbox_db::catalog::has_column(&db, "sandbox_local_control", "jail_limits_requested")
+            .await
+            .unwrap()
+    );
+
+    // Jail limits sit directly above reservations.
+    rollback_schema(db.inner(), 1).await.unwrap();
+    assert!(
+        !microsandbox_db::catalog::has_column(
+            &db,
+            "sandbox_local_control",
+            "jail_limits_requested"
+        )
+        .await
+        .unwrap()
+    );
+
+    // Reservations are a separate later migration: dropping an empty reservation table
+    // must neither remove supervisor ownership nor disable protected sandbox state.
+    assert!(
+        microsandbox_db::catalog::has_table(&db, "supervisor_resource_reservation")
+            .await
+            .unwrap()
+    );
+    rollback_schema(db.inner(), 1).await.unwrap();
+    assert!(
+        !microsandbox_db::catalog::has_table(&db, "supervisor_resource_reservation")
+            .await
+            .unwrap()
+    );
+    assert!(
+        microsandbox_db::catalog::has_table(&db, "sandbox_local_control")
+            .await
+            .unwrap()
+    );
+
     // Empty catalogs have no supervised ownership or durable work preventing schema rollback.
     rollback_schema(db.inner(), 1).await.unwrap();
+    assert!(
+        !microsandbox_db::catalog::has_table(&db, "sandbox_local_control")
+            .await
+            .unwrap()
+    );
+    assert!(
+        microsandbox_db::catalog::has_table(&db, "protected_sandbox_state")
+            .await
+            .unwrap()
+    );
 
     // An empty catalog can retire protection before the older creation migrations.
     rollback_schema(db.inner(), 1).await.unwrap();

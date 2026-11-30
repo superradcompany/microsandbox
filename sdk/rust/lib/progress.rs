@@ -48,6 +48,7 @@ pub(crate) fn channel() -> (CreationProgressHandle, mpsc::Sender<CreationProgres
 /// The sender is deliberately not serializable. Its strong handle must remain alive until the
 /// direct local create future finishes; the configuration carries only a weak observer.
 #[doc(hidden)]
+#[cfg(feature = "local")]
 pub fn attach_supervised_observer(
     config: &mut crate::SandboxConfig,
 ) -> (CreationProgressHandle, mpsc::Sender<CreationProgress>) {

@@ -291,6 +291,27 @@ mod unix {
                         )
                         .await
                         .unwrap();
+                        if welcome.generation >= 4
+                            && let Ok(cap_frame) = codec::read_raw_frame(&mut socket).await
+                        {
+                            let cap_req = Envelope::decode(&cap_frame.body).unwrap();
+                            assert_eq!(cap_req.t, "control.capabilities");
+                            let runtime_caps =
+                                microsandbox_protocol::control::RuntimeCapabilities {
+                                    cpu_resize: true,
+                                    memory_resize: true,
+                                    ..Default::default()
+                                };
+                            codec::write_raw_frame(
+                                socket.get_mut(),
+                                &Envelope::new(2, "control.capabilities.result", &runtime_caps)
+                                    .unwrap()
+                                    .frame(cap_frame.id, 1)
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        }
                         loop {
                             let frame = tokio::select! {
                                 _ = disconnect.cancelled() => break,
@@ -416,6 +437,7 @@ mod unix {
                                 .unwrap();
                                 continue;
                             }
+
                             let caps = microsandbox_protocol::control::Capabilities {
                                 root_disk_grow: false,
                                 cpu_resize: true,

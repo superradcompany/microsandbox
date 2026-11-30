@@ -16,6 +16,7 @@ use std::{os::fd::FromRawFd, os::fd::OwnedFd};
 
 use clap::Args;
 use microsandbox_runtime::{
+    execution_launch::{ExecutionLaunch, HostLaunch},
     launch::LaunchConfig,
     logging::LogLevel,
     vm::{
@@ -36,6 +37,14 @@ use microsandbox_runtime::{
 /// `--config-file` for manual invocation). See issue #997.
 #[derive(Debug, Args)]
 pub struct MachineArgs {
+    /// Select the private supervisor-owned bootstrap, never the released direct decoder.
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true)]
+    pub prepared_host: bool,
+    /// Require the enforcing private-root bootstrap; never infer jailing from prepared mode.
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true, requires = "prepared_host")]
+    pub jailed_host: bool,
     /// Verify the selected guest reader before attaching detached recovery data.
     #[arg(long, hide = true)]
     pub require_storage_reader: bool,
@@ -93,7 +102,11 @@ pub struct MachineArgs {
 
     /// Adopt launcher-transferred supervised runtime state files and disk locks from stdin.
     #[cfg(windows)]
-    #[arg(long = "runtime-state-stdin", hide = true)]
+    #[arg(
+        long = "runtime-state-stdin",
+        hide = true,
+        conflicts_with = "disk_locks_stdin"
+    )]
     pub runtime_state_stdin: bool,
 
     /// Forward VM console output to stdout.
@@ -126,9 +139,85 @@ pub struct MachineArgs {
     pub config_file: Option<PathBuf>,
 }
 
+/// Host authority and prepared capabilities are disjoint, not optional catalog fields.
+enum LaunchOwnership {
+    Direct {
+        host: Box<HostLaunch>,
+        run_dir: PathBuf,
+        lifecycle: microsandbox_runtime::ipc::SandboxLifecycleGuard,
+    },
+    #[cfg(target_os = "linux")]
+    Prepared {
+        resources: Box<microsandbox_runtime::vm::PreparedResources>,
+        restore_memory: Option<microsandbox_runtime::checkpoint::PreparedRestoreMemory>,
+        branch_memory: Option<microsandbox_runtime::checkpoint::PreparedBranchMemory>,
+        broker_log: Option<microsandbox_runtime::handle_recovery::LogRingIdentity>,
+        #[cfg(feature = "net")]
+        network_resources:
+            Option<std::sync::Arc<microsandbox_network::host_resources::PreparedNetworkResources>>,
+        trampoline_sandbox_dir: PathBuf,
+        // Retain the inherited lock solely as the existing process-identity witness. The
+        // runtime never reacquires it, releases capacity through it, or uses it for cleanup.
+        lifecycle_witness: Option<File>,
+    },
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// Finish the irreversible boundary after exec, before any guest-facing thread exists.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn activate_jail_policy(
+    prepared: bool,
+    custom_vsock: bool,
+    witness: File,
+    identity: &microsandbox_runtime::prepared_launch::PreparedJailIdentity,
+) -> std::io::Result<()> {
+    let (bootstrap, runtime) = microsandbox_jailer::jail_policy_digests(custom_vsock)?;
+    identity
+        .verify_compiled(bootstrap, runtime)
+        .map_err(std::io::Error::other)?;
+    if !prepared
+        || unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } != 1
+        || unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } != 2
+    {
+        return Err(std::io::Error::other(
+            "jailed entry requires the enforcing bootstrap",
+        ));
+    }
+    microsandbox_jailer::restrict_runtime_dumpability()?;
+    // Retain the exact legacy flock through a non-addressable-file VMA. The final policy
+    // protects its fixed interval; no global lifecycle file handle survives guest activation.
+    microsandbox_runtime::lifecycle_mapping::activate(witness)?;
+    if custom_vsock {
+        // SAFETY: machine dispatch is synchronous; neither recovery nor the VM has started.
+        // Failure propagates to an immediate process exit, never to a less-restricted launch.
+        let scope = unsafe { microsandbox_jailer::restrict_custom_vsock()? };
+        microsandbox_jailer::activate_scoped_vmm_seccomp(&scope)?;
+    } else {
+        microsandbox_jailer::vmm_seccomp_policy()?.install_tsync()?;
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn activate_jail_policy(
+    _prepared: bool,
+    _custom_vsock: bool,
+    _witness: File,
+    _identity: &microsandbox_runtime::prepared_launch::PreparedJailIdentity,
+) -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "jailed runtime architecture is unsupported",
+    ))
+}
 
 /// Parse a sandbox runtime log level.
 fn parse_log_level(s: &str) -> Result<LogLevel, String> {
@@ -198,13 +287,183 @@ pub fn run(args: MachineArgs) -> ! {
     } else {
         (Vec::new(), None)
     };
-    let launch = match load_launch_config(&args) {
+    #[allow(unused_mut)]
+    let (mut launch, mut ownership) = match load_runtime_launch(&args) {
         Ok(launch) => launch,
         Err(err) => {
             eprintln!("{err}");
             std::process::exit(2);
         }
     };
+    #[cfg(target_os = "linux")]
+    if args.jailed_host {
+        // Exec resets dumpability. Restore it before adopting capabilities or starting any
+        // worker, then stack the final no-exec filter on the still-single-threaded runtime.
+        // Failure ends this launch; prepared/direct decoding is never a recovery path.
+        let result = match &mut ownership {
+            LaunchOwnership::Prepared {
+                lifecycle_witness,
+                resources,
+                ..
+            } => lifecycle_witness
+                .take()
+                .ok_or_else(|| std::io::Error::other("missing jailed lifecycle witness"))
+                .and_then(|witness| {
+                    let identity = resources.jail_identity.as_ref().ok_or_else(|| {
+                        std::io::Error::other("missing admitted jail policy identity")
+                    })?;
+                    activate_jail_policy(
+                        args.prepared_host,
+                        !launch.vsock.is_empty(),
+                        witness,
+                        identity,
+                    )
+                }),
+            LaunchOwnership::Direct { .. } => {
+                Err(std::io::Error::other("jailed launch has direct ownership"))
+            }
+        };
+        if let Err(error) = result {
+            eprintln!("failed to activate jailed runtime policy: {error}");
+            std::process::exit(2);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let mut handle_recovery = None;
+    #[cfg(target_os = "linux")]
+    let mut broker_grants = None;
+    #[cfg(target_os = "linux")]
+    if let LaunchOwnership::Prepared {
+        broker_log: Some(ring),
+        ..
+    } = &ownership
+    {
+        // The jailed decoder rejects a recovery key or missing broker identity. Do not
+        // even adopt the grant channel until the final, no-FD-export policy is active.
+        let result = (|| -> std::io::Result<_> {
+            use microsandbox_runtime::{
+                branch_grant::BranchGrantStore, broker_grants, handle_recovery, log_spool,
+            };
+            for fd in [handle_recovery::LISTENER_FD, handle_recovery::READER_FD] {
+                if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::EBADF)
+                {
+                    return Err(std::io::Error::other(
+                        "unexpected recovery descriptor in jailed runtime",
+                    ));
+                }
+            }
+            for fd in [broker_grants::GRANT_FD, log_spool::LOG_SPOOL_FD] {
+                if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            let boot = launch
+                .runtime_supervision
+                .expect("validated prepared boot")
+                .runtime_boot_id;
+            let producer = unsafe { File::from_raw_fd(log_spool::LOG_SPOOL_FD) };
+            ring.validate(&boot, &producer)?;
+            log_spool::install_sealed(producer)?;
+            let grants =
+                std::sync::Arc::new(BranchGrantStore::new(boot, launch.runtime_dir.clone())?);
+            // Receipt files must be mapped and their writable FDs closed before starting
+            // any worker. Transfer the unstarted endpoint to the VM bootstrap.
+            Ok((
+                grants,
+                unsafe { OwnedFd::from_raw_fd(broker_grants::GRANT_FD) },
+                boot,
+            ))
+        })();
+        broker_grants = Some(result.unwrap_or_else(|error| {
+            eprintln!("failed to adopt jailed broker capabilities: {error}");
+            std::process::exit(2);
+        }));
+        launch.supervised_logs = false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(identity) = launch.sealed_log_recovery.take() {
+        let result = (|| -> Result<(), String> {
+            let supervision = launch
+                .runtime_supervision
+                .as_ref()
+                .ok_or("sealed logs require supervised identity")?;
+            if !launch.supervised_logs {
+                return Err("sealed logs require log handoff".into());
+            }
+            use microsandbox_runtime::handle_recovery::{LISTENER_FD, READER_FD};
+            let producer_fd = microsandbox_runtime::log_spool::LOG_SPOOL_FD;
+            for fd in [LISTENER_FD, READER_FD, producer_fd] {
+                if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                    return Err("missing sealed log capability".into());
+                }
+            }
+            // These reserved descriptors are adopted once. Validation failures
+            // terminate launch; ordinary-file logging is never a retry path.
+            let producer = unsafe { File::from_raw_fd(producer_fd) };
+            microsandbox_runtime::handle_recovery::validate_producer(&identity, &producer)
+                .map_err(|e| e.to_string())?;
+            microsandbox_runtime::log_spool::install_sealed(producer).map_err(|e| e.to_string())?;
+            let recovery = microsandbox_runtime::handle_recovery::RecoveryServer::adopt(
+                identity,
+                &supervision.runtime_boot_id,
+                unsafe { OwnedFd::from_raw_fd(LISTENER_FD) },
+                unsafe { File::from_raw_fd(READER_FD) },
+            )
+            .map_err(|e| e.to_string())?;
+            let recovery = if let LaunchOwnership::Prepared { resources, .. } = &ownership {
+                let metrics = resources
+                    .metrics
+                    .as_ref()
+                    .map(|(file, _)| file.try_clone())
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
+                let pressure = match &resources.writeback {
+                    microsandbox_runtime::vm::PreparedWriteback::Coordinated(file) => {
+                        Some(file.try_clone().map_err(|error| error.to_string())?)
+                    }
+                    _ => None,
+                };
+                recovery
+                    .with_auxiliary(metrics, pressure)
+                    .map_err(|error| error.to_string())?
+                    .with_branch_grants(std::sync::Arc::new(
+                        microsandbox_runtime::branch_grant::BranchGrantStore::new(
+                            supervision.runtime_boot_id,
+                            launch.runtime_dir.clone(),
+                        )
+                        .map_err(|error| error.to_string())?,
+                    ))
+            } else {
+                recovery
+            };
+            handle_recovery = Some(recovery);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+        // Already installed through the stronger, explicit capability contract.
+        launch.supervised_logs = false;
+    }
+    #[cfg(unix)]
+    if launch.supervised_logs {
+        if launch.runtime_supervision.is_none() {
+            eprintln!("supervised logs require supervised launch identity");
+            std::process::exit(2);
+        }
+        let fd = microsandbox_runtime::log_spool::LOG_SPOOL_FD;
+        let result = validate_regular_file_fd(fd, fd, "log-spool-fd").and_then(|()| {
+            // SAFETY: this reserved handoff is adopted once, after descriptor validation.
+            microsandbox_runtime::log_spool::install(unsafe { File::from_raw_fd(fd) })
+                .map_err(|error| error.to_string())
+        });
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    }
     #[cfg(unix)]
     let runtime_state_files = match launch.runtime_supervision {
         Some(_) => match runtime_state_files_from_fds() {
@@ -263,33 +522,6 @@ pub fn run(args: MachineArgs) -> ! {
             std::process::exit(2);
         }
     };
-    let run_dir = launch_run_dir(&launch);
-    #[cfg(unix)]
-    let lifecycle_guard = match args.lifecycle_lock_fd {
-        Some(fd) => match lifecycle_guard_from_fd(fd) {
-            Ok(guard) => guard,
-            Err(err) => {
-                eprintln!("{err}");
-                std::process::exit(2);
-            }
-        },
-        None => {
-            match microsandbox_runtime::ipc::acquire_lifecycle_guard(&run_dir, &args.sandbox_name) {
-                Ok(guard) => guard,
-                Err(err) => {
-                    eprintln!("failed to acquire sandbox lifecycle ownership: {err}");
-                    std::process::exit(2);
-                }
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let lifecycle_guard =
-        microsandbox_runtime::ipc::acquire_lifecycle_guard(&run_dir, &args.sandbox_name)
-            .unwrap_or_else(|err| {
-                eprintln!("failed to acquire sandbox lifecycle ownership: {err}");
-                std::process::exit(2);
-            });
     let nested_virt = launch.resolve_nested_virt();
     let is_vmdk = launch.rootfs.disk_format.as_deref() == Some("vmdk");
     let disks = match parse_disk_args(&launch.disks) {
@@ -448,24 +680,72 @@ pub fn run(args: MachineArgs) -> ! {
         checkpoint_restore: launch.checkpoint_restore,
     };
 
+    let (host, run_dir, lifecycle_guard) = match ownership {
+        LaunchOwnership::Direct {
+            host,
+            run_dir,
+            lifecycle,
+        } => (host, run_dir, lifecycle),
+        #[cfg(target_os = "linux")]
+        LaunchOwnership::Prepared {
+            resources,
+            restore_memory,
+            branch_memory,
+            #[cfg(feature = "net")]
+            network_resources,
+            trampoline_sandbox_dir,
+            lifecycle_witness,
+            broker_log: _,
+        } => {
+            // This never-returning stack retains the inherited witness without giving the VM
+            // engine access to a lifecycle lock or any host catalog/allocator location.
+            let _lifecycle_witness = lifecycle_witness;
+            let config = microsandbox_runtime::vm::ExecutionConfig {
+                agent_transport: args.agent_transport,
+                sandbox_name: args.sandbox_name,
+                sandbox_id: args.sandbox_id,
+                log_dir: launch.log_dir,
+                runtime_dir: launch.runtime_dir,
+                runtime_supervision: launch.runtime_supervision,
+                runtime_state_files,
+                handle_recovery,
+                broker_grants,
+                prepared_restore_memory: restore_memory,
+                prepared_branch_memory: branch_memory,
+                #[cfg(feature = "net")]
+                prepared_network: network_resources,
+                agent_sock_path: launch.agent_sock,
+                startup_command: launch.startup,
+                startup_fd,
+                parent_watchdog,
+                forward_output: args.forward_output,
+                idle_timeout_secs: launch.lifecycle.idle_timeout_secs,
+                max_duration_secs: launch.lifecycle.max_duration_secs,
+                metrics_sample_interval_ms: launch.metrics_sample_interval_ms,
+                trampoline_sandbox_dir,
+                vm: vm_config,
+            };
+            microsandbox_runtime::vm::enter_prepared(config, *resources)
+        }
+    };
     let config = Config {
-        retention_source: launch.retention_source,
+        retention_source: host.retention_source,
         agent_transport: args.agent_transport,
         sandbox_name: args.sandbox_name,
         sandbox_id: args.sandbox_id,
         log_level: args.log_level,
-        sandbox_db_path: launch.db_path,
-        sandbox_db_connect_timeout_secs: launch.db_connect_timeout_secs,
+        sandbox_db_path: host.db_path,
+        sandbox_db_connect_timeout_secs: host.db_connect_timeout_secs,
         log_dir: launch.log_dir,
         runtime_dir: launch.runtime_dir,
         runtime_supervision: launch.runtime_supervision,
         runtime_state_files,
-        sandboxes_dir: launch.sandboxes_dir,
+        sandboxes_dir: host.sandboxes_dir,
         run_dir,
         lifecycle_guard,
-        cpu_lease_dir: launch.cpu_lease_dir,
-        writeback_lease_dir: launch.writeback_lease_dir,
-        block_writeback_pool_bytes: launch.block_writeback_pool_bytes,
+        cpu_lease_dir: host.cpu_lease_dir,
+        writeback_lease_dir: host.writeback_lease_dir,
+        block_writeback_pool_bytes: host.block_writeback_pool_bytes,
         agent_sock_path: launch.agent_sock,
         startup_command: launch.startup,
         #[cfg(unix)]
@@ -477,15 +757,15 @@ pub fn run(args: MachineArgs) -> ! {
         forward_output: args.forward_output,
         idle_timeout_secs: launch.lifecycle.idle_timeout_secs,
         max_duration_secs: launch.lifecycle.max_duration_secs,
-        metrics_sample_interval_ms: if launch.metrics.disabled {
-            None
-        } else {
-            std::num::NonZero::new(launch.metrics.sample_interval_ms)
-        },
-        metrics_slot: launch.metrics.slot,
+        metrics_sample_interval_ms: launch.metrics_sample_interval_ms,
+        metrics_slot: host.metrics.slot,
         vm: vm_config,
     };
 
+    #[cfg(target_os = "linux")]
+    if let Some(recovery) = handle_recovery {
+        microsandbox_runtime::vm::enter_with_recovery(config, recovery)
+    }
     microsandbox_runtime::vm::enter(config)
 }
 
@@ -510,7 +790,7 @@ fn runtime_state_files_from_fds() -> Result<microsandbox_runtime::vm::RuntimeSta
             "runtime-projection-b-fd",
         )?,
     };
-    microsandbox_runtime::runtime_capability::validate_runtime_state_files([
+    microsandbox_runtime::runtime_capability::validate_prepared_runtime_state_files([
         &files.journal,
         &files.projection_a,
         &files.projection_b,
@@ -554,6 +834,262 @@ fn launch_run_dir(launch: &LaunchConfig) -> PathBuf {
         .parent()
         .map(|home| home.join(microsandbox_utils::RUN_SUBDIR))
         .unwrap_or_default()
+}
+
+/// Keep the prepared path disjoint from the released decoder and ambient host setup.
+fn load_runtime_launch(args: &MachineArgs) -> Result<(ExecutionLaunch, LaunchOwnership), String> {
+    #[cfg(target_os = "linux")]
+    if args.prepared_host {
+        return load_prepared_launch(args);
+    }
+    let launch = load_launch_config(args)?;
+    let run_dir = launch_run_dir(&launch);
+    #[cfg(unix)]
+    let lifecycle = match args.lifecycle_lock_fd {
+        Some(fd) => lifecycle_guard_from_fd(fd)?,
+        None => microsandbox_runtime::ipc::acquire_lifecycle_guard(&run_dir, &args.sandbox_name)
+            .map_err(|error| format!("failed to acquire sandbox lifecycle ownership: {error}"))?,
+    };
+    #[cfg(not(unix))]
+    let lifecycle =
+        microsandbox_runtime::ipc::acquire_lifecycle_guard(&run_dir, &args.sandbox_name)
+            .map_err(|error| format!("failed to acquire sandbox lifecycle ownership: {error}"))?;
+    let (execution, host) = launch.into_execution();
+    Ok((
+        execution,
+        LaunchOwnership::Direct {
+            host: Box::new(host),
+            run_dir,
+            lifecycle,
+        },
+    ))
+}
+
+/// Adopt only fixed, explicitly inherited capabilities; no path fallback exists on this path.
+#[cfg(target_os = "linux")]
+fn load_prepared_launch(args: &MachineArgs) -> Result<(ExecutionLaunch, LaunchOwnership), String> {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::net::{UnixDatagram, UnixListener};
+    use std::time::Duration;
+
+    use microsandbox_runtime::prepared_launch::{
+        ACTIVATION_FD, AGENT_FD, CONTROL_FD, METRICS_FD, PRESSURE_FD, PreparedLaunch,
+        PreparedWritebackMode, RESTORE_MEMORY_FD, admitted_host_pid,
+    };
+    use microsandbox_runtime::vm::{PreparedResources, PreparedWriteback};
+
+    if args.legacy_launch
+        || args.config_file.is_some()
+        || args.config_fd != Some(microsandbox_runtime::launch::CONFIG_FD)
+        || args.parent_watch_fd.is_some()
+        || args.lifecycle_lock_fd != Some(microsandbox_runtime::launch::LIFECYCLE_LOCK_FD)
+    {
+        return Err("prepared launch requires its exact detached descriptor handoff".into());
+    }
+    let mut prepared =
+        PreparedLaunch::decode(&read_config_fd(microsandbox_runtime::launch::CONFIG_FD)?)?;
+    if let Some(limits) = prepared.command_policy.exec_limits {
+        let limits = limits.0;
+        // The destination's admission policy takes precedence over stale SDK bootstrap defaults.
+        prepared.execution.bootstrap.exec_limits = Some(limits);
+    }
+    if args.jailed_host != prepared.jail_identity.is_some() {
+        return Err("jailed entry and admitted policy identity disagree".into());
+    }
+    if args.restore
+        != (prepared.execution.execution == microsandbox_runtime::launch::ExecutionIntent::Restore)
+    {
+        return Err("--restore and prepared execution intent disagree".into());
+    }
+    prepared.placement.validate(
+        args.max_vcpus.unwrap_or(args.vcpus).max(args.vcpus),
+        args.memory_mib,
+        args.max_memory_mib
+            .unwrap_or(args.memory_mib)
+            .max(args.memory_mib),
+    )?;
+    for fd in [AGENT_FD, CONTROL_FD, ACTIVATION_FD] {
+        validate_open_fd(fd, fd, "prepared-capability")?;
+    }
+    // Validate all required slots before taking ownership. Once adopted, an error drops only
+    // these run-local capabilities and cannot turn into an ambient direct launch.
+    if prepared.metrics_generation.is_some() {
+        validate_regular_file_fd(METRICS_FD, METRICS_FD, "prepared-metrics")?;
+    }
+    if prepared.writeback == PreparedWritebackMode::Coordinated {
+        validate_regular_file_fd(PRESSURE_FD, PRESSURE_FD, "prepared-pressure")?;
+    }
+    if prepared.restore_memory.is_some() {
+        validate_regular_file_fd(
+            RESTORE_MEMORY_FD,
+            RESTORE_MEMORY_FD,
+            "prepared-restore-memory",
+        )?;
+    }
+    if prepared.branch_memory.is_some() {
+        validate_regular_file_fd(
+            microsandbox_runtime::launch::BRANCH_MEMORY_FD,
+            microsandbox_runtime::launch::BRANCH_MEMORY_FD,
+            "prepared-branch-memory",
+        )?;
+    }
+    let lifecycle_fd = microsandbox_runtime::launch::LIFECYCLE_LOCK_FD;
+    validate_regular_file_fd(lifecycle_fd, lifecycle_fd, "lifecycle-lock-fd")?;
+    // The launcher clears CLOEXEC only for this exec. Restore it before any runtime worker can
+    // spawn a helper, so a later exec cannot prolong ownership or inherit these capabilities.
+    for fd in [AGENT_FD, CONTROL_FD, ACTIVATION_FD, lifecycle_fd]
+        .into_iter()
+        .chain(prepared.metrics_generation.map(|_| METRICS_FD))
+        .chain((prepared.writeback == PreparedWritebackMode::Coordinated).then_some(PRESSURE_FD))
+        .chain(prepared.restore_memory.as_ref().map(|_| RESTORE_MEMORY_FD))
+        .chain(
+            prepared
+                .branch_memory
+                .as_ref()
+                .map(|_| microsandbox_runtime::launch::BRANCH_MEMORY_FD),
+        )
+    {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(format!(
+                "retain prepared descriptor ownership: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    let lifecycle_witness = Some(unsafe { File::from_raw_fd(lifecycle_fd) });
+    #[cfg(feature = "net")]
+    let network_resources = prepared
+        .network_resources
+        .clone()
+        .map(|descriptor| {
+            use microsandbox_runtime::prepared_launch::NETWORK_FD;
+            validate_regular_file_fd(NETWORK_FD, NETWORK_FD, "prepared-network")?;
+            let file = unsafe { File::from_raw_fd(NETWORK_FD) };
+            let resources = microsandbox_runtime::prepared_network::PreparedNetwork::adopt(
+                descriptor,
+                prepared
+                    .execution
+                    .runtime_supervision
+                    .expect("decoded identity")
+                    .runtime_boot_id,
+                file,
+            )
+            .map_err(|error| error.to_string())?;
+            resources
+                .validate_for(
+                    prepared
+                        .execution
+                        .network
+                        .as_ref()
+                        .ok_or("prepared networking configuration is absent")?
+                        .config(),
+                )
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>(std::sync::Arc::new(resources))
+        })
+        .transpose()?;
+    let restore_memory = prepared
+        .restore_memory
+        .map(|descriptor| {
+            microsandbox_runtime::checkpoint::PreparedRestoreMemory::adopt(descriptor, unsafe {
+                File::from_raw_fd(RESTORE_MEMORY_FD)
+            })
+            .map_err(|error| format!("prepared restore memory: {error}"))
+        })
+        .transpose()?;
+    let branch_memory = prepared
+        .branch_memory
+        .map(|descriptor| {
+            microsandbox_runtime::checkpoint::PreparedBranchMemory::adopt(descriptor, unsafe {
+                File::from_raw_fd(microsandbox_runtime::launch::BRANCH_MEMORY_FD)
+            })
+            .map_err(|error| format!("prepared branch memory: {error}"))
+        })
+        .transpose()?;
+    let agent = unsafe { UnixListener::from_raw_fd(AGENT_FD) };
+    let control = unsafe { UnixListener::from_raw_fd(CONTROL_FD) };
+    let activation = unsafe { UnixDatagram::from_raw_fd(ACTIVATION_FD) };
+    let mut socket_type = 0i32;
+    let mut size = std::mem::size_of::<i32>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            activation.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut socket_type as *mut i32).cast(),
+            &mut size,
+        )
+    } != 0
+        || socket_type != libc::SOCK_DGRAM
+    {
+        return Err("prepared activation capability is not a datagram socket".into());
+    }
+    activation
+        .local_addr()
+        .map_err(|error| format!("prepared activation address: {error}"))?;
+    activation
+        .peer_addr()
+        .map_err(|error| format!("prepared activation peer: {error}"))?;
+    activation
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| e.to_string())?;
+    let identity = prepared
+        .execution
+        .runtime_supervision
+        .expect("decoded identity validated");
+    // The host first persists the kernel-observed process identity, then grants this one boot
+    // permission to construct a VM. One extra byte makes oversized datagrams reject too.
+    let mut packet = [0u8; 33];
+    let received = activation
+        .recv(&mut packet)
+        .map_err(|error| format!("waiting for prepared launch admission: {error}"))?;
+    let host_pid = admitted_host_pid(
+        &packet[..received],
+        prepared.run_id,
+        identity.runtime_boot_id,
+    )?;
+    activation
+        .set_read_timeout(None)
+        .map_err(|e| e.to_string())?;
+    microsandbox_runtime::runtime_capability::activate_bound_unix_stream_listener(agent.as_fd())
+        .map_err(|error| error.to_string())?;
+    microsandbox_runtime::runtime_capability::activate_bound_unix_stream_listener(control.as_fd())
+        .map_err(|error| error.to_string())?;
+    let metrics = prepared
+        .metrics_generation
+        .map(|generation| (unsafe { File::from_raw_fd(METRICS_FD) }, generation));
+    let writeback = match prepared.writeback {
+        PreparedWritebackMode::Disabled => PreparedWriteback::Disabled,
+        PreparedWritebackMode::Fixed => PreparedWriteback::Fixed,
+        PreparedWritebackMode::Coordinated => {
+            PreparedWriteback::Coordinated(unsafe { File::from_raw_fd(PRESSURE_FD) })
+        }
+    };
+    Ok((
+        prepared.execution,
+        LaunchOwnership::Prepared {
+            restore_memory,
+            branch_memory,
+            broker_log: prepared.broker_log,
+            #[cfg(feature = "net")]
+            network_resources,
+            resources: Box::new(PreparedResources {
+                identity,
+                command_policy: prepared.command_policy,
+                run_id: prepared.run_id,
+                host_pid,
+                jail_identity: prepared.jail_identity,
+                placement: prepared.placement,
+                agent,
+                control,
+                activation,
+                metrics,
+                writeback,
+            }),
+            trampoline_sandbox_dir: prepared.trampoline_sandbox_dir,
+            lifecycle_witness,
+        },
+    ))
 }
 
 /// Load the JSON [`LaunchConfig`] for this sandbox from the inherited config
@@ -941,6 +1477,10 @@ mod tests {
         let _ = config_fd;
 
         MachineArgs {
+            #[cfg(target_os = "linux")]
+            prepared_host: false,
+            #[cfg(target_os = "linux")]
+            jailed_host: false,
             require_storage_reader: false,
             legacy_launch: false,
             restore: false,
@@ -958,6 +1498,8 @@ mod tests {
             startup_pipe: None,
             #[cfg(windows)]
             disk_locks_stdin: false,
+            #[cfg(windows)]
+            runtime_state_stdin: false,
             forward_output: false,
             vcpus: 1,
             memory_mib: 512,

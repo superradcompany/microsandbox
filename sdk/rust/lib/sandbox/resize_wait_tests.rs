@@ -123,6 +123,16 @@ async fn fault_peer(listener: tokio::net::UnixListener, scenario: Arc<PeerScenar
             let mut memory_reads = 0;
             while let Ok(frame) = codec::read_raw_frame(&mut socket).await {
                 let envelope = Envelope::decode(&frame.body).unwrap();
+                if envelope.t == "control.capabilities" {
+                    let runtime_caps = microsandbox_protocol::control::RuntimeCapabilities {
+                        cpu_resize: true,
+                        memory_resize: true,
+                        resize_operations: true,
+                        ..Default::default()
+                    };
+                    codec::write_raw_frame(&mut socket, &Envelope::new(2, "control.capabilities.result", &runtime_caps).unwrap().frame(frame.id, 1).unwrap()).await.unwrap();
+                    continue;
+                }
                 if envelope.t == "control.pause.state" {
                     let state = microsandbox_protocol::control::PauseState {
                         paused: false,

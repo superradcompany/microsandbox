@@ -266,6 +266,14 @@ impl ControlSession {
                 .request_typed_with(request, |_| options)
                 .await
         };
+        self.finish_request(response).await
+    }
+
+    /// A malformed or interrupted transport invalidates the shared session for every request kind.
+    async fn finish_request<T>(
+        &self,
+        response: Result<T, ControlClientError>,
+    ) -> Result<T, SharedError> {
         match response {
             Ok(response) => Ok(response),
             Err(error) => {
@@ -296,7 +304,7 @@ impl ControlSession {
     }
 
     /// Read control-generation-three state without wrapping the observation as an external effect.
-    pub(super) async fn runtime_state(
+    pub(crate) async fn runtime_state(
         &self,
     ) -> Result<microsandbox_control_client::RuntimeState, SharedError> {
         if self.entry.invalidated.is_cancelled() {
@@ -307,6 +315,44 @@ impl ControlSession {
             client.request_typed(&GetRuntimeState).await
         }
         .await;
-        result.map_err(Arc::new)
+        self.finish_request(result).await
+    }
+
+    /// Gen4 already contains its complete fence; never wrap it in gen3 or fall back to JSON.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn capture_scoped(
+        &self,
+        request: &microsandbox_control_client::CaptureBranchScoped,
+    ) -> Result<microsandbox_protocol::control::BranchCaptureScopedResult, SharedError> {
+        if self.entry.invalidated.is_cancelled() || !self.capabilities().branch_capture_scoped {
+            return Err(Arc::new(ControlClientError::RuntimeChanged));
+        }
+        let response = async {
+            let client = self.connection.framed()?;
+            client
+                .request_typed_with(request, |options| {
+                    options.request_timeout(CAPTURE_REQUEST_TIMEOUT)
+                })
+                .await
+        }
+        .await;
+        self.finish_request(response).await
+    }
+
+    /// Last independently adopted geometry of this exact source boot, never a runtime path.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn branch_capacity(&self, boot: [u8; 16]) -> Option<u64> {
+        self.entry.branch_capacity.lock().ok().and_then(|value| {
+            value
+                .filter(|(identity, _)| *identity == boot)
+                .map(|(_, capacity)| capacity)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_branch_capacity(&self, boot: [u8; 16], capacity: u64) {
+        if let Ok(mut value) = self.entry.branch_capacity.lock() {
+            *value = Some((boot, capacity));
+        }
     }
 }

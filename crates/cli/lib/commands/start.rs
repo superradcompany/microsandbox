@@ -55,18 +55,15 @@ pub async fn run(args: StartArgs) -> anyhow::Result<()> {
             ui::Spinner::start("Starting", name)
         };
 
-        let context = crate::commands::common::selected_context()?;
         let start = async {
             if args.direct {
-                return context
-                    .sandboxes()
-                    .get(name)
+                return common::sandbox_record(name)
                     .await?
                     .start_detached_with_mode(|mode| mode.direct())
                     .await;
             }
             if args.supervised {
-                let handle = context.sandboxes().get(name).await?;
+                let handle = common::sandbox_record(name).await?;
                 return if args.require_running {
                     handle
                         .start_detached_with_mode(|mode| mode.supervised().require_running())
@@ -77,7 +74,10 @@ pub async fn run(args: StartArgs) -> anyhow::Result<()> {
                         .await
                 };
             }
-            context.sandboxes().start_detached(name).await
+            common::selected_context()?
+                .sandboxes()
+                .start_detached(name)
+                .await
         }
         .await;
 

@@ -140,7 +140,6 @@ impl RegistryConfigBuilder {
 
 impl SandboxBuilder {
     /// Rebuild a captured configuration on an explicit destination without re-resolving selection.
-    #[cfg(test)]
     pub(crate) fn from_config_for_context(
         context: std::sync::Arc<dyn crate::Context>,
         config: SandboxConfig,
@@ -2268,6 +2267,13 @@ impl SandboxBuilder {
     /// used only when this call creates the sandbox. A concurrent creator is
     /// handled by connecting to and converging on the winner.
     pub async fn connect_or_create(self) -> MicrosandboxResult<Sandbox> {
+        // This API may attach to a concurrently created VM by name. That is not proof
+        // of its confinement. Never interpret a security requirement as a creation hint.
+        if matches!(self.mode, Some(SandboxMode::Supervised(mode)) if mode.requires_jail()) {
+            return Err(MicrosandboxError::InvalidConfig(
+                "linux-jail-v1 requires explicit create or restore; connect_or_create cannot attest an existing VM".into(),
+            ));
+        }
         #[cfg(feature = "local")]
         if let Some(local) = self.context.as_local() {
             local.config().supervisor.resolve_mode(self.mode)?;
@@ -2467,7 +2473,7 @@ impl SandboxBuilder {
                         local,
                         config,
                         source,
-                        supervised.start_policy,
+                        supervised,
                         progress,
                     )
                     .await;
@@ -2476,7 +2482,7 @@ impl SandboxBuilder {
                     backend.clone(),
                     local,
                     config,
-                    supervised.start_policy,
+                    supervised,
                     progress,
                 )
                 .await;
@@ -2490,6 +2496,11 @@ impl SandboxBuilder {
             return Box::pin(local.create_sandbox(backend.clone(), self, mode, progress)).await;
         }
 
+        if matches!(self.mode, Some(SandboxMode::Supervised(mode)) if mode.requires_jail()) {
+            return Err(MicrosandboxError::InvalidConfig(
+                "linux-jail-v1 requires the local supervisor backend".into(),
+            ));
+        }
         // Cloud doesn't transmit progress information yet.
         #[cfg(feature = "local")]
         drop(progress);
@@ -7085,7 +7096,9 @@ mod tests {
             required.mode,
             Some(crate::sandbox::SandboxMode::Supervised(
                 crate::sandbox::SupervisedMode {
-                    start_policy: crate::sandbox::SupervisorStartPolicy::RequireRunning
+                    start_policy: crate::sandbox::SupervisorStartPolicy::RequireRunning,
+                    isolation: microsandbox_protocol::supervisor::HostIsolationProfile::None,
+                    ..
                 }
             ))
         ));

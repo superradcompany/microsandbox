@@ -111,9 +111,8 @@ pub async fn run(args: SupervisorArgs) -> anyhow::Result<()> {
 
 async fn start(backend: &LocalContext) -> anyhow::Result<()> {
     backend.config().supervisor.require_enabled()?;
-    // Opening the catalog also creates and canonicalizes a previously unused home before the child
-    // performs its home-bound handshake.
-    let _ = backend.db().await?;
+    // Discovery must not reconcile an existing catalog using an unchecked context.
+    microsandbox_utils::private_file::create_private_dir_all(&backend.config().home())?;
     match connect_client(backend).await? {
         Ok(_) => {
             println!("Supervisor is already running");
@@ -142,6 +141,7 @@ async fn start(backend: &LocalContext) -> anyhow::Result<()> {
     let mut command = tokio::process::Command::new(executable);
     command
         .args(["supervisor", "serve", "--launch-profile", "explicit"])
+        .env("MSB_HOME", backend.config().home())
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
@@ -249,20 +249,34 @@ async fn connect_client(
     let config =
         SupervisorClientConfig::new(new_client_instance_id(), supervisor_home_digest(&home)?);
     let endpoint = supervisor_socket_path(&home);
-    #[cfg(windows)]
-    {
-        match tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint) {
-            Ok(stream) => Ok(SupervisorClient::connect_stream(stream, config).await),
-            Err(error) if error.raw_os_error() == Some(231) => {
-                Ok(SupervisorClient::connect(&endpoint, config).await)
+    let client = {
+        #[cfg(windows)]
+        {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint) {
+                Ok(stream) => SupervisorClient::connect_stream(stream, config).await,
+                Err(error) if error.raw_os_error() == Some(231) => {
+                    SupervisorClient::discover(&endpoint, config).await
+                }
+                Err(error) => Err(ClientError::from(error)),
             }
-            Err(error) => Ok(Err(ClientError::from(error))),
         }
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(SupervisorClient::connect(endpoint, config).await)
-    }
+        #[cfg(not(windows))]
+        {
+            SupervisorClient::discover(endpoint, config).await
+        }
+    };
+    let client = match client {
+        Err(error) => return Ok(Err(error)),
+        Ok(client) => client,
+    };
+    let expected = backend.supervisor_host_policy()?;
+    Ok(Ok(client.bind_host_policy(&expected).map_err(
+        |setting| {
+            anyhow::anyhow!(
+                "home supervisor configuration differs at {setting} (delivery: NotSent)"
+            )
+        },
+    )?))
 }
 
 fn autostartable_connection_failure(kind: ErrorKind) -> bool {

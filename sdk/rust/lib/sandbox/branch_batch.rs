@@ -95,6 +95,7 @@ pub(super) async fn branch_many(
     _record_integrity: bool,
     _names: Vec<String>,
     _guest_flush: microsandbox_types::GuestFlush,
+    _lineages: Option<Vec<[u8; 16]>>,
 ) -> MicrosandboxResult<Vec<ForkOutcome>> {
     Err(MicrosandboxError::InvalidConfig(
         "direct forking requires a local backend".into(),
@@ -102,6 +103,7 @@ pub(super) async fn branch_many(
 }
 
 #[cfg(feature = "local")]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn branch_many(
     backend: Arc<dyn Context>,
     source: &str,
@@ -110,8 +112,17 @@ pub(super) async fn branch_many(
     record_integrity: bool,
     names: Vec<String>,
     guest_flush: microsandbox_types::GuestFlush,
+    lineages: Option<Vec<[u8; 16]>>,
 ) -> MicrosandboxResult<Vec<ForkOutcome>> {
     validate_names(source, &names)?;
+    if lineages
+        .as_ref()
+        .is_some_and(|ids| ids.len() != names.len() || ids.contains(&[0; 16]))
+    {
+        return Err(MicrosandboxError::InvalidConfig(
+            "fork child admission identities disagree".into(),
+        ));
+    }
     let local = backend.as_local().ok_or_else(|| {
         MicrosandboxError::InvalidConfig("direct forking requires a local backend".into())
     })?;
@@ -152,9 +163,12 @@ pub(super) async fn branch_many(
             // the same completed capture; no sibling can enter the producer path.
             let mut config = template.clone();
             config.spec.name = names[index].clone();
-            backend
-                .sandbox_ops()
-                .create_detached(backend.clone(), config)
+            crate::supervisor::with_child_effect_lineage(
+                lineages.as_ref().map(|ids| ids[index]),
+                backend
+                    .sandbox_ops()
+                    .create_detached(backend.clone(), config),
+            )
         })
         .await?;
     Ok(names

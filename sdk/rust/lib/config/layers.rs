@@ -285,6 +285,13 @@ impl BackendConfig {
             .get_or_init(|| Arc::new(self.global_layers().build().into_config()))
     }
 
+    #[cfg(feature = "local")]
+    pub(crate) fn supervisor_host_policy(
+        &self,
+    ) -> MicrosandboxResult<microsandbox_protocol::supervisor::SupervisorHostPolicy> {
+        self.resolved_config().supervisor_host_policy(&self.managed)
+    }
+
     /// A helper owns a separate home and never inherits user sandbox defaults or credentials.
     /// Keep the captured administrator policy and refuse it if it redirects a private path.
     #[cfg(feature = "local")]

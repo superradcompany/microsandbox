@@ -328,8 +328,16 @@ impl SandboxModificationBuilder {
             && let Some(sandbox) =
                 crate::supervisor::supervised_locator(local, &self.name, self.local_id).await?
         {
-            return crate::supervisor::modify(local, &self.name, sandbox, self.patch, self.policy)
-                .await;
+            return Ok(crate::supervisor::modify(
+                local,
+                &self.name,
+                sandbox,
+                self.patch,
+                self.policy,
+                false,
+            )
+            .await?
+            .plan);
         }
         #[cfg(feature = "cloud")]
         if let Some(cloud) = self.backend.as_cloud() {
@@ -346,6 +354,21 @@ impl SandboxModificationBuilder {
     /// Apply once and retain identities for live resize operations on a local sandbox.
     /// Older runtimes use their supported setter once and return no operation identities.
     pub async fn apply_with_resize_tracking(self) -> MicrosandboxResult<SandboxModificationResult> {
+        #[cfg(feature = "local")]
+        if let Some(local) = self.backend.as_local()
+            && let Some(sandbox) =
+                crate::supervisor::supervised_locator(local, &self.name, self.local_id).await?
+        {
+            return crate::supervisor::modify(
+                local,
+                &self.name,
+                sandbox,
+                self.patch,
+                self.policy,
+                true,
+            )
+            .await;
+        }
         // Keep the binding API available in lean remote builds without applying
         // an untracked cloud modification in place of the requested operation.
         #[cfg(feature = "local")]

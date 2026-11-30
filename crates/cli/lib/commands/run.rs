@@ -209,9 +209,9 @@ async fn run_new(
     };
     if !is_named {
         // Unnamed `msb run` (including `--detach`) is a one-off: mark it
-        // ephemeral so the host runtime removes its persisted state on exit.
+        // ephemeral so its lifecycle owner removes persisted state after exit.
         // Named runs stay persistent and inspectable. This sets policy intent
-        // only; cleanup is owned by the runtime, not this CLI.
+        // only; cleanup belongs to the direct runtime or the supervisor, not this CLI.
         builder = builder.ephemeral(true);
     }
     if args.detach {

@@ -11,11 +11,17 @@ edition.workspace = true
 name = "msb"
 path = "bin/main.rs"
 
+[[bin]]
+name = "msb-jail-runtime"
+path = "bin/jail_runtime.rs"
+required-features = ["jail-runtime"]
+
 [lib]
 name = "microsandbox_cli"
 path = "lib/lib.rs"
 
 [features]
+jail-runtime = []
 default = ["net", "download-binaries", "embed-binaries", "keyring", "ssh"]
 # Never enabled by packaging; used by the isolated retention failure-injection harness.
 retention-test-hooks = ["microsandbox-runtime/retention-test-hooks"]
@@ -88,6 +94,9 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+microsandbox-jailer.workspace = true
 
 [dev-dependencies]
 test-utils.workspace = true

@@ -52,6 +52,10 @@ struct CapturedFullSnapshot {
     source_recovery: Option<SnapshotSourceRecoveryError>,
     /// Release the operation-owned capture only after its contents have been consumed.
     _capture_cleanup: Option<ConsumedCapture>,
+    /// Confined captures are adopted before parsing or publication; keep their private
+    /// source alive through installed and archive output, including caller cancellation.
+    #[cfg(target_os = "linux")]
+    _adopted: Option<tempfile::TempDir>,
 }
 
 /// Admission mode is local control flow, not part of the portable capture configuration.
@@ -301,7 +305,7 @@ async fn create_snapshot_inner(
     let name = config.name.clone();
     let source_sandbox = config.source_sandbox.clone();
     config.dest_dir = Some(staging.path().to_path_buf());
-    let captured = capture_installed(local, config, staging.lineage.sandbox_id(), &staging).await?;
+    let captured = capture_installed(local, config, &staging).await?;
     publish_snapshot_group(
         local,
         captured,
@@ -344,6 +348,7 @@ async fn publish_snapshot_group(
         .manifest
         .to_canonical_bytes()
         .map_err(|error| MicrosandboxError::SnapshotIntegrity(error.to_string()))?;
+    crate::supervisor::seal_before_publication(captured.digest()).await?;
     write_descriptor(captured.path(), &descriptor).await?;
     if let Some(cache_dir) = image_cache_dir {
         super::cache_binding::write(captured.path(), captured.digest(), &cache_dir)?;
@@ -450,9 +455,9 @@ async fn publish_with_name_retry_admitted(
 async fn capture_installed(
     local: &LocalContext,
     config: SnapshotConfig,
-    expected_source_id: i32,
     group: &Arc<CaptureStaging>,
 ) -> MicrosandboxResult<StagedSnapshot> {
+    let lineage = &group.lineage;
     let total_started = Instant::now();
     let SnapshotConfig {
         name,
@@ -485,7 +490,7 @@ async fn capture_installed(
         .await?
         .ok_or_else(|| MicrosandboxError::SandboxNotFound(source_sandbox.clone()))?;
 
-    if model.id != expected_source_id {
+    if model.id != lineage.sandbox_id() {
         return Err(MicrosandboxError::InvalidConfig(
             "source sandbox changed before snapshot capture".into(),
         ));
@@ -505,6 +510,7 @@ async fn capture_installed(
             model,
             record_integrity,
             guest_flush,
+            lineage,
         )
         .await?;
         captured.image_cache_dir = snapshot_cache_dir(local, &source_config)
@@ -694,6 +700,7 @@ async fn create_full_snapshot(
     model: sandbox_entity::Model,
     record_integrity: bool,
     guest_flush: microsandbox_types::GuestFlush,
+    lineage: &super::lineage::CaptureLineage,
 ) -> MicrosandboxResult<StagedSnapshot> {
     let dest_dir = destination.path;
     let total_started = Instant::now();
@@ -718,6 +725,7 @@ async fn create_full_snapshot(
         model,
         record_integrity,
         guest_flush,
+        lineage,
     )
     .await?;
     let capture_us = capture_started.elapsed().as_micros();
@@ -903,6 +911,7 @@ pub(super) async fn create_snapshot_archive(
             model,
             record_integrity,
             guest_flush,
+            &lineage,
         )
         .await?;
         lineage
@@ -1040,6 +1049,7 @@ pub(super) async fn create_snapshot_archive(
     let digest = manifest
         .digest()
         .map_err(|error| MicrosandboxError::SnapshotIntegrity(error.to_string()))?;
+    crate::supervisor::seal_before_publication(&digest).await?;
     let archive_started = Instant::now();
     let source_paths = disk
         .sources
@@ -1113,6 +1123,7 @@ async fn publish_full_archive(
             .manifest
             .digest()
             .map_err(|error| MicrosandboxError::SnapshotIntegrity(error.to_string()))?;
+        crate::supervisor::seal_before_publication(&digest).await?;
         let archive_started = Instant::now();
         let name = name.to_owned();
         let owned_out = out.to_path_buf();
@@ -1183,6 +1194,7 @@ async fn capture_full_snapshot(
     model: sandbox_entity::Model,
     record_integrity: bool,
     guest_flush: microsandbox_types::GuestFlush,
+    _lineage: &super::lineage::CaptureLineage,
 ) -> MicrosandboxResult<CapturedFullSnapshot> {
     if model.status != SandboxStatus::Running {
         return Err(MicrosandboxError::unsupported(
@@ -1202,6 +1214,25 @@ async fn capture_full_snapshot(
     let root_disk = snapshot_root_disk(sandbox_config.spec.image.oci_root_disk(), source_sandbox)?;
 
     let checkpoint_id = format!("checkpoint_{:032x}", rand::random::<u128>());
+    #[cfg(target_os = "linux")]
+    let independent_budget =
+        if crate::runtime::protected_state::has_jail_history(local, source_sandbox).await? {
+            let limits = crate::sandbox::branch_scoped::admission_limits(
+                &sandbox_config,
+                &local.sandboxes_dir().join(source_sandbox),
+                local.config().fs_state_limit(),
+            )?;
+            Some(
+                limits
+                    .bytes
+                    .checked_add(u64::from(limits.memory_mib) * 1024 * 1024)
+                    .ok_or_else(|| {
+                        MicrosandboxError::SnapshotIntegrity("capture budget overflow".into())
+                    })?,
+            )
+        } else {
+            None
+        };
     let session = local.require_control_session(source_sandbox).await?;
     let configuration =
         ExpectedConfigurationCapture::prepare(local, source_sandbox, &session).await?;
@@ -1213,7 +1244,8 @@ async fn capture_full_snapshot(
             configuration.is_some(),
         )
         .await?;
-    let checkpoint = outcome.checkpoint;
+    #[allow(unused_mut)]
+    let mut checkpoint = outcome.checkpoint;
     let capture_cleanup = consumed_capture(
         local
             .sandboxes_dir()
@@ -1224,6 +1256,44 @@ async fn capture_full_snapshot(
         outcome.recovery_error.is_some(),
     );
     let fs_state_limit = local.config().fs_state_limit();
+    #[cfg(target_os = "linux")]
+    let adopted = if let Some(bytes) = independent_budget {
+        use std::os::fd::AsFd;
+        let sandbox = local.sandboxes_dir().join(source_sandbox);
+        let relative = Path::new("checkpoints").join(&checkpoint_id);
+        if checkpoint.path != sandbox.join(&relative) {
+            return Err(MicrosandboxError::SnapshotIntegrity(
+                "jailed checkpoint escaped its admitted output".into(),
+            ));
+        }
+        let root = super::independent::open_root(&sandbox)?;
+        let source = microsandbox_utils::inode_links::open_beneath(
+            root.as_fd(),
+            &relative,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        )?;
+        let staging = tempfile::Builder::new()
+            .prefix(".captured-checkpoint-")
+            .tempdir_in(local.sandboxes_dir())?;
+        // The worker owns the output and source pin until bounded I/O finishes, even if
+        // the caller disappears. Runtime-returned paths never authorize host traversal.
+        let staging = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            super::independent::copy_closure(
+                &source,
+                staging.path(),
+                &["objects", "layers", "owned", "checkpoint.json"],
+                bytes,
+                true,
+            )?;
+            Ok(staging)
+        })
+        .await
+        .map_err(|error| MicrosandboxError::Runtime(format!("checkpoint adoption: {error}")))??;
+        checkpoint.path = staging.path().to_path_buf();
+        Some(staging)
+    } else {
+        None
+    };
     let validated = (|| {
         if checkpoint.checkpoint_id != checkpoint_id {
             return Err(MicrosandboxError::SnapshotIntegrity(
@@ -1350,30 +1420,47 @@ async fn capture_full_snapshot(
             .map_err(MicrosandboxError::Runtime)?,
             _ => None,
         };
-        Ok(CapturedFullSnapshot {
-            copy_files: local.config().copy_snapshot_files(),
-            #[cfg(feature = "net")]
-            sealed_ca,
-            source_recovery: outcome.recovery_error.as_ref().map(|detail| {
-                SnapshotSourceRecoveryError {
-                    source_sandbox: source_sandbox.into(),
-                    checkpoint_id,
-                    checkpoint_root: checkpoint.checkpoint_root,
-                    checkpoint_path: checkpoint.path.clone(),
-                    artifact: None,
-                    detail: detail.clone(),
-                    publication_error: None,
-                }
-            }),
-            _capture_cleanup: capture_cleanup,
-            checkpoint_path: checkpoint.path,
-            checkpoint_root,
-            manifest,
-            labels: labels.into_iter().collect(),
-            fs_state_limit,
-        })
+        Ok((
+            CapturedFullSnapshot {
+                copy_files: local.config().copy_snapshot_files(),
+                #[cfg(feature = "net")]
+                sealed_ca,
+                source_recovery: outcome.recovery_error.as_ref().map(|detail| {
+                    SnapshotSourceRecoveryError {
+                        source_sandbox: source_sandbox.into(),
+                        checkpoint_id,
+                        checkpoint_root: checkpoint.checkpoint_root,
+                        checkpoint_path: checkpoint.path.clone(),
+                        artifact: None,
+                        detail: detail.clone(),
+                        publication_error: None,
+                    }
+                }),
+                _capture_cleanup: capture_cleanup,
+                checkpoint_path: checkpoint.path,
+                checkpoint_root,
+                manifest,
+                labels: labels.into_iter().collect(),
+                fs_state_limit,
+                #[cfg(target_os = "linux")]
+                _adopted: adopted,
+            },
+            closure,
+        ))
     })();
-    validated.map_err(|error| capture_validation_failure(error, outcome.recovery_error.as_deref()))
+    let (captured, _closure) = validated
+        .map_err(|error| capture_validation_failure(error, outcome.recovery_error.as_deref()))?;
+    #[cfg(target_os = "linux")]
+    if captured.source_recovery.is_none()
+        && let Err(error) = session
+            .warm_captured_memory(local, source_sandbox, _closure, _lineage.clone())
+            .await
+    {
+        // Source execution is already recovered and the artifact is valid. Host cache failure
+        // affects only optional acceleration, exactly as it did in the direct runtime.
+        tracing::warn!(%error, "checkpoint published without memory cache acceleration");
+    }
+    Ok(captured)
 }
 
 /// Until validation succeeds, preserve the runtime diagnostic without claiming that its supplied
@@ -1791,6 +1878,15 @@ async fn capture_disk_source(
         let storage = crate::context::local::creation::CreationStorage::acquire(local, source)?;
         crate::runtime::protected_state::prepare(local, &config, &storage).await?;
         let db = local.db().await?.write().clone();
+        #[cfg(target_os = "linux")]
+        let host_receipt = crate::runtime::protected_state::has_jail_history(local, source).await?;
+        #[cfg(not(target_os = "linux"))]
+        let host_receipt = false;
+        if host_receipt && crate::supervisor::jailed_effect_identity().is_none() {
+            return Err(MicrosandboxError::InvalidConfig(
+                "jailed stopped capture requires the supervisor".into(),
+            ));
+        }
         let sandbox_dir = sandbox_dir.to_path_buf();
         let root_disk = root_disk.clone();
         let mounts = mounts.to_vec();
@@ -1802,13 +1898,21 @@ async fn capture_disk_source(
             let observer = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let selected = observer.block_on(StoppedConfigurationCapture::prepare(
-                db,
-                sandbox_dir.clone(),
-                source_id,
-                Arc::clone(&_lifecycle_guard),
-            ))?;
-            let configuration = selected.configuration()?;
+            let selected = if host_receipt {
+                None
+            } else {
+                Some(observer.block_on(StoppedConfigurationCapture::prepare(
+                    db,
+                    sandbox_dir.clone(),
+                    source_id,
+                    Arc::clone(&_lifecycle_guard),
+                ))?)
+            };
+            let configuration = selected
+                .as_ref()
+                .map(|s| s.configuration())
+                .transpose()?
+                .flatten();
             let mounts = configuration
                 .as_ref()
                 .map(|config| config.spec.mounts.as_slice())
@@ -1826,7 +1930,10 @@ async fn capture_disk_source(
                     capture_stopped_owned_volumes(&sandbox_dir, staging.path(), mounts)?;
                 disk.capture_root = Some(staging.keep());
             }
-            disk.configuration = observer.block_on(selected.finish())?;
+            disk.configuration = match selected {
+                Some(selection) => observer.block_on(selection.finish())?,
+                None => None,
+            };
             disk._stopped_guard = Some(_lifecycle_guard);
             Ok(disk)
         })
@@ -2327,6 +2434,21 @@ pub(crate) fn stage_checkpoint_closure(
 
 /// Retain immutable local capture files without copying RAM or publishing a snapshot.
 pub(crate) fn stage_local_branch_closure(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if super::independent::jailed_destination() {
+        return super::independent::copy_owned_closure(
+            source,
+            destination,
+            &[
+                "objects",
+                "layers",
+                "owned",
+                "local-disk-admission.json",
+                "branch.json",
+            ],
+            false,
+        );
+    }
     // Batch staging and children are on the same sandbox filesystem. Require links rather
     // than silently copying large disk layers; RAM is outside this tree and stays pinned.
     // Links are required even when snapshot files are copied: the runtime's disk receipts
@@ -2974,6 +3096,8 @@ mod tests {
             labels: BTreeMap::new(),
             fs_state_limit: crate::test_support::DEFAULT_FS_STATE_LIMIT,
             _capture_cleanup: None,
+            #[cfg(target_os = "linux")]
+            _adopted: None,
         }
     }
 

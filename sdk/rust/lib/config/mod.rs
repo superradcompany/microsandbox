@@ -15,6 +15,7 @@
 
 pub(crate) mod backend;
 mod dns;
+mod jail_policy;
 pub(crate) mod layers;
 mod persistence;
 mod registry;
@@ -910,6 +911,7 @@ fn resolve_default_home() -> PathBuf {
 
 pub use backend::{BackendContext, ContextProfile};
 pub use dns::{HostDnsConfig, HostDnsConfigPatch};
+pub use jail_policy::{JailIoRange, JailLimitRange, JailerConfig, JailerLimits};
 pub(crate) use registry::RegistrySettingsPatch;
 pub use registry::{
     RegistriesConfig, RegistriesConfigPatch, RegistryAuthEntry, RegistryConfig,

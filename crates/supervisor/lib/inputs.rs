@@ -68,8 +68,17 @@ pub struct TransientInputLeases {
 impl BorrowedTransientInputs {
     /// Return the one registry credential declared for this operation, when present.
     pub fn registry_auth(&self) -> Option<&SensitiveRegistryAuth> {
-        self.inputs.first().map(|input| match input {
-            TransientInput::RegistryAuth { auth, .. } => auth,
+        self.inputs.iter().find_map(|input| match input {
+            TransientInput::RegistryAuth { auth, .. } => Some(auth),
+            _ => None,
+        })
+    }
+
+    /// Restore only the admitted one-based entry, never look up a target by mutable name.
+    pub(crate) fn inline_secret(&self, slot: InputSlotId) -> Option<&zeroize::Zeroizing<String>> {
+        self.inputs.iter().find_map(|input| match input {
+            TransientInput::InlineSecret { slot_id, value } if *slot_id == slot => Some(value),
+            _ => None,
         })
     }
 

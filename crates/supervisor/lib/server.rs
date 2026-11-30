@@ -104,6 +104,7 @@ pub struct SupervisorServer {
     store: Arc<SupervisorStore>,
     socket_path: PathBuf,
     home_digest: HomeDigest,
+    host_policy: microsandbox_protocol::supervisor::SupervisorHostPolicy,
     launch_profile: LaunchProfile,
     shutdown: tokio::sync::watch::Sender<bool>,
     draining: AtomicBool,
@@ -119,12 +120,85 @@ pub struct SupervisorServer {
 //--------------------------------------------------------------------------------------------------
 
 impl SupervisorServer {
+    async fn collect_logs(self: Arc<Self>) {
+        let mut after = 0;
+        let mut shutdown = self.shutdown.subscribe();
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = interval.tick() => {}
+            }
+            let Some(local) = self.backend.as_local() else {
+                return;
+            };
+            let owners = match self.store.log_owners(after).await {
+                Ok(owners) => owners,
+                Err(error) => {
+                    tracing::warn!(%error, "log owner discovery failed");
+                    continue;
+                }
+            };
+            if owners.is_empty() {
+                after = 0;
+                continue;
+            }
+            after = owners.last().expect("nonempty page").run_record;
+            let sandboxes = local.sandboxes_dir();
+            let run = local.config().run_dir();
+            let store = Arc::clone(&self.store);
+            let runtime = tokio::runtime::Handle::current();
+            // Filesystem latency and fsync never run on a VM/data-plane thread or
+            // hold up the reconciler. Only one collection pass is active at a time;
+            // each boot contributes at most one fixed ring's worth of records.
+            let _ = tokio::task::spawn_blocking(move || {
+                for owner in owners {
+                    let name = &owner.name;
+                    if name.is_empty()
+                        || Path::new(&name).components().count() != 1
+                        || !matches!(
+                            Path::new(&name).components().next(),
+                            Some(std::path::Component::Normal(_))
+                        )
+                    {
+                        continue;
+                    }
+                    let Ok(Some(_transition)) =
+                        microsandbox_runtime::ipc::try_acquire_transition_guard(&run, name)
+                    else {
+                        continue;
+                    };
+                    // The page was read before the transition lock. Revalidate all identities
+                    // under it; name reuse must not replay old logs into the new sandbox.
+                    if !matches!(
+                        runtime.block_on(store.log_owner_is_current(&owner)),
+                        Ok(true)
+                    ) {
+                        continue;
+                    }
+                    if let Err(error) = microsandbox_runtime::log_collect::collect_sandbox_boot(
+                        &sandboxes.join(name),
+                        &owner.boot,
+                    ) && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::debug!(%error, "supervised log collection deferred");
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
     /// Initialize the migrated catalog and resolve this home endpoint.
     pub async fn from_backend(
         backend: Arc<dyn Context>,
         launch_profile: LaunchProfile,
     ) -> SupervisorServiceResult<Self> {
-        let (store, home) = {
+        let (store, home, host_policy) = {
             let local = backend.as_local().ok_or_else(|| {
                 SupervisorServiceError::Backend(
                     "the supervisor requires a local microsandbox backend".into(),
@@ -135,20 +209,44 @@ impl SupervisorServer {
                 .supervisor
                 .require_enabled()
                 .map_err(|error| SupervisorServiceError::Backend(error.to_string()))?;
+            let policy = local
+                .supervisor_host_policy()
+                .map_err(|error| SupervisorServiceError::Backend(error.to_string()))?;
             let pools = local
                 .db()
                 .await
                 .map_err(|error| SupervisorServiceError::Backend(error.to_string()))?;
-            (
-                Arc::new(SupervisorStore::from_pools(pools)),
-                local.config().home(),
-            )
+            let mut store = SupervisorStore::from_pools(pools);
+            if local.config().supervisor.jailer.is_some() {
+                // Socket discovery must not depend on hashing a cold immutable bundle.
+                let (publisher, proof) = tokio::sync::watch::channel(None);
+                let backend = backend.clone();
+                tokio::spawn(async move {
+                    match backend
+                        .as_local()
+                        .expect("validated local backend")
+                        .prepare_supervisor_jailer()
+                        .await
+                    {
+                        Ok(Some(proof)) => {
+                            publisher.send_replace(Some(Arc::new(proof)));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "linux-jail-v1 unavailable; jailed requests will be refused")
+                        }
+                    }
+                });
+                store = store.with_isolation(crate::isolation::IsolationSupport::checking(proof));
+            }
+            (Arc::new(store), local.config().home(), policy)
         };
         Ok(Self {
             backend,
             store,
             socket_path: supervisor_socket_path(&home),
             home_digest: supervisor_home_digest(&home)?,
+            host_policy,
             launch_profile,
             shutdown: tokio::sync::watch::channel(false).0,
             draining: AtomicBool::new(false),
@@ -165,6 +263,22 @@ impl SupervisorServer {
     /// Return the stable endpoint path for diagnostics and readiness reporting.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    async fn launch_admission_guard(
+        &self,
+        profile: &str,
+    ) -> SupervisorServiceResult<tokio::sync::RwLockReadGuard<'_, ()>> {
+        if profile == crate::isolation::LINUX_JAIL_V1 {
+            self.store.wait_for_jail_probe().await;
+        }
+        let guard = self.mutation_gate.read().await;
+        if self.draining.load(Ordering::Acquire) {
+            return Err(SupervisorServiceError::Conflict(
+                "the supervisor is draining and no longer accepts mutations".into(),
+            ));
+        }
+        Ok(guard)
     }
 
     async fn status(
@@ -285,6 +399,9 @@ impl SupervisorServer {
         let mut shutdown = self.shutdown.subscribe();
         let server = Arc::new(self);
         let mut reconciliation = tokio::spawn(reconciler.run(server.shutdown.subscribe()));
+        // JoinSet owns cancellation even if an accept/database error exits serve early.
+        let mut log_collection = tokio::task::JoinSet::new();
+        log_collection.spawn(server.clone().collect_logs());
         let mut connections = tokio::task::JoinSet::new();
         let mut idle_check = tokio::time::interval(IDLE_CHECK_INTERVAL);
         idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -298,6 +415,7 @@ impl SupervisorServer {
                         connections.abort_all();
                         while connections.join_next().await.is_some() {}
                         let _ = (&mut reconciliation).await;
+                        while log_collection.join_next().await.is_some() {}
                         let _ = std::fs::remove_file(&server.socket_path);
                         return Ok(());
                     }
@@ -379,6 +497,8 @@ impl SupervisorServer {
         let server = Arc::new(self);
         let mut reconciliation = tokio::spawn(reconciler.run(server.shutdown.subscribe()));
         let mut connections = tokio::task::JoinSet::new();
+        let mut log_collection = tokio::task::JoinSet::new();
+        log_collection.spawn(server.clone().collect_logs());
         let mut idle_check = tokio::time::interval(IDLE_CHECK_INTERVAL);
         idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut idle_since = None;
@@ -390,6 +510,7 @@ impl SupervisorServer {
                         connections.abort_all();
                         while connections.join_next().await.is_some() {}
                         let _ = (&mut reconciliation).await;
+                        while log_collection.join_next().await.is_some() {}
                         return Ok(());
                     }
                 }
@@ -489,6 +610,7 @@ impl SupervisorServer {
             implementation_version: env!("CARGO_PKG_VERSION").into(),
             supervisor_instance_id: self.store.instance_id(),
             canonical_home_digest: self.home_digest,
+            host_policy: self.host_policy.clone(),
             effective_limits: limits,
             current_catalog_revision: self.store.catalog_revision().await?,
             oldest_catalog_revision: self.store.oldest_catalog_revision().await?,
@@ -1145,7 +1267,24 @@ impl SupervisorServer {
         // Stop takes the write side before its zero-obligation check. Holding the read side
         // through durable intake makes it impossible for a mutation to slip in between that
         // check and the transition to draining.
-        let _mutation_guard = if is_mutating_message(&envelope.t) && envelope.t != "supervisor.stop"
+        if matches!(
+            envelope.t.as_str(),
+            "sandbox.start" | "sandbox.restart" | "sandbox.fork"
+        ) {
+            // These operations may inherit a profile from their target. Wait outside the
+            // shutdown gate and the SQLite transaction that resolves that target.
+            self.store.wait_for_jail_probe().await;
+        }
+        let deferred_guard = matches!(
+            envelope.t.as_str(),
+            "sandbox.create"
+                | "sandbox.create.limited"
+                | "snapshot.restore"
+                | "snapshot.restore.limited"
+        );
+        let _mutation_guard = if is_mutating_message(&envelope.t)
+            && envelope.t != "supervisor.stop"
+            && !deferred_guard
         {
             Some(self.mutation_gate.read().await)
         } else {
@@ -1166,7 +1305,7 @@ impl SupervisorServer {
             }
             "supervisor.capabilities" => {
                 let _: Empty = envelope.payload().map_err(invalid_payload)?;
-                encoded(capabilities())?
+                encoded(capabilities(&self.store))?
             }
             "supervisor.stop" => {
                 let request: StopSupervisorIntent = envelope.payload().map_err(invalid_payload)?;
@@ -1279,14 +1418,26 @@ impl SupervisorServer {
                         .await?,
                 )?
             }
-            "sandbox.create" => {
+            "sandbox.create" | "sandbox.create.limited" => {
                 let request: MutationSubmission<CreateSandboxIntent> =
                     envelope.payload().map_err(invalid_payload)?;
-                if !request.validate() {
+                if !request.validate()
+                    || envelope.t.ends_with(".limited")
+                        == request
+                            .durable
+                            .mutation
+                            .intent
+                            .create_options
+                            .jail_limits
+                            .is_empty()
+                {
                     return Err(SupervisorServiceError::InvalidRequest(
                         "create submission is invalid".into(),
                     ));
                 }
+                let _guard = self
+                    .launch_admission_guard(&request.durable.mutation.intent.isolation_profile)
+                    .await?;
                 let mut accepted = self.store.accept_create(&request.durable).await?.operation;
                 if let Some(delivery) = request.transient_inputs {
                     let current = self.store.operation(accepted.operation_id).await?;
@@ -1365,21 +1516,30 @@ impl SupervisorServer {
                 )?
             }
             "sandbox.modify" => {
-                let request: Mutation<ModifySandboxIntent> =
+                let request: MutationSubmission<ModifySandboxIntent> =
                     envelope.payload().map_err(invalid_payload)?;
-                let canonical = canonical_payload(&request)?;
-                encoded(
-                    self.store
-                        .accept_scoped_mutation(
-                            "sandbox.modify",
-                            request.supervisor_request_id,
-                            request.expected_catalog_revision,
-                            &request.intent.sandbox,
-                            &canonical,
+                if !request.validate() {
+                    return Err(SupervisorServiceError::InvalidRequest(
+                        "invalid modification delivery".into(),
+                    ));
+                }
+                let mut accepted = self.store.accept_modify(&request.durable).await?.operation;
+                if let Some(delivery) = request.transient_inputs
+                    && self.store.operation(accepted.operation_id).await?.lifecycle
+                        == microsandbox_protocol::supervisor::OperationLifecycle::Blocked
+                    && let Some(current) = self
+                        .attach_initial_inputs(
+                            accepted.operation_id,
+                            accepted.supervisor_request_id,
+                            delivery,
                         )
                         .await?
-                        .operation,
-                )?
+                {
+                    accepted.lifecycle = current.lifecycle;
+                    accepted.current_phase = current.current_phase;
+                    accepted.catalog_revision = current.catalog_revision;
+                }
+                encoded(accepted)?
             }
             kind @ ("sandbox.pause" | "sandbox.resume") => {
                 let request: Mutation<ResidentStateIntent> =
@@ -1495,14 +1655,26 @@ impl SupervisorServer {
                         .operation,
                 )?
             }
-            "snapshot.restore" => {
+            "snapshot.restore" | "snapshot.restore.limited" => {
                 let request: MutationSubmission<RestoreSnapshotIntent> =
                     envelope.payload().map_err(invalid_payload)?;
-                if !request.validate() {
+                if !request.validate()
+                    || envelope.t.ends_with(".limited")
+                        == request
+                            .durable
+                            .mutation
+                            .intent
+                            .create_options
+                            .jail_limits
+                            .is_empty()
+                {
                     return Err(SupervisorServiceError::InvalidRequest(
                         "restore submission is invalid".into(),
                     ));
                 }
+                let _guard = self
+                    .launch_admission_guard(&request.durable.mutation.intent.isolation_profile)
+                    .await?;
                 let mut accepted = self.store.accept_restore(&request.durable).await?.operation;
                 if let Some(delivery) = request.transient_inputs {
                     let current = self.store.operation(accepted.operation_id).await?;
@@ -1593,7 +1765,11 @@ fn mutation_identity(
             .payload::<StopSupervisorIntent>()
             .ok()
             .map(|intent| intent.supervisor_request_id),
-        "sandbox.create" | "snapshot.restore" => envelope
+        "sandbox.modify"
+        | "sandbox.create"
+        | "sandbox.create.limited"
+        | "snapshot.restore"
+        | "snapshot.restore.limited" => envelope
             .payload::<SubmissionIdentity>()
             .ok()
             .map(|identity| identity.durable.mutation.supervisor_request_id),
@@ -1613,6 +1789,7 @@ fn is_mutating_message(kind: &str) -> bool {
             | "operation.retry"
             | "operation.provide_inputs"
             | "sandbox.create"
+            | "sandbox.create.limited"
             | "sandbox.start"
             | "sandbox.stop"
             | "sandbox.drain"
@@ -1628,6 +1805,7 @@ fn is_mutating_message(kind: &str) -> bool {
             | "snapshot.create"
             | "snapshot.create_archive"
             | "snapshot.restore"
+            | "snapshot.restore.limited"
     )
 }
 
@@ -1639,7 +1817,14 @@ fn mutation_replay_identity(
     Vec<u8>,
 )> {
     let request_id = mutation_identity(envelope)?;
-    let payload = match envelope.t.as_str() {
+    // The limited names select a decoder that understands limits, not a different
+    // durable operation. Fingerprint the same kind as the admission transaction.
+    let kind = match envelope.t.as_str() {
+        "sandbox.create.limited" => "sandbox.create",
+        "snapshot.restore.limited" => "snapshot.restore",
+        other => other,
+    };
+    let payload = match kind {
         "supervisor.stop" => decode_canonical_payload::<StopSupervisorIntent>(envelope)?,
         "sandbox.create" => {
             let submission = envelope
@@ -1661,7 +1846,12 @@ fn mutation_replay_identity(
             decode_canonical_payload::<Mutation<SandboxActionIntent>>(envelope)?
         }
         "sandbox.restart" => decode_canonical_payload::<Mutation<RestartSandboxIntent>>(envelope)?,
-        "sandbox.modify" => decode_canonical_payload::<Mutation<ModifySandboxIntent>>(envelope)?,
+        "sandbox.modify" => {
+            let submission = envelope
+                .payload::<MutationSubmission<ModifySandboxIntent>>()
+                .ok()?;
+            microsandbox_protocol::wire::encode(&submission.durable).ok()?
+        }
         "sandbox.pause" | "sandbox.resume" => {
             decode_canonical_payload::<Mutation<ResidentStateIntent>>(envelope)?
         }
@@ -1674,7 +1864,7 @@ fn mutation_replay_identity(
         }
         _ => return None,
     };
-    Some((envelope.t.clone(), request_id, payload))
+    Some((kind.to_owned(), request_id, payload))
 }
 
 fn canonical_payload<T: Serialize>(value: &T) -> SupervisorServiceResult<Vec<u8>> {
@@ -1695,6 +1885,7 @@ fn durable_rejection(error: &SupervisorServiceError) -> bool {
     matches!(
         error,
         SupervisorServiceError::InvalidRequest(_)
+            | SupervisorServiceError::InvalidJailLimits(_)
             | SupervisorServiceError::UnsupportedIsolation(_)
             | SupervisorServiceError::Conflict(_)
             | SupervisorServiceError::SandboxNotFound
@@ -1728,7 +1919,9 @@ pub fn supervisor_home_digest(home: &Path) -> SupervisorServiceResult<HomeDigest
     ))
 }
 
-fn capabilities() -> SupervisorCapabilities {
+fn capabilities(store: &SupervisorStore) -> SupervisorCapabilities {
+    let profiles = store.isolation_profiles();
+    let limited = profiles.iter().any(|p| p == "linux-jail-v1");
     SupervisorCapabilities {
         request_kinds: [
             "supervisor.status",
@@ -1761,12 +1954,14 @@ fn capabilities() -> SupervisorCapabilities {
             "operation.provide_inputs",
         ]
         .into_iter()
+        .chain(
+            ["sandbox.create.limited", "snapshot.restore.limited"]
+                .into_iter()
+                .filter(|_| limited),
+        )
         .map(str::to_owned)
         .collect(),
-        isolation_profiles: crate::isolation::SUPPORTED_PROFILES
-            .iter()
-            .map(|profile| (*profile).into())
-            .collect(),
+        isolation_profiles: profiles,
         host_features: Vec::new(),
         sandbox_spec_generation: 1,
         operation_result_generation: 1,

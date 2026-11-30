@@ -361,6 +361,33 @@ fn normalize_sandbox_bools(argv: &mut Vec<OsString>) {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .skip(1)
+        .eq(["machine", "--jailed-recovery-broker"].map(std::ffi::OsString::from))
+    {
+        // This role has no CLI error recovery or dispatch fallback. In particular, never
+        // interpret a rejected broker configuration as a machine bootstrap.
+        let result = unsafe { microsandbox_cli::broker_cmd::serve() };
+        std::process::exit(if result.is_ok() { 0 } else { 126 });
+    }
+    // The private immutable-bundle probe must not initialize tracing, read user configuration,
+    // select agentd, open the catalog or require ordinary machine-launch arguments. Accept only
+    // this exact argv so it cannot become an alternative execution/bootstrap entry point.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .skip(1)
+        .eq(["machine", "--jail-identity"].map(std::ffi::OsString::from))
+    {
+        let result = microsandbox_jailer::JailerBundleIdentity::current()
+            .and_then(|identity| identity.encode())
+            .and_then(|bytes| std::io::stdout().lock().write_all(&bytes));
+        if let Err(error) = result {
+            eprintln!("msb: jail identity unavailable: {error}");
+            std::process::exit(2);
+        }
+        return;
+    }
     // Ensure terminal echo is restored even if a panic aborts the process
     // (release profile sets `panic = "abort"`, so Drop impls don't run).
     microsandbox_cli::ui::install_panic_hook();
@@ -441,6 +468,10 @@ fn main() {
                     exec_limits: true,
                     multi_tenant: cfg!(feature = "net"),
                     runtime_supervision: cfg!(any(unix, windows)),
+                    supervised_logs: cfg!(unix),
+                    sealed_log_recovery: cfg!(target_os = "linux"),
+                    prepared_host: cfg!(target_os = "linux"),
+                    bounded_runtime_state: cfg!(target_os = "linux"),
                 })
                 .expect("serialize capabilities");
             capabilities["deferred_command_bindings"] = true.into();
@@ -1306,6 +1337,27 @@ mod command_tests {
             .unwrap();
         assert!(storage.commands.contains(&"df"));
         assert!(storage.commands.contains(&"prune"));
+    }
+
+    #[test]
+    fn jail_selection_is_explicit_and_cannot_be_combined_with_direct() {
+        for command in ["create", "restore"] {
+            let parse = |extra: &[&str]| {
+                let mut argv = vec![
+                    "msb",
+                    command,
+                    "source",
+                    "--name",
+                    "target",
+                    "--isolation-profile",
+                ];
+                argv.extend_from_slice(extra);
+                Cli::try_parse_from(argv)
+            };
+            assert!(parse(&["linux-jail-v1"]).is_ok());
+            assert!(parse(&["linux-jail-v2"]).is_err());
+            assert!(parse(&["linux-jail-v1", "--direct"]).is_err());
+        }
     }
 
     #[test]

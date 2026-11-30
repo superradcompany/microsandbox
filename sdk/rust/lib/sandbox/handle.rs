@@ -100,6 +100,26 @@ pub struct SandboxRecord {
 //--------------------------------------------------------------------------------------------------
 
 impl SandboxRecord {
+    /// Obtain boot-scoped enforcement evidence only for a locally supervised lineage.
+    /// Inspecting a direct or remote sandbox does not open a supervisor connection.
+    #[cfg(feature = "local")]
+    pub async fn supervisor_record(
+        &self,
+    ) -> MicrosandboxResult<Option<microsandbox_protocol::supervisor::SandboxRecord>> {
+        let (Some(local), SandboxIdentity::Local(id)) = (self.backend.as_local(), self.identity())
+        else {
+            return Ok(None);
+        };
+        let Some(locator) =
+            crate::supervisor::supervised_locator(local, &self.name, Some(id)).await?
+        else {
+            return Ok(None);
+        };
+        crate::supervisor::inspect_lineage(local, locator)
+            .await
+            .map(Some)
+    }
+
     /// Build a handle from a local sandbox DB row + active PID.
     #[cfg(feature = "local")]
     pub(crate) fn from_local_model(
@@ -405,8 +425,11 @@ impl SandboxRecord {
 
     /// Compact sealed backing layers of the root and sandbox-owned data disks, running or stopped.
     pub fn compact(&self) -> super::DiskCompactionBuilder {
-        super::DiskCompactionBuilder::new(self.backend.clone(), self.name.clone())
-            .bound_to(self.id())
+        super::DiskCompactionBuilder::new_identified(
+            self.backend.clone(),
+            self.name.clone(),
+            self.identity(),
+        )
     }
 
     /// Fail with a typed error when the sandbox is not running.
@@ -617,6 +640,11 @@ impl SandboxRecord {
             crate::supervisor::supervised_locator(local, &self.name, Some(expected_id)).await?;
         match mode {
             SandboxMode::Supervised(supervised) => {
+                if supervised.requires_jail() {
+                    return Err(MicrosandboxError::InvalidConfig(
+                        "select linux-jail-v1 at create or restore; start uses the sandbox's recorded isolation".into(),
+                    ));
+                }
                 let sandbox = current_supervised.unwrap_or_else(|| SandboxLocator::Name {
                     name: self.name.clone(),
                 });

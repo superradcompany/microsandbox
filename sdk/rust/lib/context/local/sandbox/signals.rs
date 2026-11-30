@@ -25,7 +25,21 @@ impl LocalContext {
     ) -> MicrosandboxResult<Option<RuntimeExit>> {
         let name = &model.name;
         let run_dir = self.config().run_dir();
-        let observer = match capture_run_exit(run, &lifecycle_lock_path(&run_dir, name)) {
+        let lifecycle = lifecycle_lock_path(&run_dir, name);
+        let pid = run.and_then(|run| run.pid);
+        #[cfg(target_os = "linux")]
+        let captured = RuntimeExit::capture_selected(
+            self.db().await?.write(),
+            model.id,
+            name,
+            run.map(|r| r.id),
+            pid,
+            &lifecycle,
+        )
+        .await;
+        #[cfg(target_os = "macos")]
+        let captured = RuntimeExit::capture(pid, &lifecycle);
+        let observer = match captured {
             // A recycled PID may belong to another user. Authorize reconciliation
             // only through the independent ownership checks below.
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,

@@ -85,6 +85,13 @@ impl FlushGate {
 impl Peer {
     async fn new(max_in_flight: u32, max_watches: u32) -> Self {
         let home = crate::test_home::private_home();
+        // Match the protected production home contract regardless of the test
+        // runner's umask; never relax catalog admission for an IPC fixture.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let backend = LocalContext::builder().home(home.path()).build().unwrap();
         let server = Arc::new(
             SupervisorServer::from_backend(Arc::new(backend), LaunchProfile::Explicit)

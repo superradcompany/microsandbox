@@ -94,6 +94,8 @@ impl LocalContext {
             config.snapshot_archive_source = Some(PathBuf::from(selector));
         } else {
             let artifact = store::open_snapshot_leased(self, &selector).await?;
+            crate::supervisor::verify_local_snapshot_bindings(self, config, artifact.digest())
+                .await?;
             if config
                 .snapshot_expected_digest
                 .as_ref()
@@ -133,6 +135,17 @@ impl LocalContext {
 
         config.clear_prepared_restore();
         config.apply_archive_metadata(&archive).await?;
+        if crate::supervisor::jailed_effect_identity().is_some() {
+            let manifest = config
+                .restore_resources
+                .archive_manifest
+                .as_ref()
+                .ok_or_else(|| {
+                    MicrosandboxError::SnapshotIntegrity("missing restore descriptor".into())
+                })?;
+            crate::supervisor::verify_local_snapshot_bindings(self, config, &manifest.digest()?)
+                .await?;
+        }
 
         if let Some(previous) = previous {
             let admitted = config
@@ -429,11 +442,6 @@ impl SnapshotOps for LocalContext {
         mut config: SnapshotConfig,
     ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
         Box::pin(async move {
-            if let Some(sandbox) =
-                crate::supervisor::supervised_locator(self, &config.source_sandbox, None).await?
-            {
-                return crate::supervisor::create_snapshot(backend, self, sandbox, config).await;
-            }
             config.dest_dir = config.dest_dir.map(std::path::absolute).transpose()?;
             from_artifact(backend, create::create_snapshot(self, config).await?)
         })
@@ -446,16 +454,6 @@ impl SnapshotOps for LocalContext {
         expected: &'a crate::sandbox::SandboxId,
     ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
         Box::pin(async move {
-            let expected_id = expected
-                .as_str()
-                .strip_prefix("local:")
-                .and_then(|value| value.parse::<i32>().ok());
-            if let Some(sandbox) =
-                crate::supervisor::supervised_locator(self, &config.source_sandbox, expected_id)
-                    .await?
-            {
-                return crate::supervisor::create_snapshot(backend, self, sandbox, config).await;
-            }
             config.dest_dir = config.dest_dir.map(std::path::absolute).transpose()?;
             from_artifact(
                 backend,

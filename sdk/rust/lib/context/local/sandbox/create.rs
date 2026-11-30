@@ -83,7 +83,8 @@ use cleanup::CreationCleanup;
 //--------------------------------------------------------------------------------------------------
 
 /// Maximum time to wait for the sandbox process to expose the agent relay.
-const AGENT_RELAY_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+pub(super) const AGENT_RELAY_READY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(180);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -111,6 +112,22 @@ struct ImagePlatform<'a> {
 /// Windows, including when a lifecycle caller exits unexpectedly.
 pub(crate) struct SandboxTransitionGuard {
     _file: File,
+}
+
+/// The committed Starting row is still unpublished. Carry its cleanup owner, lifecycle lock,
+/// and backing leases across the phase boundary without re-acquiring any of them by name.
+struct PreparedCreate<'a> {
+    write_db: &'a DbWriteConnection,
+    sandbox_id: i32,
+    mode: SpawnMode,
+    config: SandboxConfig,
+    persisted_config: SandboxConfig,
+    manifest_pin: Option<String>,
+    created_named_volumes: Arc<EnsuredNamedVolumes>,
+    lifecycle_guard: microsandbox_runtime::ipc::SandboxLifecycleGuard,
+    creation_cleanup: CreationCleanup,
+    _branch_pin: Option<Arc<microsandbox_runtime::checkpoint::LocalMemoryPin>>,
+    _image_operations: Vec<GlobalCache>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -188,11 +205,27 @@ impl LocalContext {
     async fn create_with_replacement(
         &self,
         backend: Arc<dyn Context>,
-        mut builder: SandboxBuilder,
+        builder: SandboxBuilder,
         mode: SpawnMode,
         progress: Option<PullProgressSender>,
         attempt: &mut Option<replacement::Attempt>,
     ) -> MicrosandboxResult<Sandbox> {
+        // Drop the preparation future before polling launch. In particular, fork polls child
+        // creation on a supervisor worker, so its stack must not include both phase bodies.
+        let prepared =
+            Box::pin(self.prepare_create(backend.clone(), builder, mode, progress, attempt))
+                .await?;
+        Box::pin(self.launch_prepared_create(backend, prepared)).await
+    }
+
+    async fn prepare_create(
+        &self,
+        backend: Arc<dyn Context>,
+        mut builder: SandboxBuilder,
+        mode: SpawnMode,
+        progress: Option<PullProgressSender>,
+        attempt: &mut Option<replacement::Attempt>,
+    ) -> MicrosandboxResult<Box<PreparedCreate<'_>>> {
         let options = builder.prepare(backend.clone()).await?;
         tracing::Span::current().record(
             "sandbox_name",
@@ -1199,6 +1232,43 @@ impl LocalContext {
         };
         tracing::debug!(sandbox_id, sandbox = %config.spec.name, "create_local: db record inserted");
 
+        if let Some(image) = resolved_image {
+            image_operations.push(image.cache_operation);
+        }
+        Ok(Box::new(PreparedCreate {
+            write_db,
+            sandbox_id,
+            mode,
+            config,
+            persisted_config,
+            manifest_pin: pinned_reference.and(pinned_manifest_digest),
+            created_named_volumes,
+            lifecycle_guard,
+            creation_cleanup,
+            _branch_pin,
+            _image_operations: image_operations,
+        }))
+    }
+
+    async fn launch_prepared_create(
+        &self,
+        backend: Arc<dyn Context>,
+        prepared: Box<PreparedCreate<'_>>,
+    ) -> MicrosandboxResult<Sandbox> {
+        let PreparedCreate {
+            write_db,
+            sandbox_id,
+            mode,
+            config,
+            persisted_config,
+            manifest_pin,
+            created_named_volumes,
+            lifecycle_guard,
+            mut creation_cleanup,
+            _branch_pin,
+            _image_operations,
+        } = *prepared;
+
         // Spawn the sandbox process and create the bridge. On failure, mark the sandbox
         // from Starting to Stopped so it cannot remain as a phantom boot.
         let restore_closure = config
@@ -1247,10 +1317,7 @@ impl LocalContext {
         }
 
         let validated = async {
-            if let (Some(_reference), Some(manifest_digest)) = (
-                pinned_reference.as_deref(),
-                pinned_manifest_digest.as_deref(),
-            ) {
+            if let Some(manifest_digest) = manifest_pin.as_deref() {
                 Self::persist_oci_manifest_pin(write_db, sandbox_id, manifest_digest).await?;
             }
 
@@ -1410,17 +1477,31 @@ impl LocalContext {
         construction: &SandboxConfig,
         restored: &SandboxConfig,
     ) -> MicrosandboxResult<()> {
+        db.transaction(|txn| async move {
+            Self::complete_sandbox_restore_in(&txn, sandbox_id, construction, restored).await?;
+            Ok::<_, crate::MicrosandboxError>((txn, ()))
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Reuse restore projection when recovered readiness and creation ownership publish together.
+    pub(super) async fn complete_sandbox_restore_in<C: ConnectionTrait>(
+        txn: &C,
+        sandbox_id: i32,
+        construction: &SandboxConfig,
+        restored: &SandboxConfig,
+    ) -> MicrosandboxResult<()> {
         // Construction needs the original boot geometry, but future starts/modifications need
         // the captured requested sizes. Replace only values that still match construction:
         // a concurrent explicit desired edit must survive this readiness publication.
-        db.transaction(|txn| async move {
-            let before = microsandbox_db::catalog::sandbox_query(&txn)
-                .await?
-                .filter(sandbox_entity::Column::Id.eq(sandbox_id))
-                .one(&txn)
-                .await?;
+        let before = microsandbox_db::catalog::sandbox_query(txn)
+            .await?
+            .filter(sandbox_entity::Column::Id.eq(sandbox_id))
+            .one(txn)
+            .await?;
 
-            sandbox_entity::Entity::update_many()
+        sandbox_entity::Entity::update_many()
                 .col_expr(
                     sandbox_entity::Column::Config,
                     Expr::cust_with_values(
@@ -1438,33 +1519,34 @@ impl LocalContext {
                     ),
                 )
                 .filter(sandbox_entity::Column::Id.eq(sandbox_id))
-                .exec(&txn)
+                .exec(txn)
                 .await?;
 
-            if let Some(before) = before
-                && microsandbox_db::catalog::has_column(&txn, "sandbox", "caller_config_overrides").await?
+        if let Some(before) = before
+            && microsandbox_db::catalog::has_column(txn, "sandbox", "caller_config_overrides")
+                .await?
+        {
+            let intent = SandboxConfig::from_stored(
+                &before.config,
+                before.caller_config_overrides.as_deref(),
+            )?;
+            if let Some(after) = microsandbox_db::catalog::sandbox_query(txn)
+                .await?
+                .filter(sandbox_entity::Column::Id.eq(sandbox_id))
+                .one(txn)
+                .await?
             {
-                let intent = SandboxConfig::from_stored(&before.config, before.caller_config_overrides.as_deref())?;
-                if let Some(after) = microsandbox_db::catalog::sandbox_query(&txn)
-                    .await?
+                sandbox_entity::Entity::update_many()
+                    .col_expr(
+                        sandbox_entity::Column::CallerConfigOverrides,
+                        Expr::value(intent.caller_config_overrides_json(&after.config)?),
+                    )
                     .filter(sandbox_entity::Column::Id.eq(sandbox_id))
-                    .one(&txn)
-                    .await?
-                {
-                    sandbox_entity::Entity::update_many()
-                        .col_expr(
-                            sandbox_entity::Column::CallerConfigOverrides,
-                            Expr::value(intent.caller_config_overrides_json(&after.config)?),
-                        )
-                        .filter(sandbox_entity::Column::Id.eq(sandbox_id))
-                        .exec(&txn)
-                        .await?;
-                }
+                    .exec(txn)
+                    .await?;
             }
+        }
 
-            Ok::<_, crate::MicrosandboxError>((txn, ()))
-        })
-        .await?;
         Ok(())
     }
 
@@ -2241,6 +2323,15 @@ impl LocalContext {
                 )));
             }
 
+            #[cfg(target_os = "linux")]
+            microsandbox_runtime::supervised_storage::preserve_detached_history_before_removal(
+                pools.write(),
+                sandbox_dir,
+                model.id,
+                &model.name,
+            )
+            .await
+            .map_err(|error| MicrosandboxError::Runtime(error.to_string()))?;
             socket_paths.runtime.remove_artifacts()?;
             replacement::park(
                 pools.write(),

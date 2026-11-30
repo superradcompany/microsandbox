@@ -259,6 +259,21 @@ impl LocalContext {
         })??;
 
         prepare_oci_upper(config, storage).await?;
+        #[cfg(target_os = "linux")]
+        if matches!(
+            crate::supervisor::current_effect_isolation(),
+            crate::supervisor::SupervisorRuntimeIsolation::LinuxJailV1(_)
+        ) {
+            let storage = storage.clone();
+            let config = config.clone();
+            tokio::task::spawn_blocking(move || {
+                super::jail_storage::prepare(&config, storage.path())
+            })
+            .await
+            .map_err(|error| {
+                MicrosandboxError::Runtime(format!("jail storage preparation: {error}"))
+            })??;
+        }
         Ok(())
     }
 
@@ -332,6 +347,33 @@ impl LocalContext {
                 sandbox_lineage_id: lineage,
                 runtime_boot_id: rand::random(),
             });
+        let jailed = matches!(
+            crate::supervisor::current_effect_isolation(),
+            crate::supervisor::SupervisorRuntimeIsolation::LinuxJailV1(_),
+        );
+        // Confinement is an admitted ownership property, never an opportunistic optimization.
+        // Every failure below propagates; the ordinary child launcher is not a fallback.
+        if jailed && (runtime_supervision.is_none() || mode != SpawnMode::Detached) {
+            return Err(MicrosandboxError::Runtime(
+                "linux-jail-v1 requires detached supervisor ownership".into(),
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        if jailed {
+            return Err(MicrosandboxError::Runtime(
+                "linux-jail-v1 requires Linux".into(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        let jail_policy = if jailed {
+            Some(global.supervisor.jailer.as_ref().ok_or_else(|| {
+                MicrosandboxError::Runtime(
+                    "linux-jail-v1 host prerequisites are not configured".into(),
+                )
+            })?)
+        } else {
+            None
+        };
         if runtime_supervision.is_some() {
             launch_contract::require_runtime_supervision(&resolved_runtime.msb_path).await?;
         }
@@ -421,17 +463,8 @@ impl LocalContext {
         let sandbox_dir = global.sandboxes_dir().join(&config.spec.name);
         let log_dir = sandbox_dir.join("logs");
         let runtime_dir = sandbox_dir.join("runtime");
-        #[cfg(any(unix, windows))]
-        let runtime_state_files = runtime_supervision
-            .as_ref()
-            .map(|supervision| prepare_runtime_state_files(&runtime_dir, supervision))
-            .transpose()?;
-        let db_dir = global.home().join(DB_SUBDIR);
-        let db_path = db_dir.join(DB_FILENAME);
-
-        // Own the sandbox's runtime namespace before touching any deterministic
-        // endpoint. The descriptor is duplicated into the child below and remains
-        // locked there for the runtime's entire lifetime.
+        // Own the namespace before relocating any host-only evidence or preparing boot files.
+        // The caller's transition fence already established that the previous runtime exited.
         #[cfg(unix)]
         let lifecycle_guard = match lifecycle_guard {
             Some(guard) => guard,
@@ -444,6 +477,55 @@ impl LocalContext {
                 .await?
             }
         };
+        #[cfg(target_os = "linux")]
+        if jailed {
+            microsandbox_runtime::supervised_storage::prepare_supervised_storage(
+                &runtime_dir,
+                &runtime_supervision
+                    .as_ref()
+                    .expect("checked supervised jail")
+                    .runtime_boot_id,
+            )?;
+        }
+        #[cfg(any(unix, windows))]
+        let runtime_state_files = runtime_supervision
+            .as_ref()
+            .map(|supervision| prepare_runtime_state_files(&runtime_dir, supervision))
+            .transpose()?;
+        #[cfg(target_os = "linux")]
+        let mut log_recovery = runtime_supervision
+            .as_ref()
+            .map(|supervision| {
+                microsandbox_runtime::handle_recovery::prepare(
+                    &runtime_dir,
+                    &supervision.runtime_boot_id,
+                )
+            })
+            .transpose()?;
+        #[cfg(target_os = "linux")]
+        let log_spool = log_recovery
+            .as_ref()
+            .map(|prepared| prepared.producer.try_clone())
+            .transpose()?;
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let log_spool = runtime_supervision
+            .as_ref()
+            .map(|supervision| {
+                let directory = microsandbox_runtime::runtime_capability::runtime_state_directory(
+                    &runtime_dir,
+                    &supervision.runtime_boot_id,
+                    false,
+                )
+                .map_err(MicrosandboxError::Runtime)?;
+                microsandbox_runtime::log_spool::prepare(
+                    &directory.join(microsandbox_runtime::log_spool::LOG_SPOOL_FILE),
+                    &supervision.runtime_boot_id,
+                )
+                .map_err(MicrosandboxError::from)
+            })
+            .transpose()?;
+        let db_dir = global.home().join(DB_SUBDIR);
+        let db_path = db_dir.join(DB_FILENAME);
 
         // Lifecycle callers prove any previous owner dead before reaching spawn.
         // With ownership now serialized, remove exact leftovers from that prior
@@ -613,18 +695,25 @@ impl LocalContext {
             None
         };
         launch.runtime_supervision = runtime_supervision;
+        launch.supervised_logs = cfg!(unix) && runtime_supervision.is_some();
+        #[cfg(target_os = "linux")]
+        {
+            launch.sealed_log_recovery = log_recovery
+                .as_ref()
+                .map(|prepared| prepared.identity.clone());
+        }
+        #[cfg(target_os = "linux")]
+        let requires_branch_fd = launch.checkpoint_restore.as_ref().is_some_and(|restore| {
+            restore.memory_descriptor || (runtime_supervision.is_some() && restore.local_branch)
+        });
         #[cfg(target_os = "linux")]
         let branch_memory_fd = config
             .branch_memory
             .as_ref()
+            .filter(|_| requires_branch_fd)
             .map(|pin| pin.file().as_raw_fd());
         #[cfg(target_os = "linux")]
-        if launch
-            .checkpoint_restore
-            .as_ref()
-            .is_some_and(|r| r.memory_descriptor)
-            != branch_memory_fd.is_some()
-        {
+        if requires_branch_fd != branch_memory_fd.is_some() {
             release_metrics_reservation(config, metrics_reservation.as_ref());
             return Err(MicrosandboxError::Runtime(
                 "branch restore is missing its owned memory descriptor".into(),
@@ -646,6 +735,32 @@ impl LocalContext {
                 return Err(error);
             }
         };
+        #[cfg(target_os = "linux")]
+        let (mut prepared_handoff, launch_bytes) = if let Some(recovery) = log_recovery.as_mut() {
+            // The flat codec above still performs all existing policy/capability checks. Only
+            // the explicit prepared entry receives the separated, host-authority-free payload.
+            let (prepared, bytes) = match super::prepared::PreparedHandoff::prepare(
+                self,
+                config,
+                sandbox_id,
+                launch,
+                recovery,
+                lifecycle_guard.as_raw_fd(),
+            )
+            .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    release_metrics_reservation(config, metrics_reservation.as_ref());
+                    return Err(error);
+                }
+            };
+            visible.push(OsString::from("--prepared-host"));
+            (Some(prepared), bytes)
+        } else {
+            (None, serde_json::to_vec(&launch_value)?)
+        };
+        #[cfg(not(target_os = "linux"))]
         let launch_bytes = serde_json::to_vec(&launch_value)?;
         #[cfg(unix)]
         let config_file = match write_launch_config_fd(&launch_bytes) {
@@ -693,6 +808,26 @@ impl LocalContext {
             let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
             cmd.creation_flags(flags);
         }
+        #[cfg(target_os = "linux")]
+        let jail_arguments = if jailed {
+            visible
+                .iter()
+                .map(|arg| {
+                    arg.to_str().map(str::to_owned).ok_or_else(|| {
+                        MicrosandboxError::Runtime("jailed runtime argument is not UTF-8".into())
+                    })
+                })
+                .chain(std::iter::once(Ok("--jailed-host".into())))
+                .chain(
+                    config
+                        .storage_reader
+                        .is_some()
+                        .then(|| Ok("--require-storage-reader".into())),
+                )
+                .collect::<MicrosandboxResult<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         cmd.args(visible);
         if config.storage_reader.is_some() {
             // An old executable rejects this argument during CLI parsing, before opening a disk,
@@ -717,8 +852,6 @@ impl LocalContext {
         cmd.stdin(Stdio::null());
         #[cfg(windows)]
         if launch_contract.machine && runtime_state_files.is_some() {
-            // Supervised runtimes receive both the 3 durable state handles and any sidecar disk
-            // lock handles over the same private non-terminal startup pipe.
             cmd.arg("--runtime-state-stdin");
             cmd.stdin(Stdio::piped());
         } else if launch_contract.machine && !disk_locks.is_empty() {
@@ -735,6 +868,34 @@ impl LocalContext {
                 .map(|pipe| pipe.read_fd.as_raw_fd());
             let startup_write_fd = startup_pipe.as_ref().map(|pipe| pipe.write_fd.as_raw_fd());
             let lifecycle_lock_fd = lifecycle_guard.as_raw_fd();
+            let log_spool_fd = log_spool.as_ref().map(AsRawFd::as_raw_fd);
+            #[cfg(target_os = "linux")]
+            let mut prepared_mappings: Vec<_> = prepared_handoff
+                .as_ref()
+                .map(|handoff| handoff.inherited_fds())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(src, dst)| InheritedFdMapping::new(src, dst))
+                .collect();
+            #[cfg(target_os = "linux")]
+            let prepared_file_limit = if prepared_handoff.is_some() {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                // Match the direct runner's ceiling, without changing the supervisor's limits.
+                limit.rlim_cur = limit.rlim_cur.max(limit.rlim_max.min(1_048_576));
+                Some(limit)
+            } else {
+                None
+            };
+            #[cfg(target_os = "linux")]
+            let recovery_fds = log_recovery
+                .as_ref()
+                .map(|prepared| [prepared.listener.as_raw_fd(), prepared.reader.as_raw_fd()]);
             let runtime_state_fds = runtime_state_files.as_ref().map(|files| {
                 [
                     files[0].as_raw_fd(),
@@ -746,6 +907,12 @@ impl LocalContext {
             let mut disk_lock_fds: Vec<i32> = disk_locks.iter().map(AsRawFd::as_raw_fd).collect();
             unsafe {
                 cmd.pre_exec(move || {
+                    #[cfg(target_os = "linux")]
+                    if let Some(limit) = &prepared_file_limit
+                        && libc::setrlimit(libc::RLIMIT_NOFILE, limit) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
                     if startup_write_fd.is_some() {
                         detach_from_launcher_session()?;
                     }
@@ -762,6 +929,22 @@ impl LocalContext {
                         lifecycle_lock_fd,
                         microsandbox_runtime::vm::LIFECYCLE_LOCK_FD,
                     );
+                    let mut log_mapping = log_spool_fd.map(|fd| {
+                        InheritedFdMapping::new(fd, microsandbox_runtime::log_spool::LOG_SPOOL_FD)
+                    });
+                    #[cfg(target_os = "linux")]
+                    let mut recovery_mappings = recovery_fds.map(|fds| {
+                        [
+                            InheritedFdMapping::new(
+                                fds[0],
+                                microsandbox_runtime::handle_recovery::LISTENER_FD,
+                            ),
+                            InheritedFdMapping::new(
+                                fds[1],
+                                microsandbox_runtime::handle_recovery::READER_FD,
+                            ),
+                        ]
+                    });
                     let mut runtime_state_mappings = runtime_state_fds.map(|fds| {
                         [
                             InheritedFdMapping::new(
@@ -798,6 +981,19 @@ impl LocalContext {
                         move_reserved_source_fd(mapping, &mut next_spare_fd)?;
                     }
                     move_reserved_source_fd(&mut lifecycle_mapping, &mut next_spare_fd)?;
+                    #[cfg(target_os = "linux")]
+                    for mapping in &mut prepared_mappings {
+                        move_reserved_source_fd(mapping, &mut next_spare_fd)?;
+                    }
+                    if let Some(mapping) = log_mapping.as_mut() {
+                        move_reserved_source_fd(mapping, &mut next_spare_fd)?;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(mappings) = recovery_mappings.as_mut() {
+                        for mapping in mappings {
+                            move_reserved_source_fd(mapping, &mut next_spare_fd)?;
+                        }
+                    }
                     if let Some(mappings) = runtime_state_mappings.as_mut() {
                         for mapping in mappings {
                             move_reserved_source_fd(mapping, &mut next_spare_fd)?;
@@ -819,6 +1015,19 @@ impl LocalContext {
                         dup_inherited_fd(mapping.src, mapping.dst)?;
                     }
                     dup_inherited_fd(lifecycle_mapping.src, lifecycle_mapping.dst)?;
+                    #[cfg(target_os = "linux")]
+                    for mapping in &prepared_mappings {
+                        dup_inherited_fd(mapping.src, mapping.dst)?;
+                    }
+                    if let Some(mapping) = log_mapping {
+                        dup_inherited_fd(mapping.src, mapping.dst)?;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(mappings) = recovery_mappings {
+                        for mapping in mappings {
+                            dup_inherited_fd(mapping.src, mapping.dst)?;
+                        }
+                    }
                     if let Some(mappings) = runtime_state_mappings {
                         for mapping in mappings {
                             dup_inherited_fd(mapping.src, mapping.dst)?;
@@ -862,18 +1071,132 @@ impl LocalContext {
         ensure_sigchld_handler_uses_alt_stack_before_spawn().await?;
 
         // Spawn and Windows lock release form one handoff, before waiting for startup JSON.
-        let child = {
-            match spawn_runtime_command(
+        #[cfg(target_os = "linux")]
+        let jailed_launch = if let Some(policy) = jail_policy {
+            let handoff = prepared_handoff.as_ref().ok_or_else(|| {
+                MicrosandboxError::Runtime(
+                    "jailed launch has no prepared capability handoff".into(),
+                )
+            })?;
+            let state = runtime_state_files.as_ref().ok_or_else(|| {
+                MicrosandboxError::Runtime("jailed launch has no bounded runtime journal".into())
+            })?;
+            let startup = startup_pipe.as_ref().ok_or_else(|| {
+                MicrosandboxError::Runtime("jailed launch has no dedicated startup pipe".into())
+            })?;
+            let mut inherited = handoff.inherited_fds();
+            inherited.extend([
+                (
+                    log_spool
+                        .as_ref()
+                        .expect("prepared log producer")
+                        .as_raw_fd(),
+                    microsandbox_runtime::log_spool::LOG_SPOOL_FD,
+                ),
+                (
+                    state[0].as_raw_fd(),
+                    microsandbox_runtime::launch::RUNTIME_JOURNAL_FD,
+                ),
+                (
+                    state[1].as_raw_fd(),
+                    microsandbox_runtime::launch::RUNTIME_PROJECTION_A_FD,
+                ),
+                (
+                    state[2].as_raw_fd(),
+                    microsandbox_runtime::launch::RUNTIME_PROJECTION_B_FD,
+                ),
+                (
+                    startup.write_fd.as_raw_fd(),
+                    microsandbox_runtime::vm::STARTUP_FD,
+                ),
+                (
+                    lifecycle_guard.as_raw_fd(),
+                    microsandbox_runtime::vm::LIFECYCLE_LOCK_FD,
+                ),
+            ]);
+            if let Some(fd) = branch_memory_fd {
+                inherited.push((fd, microsandbox_runtime::vm::BRANCH_MEMORY_FD));
+            }
+            let payload =
+                microsandbox_runtime::prepared_launch::PreparedLaunch::decode(&launch_bytes)
+                    .map_err(MicrosandboxError::Runtime)?;
+            let (_image_leases, extents) =
+                super::jail_input::image_extents(self, config, &payload).await?;
+            let recovery = log_recovery.as_ref().ok_or_else(|| {
+                MicrosandboxError::Runtime(
+                    "jailed launch has no authenticated recovery handoff".into(),
+                )
+            })?;
+            let agent = microsandbox_filesystem::agentd::AgentdPayload::resolve_from(
+                if config.storage_reader.is_some() {
+                    None
+                } else {
+                    global.paths.agentd.clone()
+                },
+            )
+            .map_err(|error| MicrosandboxError::Runtime(error.to_string()))?;
+            let mut compiled = super::jail::prepare(
+                policy,
+                match crate::supervisor::current_effect_isolation() {
+                    crate::supervisor::SupervisorRuntimeIsolation::LinuxJailV1(request) => request,
+                    _ => {
+                        return Err(MicrosandboxError::Runtime(
+                            "missing jailed launch authority".into(),
+                        ));
+                    }
+                },
+                &global.home(),
+                &msb_path,
+                env!("CARGO_PKG_VERSION"),
+                agent.as_bytes(),
+                payload,
+                jail_arguments,
+                &inherited,
+                recovery,
+                &disk_locks,
+                &extents,
+                config
+                    .spec
+                    .resources
+                    .max_memory_mib
+                    .max(config.spec.resources.memory_mib),
+                &[global.run_dir(), global.cache_dir(), global.sandboxes_dir()],
+                &handoff.filesystem_endpoints()?,
+            )?;
+            // A cancelled SQLite future can still commit. Transfer cleanup before that await,
+            // so Drop cannot erase the exact cgroup proof referenced by a durable host record.
+            compiled.transfer_cleanup();
+            prepared_handoff
+                .as_mut()
+                .expect("checked prepared jail")
+                .bind_jail(compiled.evidence().clone())
+                .await?;
+            Some(compiled)
+        } else {
+            None
+        };
+
+        let child_result: std::io::Result<super::child::RuntimeChild> = {
+            #[cfg(target_os = "linux")]
+            if let Some(jailed) = jailed_launch {
+                jailed.spawn()
+            } else {
+                spawn_runtime_command(&mut cmd, mode).map(Into::into)
+            }
+            #[cfg(not(target_os = "linux"))]
+            spawn_runtime_command(
                 &mut cmd,
                 mode,
                 #[cfg(not(unix))]
                 lifecycle_guard,
-            ) {
-                Ok(child) => child,
-                Err(err) => {
-                    release_metrics_reservation(config, metrics_reservation.as_ref());
-                    return Err(err.into());
-                }
+            )
+            .map(Into::into)
+        };
+        let child = match child_result {
+            Ok(child) => child,
+            Err(error) => {
+                release_metrics_reservation(config, metrics_reservation.as_ref());
+                return Err(error.into());
             }
         };
 
@@ -916,6 +1239,62 @@ impl LocalContext {
                 })
             }),
         ));
+
+        #[cfg(target_os = "linux")]
+        let initial_reply_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+
+        #[cfg(target_os = "linux")]
+        if let Some(prepared) = log_recovery.as_ref()
+            && let Err(error) =
+                microsandbox_runtime::handle_recovery::publish_process(&runtime_dir, prepared, _pid)
+        {
+            let cleanup = startup_process
+                .handle_mut()
+                .terminate_failed_startup()
+                .await;
+            return Err(startup_error_with_cleanup(error.into(), cleanup));
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(prepared) = prepared_handoff.take() {
+            let activation = tokio::time::timeout_at(
+                initial_reply_deadline,
+                prepared.activate(_pid, startup_process.child_mut().broker_id()),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(MicrosandboxError::Runtime(
+                    "sandbox startup timeout during durable host admission".into(),
+                ))
+            });
+            if let Err(error) = activation {
+                let cleanup = startup_process
+                    .handle_mut()
+                    .terminate_failed_startup()
+                    .await;
+                return Err(startup_error_with_cleanup(error, cleanup));
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Err(error) = tokio::time::timeout_at(
+            initial_reply_deadline,
+            startup_process.child_mut().release_setup(),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "jail broker startup timed out",
+            ))
+        }) {
+            let cleanup = startup_process
+                .handle_mut()
+                .terminate_failed_startup()
+                .await;
+            return Err(startup_error_with_cleanup(error.into(), cleanup));
+        }
 
         #[cfg(windows)]
         {
@@ -965,8 +1344,13 @@ impl LocalContext {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        let initial_reply_budget =
+            initial_reply_deadline.saturating_duration_since(tokio::time::Instant::now());
+        #[cfg(not(target_os = "linux"))]
+        let initial_reply_budget = std::time::Duration::from_secs(30);
         let startup_result = match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
+            initial_reply_budget,
             read_startup_line(startup_process.child_mut(), startup_pipe),
         )
         .await
@@ -1558,7 +1942,7 @@ fn write_launch_config_file(
 
 #[cfg(unix)]
 async fn read_startup_line(
-    child: &mut tokio::process::Child,
+    child: &mut super::child::RuntimeChild,
     startup_pipe: Option<Pipe>,
 ) -> MicrosandboxResult<(String, Box<dyn AsyncBufRead + Send + Unpin>)> {
     let mut reader: Box<dyn AsyncBufRead + Send + Unpin> = match startup_pipe {
@@ -1570,7 +1954,7 @@ async fn read_startup_line(
             )))
         }
         None => {
-            let stdout = child.stdout.take().ok_or_else(|| {
+            let stdout = child.take_stdout().ok_or_else(|| {
                 crate::MicrosandboxError::Runtime("failed to capture sandbox stdout".into())
             })?;
             Box::new(tokio::io::BufReader::new(stdout))
@@ -1584,7 +1968,7 @@ async fn read_startup_line(
 
 #[cfg(windows)]
 async fn read_startup_line(
-    child: &mut tokio::process::Child,
+    child: &mut super::child::RuntimeChild,
     startup_pipe: Option<StartupPipe>,
 ) -> MicrosandboxResult<(String, Box<dyn AsyncBufRead + Send + Unpin>)> {
     let mut reader: Box<dyn AsyncBufRead + Send + Unpin> = match startup_pipe {
@@ -1594,7 +1978,7 @@ async fn read_startup_line(
             Box::new(tokio::io::BufReader::new(server))
         }
         None => {
-            let stdout = child.stdout.take().ok_or_else(|| {
+            let stdout = child.take_stdout().ok_or_else(|| {
                 crate::MicrosandboxError::Runtime("failed to capture sandbox stdout".into())
             })?;
             Box::new(tokio::io::BufReader::new(stdout))
@@ -1644,7 +2028,9 @@ fn inherited_fd_source_needs_spare(src: i32, dst: i32) -> bool {
     src != dst
         && matches!(
             src,
-            microsandbox_runtime::launch::RUNTIME_JOURNAL_FD
+            81..=90 // Prepared network, device, restore memory, listeners and host services.
+                | microsandbox_runtime::log_spool::LOG_SPOOL_FD
+                | microsandbox_runtime::launch::RUNTIME_JOURNAL_FD
                 | microsandbox_runtime::launch::RUNTIME_PROJECTION_A_FD
                 | microsandbox_runtime::launch::RUNTIME_PROJECTION_B_FD
                 | microsandbox_runtime::vm::CONFIG_FD
@@ -1689,10 +2075,14 @@ fn prepare_runtime_state_files(
         open("runtime.projection.a")?,
         open("runtime.projection.b")?,
     ];
-    microsandbox_runtime::runtime_capability::validate_runtime_state_files([
+    microsandbox_runtime::runtime_capability::prepare_runtime_state_files([
         &files[0], &files[1], &files[2],
     ])
     .map_err(|error| MicrosandboxError::Runtime(error.to_string()))?;
+    // Persist the directory entries as well as the initialized extents before launch can
+    // receive the handles. A failed preparation leaves this boot unlaunchable for recovery.
+    #[cfg(target_os = "linux")]
+    File::open(&state_dir)?.sync_all()?;
     Ok(files)
 }
 
@@ -3327,6 +3717,12 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_inherited_fd_source_needs_spare_for_cross_reserved_fd() {
+        assert!(super::inherited_fd_source_needs_spare(81, 96));
+        assert!(!super::inherited_fd_source_needs_spare(81, 81));
+        assert!(super::inherited_fd_source_needs_spare(
+            83,
+            microsandbox_runtime::vm::CONFIG_FD,
+        ));
         assert!(super::inherited_fd_source_needs_spare(
             microsandbox_runtime::vm::BRANCH_MEMORY_FD,
             microsandbox_runtime::vm::CONFIG_FD,

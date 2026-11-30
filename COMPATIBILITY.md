@@ -51,6 +51,16 @@ MSB_HOME
    +-- sockets, locks, logs, journals, and shared memory
 ```
 
+## Linux Jailer (`linux-jail-v1`)
+
+Opt-in Linux host confinement (`--isolation-profile linux-jail-v1`) builds on the supervised runtime contract without changing direct-mode defaults, direct launch JSON, or released agent/control wire formats:
+
+- **Explicit opt-in & fail-closed admission**: Direct mode remains the default. `linux-jail-v1` requires explicit operator configuration (`supervisor.jailer`), a delegated cgroup v2 parent (`memory`, `pids`, and `cpu`/`io` when configured), an immutable pinned bundle (`msb-jailer`, `msb-jail-runtime`, `libkrunfw`, `agentd`), and Linux x86_64/aarch64. Unsupported profiles, missing prerequisites, or failed confinement setup fail closed before admission or launch and never fall back to `none` or direct mode.
+- **Prepared host launch & bounded runtime state**: Linux supervised launches require the private `prepared_host`, `bounded_runtime_state`, and `sealed_log_recovery` runtime capabilities (`msb machine --prepared-host`, or `msb-jailer` -> `msb-jail-runtime` when jailed). Runtime durability receipts use fixed-extent `MSBMAP01` mapped storage envelopes (64 MiB journal, 256 KiB + 64-byte alternating projections), and logs use a size-sealed per-boot `MSBLOG01` ring with authenticated capability recovery via the isolated resource broker. Non-Linux supervised launches retain their existing transports.
+- **Sealed jail plan & final seccomp**: `microsandbox-jailer` encodes a deterministic generation-1 CBOR `JailPlan` over a sealed `memfd`. Stage 1 verifies bundle/plan/descriptor immutability (including `fs-verity` for reusable bundle members), enters user/mount/PID/IPC/UTS namespaces, pivots into a private root projecting only explicitly admitted capabilities, configures the per-run cgroup v2 (`CLONE_INTO_CGROUP`) and `rlimit` bounds, clears privileges (`PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0`), applies Landlock abstract-socket scoping where required, and executes the pinned runtime. The runtime verifies compiled bootstrap/final TSYNC seccomp digests against its sealed bootstrap and returns a 128-byte jailed readiness receipt binding boot, run, host PID, and bundle/policy digests.
+- **Resource limits & read I/O caps**: Per-run requests (`runtime_scratch_mib`, `max_tasks`, `max_open_files`, `cpu_quota_millicores`, `cpu_weight`, `disk_read_bytes_per_sec`, `disk_read_iops`) are carried on `.limited` mutation opcodes so older supervisors cannot silently ignore requested bounds. Read I/O caps require single-device ext4 backing and a delegated `io` controller. Strict host write caps for ordinary host files are deferred to a follow-up release.
+- **Catalog & snapshot receipts**: Migrations `m20261116_000001_supervised_reservations` and `m20261127_000002_jailed_snapshot_receipts` add durable host reservation ownership, per-run jail limit receipts, and `supervisor_jailed_snapshot_receipt` (recording ordered guest secret-binding variable names from Rust `active_config` transactions without exposing host credential references or catalog access to jailed VMs).
+
 ## 1. Host-to-Guest Agent Protocol
 
 The agent protocol is the most explicit cross-version boundary. Its versioning policy is defined in [`crates/protocol/VERSIONING.md`](crates/protocol/VERSIONING.md).

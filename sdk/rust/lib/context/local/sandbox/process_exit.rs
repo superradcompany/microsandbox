@@ -9,13 +9,52 @@ use std::path::Path;
 //--------------------------------------------------------------------------------------------------
 
 /// Pins the departing runtime, not a shared disk which another sandbox may acquire next.
-pub(super) struct RuntimeExit(OwnedFd);
+pub(super) enum RuntimeExit {
+    Legacy(OwnedFd),
+    Supervised(microsandbox_runtime::supervised_host::HostRunExit),
+}
 
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
 
 impl RuntimeExit {
+    /// Prefer durable exact-birth ownership for prepared runs. An invalid host witness is
+    /// never retried using the legacy procfs descriptor path, which jailed runtimes close.
+    pub(super) async fn capture_selected(
+        db: &microsandbox_db::DbWriteConnection,
+        sandbox_id: i32,
+        sandbox_name: &str,
+        run_id: Option<i32>,
+        pid: Option<i32>,
+        lifecycle: &Path,
+    ) -> std::io::Result<Option<Self>> {
+        if let Some(owner) = microsandbox_runtime::supervised_host::capture_host_exit(
+            db,
+            sandbox_id,
+            sandbox_name,
+            run_id,
+            pid,
+        )
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?
+        {
+            return Ok(Some(Self::Supervised(owner)));
+        }
+        Self::capture(pid, lifecycle)
+    }
+
+    /// Return true when exact host authority handled force-stop, including an already-dead run.
+    pub(super) fn kill_supervised(&self) -> std::io::Result<bool> {
+        match self {
+            Self::Supervised(owner) => {
+                owner.kill()?;
+                Ok(true)
+            }
+            Self::Legacy(_) => Ok(false),
+        }
+    }
+
     /// The caller holds the sandbox transition guard across selection and dispatch.
     #[cfg(test)]
     pub(super) fn capture(pid: Option<i32>, lifecycle: &Path) -> std::io::Result<Option<Self>> {
@@ -41,7 +80,7 @@ impl RuntimeExit {
         }
         // pidfd_open sets CLOEXEC. Neither this handle nor disk descriptors are retained
         // after the stop future finishes, and observing exit never steals Child's wait status.
-        let process = Self(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+        let process = Self::Legacy(unsafe { OwnedFd::from_raw_fd(fd as i32) });
         let inherited = format!(
             "/proc/{pid}/fd/{}",
             microsandbox_runtime::vm::LIFECYCLE_LOCK_FD
@@ -76,8 +115,14 @@ impl RuntimeExit {
     }
 
     pub(super) fn has_exited(&self) -> std::io::Result<bool> {
+        let Self::Legacy(process) = self else {
+            let Self::Supervised(owner) = self else {
+                unreachable!()
+            };
+            return owner.has_exited();
+        };
         let mut poll = libc::pollfd {
-            fd: self.0.as_raw_fd(),
+            fd: process.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -98,10 +143,20 @@ impl RuntimeExit {
     }
 
     pub(super) fn send_signal(&self, signal: libc::c_int) -> std::io::Result<bool> {
+        let Self::Legacy(pidfd) = self else {
+            let Self::Supervised(owner) = self else {
+                unreachable!()
+            };
+            if signal == libc::SIGKILL {
+                owner.kill()?;
+                return Ok(true);
+            }
+            return owner.signal_runtime(signal);
+        };
         let result = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
+                pidfd.as_raw_fd(),
                 signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 0,

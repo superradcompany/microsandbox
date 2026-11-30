@@ -111,6 +111,29 @@ pub async fn run(args: InspectArgs) -> anyhow::Result<()> {
         active_config.as_ref(),
     );
     let storage = handle.storage_usage().await;
+    // Do not derive applied values from host defaults: policy can change between
+    // boots, and a plan that never reached READY is not evidence of enforcement.
+    let isolation = match handle.supervisor_record().await {
+        Ok(Some(record)) => {
+            let requested = serde_json::to_value(record.jail_limits_requested)?;
+            let applied = record
+                .jail_limits_applied
+                .map(serde_json::to_value)
+                .transpose()?;
+            let limits = applied.as_ref().and_then(|a| a.as_object()).map(|values| {
+                values.iter().map(|(key, value)| (key.clone(), serde_json::json!({
+                    "value": value,
+                    "origin": if requested.get(key).is_some() { "requested" } else { "host_default" },
+                }))).collect::<serde_json::Map<_, _>>()
+            });
+            Some(serde_json::json!({
+                "profile": record.isolation_profile, "boot_id": record.runtime_boot_id,
+                "requested": requested, "applied": limits,
+            }))
+        }
+        Ok(None) => None,
+        Err(error) => Some(serde_json::json!({ "unavailable_reason": error.to_string() })),
+    };
 
     if args.format == Some(OutputFormat::Json) {
         let config: serde_json::Value =
@@ -128,6 +151,9 @@ pub async fn run(args: InspectArgs) -> anyhow::Result<()> {
             .map(|json| serde_json::from_str(json).unwrap_or(serde_json::Value::Null))
             .unwrap_or(serde_json::Value::Null);
         json["active_config"] = active_config_json;
+        if let Some(isolation) = isolation {
+            json["isolation"] = isolation;
+        }
         json["pending_changes"] = serde_json::to_value(&pending_changes)?;
         json["storage"] = match &storage {
             Ok(usage) => serde_json::to_value(usage)?,
@@ -141,6 +167,30 @@ pub async fn run(args: InspectArgs) -> anyhow::Result<()> {
 
     ui::detail_kv("Name", handle.name());
     ui::detail_kv("Status", &ui::format_status(&status));
+    if let Some(isolation) = &isolation {
+        if let Some(reason) = isolation["unavailable_reason"].as_str() {
+            ui::detail_kv("Host isolation unavailable", reason);
+        } else {
+            ui::detail_kv(
+                "Host isolation",
+                isolation["profile"].as_str().unwrap_or("unknown"),
+            );
+            if let Some(values) = isolation["applied"].as_object() {
+                for (name, entry) in values {
+                    ui::detail_kv_indent(
+                        name,
+                        &format!(
+                            "{} ({})",
+                            entry["value"],
+                            entry["origin"].as_str().unwrap_or("unknown")
+                        ),
+                    );
+                }
+            } else if isolation["profile"] != "none" {
+                ui::detail_kv_indent("Applied limits", "Unknown (no receipt for this boot)");
+            }
+        }
+    }
     if let Some(state) = &pause_state {
         if state.recovery_required {
             ui::detail_kv("Recovery", "Required; ordinary resume is fenced");

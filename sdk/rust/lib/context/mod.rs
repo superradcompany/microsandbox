@@ -33,7 +33,7 @@ pub use local::fuzz_unpack_local_snapshot_archive;
 #[doc(hidden)]
 pub use local::snapshot_downgrade as local_snapshot_downgrade;
 #[cfg(feature = "local")]
-pub use local::{LocalContext, LocalContextBuilder, LocalRuntimeObservation};
+pub use local::{LocalContext, LocalContextBuilder};
 /// Compute capacity for new remote sandboxes.
 pub use microsandbox_types::CloudComputeType as ComputeType;
 

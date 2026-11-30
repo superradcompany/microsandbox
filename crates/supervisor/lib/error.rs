@@ -18,6 +18,9 @@ pub enum SupervisorServiceError {
     /// Protocol input failed bounded decoding or semantic validation.
     #[error("invalid supervisor request: {0}")]
     InvalidRequest(String),
+    /// The caller's sparse jail limits do not fit the host policy.
+    #[error("invalid jail limits: {0}")]
+    InvalidJailLimits(String),
     /// Requested confinement cannot be enforced by this supervisor's executor.
     #[error("unsupported supervisor isolation profile: {0}")]
     UnsupportedIsolation(String),
@@ -63,6 +66,13 @@ impl SupervisorServiceError {
         match self {
             Self::UnsupportedIsolation(message) => SupervisorError {
                 code: "unsupported_isolation_profile".into(),
+                retry_class: RetryClass::Never,
+                safe_action: SafeAction::None,
+                message: message.clone(),
+                details: Vec::new(),
+            },
+            Self::InvalidJailLimits(message) => SupervisorError {
+                code: "invalid_jail_limits".into(),
                 retry_class: RetryClass::Never,
                 safe_action: SafeAction::None,
                 message: message.clone(),

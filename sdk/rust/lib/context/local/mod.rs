@@ -231,6 +231,14 @@ impl LocalContext {
         self.inner.config.resolved_config()
     }
 
+    /// Compare context-specific operator policy at the home supervisor boundary.
+    #[doc(hidden)]
+    pub fn supervisor_host_policy(
+        &self,
+    ) -> MicrosandboxResult<microsandbox_protocol::supervisor::SupervisorHostPolicy> {
+        self.inner.config.supervisor_host_policy()
+    }
+
     /// Borrow the captured settings to obtain operation layers with managed policy included.
     pub(crate) fn config_sources(&self) -> &BackendConfig {
         &self.inner.config
@@ -1236,10 +1244,12 @@ mod tests {
             "supervisor_deletion_tombstone",
             "supervisor_effect",
             "supervisor_input_requirement",
+            "supervisor_jailed_snapshot_receipt",
             "supervisor_operation",
             "supervisor_operation_attempt",
             "supervisor_replacement",
             "supervisor_request_replay",
+            "supervisor_resource_reservation",
             "supervisor_run",
             "volume",
             "volume_attach",

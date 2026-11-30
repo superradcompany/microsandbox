@@ -1,7 +1,6 @@
 //! Disabled clients must neither contact the supervisor nor take over its catalog rows.
 
 use super::*;
-use crate::context::Context;
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -61,25 +60,30 @@ async fn disabled_resolution_and_explicit_creation_never_initialize_or_spawn() {
             Err(MicrosandboxError::SupervisorDisabled)
         ));
     }
-    let result = crate::Sandbox::ctx(backend.as_ref())
-        .builder("disabled")
-        .mode(|m| m.supervised())
-        .create()
-        .await;
-    assert!(matches!(result, Err(MicrosandboxError::SupervisorDisabled)));
-    let result = crate::Sandbox::ctx(backend.as_ref())
-        .builder("disabled")
-        .mode(|m| m.supervised())
-        .connect_or_create()
-        .await;
-    assert!(matches!(result, Err(MicrosandboxError::SupervisorDisabled)));
-    let result = crate::Sandbox::ctx(backend.as_ref())
-        .restore("missing-snapshot")
-        .name("disabled")
-        .mode(|m| m.supervised())
-        .restore()
-        .await;
-    assert!(matches!(result, Err(MicrosandboxError::SupervisorDisabled)));
+    {
+        let result = backend
+            .sandboxes()
+            .builder("disabled")
+            .mode(|m| m.supervised())
+            .create()
+            .await;
+        assert!(matches!(result, Err(MicrosandboxError::SupervisorDisabled)));
+        let result = backend
+            .sandboxes()
+            .builder("disabled")
+            .mode(|m| m.supervised())
+            .connect_or_create()
+            .await;
+        assert!(matches!(result, Err(MicrosandboxError::SupervisorDisabled)));
+        let result = backend
+            .sandboxes()
+            .restore("missing-snapshot")
+            .name("disabled")
+            .mode(|m| m.supervised())
+            .restore()
+            .await;
+        assert!(matches!(result, Err(MicrosandboxError::SupervisorDisabled)));
+    }
     assert!(
         !backend.config().home().exists(),
         "no catalog, socket or supervisor log may be created"
@@ -93,7 +97,7 @@ async fn disabled_mode_preserves_supervised_ownership_and_rejects_lifecycle() {
     pools.write().execute_unprepared("INSERT INTO sandbox_local_control (sandbox_lineage_id, sandbox_name, preferred_control_mode, desired_lifecycle, observed_lifecycle, isolation_profile) VALUES (X'01010101010101010101010101010101', 'owned', 'supervised', 'stopped', 'stopped', 'none')").await.unwrap();
     let locator = supervised_locator(&backend, "owned", None).await.unwrap();
     assert!(locator.is_some(), "disabled does not mean direct-owned");
-    let owner: Arc<dyn Context> = backend.clone();
+    let owner: Arc<dyn Backend> = backend.clone();
     for result in [
         backend.sandbox_ops().kill(owner.clone(), "owned").await,
         backend.sandbox_ops().stop(owner.clone(), "owned").await,

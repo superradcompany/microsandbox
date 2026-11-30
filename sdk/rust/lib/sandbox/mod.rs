@@ -11,6 +11,8 @@ mod agent_pool;
 pub(crate) mod attach;
 pub(crate) mod branch;
 mod branch_batch;
+#[cfg(all(feature = "local", target_os = "linux"))]
+pub(crate) mod branch_scoped;
 mod builder;
 mod config_inspection;
 mod context;
@@ -240,7 +242,9 @@ pub use microsandbox_types::{
     VsockSpec, VsockSpecPatch,
 };
 pub use microsandbox_types::{ExternalMountRestorePolicy, ExternalMountWarning};
-pub use mode::{SandboxMode, SandboxModeBuilder, SupervisedMode, SupervisorStartPolicy};
+pub use mode::{
+    LinuxJailV1Builder, SandboxMode, SandboxModeBuilder, SupervisedMode, SupervisorStartPolicy,
+};
 pub use restore_builder::RestoreBuilder;
 #[cfg(feature = "local")]
 #[doc(hidden)]
@@ -395,11 +399,14 @@ impl Sandbox {
     /// Uses the configured context. To override the destination, use
     /// `Sandbox::remote()?.builder(name)` or `Sandbox::ctx(&context).builder(name)`.
     pub async fn create(mut config: SandboxConfig) -> MicrosandboxResult<Self> {
+        let context = crate::context::configured_context();
         #[cfg(feature = "local")]
-        if crate::context::configured_context().as_local().is_some() {
+        if context.as_local().is_some() {
             crate::context::local::host_paths::resolve_host_paths(&mut config)?;
         }
-        SandboxBuilder::from(config).create().await
+        SandboxBuilder::from_config_for_context(context, config)
+            .create()
+            .await
     }
 
     /// Create a sandbox that must survive after the creating process exits.
@@ -411,11 +418,15 @@ impl Sandbox {
     /// `msb run --detach`, where the sandbox should keep running in the
     /// background after the command returns. Uses the configured context.
     pub async fn create_detached(mut config: SandboxConfig) -> MicrosandboxResult<Self> {
+        let context = crate::context::configured_context();
         #[cfg(feature = "local")]
-        if crate::context::configured_context().as_local().is_some() {
+        if context.as_local().is_some() {
             crate::context::local::host_paths::resolve_host_paths(&mut config)?;
         }
-        SandboxBuilder::from(config).detached(true).create().await
+        SandboxBuilder::from_config_for_context(context, config)
+            .detached(true)
+            .create()
+            .await
     }
 
     /// Create a sandbox with pull progress reporting.
@@ -459,13 +470,14 @@ impl Sandbox {
         PullProgressHandle,
         tokio::task::JoinHandle<MicrosandboxResult<Self>>,
     ) {
+        let context = crate::context::configured_context();
         let result = (|| {
             // Capture raw config inputs before converting them into a builder baseline or
             // spawning a task. Later cwd changes must not select different host resources.
-            if crate::context::configured_context().as_local().is_some() {
+            if context.as_local().is_some() {
                 crate::context::local::host_paths::resolve_host_paths(&mut config)?;
             }
-            let builder = SandboxBuilder::from(config);
+            let builder = SandboxBuilder::from_config_for_context(context, config);
             if requested_mode == SpawnMode::Detached {
                 builder.create_detached_with_pull_progress()
             } else {
@@ -757,7 +769,11 @@ impl Sandbox {
 
     /// Explicitly compact sealed backing layers of the root and sandbox-owned data disks.
     pub fn compact(&self) -> DiskCompactionBuilder {
-        DiskCompactionBuilder::new(self.backend.clone(), self.name.clone()).bound_to(self.id())
+        DiskCompactionBuilder::new_identified(
+            self.backend.clone(),
+            self.name.clone(),
+            self.identity(),
+        )
     }
 
     /// Which context this sandbox retains: `Local` or `Remote`.
@@ -911,20 +927,17 @@ impl Sandbox {
     /// sandbox alive intentionally without relying on unrelated agent traffic.
     #[cfg(feature = "local")]
     pub async fn touch(&self) -> MicrosandboxResult<SandboxTouchResult> {
-        if self.backend.as_local().is_none() {
-            return Err(crate::MicrosandboxError::local_only(
-                Operation::SandboxTouch,
-            ));
-        }
-        if let Some(local) = self.backend.as_local() {
-            let SandboxIdentity::Local(expected_id) = self.identity() else {
-                return Err(MicrosandboxError::local_only(Operation::SandboxTouch));
-            };
-            if let Some(sandbox) =
-                crate::supervisor::supervised_locator(local, &self.name, Some(expected_id)).await?
-            {
-                return crate::supervisor::touch(local, &self.name, sandbox).await;
-            }
+        let local = self
+            .backend
+            .as_local()
+            .ok_or_else(|| MicrosandboxError::local_only(Operation::SandboxTouch))?;
+        let SandboxIdentity::Local(expected_id) = self.identity() else {
+            return Err(MicrosandboxError::local_only(Operation::SandboxTouch));
+        };
+        if let Some(sandbox) =
+            crate::supervisor::supervised_locator(local, &self.name, Some(expected_id)).await?
+        {
+            return crate::supervisor::touch(local, &self.name, sandbox).await;
         }
         let session = self.connect_running().await?;
         let crate::context::SandboxInner::Local(local) = &session.inner else {
@@ -1088,36 +1101,6 @@ impl Sandbox {
         #[cfg(feature = "cloud")]
         self.binding.invalidate_cloud_running();
         self.refresh_handle().await?.restart_with(options).await
-    }
-
-    /// Start this stopped sandbox under an explicit local lifecycle mode.
-    #[cfg(feature = "local")]
-    pub async fn start_with_mode<R>(
-        &self,
-        configure: impl FnOnce(SandboxModeBuilder) -> R,
-    ) -> MicrosandboxResult<Sandbox>
-    where
-        R: Into<SandboxMode>,
-    {
-        self.refresh_handle()
-            .await?
-            .start_with_mode(configure)
-            .await
-    }
-
-    /// Detached counterpart of [`start_with_mode`](Self::start_with_mode).
-    #[cfg(feature = "local")]
-    pub async fn start_detached_with_mode<R>(
-        &self,
-        configure: impl FnOnce(SandboxModeBuilder) -> R,
-    ) -> MicrosandboxResult<Sandbox>
-    where
-        R: Into<SandboxMode>,
-    {
-        self.refresh_handle()
-            .await?
-            .start_detached_with_mode(configure)
-            .await
     }
 
     /// Stop and remove this exact sandbox using default graceful options.
@@ -1486,6 +1469,15 @@ pub(super) async fn remove_local_persisted_sandbox(
     }
 
     let _storage = CreationStorage::acquire(local_backend, name)?;
+    #[cfg(target_os = "linux")]
+    microsandbox_runtime::supervised_storage::preserve_detached_history_before_removal(
+        pools.write(),
+        &local_backend.sandboxes_dir().join(name),
+        expected_id,
+        name,
+    )
+    .await
+    .map_err(|error| crate::MicrosandboxError::Runtime(error.to_string()))?;
     local_backend.remove_socket_artifacts(name)?;
     #[cfg(target_os = "linux")]
     if local_backend.config().runtime.private_writeback_leases

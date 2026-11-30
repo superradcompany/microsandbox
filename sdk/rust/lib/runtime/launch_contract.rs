@@ -1026,8 +1026,15 @@ pub(crate) async fn require_restore_backing(path: &Path) -> MicrosandboxResult<(
 pub(crate) async fn require_runtime_supervision(path: &Path) -> MicrosandboxResult<()> {
     require_capability(
         path,
-        |capabilities| capabilities.runtime_supervision,
-        "supervised runtime durability",
+        |capabilities| {
+            capabilities.runtime_supervision
+                && capabilities.supervised_logs
+                && (!cfg!(target_os = "linux")
+                    || (capabilities.sealed_log_recovery
+                        && capabilities.bounded_runtime_state
+                        && capabilities.prepared_host))
+        },
+        "supervisor-owned prepared launch, runtime durability and bounded logs",
     )
     .await
 }
@@ -1342,12 +1349,38 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("upgrade msb"));
-        assert!(error.contains("supervised runtime durability"));
+        assert!(error.contains("supervisor-owned prepared launch"));
+
+        let unbounded = script(
+            dir.path(),
+            "supervisor-without-bounded-logs",
+            "printf '%s' '{\"protocols\":[2,1],\"runtime_supervision\":true}'",
+        );
+        assert!(require_runtime_supervision(&unbounded).await.is_err());
+
+        #[cfg(target_os = "linux")]
+        for (name, body) in [
+            (
+                "missing-mapped-receipts",
+                "printf '%s' '{\"protocols\":[2,1],\"runtime_supervision\":true,\"supervised_logs\":true,\"sealed_log_recovery\":true,\"prepared_host\":true}'",
+            ),
+            (
+                "missing-handle-recovery",
+                "printf '%s' '{\"protocols\":[2,1],\"runtime_supervision\":true,\"supervised_logs\":true,\"bounded_runtime_state\":true,\"prepared_host\":true}'",
+            ),
+            (
+                "missing-prepared-host",
+                "printf '%s' '{\"protocols\":[2,1],\"runtime_supervision\":true,\"supervised_logs\":true,\"sealed_log_recovery\":true,\"bounded_runtime_state\":true}'",
+            ),
+        ] {
+            let path = script(dir.path(), name, body);
+            assert!(require_runtime_supervision(&path).await.is_err());
+        }
 
         let capable = script(
             dir.path(),
             "supervisor-capabilities",
-            "printf '%s' '{\"protocols\":[2,1],\"runtime_supervision\":true}'",
+            "printf '%s' '{\"protocols\":[2,1],\"runtime_supervision\":true,\"supervised_logs\":true,\"sealed_log_recovery\":true,\"bounded_runtime_state\":true,\"prepared_host\":true}'",
         );
         require_runtime_supervision(&capable).await.unwrap();
     }

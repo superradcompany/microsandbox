@@ -13,6 +13,8 @@ mod file_identity;
 mod group;
 #[cfg(test)]
 mod historical_recovery_tests;
+#[cfg(target_os = "linux")]
+pub(crate) mod independent;
 mod lease;
 pub(crate) mod lineage;
 mod metadata;
