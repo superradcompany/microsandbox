@@ -3267,9 +3267,17 @@ mod tests {
                 ..ExecLimits::default()
             });
             let (tx, mut rx) = SessionOutputSender::channel();
-            let mut session =
-                ExecSession::spawn(71, &req, tx, None, SecurityProfile::Default, None, policy)
-                    .unwrap();
+            let mut session = ExecSession::spawn(
+                71,
+                &req,
+                &[],
+                tx,
+                None,
+                SecurityProfile::Default,
+                None,
+                policy,
+            )
+            .unwrap();
             let child = time::timeout(Duration::from_secs(3), async {
                 loop {
                     if let Ok(pid) = std::fs::read_to_string(&pidfile)
@@ -3348,8 +3356,17 @@ mod tests {
         }))
         .unwrap();
         let (tx, mut rx) = SessionOutputSender::channel();
-        let session =
-            ExecSession::spawn(73, &req, tx, None, SecurityProfile::Default, None, None).unwrap();
+        let session = ExecSession::spawn(
+            73,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .unwrap();
         let child = time::timeout(Duration::from_secs(3), async {
             loop {
                 if let Ok(pid) = std::fs::read_to_string(&pidfile)
@@ -3382,8 +3399,17 @@ mod tests {
         let req: ExecRequest = serde_json::from_value(serde_json::json!({
             "cmd": "/bin/sh", "args": ["-c", "exec </dev/null >/dev/null 2>&1; sleep .3; exit 9"], "tty": true,
         })).unwrap();
-        let _session =
-            ExecSession::spawn(72, &req, tx, None, SecurityProfile::Default, None, None).unwrap();
+        let _session = ExecSession::spawn(
+            72,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             time::timeout(Duration::from_millis(50), rx.recv())
                 .await

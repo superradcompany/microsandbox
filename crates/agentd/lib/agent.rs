@@ -4448,6 +4448,7 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
+                secret_env_keys: None,
             };
             let mut workload = WorkloadLatch::unavailable("test process has no workload cgroup");
             let heartbeat = heartbeat::HeartbeatControl::default();
