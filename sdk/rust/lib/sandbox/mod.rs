@@ -5,6 +5,9 @@
 //! methods (stop, kill, drain, wait) and access to the [`AgentClient`]
 //! for guest communication.
 
+mod agent_lease;
+#[cfg(feature = "cloud")]
+mod agent_pool;
 pub(crate) mod attach;
 pub(crate) mod branch;
 mod branch_batch;
@@ -632,10 +635,10 @@ impl Sandbox {
         config: SandboxConfig,
     ) -> Self {
         let identity = SandboxIdentity::Local(local.db_id);
-        let session = state::RuntimeSession {
-            inner: crate::context::SandboxInner::Local(Arc::new(local)),
-            config: config.clone(),
-        };
+        let session = state::RuntimeSession::new(
+            crate::context::SandboxInner::Local(Arc::new(local)),
+            config.clone(),
+        );
         Self {
             backend,
             identity,
@@ -949,6 +952,8 @@ impl Sandbox {
     /// Local completion includes release of runtime ownership for the targeted run.
     /// Cancelling this wait never requests force termination; use [`Self::kill`] explicitly.
     pub async fn stop(&self) -> MicrosandboxResult<()> {
+        #[cfg(feature = "cloud")]
+        self.binding.invalidate_cloud_running();
         stop::stop(
             self.backend.clone(),
             &self.name,
@@ -967,6 +972,8 @@ impl Sandbox {
     /// error is returned without substituting process termination. On cloud
     /// this issues `POST /v1/sandboxes/by-name/:name/stop`.
     pub async fn request_stop(&self) -> MicrosandboxResult<()> {
+        #[cfg(feature = "cloud")]
+        self.binding.invalidate_cloud_running();
         tracing::debug!(sandbox = %self.name, "stop: dispatching");
         self.backend
             .sandbox_ops()
@@ -979,6 +986,10 @@ impl Sandbox {
     /// Expiry returns [`crate::MicrosandboxError::StopTimeout`] without killing. Zero has no
     /// dispatch budget. A delivered shutdown request may still complete after timeout.
     pub async fn stop_with_timeout(&self, timeout: std::time::Duration) -> MicrosandboxResult<()> {
+        #[cfg(feature = "cloud")]
+        if !timeout.is_zero() {
+            self.binding.invalidate_cloud_running();
+        }
         stop::stop(
             self.backend.clone(),
             &self.name,
@@ -1076,6 +1087,8 @@ impl Sandbox {
 
     /// Stop and start this exact sandbox with explicit lifecycle options.
     pub async fn restart_with(&self, options: RestartOptions) -> MicrosandboxResult<Sandbox> {
+        #[cfg(feature = "cloud")]
+        self.binding.invalidate_cloud_running();
         self.refresh_handle().await?.restart_with(options).await
     }
 
@@ -1086,6 +1099,8 @@ impl Sandbox {
 
     /// Stop and remove this exact sandbox with explicit lifecycle options.
     pub async fn destroy_with(&self, options: DestroyOptions) -> MicrosandboxResult<()> {
+        #[cfg(feature = "cloud")]
+        self.binding.invalidate_cloud_running();
         self.refresh_handle().await?.destroy_with(options).await
     }
 
@@ -1167,6 +1182,35 @@ pub(crate) fn build_exec_request(
     rows: u16,
     cols: u16,
 ) -> ExecRequest {
+    build_exec_request_with_replace_default_env(
+        exec::replaces_default_env(backend),
+        config,
+        cmd,
+        args,
+        cwd,
+        user,
+        env,
+        rlimits,
+        tty,
+        rows,
+        cols,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_exec_request_with_replace_default_env(
+    replace_default_env: bool,
+    config: &SandboxConfig,
+    cmd: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    user: Option<String>,
+    env: &[EnvVar],
+    rlimits: &[Rlimit],
+    tty: bool,
+    rows: u16,
+    cols: u16,
+) -> ExecRequest {
     let merged = config::merge_env_pairs(&config.spec.env, env);
     let mut env: Vec<String> = merged
         .iter()
@@ -1198,7 +1242,7 @@ pub(crate) fn build_exec_request(
         rows,
         cols,
         rlimits,
-        replace_default_env: exec::replaces_default_env(backend),
+        replace_default_env,
     }
 }
 

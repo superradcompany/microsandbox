@@ -2,3 +2,5 @@
 
 pub mod error;
 pub mod relay;
+#[cfg(windows)]
+mod windows;
