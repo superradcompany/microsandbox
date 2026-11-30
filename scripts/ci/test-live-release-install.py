@@ -133,6 +133,8 @@ def main():
     parser.add_argument("--shell", choices=["sh", "pwsh", "powershell"], required=True)
     parser.add_argument("--source", choices=["pr", "deployed"], default="pr")
     parser.add_argument("--packages", action="store_true")
+    parser.add_argument("--skip-npm-latest", action="store_true",
+                        help="The separate published npm check covers the stable dist-tag.")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     results = []
@@ -261,7 +263,8 @@ def main():
                 record("npm RC package and bundled runtime", lambda: npm_install("rc", npm_tags["rc"]))
             else:
                 blocked("npm RC installation", "The npm rc dist-tag is not published")
-            record("npm stable package and bundled runtime", lambda: npm_install("latest", npm_tags["latest"]))
+            if not args.skip_npm_latest:
+                record("npm stable package and bundled runtime", lambda: npm_install("latest", npm_tags["latest"]))
 
             # Docker images are Linux artifacts. Verify both their downloads and
             # binary startup without privileged mode or host filesystem mounts.
