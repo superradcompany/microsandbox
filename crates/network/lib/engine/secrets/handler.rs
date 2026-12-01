@@ -434,13 +434,24 @@ impl EligibleSecret {
 
     /// Substitute this secret's placeholder in the headers portion, scoped by
     /// the secret's `headers` / `basic_auth` / `query` flags.
-    fn substitute_in_headers(&self, headers: &str, hits: &mut Vec<SubstitutionHit>) -> String {
+    ///
+    /// `original` is the request's pre-substitution header text; field names are
+    /// read from it so a value an earlier secret wrote into a header or query
+    /// name cannot be reported as this secret's field.
+    fn substitute_in_headers(
+        &self,
+        headers: &str,
+        original: &str,
+        hits: &mut Vec<SubstitutionHit>,
+    ) -> String {
+        let mut original_lines = original.split("\r\n");
         let mut result = String::with_capacity(headers.len());
         for (i, line) in headers.split("\r\n").enumerate() {
             if i > 0 {
                 result.push_str("\r\n");
             }
-            match self.substitute_in_header_line(line, i == 0, hits) {
+            let original_line = original_lines.next().unwrap_or("");
+            match self.substitute_in_header_line(line, i == 0, original_line, hits) {
                 Some(s) => result.push_str(&s),
                 None => result.push_str(line),
             }
@@ -450,11 +461,12 @@ impl EligibleSecret {
 
     /// Substitute this secret's placeholder in a single header line. Returns
     /// `None` if the line is not in scope for any of the requested substitution
-    /// modes.
+    /// modes. `original_line` is the same line before any substitution.
     fn substitute_in_header_line(
         &self,
         line: &str,
         is_request_line: bool,
+        original_line: &str,
         hits: &mut Vec<SubstitutionHit>,
     ) -> Option<String> {
         if is_request_line {
@@ -462,10 +474,12 @@ impl EligibleSecret {
                 return None;
             }
             let replaced = substitute_query_in_request_line(line, &self.placeholder, &self.value)?;
-            let field = request_line_query(line)
-                .and_then(|query| query_placeholder_field(query, &self.placeholder))
-                .unwrap_or_else(|| "query".to_string());
-            hits.push(self.hit(RequestLocation::Query, field));
+            if observations_enabled() && self.value.as_str() != self.placeholder.as_str() {
+                let field = request_line_query(original_line)
+                    .and_then(|query| query_placeholder_field(query, &self.placeholder))
+                    .unwrap_or_else(|| "query".to_string());
+                hits.push(self.hit(RequestLocation::Query, field));
+            }
             return Some(replaced);
         }
 
@@ -476,14 +490,16 @@ impl EligibleSecret {
         if is_authorization_header(line)
             && let Some(replaced) = self.substitute_basic_auth_header(line)
         {
-            hits.push(self.hit(RequestLocation::BasicAuth, "authorization"));
+            if observations_enabled() && self.value.as_str() != self.placeholder.as_str() {
+                hits.push(self.hit(RequestLocation::BasicAuth, "authorization"));
+            }
             return Some(replaced);
         }
 
         let replaced = line.replace(&self.placeholder, &self.value);
-        if replaced != line {
-            let field =
-                String::from_utf8_lossy(header_field_name(line.as_bytes())).to_ascii_lowercase();
+        if observations_enabled() && replaced != line {
+            let field = String::from_utf8_lossy(header_field_name(original_line.as_bytes()))
+                .to_ascii_lowercase();
             hits.push(self.hit(RequestLocation::Header, field));
         }
         Some(replaced)
@@ -867,6 +883,15 @@ impl SecretsHandler {
             host: summary.and_then(|s| s.host.clone()),
             http2_stream_id,
         });
+    }
+
+    /// True when a body observation for `env_var` is already pending in the
+    /// current top-level `substitute()` call, so repeated placeholder
+    /// occurrences in a streamed body record at most once.
+    fn body_observation_pending(&self, env_var: &str) -> bool {
+        self.pending_observations.iter().any(|observation| {
+            observation.env_var == env_var && observation.location == RequestLocation::Body
+        })
     }
 
     /// Emit one `debug` record per pending substitution. Called only on the
@@ -1316,6 +1341,7 @@ impl SecretsHandler {
         let mut header_str = None;
         let mut body = None;
         let mut hits: Vec<SubstitutionHit> = Vec::new();
+        let original_headers = String::from_utf8_lossy(header_bytes);
 
         for secret in &self.eligible_for_substitution {
             // Skip secrets that require TLS identity on non-intercepted connections.
@@ -1327,7 +1353,7 @@ impl SecretsHandler {
             if secret.may_substitute_in_headers(header_bytes) {
                 let current = header_str
                     .get_or_insert_with(|| String::from_utf8_lossy(header_bytes).into_owned());
-                *current = secret.substitute_in_headers(current, &mut hits);
+                *current = secret.substitute_in_headers(current, &original_headers, &mut hits);
             }
 
             // Body substitution works on bytes so encoded payloads stay valid.
@@ -1339,7 +1365,11 @@ impl SecretsHandler {
                     secret.value.as_bytes(),
                 ) {
                     body = Some(replaced);
-                    hits.push(secret.hit(RequestLocation::Body, "body"));
+                    if observations_enabled()
+                        && secret.value.as_str() != secret.placeholder.as_str()
+                    {
+                        hits.push(secret.hit(RequestLocation::Body, "body"));
+                    }
                 }
             }
         }
@@ -1742,6 +1772,13 @@ impl SecretsHandler {
     ) {
         let mut hits: Vec<SubstitutionHit> = Vec::new();
 
+        // Snapshot the original `:path` before any secret rewrites it, so the
+        // query field name cannot carry a value an earlier secret substituted in.
+        let original_path = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(b":path"))
+            .map(|(_, value)| String::from_utf8_lossy(value).into_owned());
+
         for secret in &self.eligible_for_substitution {
             if secret.require_tls_identity && !self.tls_intercepted {
                 continue;
@@ -1758,11 +1795,16 @@ impl SecretsHandler {
                         substitute_query_in_target(path, &secret.placeholder, &secret.value)
                     && replaced.as_str() != path
                 {
-                    let field = path
-                        .split_once('?')
-                        .and_then(|(_, query)| query_placeholder_field(query, &secret.placeholder))
-                        .unwrap_or_else(|| "query".to_string());
-                    hits.push(secret.hit(RequestLocation::Query, field));
+                    if observations_enabled() {
+                        let field = original_path
+                            .as_deref()
+                            .and_then(|path| path.split_once('?'))
+                            .and_then(|(_, query)| {
+                                query_placeholder_field(query, &secret.placeholder)
+                            })
+                            .unwrap_or_else(|| "query".to_string());
+                        hits.push(secret.hit(RequestLocation::Query, field));
+                    }
                     *value = replaced.into_bytes();
                 }
 
@@ -1776,7 +1818,11 @@ impl SecretsHandler {
                     )
                     && replaced.as_str() != header_value
                 {
-                    hits.push(secret.hit(RequestLocation::BasicAuth, "authorization"));
+                    if observations_enabled()
+                        && secret.value.as_str() != secret.placeholder.as_str()
+                    {
+                        hits.push(secret.hit(RequestLocation::BasicAuth, "authorization"));
+                    }
                     *value = replaced.into_bytes();
                 }
 
@@ -1784,8 +1830,11 @@ impl SecretsHandler {
                     let original = String::from_utf8_lossy(value);
                     let replaced = original.replace(&secret.placeholder, &secret.value);
                     if replaced.as_str() != original.as_ref() {
-                        let field = String::from_utf8_lossy(name.as_slice()).to_ascii_lowercase();
-                        hits.push(secret.hit(RequestLocation::Header, field));
+                        if observations_enabled() {
+                            let field =
+                                String::from_utf8_lossy(name.as_slice()).to_ascii_lowercase();
+                            hits.push(secret.hit(RequestLocation::Header, field));
+                        }
                         *value = replaced.into_bytes();
                     }
                 }
@@ -1800,6 +1849,7 @@ impl SecretsHandler {
         header_bytes: &[u8],
         hits: &mut Vec<SubstitutionHit>,
     ) -> Option<String> {
+        let original_headers = String::from_utf8_lossy(header_bytes);
         let mut header_str: Option<String> = None;
         for secret in &self.eligible_for_substitution {
             if secret.require_tls_identity && !self.tls_intercepted {
@@ -1808,7 +1858,7 @@ impl SecretsHandler {
             if secret.may_substitute_in_headers(header_bytes) {
                 let current = header_str
                     .get_or_insert_with(|| String::from_utf8_lossy(header_bytes).into_owned());
-                *current = secret.substitute_in_headers(current, hits);
+                *current = secret.substitute_in_headers(current, &original_headers, hits);
             }
         }
 
@@ -1939,9 +1989,19 @@ impl SecretsHandler {
                 Some(secret) => {
                     chunk_payload.extend_from_slice(secret.value.as_bytes());
                     let placeholder_len = secret.placeholder.len();
-                    let hit = secret.hit(RequestLocation::Body, "body");
                     cursor += placeholder_len;
-                    self.record_observation(hit, RequestProtocol::Http1, summary.as_ref(), None);
+                    if observations_enabled()
+                        && secret.value.as_str() != secret.placeholder.as_str()
+                        && !self.body_observation_pending(&secret.env_var)
+                    {
+                        let hit = secret.hit(RequestLocation::Body, "body");
+                        self.record_observation(
+                            hit,
+                            RequestProtocol::Http1,
+                            summary.as_ref(),
+                            None,
+                        );
+                    }
                 }
                 None => {
                     chunk_payload.push(substitution_tail[cursor]);
@@ -2415,6 +2475,12 @@ impl Http2State {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// True when the success-observation target is enabled at `debug`. Skipping hit
+/// construction when it is off keeps the disabled path allocation-free.
+fn observations_enabled() -> bool {
+    tracing::enabled!(target: SUBSTITUTION_OBSERVE_TARGET, tracing::Level::DEBUG)
+}
 
 /// Returns true when `name` is an allowed header field name.
 ///
@@ -3838,6 +3904,33 @@ mod tests {
 
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
+
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    /// A subscriber that enables the `debug` observe target so tests can inspect
+    /// the internal buffer directly. No subscriber (or `NoSubscriber`) disables it.
+    struct EnableObservations;
+
+    impl Subscriber for EnableObservations {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, _: &Event<'_>) {}
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
 
     #[test]
     fn legacy_header_scopes_merge_for_http1_and_http2() {
@@ -7881,6 +7974,7 @@ mod tests {
 
     #[test]
     fn http2_substitution_records_field_and_stream() {
+        let _guard = tracing::subscriber::set_default(EnableObservations);
         let mut secret = make_secret("$KEY", "real-secret", "api.example.com");
         secret.substitution.query = true;
         let config = make_config(vec![secret]);
@@ -7923,6 +8017,7 @@ mod tests {
 
     #[test]
     fn http2_each_stream_reports_its_own_substitution() {
+        let _guard = tracing::subscriber::set_default(EnableObservations);
         let mut secret = make_secret("$KEY", "real-secret", "api.example.com");
         secret.substitution.query = true;
         let config = make_config(vec![secret]);
@@ -7949,6 +8044,7 @@ mod tests {
 
     #[test]
     fn http2_noop_substitution_records_nothing() {
+        let _guard = tracing::subscriber::set_default(EnableObservations);
         // value == placeholder: the replacement changes nothing, so neither
         // HTTP version records a substitution.
         let config = make_config(vec![make_secret("$KEY", "$KEY", "api.example.com")]);
@@ -7959,5 +8055,110 @@ mod tests {
         handler.substitute_http2_headers(&mut headers, &summary, 5);
 
         assert!(handler.pending_observations.is_empty());
+    }
+
+    #[test]
+    fn http2_query_field_name_never_contains_a_resolved_value() {
+        // Replacing `$A` in the `:path` query name lets the next secret read the
+        // value as a parameter name; the field must come from the original path.
+        let _guard = tracing::subscriber::set_default(EnableObservations);
+        let mut first = make_secret("$A", "first-value", "api.example.com");
+        first.substitution.query = true;
+        let mut second = make_secret("$B", "second-value", "api.example.com");
+        second.substitution.query = true;
+        let config = make_config(vec![first, second]);
+        let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+        let summary = RequestSummary {
+            method: Some("GET".into()),
+            path: Some("/?$A=$B".into()),
+            host: Some("api.example.com".into()),
+        };
+        let mut headers = vec![(b":path".to_vec(), b"/?$A=$B".to_vec())];
+        handler.substitute_http2_headers(&mut headers, &summary, 5);
+
+        assert!(!handler.pending_observations.is_empty());
+        for observation in &handler.pending_observations {
+            assert!(
+                !observation.field.contains("first-value")
+                    && !observation.field.contains("second-value"),
+                "field must not contain a resolved secret value: {}",
+                observation.field
+            );
+        }
+    }
+
+    #[test]
+    fn header_name_field_never_contains_a_resolved_value() {
+        // A placeholder in a header *name* is rewritten by the first secret; the
+        // second secret's field must be read from the original line's name.
+        let _guard = tracing::subscriber::set_default(EnableObservations);
+        let mut first = make_secret("$A", "first-value", "api.example.com");
+        first.env_var = "FIRST".into();
+        first.substitution.headers = true;
+        let mut second = make_secret("$B", "second-value", "api.example.com");
+        second.env_var = "SECOND".into();
+        second.substitution.headers = true;
+        let config = make_config(vec![first, second]);
+        let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+        let mut hits: Vec<SubstitutionHit> = Vec::new();
+        let substituted = handler.substitute_header_bytes(
+            b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-$A-Key: $B\r\n\r\n",
+            &mut hits,
+        );
+        assert!(substituted.is_some(), "the header block must change");
+        handler.record_hits(hits, RequestProtocol::Http1, None, None);
+
+        let second = handler
+            .pending_observations
+            .iter()
+            .find(|observation| observation.env_var == "SECOND")
+            .expect("the second secret's substitution is recorded");
+        assert_eq!(second.field, "x-$a-key");
+        assert!(!second.field.contains("first-value"));
+    }
+
+    #[test]
+    fn disabled_observe_target_does_not_buffer_observations() {
+        let _guard = tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::new());
+
+        let mut secret = make_secret("$KEY", "real-secret", "api.example.com");
+        secret.substitution.query = true;
+        let config = make_config(vec![secret]);
+        let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+        let summary = RequestSummary::default();
+        let mut headers = vec![
+            (b":path".to_vec(), b"/?key=$KEY".to_vec()),
+            (b"x-key".to_vec(), b"$KEY".to_vec()),
+        ];
+        handler.substitute_http2_headers(&mut headers, &summary, 5);
+
+        assert!(
+            handler.pending_observations.is_empty(),
+            "a disabled observe target must not buffer observations"
+        );
+    }
+
+    #[test]
+    fn body_observation_pending_dedups_repeated_placeholders() {
+        let config = make_config(vec![make_secret("$KEY", "real-secret", "api.example.com")]);
+        let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+        handler.pending_observations.push(SubstitutionObservation {
+            env_var: "API_KEY".into(),
+            placeholder: "$KEY".into(),
+            location: RequestLocation::Body,
+            field: "body".into(),
+            protocol: RequestProtocol::Http1,
+            method: None,
+            path: None,
+            host: None,
+            http2_stream_id: None,
+        });
+
+        assert!(handler.body_observation_pending("API_KEY"));
+        assert!(!handler.body_observation_pending("OTHER"));
     }
 }

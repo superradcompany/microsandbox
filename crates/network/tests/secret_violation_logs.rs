@@ -147,6 +147,24 @@ fn single_secret_config(build: impl FnOnce(SecretBuilder) -> SecretBuilder) -> S
     }
 }
 
+/// A secret whose value equals its placeholder: any substitution rewrites bytes
+/// to themselves, so no success record may be emitted.
+fn noop_secret_config(build: impl FnOnce(SecretBuilder) -> SecretBuilder) -> SecretsConfig {
+    let secret = build(
+        SecretBuilder::new()
+            .env("API_KEY")
+            .value("$KEY")
+            .placeholder("$KEY")
+            .allow("api.example.com"),
+    )
+    .build()
+    .unwrap();
+    SecretsConfig {
+        secrets: vec![secret],
+        ..Default::default()
+    }
+}
+
 async fn assert_proxy_violation_logs(logs: &CapturedLogs) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     for action in [
@@ -735,4 +753,145 @@ fn successful_substitution_logs_through_proxy() {
             assert_eq!(records[0].fields["location"], "header");
             assert_eq!(records[0].fields["field"], "authorization");
         });
+}
+
+#[test]
+fn query_field_name_never_contains_a_resolved_value() {
+    let logs = CapturedLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let config = SecretsConfig {
+        secrets: vec![
+            SecretBuilder::new()
+                .env("FIRST")
+                .value("first-value")
+                .placeholder("$A")
+                .allow("api.example.com")
+                .substitute_in_query(true)
+                .build()
+                .unwrap(),
+            SecretBuilder::new()
+                .env("SECOND")
+                .value("second-value")
+                .placeholder("$B")
+                .allow("api.example.com")
+                .substitute_in_query(true)
+                .build()
+                .unwrap(),
+        ],
+        ..Default::default()
+    };
+    let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+    // Replacing `$A` rewrites the query parameter name the next secret reads.
+    // The SECOND record's field must come from the original request, so it can
+    // never carry the value substituted for FIRST.
+    handler
+        .substitute(b"GET /?$A=$B HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+        .unwrap();
+
+    let records = substitution_records(&logs);
+    assert!(
+        !records.is_empty(),
+        "the substitutions must still be reported"
+    );
+    for record in &records {
+        let field = &record.fields["field"];
+        assert!(
+            !field.contains("first-value") && !field.contains("second-value"),
+            "field must not contain a resolved secret value: {field}"
+        );
+    }
+}
+
+#[test]
+fn http1_noop_query_records_nothing() {
+    let logs = CapturedLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let config = noop_secret_config(|builder| builder.substitute_in_query(true));
+    let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+    let result = handler
+        .substitute(b"GET /?a=$KEY HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+        .unwrap();
+
+    assert!(
+        std::str::from_utf8(result.as_ref())
+            .unwrap()
+            .contains("a=$KEY"),
+        "the query substitution must have run for this test to mean anything"
+    );
+    assert!(substitution_records(&logs).is_empty());
+}
+
+#[test]
+fn http1_noop_basic_auth_records_nothing() {
+    let logs = CapturedLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let config = noop_secret_config(|builder| builder);
+    let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+    // "user:$KEY" base64-encoded; replacement is identical.
+    handler
+        .substitute(
+            b"GET / HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Basic dXNlcjokS0VZ\r\n\r\n",
+        )
+        .unwrap();
+
+    assert!(substitution_records(&logs).is_empty());
+}
+
+#[test]
+fn http1_noop_fixed_body_records_nothing() {
+    let logs = CapturedLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let config = noop_secret_config(|builder| builder.substitute_in_body(true));
+    let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+    handler
+        .substitute(b"POST / HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 4\r\n\r\n$KEY")
+        .unwrap();
+
+    assert!(substitution_records(&logs).is_empty());
+}
+
+#[test]
+fn http1_noop_chunked_body_records_nothing() {
+    let logs = CapturedLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let config = noop_secret_config(|builder| builder.substitute_in_body(true));
+    let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+    handler
+        .substitute(
+            b"POST / HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n$KEY\r\n0\r\n\r\n",
+        )
+        .unwrap();
+
+    assert!(substitution_records(&logs).is_empty());
+}
+
+#[test]
+fn chunked_body_repeated_placeholder_records_once() {
+    let logs = CapturedLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let config = single_secret_config(|builder| builder.substitute_in_body(true));
+    let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+    // 0xc bytes: "$KEY$KEY$KEY" carries three occurrences in one chunk.
+    handler
+        .substitute(
+            b"POST / HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\nc\r\n$KEY$KEY$KEY\r\n0\r\n\r\n",
+        )
+        .unwrap();
+
+    let records = substitution_records(&logs);
+    let body_records: Vec<_> = records
+        .iter()
+        .filter(|record| record.fields["location"] == "body")
+        .collect();
+    assert_eq!(
+        body_records.len(),
+        1,
+        "repeated placeholder occurrences in one body record once"
+    );
 }
