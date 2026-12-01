@@ -615,6 +615,24 @@ jobs:
           # tests. The `Check msb` step above stays library and binary only.
           cargo +stable clippy --no-default-features --features net,ssh,keyring -p microsandbox-cli --target ${{ matrix.rust_target }} --all-targets -- -D warnings
 
+      - name: Test Windows private storage and namespace checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
+          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
+          cargo +stable test -p microsandbox-utils --lib --target ${{ matrix.rust_target }} private_file::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($filter in @(
+            'checkpoint::migration::namespace::tests',
+            'checkpoint::tls_identity::tests',
+            'checkpoint::tls_receipt::tests',
+            'checkpoint::launch_staging::tests'
+          )) {
+            cargo +stable test --no-default-features --features net,runner -p microsandbox-runtime --lib --target ${{ matrix.rust_target }} $filter
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Test bind rootfs backend
         shell: pwsh
         run: |
