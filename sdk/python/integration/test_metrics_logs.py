@@ -107,6 +107,7 @@ async def test_logs_snapshot_filters_and_stream_resume(sandbox_factory):
 async def test_metrics_stream_ends_when_sandbox_stops(sandbox_factory):
     sandbox = await sandbox_factory("py-sdk-metrics-stop")
     await sandbox.shell("true")
+    await wait_for_metrics(sandbox)
 
     stream = await sandbox.metrics_stream(0.1)
     first = await stream.__anext__()

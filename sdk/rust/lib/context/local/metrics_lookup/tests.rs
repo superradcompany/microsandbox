@@ -526,6 +526,44 @@ async fn metrics_stream_ends_when_a_newer_run_supersedes_it() {
 }
 
 #[tokio::test]
+async fn metrics_for_run_samples_the_pinned_run_not_the_active_one() {
+    let home = tempfile::tempdir().unwrap();
+    let mut local = LocalContext::builder().home(home.path()).build().unwrap();
+    let tag = Utc::now().timestamp_nanos_opt().unwrap() as u64;
+    Arc::get_mut(&mut local.inner)
+        .unwrap()
+        .metrics_registry_names = vec![format!("/msb-pin-{tag:x}")];
+    let registry =
+        MetricsRegistry::open_or_create(&local.inner.metrics_registry_names[0], 4).unwrap();
+    let (id, run) = catalog_run(&local, "stream-pinned").await;
+    let _writer = write(&registry, "stream-pinned", id, run, 7);
+    let mut config = SandboxConfig::default();
+    config.spec.name = "stream-pinned".into();
+    let names = local.inner.metrics_registry_names.clone();
+
+    // A newer run becomes active; only the pinned run has a live slot.
+    let pools = local.db().await.unwrap();
+    run::Entity::insert(run::ActiveModel {
+        sandbox_id: Set(id),
+        pid: Set(Some(std::process::id() as i32)),
+        status: Set(run::RunStatus::Running),
+        started_at: Set(Some(Utc::now().naive_utc() + chrono::Duration::seconds(1))),
+        ..Default::default()
+    })
+    .exec(pools.write())
+    .await
+    .unwrap();
+
+    // Sampling by run id returns the pinned run's sample, not the active run's.
+    let metrics = crate::sandbox::metrics::metrics_for_run(&local, id, run, &config)
+        .await
+        .unwrap();
+    assert_eq!(metrics.memory_bytes, 7);
+
+    cleanup(&names);
+}
+
+#[tokio::test]
 async fn metrics_stream_ends_when_the_name_is_removed() {
     use futures::StreamExt;
 

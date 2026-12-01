@@ -266,7 +266,7 @@ pub(crate) fn local_metrics_stream(
                 return None;
             }
             let effective = model_effective_config(&model).unwrap_or_else(|| config.clone());
-            let item = metrics_for_sandbox(pools.read(), local, model.id, &effective).await;
+            let item = metrics_for_run(local, model.id, active_run.id, &effective).await;
             Some((item, (ticker, backend, name, config, Some(active_run.id))))
         },
     ))
@@ -414,8 +414,23 @@ pub(super) async fn metrics_for_sandbox(
             ))
         })?;
 
+    metrics_for_run(local, sandbox_id, run.id, config).await
+}
+
+/// Sample metrics for one specific run.
+///
+/// Callers that already resolved the run they are observing — for example the
+/// run-pinned stream — use this instead of [`metrics_for_sandbox`] so a restart
+/// cannot slip a different run's sample into an older caller.
+#[cfg(feature = "local")]
+pub(crate) async fn metrics_for_run(
+    local: &LocalContext,
+    sandbox_id: i32,
+    run_id: i32,
+    config: &SandboxConfig,
+) -> MicrosandboxResult<SandboxMetrics> {
     let live = local
-        .verified_metrics(Some(run.id), true)
+        .verified_metrics(Some(run_id), true)
         .await?
         .into_iter()
         .next()
