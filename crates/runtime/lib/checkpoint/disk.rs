@@ -2772,19 +2772,21 @@ mod tests {
         }
         let linked = sandbox.join("link.ext4");
         symlink(&sibling, &linked).unwrap();
-        write(linked);
+        write(linked.clone());
         assert!(validate_jailed_root_scope(&runtime).is_err());
+        std::fs::remove_file(&linked).unwrap();
         let alias = sandbox.join("alias");
         symlink(directory.path(), &alias).unwrap();
         write(alias.join("sibling.ext4"));
         assert!(validate_jailed_root_scope(&runtime).is_err());
+        std::fs::remove_file(&alias).unwrap();
         let shared = sandbox.join("shared.ext4");
         std::fs::hard_link(&sibling, &shared).unwrap();
         write(shared);
         assert!(
             validate_jailed_root_scope(&runtime)
                 .unwrap_err()
-                .contains("shared inode")
+                .contains("external hardlink aliases")
         );
         assert_eq!(std::fs::read(sibling).unwrap(), b"sibling canary");
         assert_eq!(std::fs::read(own).unwrap(), b"own immutable test content");

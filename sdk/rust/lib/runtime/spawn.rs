@@ -3603,16 +3603,18 @@ mod tests {
             .env("MSB_TEST_LIFECYCLE_RUN_DIR", &run_dir)
             .env("MSB_TEST_LIFECYCLE_STARTUP_PIPE", &pipe.name)
             .kill_on_drop(true);
-        let mut child =
+        let mut child = crate::runtime::child::RuntimeChild::from(
             super::spawn_runtime_command(&mut command, super::SpawnMode::Attached, Some(guard))
-                .unwrap();
+                .unwrap(),
+        );
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             super::read_startup_line(&mut child, Some(pipe)),
         )
         .await;
         if reply.is_err() {
-            let _ = child.kill().await;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
         }
         let (reply, _startup_reader) = reply
             .expect("child waited on a lifecycle lock retained by its parent")

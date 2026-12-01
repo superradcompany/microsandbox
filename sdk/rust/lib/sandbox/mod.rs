@@ -497,9 +497,9 @@ impl Sandbox {
     /// re-resolving the original OCI reference. Uses the configured context.
     ///
     /// For an explicitly remote start via `Sandbox::remote()?.start(name)`, the provider returns
-    /// [`MicrosandboxError::CloudHttp`](crate::MicrosandboxError::CloudHttp) (409) while a
+    /// [`MicrosandboxError::CloudHttp`] (409) while a
     /// secret change to it is being saved, or while its result is not yet known after
-    /// [`MicrosandboxError::ModificationNotConfirmed`](crate::MicrosandboxError::ModificationNotConfirmed);
+    /// [`MicrosandboxError::ModificationNotConfirmed`];
     /// this usually clears within seconds. Start again after a short wait.
     pub async fn start(name: &str) -> MicrosandboxResult<Self> {
         let backend = crate::context::configured_context();
@@ -509,9 +509,9 @@ impl Sandbox {
     /// Start an existing sandbox in detached/background mode in the configured context.
     ///
     /// For an explicitly remote start via `Sandbox::remote()?.start_detached(name)`, the provider returns
-    /// [`MicrosandboxError::CloudHttp`](crate::MicrosandboxError::CloudHttp) (409) while a
+    /// [`MicrosandboxError::CloudHttp`] (409) while a
     /// secret change to it is being saved, or while its result is not yet known after
-    /// [`MicrosandboxError::ModificationNotConfirmed`](crate::MicrosandboxError::ModificationNotConfirmed);
+    /// [`MicrosandboxError::ModificationNotConfirmed`];
     /// this usually clears within seconds. Start again after a short wait.
     pub async fn start_detached(name: &str) -> MicrosandboxResult<Self> {
         let backend = crate::context::configured_context();

@@ -114,7 +114,7 @@ pub struct PlannedDescriptor {
 pub struct CapabilityMount {
     /// Source descriptor's logical slot.
     pub slot: u16,
-    /// A compiler-generated destination below /bundle or exactly /cap/<slot>.
+    /// A compiler-generated destination below `/bundle` or exactly `/cap/<slot>`.
     pub target: String,
     /// Kernel-enforced read-only mount, not merely a backend configuration promise.
     pub read_only: bool,
