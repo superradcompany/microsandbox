@@ -410,7 +410,11 @@ impl TcpProxy {
             }
         };
 
+        // A proxy sends nothing before the client's CONNECT, so a flow whose
+        // server has already spoken (a NATS server sends `INFO` before the
+        // client's `CONNECT {...}` line) never takes the CONNECT path.
         if let Some(tls_state) = tls_state.clone()
+            && !upstream_response_started
             && could_be_connect_request(&initial_buf)
         {
             // A policy-required peek can miss a client whose first bytes arrive
@@ -438,7 +442,14 @@ impl TcpProxy {
             .await;
         }
 
-        let mut late_connect_state = tls_state;
+        // Only a flow with nothing sent in either direction can still turn
+        // out to be a CONNECT: a non-empty `initial_buf` is replayed upstream
+        // next, and a server byte already rules out a proxy.
+        let mut late_connect_state = if upstream_response_started || !initial_buf.is_empty() {
+            None
+        } else {
+            tls_state
+        };
         let http_host = extract_http_host(&initial_buf);
         // HTTP/2 has no HTTP/1 Host to pin scoped secrets to. For flows already
         // admitted by address/default policy, preserve the invalid-host handler:
@@ -2365,16 +2376,104 @@ mod tests {
 
     #[tokio::test]
     async fn server_first_connection_skips_eager_connect_peek() {
+        assert_server_first_banner_is_immediate(
+            NetworkPolicy::default(),
+            Some(intercepting_tls_state()),
+        )
+        .await;
+    }
+
+    fn intercepting_tls_state() -> Arc<TlsState> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let tls_state = Arc::new(
+        Arc::new(
             TlsState::new(
                 microsandbox_types::TlsConfig::default(),
                 crate::secrets::handle::SecretsHandle::new(SecretsConfig::default()),
             )
             .unwrap(),
+        )
+    }
+
+    /// NATS shape: the server greets first, then the client's first line
+    /// starts with `CONNECT {`. A host-scoped secret makes the proxy gather
+    /// the first flight while it relays the greeting.
+    #[tokio::test]
+    async fn client_connect_line_after_server_greeting_is_relayed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"INFO {}\r\n").await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
+        let (to_tx, mut to_rx) = mpsc::channel::<Bytes>(8);
+        spawn_tcp_proxy(
+            &tokio::runtime::Handle::current(),
+            addr,
+            addr,
+            from_rx,
+            to_tx,
+            Arc::new(SharedState::new(4)),
+            Arc::new(NetworkPolicy::default()),
+            Arc::new(make_host_bound_secret("$KEY", "v", "api.example.com")),
+            Some(intercepting_tls_state()),
+            false,
+            Arc::new(ProxyConnectState::new()),
+            None,
         );
 
-        assert_server_first_banner_is_immediate(NetworkPolicy::default(), Some(tls_state)).await;
+        let greeting = tokio::time::timeout(Duration::from_secs(1), to_rx.recv())
+            .await
+            .expect("server greeting was not relayed")
+            .expect("proxy closed before relaying the server greeting");
+        assert_eq!(greeting, b"INFO {}\r\n"[..]);
+
+        let client_line = b"CONNECT {\"verbose\":false}\r\nPING\r\n";
+        from_tx.send(Bytes::from_static(client_line)).await.unwrap();
+        drop(from_tx);
+
+        let received = tokio::time::timeout(Duration::from_secs(7), server)
+            .await
+            .expect("proxy did not close the upstream connection")
+            .unwrap();
+        assert_eq!(received, client_line);
+    }
+
+    #[tokio::test]
+    async fn chunk_after_forwarded_first_flight_is_relayed() {
+        let (addr, sink) = spawn_sink().await;
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
+        let (to_tx, _to_rx) = mpsc::channel::<Bytes>(8);
+        let headers: &[u8] =
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n";
+        from_tx.send(Bytes::from_static(headers)).await.unwrap();
+        from_tx.send(Bytes::from_static(b"C")).await.unwrap();
+        drop(from_tx);
+
+        let result = TcpProxy::new(
+            None,
+            addr,
+            UpstreamTcpTarget::direct(addr),
+            from_rx,
+            to_tx,
+            Arc::new(SharedState::new(4)),
+            Arc::new(NetworkPolicy::default()),
+            Arc::new(make_host_bound_secret("$KEY", "v", "api.example.com")),
+            Some(intercepting_tls_state()),
+            false,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            tokio::sync::watch::channel(None).1,
+        )
+        .try_run()
+        .await;
+
+        assert_eq!(sink.await.unwrap(), [headers, b"C"].concat());
+        result.unwrap();
     }
 
     async fn relay_through_proxy(
