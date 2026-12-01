@@ -899,6 +899,19 @@ Resource observation admission requires both guest generation 11 and the host-ow
 Resize `Read` and `Current` return the latest retained operation evidence and coalesce a wake for the runtime observer. They do not query the guest synchronously on the shared ordinary-control queue. Completion still requires the existing generation-fenced host/guest observation; an accepted target, a status read or a wake cannot establish completion. Pending records report paused while execution is unavailable, while completed records retain their historical outcome. Old mutation requests, wire fields, history identities, observation capability checks and catalog formats are unchanged.
 
 
+## Snapshot restore network options
+
+The restore SDKs group destination policy and connection limits with an optional
+DNS rebind protection override. This reuses the existing local launch network
+configuration. Omission keeps the destination default, with protection enabled.
+Remote restores reject an explicit DNS override before sending an allocation
+request. The runtime wire format, snapshot descriptors and catalog are unchanged.
+
+The Node wrapper initializes the restore network builder when the native addon
+exports it. Older addons continue to support existing restore entry points and
+flat setters. Calling the scoped `network()` setter with an older addon throws
+an `UnsupportedError` before restore starts.
+
 ## Remote context compute selection
 
 The SDK exposes `ComputeType`; `CloudComputeType` remains a deprecated SDK

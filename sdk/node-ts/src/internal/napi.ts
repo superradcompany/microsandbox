@@ -44,7 +44,7 @@ export interface NativeBindings {
   readonly Sandbox: NapiSandboxStatic;
   readonly SandboxBuilder: NapiSandboxBuilderCtor;
   readonly RestoreBuilder: new (snapshot: string, referenceKind?: "auto" | "id" | "path") => NapiRestoreBuilder;
-  readonly RestoreNetworkBuilder: NapiBuilderCtor<NapiRestoreNetworkBuilder>;
+  readonly RestoreNetworkBuilder?: NapiBuilderCtor<NapiRestoreNetworkBuilder>;
   readonly Volume: NapiVolumeStatic;
   readonly VolumeBuilder: NapiVolumeBuilderCtor;
   readonly Service: NapiServiceStatic;

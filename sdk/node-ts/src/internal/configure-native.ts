@@ -106,8 +106,6 @@ hideMethod(napi.NetworkBuilder, "policyJson");
 hideMethod(napi.NetworkBuilder, "policyFromBuilder");
 hideMethod(napi.RestoreBuilder, "networkPolicyJson");
 hideMethod(napi.RestoreBuilder, "networkPolicyFromBuilder");
-hideMethod(napi.RestoreNetworkBuilder, "policyJson");
-hideMethod(napi.RestoreNetworkBuilder, "policyFromBuilder");
 hideMethod(napi.SandboxBuilder, "execWithBuilder");
 hideMethod(napi.SandboxBuilder, "execStreamWithBuilder");
 hideMethod(napi.SandboxBuilder, "attachWithBuilder");
@@ -230,17 +228,24 @@ hideMethod(napi.SandboxBuilder, "attachWithBuilder");
       return this;
     };
   }
-  const restoreNetworkProto = napi.RestoreNetworkBuilder.prototype;
-  if (!restoreNetworkProto.policy) {
-    restoreNetworkProto.policy = function (p: unknown) {
-      if (p instanceof napi.NetworkPolicyBuilder) {
-        this.policyFromBuilder(p);
-      } else {
-        if (p && typeof p === "object" && nativeOwner(p) && "build" in p && typeof p.build === "function") p = p.build();
-        this.policyJson(JSON.stringify(remapKeys(p)));
-      }
-      return this;
-    };
+  const restoreNetworkBuilder = napi.RestoreNetworkBuilder;
+  if (restoreNetworkBuilder) {
+    hideMethod(restoreNetworkBuilder, "policyJson");
+    hideMethod(restoreNetworkBuilder, "policyFromBuilder");
+    const restoreNetworkProto = restoreNetworkBuilder.prototype;
+    if (!restoreNetworkProto.policy) {
+      restoreNetworkProto.policy = function (p: unknown) {
+        if (p instanceof napi.NetworkPolicyBuilder) {
+          this.policyFromBuilder(p);
+        } else {
+          if (p && typeof p === "object" && nativeOwner(p) && "build" in p && typeof p.build === "function") {
+            p = p.build();
+          }
+          this.policyJson(JSON.stringify(remapKeys(p)));
+        }
+        return this;
+      };
+    }
   }
 }
 
