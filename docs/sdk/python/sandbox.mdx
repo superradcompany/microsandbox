@@ -847,7 +847,7 @@ async for snapshot in stream:
 
 </Accordion>
 
-Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports both `recv()` and `async for`.
+Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports both `recv()` and `async for`. The stream ends once the sandbox stops, after yielding any snapshots already produced; a restarted sandbox needs a new `metrics_stream` call.
 
 <p className="msb-label">Parameters</p>
 
@@ -1466,7 +1466,7 @@ Use with `async for`
 __anext__()
 ```
 
-Use with `async for`
+Use with `async for`. Raises `StopAsyncIteration` once the sandbox stops.
 
 <p className="msb-label">Returns</p>
 
