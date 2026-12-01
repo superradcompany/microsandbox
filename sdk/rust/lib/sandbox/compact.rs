@@ -199,12 +199,21 @@ impl DiskCompactionBuilder {
         }
 
         creation::require_complete(local.db().await?.read(), current.id, &self.name).await?;
+        let jailed_history =
+            crate::runtime::protected_state::verify_existing_jail_quiescence(local, &self.name)
+                .await?;
 
         let storage = CreationStorage::acquire(local, &self.name)?;
         let runtime_dir = storage.join("runtime");
         let current_config: SandboxConfig = serde_json::from_str(&current.config)?;
         crate::LocalContext::validate_completed_restore(&current_config)?;
-        crate::runtime::protected_state::prepare(local, &current_config, &storage).await?;
+        crate::runtime::protected_state::prepare_with_verified_jail_quiescence(
+            local,
+            &current_config,
+            &storage,
+            jailed_history,
+        )
+        .await?;
         // The configuration can change before ownership is acquired. Classify the root from
         // this fresh row, not a stale pre-lock view or a journal's incidental presence.
         let root_eligible = validate_root_selection(&current_config, &target)?;

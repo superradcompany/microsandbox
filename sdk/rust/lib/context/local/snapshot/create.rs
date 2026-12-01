@@ -1875,9 +1875,9 @@ async fn capture_disk_source(
             .ok_or_else(|| MicrosandboxError::SandboxNotFound(source.into()))?;
         let config =
             SandboxConfig::from_stored(&model.config, model.caller_config_overrides.as_deref())?;
-        let storage = crate::context::local::creation::CreationStorage::acquire(local, source)?;
-        crate::runtime::protected_state::prepare(local, &config, &storage).await?;
         let db = local.db().await?.write().clone();
+        let jailed_history =
+            crate::runtime::protected_state::verify_existing_jail_quiescence(local, source).await?;
         #[cfg(target_os = "linux")]
         let host_receipt = crate::runtime::protected_state::has_jail_history(local, source).await?;
         #[cfg(not(target_os = "linux"))]
@@ -1887,6 +1887,14 @@ async fn capture_disk_source(
                 "jailed stopped capture requires the supervisor".into(),
             ));
         }
+        let storage = crate::context::local::creation::CreationStorage::acquire(local, source)?;
+        crate::runtime::protected_state::prepare_with_verified_jail_quiescence(
+            local,
+            &config,
+            &storage,
+            jailed_history,
+        )
+        .await?;
         let sandbox_dir = sandbox_dir.to_path_buf();
         let root_disk = root_disk.clone();
         let mounts = mounts.to_vec();

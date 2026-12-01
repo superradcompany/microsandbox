@@ -530,10 +530,10 @@ impl SupervisorServer {
                     let eligible = server.idle_shutdown_eligible().await?;
                     if eligible {
                         let since = idle_since.get_or_insert_with(tokio::time::Instant::now);
-                        if since.elapsed() >= AUTOSTART_IDLE_TIMEOUT {
-                            if !server.begin_idle_shutdown().await? {
-                                idle_since = None;
-                            }
+                        if since.elapsed() >= AUTOSTART_IDLE_TIMEOUT
+                            && !server.begin_idle_shutdown().await?
+                        {
+                            idle_since = None;
                         }
                     } else {
                         idle_since = None;

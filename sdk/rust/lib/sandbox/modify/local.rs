@@ -967,8 +967,17 @@ async fn grow_root_disk_now(
         ));
     }
     creation::require_complete(local_backend.db().await?.read(), current.id, name).await?;
+    let jailed_history =
+        crate::runtime::protected_state::verify_existing_jail_quiescence(local_backend, name)
+            .await?;
     let sandbox_dir = CreationStorage::acquire(local_backend, name)?;
-    crate::runtime::protected_state::prepare(local_backend, config, &sandbox_dir).await?;
+    crate::runtime::protected_state::prepare_with_verified_jail_quiescence(
+        local_backend,
+        config,
+        &sandbox_dir,
+        jailed_history,
+    )
+    .await?;
     let config = config.clone();
     let runtime_dir = sandbox_dir.join("runtime");
     tokio::task::spawn_blocking(move || {
