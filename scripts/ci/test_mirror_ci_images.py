@@ -25,6 +25,7 @@ SOURCE_REPO = "https://github.com/superradcompany/microsandbox"
 def make_index(
     *,
     media_type: str = mirror.OCI_INDEX_MEDIA_TYPE,
+    child_media_type: str = mirror.OCI_MANIFEST_MEDIA_TYPE,
     amd64_digest: str = AMD64_DIGEST,
     arm64_digest: str = ARM64_DIGEST,
     arm64_variant: str | None = "v8",
@@ -36,12 +37,12 @@ def make_index(
         arm64_platform["variant"] = arm64_variant
     manifests = [
         {
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "mediaType": child_media_type,
             "digest": amd64_digest,
             "platform": {"os": "linux", "architecture": "amd64"},
         },
         {
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "mediaType": child_media_type,
             "digest": arm64_digest,
             "platform": arm64_platform,
         },
@@ -209,6 +210,39 @@ class SyncBehaviorTests(unittest.TestCase):
         )
         self.assertEqual(result.action, "dry-run")
         self.assertEqual(len(calls), 2)
+
+    def test_docker_schema2_manifest_list_omits_index_annotations(self):
+        curl_target = mirror.MirrorTarget(
+            name="curl",
+            tag="latest",
+            source_repo="quay.io/curl/curl",
+            target_repo="ghcr.io/superradcompany/ci/curl",
+            platforms=("linux/amd64", "linux/arm64"),
+        )
+        docker_list = make_index(
+            media_type=mirror.DOCKER_MANIFEST_LIST_MEDIA_TYPE,
+            child_media_type="application/vnd.docker.distribution.manifest.v2+json",
+            include_attestation=False,
+        )
+
+        def fake_runner(cmd):
+            if cmd[:4] == ["docker", "buildx", "imagetools", "inspect"]:
+                return completed(0, json.dumps(docker_list))
+            if cmd[:4] == ["docker", "buildx", "imagetools", "create"]:
+                self.assertIn("--dry-run", cmd)
+                self.assertNotIn("--annotation", cmd)
+                return completed(0, json.dumps(docker_list))
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        result = mirror.sync_target(
+            curl_target,
+            source_repo_url=SOURCE_REPO,
+            dry_run=True,
+            force=False,
+            runner=fake_runner,
+            sleeper=lambda _: None,
+        )
+        self.assertEqual(result.action, "dry-run")
 
     def test_publish_skips_when_destination_matches_upstream(self):
         calls = []

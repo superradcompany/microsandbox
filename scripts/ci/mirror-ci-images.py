@@ -18,6 +18,8 @@ from typing import Any, Callable
 DEFAULT_MANIFEST = Path(__file__).with_name("ci-image-mirrors.json")
 DEFAULT_SOURCE_REPO = "https://github.com/superradcompany/microsandbox"
 OCI_INDEX_MEDIA_TYPE = "application/vnd.oci.image.index.v1+json"
+OCI_MANIFEST_MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json"
+DOCKER_MANIFEST_LIST_MEDIA_TYPE = "application/vnd.docker.distribution.manifest.list.v2+json"
 SOURCE_ANNOTATION_KEY = "org.opencontainers.image.source"
 DESCRIPTION_ANNOTATION_KEY = "org.opencontainers.image.description"
 
@@ -196,19 +198,22 @@ def _platform_matches(
     return False, 0
 
 
-def extract_platform_digests(
+def extract_platform_manifests(
     index_doc: dict[str, Any],
     platforms: tuple[str, ...],
     ref: str,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], bool]:
+    """Return ({platform: digest}, supports_index_annotations)."""
     manifests = index_doc.get("manifests")
     if not isinstance(manifests, list) or not manifests:
         raise RuntimeError(f"{ref} did not resolve to a multi-platform manifest index")
 
     digests: dict[str, str] = {}
+    media_types: dict[str, str] = {}
     for spec in platforms:
         want_os, want_arch, want_variant = parse_platform(spec)
         best_digest: str | None = None
+        best_media_type: str = ""
         best_priority = -1
         for desc in manifests:
             if not isinstance(desc, dict) or is_attestation_descriptor(desc):
@@ -225,11 +230,26 @@ def extract_platform_digests(
             if priority > best_priority:
                 best_priority = priority
                 best_digest = digest
+                best_media_type = str(desc.get("mediaType", ""))
 
         if best_digest is None:
             raise RuntimeError(f"{ref} is missing required platform {spec}")
         digests[spec] = best_digest
+        media_types[spec] = best_media_type
 
+    # docker buildx imagetools create only supports --annotation when the source
+    # platform manifests use OCI media types (Docker Schema 2 manifest lists do
+    # not allow index annotations without rewriting the child manifests).
+    supports_annotations = all(mt == OCI_MANIFEST_MEDIA_TYPE for mt in media_types.values())
+    return digests, supports_annotations
+
+
+def extract_platform_digests(
+    index_doc: dict[str, Any],
+    platforms: tuple[str, ...],
+    ref: str,
+) -> dict[str, str]:
+    digests, _ = extract_platform_manifests(index_doc, platforms, ref)
     return digests
 
 
@@ -291,6 +311,7 @@ def build_imagetools_create_cmd(
     source_repo_url: str,
     *,
     dry_run: bool,
+    include_annotations: bool = True,
 ) -> list[str]:
     description = f"Mirror of {target.source_ref} for Microsandbox CI"
     cmd = [
@@ -300,11 +321,16 @@ def build_imagetools_create_cmd(
         "create",
         "--tag",
         target.target_ref,
-        "--annotation",
-        f"index:{SOURCE_ANNOTATION_KEY}={source_repo_url}",
-        "--annotation",
-        f"index:{DESCRIPTION_ANNOTATION_KEY}={description}",
     ]
+    if include_annotations:
+        cmd.extend(
+            [
+                "--annotation",
+                f"index:{SOURCE_ANNOTATION_KEY}={source_repo_url}",
+                "--annotation",
+                f"index:{DESCRIPTION_ANNOTATION_KEY}={description}",
+            ]
+        )
     if dry_run:
         cmd.append("--dry-run")
     for spec in target.platforms:
@@ -317,11 +343,18 @@ def verify_index_document(
     target: MirrorTarget,
     expected_digests: dict[str, str],
     source_repo_url: str,
+    *,
+    expect_annotations: bool = True,
 ) -> None:
     media_type = index_doc.get("mediaType")
-    if media_type != OCI_INDEX_MEDIA_TYPE:
+    allowed_media_types = (
+        (OCI_INDEX_MEDIA_TYPE,)
+        if expect_annotations
+        else (OCI_INDEX_MEDIA_TYPE, DOCKER_MANIFEST_LIST_MEDIA_TYPE)
+    )
+    if media_type not in allowed_media_types:
         raise RuntimeError(
-            f"{target.target_ref} has mediaType {media_type!r}, expected {OCI_INDEX_MEDIA_TYPE!r}"
+            f"{target.target_ref} has mediaType {media_type!r}, expected one of {allowed_media_types!r}"
         )
 
     actual_digests = extract_platform_digests(index_doc, target.platforms, target.target_ref)
@@ -330,13 +363,14 @@ def verify_index_document(
             f"{target.target_ref} digests {actual_digests} do not match upstream {expected_digests}"
         )
 
-    annotations = index_doc.get("annotations") or {}
-    actual_source = annotations.get(SOURCE_ANNOTATION_KEY)
-    if actual_source != source_repo_url:
-        raise RuntimeError(
-            f"{target.target_ref} missing {SOURCE_ANNOTATION_KEY}={source_repo_url!r} "
-            f"(got {actual_source!r})"
-        )
+    if expect_annotations:
+        annotations = index_doc.get("annotations") or {}
+        actual_source = annotations.get(SOURCE_ANNOTATION_KEY)
+        if actual_source != source_repo_url:
+            raise RuntimeError(
+                f"{target.target_ref} missing {SOURCE_ANNOTATION_KEY}={source_repo_url!r} "
+                f"(got {actual_source!r})"
+            )
 
 
 def destination_is_current(
@@ -345,13 +379,20 @@ def destination_is_current(
     source_repo_url: str,
     runner: CommandRunner,
     *,
+    expect_annotations: bool = True,
     sleeper: Callable[[float], None] = time.sleep,
 ) -> bool:
     doc = inspect_raw_manifest(target.target_ref, runner, allow_missing=True, sleeper=sleeper)
     if doc is None:
         return False
     try:
-        verify_index_document(doc, target, expected_digests, source_repo_url)
+        verify_index_document(
+            doc,
+            target,
+            expected_digests,
+            source_repo_url,
+            expect_annotations=expect_annotations,
+        )
     except RuntimeError:
         return False
     return True
@@ -368,29 +409,50 @@ def sync_target(
 ) -> MirrorResult:
     upstream_doc = inspect_raw_manifest(target.source_ref, runner, sleeper=sleeper)
     assert upstream_doc is not None
-    upstream_digests = extract_platform_digests(upstream_doc, target.platforms, target.source_ref)
+    upstream_digests, supports_annotations = extract_platform_manifests(
+        upstream_doc, target.platforms, target.source_ref
+    )
 
     if dry_run:
         cmd = build_imagetools_create_cmd(
-            target, upstream_digests, source_repo_url, dry_run=True
+            target,
+            upstream_digests,
+            source_repo_url,
+            dry_run=True,
+            include_annotations=supports_annotations,
         )
         proc = run_with_retry(cmd, runner, sleeper=sleeper)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()
             raise RuntimeError(f"dry-run failed for {target.target_ref}: {err}")
         dry_doc = json.loads(proc.stdout)
-        verify_index_document(dry_doc, target, upstream_digests, source_repo_url)
+        verify_index_document(
+            dry_doc,
+            target,
+            upstream_digests,
+            source_repo_url,
+            expect_annotations=supports_annotations,
+        )
         print(f"DRY-RUN  {target.source_ref} -> {target.target_ref}", flush=True)
         return MirrorResult(target=target, action="dry-run", digests=upstream_digests)
 
     if not force and destination_is_current(
-        target, upstream_digests, source_repo_url, runner, sleeper=sleeper
+        target,
+        upstream_digests,
+        source_repo_url,
+        runner,
+        expect_annotations=supports_annotations,
+        sleeper=sleeper,
     ):
         print(f"CURRENT  {target.target_ref} (unchanged)", flush=True)
         return MirrorResult(target=target, action="up-to-date", digests=upstream_digests)
 
     cmd = build_imagetools_create_cmd(
-        target, upstream_digests, source_repo_url, dry_run=False
+        target,
+        upstream_digests,
+        source_repo_url,
+        dry_run=False,
+        include_annotations=supports_annotations,
     )
     proc = run_with_retry(cmd, runner, sleeper=sleeper)
     if proc.returncode != 0:
@@ -399,7 +461,13 @@ def sync_target(
 
     published_doc = inspect_raw_manifest(target.target_ref, runner, sleeper=sleeper)
     assert published_doc is not None
-    verify_index_document(published_doc, target, upstream_digests, source_repo_url)
+    verify_index_document(
+        published_doc,
+        target,
+        upstream_digests,
+        source_repo_url,
+        expect_annotations=supports_annotations,
+    )
     print(f"PUBLISH  {target.source_ref} -> {target.target_ref}", flush=True)
     return MirrorResult(target=target, action="published", digests=upstream_digests)
 
