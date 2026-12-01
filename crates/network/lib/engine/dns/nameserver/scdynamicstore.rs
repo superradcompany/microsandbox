@@ -38,8 +38,6 @@ use system_configuration::sys::schema_definitions::kSCPropNetDNSServerAddresses;
 /// absent (rare on a running system, but possible in degenerate
 /// network-off states).
 pub fn read_dns_servers() -> io::Result<Vec<SocketAddr>> {
-    const DNS_PORT: u16 = 53;
-
     let store = SCDynamicStoreBuilder::new("microsandbox-network")
         .build()
         .ok_or_else(|| Error::other("SCDynamicStoreBuilder::build failed"))?;
@@ -75,8 +73,16 @@ pub fn read_dns_servers() -> io::Result<Vec<SocketAddr>> {
         };
 
         let s = cfstr.to_string();
-        match s.parse::<IpAddr>() {
-            Ok(ip) => out.push(SocketAddr::new(ip, DNS_PORT)),
+        // On an IPv6-only network the dynamic store hands back scoped link-local
+        // entries such as `fe80::1%en0`. `IpAddr`'s parser rejects the RFC 4007
+        // zone, so strip it first and carry it through as an interface scope.
+        let (address, zone) = super::split_zone(&s);
+        match address.parse::<IpAddr>() {
+            Ok(ip) => {
+                if let Some(address) = super::nameserver_addr(ip, zone) {
+                    out.push(address);
+                }
+            }
             Err(_) => {
                 tracing::warn!(
                     address = %s,
