@@ -612,10 +612,7 @@ impl Reader {
         since: Option<DateTime<Utc>>,
     ) -> MicrosandboxResult<ParsedChunk> {
         while let Some(src) = self.backfill.front_mut() {
-            let chunk = self
-                .parser
-                .parse_from(src, &self.primary_path, since)
-                .await?;
+            let chunk = self.parser.parse_from(src, since).await?;
             if chunk.position.is_some() || !chunk.entries.is_empty() {
                 return Ok(chunk);
             }
@@ -636,10 +633,7 @@ impl Reader {
         }
 
         let live = self.live.as_mut().unwrap();
-        let chunk = self
-            .parser
-            .parse_from(live, &self.primary_path, since)
-            .await?;
+        let chunk = self.parser.parse_from(live, since).await?;
         if chunk.position.is_some() || !chunk.entries.is_empty() {
             return Ok(chunk);
         }

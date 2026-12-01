@@ -117,12 +117,15 @@ impl FileHandle {
         Ok(Self::generation_of_meta(&meta))
     }
 
-    /// File modification time of a path, falling back to `Utc::now`
-    /// when the path can't be stat'd. Used by the text parser as
-    /// the timestamp for lines that don't carry a parseable
-    /// leading RFC 3339.
-    pub(super) async fn mtime_of_path(path: &Path) -> DateTime<Utc> {
-        tokio::fs::metadata(path)
+    /// Modification time of this open file, falling back to
+    /// `Utc::now` when it can't be stat'd. Used by the text parser
+    /// as the timestamp for lines that don't carry a parseable
+    /// leading RFC 3339. Read from the handle rather than a path so
+    /// a rotated file is dated by its own mtime, not the live
+    /// file's.
+    async fn mtime(&self) -> DateTime<Utc> {
+        self.file
+            .metadata()
             .await
             .ok()
             .and_then(|m| m.modified().ok())
@@ -188,7 +191,6 @@ impl ParserKind {
     pub(super) async fn parse_from(
         &self,
         src: &mut FileHandle,
-        primary_path: &Path,
         since: Option<DateTime<Utc>>,
     ) -> MicrosandboxResult<ParsedChunk> {
         let mut buf = vec![0u8; MAX_READ_BYTES];
@@ -218,7 +220,7 @@ impl ParserKind {
                 &mut entries,
             ),
             Self::Text => {
-                let mtime = FileHandle::mtime_of_path(primary_path).await;
+                let mtime = src.mtime().await;
                 Self::parse_text(
                     &buf[..read],
                     src.offset,

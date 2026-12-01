@@ -279,6 +279,46 @@ async fn log_stream_resume_from_cursor_follows_runtime_log_rotation() {
     assert_eq!(system_texts(&entries), ["INFO b\n", "INFO c\n"]);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn log_stream_dates_untimestamped_rotated_runtime_lines_by_their_own_file() {
+    let name = "log-stream-rotated-runtime-mtime";
+    let log_dir = make_log_dir(name);
+    let rotated = log_dir.join("runtime.log.1");
+    write_lines(
+        &rotated,
+        &["thread panicked without a timestamp".to_string()],
+    );
+    let rotated_mtime = ts("2026-01-01T00:00:00Z");
+    std::fs::File::options()
+        .write(true)
+        .open(&rotated)
+        .expect("open rotated file")
+        .set_modified(rotated_mtime.into())
+        .expect("set rotated mtime");
+    write_lines(
+        &log_dir.join("runtime.log"),
+        &["2026-05-01T09:00:00.000Z INFO active".to_string()],
+    );
+
+    let stream = logs::log_stream(
+        name,
+        &LogStreamOptions {
+            sources: vec![LogSource::System],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open stream");
+    let entries: Vec<_> = stream.try_collect().await.expect("drain stream");
+
+    let untimestamped = entries
+        .iter()
+        .find(|e| e.data.as_ref() == b"thread panicked without a timestamp\n")
+        .expect("rotated line is read");
+    assert_eq!(untimestamped.timestamp, rotated_mtime);
+}
+
 #[tokio::test]
 async fn log_stream_resume_from_cursor_continues_after_seen_entries() {
     let name = "log-stream-resume";
