@@ -135,10 +135,9 @@ impl DbWriteConnection {
     /// Single-statement writes don't need this — auto-commit `.exec(db)`
     /// already retries via the `ConnectionTrait` impl below.
     ///
-    /// The transaction takes the write lock when it begins, where
-    /// `busy_timeout` covers the wait. It does not cover upgrading after a
-    /// read: SQLite then refuses the write at once while another connection
-    /// is writing, or after one has committed.
+    /// The transaction is deferred, so it only takes the write lock if it
+    /// issues a write. Use [`Self::transaction_immediate`] for short catalog
+    /// operations that read first and need to write under contention.
     ///
     /// `f` is invoked once per attempt with a freshly opened transaction.
     /// Return `Ok((txn, value))` to commit, or any `Err` to roll back (the
@@ -156,14 +155,44 @@ impl DbWriteConnection {
         T: Send,
         E: From<DbErr> + IsSqliteBusy,
     {
+        self.transaction_with_options(TransactionOptions::default(), f)
+            .await
+    }
+
+    /// Run an atomic write transaction that takes SQLite's write lock before
+    /// invoking `f`. SQLite honors `busy_timeout` when acquiring the lock at
+    /// `BEGIN IMMEDIATE`, while upgrading a stale read transaction fails
+    /// immediately. Keep filesystem and other external work outside this
+    /// transaction because it blocks all other catalog writers.
+    ///
+    /// The closure and retry contract is the same as [`Self::transaction`].
+    pub async fn transaction_immediate<F, Fut, T, E>(&self, f: F) -> Result<T, E>
+    where
+        F: Fn(DatabaseTransaction) -> Fut,
+        Fut: Future<Output = Result<(DatabaseTransaction, T), E>> + Send,
+        T: Send,
+        E: From<DbErr> + IsSqliteBusy,
+    {
+        let options = TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        };
+        self.transaction_with_options(options, f).await
+    }
+
+    async fn transaction_with_options<F, Fut, T, E>(
+        &self,
+        options: TransactionOptions,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: Fn(DatabaseTransaction) -> Fut,
+        Fut: Future<Output = Result<(DatabaseTransaction, T), E>> + Send,
+        T: Send,
+        E: From<DbErr> + IsSqliteBusy,
+    {
         retry::retry_on_busy(|| async {
-            let txn = self
-                .0
-                .begin_with_options(TransactionOptions {
-                    sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-                    ..Default::default()
-                })
-                .await?;
+            let txn = self.0.begin_with_options(options).await?;
             let (txn, value) = f(txn).await?;
             txn.commit().await?;
             Ok(value)
@@ -389,6 +418,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_transaction_that_only_reads_allows_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let deferred = DbWriteConnection::open(&path, TIMEOUT, TIMEOUT)
+            .await
+            .unwrap();
+        deferred
+            .execute_unprepared("CREATE TABLE contended (value INTEGER)")
+            .await
+            .unwrap();
+        let other = DbWriteConnection::open(&path, TIMEOUT, Duration::from_millis(1))
+            .await
+            .unwrap();
+
+        deferred
+            .transaction(|txn| {
+                let other = other.clone();
+                async move {
+                    txn.query_all_raw(Statement::from_string(
+                        DbBackend::Sqlite,
+                        "SELECT value FROM contended",
+                    ))
+                    .await?;
+
+                    // Simulate a snapshot lookup that keeps a read transaction open
+                    // while another connection needs to write to the catalog.
+                    other
+                        .inner()
+                        .execute_unprepared("INSERT INTO contended VALUES (1)")
+                        .await
+                        .expect("a read-only transaction should leave the write lock free");
+
+                    Ok::<_, DbErr>((txn, ()))
+                }
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn transaction_that_reads_first_can_still_write() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("catalog.db");
@@ -407,7 +476,7 @@ mod tests {
 
         let attempts = AtomicUsize::new(0);
         writer
-            .transaction(|txn| {
+            .transaction_immediate(|txn| {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 let other = other.clone();
 
@@ -468,7 +537,7 @@ mod tests {
 
             async move {
                 waiter
-                    .transaction(|txn| {
+                    .transaction_immediate(|txn| {
                         attempts.fetch_add(1, Ordering::SeqCst);
 
                         async move {
