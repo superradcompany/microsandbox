@@ -161,10 +161,32 @@ impl SandboxBinding {
     }
 
     #[cfg(feature = "local")]
-    pub(crate) async fn replace_config(&self, config: SandboxConfig) {
+    pub(crate) async fn refresh_local_config<F, Fut>(&self, load: F)
+    where
+        F: FnOnce(Option<i32>) -> Fut,
+        Fut: std::future::Future<Output = Option<SandboxConfig>>,
+    {
         let _preparing = self.preparation.lock().await;
+        let session_run_id = {
+            let current = self.current.read().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = current.as_ref() else {
+                return;
+            };
+            match &session.inner {
+                SandboxInner::Local(local) => local.run_id,
+                SandboxInner::Cloud(_) => return,
+            }
+        };
+        let Some(config) = load(session_run_id).await else {
+            return;
+        };
         let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(session) = current.as_ref() {
+        if let Some(session) = current.as_ref()
+            && matches!(
+                &session.inner,
+                SandboxInner::Local(local) if local.run_id == session_run_id
+            )
+        {
             *current = Some(Arc::new(RuntimeSession {
                 inner: session.inner.clone(),
                 config,

@@ -33,7 +33,7 @@ use super::{
     SandboxModificationPlan, SandboxModificationResult, SecretChangeKind, SecretModificationPatch,
     SecretSource,
 };
-use crate::sandbox::{SandboxConfig, SandboxStatus};
+use crate::sandbox::{SandboxConfig, SandboxRecord, SandboxStatus};
 
 #[path = "modify_ports.rs"]
 mod ports;
@@ -830,19 +830,14 @@ pub(super) async fn apply(
             }
         }
     }
-    // Hand the sandbox object the config a fresh connect loads: the running
-    // config while the VM keeps running, else the saved one the next boot uses.
-    // A different sandbox that reused the name must not overwrite this one's config.
     if let Some(refresh) = builder.refresh
         && handle.identity() == refresh.identity
     {
-        let keeps_running = !restart_required && !stopped_status(status);
         refresh
             .binding
-            .replace_config(SandboxConfig::running_or_saved(
-                active.filter(|_| keeps_running),
-                config,
-            ))
+            .refresh_local_config(|session_run_id| {
+                reload_session_config(&builder.backend, &handle, session_run_id)
+            })
             .await;
     }
     if restart_required {
@@ -853,6 +848,30 @@ pub(super) async fn apply(
         plan,
         resize_operations,
     })
+}
+
+async fn reload_session_config(
+    backend: &Arc<dyn Context>,
+    handle: &SandboxRecord,
+    session_run_id: Option<i32>,
+) -> Option<SandboxConfig> {
+    let local = backend.as_local()?;
+    let db_id = handle.local_state()?.db_id;
+    let refreshed = handle.refresh().await.ok()?;
+    let latest_run_id = crate::LocalContext::load_latest_run(local.db().await.ok()?.read(), db_id)
+        .await
+        .ok()?
+        .map(|run| run.id);
+    if latest_run_id != session_run_id {
+        return None;
+    }
+    let active = refreshed
+        .active_config()
+        .ok()
+        .flatten()
+        .filter(|_| !stopped_status(refreshed.status_snapshot()));
+    let saved = refreshed.config().ok()?;
+    Some(SandboxConfig::running_or_saved(active, saved))
 }
 
 /// Classify requested changes as live, deferred, or conflicting without applying them.
@@ -5230,6 +5249,186 @@ mod tests {
                 .spec
                 .env
                 .contains(&EnvVar::new("MODE", "dev"))
+        );
+    }
+
+    #[tokio::test]
+    async fn next_start_modify_does_not_overwrite_newer_run_published_during_preparation() {
+        let temp = tempdir().unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let backend: Arc<dyn Context> = backend;
+        let old_config = exec_default_config();
+        let old_json = serde_json::to_string(&old_config).unwrap();
+        let pools = local.db().await.unwrap();
+        let model = sandbox_entity::ActiveModel {
+            name: Set(old_config.spec.name.clone()),
+            config: Set(old_json.clone()),
+            active_config: Set(Some(old_json)),
+            status: Set(SandboxStatus::Running),
+            ephemeral: Set(false),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+        let _old_run_id = seed_running_run(&local, model.id).await;
+
+        let sandbox = crate::sandbox::Sandbox::from_record(
+            backend
+                .sandbox_ops()
+                .get(backend.clone(), &old_config.spec.name)
+                .await
+                .unwrap(),
+        );
+        let preparing = sandbox.binding.preparation.lock().await;
+        let apply = tokio::spawn({
+            let sandbox = sandbox.clone();
+            async move {
+                sandbox
+                    .modify()
+                    .env("MODE", "new")
+                    .next_start()
+                    .apply()
+                    .await
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let row = sandbox_entity::Entity::find_by_id(model.id)
+                .one(pools.read())
+                .await
+                .unwrap()
+                .unwrap();
+            if row.config.contains("\"new\"") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "next_start modify did not persist desired config in time"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::task::yield_now().await;
+        assert!(!apply.is_finished());
+
+        let mut new_config = old_config.clone();
+        new_config.spec.env = vec![EnvVar::new("MODE", "new"), EnvVar::new("KEEP", "1")];
+        let new_json = serde_json::to_string(&new_config).unwrap();
+        sandbox_entity::Entity::update_many()
+            .col_expr(
+                sandbox_entity::Column::ActiveConfig,
+                Expr::value(Some(new_json)),
+            )
+            .filter(sandbox_entity::Column::Id.eq(model.id))
+            .exec(pools.write())
+            .await
+            .unwrap();
+        let new_run_id = seed_running_run(&local, model.id).await;
+
+        let (client, _relay) = idle_agent_client().await;
+        sandbox
+            .binding
+            .publish(Arc::new(crate::sandbox::state::RuntimeSession::new(
+                crate::context::SandboxInner::Local(Arc::new(crate::context::SandboxLocalState {
+                    db_id: model.id,
+                    run_id: Some(new_run_id),
+                    handle: None,
+                    cleanup: None,
+                    owned_run_id: None,
+                    client: Arc::new(client),
+                })),
+                new_config,
+            )));
+        drop(preparing);
+
+        apply.await.unwrap().unwrap();
+
+        let runtime_config = &sandbox.prepared_runtime().unwrap().config;
+        assert!(
+            runtime_config
+                .spec
+                .env
+                .contains(&EnvVar::new("MODE", "new"))
+        );
+        assert!(
+            !runtime_config
+                .spec
+                .env
+                .contains(&EnvVar::new("MODE", "dev"))
+        );
+    }
+
+    #[tokio::test]
+    async fn modify_does_not_overwrite_stale_run_with_newer_run_config() {
+        let temp = tempdir().unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let backend: Arc<dyn Context> = backend;
+        let old_config = exec_default_config();
+        let (sandbox, _relay, sandbox_id) =
+            running_sandbox_object(&backend, old_config.clone()).await;
+
+        let preparing = sandbox.binding.preparation.lock().await;
+        let apply = tokio::spawn({
+            let sandbox = sandbox.clone();
+            async move {
+                sandbox
+                    .modify()
+                    .env("MODE", "new")
+                    .next_start()
+                    .apply()
+                    .await
+            }
+        });
+
+        let pools = local.db().await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let row = sandbox_entity::Entity::find_by_id(sandbox_id)
+                .one(pools.read())
+                .await
+                .unwrap()
+                .unwrap();
+            if row.config.contains("\"new\"") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "next_start modify did not persist desired config in time"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::task::yield_now().await;
+        assert!(!apply.is_finished());
+
+        let mut new_config = old_config.clone();
+        new_config.spec.env = vec![EnvVar::new("MODE", "new"), EnvVar::new("KEEP", "1")];
+        sandbox_entity::Entity::update_many()
+            .col_expr(
+                sandbox_entity::Column::ActiveConfig,
+                Expr::value(Some(serde_json::to_string(&new_config).unwrap())),
+            )
+            .filter(sandbox_entity::Column::Id.eq(sandbox_id))
+            .exec(pools.write())
+            .await
+            .unwrap();
+        let _new_run_id = seed_running_run(&local, sandbox_id).await;
+        drop(preparing);
+
+        apply.await.unwrap().unwrap();
+
+        let runtime_config = &sandbox.prepared_runtime().unwrap().config;
+        assert!(
+            runtime_config
+                .spec
+                .env
+                .contains(&EnvVar::new("MODE", "dev"))
+        );
+        assert!(
+            !runtime_config
+                .spec
+                .env
+                .contains(&EnvVar::new("MODE", "new"))
         );
     }
 
