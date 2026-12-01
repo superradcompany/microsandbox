@@ -73,8 +73,6 @@ fn stage_agentd(workspace_root: &Path, out_dir: &Path) {
     if local.is_file() {
         // Source and output watches belong only to the workspace-local path. Watching a missing
         // build/agentd makes Cargo rerun this script forever for ordinary release-download builds.
-        println!("cargo:rerun-if-changed=../agentd");
-        println!("cargo:rerun-if-changed=../protocol");
         println!("cargo:rerun-if-changed={}", local.display());
         // Unconditional: a stale guest agent changes guest-side behaviour with
         // nothing else failing, and the released-artifact fallback must not be
@@ -185,22 +183,31 @@ fn copy_agentd(source: &Path, destination: &Path) {
 
 #[cfg(feature = "embed-binaries")]
 fn reject_stale_agentd(workspace_root: &Path, binary: &Path) {
-    let binary_time = std::fs::metadata(binary).and_then(|metadata| metadata.modified());
-    let Ok(binary_time) = binary_time else {
-        return;
-    };
-    let stale = [
-        workspace_root.join("crates/agentd"),
-        workspace_root.join("crates/protocol"),
-    ]
-    .iter()
-    .filter_map(|root| newest_tree_mtime(root))
-    .any(|source_time| source_time > binary_time);
-    if stale {
-        panic!(
-            "build/{AGENTD_BINARY} is older than crates/agentd or crates/protocol source. \
-             Run `just build-agentd` to rebuild the guest agent binary."
-        );
+    let binary_time = std::fs::metadata(binary)
+        .and_then(|metadata| metadata.modified())
+        .ok();
+
+    // Protocol types and their derives are compiled into the guest agent too.
+    for source in [
+        "crates/agentd",
+        "crates/protocol",
+        "packages/microsandbox-types/rust",
+        "packages/microsandbox-types/macros",
+    ] {
+        let root = workspace_root.join(source);
+        if !root.is_dir() {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", root.display());
+
+        if let Some(binary_time) = binary_time
+            && newest_tree_mtime(&root).is_some_and(|source_time| source_time > binary_time)
+        {
+            panic!(
+                "build/{AGENTD_BINARY} is older than source in {source}. \
+                 Run `just build-agentd` to rebuild the guest agent binary."
+            );
+        }
     }
 }
 

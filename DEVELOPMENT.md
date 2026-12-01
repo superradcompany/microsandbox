@@ -116,7 +116,7 @@ Agentd has its own resolution order, because its bytes are compiled into the hos
 
 1. `MSB_EMBED_ARTIFACTS_DIR`, when set, supplies `agentd` from that directory.
 2. `MSB_EMBED_AGENTD_PATH`, when set, supplies a single agentd file. It wins over `build/agentd`, and the build says so with a `cargo:warning`. The value is resolved against the package directory the build script runs in, so pass an absolute path.
-3. The repository-local `build/agentd`, if it is not older than `crates/agentd` or `crates/protocol`.
+3. The repository-local `build/agentd`, if it is at least as recent as the agent, protocol, and shared Rust types and macros sources.
 4. The official `v<PREBUILT_VERSION>` release download, but only in a build with no guest agent sources, that is, a published crate with `download-binaries` enabled. The warning names the release the bytes come from.
 
 A checkout that has `crates/agentd` and `crates/protocol` is never allowed to use the released artifact: a stale or missing `build/agentd` fails the build with the remedies to rebuild it, instead of silently embedding a guest agent from a different revision of the tree. `scripts/ci/check-agentd-provenance.sh` pins that policy.

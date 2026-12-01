@@ -22,6 +22,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 readonly AGENTD=build/agentd
+readonly SHARED_TYPES=packages/microsandbox-types/rust/lib/exec.rs
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/microsandbox-agentd-provenance.XXXXXX")"
 readonly SCRATCH="$scratch"
@@ -43,6 +44,9 @@ cleanup() {
     cp -p "$ORIGINAL" "$AGENTD"
   fi
   restore_source_mtimes
+  if [[ -f "$SCRATCH/shared-types" ]]; then
+    touch -r "$SCRATCH/shared-types" "$SHARED_TYPES"
+  fi
   rm -rf "$SCRATCH"
 }
 trap cleanup EXIT
@@ -66,6 +70,7 @@ if [[ ! -f "$AGENTD" ]]; then
 fi
 
 cp -p "$AGENTD" "$ORIGINAL"
+cp -p "$SHARED_TYPES" "$SCRATCH/shared-types"
 mkdir -p "$SOURCES"
 cp -pR crates/agentd "$SOURCES/agentd"
 cp -pR crates/protocol "$SOURCES/protocol"
@@ -191,20 +196,30 @@ expect_success \
   "a runtime MSB_AGENTD_PATH is ignored by the build" \
   check_runtime_override_ignored
 
+# Changing only a shared type must invalidate a previously successful build.
+touch "$SHARED_TYPES"
+expect_failure \
+  "a shared types change makes build/agentd stale" \
+  check_default \
+  "is older than" \
+  "packages/microsandbox-types/rust" \
+  "just build-agentd"
+mark_artifact_newer_than_sources
+
 # Embedding an artifact older than the guest sources is the defect this policy
 # exists to catch: it changes guest behaviour with nothing else failing.
 mark_sources_newer_than_artifact
 expect_failure \
   "a stale build/agentd fails instead of being embedded" \
   check_default \
-  "is older than crates/agentd or crates/protocol source"
+  "is older than source in crates/"
 
 # The released-artifact fallback must not be what makes staleness observable, so
 # the refusal is unconditional on the download feature.
 expect_failure \
   "a stale build/agentd fails without the download feature too" \
   check_without_downloads \
-  "is older than crates/agentd or crates/protocol source"
+  "is older than source in crates/"
 
 # A checkout can always rebuild the guest agent, so it must never substitute the
 # released artifact for a missing local one. Both ways to produce it are named:
