@@ -22,7 +22,7 @@ async fn sandbox_with_128_byte_name_spawns() {
     assert_eq!(name.len(), MAX_SANDBOX_NAME_BYTES);
 
     let sandbox = Sandbox::builder(&name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(256)
         .replace()

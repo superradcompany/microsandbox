@@ -52,7 +52,7 @@ impl Drop for Cleanup {
 
 fn builder(name: &str, disk: &Path) -> SandboxBuilder {
     Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(256_u32)
         .root_disk_with(|root| root.disk_image(disk).format(DiskImageFormat::Raw))
@@ -250,7 +250,7 @@ async fn oci_upper_attachment_lifecycle_live() {
 
         // CLI creation returns only after detachment. Its SDK process is gone at this point.
         let output = tokio::process::Command::new(&binary)
-            .args(["create", "mirror.gcr.io/library/alpine", "--name", &names[4], "--memory", "256M", "--cpus", "1", "--root-disk"])
+            .args(["create", "ghcr.io/superradcompany/ci/alpine", "--name", &names[4], "--memory", "256M", "--cpus", "1", "--root-disk"])
             .arg(format!("{}:format=raw,fstype=ext4", disk.display())).output().await.unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_conflict(&names[3], &disk).await;

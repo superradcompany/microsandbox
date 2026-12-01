@@ -176,7 +176,7 @@ def main():
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--python", type=Path)
     parser.add_argument("--python-only", action="store_true")
-    parser.add_argument("--image", default="mirror.gcr.io/library/alpine:3.20")
+    parser.add_argument("--image", default="ghcr.io/superradcompany/ci/alpine:3.20")
     args = parser.parse_args()
     if args.python_only and not args.python:
         parser.error("--python-only requires --python")

@@ -16,7 +16,7 @@ import uuid
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parents[3]
 MSB_BIN = pathlib.Path(os.environ.get("MSB_BIN", ROOT_DIR / "build" / "msb"))
-IMAGE = os.environ.get("MSB_CLI_SMOKE_PYTHON_IMAGE", "mirror.gcr.io/library/python:3.12-alpine")
+IMAGE = os.environ.get("MSB_CLI_SMOKE_PYTHON_IMAGE", "ghcr.io/superradcompany/ci/python:3.12-alpine")
 HOST = os.environ.get("MSB_CLI_SMOKE_HPACK_HOST", "host.microsandbox.internal")
 SECRET_ENV = "MSB_CLI_SMOKE_HPACK_SECRET"
 BAD_BLOCKS = ("ff", "67", "7fc5", "342242")

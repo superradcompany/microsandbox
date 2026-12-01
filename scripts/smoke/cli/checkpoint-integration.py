@@ -166,7 +166,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "agent", "firmware", "archive", "workspace", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--image", default="mirror.gcr.io/library/alpine:3.20")
+    parser.add_argument("--image", default="ghcr.io/superradcompany/ci/alpine:3.20")
     args = parser.parse_args()
     for name in ("binary", "agent", "firmware", "archive", "workspace"):
         setattr(args, name, getattr(args, name).resolve(strict=True))

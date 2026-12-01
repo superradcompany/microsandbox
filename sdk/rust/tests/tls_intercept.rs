@@ -23,7 +23,7 @@ use tokio_rustls::TlsAcceptor;
 
 const LARGE_POST_BODY_LEN: usize = 135_000; // 135 kb, above the old ~128 kib failure threshold.
 const LARGE_SECRET_PAD_LEN: usize = 1024 * 1024; // 1 MiB on each side of the placeholder.
-const CURL_IMAGE: &str = "mirror.gcr.io/curlimages/curl";
+const CURL_IMAGE: &str = "ghcr.io/superradcompany/ci/curl";
 const REAL_SECRET: &[u8] = b"real-secret";
 const IPV6_GUEST: &str = "fd42:6d73:62:ffff::2";
 const IPV6_GATEWAY: &str = "fd42:6d73:62:ffff::1";
@@ -1085,7 +1085,7 @@ async fn run_tls_versions_fragmentation_and_policy_matrix(ipv6: bool, mode: &str
                     NetworkPolicy::allow_all()
                 };
                 let sb = Sandbox::builder(&name)
-                    .image("mirror.gcr.io/library/python:3.12-alpine")
+                    .image("ghcr.io/superradcompany/ci/python:3.12-alpine")
                     .cpus(1)
                     .memory(256)
                     .replace()
@@ -1216,7 +1216,7 @@ async fn run_tls_legacy_bypass_and_malformed_hello_matrix(ipv6: bool) {
                 "tls-raw-hello-matrix"
             };
             let sb = Sandbox::builder(name)
-                .image("mirror.gcr.io/library/python:3.12-alpine")
+                .image("ghcr.io/superradcompany/ci/python:3.12-alpine")
                 .cpus(1)
                 .memory(256)
                 .replace()

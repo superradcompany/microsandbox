@@ -35,7 +35,7 @@ describe.skipIf(!msbPath())("end-to-end smoke", () => {
 
   beforeAll(async () => {
     sb = await Sandbox.builder(SANDBOX_NAME)
-      .image("mirror.gcr.io/library/alpine")
+      .image("ghcr.io/superradcompany/ci/alpine")
       .cpus(1)
       .memory(512)
       .label("setup_db", "one").label("setupDb", "two")
@@ -281,7 +281,7 @@ describe("Node.js SDK Pull Progress", () => {
 		// resolving→resolved→complete milestone sequence. Layer events may or
 		// may not appear depending on local cache state.
 		const session = await Sandbox.builder(NAME_ITER)
-			.image("mirror.gcr.io/library/alpine")
+			.image("ghcr.io/superradcompany/ci/alpine")
 			.cpus(1)
 			.memory(512)
 			.replace()
@@ -328,7 +328,7 @@ describe("Node.js SDK Pull Progress", () => {
 
 	it("streams events via recv() without the async iterator", async () => {
 		const session = await Sandbox.builder(NAME_RECV)
-			.image("mirror.gcr.io/library/alpine")
+			.image("ghcr.io/superradcompany/ci/alpine")
 			.cpus(1)
 			.memory(512)
 			.replace()
@@ -352,7 +352,7 @@ describe("Node.js SDK Pull Progress", () => {
 
 	it("detached createWithPullProgress yields events and creates a detached sandbox", async () => {
 		const session = await Sandbox.builder(NAME_DETACHED)
-			.image("mirror.gcr.io/library/alpine")
+			.image("ghcr.io/superradcompany/ci/alpine")
 			.cpus(1)
 			.memory(512)
 			.replace()
@@ -390,7 +390,7 @@ describe("Node.js SDK Pull Progress", () => {
 
 	it("awaitSandbox() rejects on the second call", async () => {
 		const session = await Sandbox.builder(NAME_DOUBLE)
-			.image("mirror.gcr.io/library/alpine")
+			.image("ghcr.io/superradcompany/ci/alpine")
 			.cpus(1)
 			.memory(512)
 			.replace()
@@ -415,7 +415,7 @@ describe.skipIf(!msbPath())("listWith by labels", () => {
 
   const build = (name: string) =>
     Sandbox.builder(name)
-      .image("mirror.gcr.io/library/alpine")
+      .image("ghcr.io/superradcompany/ci/alpine")
       .cpus(1)
       .memory(512)
       .replace();

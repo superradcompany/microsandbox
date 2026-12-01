@@ -77,7 +77,7 @@ fn run_isolated(case: &str) {
 async fn scenario(case: &str) {
     let name = format!("signal-{case}");
     let builder = Sandbox::builder(&name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(256);
     let owner = if case.starts_with("attached") {

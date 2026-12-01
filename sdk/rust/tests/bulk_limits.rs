@@ -27,7 +27,7 @@ const ENDLESS_FILE: &str = "/tmp/endless";
 /// File with known content for byte-exact checks.
 const KNOWN_FILE: &str = "/tmp/known";
 
-const IMAGE: &str = "mirror.gcr.io/library/alpine";
+const IMAGE: &str = "ghcr.io/superradcompany/ci/alpine";
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 

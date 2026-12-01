@@ -22,7 +22,7 @@ use tokio::time::timeout;
 async fn exec_stream_timeout_kills_guest() {
     let name = "cli-exec-stream-timeout";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -79,7 +79,7 @@ async fn exec_stream_timeout_kills_guest() {
 async fn exec_stream_broken_pipe_exits() {
     let name = "cli-exec-stream-brokenpipe";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()

@@ -19,7 +19,7 @@ async fn shutdown_control_id_zero_stops_sandbox() {
     let name = "correlation-shutdown-id-zero";
 
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(256)
         .replace()

@@ -27,7 +27,7 @@ use test_utils::msb_test;
 /// is three digits; `FAIL` is printed by the shell fallback only when
 /// curl's exit status is non-zero.
 const CURL_FAIL: &str = "FAIL";
-const CURL_IMAGE: &str = "mirror.gcr.io/curlimages/curl";
+const CURL_IMAGE: &str = "ghcr.io/superradcompany/ci/curl";
 
 /// Outbound HTTPS (TCP/443) allow rule for a specific hostname.
 fn allow_domain_https(domain: &str) -> Rule {
@@ -79,7 +79,7 @@ async fn setup_alpine(name: &str, policy: NetworkPolicy) -> Sandbox {
         .rules
         .insert(0, allow_domain_suffix_https(".alpinelinux.org"));
     let builder = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         // These cases exercise DNS/SNI policy without TLS interception.
