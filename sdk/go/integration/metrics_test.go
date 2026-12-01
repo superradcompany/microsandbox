@@ -62,13 +62,16 @@ func TestMetricsStreamCloseStopsBackgroundTask(t *testing.T) {
 	// rather than hanging.
 	recvCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	done := make(chan struct{}, 1)
+	result := make(chan error, 1)
 	go func() {
-		_, _ = stream.Recv(recvCtx)
-		done <- struct{}{}
+		_, err := stream.Recv(recvCtx)
+		result <- err
 	}()
 	select {
-	case <-done:
+	case err := <-result:
+		if err == nil {
+			t.Fatal("Recv after Close: got nil error, want an error")
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Recv after Close did not return within 5s")
 	}
