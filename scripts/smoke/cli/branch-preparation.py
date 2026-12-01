@@ -237,7 +237,7 @@ class PreparationSmoke(BASE.Smoke):
         self.remember(child)
         self.run("branch-" + child, "branch", source, "--name", child,
                  "--port", self.port_option(child))
-        journal = json.loads((self.home / "sandboxes" / child / "runtime" / "root-disk.json").read_text())
+        journal = json.loads((self.home / "sandboxes" / child / "root-disk.json").read_text())
         assert len(journal["layers"]) >= 2, journal
         assert all(bool(layer["integrity_root"]) == getattr(self.args, "integrity", False)
                    for layer in journal["layers"][:-1]), journal
@@ -309,7 +309,7 @@ class PreparationSmoke(BASE.Smoke):
         if tool is None:
             self.report["backing_chains"].append(dict(case=label, skipped="qemu-img unavailable"))
             return
-        journal = json.loads((self.home / "sandboxes" / name / "runtime" / "root-disk.json").read_text())
+        journal = json.loads((self.home / "sandboxes" / name / "root-disk.json").read_text())
         head = journal["layers"][-1]["path"]
         started_at, started = utc_now(), time.monotonic()
         result = subprocess.run([tool, "info", "--backing-chain", "--output=json", head],
@@ -532,7 +532,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BASE.REPOSITORY / "build" / "msb")
     parser.add_argument("--output", type=Path, help="New private output directory")
-    parser.add_argument("--image", default="mirror.gcr.io/library/python:3.13-alpine3.22")
+    parser.add_argument("--image", default="ghcr.io/superradcompany/ci/python:3.13-alpine3.22")
     parser.add_argument("--timeout", type=BASE.positive_seconds, default=90)
     parser.add_argument("--suite-timeout", type=BASE.positive_seconds, default=480)
     parser.add_argument("--require-inherited-baseline", action="store_true",

@@ -14,8 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -98,6 +97,79 @@ pub struct SandboxLifecycleGuard {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl SandboxLifecycleGuard {
+    /// Try to acquire exclusive lifecycle ownership without waiting for its current owner.
+    /// Returns `None` when another process still owns the lock.
+    pub fn try_acquire(run_dir: &Path, name: &str) -> std::io::Result<Option<Self>> {
+        #[cfg(unix)]
+        {
+            acquire_lifecycle_guard_unix(run_dir, name, true)
+        }
+
+        #[cfg(windows)]
+        {
+            let path = lifecycle_lock_path(run_dir, name);
+            let parent = path.parent().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("lifecycle lock has no parent: {}", path.display()),
+                )
+            })?;
+            std::fs::create_dir_all(parent)?;
+            let file = microsandbox_utils::process_lock::open_lock_file(&path)?;
+            if microsandbox_utils::process_lock::try_lock_exclusive(&file)? {
+                Ok(Some(SandboxLifecycleGuard { _file: file }))
+            } else {
+                Ok(None)
+            }
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (run_dir, name);
+            Ok(Some(SandboxLifecycleGuard {}))
+        }
+    }
+
+    /// Wait for exclusive lifecycle ownership, polling at 50 ms intervals.
+    ///
+    /// Returns `None` if ownership is still held when the timeout is checked.
+    /// A zero timeout makes one acquisition attempt. Filesystem errors are returned unchanged.
+    pub async fn acquire(
+        run_dir: &Path,
+        name: &str,
+        timeout: Duration,
+    ) -> std::io::Result<Option<Self>> {
+        let started = Instant::now();
+
+        loop {
+            if let Some(guard) = Self::try_acquire(run_dir, name)? {
+                return Ok(Some(guard));
+            }
+
+            if started.elapsed() >= timeout {
+                return Ok(None);
+            }
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Adopt a descriptor that already owns the sandbox lifecycle lock.
+    ///
+    /// This is used only for the descriptor inherited from the SDK launcher.
+    #[cfg(unix)]
+    pub fn from_inherited_file(file: File) -> Self {
+        Self { file }
+    }
+
+    /// Return the descriptor to duplicate into a sandbox child process.
+    #[cfg(unix)]
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+}
 
 impl RuntimeSocketPaths {
     /// Derive the canonical and flat legacy paths within a host run directory.
@@ -401,6 +473,95 @@ pub fn lifecycle_lock_path(run_dir: &Path, name: &str) -> PathBuf {
     run_dir.join("locks").join(format!("{id}.lock"))
 }
 
+/// Linux can report the PID holding a traditional record lock, even when procfs
+/// hides that process's descriptors. Each run locks its own byte beyond EOF:
+/// one fixed-size sidecar serves every generation of this sandbox.
+#[cfg(target_os = "linux")]
+fn run_owner_record(run_id: i32) -> std::io::Result<libc::flock> {
+    if run_id <= 0 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: flock contains only integer fields. SEEK_SET and a one-byte
+    // range give the producer and observer the exact same conflicting lock.
+    let mut record: libc::flock = unsafe { std::mem::zeroed() };
+    record.l_type = libc::F_WRLCK as _;
+    record.l_whence = libc::SEEK_SET as _;
+    record.l_start = run_id.into();
+    record.l_len = 1;
+    Ok(record)
+}
+
+#[cfg(target_os = "linux")]
+fn open_run_owner(lifecycle: &Path, create: bool) -> std::io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+
+    let parent = lifecycle.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)?;
+    let name = c_path_name(&lifecycle.with_extension("run-owner"))?;
+    let access = if create {
+        libc::O_CREAT | libc::O_WRONLY
+    } else {
+        libc::O_RDONLY
+    };
+    // Open underneath the pinned locks directory and verify the opened file
+    // before using it as identity evidence. Never follow a redirected sidecar.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            access | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600 as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    microsandbox_utils::private_file::verify(&file)?;
+    Ok(file)
+}
+
+/// The runtime must keep this dedicated file open. Closing *any* descriptor
+/// for the same inode in this process would release its POSIX record locks.
+#[cfg(target_os = "linux")]
+pub fn lock_run_owner(lifecycle: &Path, run_id: i32) -> std::io::Result<File> {
+    let record = run_owner_record(run_id)?;
+    let file = open_run_owner(lifecycle, true)?;
+    // SAFETY: the record and descriptor are valid for this nonblocking call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &record) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// Query the kernel for the holder of this run's write lock. Querying never
+/// acquires ownership, and a file left behind by a dead runtime proves nothing.
+#[cfg(target_os = "linux")]
+pub fn run_owner_pid(lifecycle: &Path, run_id: i32) -> std::io::Result<Option<i32>> {
+    let mut record = run_owner_record(run_id)?;
+    let file = match open_run_owner(lifecycle, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // SAFETY: the kernel writes the conflicting lock into this live record.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut record) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((record.l_type == libc::F_WRLCK as libc::c_short
+        && record.l_pid > 0
+        && record.l_start == i64::from(run_id)
+        && record.l_len == 1)
+        .then_some(record.l_pid))
+}
+
 /// Acquire exclusive lifecycle ownership, waiting for a current owner to exit.
 pub fn acquire_lifecycle_guard(
     run_dir: &Path,
@@ -479,53 +640,13 @@ pub fn try_acquire_snapshot_lineage_guard(
 }
 
 /// Try to acquire exclusive lifecycle ownership without blocking.
+///
+/// Delegates to [`SandboxLifecycleGuard::try_acquire`].
 pub fn try_acquire_lifecycle_guard(
     run_dir: &Path,
     name: &str,
 ) -> std::io::Result<Option<SandboxLifecycleGuard>> {
-    #[cfg(unix)]
-    {
-        acquire_lifecycle_guard_unix(run_dir, name, true)
-    }
-
-    #[cfg(windows)]
-    {
-        let path = lifecycle_lock_path(run_dir, name);
-        let parent = path.parent().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("lifecycle lock has no parent: {}", path.display()),
-            )
-        })?;
-        std::fs::create_dir_all(parent)?;
-        let file = microsandbox_utils::process_lock::open_lock_file(&path)?;
-        if microsandbox_utils::process_lock::try_lock_exclusive(&file)? {
-            Ok(Some(SandboxLifecycleGuard { _file: file }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (run_dir, name);
-        Ok(Some(SandboxLifecycleGuard {}))
-    }
-}
-
-#[cfg(unix)]
-impl SandboxLifecycleGuard {
-    /// Adopt a descriptor that already owns the sandbox lifecycle lock.
-    ///
-    /// This is used only for the descriptor inherited from the SDK launcher.
-    pub fn from_inherited_file(file: File) -> Self {
-        Self { file }
-    }
-
-    /// Return the descriptor to duplicate into a sandbox child process.
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.file.as_raw_fd()
-    }
+    SandboxLifecycleGuard::try_acquire(run_dir, name)
 }
 
 /// Derive the control endpoint belonging to an agent endpoint.
@@ -920,18 +1041,20 @@ async fn endpoint_answers(path: &Path) -> std::io::Result<bool> {
         return Ok(false);
     }
 
-    if let Err(error) = tokio::fs::symlink_metadata(path).await {
-        // No endpoint can be reached through a malformed directory entry.
-        // Cleanup can remove the entry without following it.
-        if error.kind() == ErrorKind::NotFound
-            || matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
-        {
-            return Ok(false);
-        }
-
-        return Err(endpoint_error("inspect", path, error));
+    // These are filesystem endpoints, never Linux abstract socket names. The
+    // previous filesystem lookup also rejected NUL before attempting a connect.
+    if path.as_os_str().as_bytes().contains(&0) {
+        return Err(endpoint_error(
+            "connect to",
+            path,
+            std::io::Error::new(ErrorKind::InvalidInput, "socket path contains NUL"),
+        ));
     }
 
+    // Connect already distinguishes absent/stale paths from live listeners and
+    // propagates uncertain errors. A preceding tokio::fs lookup adds no ownership
+    // evidence, but blocking-pool queueing can consume the entire probe deadline
+    // and falsely prevent creation even when every endpoint is absent.
     loop {
         match tokio::net::UnixStream::connect(path).await {
             Ok(_) => return Ok(true),
@@ -985,6 +1108,11 @@ fn unix_socket_path_capacity() -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(unix, windows))]
+    use std::future::{Future, poll_fn};
+    #[cfg(any(unix, windows))]
+    use std::task::Poll;
+
     use super::*;
 
     // Keep a task runnable so Tokio does not advance the paused clock while
@@ -1010,6 +1138,27 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn endpoint_probe_covers_current_and_legacy_paths() {
+        // Concurrent fork-based tests can inherit the listening descriptor, so
+        // closing our copy alone cannot establish the closed-listener precondition.
+        const ISOLATED: &str = "MSB_TEST_ISOLATED_ENDPOINT_PROBE";
+        if std::env::var_os(ISOLATED).is_none() {
+            let name = std::thread::current()
+                .name()
+                .expect("named test thread")
+                .to_owned();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let run_dir = home.path().join("run");
         let sandbox_dir = home.path().join("sandbox");
@@ -1030,12 +1179,23 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             listener.accept().unwrap();
             drop(listener);
-            assert!(!probe_without_advancing_clock(&probe_paths).await.unwrap());
+            // A parallel fork can briefly retain the listening descriptor until exec.
+            // Wait for the kernel to report refusal before testing the stale path.
+            let closed = std::time::Instant::now();
+            while probe_without_advancing_clock(&probe_paths).await.unwrap() {
+                assert!(
+                    closed.elapsed() < Duration::from_secs(5),
+                    "closed runtime endpoint still accepts connections: {}",
+                    path.display()
+                );
+                tokio::task::yield_now().await;
+            }
             std::fs::remove_file(&path).unwrap();
             std::fs::write(&path, b"stale artifact").unwrap();
             assert!(!probe_without_advancing_clock(&probe_paths).await.unwrap());
             std::fs::remove_file(&path).unwrap();
-            // Final symlinks pass symlink_metadata; connect must reject their targets.
+            // Connecting must reject malformed symlink targets without following
+            // them during cleanup or mistaking them for live endpoints.
             std::os::unix::fs::symlink(&path, &path).unwrap();
             assert!(!probe_without_advancing_clock(&probe_paths).await.unwrap());
             std::fs::remove_file(&path).unwrap();
@@ -1077,18 +1237,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn endpoint_probe_timeout_retains_an_uncertain_owner() {
-        // The overall deadline is a caller-facing latency contract, so state it
-        // independently of the production constant. Widening the budget must
-        // fail here rather than silently lengthening this test's wait.
-        const EXPECTED_BUDGET: Duration = Duration::from_millis(50);
-
+    fn endpoint_probe_checks_missing_paths_with_a_busy_blocking_pool() {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let paths = SandboxSocketPaths::new(home.path(), home.path(), "worker");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
-            .start_paused(true)
             .build()
             .unwrap();
         let (release, wait) = std::sync::mpsc::channel();
@@ -1098,36 +1252,177 @@ mod tests {
             let _ = wait.recv();
         });
         started.recv().unwrap();
-        // A busy filesystem pool delays metadata past the probe's deadline.
-        // The caller must return conservatively without waiting for that work.
-        let result = runtime.block_on(async {
-            let probe = paths.may_be_live();
-            tokio::pin!(probe);
-            tokio::select! {
-                biased;
-                result = &mut probe => panic!("probe completed before deadline: {result:?}"),
-                () = tokio::task::yield_now() => {}
-            }
-            tokio::time::advance(EXPECTED_BUDGET).await;
-            // The budget has elapsed, so the next poll must already be ready.
-            // Never await the probe here: a paused clock auto-advances while
-            // idle and would hide a deadline longer than the contract.
-            tokio::select! {
-                biased;
-                result = &mut probe => result,
-                () = tokio::task::yield_now() => {
-                    panic!("probe still pending after {EXPECTED_BUDGET:?}")
-                }
-            }
-        });
+
+        // A direct nonblocking connect can prove every endpoint absent even
+        // while unrelated filesystem work occupies the blocking pool.
+        let result = runtime.block_on(paths.may_be_live());
+        std::fs::create_dir_all(paths.fallback_agent.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&paths.fallback_agent).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let live_result = runtime.block_on(paths.may_be_live());
+        let accepted = listener.accept();
         release.send(()).unwrap();
         runtime.block_on(blocker).unwrap();
+        assert!(
+            !result.unwrap(),
+            "absent endpoints are not uncertain owners"
+        );
+        assert!(live_result.unwrap());
+        accepted.expect("a live historical endpoint must actually be contacted");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn endpoint_probe_timeout_retains_an_uncertain_owner() {
+        // Keep the latency contract independent of the production constant.
+        const EXPECTED_BUDGET: Duration = Duration::from_millis(50);
+
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = SandboxSocketPaths::new(home.path(), home.path(), "worker");
+        let path = &paths.runtime.legacy_agent;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _queued = tokio::net::UnixStream::connect(path).await.unwrap();
+        assert_eq!(
+            tokio::net::UnixStream::connect(path)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
+
+        // This is real uncertainty: a live owner has no listener queue space.
+        // It must stay protected, without lengthening the probe's deadline.
+        let probe = paths.may_be_live();
+        tokio::pin!(probe);
+        tokio::select! {
+            biased;
+            result = &mut probe => panic!("probe completed before deadline: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        tokio::time::advance(EXPECTED_BUDGET).await;
+        let result = tokio::select! {
+            biased;
+            result = &mut probe => result,
+            () = tokio::task::yield_now() => {
+                panic!("probe still pending after {EXPECTED_BUDGET:?}")
+            }
+        };
         assert!(result.unwrap());
+        assert!(path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_owner_identifies_only_the_live_generation() {
+        const PROBE: &str = "MSB_TEST_RUN_LOCK_PROBE";
+        if let Some(path) = std::env::var_os(PROBE) {
+            let path = Path::new(&path);
+            // POSIX locks are process-owned. A different process must query
+            // them, just as the stop CLI would after the launcher exits.
+            assert_eq!(
+                run_owner_pid(path, 41).unwrap(),
+                Some(unsafe { libc::getppid() })
+            );
+            assert_eq!(run_owner_pid(path, 42).unwrap(), None);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sandbox.lock");
+        assert_eq!(run_owner_pid(&path, 41).unwrap(), None);
+        let guard = lock_run_owner(&path, 41).unwrap();
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("run_owner_identifies_only_the_live_generation")
+                .env(PROBE, &path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        drop(guard);
+        assert_eq!(run_owner_pid(&path, 41).unwrap(), None);
+
+        let file = path.with_extension("run-owner");
+        let alias = dir.path().join("other.run-owner");
+        std::fs::hard_link(&file, &alias).unwrap();
+        assert!(run_owner_pid(&path, 41).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        assert!(run_owner_pid(&dir.path().join("other.lock"), 41).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn endpoint_probe_rejects_nul_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        for bytes in [b"\0abstract".as_slice(), b"path\0suffix".as_slice()] {
+            let path = PathBuf::from(OsString::from_vec(bytes.to_vec()));
+            let error = endpoint_answers(&path).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn endpoint_probe_propagates_permission_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses filesystem mode checks, so cannot exercise this denial.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = SandboxSocketPaths::new(home.path(), home.path(), "worker");
+        std::fs::create_dir_all(&paths.runtime.canonical_dir).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&paths.runtime.agent).unwrap();
+        std::fs::set_permissions(
+            &paths.runtime.canonical_dir,
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let result = paths.may_be_live().await;
+        std::fs::set_permissions(
+            &paths.runtime.canonical_dir,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(paths.runtime.agent.exists());
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn endpoint_probe_bounds_a_full_listener_queue() {
+        // A parallel test's fork can retain the listener after drop, making the final
+        // liveness result correctly remain true. Keep this close-sensitive fixture in
+        // its own process, as with the current/legacy endpoint test above.
+        const ISOLATED: &str = "MSB_TEST_ISOLATED_FULL_LISTENER_PROBE";
+        if std::env::var_os(ISOLATED).is_none() {
+            let name = std::thread::current()
+                .name()
+                .expect("named test thread")
+                .to_owned();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "isolated full-listener test failed: {}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let paths = SandboxSocketPaths::new(home.path(), home.path(), "worker");
         let path = &paths.runtime.legacy_agent;
@@ -1143,9 +1438,16 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::WouldBlock,
         );
-        let result =
-            tokio::time::timeout(std::time::Duration::from_secs(1), paths.may_be_live()).await;
-        assert!(result.unwrap().unwrap());
+        // Keep the conservative 50 ms deadline independently specified in the
+        // test. Saturating a real listener must still retain uncertain owners.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        assert!(paths.may_be_live().await.unwrap());
+        // Tokio rounds timer deadlines to millisecond ticks. Depending on the
+        // clock's alignment, the 50 ms deadline can fire on the next 1 ms tick.
+        let budget = Duration::from_millis(50);
+        assert!((budget..=budget + Duration::from_millis(1)).contains(&started.elapsed()));
+        tokio::time::resume();
         assert!(path.exists());
         // Free one slot while the next probe is retrying. Verify a new connection
         // actually arrives, so a timeout cannot masquerade as a successful retry.
@@ -1225,6 +1527,57 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "dropping the runtime owner must release lifecycle ownership"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(any(unix, windows))]
+    async fn lifecycle_guard_waits_for_release_and_reports_timeout_separately_from_io_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let run_dir = temp.path().join("run");
+        let owner = SandboxLifecycleGuard::acquire(&run_dir, "worker", Duration::ZERO)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            SandboxLifecycleGuard::acquire(&run_dir, "worker", Duration::ZERO)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let waiter = SandboxLifecycleGuard::acquire(&run_dir, "worker", Duration::from_secs(2));
+        tokio::pin!(waiter);
+        poll_fn(|cx| {
+            assert!(waiter.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        drop(owner);
+        let acquired = waiter
+            .await
+            .unwrap()
+            .expect("released lock must become available");
+        assert!(
+            try_acquire_lifecycle_guard(&run_dir, "worker")
+                .unwrap()
+                .is_none()
+        );
+        drop(acquired);
+        assert!(
+            SandboxLifecycleGuard::try_acquire(&run_dir, "worker")
+                .unwrap()
+                .is_some()
+        );
+
+        let blocked = temp.path().join("file");
+        std::fs::write(&blocked, []).unwrap();
+        assert!(
+            SandboxLifecycleGuard::acquire(&blocked, "worker", Duration::ZERO)
+                .await
+                .is_err()
         );
     }
 

@@ -156,7 +156,7 @@ restored = await Sandbox.restore(
 
 Omitted restore limits use destination defaults. `restore_with_progress()` accepts the same options; `max_connections` remains a deprecated TCP-only alias, and supplying both TCP names is an error.
 
-`Sandbox.restore(..., network=RestoreNetwork(dns_rebind_protection=enabled))` sets DNS rebind protection for the restored sandbox. Omitted uses the default (enabled), not the source sandbox's setting, so pass `False` again when restoring a sandbox that was created without protection.
+`Sandbox.restore(..., network=RestoreNetwork(dns_rebind_protection=enabled))` sets DNS rebind protection on a local restore. Omitted uses the default (enabled), not the source sandbox's setting, so pass `False` again when restoring a sandbox that was created without protection.
 
 #### <span className="msb-recv">network.</span><span className="msb-hn">rate_limiter</span>
 
@@ -164,7 +164,7 @@ Omitted restore limits use destination defaults. `restore_with_progress()` accep
 
 Default: `None`.
 
-Ingress and egress rate limits <Tooltip tip="Host-side network rate limiting is not available on microsandbox cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+Ingress and egress rate limits <Tooltip tip="Host-side network rate limiting is not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 #### <span className="msb-recv">network.</span><span className="msb-hn">secret_violation_action</span>
 

@@ -42,7 +42,7 @@ async fn stop_and_remove(name: &str) {
 async fn agentd_manages_concurrent_exits_and_adopted_descendants() {
     let name = "agentd-child-reaping";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(256)
         .replace()

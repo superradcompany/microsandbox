@@ -1,5 +1,7 @@
 //! Integration tests for plain-HTTP secret substitution.
 
+#![cfg(feature = "net")]
+
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -12,7 +14,7 @@ use tokio::task::JoinHandle;
 // Constants
 
 // Match the mirrored fixture used by the other SDK integration tests.
-const ALPINE_IMAGE: &str = "mirror.gcr.io/library/alpine:latest";
+const ALPINE_IMAGE: &str = "ghcr.io/superradcompany/ci/alpine:latest";
 const REAL_SECRET: &str = "real-secret-plain-http";
 /// Placeholder the guest sees for the `API_KEY` secret: the env var name with
 /// the `MSB_` prefix the runtime injects.
@@ -327,7 +329,7 @@ async fn plain_http_secret_denial_delivers_json_to_guest() {
         let port = server.port();
         let name = "plain-http-secret-deny-json";
         let sb = Sandbox::builder(name)
-            .image("mirror.gcr.io/curlimages/curl")
+            .image("ghcr.io/superradcompany/ci/curl")
             .cpus(1)
             .memory(256)
             .user("0")

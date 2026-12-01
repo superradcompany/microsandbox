@@ -1,5 +1,7 @@
 //! Live acceptance coverage for sandbox-owned execution flow control.
 
+#![cfg(feature = "local")]
+
 use std::time::Duration;
 
 use microsandbox::{Sandbox, agent::AgentClient};
@@ -22,6 +24,7 @@ fn request(command: &str) -> ExecRequest {
         rows: 24,
         cols: 80,
         rlimits: vec![],
+        replace_default_env: false,
     }
 }
 
@@ -29,7 +32,7 @@ fn request(command: &str) -> ExecRequest {
 async fn policy_duplex_large_input_keeps_output_and_controls_moving() {
     let name = "exec-limits-duplex";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(2)
         .memory(512)
         .replace()
@@ -80,7 +83,7 @@ async fn policy_duplex_large_input_keeps_output_and_controls_moving() {
 async fn admission_is_shared_and_exited_output_retains_its_slot() {
     let name = "exec-limits-admission";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(256)
         .replace()
@@ -151,7 +154,7 @@ async fn admission_is_shared_and_exited_output_retains_its_slot() {
 async fn protocol_violations_close_only_the_offending_connection() {
     let name = "exec-limits-violations";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(256)
         .replace()
@@ -212,7 +215,7 @@ async fn protocol_violations_close_only_the_offending_connection() {
 async fn legacy_execution_does_not_require_new_acknowledgements() {
     let name = "exec-limits-legacy";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(256)
         .replace()

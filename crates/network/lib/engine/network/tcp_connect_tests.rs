@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 
 use super::test_support::{GuestDevice, ipv6_loopback_unavailable};
 use super::{HostRoutes, SmoltcpNetwork};
-use crate::config::{EnvNetworkSecretResolver, NetworkConfig};
+use crate::config::{EnvNetworkSecretResolver, MultiTenantConfig, NetworkConfig};
 use crate::policy::NetworkPolicy;
 use crate::proxy::OutboundProxy;
 
@@ -93,9 +93,11 @@ async fn check_connect(ipv6: bool, listening: bool) {
     let server = if listening {
         let socket = if ipv6 { v6.as_ref().unwrap() } else { &v4 };
         socket.listen(4).unwrap();
-        socket.set_nonblocking(true).unwrap();
-        let listener =
-            tokio::net::TcpListener::from_std(socket.try_clone().unwrap().into()).unwrap();
+        // Set on the clone: a duplicated Windows socket does not inherit
+        // non-blocking mode, and a blocking accept would stall the runtime.
+        let listener: std::net::TcpListener = socket.try_clone().unwrap().into();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         Some(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             stream.write_all(b"ready").await.unwrap();
@@ -125,9 +127,11 @@ async fn check_connect(ipv6: bool, listening: bool) {
         config.resolve(&EnvNetworkSecretResolver).unwrap(),
         2,
         Default::default(),
+        &MultiTenantConfig::default(),
         HostRoutes {
             ipv4: true,
             ipv6: true,
+            ..HostRoutes::default()
         },
     )
     .unwrap();
@@ -160,7 +164,7 @@ async fn check_connect(ipv6: bool, listening: bool) {
         .connect(iface.context(), (gateway, port), (guest, 49152))
         .unwrap();
     let handle = sockets.add(socket);
-    network.start(tokio::runtime::Handle::current());
+    network.start(tokio::runtime::Handle::current()).unwrap();
     let started = std::time::Instant::now();
     let mut received = Vec::new();
     let mut replied = false;
@@ -254,9 +258,11 @@ async fn check_stalled_ipv6_fallback() {
         config.resolve(&EnvNetworkSecretResolver).unwrap(),
         2,
         Default::default(),
+        &MultiTenantConfig::default(),
         HostRoutes {
             ipv4: true,
             ipv6: true,
+            ..HostRoutes::default()
         },
     )
     .unwrap();
@@ -300,7 +306,7 @@ async fn check_stalled_ipv6_fallback() {
             (v6.address, 49152),
         )
         .unwrap();
-    network.start(tokio::runtime::Handle::current());
+    network.start(tokio::runtime::Handle::current()).unwrap();
     let started = std::time::Instant::now();
     let mut fallback_started = false;
     let mut cancelled = false;

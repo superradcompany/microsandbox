@@ -18,6 +18,8 @@
 //!
 //!     cargo nextest run -p microsandbox --test log_registry_e2e --run-ignored=only
 
+#![cfg(feature = "local")]
+
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -27,7 +29,7 @@ use microsandbox::logs::{
 };
 use test_utils::msb_test;
 
-const ALPINE: &str = "mirror.gcr.io/library/alpine";
+const ALPINE: &str = "ghcr.io/superradcompany/ci/alpine";
 
 async fn start_alpine(name: &str) -> Sandbox {
     Sandbox::builder(name)
