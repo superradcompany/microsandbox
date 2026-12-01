@@ -2456,7 +2456,7 @@ Live metrics subscription. Call `Close` to release Rust-side resources.
 Recv(ctx)
 ```
 
-Block until the next snapshot arrives. The stream ends with `(nil, nil)` only after `Close`; while it is open, a stopped sandbox surfaces as an error on each call instead.
+Block until the next snapshot arrives. Stopping the sandbox does not end the stream: each interval tick then yields an error instead of a snapshot, though snapshots buffered while it was running may still be returned first. `(nil, nil)` signals that the underlying stream has ended, not that the sandbox stopped; after `Close` the handle is invalid.
 
 <p className="msb-label">Returns</p>
 
