@@ -526,6 +526,55 @@ async fn metrics_stream_ends_when_a_newer_run_supersedes_it() {
 }
 
 #[tokio::test]
+async fn metrics_stream_ends_when_the_name_is_removed() {
+    use futures::StreamExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut local = LocalContext::builder().home(home.path()).build().unwrap();
+    let tag = Utc::now().timestamp_nanos_opt().unwrap() as u64;
+    Arc::get_mut(&mut local.inner)
+        .unwrap()
+        .metrics_registry_names = vec![format!("/msb-stream-{tag:x}")];
+    let registry =
+        MetricsRegistry::open_or_create(&local.inner.metrics_registry_names[0], 4).unwrap();
+    let (id, run) = catalog_run(&local, "stream-removed").await;
+    let _writer = write(&registry, "stream-removed", id, run, 7);
+    let mut config = SandboxConfig::default();
+    config.spec.name = "stream-removed".into();
+    let names = local.inner.metrics_registry_names.clone();
+
+    let backend: Arc<dyn Context> = Arc::new(local);
+    let mut stream = crate::sandbox::metrics::local_metrics_stream(
+        backend.clone(),
+        "stream-removed".into(),
+        config,
+        std::time::Duration::from_millis(1),
+    );
+    assert_eq!(stream.next().await.unwrap().unwrap().memory_bytes, 7);
+
+    // Removing the sandbox from the catalog ends the stream: the name can
+    // never produce another sample.
+    let pools = backend
+        .as_local()
+        .expect("local backend")
+        .db()
+        .await
+        .unwrap();
+    run::Entity::delete_many()
+        .filter(run::Column::SandboxId.eq(id))
+        .exec(pools.write())
+        .await
+        .unwrap();
+    sandbox::Entity::delete_by_id(id)
+        .exec(pools.write())
+        .await
+        .unwrap();
+
+    assert!(stream.next().await.is_none());
+    cleanup(&names);
+}
+
+#[tokio::test]
 async fn metrics_stream_ends_immediately_when_no_run_is_running() {
     use futures::StreamExt;
 
