@@ -8,6 +8,7 @@
 //! 3. Sets environment variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, etc.)
 //!    so that common runtimes trust the microsandbox CA.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -201,7 +202,7 @@ fn append_to_bundle_at(
             }
             for block in missing {
                 // Ensure a newline before each appended block.
-                if !contents.ends_with('\n') {
+                if !contents.is_empty() && !contents.ends_with('\n') {
                     contents.push('\n');
                 }
                 contents.push_str(block);
@@ -234,14 +235,12 @@ fn missing_pem_blocks<'a>(bundle: &str, pem: &'a str) -> Vec<&'a str> {
         };
     }
 
-    let mut missing: Vec<&str> = Vec::new();
-    for block in blocks {
-        let cert = block.trim_end();
-        if !bundle.contains(cert) && !missing.iter().any(|m| m.trim_end() == cert) {
-            missing.push(block);
-        }
-    }
-    missing
+    let mut seen: HashSet<&str> = pem_blocks(bundle).into_iter().map(str::trim_end).collect();
+
+    blocks
+        .into_iter()
+        .filter(|block| seen.insert(block.trim_end()))
+        .collect()
 }
 
 /// Splits `pem` into its `-----BEGIN ...-----` / `-----END ...-----` blocks,
@@ -251,17 +250,20 @@ fn pem_blocks(pem: &str) -> Vec<&str> {
     const END: &str = "-----END ";
 
     let mut blocks = Vec::new();
-    let mut rest = pem;
-    while let Some(start) = rest.find(BEGIN) {
-        let Some(end_marker) = rest[start..].find(END).map(|i| start + i) else {
-            break;
-        };
-        let end = rest[end_marker..]
-            .find('\n')
-            .map_or(rest.len(), |i| end_marker + i + 1);
-        blocks.push(&rest[start..end]);
-        rest = &rest[end..];
+    let mut block_start: Option<usize> = None;
+    let mut offset = 0;
+
+    for line in pem.split_inclusive('\n') {
+        if line.starts_with(BEGIN) {
+            block_start = Some(offset);
+        } else if line.starts_with(END)
+            && let Some(start) = block_start.take()
+        {
+            blocks.push(&pem[start..offset + line.len()]);
+        }
+        offset += line.len();
     }
+
     blocks
 }
 
@@ -415,12 +417,15 @@ mod tests {
         let fallback = root.join("fallback.crt");
         let (a, b) = (cert("HOST-A"), cert("HOST-B"));
         append_to_bundle_at(&format!("{a}{b}"), &[path], fallback.to_str().unwrap()).unwrap();
+        let inode_after_first = fs::metadata(&bundle).unwrap().ino();
+
         append_to_bundle_at(&format!("{b}{a}"), &[path], fallback.to_str().unwrap()).unwrap();
 
         assert_eq!(
             fs::read_to_string(&bundle).unwrap(),
             format!("{}{a}{b}", cert("MOZILLA"))
         );
+        assert_eq!(fs::metadata(&bundle).unwrap().ino(), inode_after_first);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -429,7 +434,11 @@ mod tests {
         let root = bundle_test_root("partial");
         let bundle = root.join("ca-certificates.crt");
         let (shared, extra) = (cert("IN-BOTH"), cert("HOST-ONLY"));
-        fs::write(&bundle, &shared).unwrap();
+        fs::write(
+            &bundle,
+            format!("# Comment mentioning -----BEGIN CERTIFICATE-----\n{shared}"),
+        )
+        .unwrap();
 
         let fallback = root.join("fallback.crt");
         append_to_bundle_at(
@@ -441,7 +450,7 @@ mod tests {
 
         assert_eq!(
             fs::read_to_string(&bundle).unwrap(),
-            format!("{shared}{extra}")
+            format!("# Comment mentioning -----BEGIN CERTIFICATE-----\n{shared}{extra}")
         );
         let _ = fs::remove_dir_all(&root);
     }
