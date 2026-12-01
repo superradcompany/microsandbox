@@ -18,7 +18,7 @@ use tokio::time::sleep;
 
 const CHILD_NAME_ENV: &str = "MSB_PARENT_WATCHDOG_CHILD_NAME";
 const CHILD_READY_ENV: &str = "MSB_PARENT_WATCHDOG_CHILD_READY";
-const IMAGE: &str = "mirror.gcr.io/library/alpine";
+const IMAGE: &str = "ghcr.io/superradcompany/ci/alpine";
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 async fn cleanup(name: &str) {

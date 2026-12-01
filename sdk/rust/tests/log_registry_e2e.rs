@@ -29,7 +29,7 @@ use microsandbox::logs::{
 };
 use test_utils::msb_test;
 
-const ALPINE: &str = "mirror.gcr.io/library/alpine";
+const ALPINE: &str = "ghcr.io/superradcompany/ci/alpine";
 
 async fn start_alpine(name: &str) -> Sandbox {
     Sandbox::builder(name)

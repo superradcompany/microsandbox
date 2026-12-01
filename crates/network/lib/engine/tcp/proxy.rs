@@ -31,7 +31,8 @@ use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::config::{SecretViolationAction, SecretsConfig};
 use crate::secrets::handler::{
-    SecretsHandler, first_line_is_not_http_request, looks_like_http_request_prefix,
+    SecretsHandler, first_line_is_not_http_request, is_http2_preface_prefix,
+    looks_like_http_request_prefix,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -247,26 +248,20 @@ impl TcpProxy {
         // refines over-allow when the cache matched a shared CDN IP;
         // CacheOnly is the non-TLS fallback path so Domain rules still
         // gate plain HTTP / SSH / etc.
-        if hostname_policy_deferred {
+        let strict_hostname_only = if hostname_policy_deferred {
             let source = match sni.as_deref() {
                 Some(name) => HostnameSource::Sni(name),
                 None => HostnameSource::CacheOnly,
             };
 
-            let evaluation = network_policy
+            let (evaluation, allowed_by_hostname) = network_policy
                 .evaluate_tcp_egress(guest_dst, &shared, source, &dns_forwarder)
                 .await;
 
             match evaluation {
                 EgressEvaluation::Allow => {
-                    if strict_hostname_allow_is_opaque(
-                        strict,
-                        &network_policy,
-                        guest_dst,
-                        &shared,
-                        sni.as_deref(),
-                        &initial_buf,
-                    ) {
+                    let require_http = strict && allowed_by_hostname;
+                    if require_http && first_flight_is_opaque(sni.as_deref(), &initial_buf) {
                         tracing::debug!(
                             sni = sni.as_deref(),
                             dst = %guest_dst,
@@ -276,6 +271,7 @@ impl TcpProxy {
                         shared.proxy_wake.wake();
                         return Ok(());
                     }
+                    require_http
                 }
                 EgressEvaluation::Deny => {
                     tracing::debug!(
@@ -324,7 +320,9 @@ impl TcpProxy {
                     .await;
                 }
             }
-        }
+        } else {
+            false
+        };
 
         // A policy-required peek may already have captured a CONNECT request.
         // Otherwise the post-connect paths below classify it without delaying
@@ -371,8 +369,20 @@ impl TcpProxy {
         // server→guest direction. When domain rules already peeked, `initial_buf`
         // is reused and this is cheap; with no secrets it is skipped entirely
         // (`is_tls` only matters for deciding whether to build the handler).
-        let enforce_http_authority = network_policy.has_domain_rules();
+        // Without secrets, only a flow that reached a hostname rule has an
+        // authority to keep honest. A flow an address or group rule admitted outright is not
+        // HTTP by assumption: a line protocol whose verbs resemble a request
+        // line (NATS `CONNECT`/`SUB`/`HPUB`) must not be withheld or blocked
+        // because a domain rule exists elsewhere in the policy.
+        let enforce_http_authority = hostname_policy_deferred;
+
+        // Keep per-request policy validation for secret-bearing flows. Unlike
+        // the fixed-host handler, it permits any-host secrets across allowed
+        // Host changes while still pinning host-scoped secrets to their host.
+        let inspect_secrets_with_policy =
+            network_policy.has_domain_rules() && !secrets.secrets.is_empty();
         let want_headers = enforce_http_authority
+            || inspect_secrets_with_policy
             || secrets.has_plain_http_candidates()
             || secrets.has_host_scoped_secrets();
 
@@ -400,7 +410,11 @@ impl TcpProxy {
             }
         };
 
+        // A proxy sends nothing before the client's CONNECT, so a flow whose
+        // server has already spoken (a NATS server sends `INFO` before the
+        // client's `CONNECT {...}` line) never takes the CONNECT path.
         if let Some(tls_state) = tls_state.clone()
+            && !upstream_response_started
             && could_be_connect_request(&initial_buf)
         {
             // A policy-required peek can miss a client whose first bytes arrive
@@ -428,20 +442,35 @@ impl TcpProxy {
             .await;
         }
 
-        let mut late_connect_state = tls_state;
+        // Only a flow with nothing sent in either direction can still turn
+        // out to be a CONNECT: a non-empty `initial_buf` is replayed upstream
+        // next, and a server byte already rules out a proxy.
+        let mut late_connect_state = if upstream_response_started || !initial_buf.is_empty() {
+            None
+        } else {
+            tls_state
+        };
+        let http_host = extract_http_host(&initial_buf);
+        // HTTP/2 has no HTTP/1 Host to pin scoped secrets to. For flows already
+        // admitted by address/default policy, preserve the invalid-host handler:
+        // it checks HPACK and blocks unverified secrets without rejecting normal
+        // HTTP/2 traffic. Hostname-admitted flows still require authority checks.
         let mut secrets_handler: Option<SecretsHandler> = if is_tls {
             None
-        } else if enforce_http_authority {
-            let host = extract_http_host(&initial_buf).unwrap_or_default();
-            Some(SecretsHandler::new_plain_http_policy(
-                &secrets,
-                &host,
-                guest_dst,
-                network_policy.clone(),
-                shared.clone(),
-            ))
+        } else if enforce_http_authority || (inspect_secrets_with_policy && http_host.is_some()) {
+            let host = http_host.unwrap_or_default();
+            Some(
+                SecretsHandler::new_plain_http_policy(
+                    &secrets,
+                    &host,
+                    guest_dst,
+                    network_policy.clone(),
+                    shared.clone(),
+                )
+                .with_require_http(strict_hostname_only),
+            )
         } else if !secrets.secrets.is_empty() {
-            Some(match extract_http_host(&initial_buf) {
+            Some(match http_host {
                 Some(host) => {
                     SecretsHandler::new_plain_http(&secrets, &host, guest_dst.ip(), &shared)
                 }
@@ -577,6 +606,9 @@ impl TcpProxy {
                         Ok(0) => break, // Server closed connection.
                         Ok(n) => {
                             upstream_response_started = true;
+                            if let Some(handler) = secrets_handler.as_mut() {
+                                handler.observe_upstream(&server_buf[..n]);
+                            }
 
                             // A server-first byte means this is not an HTTP CONNECT
                             // tunnel to a proxy. Keep relaying normally afterward.
@@ -652,27 +684,13 @@ pub fn spawn_tcp_proxy(
     handle.spawn(proxy.run());
 }
 
-fn strict_hostname_allow_is_opaque(
-    strict: bool,
-    network_policy: &NetworkPolicy,
-    guest_dst: SocketAddr,
-    shared: &SharedState,
-    sni: Option<&str>,
-    initial_buf: &[u8],
-) -> bool {
-    if !strict {
-        return false;
-    }
-
-    let source = if let Some(name) = sni {
-        HostnameSource::Sni(name)
-    } else if initial_buf.is_empty() || initial_buf.first() == Some(&0x16) {
-        HostnameSource::CacheOnly
-    } else {
-        return false;
-    };
-
-    network_policy.allows_egress_via_hostname(guest_dst, Protocol::Tcp, shared, source)
+fn first_flight_is_opaque(sni: Option<&str>, initial_buf: &[u8]) -> bool {
+    sni.is_some()
+        || initial_buf.is_empty()
+        || initial_buf.first() == Some(&0x16)
+        || (!is_http2_preface_prefix(initial_buf)
+            && (!looks_like_http_request_prefix(initial_buf)
+                || first_line_is_not_http_request(initial_buf)))
 }
 
 /// Forward an HTTP CONNECT tunnel: dial the proxy, splice the handshake,
@@ -2358,16 +2376,104 @@ mod tests {
 
     #[tokio::test]
     async fn server_first_connection_skips_eager_connect_peek() {
+        assert_server_first_banner_is_immediate(
+            NetworkPolicy::default(),
+            Some(intercepting_tls_state()),
+        )
+        .await;
+    }
+
+    fn intercepting_tls_state() -> Arc<TlsState> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let tls_state = Arc::new(
+        Arc::new(
             TlsState::new(
                 microsandbox_types::TlsConfig::default(),
                 crate::secrets::handle::SecretsHandle::new(SecretsConfig::default()),
             )
             .unwrap(),
+        )
+    }
+
+    /// NATS shape: the server greets first, then the client's first line
+    /// starts with `CONNECT {`. A host-scoped secret makes the proxy gather
+    /// the first flight while it relays the greeting.
+    #[tokio::test]
+    async fn client_connect_line_after_server_greeting_is_relayed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"INFO {}\r\n").await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
+        let (to_tx, mut to_rx) = mpsc::channel::<Bytes>(8);
+        spawn_tcp_proxy(
+            &tokio::runtime::Handle::current(),
+            addr,
+            addr,
+            from_rx,
+            to_tx,
+            Arc::new(SharedState::new(4)),
+            Arc::new(NetworkPolicy::default()),
+            Arc::new(make_host_bound_secret("$KEY", "v", "api.example.com")),
+            Some(intercepting_tls_state()),
+            false,
+            Arc::new(ProxyConnectState::new()),
+            None,
         );
 
-        assert_server_first_banner_is_immediate(NetworkPolicy::default(), Some(tls_state)).await;
+        let greeting = tokio::time::timeout(Duration::from_secs(1), to_rx.recv())
+            .await
+            .expect("server greeting was not relayed")
+            .expect("proxy closed before relaying the server greeting");
+        assert_eq!(greeting, b"INFO {}\r\n"[..]);
+
+        let client_line = b"CONNECT {\"verbose\":false}\r\nPING\r\n";
+        from_tx.send(Bytes::from_static(client_line)).await.unwrap();
+        drop(from_tx);
+
+        let received = tokio::time::timeout(Duration::from_secs(7), server)
+            .await
+            .expect("proxy did not close the upstream connection")
+            .unwrap();
+        assert_eq!(received, client_line);
+    }
+
+    #[tokio::test]
+    async fn chunk_after_forwarded_first_flight_is_relayed() {
+        let (addr, sink) = spawn_sink().await;
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
+        let (to_tx, _to_rx) = mpsc::channel::<Bytes>(8);
+        let headers: &[u8] =
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n";
+        from_tx.send(Bytes::from_static(headers)).await.unwrap();
+        from_tx.send(Bytes::from_static(b"C")).await.unwrap();
+        drop(from_tx);
+
+        let result = TcpProxy::new(
+            None,
+            addr,
+            UpstreamTcpTarget::direct(addr),
+            from_rx,
+            to_tx,
+            Arc::new(SharedState::new(4)),
+            Arc::new(NetworkPolicy::default()),
+            Arc::new(make_host_bound_secret("$KEY", "v", "api.example.com")),
+            Some(intercepting_tls_state()),
+            false,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            tokio::sync::watch::channel(None).1,
+        )
+        .try_run()
+        .await;
+
+        assert_eq!(sink.await.unwrap(), [headers, b"C"].concat());
+        result.unwrap();
     }
 
     async fn relay_through_proxy(
@@ -2444,6 +2550,141 @@ mod tests {
         .unwrap();
 
         handle.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn plain_http_unrelated_domain_preserves_any_host_secret_switches() {
+        for allow_by_address in [false, true] {
+            let (addr, sink) = spawn_sink().await;
+            let mut rules = vec![allow_https("unused.example")];
+            if allow_by_address {
+                rules.insert(
+                    0,
+                    Rule::allow_egress(Destination::Cidr("127.0.0.0/8".parse().unwrap())),
+                );
+            }
+            let policy = Arc::new(NetworkPolicy {
+                default_egress: if allow_by_address {
+                    Action::Deny
+                } else {
+                    Action::Allow
+                },
+                default_ingress: Action::Allow,
+                rules,
+            });
+            let secrets = make_plain_http_secret("$MSB_KEY", "real-secret", false);
+            // Exercise proxy handler selection, not just the handler directly:
+            // both requests are permitted, and this secret has no host pin.
+            let chunks = vec![
+                b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+                b"GET /two HTTP/1.1\r\nHost: b.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+            ];
+            let expected = String::from_utf8(chunks.concat())
+                .unwrap()
+                .replace("$MSB_KEY", "real-secret");
+
+            let wire = tokio::time::timeout(
+                Duration::from_secs(10),
+                relay_chunks_through_proxy_with_policy(
+                    chunks,
+                    Arc::new(SharedState::new(4)),
+                    policy,
+                    secrets,
+                    sink,
+                    addr,
+                ),
+            )
+            .await
+            .expect("proxy did not finish the host-switch requests");
+
+            assert_eq!(
+                String::from_utf8(wire).unwrap(),
+                expected,
+                "address rule: {allow_by_address}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_unrelated_domain_keeps_scoped_secret_host_pin() {
+        for allow_by_address in [false, true] {
+            let (addr, sink) = spawn_sink().await;
+            let mut rules = vec![allow_https("unused.example")];
+            if allow_by_address {
+                rules.insert(
+                    0,
+                    Rule::allow_egress(Destination::Cidr("127.0.0.0/8".parse().unwrap())),
+                );
+            }
+            let policy = Arc::new(NetworkPolicy {
+                default_egress: if allow_by_address {
+                    Action::Deny
+                } else {
+                    Action::Allow
+                },
+                default_ingress: Action::Allow,
+                rules,
+            });
+            let shared = Arc::new(shared_with("a.example", "127.0.0.1"));
+            let mut secrets = make_host_bound_secret("$MSB_KEY", "real-secret", "a.example");
+            secrets.secrets[0].require_tls_identity = false;
+            // A broad network allowance must not let a secret selected for the
+            // first host reach a different host on the same keep-alive connection.
+            let chunks = vec![
+                b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+                b"GET /two HTTP/1.1\r\nHost: b.example\r\nAuthorization: $MSB_KEY\r\n\r\n".to_vec(),
+            ];
+
+            let wire = tokio::time::timeout(
+                Duration::from_secs(10),
+                relay_chunks_through_proxy_with_policy(chunks, shared, policy, secrets, sink, addr),
+            )
+            .await
+            .expect("proxy did not reject the scoped-secret host switch");
+
+            assert_eq!(
+                wire, b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuthorization: real-secret\r\n\r\n",
+                "address rule: {allow_by_address}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn line_protocol_on_address_rule_skips_unrelated_domain_authority() {
+        let (addr, sink) = spawn_sink().await;
+        let policy = Arc::new(NetworkPolicy {
+            default_egress: Action::Deny,
+            default_ingress: Action::Allow,
+            rules: vec![
+                Rule {
+                    direction: crate::policy::Direction::Egress,
+                    destination: Destination::Cidr("127.0.0.1/32".parse().unwrap()),
+                    protocols: vec![Protocol::Tcp],
+                    ports: vec![PortRange::single(addr.port())],
+                    action: Action::Allow,
+                },
+                allow_https("unused.example"),
+            ],
+        });
+        let chunks: Vec<Vec<u8>> = vec![
+            b"CONNECT {\"verbose\":false}\r\nPING\r\n".to_vec(),
+            b"SUB > 1\r\n".to_vec(),
+            b"PUB foo 2\r\nhi\r\n".to_vec(),
+            b"HPUB a.b _INBOX.x.2 22 24\r\nNATS/1.0\r\nA: b\r\n\r\nhi\r\n".to_vec(),
+        ];
+        let want = chunks.concat();
+
+        let wire = relay_chunks_through_proxy_with_policy(
+            chunks,
+            Arc::new(SharedState::new(4)),
+            policy,
+            SecretsConfig::default(),
+            sink,
+            addr,
+        )
+        .await;
+
+        assert_eq!(wire, want);
     }
 
     #[tokio::test]
@@ -2642,6 +2883,112 @@ mod tests {
     const H2_END_STREAM: u8 = 0x1;
     const H2_END_HEADERS: u8 = 0x4;
 
+    async fn relay_h2c_with_unrelated_domain_and_scoped_secret(
+        chunks: Vec<Vec<u8>>,
+        allow_by_address: bool,
+    ) -> Vec<u8> {
+        let (addr, sink) = spawn_sink().await;
+        let mut rules = vec![allow_https("unused.example")];
+        if allow_by_address {
+            rules.insert(
+                0,
+                Rule::allow_egress(Destination::Cidr("127.0.0.0/8".parse().unwrap())),
+            );
+        }
+        let policy = Arc::new(NetworkPolicy {
+            default_egress: if allow_by_address {
+                Action::Deny
+            } else {
+                Action::Allow
+            },
+            default_ingress: Action::Allow,
+            rules,
+        });
+        // Permit plaintext substitution in principle, but do not provide a
+        // trusted identity: an HTTP/2 authority alone cannot authorize a secret.
+        let mut secrets = make_host_bound_secret("$MSB_KEY", "real-secret", "allowed.example");
+        secrets.secrets[0].require_tls_identity = false;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            relay_chunks_through_proxy_with_policy(
+                chunks,
+                Arc::new(SharedState::new(4)),
+                policy,
+                secrets,
+                sink,
+                addr,
+            ),
+        )
+        .await
+        .expect("proxy did not finish the HTTP/2 requests")
+    }
+
+    #[tokio::test]
+    async fn h2c_unrelated_domain_allows_requests_without_secret_placeholders() {
+        for allow_by_address in [false, true] {
+            let wire = relay_h2c_with_unrelated_domain_and_scoped_secret(
+                vec![h2c_first_request(b"allowed.example")],
+                allow_by_address,
+            )
+            .await;
+
+            assert_eq!(
+                wire,
+                h2c_first_request_wire(b"allowed.example"),
+                "address rule: {allow_by_address}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn h2c_unrelated_domain_still_blocks_malformed_hpack() {
+        for allow_by_address in [false, true] {
+            let malformed = h2_frame(
+                H2_HEADERS,
+                H2_END_STREAM | H2_END_HEADERS,
+                3,
+                &[0x82, 0x86, 0x84, 0xbe, 0xff],
+            );
+            let wire = relay_h2c_with_unrelated_domain_and_scoped_secret(
+                vec![h2c_first_request(b"allowed.example"), malformed],
+                allow_by_address,
+            )
+            .await;
+
+            // The valid first stream passes; the truncated HPACK integer in
+            // the next stream must close the connection before it is forwarded.
+            assert_eq!(
+                wire,
+                h2c_first_request_wire(b"allowed.example"),
+                "address rule: {allow_by_address}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn h2c_unrelated_domain_still_blocks_unverified_scoped_secret() {
+        for allow_by_address in [false, true] {
+            // Reuse the first request's authority, then encode an unindexed
+            // Authorization header containing the scoped placeholder.
+            let mut block = vec![0x82, 0x86, 0x84, 0xbe, 0x00, 13];
+            block.extend_from_slice(b"authorization");
+            block.push(8);
+            block.extend_from_slice(b"$MSB_KEY");
+            let secret_request = h2_frame(H2_HEADERS, H2_END_STREAM | H2_END_HEADERS, 3, &block);
+            let wire = relay_h2c_with_unrelated_domain_and_scoped_secret(
+                vec![h2c_first_request(b"allowed.example"), secret_request],
+                allow_by_address,
+            )
+            .await;
+
+            assert_eq!(
+                wire,
+                h2c_first_request_wire(b"allowed.example"),
+                "address rule: {allow_by_address}",
+            );
+        }
+    }
+
     #[tokio::test]
     async fn h2c_malformed_hpack_block_is_blocked_under_domain_policy() {
         // Prior-knowledge HTTP/2 whose only HEADERS block is `ff`: a truncated
@@ -2741,19 +3088,7 @@ mod tests {
 
     #[test]
     fn strict_hostname_allow_blocks_sni_authority_before_tcp_dial() {
-        let dst = SocketAddr::new("127.0.0.1".parse().unwrap(), 443);
-        let shared = shared_with("allowed.example", "127.0.0.1");
-        let policy = NetworkPolicy {
-            default_egress: Action::Deny,
-            default_ingress: Action::Allow,
-            rules: vec![allow_tcp("allowed.example", dst.port())],
-        };
-
-        assert!(strict_hostname_allow_is_opaque(
-            true,
-            &policy,
-            dst,
-            &shared,
+        assert!(first_flight_is_opaque(
             Some("allowed.example"),
             &synthetic_client_hello("allowed.example"),
         ));
@@ -2761,42 +3096,12 @@ mod tests {
 
     #[test]
     fn strict_hostname_allow_blocks_tls_without_sni_before_tcp_dial() {
-        let dst = SocketAddr::new("127.0.0.1".parse().unwrap(), 443);
-        let shared = shared_with("allowed.example", "127.0.0.1");
-        let policy = NetworkPolicy {
-            default_egress: Action::Deny,
-            default_ingress: Action::Allow,
-            rules: vec![allow_tcp("allowed.example", dst.port())],
-        };
-
-        assert!(strict_hostname_allow_is_opaque(
-            true,
-            &policy,
-            dst,
-            &shared,
-            None,
-            &[0x16, 0x03, 0x01],
-        ));
+        assert!(first_flight_is_opaque(None, &[0x16, 0x03, 0x01]));
     }
 
     #[test]
     fn strict_hostname_allow_leaves_plain_http_for_authority_validation() {
-        let dst = SocketAddr::new("127.0.0.1".parse().unwrap(), 80);
-        let shared = shared_with("allowed.example", "127.0.0.1");
-        let policy = NetworkPolicy {
-            default_egress: Action::Deny,
-            default_ingress: Action::Allow,
-            rules: vec![allow_tcp("allowed.example", dst.port())],
-        };
-
-        assert!(!strict_hostname_allow_is_opaque(
-            true,
-            &policy,
-            dst,
-            &shared,
-            None,
-            b"GET / HTTP/1.1\r\n",
-        ));
+        assert!(!first_flight_is_opaque(None, b"GET / HTTP/1.1\r\n"));
     }
 
     #[tokio::test]
@@ -2884,6 +3189,310 @@ mod tests {
             proxy_connect.status(),
             ProxyConnectStatus::UpstreamConnectFailed
         );
+    }
+
+    #[tokio::test]
+    async fn strict_plain_tcp_relays_websocket_ping_after_upgrade() {
+        check_websocket_ping(None).await;
+    }
+
+    #[tokio::test]
+    async fn strict_websocket_ping_after_gzip_chunked_response_on_same_connection() {
+        const GET: &[u8] =
+            b"GET /first HTTP/1.1\r\nHost: allowed.example\r\nConnection: TE\r\nTE: gzip\r\n\r\n";
+        // One chunk containing the gzip member for "ok", followed by the last chunk.
+        const OK: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n16\r\n\
+            \x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\xcf\x06\x00\x47\xdd\xdc\x79\x02\x00\x00\x00\r\n0\r\n\r\n";
+        check_websocket_ping(Some((GET, OK))).await;
+    }
+
+    async fn check_websocket_ping(previous: Option<(&'static [u8], &'static [u8])>) {
+        const REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: allowed.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        const RESPONSE: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+        const PING: &[u8] = &[0x89, 0x80, 1, 2, 3, 4];
+        let check = async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (from_tx, from_rx) = mpsc::channel(4);
+            let (to_tx, mut to_rx) = mpsc::channel(4);
+            let policy = NetworkPolicy::none()
+                .allow_domain("allowed.example")
+                .unwrap();
+            spawn_tcp_proxy(
+                &tokio::runtime::Handle::current(),
+                addr,
+                addr,
+                from_rx,
+                to_tx,
+                Arc::new(shared_with("allowed.example", "127.0.0.1")),
+                Arc::new(policy),
+                Arc::new(SecretsConfig::default()),
+                None,
+                true,
+                Arc::new(ProxyConnectState::new()),
+                None,
+            );
+            let exchanges = previous.into_iter().chain([(REQUEST, RESPONSE)]);
+            let client_exchanges = exchanges.clone();
+            let client = async {
+                for (request, response) in client_exchanges {
+                    from_tx.send(Bytes::from_static(request)).await.unwrap();
+                    let mut received = Vec::new();
+                    while received.len() < response.len() {
+                        received.extend_from_slice(
+                            &to_rx.recv().await.expect("closed during HTTP exchange"),
+                        );
+                    }
+                    assert_eq!(received, response);
+                }
+                from_tx.send(Bytes::from_static(PING)).await.unwrap();
+            };
+            let server = async {
+                let (mut upstream, _) = listener.accept().await.unwrap();
+                for (request, response) in exchanges {
+                    let mut forwarded = vec![0; request.len()];
+                    upstream.read_exact(&mut forwarded).await.unwrap();
+                    assert_eq!(forwarded, request);
+                    upstream.write_all(response).await.unwrap();
+                }
+                let mut ping = [0; PING.len()];
+                upstream
+                    .read_exact(&mut ping)
+                    .await
+                    .expect("upstream should receive the ping after the upgrade");
+                assert_eq!(ping, PING);
+            };
+            tokio::join!(client, server);
+        };
+        tokio::time::timeout(Duration::from_secs(5), check)
+            .await
+            .expect("WebSocket relay timed out");
+    }
+
+    #[tokio::test]
+    async fn strict_mode_blocks_plain_tcp_non_http_under_hostname_allow() {
+        for chunks in [
+            vec![b"SSH-2.0-OpenSSH_9.0\r\n".to_vec()],
+            vec![b"SSH-2.0".to_vec(), b"-OpenSSH_9.0\r\n".to_vec()],
+            vec![
+                b"GET /one HTTP/1.1\r\nHost: allowed.example\r\n\r\n".to_vec(),
+                b"SSH-2.0-OpenSSH_9.0\r\n".to_vec(),
+            ],
+        ] {
+            let (addr, sink) = spawn_sink().await;
+            let shared = Arc::new(shared_with("allowed.example", "127.0.0.1"));
+            let policy = Arc::new(NetworkPolicy {
+                default_egress: Action::Deny,
+                default_ingress: Action::Allow,
+                rules: vec![allow_tcp("allowed.example", addr.port())],
+            });
+            let proxy_connect = Arc::new(ProxyConnectState::new());
+            let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
+            let (to_tx, _to_rx) = mpsc::channel::<Bytes>(8);
+            let expect_http_first = chunks.len() == 2 && chunks[0].starts_with(b"GET ");
+
+            for chunk in &chunks {
+                from_tx.send(Bytes::from(chunk.clone())).await.unwrap();
+            }
+            drop(from_tx);
+
+            TcpProxy::new(
+                None,
+                addr,
+                UpstreamTcpTarget::direct(addr),
+                from_rx,
+                to_tx,
+                shared,
+                policy,
+                Arc::new(SecretsConfig::default()),
+                None,
+                true,
+                proxy_connect,
+                None,
+                tokio::sync::watch::channel(None).1,
+            )
+            .try_run()
+            .await
+            .unwrap();
+
+            if expect_http_first {
+                assert_eq!(sink.await.unwrap(), chunks[0]);
+            } else {
+                // Single-chunk non-HTTP may deny before dialing; drop sink if still waiting.
+                let wire = match tokio::time::timeout(Duration::from_millis(200), sink).await {
+                    Ok(wire) => wire.unwrap(),
+                    Err(_) => Vec::new(),
+                };
+                assert!(
+                    wire.is_empty(),
+                    "non-HTTP payload reached upstream under strict hostname allow: {wire:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_strict_allows_plain_tcp_non_http_under_hostname_allow() {
+        let (addr, sink) = spawn_sink().await;
+        let shared = Arc::new(shared_with("allowed.example", "127.0.0.1"));
+        let policy = Arc::new(NetworkPolicy {
+            default_egress: Action::Deny,
+            default_ingress: Action::Allow,
+            rules: vec![allow_tcp("allowed.example", addr.port())],
+        });
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
+        let (to_tx, _to_rx) = mpsc::channel::<Bytes>(8);
+        let payload = b"SSH-2.0-OpenSSH_9.0\r\n";
+        from_tx.send(Bytes::from_static(payload)).await.unwrap();
+        drop(from_tx);
+
+        TcpProxy::new(
+            None,
+            addr,
+            UpstreamTcpTarget::direct(addr),
+            from_rx,
+            to_tx,
+            shared,
+            policy,
+            Arc::new(SecretsConfig::default()),
+            None,
+            false,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            tokio::sync::watch::channel(None).1,
+        )
+        .try_run()
+        .await
+        .unwrap();
+
+        assert_eq!(sink.await.unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn strict_hostname_plain_tcp_allows_h2c_and_blocks_fake_h2c_preface() {
+        let (addr, sink) = spawn_sink().await;
+        let shared = Arc::new(shared_with("allowed.example", "127.0.0.1"));
+        let policy = Arc::new(NetworkPolicy {
+            default_egress: Action::Deny,
+            default_ingress: Action::Allow,
+            rules: vec![allow_tcp("allowed.example", addr.port())],
+        });
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
+        let (to_tx, _to_rx) = mpsc::channel::<Bytes>(8);
+        let req = h2c_first_request(b"allowed.example");
+        from_tx.send(Bytes::from(req)).await.unwrap();
+        drop(from_tx);
+
+        TcpProxy::new(
+            None,
+            addr,
+            UpstreamTcpTarget::direct(addr),
+            from_rx,
+            to_tx,
+            shared,
+            policy.clone(),
+            Arc::new(SecretsConfig::default()),
+            None,
+            true,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            tokio::sync::watch::channel(None).1,
+        )
+        .try_run()
+        .await
+        .unwrap();
+
+        assert_eq!(
+            sink.await.unwrap(),
+            h2c_first_request_wire(b"allowed.example")
+        );
+
+        let (addr2, sink2) = spawn_sink().await;
+        let shared2 = Arc::new(shared_with("allowed.example", "127.0.0.1"));
+        let policy2 = Arc::new(NetworkPolicy {
+            default_egress: Action::Deny,
+            default_ingress: Action::Allow,
+            rules: vec![allow_tcp("allowed.example", addr2.port())],
+        });
+        let (from_tx2, from_rx2) = mpsc::channel::<Bytes>(8);
+        let (to_tx2, _to_rx2) = mpsc::channel::<Bytes>(8);
+        from_tx2
+            .send(Bytes::from_static(b"PRI * HTTP/2.0\r\n"))
+            .await
+            .unwrap();
+        from_tx2
+            .send(Bytes::from_static(b"SSH-2.0-OpenSSH_9.0\r\n"))
+            .await
+            .unwrap();
+        drop(from_tx2);
+
+        let _ = TcpProxy::new(
+            None,
+            addr2,
+            UpstreamTcpTarget::direct(addr2),
+            from_rx2,
+            to_tx2,
+            shared2,
+            policy2,
+            Arc::new(SecretsConfig::default()),
+            None,
+            true,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            tokio::sync::watch::channel(None).1,
+        )
+        .try_run()
+        .await;
+
+        assert!(sink2.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn strict_hostname_plain_tcp_blocks_non_http_after_dns_ttl_expires() {
+        let (addr, sink) = spawn_sink().await;
+        let shared = Arc::new(SharedState::new(4));
+        shared.cache_resolved_hostname(
+            "allowed.example",
+            crate::netstack::shared::ResolvedHostnameFamily::Ipv4,
+            [addr.ip()],
+            Duration::from_millis(20),
+        );
+        let policy = Arc::new(NetworkPolicy {
+            default_egress: Action::Deny,
+            default_ingress: Action::Allow,
+            rules: vec![allow_tcp("allowed.example", addr.port())],
+        });
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
+        let (to_tx, _to_rx) = mpsc::channel::<Bytes>(8);
+
+        from_tx.send(Bytes::from_static(b"GET ")).await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = from_tx
+                .send(Bytes::from_static(b"SSH-2.0-OpenSSH_9.0\r\n"))
+                .await;
+        });
+
+        let result = TcpProxy::new(
+            None,
+            addr,
+            UpstreamTcpTarget::direct(addr),
+            from_rx,
+            to_tx,
+            shared,
+            policy,
+            Arc::new(SecretsConfig::default()),
+            None,
+            true,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            tokio::sync::watch::channel(None).1,
+        )
+        .try_run()
+        .await;
+
+        result.unwrap();
+        assert!(sink.await.unwrap().is_empty());
     }
 
     #[tokio::test]

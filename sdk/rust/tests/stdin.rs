@@ -31,7 +31,7 @@ async fn stdin_bytes_writes_payload_larger_than_pipe_capacity() {
     let expected_sha = hex::encode(Sha256::digest(&payload));
 
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -75,7 +75,7 @@ async fn stdin_bytes_waits_for_slow_reader() {
     let expected_sha = hex::encode(Sha256::digest(&payload));
 
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -130,7 +130,7 @@ async fn stdin_pipe_streams_chunks_in_order() {
     let total_bytes = payload.len();
 
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -186,7 +186,7 @@ async fn stdin_pipe_streams_chunks_in_order() {
 async fn stdin_bytes_allows_child_to_exit_without_draining_input() {
     let name = "stdin-early-exit";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -234,7 +234,7 @@ async fn stdin_bytes_reports_broken_pipe_when_child_closes_stdin_early() {
     let payload = vec![b'z'; ONE_MIB];
 
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -336,7 +336,7 @@ async fn stdin_null_finite_retained_and_pty_lifetimes() {
 
     let name = "stdin-mode-lifetimes";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()

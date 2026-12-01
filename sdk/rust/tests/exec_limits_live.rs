@@ -24,7 +24,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 async fn larger_exec_windows_still_backpressure_and_release_on_cancel() {
     let name = "exec-limits-live";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine:3.20")
+        .image("ghcr.io/superradcompany/ci/alpine:3.20")
         .cpus(1)
         .memory(512)
         .create()

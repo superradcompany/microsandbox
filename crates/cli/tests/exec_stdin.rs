@@ -95,7 +95,7 @@ async fn run_forwards_piped_input() {
             "1",
             "--memory",
             "512M",
-            "mirror.gcr.io/library/alpine",
+            "ghcr.io/superradcompany/ci/alpine",
             "--",
             "cat",
         ],
@@ -115,7 +115,7 @@ async fn run_stops_forwarding_when_the_command_stops_reading() {
         &[
             "run",
             "--quiet",
-            "mirror.gcr.io/library/alpine",
+            "ghcr.io/superradcompany/ci/alpine",
             "--",
             "sh",
             "-c",
@@ -133,7 +133,7 @@ async fn run_stops_forwarding_when_the_command_stops_reading() {
 async fn tty_commands_see_the_end_of_piped_input() {
     let name = "cli-tty-stdin-eof";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -149,7 +149,7 @@ async fn tty_commands_see_the_end_of_piped_input() {
                 "run",
                 "--quiet",
                 "--tty",
-                "mirror.gcr.io/library/alpine",
+                "ghcr.io/superradcompany/ci/alpine",
                 "--",
                 "cat",
             ],
@@ -178,7 +178,7 @@ async fn tty_commands_see_the_end_of_piped_input() {
 async fn exec_exits_before_host_stdin_closes() {
     let name = "cli-exec-open-stdin";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -230,7 +230,7 @@ async fn exec_exits_before_host_stdin_closes() {
 async fn captured_exec_timeout_does_not_wait_for_host_stdin() {
     let name = "cli-exec-captured-timeout";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -272,7 +272,7 @@ async fn captured_exec_timeout_does_not_wait_for_host_stdin() {
 async fn exec_forwards_input_and_handles_closed_guest_stdin() {
     let name = "cli-exec-stdin-bytes";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -344,7 +344,7 @@ async fn exec_accepts_delayed_nonblocking_stdin() {
 
     let name = "cli-exec-nonblocking-stdin";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -403,7 +403,7 @@ async fn no_stdin_gives_guest_eof_without_consuming_host_input() {
 
     let name = "cli-no-stdin";
     let new_names = ["cli-run-no-stdin", "cli-run-no-stdin-tty"];
-    let image = "mirror.gcr.io/library/alpine";
+    let image = "ghcr.io/superradcompany/ci/alpine";
     let sandbox = Sandbox::builder(name)
         .image(image)
         .cpus(1)

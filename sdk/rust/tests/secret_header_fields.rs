@@ -288,7 +288,7 @@ async fn exercise_header_policy(http2: bool) -> Result<()> {
     };
 
     let sb = Sandbox::builder(name)
-        .image("mirror.gcr.io/curlimages/curl")
+        .image("ghcr.io/superradcompany/ci/curl")
         .cpus(1)
         .memory(256)
         .user("0")
