@@ -191,6 +191,91 @@ async fn log_stream_includes_rotated_exec_files() {
     assert_eq!(entries[1].data.as_ref(), b"from active");
 }
 
+fn system_texts(entries: &[logs::LogEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.source == LogSource::System)
+        .map(|e| String::from_utf8_lossy(&e.data).into_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn log_stream_includes_rotated_runtime_files() {
+    let name = "log-stream-rotated-runtime";
+    let log_dir = make_log_dir(name);
+    write_lines(
+        &log_dir.join("runtime.log.2"),
+        &["2026-05-01T07:00:00.000Z INFO oldest".to_string()],
+    );
+    write_lines(
+        &log_dir.join("runtime.log.1"),
+        &["2026-05-01T08:00:00.000Z INFO older".to_string()],
+    );
+    write_lines(
+        &log_dir.join("runtime.log"),
+        &["2026-05-01T09:00:00.000Z INFO active".to_string()],
+    );
+
+    let stream = logs::log_stream(
+        name,
+        &LogStreamOptions {
+            sources: vec![LogSource::System],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open stream");
+    let entries: Vec<_> = stream.try_collect().await.expect("drain stream");
+
+    assert_eq!(
+        system_texts(&entries),
+        ["INFO oldest\n", "INFO older\n", "INFO active\n"]
+    );
+}
+
+#[tokio::test]
+async fn log_stream_resume_from_cursor_follows_runtime_log_rotation() {
+    let name = "log-stream-resume-runtime-rotation";
+    let log_dir = make_log_dir(name);
+    let runtime_log = log_dir.join("runtime.log");
+    write_lines(
+        &runtime_log,
+        &[
+            "2026-05-01T10:00:00.000Z INFO a".to_string(),
+            "2026-05-01T10:00:01.000Z INFO b".to_string(),
+        ],
+    );
+    let opts = LogStreamOptions {
+        sources: vec![LogSource::System],
+        ..Default::default()
+    };
+    let stream = logs::log_stream(name, &opts).await.expect("first stream");
+    let entries: Vec<_> = stream.try_collect().await.expect("drain first stream");
+    assert_eq!(system_texts(&entries).len(), 2);
+    let cursor_after_a = entries[0].cursor.clone();
+
+    // Rotate the way the runtime does: rename the live file to `.1`
+    // and start a fresh one.
+    std::fs::rename(&runtime_log, log_dir.join("runtime.log.1")).expect("rotate");
+    write_lines(
+        &runtime_log,
+        &["2026-05-01T10:00:02.000Z INFO c".to_string()],
+    );
+
+    let stream = logs::log_stream(
+        name,
+        &LogStreamOptions {
+            start: LogStreamStart::From(cursor_after_a),
+            ..opts
+        },
+    )
+    .await
+    .expect("resumed stream");
+    let entries: Vec<_> = stream.try_collect().await.expect("drain resumed stream");
+
+    assert_eq!(system_texts(&entries), ["INFO b\n", "INFO c\n"]);
+}
+
 #[tokio::test]
 async fn log_stream_resume_from_cursor_continues_after_seen_entries() {
     let name = "log-stream-resume";

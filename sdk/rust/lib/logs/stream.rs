@@ -748,7 +748,7 @@ mod tests {
         LogFileConfig {
             filename: "runtime.log",
             format: LogFileFormat::Text,
-            max_rotation_index: 0,
+            max_rotation_index: 4,
             produces: &[LogSource::System],
         },
         LogFileConfig {
