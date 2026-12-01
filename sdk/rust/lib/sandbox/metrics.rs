@@ -183,6 +183,14 @@ pub(crate) async fn local_metrics(
 /// Local-backend streaming metrics. Called from the
 /// [`SandboxOps::metrics_stream`](crate::context::SandboxOps::metrics_stream)
 /// impl on [`LocalContext`](crate::context::LocalContext).
+///
+/// The stream is pinned to the run it first observes and ends once that run is
+/// no longer the active `Running` run: when the sandbox stops or exits, when a
+/// restart supersedes it with a new run, or when the name is removed from the
+/// catalog. A caller that restarts the sandbox opens a fresh stream, which
+/// observes the new run. Transient conditions — a missing metrics slot or a
+/// catalog read error — still surface as per-tick error items rather than
+/// ending the stream.
 #[cfg(feature = "local")]
 pub(crate) fn local_metrics_stream(
     backend: Arc<dyn Context>,
@@ -203,35 +211,63 @@ pub(crate) fn local_metrics_stream(
     };
 
     Box::pin(stream::unfold(
-        (tokio::time::interval(interval), backend, name, config),
-        move |(mut ticker, backend, name, config)| async move {
+        (
+            tokio::time::interval(interval),
+            backend,
+            name,
+            config,
+            None::<i32>,
+        ),
+        move |(mut ticker, backend, name, config, observed_run)| async move {
             ticker.tick().await;
-            let item = match backend.as_local() {
-                Some(local) => match local.db().await {
-                    Ok(pools) => match async {
-                        microsandbox_db::catalog::sandbox_query(pools.read())
-                            .await?
-                            .filter(sandbox_entity::Column::Name.eq(&name))
-                            .one(pools.read())
-                            .await
-                    }
-                    .await
-                    {
-                        Ok(Some(model)) => {
-                            let effective =
-                                model_effective_config(&model).unwrap_or_else(|| config.clone());
-                            metrics_for_sandbox(pools.read(), local, model.id, &effective).await
-                        }
-                        Ok(None) => Err(MicrosandboxError::SandboxNotFound(name.clone())),
-                        Err(e) => Err(e.into()),
-                    },
-                    Err(err) => Err(err),
-                },
-                None => Err(MicrosandboxError::local_only(
-                    Operation::SandboxMetricsStream,
-                )),
+            let Some(local) = backend.as_local() else {
+                return Some((
+                    Err(MicrosandboxError::local_only(
+                        Operation::SandboxMetricsStream,
+                    )),
+                    (ticker, backend, name, config, observed_run),
+                ));
             };
-            Some((item, (ticker, backend, name, config)))
+            let pools = match local.db().await {
+                Ok(pools) => pools,
+                Err(err) => {
+                    return Some((Err(err), (ticker, backend, name, config, observed_run)));
+                }
+            };
+            let model = match async {
+                microsandbox_db::catalog::sandbox_query(pools.read())
+                    .await?
+                    .filter(sandbox_entity::Column::Name.eq(&name))
+                    .one(pools.read())
+                    .await
+            }
+            .await
+            {
+                Ok(Some(model)) => model,
+                // The name is gone from the catalog: the stream can never
+                // produce another sample, so end it.
+                Ok(None) => return None,
+                Err(e) => {
+                    return Some((Err(e.into()), (ticker, backend, name, config, observed_run)));
+                }
+            };
+            let active_run = match LocalContext::load_active_run(pools.read(), model.id).await {
+                Ok(Some(active_run)) => active_run,
+                // No `Running` run for this name: the sandbox stopped, exited,
+                // or was never running. End rather than error every tick.
+                Ok(None) => return None,
+                Err(e) => {
+                    return Some((Err(e), (ticker, backend, name, config, observed_run)));
+                }
+            };
+            // A different run is now active — a restart or a reused name
+            // superseded the observed run. End the pinned stream.
+            if observed_run.is_some_and(|observed| observed != active_run.id) {
+                return None;
+            }
+            let effective = model_effective_config(&model).unwrap_or_else(|| config.clone());
+            let item = metrics_for_sandbox(pools.read(), local, model.id, &effective).await;
+            Some((item, (ticker, backend, name, config, Some(active_run.id))))
         },
     ))
 }
