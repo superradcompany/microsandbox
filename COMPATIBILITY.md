@@ -376,6 +376,8 @@ Customer checkpoint fixes retain original construction geometry separately from 
 
 External filesystem capture uses defaultable freeze tags and an `external_mounts_synced` acknowledgement; absence is not proof of writeback. A full checkpoint with external mounts fails closed without that proof. Restored exports retain exact transport/node/handle identities; strict is default, and relaxed mode uses explicit EIO/ESTALE backends without recreating host data. Source-local authorization and restore warning records are host-only files in the sandbox directory, not the guest-writable runtime share. Cross-host archive paths grant no host authority. Managed additional disk volumes carry standalone immutable generations and become child-private disks; incremental root-prefix selectors never omit them accidentally.
 
+On macOS, an external filesystem capture records host-deleted objects without open handles in the existing invalid-inode set. After restore, requests using those cached node IDs return ESTALE so the guest can look up the path again. Existing readers already handle this field, and strict restore still validates every captured object that was present at capture.
+
 For flat roots, `--with-image` archives may contain image configuration without layered EROFS/VMDK artifacts: the snapshot already supplies the whole root disk. Managed/tmpfs image dependencies still require the complete layered cache. An included layered cache must be complete even for a flat target; malformed partial bundles are not accepted. Older development readers that require layered artifacts refuse metadata-only bundles rather than silently cold-booting or substituting an image.
 
 ## 10. OCI Cache and Materializer ABI

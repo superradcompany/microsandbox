@@ -149,7 +149,12 @@ pub(super) fn capture(fs: &PassthroughFs) -> io::Result<Vec<u8>> {
     if fs.cfg.owned_checkpoint.is_some() {
         return owned::capture(fs);
     }
-    let inode_states = capture_inodes(fs, &BTreeSet::new())?;
+    let mut invalid_inodes = fs
+        .cfg
+        .external_checkpoint
+        .as_ref()
+        .map(|_| fs.invalid_inodes.read().unwrap().clone());
+    let inode_states = capture_inodes(fs, &BTreeSet::new(), invalid_inodes.as_mut())?;
     let inode_ids = inode_states
         .iter()
         .map(|state| state.inode)
@@ -212,9 +217,9 @@ pub(super) fn capture(fs: &PassthroughFs) -> io::Result<Vec<u8>> {
         files,
         dirs,
     };
-    if fs.cfg.external_checkpoint.is_none() {
+    let Some(invalid_inodes) = invalid_inodes else {
         return mobility::encode(KIND, &state, limit);
-    }
+    };
     if state.writeback {
         return Err(invalid_state(
             "external checkpoint cannot retain negotiated writeback cache",
@@ -242,7 +247,7 @@ pub(super) fn capture(fs: &PassthroughFs) -> io::Result<Vec<u8>> {
         &ExternalState {
             state,
             identities,
-            invalid_inodes: fs.invalid_inodes.read().unwrap().clone(),
+            invalid_inodes,
         },
         limit,
     )
@@ -533,7 +538,11 @@ fn object_identity(fs: &PassthroughFs, saved: &InodeState) -> io::Result<ObjectI
 //--------------------------------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-fn capture_inodes(fs: &PassthroughFs, excluded: &BTreeSet<u64>) -> io::Result<Vec<InodeState>> {
+fn capture_inodes(
+    fs: &PassthroughFs,
+    excluded: &BTreeSet<u64>,
+    _invalid_inodes: Option<&mut BTreeSet<u64>>,
+) -> io::Result<Vec<InodeState>> {
     let inodes = fs.inodes.read().unwrap();
     let mut states = Vec::new();
     for (inode_id, data) in inodes.iter() {
@@ -560,7 +569,11 @@ fn capture_inodes(fs: &PassthroughFs, excluded: &BTreeSet<u64>) -> io::Result<Ve
 }
 
 #[cfg(target_os = "macos")]
-fn capture_inodes(fs: &PassthroughFs, excluded: &BTreeSet<u64>) -> io::Result<Vec<InodeState>> {
+fn capture_inodes(
+    fs: &PassthroughFs,
+    excluded: &BTreeSet<u64>,
+    mut invalid_inodes: Option<&mut BTreeSet<u64>>,
+) -> io::Result<Vec<InodeState>> {
     let root_path = fd_path(fs.root_fd.as_raw_fd())?;
     let tracked = fs
         .inodes
@@ -584,8 +597,17 @@ fn capture_inodes(fs: &PassthroughFs, excluded: &BTreeSet<u64>) -> io::Result<Ve
         } else {
             let fd = match open_macos_inode_for_path(fs, inode_id) {
                 Ok(fd) => fd,
-                Err(_) if host_object_gone(fs, inode_id, &data) => continue,
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if let Some(invalid_inodes) = invalid_inodes.as_deref_mut()
+                        && host_object_gone(fs, inode_id, &data)
+                    {
+                        // Guests can still cache this node ID. Restore must return ESTALE
+                        // for it so the guest can resolve the name again.
+                        invalid_inodes.insert(inode_id);
+                        continue;
+                    }
+                    return Err(err);
+                }
             };
             let path = fd_path(fd.as_raw_fd())?;
             relative_components(&root_path, &path)?
@@ -1366,37 +1388,31 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn capture_skips_host_deleted_inode_without_handles() {
+    fn external_restore_marks_host_deleted_inode_stale() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("data"), b"old").unwrap();
-        let source = backend(root.path());
+        let source = external_backend(root.path(), false, false);
         source.init(FsOptions::empty()).unwrap();
         let entry = source.lookup(context(), 1, c"data").unwrap();
         std::fs::remove_file(root.path().join("data")).unwrap();
 
         let encoded = capture(&source).unwrap();
-        let destination = backend(root.path());
+        let destination = external_backend(root.path(), false, false);
         restore(&destination, &encoded).unwrap();
-        assert!(
-            destination
-                .inodes
-                .read()
-                .unwrap()
-                .get(&entry.inode)
-                .is_none()
-        );
+        assert_eq!(destination.request_error(entry.inode), Some(116));
 
         std::fs::write(root.path().join("data"), b"new").unwrap();
         let fresh = destination.lookup(context(), 1, c"data").unwrap();
         assert_ne!(fresh.inode, entry.inode);
+        assert_eq!(destination.request_error(fresh.inode), None);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn capture_refuses_host_deleted_inode_with_open_handle() {
+    fn external_capture_refuses_host_deleted_inode_with_open_handle() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("data"), b"old").unwrap();
-        let source = backend(root.path());
+        let source = external_backend(root.path(), false, false);
         source.init(FsOptions::empty()).unwrap();
         let entry = source.lookup(context(), 1, c"data").unwrap();
         source.open(context(), entry.inode, false, 0).unwrap();
