@@ -488,7 +488,7 @@ jobs:
             agentd_target: aarch64-unknown-linux-musl
             libkrunfw_file: libkrunfw.so.5.6.1
           - target: darwin-aarch64
-            runner: macos-15
+            runner: ${{ vars.CI_MACOS_ARM64_RUNNER || 'macos-15' }}
             os: darwin
             agentd_target: ""
             libkrunfw_file: libkrunfw.5.dylib
@@ -1458,7 +1458,7 @@ jobs:
             runner: ubuntu-22.04-arm
             agentd: aarch64
           - platform: arm64-darwin
-            runner: macos-15
+            runner: ${{ vars.CI_MACOS_ARM64_RUNNER || 'macos-15' }}
             agentd: aarch64
           # RubyInstaller uses MinGW-ucrt, so this needs the windows-gnu Rust
           # target rather than the MSVC target used by the rest of Windows CI.
