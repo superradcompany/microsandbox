@@ -824,6 +824,26 @@ fn http1_noop_query_records_nothing() {
 }
 
 #[test]
+fn http1_noop_header_records_nothing() {
+    let logs = CapturedLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let config = noop_secret_config(|builder| builder.substitute_in_headers(true));
+    let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+    let result = handler
+        .substitute(b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-Key: $KEY\r\n\r\n")
+        .unwrap();
+
+    assert!(
+        std::str::from_utf8(result.as_ref())
+            .unwrap()
+            .contains("X-Key: $KEY"),
+        "the header substitution must have run for this test to mean anything"
+    );
+    assert!(substitution_records(&logs).is_empty());
+}
+
+#[test]
 fn http1_noop_basic_auth_records_nothing() {
     let logs = CapturedLogs::default();
     let _subscriber = tracing::subscriber::set_default(logs.clone());
@@ -893,5 +913,34 @@ fn chunked_body_repeated_placeholder_records_once() {
         body_records.len(),
         1,
         "repeated placeholder occurrences in one body record once"
+    );
+}
+
+#[test]
+fn pipelined_chunked_bodies_record_once_per_request_path() {
+    let logs = CapturedLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let config = single_secret_config(|builder| builder.substitute_in_body(true));
+    let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+
+    // Two pipelined chunked-body requests reach different endpoints with the
+    // same secret. Both substitutions must be reported: dedup is per request
+    // path, not per secret across the whole `substitute()` call.
+    handler
+        .substitute(
+            b"POST /a HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n$KEY\r\n0\r\n\r\n\
+              POST /b HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n$KEY\r\n0\r\n\r\n",
+        )
+        .unwrap();
+
+    let records = substitution_records(&logs);
+    let paths: Vec<&str> = records
+        .iter()
+        .filter(|record| record.fields["location"] == "body")
+        .map(|record| record.fields["path"].as_str())
+        .collect();
+    assert!(
+        paths.contains(&"/a") && paths.contains(&"/b"),
+        "each pipelined request's body must record its own path: {paths:?}"
     );
 }

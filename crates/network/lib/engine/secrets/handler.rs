@@ -435,16 +435,17 @@ impl EligibleSecret {
     /// Substitute this secret's placeholder in the headers portion, scoped by
     /// the secret's `headers` / `basic_auth` / `query` flags.
     ///
-    /// `original` is the request's pre-substitution header text; field names are
-    /// read from it so a value an earlier secret wrote into a header or query
-    /// name cannot be reported as this secret's field.
+    /// `original` is the request's pre-substitution header text, supplied only
+    /// when the observe target is enabled; field names are read from it so a
+    /// value an earlier secret wrote into a header or query name cannot be
+    /// reported as this secret's field. `None` skips that work entirely.
     fn substitute_in_headers(
         &self,
         headers: &str,
-        original: &str,
+        original: Option<&str>,
         hits: &mut Vec<SubstitutionHit>,
     ) -> String {
-        let mut original_lines = original.split("\r\n");
+        let mut original_lines = original.unwrap_or_default().split("\r\n");
         let mut result = String::with_capacity(headers.len());
         for (i, line) in headers.split("\r\n").enumerate() {
             if i > 0 {
@@ -885,12 +886,16 @@ impl SecretsHandler {
         });
     }
 
-    /// True when a body observation for `env_var` is already pending in the
-    /// current top-level `substitute()` call, so repeated placeholder
-    /// occurrences in a streamed body record at most once.
-    fn body_observation_pending(&self, env_var: &str) -> bool {
+    /// True when a body observation for `env_var` on the same request `path` is
+    /// already pending in the current top-level `substitute()` call, so repeated
+    /// placeholder occurrences in a streamed body record at most once. The path
+    /// keeps pipelined requests to different endpoints distinct, matching
+    /// [`Self::record_observation`].
+    fn body_observation_pending(&self, env_var: &str, path: Option<&str>) -> bool {
         self.pending_observations.iter().any(|observation| {
-            observation.env_var == env_var && observation.location == RequestLocation::Body
+            observation.env_var == env_var
+                && observation.location == RequestLocation::Body
+                && observation.path.as_deref() == path
         })
     }
 
@@ -1341,7 +1346,10 @@ impl SecretsHandler {
         let mut header_str = None;
         let mut body = None;
         let mut hits: Vec<SubstitutionHit> = Vec::new();
-        let original_headers = String::from_utf8_lossy(header_bytes);
+        // The pre-substitution header text is only needed to derive observation
+        // field names, so compute it only when the observe target is enabled.
+        let original_headers =
+            observations_enabled().then(|| String::from_utf8_lossy(header_bytes));
 
         for secret in &self.eligible_for_substitution {
             // Skip secrets that require TLS identity on non-intercepted connections.
@@ -1353,7 +1361,8 @@ impl SecretsHandler {
             if secret.may_substitute_in_headers(header_bytes) {
                 let current = header_str
                     .get_or_insert_with(|| String::from_utf8_lossy(header_bytes).into_owned());
-                *current = secret.substitute_in_headers(current, &original_headers, &mut hits);
+                *current =
+                    secret.substitute_in_headers(current, original_headers.as_deref(), &mut hits);
             }
 
             // Body substitution works on bytes so encoded payloads stay valid.
@@ -1774,10 +1783,16 @@ impl SecretsHandler {
 
         // Snapshot the original `:path` before any secret rewrites it, so the
         // query field name cannot carry a value an earlier secret substituted in.
-        let original_path = headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(b":path"))
-            .map(|(_, value)| String::from_utf8_lossy(value).into_owned());
+        // Only needed to derive the observation field, so compute it only when
+        // the observe target is enabled.
+        let original_path = if observations_enabled() {
+            headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(b":path"))
+                .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
+        } else {
+            None
+        };
 
         for secret in &self.eligible_for_substitution {
             if secret.require_tls_identity && !self.tls_intercepted {
@@ -1849,7 +1864,8 @@ impl SecretsHandler {
         header_bytes: &[u8],
         hits: &mut Vec<SubstitutionHit>,
     ) -> Option<String> {
-        let original_headers = String::from_utf8_lossy(header_bytes);
+        let original_headers =
+            observations_enabled().then(|| String::from_utf8_lossy(header_bytes));
         let mut header_str: Option<String> = None;
         for secret in &self.eligible_for_substitution {
             if secret.require_tls_identity && !self.tls_intercepted {
@@ -1858,7 +1874,7 @@ impl SecretsHandler {
             if secret.may_substitute_in_headers(header_bytes) {
                 let current = header_str
                     .get_or_insert_with(|| String::from_utf8_lossy(header_bytes).into_owned());
-                *current = secret.substitute_in_headers(current, &original_headers, hits);
+                *current = secret.substitute_in_headers(current, original_headers.as_deref(), hits);
             }
         }
 
@@ -1992,7 +2008,10 @@ impl SecretsHandler {
                     cursor += placeholder_len;
                     if observations_enabled()
                         && secret.value.as_str() != secret.placeholder.as_str()
-                        && !self.body_observation_pending(&secret.env_var)
+                        && !self.body_observation_pending(
+                            &secret.env_var,
+                            summary.as_ref().and_then(|summary| summary.path.as_deref()),
+                        )
                     {
                         let hit = secret.hit(RequestLocation::Body, "body");
                         self.record_observation(
@@ -8045,16 +8064,27 @@ mod tests {
     #[test]
     fn http2_noop_substitution_records_nothing() {
         let _guard = tracing::subscriber::set_default(EnableObservations);
-        // value == placeholder: the replacement changes nothing, so neither
-        // HTTP version records a substitution.
-        let config = make_config(vec![make_secret("$KEY", "$KEY", "api.example.com")]);
+        // value == placeholder: the replacement changes nothing, so no location
+        // in either HTTP version records a substitution.
+        let mut secret = make_secret("$KEY", "$KEY", "api.example.com");
+        secret.substitution.query = true;
+        let config = make_config(vec![secret]);
         let mut handler = SecretsHandler::new(&config, "api.example.com", true);
 
         let summary = RequestSummary::default();
-        let mut headers = vec![(b"x-key".to_vec(), b"$KEY".to_vec())];
+        let mut headers = vec![
+            (b":path".to_vec(), b"/?key=$KEY".to_vec()),
+            (b"x-key".to_vec(), b"$KEY".to_vec()),
+            // "user:$KEY" base64-encoded.
+            (b"authorization".to_vec(), b"Basic dXNlcjokS0VZ".to_vec()),
+        ];
         handler.substitute_http2_headers(&mut headers, &summary, 5);
 
-        assert!(handler.pending_observations.is_empty());
+        assert!(
+            handler.pending_observations.is_empty(),
+            "a degenerate secret must record nothing in any location: {} records",
+            handler.pending_observations.len()
+        );
     }
 
     #[test]
@@ -8142,6 +8172,31 @@ mod tests {
     }
 
     #[test]
+    fn disabled_observe_target_builds_no_http1_hits() {
+        let _guard = tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::new());
+
+        let mut secret = make_secret("$KEY", "real-secret", "api.example.com");
+        secret.substitution.query = true;
+        let config = make_config(vec![secret]);
+        let handler = SecretsHandler::new(&config, "api.example.com", true);
+
+        let mut hits: Vec<SubstitutionHit> = Vec::new();
+        let substituted = handler.substitute_header_bytes(
+            b"GET /?key=$KEY HTTP/1.1\r\nHost: api.example.com\r\nX-Key: $KEY\r\n\r\n",
+            &mut hits,
+        );
+
+        assert!(
+            substituted.is_some(),
+            "header substitution must still run for this test to mean anything"
+        );
+        assert!(
+            hits.is_empty(),
+            "a disabled observe target must build no HTTP/1 hits"
+        );
+    }
+
+    #[test]
     fn body_observation_pending_dedups_repeated_placeholders() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.example.com")]);
         let mut handler = SecretsHandler::new(&config, "api.example.com", true);
@@ -8158,7 +8213,11 @@ mod tests {
             http2_stream_id: None,
         });
 
-        assert!(handler.body_observation_pending("API_KEY"));
-        assert!(!handler.body_observation_pending("OTHER"));
+        assert!(handler.body_observation_pending("API_KEY", None));
+        assert!(!handler.body_observation_pending("OTHER", None));
+        assert!(
+            !handler.body_observation_pending("API_KEY", Some("/other")),
+            "a different request path must not be treated as a duplicate"
+        );
     }
 }
