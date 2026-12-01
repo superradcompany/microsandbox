@@ -1984,9 +1984,7 @@ impl LocalContext {
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<(PullResult, CachedImageMetadata)> {
         let platform = microsandbox_image::Platform::host_linux();
-        let image_ref: Reference = reference.parse().map_err(|e| {
-            MicrosandboxError::InvalidConfig(format!("invalid image reference: {e}"))
-        })?;
+        let image_ref = crate::sandbox::validation::parse_image_reference(reference)?;
         let options = PullOptions {
             pull_policy: Self::image_pull_policy(pull_policy),
             materialization,

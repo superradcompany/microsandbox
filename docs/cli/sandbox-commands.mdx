@@ -319,6 +319,18 @@ msb run alpine --net public --net-rule "deny@dns"
 
 </Accordion>
 
+## msb check
+
+Validate one Sandboxfile without creating a sandbox, pulling an image, or accessing the network. `msb check` is available only at the top level and does not select a destination.
+
+<CodeGroup>
+```bash Shell
+msb check ./Sandboxfile
+```
+</CodeGroup>
+
+Success is silent and exits with status `0`; an invalid file prints an error and exits with status `1`. This command takes one path and does not accept scoped layer flags. See [validation scope and environment references](/cli/configuration#msb-check) for the external checks it skips.
+
 <span id="msb-sandbox-create" />
 
 ## msb create

@@ -5,11 +5,11 @@ mod embedded_version;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use console::style;
 use microsandbox_cli::{
     commands::{
-        completion, context, image, install, pull, registry,
+        check, completion, context, image, install, pull, registry,
         sandbox::{self, SandboxCommands},
         self_cmd, service,
         snapshot::{self, SnapshotCommands},
@@ -27,9 +27,9 @@ const TOP_LEVEL_COMMAND_GROUPS: &[CommandGroup] = &[
     CommandGroup {
         heading: "Sandboxes",
         commands: &[
-            "run", "create", "restore", "modify", "start", "stop", "pause", "resume", "fork",
-            "restart", "wait", "ping", "touch", "list", "status", "metrics", "remove", "exec",
-            "copy", "logs", "ssh", "inspect", "sandbox",
+            "run", "create", "check", "restore", "modify", "start", "stop", "pause", "resume",
+            "fork", "restart", "wait", "ping", "touch", "list", "status", "metrics", "remove",
+            "exec", "copy", "logs", "ssh", "inspect", "sandbox",
         ],
     },
     CommandGroup {
@@ -108,6 +108,14 @@ enum Commands {
     /// Report launch wire capabilities without initializing a backend.
     #[command(name = "__launch-protocol", hide = true)]
     LaunchProtocol,
+
+    /// Check a Sandboxfile without creating a sandbox.
+    ///
+    /// Silent on success. No sandbox, image pull, network access, or runtime state is created.
+    /// Uses built-in defaults, without backend/managed settings or image/snapshot metadata.
+    /// Skips external resource availability, host path existence/type/identity checks, secret value
+    /// resolution, and runtime capability checks. Explicit patch files are still read.
+    Check(check::CheckArgs),
 
     /// Manage sandboxes (also available as top-level commands).
     #[command(visible_alias = "sbx")]
@@ -308,7 +316,17 @@ fn selected_destination(cli: &Cli) -> Result<Option<microsandbox::ContextKind>, 
 fn parse_cli_args(mut argv: Vec<OsString>) -> Result<(Cli, bool), clap::Error> {
     let legacy_launch = microsandbox_cli::launch_compat::route_legacy_launch(&mut argv);
     normalize_sandbox_bools(&mut argv);
-    Ok((Cli::try_parse_from(argv)?, legacy_launch))
+    let command = Cli::command();
+    let selectors: Vec<_> = command
+        .get_arguments()
+        .filter(|arg| matches!(arg.get_id().as_str(), "local" | "remote"))
+        .cloned()
+        .map(|arg| arg.hide(true))
+        .collect();
+    let matches = command
+        .mut_subcommand("check", |command| command.args(selectors))
+        .try_get_matches_from(argv)?;
+    Ok((Cli::from_arg_matches(&matches)?, legacy_launch))
 }
 
 fn normalize_sandbox_bools(argv: &mut Vec<OsString>) {
@@ -818,6 +836,7 @@ fn run_async_command_anyhow(
     // must remain usable while diagnosing an invalid backend configuration.
     let command = match command {
         Commands::SchemaBaseline(args) => return self_cmd::run_schema_baseline(args),
+        Commands::Check(args) => return check::run(args),
         command => command,
     };
 
@@ -862,7 +881,9 @@ fn run_async_command_anyhow(
                 unreachable!("handled before Tokio starts")
             }
             Commands::SandboxShortcut(_) => unreachable!("normalized before dispatch"),
-            Commands::SchemaBaseline(_) => unreachable!("handled before backend resolution"),
+            Commands::SchemaBaseline(_) | Commands::Check(_) => {
+                unreachable!("handled before backend resolution")
+            }
             Commands::Context(args) => context::run(args),
             #[cfg(windows)]
             Commands::WindowsSelfSwap(args) => self_cmd::run_windows_self_swap(args).await,
@@ -960,6 +981,7 @@ fn is_backend_independent_command(command: &Commands) -> bool {
     match command {
         Commands::Context(args) => args.command.is_some(),
         Commands::SchemaBaseline(_)
+        | Commands::Check(_)
         | Commands::Doctor(_)
         | Commands::Update(_)
         | Commands::Downgrade(_)

@@ -1255,8 +1255,7 @@ impl SandboxConfigSources {
         self.sources.iter()
     }
 
-    #[cfg(test)]
-    /// Append a source while constructing resolver fixtures.
+    /// Append an explicit configuration source.
     pub(crate) fn source(mut self, kind: SandboxConfigKind, path: impl Into<PathBuf>) -> Self {
         self.sources.push(SandboxConfigSource {
             kind,

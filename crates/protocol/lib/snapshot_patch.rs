@@ -56,3 +56,61 @@ pub enum Action {
     /// Remove the named entry, including a directory tree.
     Remove,
 }
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Check a destination using Linux path semantics, independently of the host platform.
+/// Filesystem existence, symlinks and operation-specific requirements are checked by the editor.
+pub fn validate_destination(path: &[u8]) -> std::io::Result<()> {
+    let mut has_name = false;
+    for component in path.split(|byte| *byte == b'/') {
+        if component == b".." {
+            return Err(std::io::Error::other(
+                "expected an absolute non-root guest path",
+            ));
+        }
+        has_name |= !component.is_empty() && component != b".";
+    }
+    if !path.starts_with(b"/") || !has_name {
+        return Err(std::io::Error::other(
+            "expected an absolute non-root guest path",
+        ));
+    }
+    Ok(())
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path};
+
+    use super::validate_destination;
+
+    #[test]
+    fn destination_validation_preserves_the_editors_unix_path_rules() {
+        // Synthetic byte paths include separators, dot components, backslashes,
+        // NUL and non-UTF-8 names. Filesystem-level errors remain deferred.
+        let alphabet = [b'/', b'.', b'a', b'\\', 0, 0xff];
+        for len in 0..=7 {
+            for mut value in 0..alphabet.len().pow(len) {
+                let mut bytes = vec![0; len as usize];
+                for byte in &mut bytes {
+                    *byte = alphabet[value % alphabet.len()];
+                    value /= alphabet.len();
+                }
+                let path = Path::new(OsStr::from_bytes(&bytes));
+                let accepted = path.is_absolute()
+                    && path.file_name().is_some()
+                    && !path.components().any(|c| c == Component::ParentDir);
+                assert_eq!(validate_destination(&bytes).is_ok(), accepted, "{bytes:?}");
+            }
+        }
+    }
+}

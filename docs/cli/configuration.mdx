@@ -358,6 +358,28 @@ msb run --file Sandboxfile -- migrate
 ```
 </CodeGroup>
 
+## msb check
+
+Validate a complete Sandboxfile without creating a sandbox:
+
+<CodeGroup>
+```bash Shell
+msb check Sandboxfile
+```
+</CodeGroup>
+
+`check` takes one path. It exits **0**, with no output, when the checks pass; validation errors go to stderr with exit code **1**. Invalid command-line arguments exit **2**. It uses the same YAML, interpolation, size, duration, image-syntax, mount, runtime-field, and secret-policy validation as creation. It does not accept `--file` layers, scoped configuration flags, or creation overrides.
+
+The check uses built-in defaults. It does not select a backend, load global or managed settings, contact a registry, pull an image, create a sandbox, or write runtime state. An offline pass does not guarantee that the effective configuration can be created on a particular destination.
+
+<Accordion title="External checks and environment references">
+
+Image and snapshot availability, inherited image/snapshot settings, backend policy, runtime capabilities, host mount availability and disk identity, copy-source existence/type, and guest filesystem checks are skipped. Snapshot selector syntax is checked without opening the snapshot. Explicit `patch_files` are read and validated; patch copy sources are not read or inspected.
+
+Ordinary `${NAME}` references must be set in the checking process, as for `create`. Exact secret `value: "${NAME}"` references and omitted secret values remain unresolved; the secret policy is checked, but secret availability is not. Embedded references such as `prefix-${NAME}` interpolate immediately. `registry.password_env` must be set because creation reads it while loading configuration. Proxy password references remain deferred. No credential values are printed on success.
+
+</Accordion>
+
 ## Validation
 
 Sandbox configuration is data, not a templating language. The loader rejects unknown fields, duplicate keys, multiple YAML documents, anchors, aliases, merge keys, and custom tags. Bare YAML 1.1 booleans such as `yes`, `no`, `on`, and `off` are rejected. Quote modes, sizes, durations, ports, domains, image references, and other typed strings.
