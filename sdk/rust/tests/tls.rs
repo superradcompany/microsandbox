@@ -117,7 +117,7 @@ async fn stop_and_remove(name: &str) {
 async fn tls_intercept_handshake() {
     let name = "tls-test-intercept";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/node:alpine")
+        .image("ghcr.io/superradcompany/ci/node:alpine")
         .cpus(1)
         .memory(512)
         .network(|n| n.tls(|t| t))
@@ -165,7 +165,7 @@ async fn tls_intercept_handshake() {
 async fn tls_bypass_domain_connects() {
     let name = "tls-test-bypass";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/node:alpine")
+        .image("ghcr.io/superradcompany/ci/node:alpine")
         .cpus(1)
         .memory(512)
         .network(|n| n.tls(|t| t.bypass("example.com")))
@@ -227,7 +227,7 @@ async fn tls_scoped_no_verify_accepts_live_self_signed_upstream() {
 
     let control_name = "tls-test-live-self-signed-control";
     let control = Sandbox::builder(control_name)
-        .image("mirror.gcr.io/curlimages/curl")
+        .image("ghcr.io/superradcompany/ci/curl")
         .cpus(1)
         .memory(512)
         .user("0")
@@ -255,7 +255,7 @@ async fn tls_scoped_no_verify_accepts_live_self_signed_upstream() {
 
     let scoped_name = "tls-test-live-self-signed-scoped";
     let scoped = Sandbox::builder(scoped_name)
-        .image("mirror.gcr.io/curlimages/curl")
+        .image("ghcr.io/superradcompany/ci/curl")
         .cpus(1)
         .memory(512)
         .user("0")

@@ -22,7 +22,7 @@
 use microsandbox::Sandbox;
 use test_utils::msb_test;
 
-const IMAGE: &str = "mirror.gcr.io/library/alpine";
+const IMAGE: &str = "ghcr.io/superradcompany/ci/alpine";
 const MARKER_PATH: &str = "/root/test-marker";
 const MARKER_VALUE: &str = "hello-705";
 

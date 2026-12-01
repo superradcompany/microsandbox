@@ -19,7 +19,7 @@ use test_utils::msb_test;
 //--------------------------------------------------------------------------------------------------
 
 /// Image with `curl` preinstalled; no package mirror needs allowing.
-const CURL_IMAGE: &str = "mirror.gcr.io/curlimages/curl";
+const CURL_IMAGE: &str = "ghcr.io/superradcompany/ci/curl";
 
 /// A public name the sandbox can resolve but is never allowed to reach.
 const DENIED_HOST: &str = "example.com";

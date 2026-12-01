@@ -40,7 +40,7 @@ async fn udp_published_port_round_trips() {
     let guest_port = 5353;
 
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/node:alpine")
+        .image("ghcr.io/superradcompany/ci/node:alpine")
         .cpus(1)
         .memory(512)
         .port_udp(host_port, guest_port)
@@ -125,7 +125,7 @@ async fn tcp_published_port_delivers_guest_close_to_host() {
     let guest_port = 8080;
 
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .port(host_port, guest_port)

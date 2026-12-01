@@ -20,7 +20,7 @@ use tokio_rustls::TlsAcceptor;
 
 // Constants
 
-const CURL_IMAGE: &str = "mirror.gcr.io/curlimages/curl";
+const CURL_IMAGE: &str = "ghcr.io/superradcompany/ci/curl";
 const REAL_SECRET: &str = "real-secret-connect";
 const PLACEHOLDER: &str = "MSB_API_KEY";
 

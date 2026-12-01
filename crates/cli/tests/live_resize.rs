@@ -21,7 +21,7 @@ use tokio::time::{sleep, timeout};
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-const IMAGE: &str = "mirror.gcr.io/library/alpine";
+const IMAGE: &str = "ghcr.io/superradcompany/ci/alpine";
 
 /// Path to a driverless (pre-virtio_msb_cpu) libkrunfw, for the uncooperative-guest test.
 const OLD_KERNEL_ENV: &str = "MSB_TEST_LIVE_RESIZE_OLD_KERNEL";
