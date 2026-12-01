@@ -58,8 +58,8 @@ func TestMetricsStreamCloseStopsBackgroundTask(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// After Close, Recv must not hang. We allow either an error or a nil
-	// snapshot (some runtimes signal end-of-stream rather than an error).
+	// After Close, the handle is gone, so Recv returns an error promptly
+	// rather than hanging.
 	recvCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	done := make(chan struct{}, 1)
@@ -71,6 +71,50 @@ func TestMetricsStreamCloseStopsBackgroundTask(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Recv after Close did not return within 5s")
+	}
+}
+
+// TestMetricsStreamEndsWhenSandboxStops verifies that stopping the sandbox ends
+// the metrics stream: Recv drains any buffered snapshot, then returns (nil, nil)
+// rather than a per-tick error.
+func TestMetricsStreamEndsWhenSandboxStops(t *testing.T) {
+	sb := newTestSandbox(t)
+	ctx := integrationCtx(t)
+
+	stream, err := sb.MetricsStream(ctx, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("MetricsStream: %v", err)
+	}
+	defer stream.Close()
+
+	if m := recvMetricsEventually(t, ctx, stream, 0); m == nil {
+		t.Fatal("Recv while running: got nil, want a snapshot")
+	}
+
+	if err := sb.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	recvCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for {
+		m, err := stream.Recv(recvCtx)
+		if m == nil && err == nil {
+			return // stream ended as required
+		}
+		if err != nil {
+			if recvCtx.Err() != nil {
+				t.Fatalf("metrics stream did not end within the timeout; last error: %v", err)
+			}
+			// A sub-tick race can surface one transient "is not running" error
+			// between the stop and the stream ending; that is not a permanent
+			// error, so tolerate it and keep draining.
+			if !strings.Contains(err.Error(), "is not running") {
+				t.Fatalf("Recv after Stop: unexpected error: %v", err)
+			}
+			continue
+		}
+		// m != nil: a buffered snapshot; keep draining until the end signal.
 	}
 }
 

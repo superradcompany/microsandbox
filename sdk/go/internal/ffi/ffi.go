@@ -4042,11 +4042,11 @@ func (s *Sandbox) MetricsStream(ctx context.Context, intervalMs uint64) (*Metric
 
 // Recv blocks until the next metrics snapshot is available or the context is cancelled.
 //
-// Stopping the sandbox does not end the stream. Each interval tick then yields
-// an error instead of a snapshot, although snapshots buffered while the
-// sandbox was running may still be returned first. Returns nil only when the
-// underlying stream ends; calling Recv after Close reports an invalid-handle
-// error.
+// Stopping the sandbox ends the stream: Recv returns (nil, nil) once the
+// sandbox stops, after any snapshot buffered while it was still running. A
+// restarted sandbox needs a fresh stream from Sandbox.MetricsStream.
+//
+// Calling Recv after Close reports an invalid-handle error.
 func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 	if err := h.lib().ensureLoaded(); err != nil {
 		return nil, err
