@@ -255,13 +255,16 @@ impl Sandbox {
                 let (program, explicit_argv) =
                     command.resolve(&lease.session, &mut options.args)?;
                 let mut execution = agent::exec_stream_on_connection(
+                    self.backend.as_ref(),
                     lease.connection,
                     &self.name,
                     &lease.session.config,
-                    program,
-                    options,
-                    (24, 80),
-                    explicit_argv,
+                    agent::ExecSessionSpec {
+                        cmd: program,
+                        opts: options,
+                        size: (24, 80),
+                        explicit_argv,
+                    },
                 )
                 .await?;
                 execution.retain_runtime(lease.session);
@@ -297,13 +300,16 @@ impl Sandbox {
                 let (program, explicit_argv) =
                     command.resolve(&lease.session, &mut options.args)?;
                 let mut execution = agent::exec_stream_on_connection(
+                    self.backend.as_ref(),
                     lease.connection,
                     &self.name,
                     &lease.session.config,
-                    program,
-                    options,
-                    (24, 80),
-                    explicit_argv,
+                    agent::ExecSessionSpec {
+                        cmd: program,
+                        opts: options,
+                        size: (24, 80),
+                        explicit_argv,
+                    },
                 )
                 .await?;
                 execution.retain_runtime(lease.session);
@@ -412,6 +418,7 @@ impl Sandbox {
             PreparedAgent::Direct(lease) => {
                 let (program, options) = command.resolve_attach(&lease.session, options)?;
                 super::attach::agent::attach_on_client(
+                    self.backend.as_ref(),
                     lease.connection.into_client(),
                     &lease.session.config,
                     program,

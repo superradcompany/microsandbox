@@ -412,7 +412,7 @@ To wait for a specific lifecycle state, use the status-wait method in your SDK: 
 
 ## Change configuration
 
-Use `msb modify`, or the SDK `modify()` methods, to change an existing sandbox without recreating it. Locally, you can resize resources and update settings. On our managed cloud, you can change secrets; recreate the sandbox to change CPU, memory, or mounts. Some changes apply immediately and others take effect at the next start.
+Use `msb modify`, or the SDK `modify()` methods, to change an existing sandbox without recreating it. Locally, you can resize resources and update settings; env and workdir changes apply to commands started afterwards. On our managed cloud, you can change secrets; recreate the sandbox to change CPU, memory, or mounts. Some changes apply immediately and others take effect at the next start.
 
 <CodeGroup>
 ```typescript TypeScript

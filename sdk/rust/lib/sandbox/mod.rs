@@ -89,6 +89,7 @@ pub(crate) mod terminal;
 mod types;
 #[cfg(feature = "local")]
 pub(crate) mod upper;
+mod workdir;
 
 use std::{collections::BTreeMap, process::ExitStatus, sync::Arc};
 
@@ -167,6 +168,11 @@ pub(crate) use reap::reap_leaked_runtime_process;
 pub(crate) use types::validate_named_disk_mount_options;
 #[cfg(any(feature = "local", feature = "cloud"))]
 pub(crate) use types::validate_volume_mounts;
+#[cfg(all(test, feature = "local"))]
+pub(crate) use workdir::check_workdir;
+#[cfg(feature = "local")]
+pub(crate) use workdir::validate_guest_workdir;
+pub(crate) use workdir::validate_workdir;
 
 //--------------------------------------------------------------------------------------------------
 // Re-Exports
@@ -755,10 +761,15 @@ impl Sandbox {
     /// Start a sandbox modification.
     ///
     /// Returns a builder; `dry_run` plans the patch, `apply` applies it.
+    /// On a local sandbox, a successful apply also updates the running config
+    /// retained by this sandbox and its clones so subsequent execs see live changes.
     #[cfg(any(feature = "local", feature = "cloud"))]
     pub fn modify(&self) -> SandboxModificationBuilder {
-        SandboxModificationBuilder::new(self.backend.clone(), self.name.clone())
-            .bound_to(self.identity())
+        let builder = SandboxModificationBuilder::new(self.backend.clone(), self.name.clone())
+            .bound_to(self.identity());
+        #[cfg(feature = "local")]
+        let builder = builder.refreshing(self.identity(), self.binding.clone());
+        builder
     }
 
     /// Explicitly compact sealed backing layers of the root and sandbox-owned data disks.
@@ -1154,8 +1165,26 @@ pub(crate) fn create_spawn_mode(config: &SandboxConfig, requested: SpawnMode) ->
 }
 
 /// Build an `ExecRequest` by merging sandbox config with caller-provided overrides.
+///
+/// Whether the request asks agentd to drop boot env defaults that `config` no
+/// longer has depends on `backend` (see [`replaces_default_env`](exec::replaces_default_env)).
+pub(crate) struct ExecRequestSpec<'a> {
+    pub(crate) default_env: exec::DefaultEnvPolicy,
+    pub(crate) config: &'a SandboxConfig,
+    pub(crate) cmd: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) user: Option<String>,
+    pub(crate) env: &'a [EnvVar],
+    pub(crate) rlimits: &'a [Rlimit],
+    pub(crate) tty: bool,
+    pub(crate) rows: u16,
+    pub(crate) cols: u16,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_exec_request(
+    backend: &dyn crate::context::Context,
     config: &SandboxConfig,
     cmd: String,
     args: Vec<String>,
@@ -1167,6 +1196,35 @@ pub(crate) fn build_exec_request(
     rows: u16,
     cols: u16,
 ) -> ExecRequest {
+    build_exec_request_from_spec(ExecRequestSpec {
+        default_env: exec::DefaultEnvPolicy::for_context(backend),
+        config,
+        cmd,
+        args,
+        cwd,
+        user,
+        env,
+        rlimits,
+        tty,
+        rows,
+        cols,
+    })
+}
+
+pub(crate) fn build_exec_request_from_spec(spec: ExecRequestSpec<'_>) -> ExecRequest {
+    let ExecRequestSpec {
+        default_env,
+        config,
+        cmd,
+        args,
+        cwd,
+        user,
+        env,
+        rlimits,
+        tty,
+        rows,
+        cols,
+    } = spec;
     let merged = config::merge_env_pairs(&config.spec.env, env);
     let mut env: Vec<String> = merged
         .iter()
@@ -1198,6 +1256,7 @@ pub(crate) fn build_exec_request(
         rows,
         cols,
         rlimits,
+        replace_default_env: default_env.replaces_default_env(),
     }
 }
 
@@ -1914,10 +1973,16 @@ mod tests {
         assert!(!sandbox_dir.exists());
     }
 
+    #[cfg(feature = "local")]
     #[test]
     fn exec_request_leaves_cwd_to_the_sandbox_when_no_workdir_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = crate::test_support::local_backend_builder(dir.path())
+            .build()
+            .unwrap();
         let request = |config: &super::SandboxConfig, cwd: Option<&str>| {
             super::build_exec_request(
+                &backend,
                 config,
                 "pwd".into(),
                 Vec::new(),

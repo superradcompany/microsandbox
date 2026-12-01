@@ -72,6 +72,7 @@ impl Sandbox {
         }
         let session = self.prepare_runtime().await?;
         let request = build_exec_request(
+            self.backend().as_ref(),
             &session.config,
             cmd.into(),
             options.args,
