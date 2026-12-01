@@ -191,6 +191,7 @@ async fn log_stream_includes_rotated_exec_files() {
     assert_eq!(entries[1].data.as_ref(), b"from active");
 }
 
+#[cfg(unix)]
 fn system_texts(entries: &[logs::LogEntry]) -> Vec<String> {
     entries
         .iter()
@@ -199,6 +200,7 @@ fn system_texts(entries: &[logs::LogEntry]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn log_stream_includes_rotated_runtime_files() {
     let name = "log-stream-rotated-runtime";
@@ -233,6 +235,7 @@ async fn log_stream_includes_rotated_runtime_files() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn log_stream_resume_from_cursor_follows_runtime_log_rotation() {
     let name = "log-stream-resume-runtime-rotation";

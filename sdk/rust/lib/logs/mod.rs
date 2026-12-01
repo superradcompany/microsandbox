@@ -122,7 +122,11 @@ const LOG_FILES: &[LogFileConfig] = &[
     LogFileConfig {
         filename: "runtime.log",
         format: LogFileFormat::Text,
-        max_rotation_index: 4,
+        // Only Unix runtimes rotate runtime.log. Elsewhere the runtime
+        // appends to one file, and `FileHandle::generation_of_meta`
+        // hashes the file length, so every append would look like a
+        // rotation the walker cannot place.
+        max_rotation_index: if cfg!(unix) { 4 } else { 0 },
         produces: &[LogSource::System],
     },
     LogFileConfig {
