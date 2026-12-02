@@ -57,7 +57,7 @@ use microsandbox_protocol::transport::{
 
 use crate::config::{AgentdConfig, scripts_path};
 use crate::error::{AgentdError, AgentdResult};
-use crate::fs::{FsReadSession, FsRequestOutcome, FsState, FsStreamSession, FsWriteSession};
+use crate::fs::{FsReadSession, FsState, FsStreamSession, FsWriteSession};
 use crate::process::ProcessManager;
 use crate::serial::{AGENT_BULK_PORT_NAME, AGENT_PORT_NAME, InputCharge, InputLane, InputWindow};
 use crate::session::{
@@ -3134,17 +3134,13 @@ async fn handle_message_with_charge(
             match fs::handle_fs_request(msg.id, msg.v, req, &mut state.fs, out_buf, &session_tx)
                 .await
             {
-                Ok(FsRequestOutcome::Completed { fs_bytes }) => {
-                    if fs_bytes > 0 {
-                        activity.add_fs_bytes(fs_bytes);
-                    }
-                }
-                Ok(FsRequestOutcome::Streaming(FsStreamSession::Read(rs))) => {
+                Ok(Some(FsStreamSession::Read(rs))) => {
                     state.read_sessions.insert(msg.id, rs);
                 }
-                Ok(FsRequestOutcome::Streaming(FsStreamSession::Write(ws))) => {
+                Ok(Some(FsStreamSession::Write(ws))) => {
                     state.write_sessions.insert(msg.id, ws);
                 }
+                Ok(None) => {}
                 Err(e) => {
                     eprintln!("fs request error for {}: {e}", msg.id);
                 }

@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 
 use crate::session::{
     BulkSessionOutput, RawActivity, RawSessionCompletion, RawSessionOutput, SessionOutput,
-    SessionOutputSender,
+    SessionOutputPermit, SessionOutputSender,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -68,7 +68,7 @@ pub struct FsWriteSession {
     bulk: Option<BulkReceiveState>,
 }
 
-/// Tracks an in-progress streaming read operation.
+/// Tracks an in-progress asynchronous filesystem task (streaming read or inline file op).
 pub struct FsReadSession {
     owner_id: u32,
     handle: u64,
@@ -76,21 +76,9 @@ pub struct FsReadSession {
     credit_tx: Option<watch::Sender<Option<BulkCredit>>>,
 }
 
-/// Result of handling a single `FsRequest`.
-pub enum FsRequestOutcome {
-    /// Request completed inline with its terminal response already encoded.
-    Completed {
-        /// Payload bytes transferred inline, for activity accounting.
-        fs_bytes: usize,
-    },
-
-    /// Request started an asynchronous streaming session.
-    Streaming(FsStreamSession),
-}
-
 /// A filesystem stream session started by a request.
 pub enum FsStreamSession {
-    /// Read stream task.
+    /// Background read or inline file task.
     Read(FsReadSession),
 
     /// Write stream awaiting `FsData` chunks.
@@ -343,7 +331,7 @@ pub async fn handle_fs_request(
     state: &mut FsState,
     out_buf: &mut Vec<u8>,
     session_tx: &SessionOutputSender,
-) -> Result<FsRequestOutcome, String> {
+) -> Result<Option<FsStreamSession>, String> {
     let FsRequest { op, bulk } = req;
     if bulk.is_some() && protocol_version < BULK_PROTOCOL_VERSION {
         encode_response(
@@ -353,7 +341,7 @@ pub async fn handle_fs_request(
             )),
             out_buf,
         )?;
-        return Ok(FsRequestOutcome::Completed { fs_bytes: 0 });
+        return Ok(None);
     }
     if bulk.is_some() && !matches!(&op, FsOp::Read { .. } | FsOp::Write { .. }) {
         encode_response(
@@ -361,14 +349,14 @@ pub async fn handle_fs_request(
             error_response("raw bulk is only valid for streaming reads and writes".into()),
             out_buf,
         )?;
-        return Ok(FsRequestOutcome::Completed { fs_bytes: 0 });
+        return Ok(None);
     }
 
     match op {
         FsOp::RealPath { path } => {
             let resp = handle_realpath(&path).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::Stat {
             path,
@@ -376,7 +364,7 @@ pub async fn handle_fs_request(
         } => {
             let resp = handle_stat(&path, follow_symlink).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::SetStat {
             path,
@@ -385,17 +373,17 @@ pub async fn handle_fs_request(
         } => {
             let resp = handle_setstat(&path, follow_symlink, attrs).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::List { path } => {
             let resp = handle_list(&path).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::ReadLink { path } => {
             let resp = handle_readlink(&path).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::Symlink {
             target,
@@ -404,47 +392,47 @@ pub async fn handle_fs_request(
         } => {
             let resp = handle_symlink(&target, &link_path, user).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::Mkdir { path, mode, user } => {
             let resp = handle_mkdir(&path, mode, user).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::Remove { path } => {
             let resp = handle_remove(&path).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::RemoveDir { path, recursive } => {
             let resp = handle_remove_dir(&path, recursive).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::Copy { src, dst } => {
             let resp = handle_copy(&src, &dst).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::Rename { src, dst } => {
             let resp = handle_rename(&src, &dst).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::OpenFile { path, options } => {
             let resp = handle_open_file(id, state, &path, options).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::OpenDir { path } => {
             let resp = handle_open_dir(id, state, &path).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::CloseHandle { handle } => {
             let resp = handle_close_handle(id, state, handle).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::Read {
             handle,
@@ -478,18 +466,16 @@ pub async fn handle_fs_request(
                         (task, None)
                     }
                 };
-                Ok(FsRequestOutcome::Streaming(FsStreamSession::Read(
-                    FsReadSession {
-                        owner_id: id,
-                        handle,
-                        task,
-                        credit_tx,
-                    },
-                )))
+                Ok(Some(FsStreamSession::Read(FsReadSession {
+                    owner_id: id,
+                    handle,
+                    task,
+                    credit_tx,
+                })))
             }
             Err(e) => {
                 encode_response(id, error_response(format!("read: {e}")), out_buf)?;
-                Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+                Ok(None)
             }
         },
         FsOp::Write {
@@ -515,43 +501,54 @@ pub async fn handle_fs_request(
                     }
                     None => None,
                 };
-                Ok(FsRequestOutcome::Streaming(FsStreamSession::Write(
-                    FsWriteSession {
-                        owner_id: id,
-                        handle,
-                        file,
-                        offset,
-                        append,
-                        expected_len: len,
-                        written: 0,
-                        bulk,
-                    },
-                )))
+                Ok(Some(FsStreamSession::Write(FsWriteSession {
+                    owner_id: id,
+                    handle,
+                    file,
+                    offset,
+                    append,
+                    expected_len: len,
+                    written: 0,
+                    bulk,
+                })))
             }
             Err(e) => {
                 encode_response(id, error_response(format!("write: {e}")), out_buf)?;
-                Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+                Ok(None)
             }
         },
         FsOp::ReadDir { handle, limit } => {
             let resp = handle_read_dir(id, state, handle, limit).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::FStat { handle } => {
             let resp = handle_fstat(id, state, handle).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::FSetStat { handle, attrs } => {
             let resp = handle_fsetstat(id, state, handle, attrs).await;
             encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+            Ok(None)
         }
         FsOp::ReadFile { path, max_bytes } => {
-            let (resp, fs_bytes) = handle_read_file(&path, max_bytes).await;
-            encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes })
+            let tx = session_tx.clone();
+            let task = tokio::spawn(async move {
+                let reserved_bytes =
+                    (max_bytes.min(FS_INLINE_MAX_BYTES as u64) as usize).saturating_add(4096);
+                let Some(permit) = tx.reserve(reserved_bytes).await else {
+                    return;
+                };
+                let (resp, fs_bytes) = handle_read_file(&path, max_bytes).await;
+                send_inline_fs_response(id, resp, fs_bytes, &tx, permit, reserved_bytes).await;
+            });
+            Ok(Some(FsStreamSession::Read(FsReadSession {
+                owner_id: id,
+                handle: 0,
+                task,
+                credit_tx: None,
+            })))
         }
         FsOp::WriteFile {
             path,
@@ -559,9 +556,32 @@ pub async fn handle_fs_request(
             mode,
             user,
         } => {
-            let (resp, fs_bytes) = handle_write_file(&path, data, mode, user).await;
-            encode_response(id, resp, out_buf)?;
-            Ok(FsRequestOutcome::Completed { fs_bytes })
+            if data.len() > FS_INLINE_MAX_BYTES {
+                encode_response(
+                    id,
+                    error_response(format!(
+                        "write_file: payload of {} bytes exceeds inline limit of {FS_INLINE_MAX_BYTES} bytes",
+                        data.len()
+                    )),
+                    out_buf,
+                )?;
+                return Ok(None);
+            }
+            let tx = session_tx.clone();
+            let task = tokio::spawn(async move {
+                let reserved_bytes = 4096;
+                let Some(permit) = tx.reserve(reserved_bytes).await else {
+                    return;
+                };
+                let (resp, fs_bytes) = handle_write_file(&path, data, mode, user).await;
+                send_inline_fs_response(id, resp, fs_bytes, &tx, permit, reserved_bytes).await;
+            });
+            Ok(Some(FsStreamSession::Read(FsReadSession {
+                owner_id: id,
+                handle: 0,
+                task,
+                credit_tx: None,
+            })))
         }
     }
 }
@@ -1733,6 +1753,48 @@ async fn send_raw_control<T: Serialize>(
     .await
 }
 
+async fn send_inline_fs_response(
+    id: u32,
+    resp: FsResponse,
+    fs_bytes: usize,
+    tx: &SessionOutputSender,
+    permit: SessionOutputPermit,
+    reserved_bytes: usize,
+) {
+    let msg = match Message::with_payload(MessageType::FsResponse, id, &resp) {
+        Ok(msg) => msg,
+        Err(e) => {
+            eprintln!("failed to encode fs response for {id}: {e}");
+            return;
+        }
+    };
+    let initial_cap = if matches!(resp.data, Some(FsResponseData::Data(_))) {
+        fs_bytes.saturating_add(512)
+    } else {
+        512
+    };
+    let mut buf = Vec::with_capacity(initial_cap);
+    if let Err(e) = codec::encode_to_buf(&msg, &mut buf) {
+        eprintln!("failed to encode fs response frame for {id}: {e}");
+        return;
+    }
+
+    let activity = if fs_bytes > 0 {
+        RawActivity::fs_bytes(fs_bytes)
+    } else {
+        RawActivity::guest_message()
+    };
+    let output = RawSessionOutput::new(buf, activity, Some(RawSessionCompletion::FsRead));
+    if fs_bytes == 0 || output.frame.capacity() <= reserved_bytes {
+        let _ = tx
+            .send_reserved(id, SessionOutput::Raw(output), permit)
+            .await;
+    } else {
+        drop(permit);
+        let _ = tx.send(id, SessionOutput::Raw(output)).await;
+    }
+}
+
 async fn send_raw_response(
     id: u32,
     ok: bool,
@@ -2337,6 +2399,116 @@ mod tests {
 
         let err = open_write_target(&fifo_str, None).unwrap_err();
         assert!(err.contains("seek:"), "unexpected error: {err}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inline_read_and_write_run_in_tracked_tasks_and_deliver_exact_cap_responses() {
+        let dir = test_path("inline-tracked-task");
+        std::fs::create_dir(&dir).unwrap();
+        let file_path = dir.join("exact.bin");
+        let file_str = file_path.to_string_lossy().into_owned();
+        let payload = vec![0x5A; FS_INLINE_MAX_BYTES];
+
+        let mut state = FsState::default();
+        let (tx, mut rx) = SessionOutputSender::channel();
+
+        let mut out_buf = Vec::new();
+        let outcome = handle_fs_request(
+            1,
+            BULK_PROTOCOL_VERSION,
+            FsRequest {
+                op: FsOp::WriteFile {
+                    path: file_str.clone(),
+                    data: payload.clone(),
+                    mode: None,
+                    user: None,
+                },
+                bulk: None,
+            },
+            &mut state,
+            &mut out_buf,
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(out_buf.is_empty());
+        assert!(matches!(outcome, Some(FsStreamSession::Read(_))));
+
+        let write_env = rx.recv().await.unwrap();
+        assert_eq!(write_env.id, 1);
+        let SessionOutput::Raw(write_raw) = write_env.output else {
+            panic!("expected raw response for inline write");
+        };
+        assert_eq!(write_raw.activity.fs_bytes, FS_INLINE_MAX_BYTES);
+        assert!(matches!(
+            write_raw.completion,
+            Some(RawSessionCompletion::FsRead)
+        ));
+        let write_msg = decode_raw_output(SessionOutput::Raw(write_raw));
+        let write_resp: FsResponse = write_msg.payload().unwrap();
+        assert!(write_resp.ok, "{:?}", write_resp.error);
+
+        let mut out_buf = Vec::new();
+        let outcome = handle_fs_request(
+            2,
+            BULK_PROTOCOL_VERSION,
+            FsRequest {
+                op: FsOp::ReadFile {
+                    path: file_str.clone(),
+                    max_bytes: FS_INLINE_MAX_BYTES as u64,
+                },
+                bulk: None,
+            },
+            &mut state,
+            &mut out_buf,
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(out_buf.is_empty());
+        assert!(matches!(outcome, Some(FsStreamSession::Read(_))));
+
+        let read_env = rx.recv().await.unwrap();
+        assert_eq!(read_env.id, 2);
+        let SessionOutput::Raw(read_raw) = read_env.output else {
+            panic!("expected raw response for inline read");
+        };
+        assert_eq!(read_raw.activity.fs_bytes, FS_INLINE_MAX_BYTES);
+        assert!(matches!(
+            read_raw.completion,
+            Some(RawSessionCompletion::FsRead)
+        ));
+        let read_msg = decode_raw_output(SessionOutput::Raw(read_raw));
+        let read_resp: FsResponse = read_msg.payload().unwrap();
+        assert!(read_resp.ok, "{:?}", read_resp.error);
+        assert!(matches!(read_resp.data, Some(FsResponseData::Data(d)) if d == payload));
+
+        let mut out_buf = Vec::new();
+        let oversized = handle_fs_request(
+            3,
+            BULK_PROTOCOL_VERSION,
+            FsRequest {
+                op: FsOp::WriteFile {
+                    path: file_str,
+                    data: vec![0xFF; FS_INLINE_MAX_BYTES + 1],
+                    mode: None,
+                    user: None,
+                },
+                bulk: None,
+            },
+            &mut state,
+            &mut out_buf,
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(oversized.is_none());
+        let err_msg = codec::try_decode_from_buf(&mut out_buf).unwrap().unwrap();
+        let err_resp: FsResponse = err_msg.payload().unwrap();
+        assert!(!err_resp.ok);
+        assert_eq!(std::fs::read(&file_path).unwrap(), payload);
 
         std::fs::remove_dir_all(dir).unwrap();
     }
