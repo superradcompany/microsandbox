@@ -17,7 +17,7 @@ pub const EXTERNAL_MOUNTS_EXTENSION: &str = "microsandbox.external-mounts";
 /// Kept separate from [`EXTERNAL_MOUNTS_EXTENSION`] so an older reader refuses a
 /// hide_path-bearing snapshot rather than silently restoring a destination that drops
 /// the policy, while a hide_path-free snapshot stays byte-identical and advisory.
-pub const BIND_MOUNT_DENY_EXTENSION: &str = "microsandbox.bind-mount-hide_path";
+pub const BIND_MOUNT_HIDE_PATH_EXTENSION: &str = "microsandbox.bind-mount-hide_path";
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -77,7 +77,7 @@ impl Manifest {
 
     /// Record the captured hide-path policy for each host-backed bind mount.
     ///
-    /// Written under the must-understand [`BIND_MOUNT_DENY_EXTENSION`] and added
+    /// Written under the must-understand [`BIND_MOUNT_HIDE_PATH_EXTENSION`] and added
     /// to `requires`, so an older reader refuses a hide_path-bearing snapshot rather
     /// than restoring a destination that drops the policy. A mount with an empty
     /// hide-path list contributes no entry and a hide_path-less snapshot keeps its released
@@ -89,18 +89,19 @@ impl Manifest {
         policies.retain(|policy| !policy.hide_path.is_empty());
         policies.sort_by(|left, right| left.guest_path.cmp(&right.guest_path));
 
-        self.requires.retain(|key| key != BIND_MOUNT_DENY_EXTENSION);
+        self.requires
+            .retain(|key| key != BIND_MOUNT_HIDE_PATH_EXTENSION);
 
         if policies.is_empty() {
-            self.extensions.remove(BIND_MOUNT_DENY_EXTENSION);
+            self.extensions.remove(BIND_MOUNT_HIDE_PATH_EXTENSION);
             return Ok(());
         }
 
         let value = serde_json::to_value(BindMountHidePathExtension { policies })
             .map_err(|error| SnapshotManifestError::ManifestParse(error.to_string()))?;
         self.extensions
-            .insert(BIND_MOUNT_DENY_EXTENSION.into(), value);
-        self.requires.push(BIND_MOUNT_DENY_EXTENSION.into());
+            .insert(BIND_MOUNT_HIDE_PATH_EXTENSION.into(), value);
+        self.requires.push(BIND_MOUNT_HIDE_PATH_EXTENSION.into());
         self.requires.sort();
         self.requires.dedup();
 
@@ -114,7 +115,7 @@ impl Manifest {
     pub fn external_mount_policies(
         &self,
     ) -> SnapshotManifestResult<Option<Vec<ExternalMountPolicy>>> {
-        let Some(value) = self.extensions.get(BIND_MOUNT_DENY_EXTENSION) else {
+        let Some(value) = self.extensions.get(BIND_MOUNT_HIDE_PATH_EXTENSION) else {
             return Ok(None);
         };
 

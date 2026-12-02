@@ -101,31 +101,25 @@ impl SavedMount {
                     host_permissions,
                     follow_root_symlinks,
                     quota_mib,
-                    hide_path,
+                    // A bind mount's hide_path policy is owned by the separate
+                    // must-understand `microsandbox.bind-mount-hide_path` extension, not
+                    // by this portable document. It is deliberately not projected here;
+                    // restore joins it back by guest path so the policy is never silently
+                    // dropped. Keep destructuring the field so a future source field still
+                    // forces a policy decision.
+                    hide_path: _,
                 },
                 Some(SavedExternalMountCapture::Bind { binding, root_kind }),
-            ) => {
-                // This projection has no representation for a bind-mount hide_path
-                // policy. Refuse rather than silently drop a policy that hides host
-                // files, which the destination would otherwise re-expose.
-                if !hide_path.is_empty() {
-                    return invalid(
-                        "SCFG_VALUE",
-                        "storage.mounts",
-                        "a bind mount with a hide_path policy cannot be captured",
-                    );
-                }
-                Self::Bind {
-                    guest: guest.clone(),
-                    binding,
-                    root_kind,
-                    options: SavedMountOptions::from(options),
-                    stat_virtualization: *stat_virtualization,
-                    host_permissions: *host_permissions,
-                    follow_root_symlinks: *follow_root_symlinks,
-                    quota_mib: *quota_mib,
-                }
-            }
+            ) => Self::Bind {
+                guest: guest.clone(),
+                binding,
+                root_kind,
+                options: SavedMountOptions::from(options),
+                stat_virtualization: *stat_virtualization,
+                host_permissions: *host_permissions,
+                follow_root_symlinks: *follow_root_symlinks,
+                quota_mib: *quota_mib,
+            },
             (
                 VolumeMount::Named {
                     name: _,

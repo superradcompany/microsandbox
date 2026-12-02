@@ -44,7 +44,7 @@ pub const SUPPORTED_REQUIRES: &[&str] = &[
     super::GUEST_CLOCK_EXTENSION,
     super::RESTORE_DEFAULTS_EXTENSION,
     super::OWNED_VOLUMES_EXTENSION,
-    super::BIND_MOUNT_DENY_EXTENSION,
+    super::BIND_MOUNT_HIDE_PATH_EXTENSION,
 ];
 
 //--------------------------------------------------------------------------------------------------
@@ -978,7 +978,7 @@ mod tests {
     #[test]
     fn bind_mount_hide_path_policy_is_a_required_extension_and_legacy_reads_as_unknown() {
         use super::super::{
-            BIND_MOUNT_DENY_EXTENSION, EXTERNAL_MOUNTS_EXTENSION, ExternalMountPolicy,
+            BIND_MOUNT_HIDE_PATH_EXTENSION, EXTERNAL_MOUNTS_EXTENSION, ExternalMountPolicy,
         };
 
         let mut manifest = descriptor();
@@ -1004,11 +1004,13 @@ mod tests {
             manifest
                 .requires
                 .iter()
-                .any(|key| key == BIND_MOUNT_DENY_EXTENSION),
+                .any(|key| key == BIND_MOUNT_HIDE_PATH_EXTENSION),
             "a hide_path-bearing snapshot must require its policy extension"
         );
         assert!(
-            manifest.extensions.contains_key(BIND_MOUNT_DENY_EXTENSION),
+            manifest
+                .extensions
+                .contains_key(BIND_MOUNT_HIDE_PATH_EXTENSION),
             "the requirement must name a present extension"
         );
         assert!(manifest.unsupported_requires().is_empty());
@@ -1031,9 +1033,13 @@ mod tests {
             !restored
                 .requires
                 .iter()
-                .any(|key| key == BIND_MOUNT_DENY_EXTENSION)
+                .any(|key| key == BIND_MOUNT_HIDE_PATH_EXTENSION)
         );
-        assert!(!restored.extensions.contains_key(BIND_MOUNT_DENY_EXTENSION));
+        assert!(
+            !restored
+                .extensions
+                .contains_key(BIND_MOUNT_HIDE_PATH_EXTENSION)
+        );
 
         // A legacy extension without the field reads as unknown, never empty.
         let mut legacy = descriptor();
