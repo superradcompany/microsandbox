@@ -2764,7 +2764,9 @@ async fn handle_message_with_charge(
                         let external_mount_tags = request.external_mount_tags.clone();
                         let external_mounts_synced = if external_mount_tags.is_empty() {
                             true
-                        } else if state.bulk_write_workers.is_empty() {
+                        } else if state.bulk_write_workers.is_empty()
+                            && !state.fs.has_active_inline_writes()
+                        {
                             let permit = crate::mount_checkpoint::try_start_sync();
                             if let Some(permit) = permit {
                                 matches!(
@@ -3131,8 +3133,16 @@ async fn handle_message_with_charge(
             let Some(req) = decode_payload_or_core_error::<FsRequest>(&msg, out_buf)? else {
                 return Ok(());
             };
-            match fs::handle_fs_request(msg.id, msg.v, req, &mut state.fs, out_buf, &session_tx)
-                .await
+            match fs::handle_fs_request(
+                msg.id,
+                msg.v,
+                req,
+                &mut state.fs,
+                out_buf,
+                &session_tx,
+                input_charge.take(),
+            )
+            .await
             {
                 Ok(Some(FsStreamSession::Read(rs))) => {
                     state.read_sessions.insert(msg.id, rs);
@@ -7163,6 +7173,7 @@ mod tests {
                 &mut state.fs,
                 &mut encoded,
                 sender,
+                None,
             )
             .await
             .unwrap();
@@ -7429,6 +7440,118 @@ mod tests {
                 "PATH=/first".to_string(),
                 format!("PATH={}:/last", microsandbox_protocol::SCRIPTS_PATH),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_write_retains_input_charge_and_blocks_external_mount_sync_on_freeze() {
+        use microsandbox_protocol::fs::{FS_INLINE_MAX_BYTES, FsOp, FsResponse};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("queued.bin");
+        let file_str = file_path.to_string_lossy().into_owned();
+        let payload = vec![0x3C; FS_INLINE_MAX_BYTES];
+
+        let mut state = AgentState::default();
+        let (mut sender, mut output) = SessionOutputSender::channel();
+        let mut activity = ActivityTracker::new();
+        let config = AgentdConfig {
+            exec_limits: None,
+            user: None,
+            security_profile: Default::default(),
+            default_cwd: None,
+            default_env: Vec::new(),
+            secret_env_keys: None,
+        };
+        let heartbeat = heartbeat::HeartbeatControl::default();
+        let mut workload = crate::workload::tests::fake_latch();
+
+        // Saturate the outbound control budget so the WriteFile task stays queued.
+        let saturated_budget = sender.reserve(32 * 1024 * 1024).await.unwrap();
+        let ledger = state.input_window.clone();
+        let initial_credit = ledger.credit().unwrap();
+        let charge_bytes = payload.len() + 64;
+        let charge = ledger.admit(InputLane::Control, charge_bytes).unwrap();
+        let req = Message::with_payload(
+            MessageType::FsRequest,
+            1,
+            &FsRequest {
+                op: FsOp::WriteFile {
+                    path: file_str,
+                    data: payload.clone(),
+                    mode: None,
+                    user: None,
+                },
+                bulk: None,
+            },
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        handle_message_with_charge(
+            req,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+            Some(charge),
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        assert!(state.fs.has_active_inline_writes());
+        // Credit is cumulative: while InputCharge is retained, no refund is granted yet.
+        assert_eq!(
+            ledger.credit().unwrap().control_bytes,
+            initial_credit.control_bytes
+        );
+
+        let freeze_msg = Message::with_payload(
+            MessageType::WorkloadFreeze,
+            u32::MAX,
+            &WorkloadFreeze {
+                external_mount_tags: vec!["ext0".into()],
+                attempt_id: "inline-write-gate".into(),
+                host_input: state.input_window.position(),
+            },
+        )
+        .unwrap();
+        let mut freeze_out = Vec::new();
+        handle_message(
+            freeze_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut freeze_out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let mut freeze_bytes = BytesMut::from(freeze_out.as_slice());
+        let frozen: WorkloadFrozen = decode_reply_skipping_credit(&mut freeze_bytes)
+            .payload()
+            .unwrap();
+        assert!(!frozen.external_mounts_synced);
+
+        // Release the output budget so the queued inline write finishes and refunds credit.
+        drop(saturated_budget);
+        let envelope = test_timeout(output.recv()).await.unwrap();
+        let SessionOutput::Raw(mut raw) = envelope.output else {
+            panic!("expected raw response for inline write");
+        };
+        let reply = codec::try_decode_from_buf(&mut raw.frame).unwrap().unwrap();
+        let resp: FsResponse = reply.payload().unwrap();
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(std::fs::read(&file_path).unwrap(), payload);
+        assert!(!state.fs.has_active_inline_writes());
+        assert_eq!(
+            ledger.credit().unwrap().control_bytes,
+            initial_credit.control_bytes + charge_bytes as u64
         );
     }
 }

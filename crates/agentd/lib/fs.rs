@@ -11,6 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use microsandbox_protocol::bulk::{
@@ -30,6 +31,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
+use crate::serial::InputCharge;
 use crate::session::{
     BulkSessionOutput, RawActivity, RawSessionCompletion, RawSessionOutput, SessionOutput,
     SessionOutputPermit, SessionOutputSender,
@@ -54,7 +56,11 @@ const MAX_OPEN_HANDLES_PER_OWNER: usize = 1024;
 pub struct FsState {
     next_handle: u64,
     handles: HashMap<u64, FsHandleEntry>,
+    active_inline_writes: Arc<AtomicUsize>,
 }
+
+/// Keeps the checkpoint write gate raised until a queued or blocking inline write exits.
+struct InlineWriteGuard(Arc<AtomicUsize>);
 
 /// Tracks an in-progress streaming write operation.
 pub struct FsWriteSession {
@@ -106,6 +112,11 @@ enum FsHandleEntry {
 //--------------------------------------------------------------------------------------------------
 
 impl FsState {
+    /// Returns whether any queued or running inline `WriteFile` task may still touch disk.
+    pub fn has_active_inline_writes(&self) -> bool {
+        self.active_inline_writes.load(Ordering::Acquire) != 0
+    }
+
     /// Close handles opened by a disconnected relay client.
     pub fn close_owner_range(&mut self, id_start: u32, id_end_exclusive: u32) {
         self.handles.retain(|_, handle| {
@@ -264,6 +275,19 @@ impl FsHandleEntry {
     }
 }
 
+impl InlineWriteGuard {
+    fn acquire(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InlineWriteGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl FsReadSession {
     /// Correlation ID whose relay client owns this read stream.
     pub fn owner_id(&self) -> u32 {
@@ -324,13 +348,14 @@ fn same_relay_client(left: u32, right: u32) -> bool {
 }
 
 /// Handles an incoming `FsRequest` message.
-pub async fn handle_fs_request(
+pub(crate) async fn handle_fs_request(
     id: u32,
     protocol_version: u8,
     req: FsRequest,
     state: &mut FsState,
     out_buf: &mut Vec<u8>,
     session_tx: &SessionOutputSender,
+    input_charge: Option<InputCharge>,
 ) -> Result<Option<FsStreamSession>, String> {
     let FsRequest { op, bulk } = req;
     if bulk.is_some() && protocol_version < BULK_PROTOCOL_VERSION {
@@ -567,13 +592,17 @@ pub async fn handle_fs_request(
                 )?;
                 return Ok(None);
             }
+            let write_guard = InlineWriteGuard::acquire(Arc::clone(&state.active_inline_writes));
             let tx = session_tx.clone();
             let task = tokio::spawn(async move {
+                let _input_charge = input_charge;
                 let reserved_bytes = 4096;
                 let Some(permit) = tx.reserve(reserved_bytes).await else {
                     return;
                 };
-                let (resp, fs_bytes) = handle_write_file(&path, data, mode, user).await;
+                let (resp, fs_bytes) =
+                    handle_write_file(&path, data, mode, user, Some(write_guard)).await;
+                drop(_input_charge);
                 send_inline_fs_response(id, resp, fs_bytes, &tx, permit, reserved_bytes).await;
             });
             Ok(Some(FsStreamSession::Read(FsReadSession {
@@ -1235,6 +1264,7 @@ async fn handle_write_file(
     data: Vec<u8>,
     mode: Option<u32>,
     user: Option<String>,
+    write_guard: Option<InlineWriteGuard>,
 ) -> (FsResponse, usize) {
     if data.len() > FS_INLINE_MAX_BYTES {
         return (
@@ -1249,6 +1279,7 @@ async fn handle_write_file(
     let len = data.len();
     let path = path.to_string();
     let result = run_as_user(user, move || -> Result<(), String> {
+        let _write_guard = write_guard;
         if let Ok(meta) = std::fs::metadata(&path)
             && meta.file_type().is_fifo()
         {
@@ -2213,7 +2244,7 @@ mod tests {
         let file_path = dir.join("sample.bin");
         let file_str = file_path.to_string_lossy().into_owned();
 
-        let (resp, written) = handle_write_file(&file_str, Vec::new(), None, None).await;
+        let (resp, written) = handle_write_file(&file_str, Vec::new(), None, None, None).await;
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(written, 0);
         let (resp, read_bytes) = handle_read_file(&file_str, FS_INLINE_MAX_BYTES as u64).await;
@@ -2222,7 +2253,8 @@ mod tests {
         assert!(matches!(resp.data, Some(FsResponseData::Data(ref d)) if d.is_empty()));
 
         let exact_max = vec![0xAB; FS_INLINE_MAX_BYTES];
-        let (resp, written) = handle_write_file(&file_str, exact_max.clone(), None, None).await;
+        let (resp, written) =
+            handle_write_file(&file_str, exact_max.clone(), None, None, None).await;
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(written, FS_INLINE_MAX_BYTES);
         let (resp, read_bytes) = handle_read_file(&file_str, FS_INLINE_MAX_BYTES as u64).await;
@@ -2231,7 +2263,7 @@ mod tests {
         assert!(matches!(resp.data, Some(FsResponseData::Data(ref d)) if *d == exact_max));
 
         let smaller = vec![0x42; 4096];
-        let (resp, written) = handle_write_file(&file_str, smaller.clone(), None, None).await;
+        let (resp, written) = handle_write_file(&file_str, smaller.clone(), None, None, None).await;
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(written, smaller.len());
         let (resp, read_bytes) = handle_read_file(&file_str, FS_INLINE_MAX_BYTES as u64).await;
@@ -2282,8 +2314,14 @@ mod tests {
         let original = vec![0x42; 128];
         std::fs::write(&file_path, &original).unwrap();
 
-        let (oversized_write, written) =
-            handle_write_file(&file_str, vec![0xCD; FS_INLINE_MAX_BYTES + 1], None, None).await;
+        let (oversized_write, written) = handle_write_file(
+            &file_str,
+            vec![0xCD; FS_INLINE_MAX_BYTES + 1],
+            None,
+            None,
+            None,
+        )
+        .await;
         assert!(!oversized_write.ok);
         assert_eq!(written, 0);
         assert_eq!(std::fs::read(&file_path).unwrap(), original);
@@ -2298,7 +2336,8 @@ mod tests {
 
         let mode_path = dir.join("mode.txt");
         let mode_str = mode_path.to_string_lossy().into_owned();
-        let (resp, _) = handle_write_file(&mode_str, b"secret".to_vec(), Some(0o600), None).await;
+        let (resp, _) =
+            handle_write_file(&mode_str, b"secret".to_vec(), Some(0o600), None, None).await;
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(std::fs::metadata(&mode_path).unwrap().mode() & 0o777, 0o600);
 
@@ -2308,7 +2347,7 @@ mod tests {
         let (resp, _) = handle_read_file(&link_str, FS_INLINE_MAX_BYTES as u64).await;
         assert!(matches!(resp.data, Some(FsResponseData::Data(ref d)) if d == b"secret"));
 
-        let (resp, _) = handle_write_file(&link_str, b"via-link".to_vec(), None, None).await;
+        let (resp, _) = handle_write_file(&link_str, b"via-link".to_vec(), None, None, None).await;
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(std::fs::read(&mode_path).unwrap(), b"via-link");
 
@@ -2345,7 +2384,7 @@ mod tests {
         ));
 
         let (fifo_write, written) =
-            handle_write_file(&fifo_str, b"hello".to_vec(), None, None).await;
+            handle_write_file(&fifo_str, b"hello".to_vec(), None, None, None).await;
         assert!(!fifo_write.ok);
         assert_eq!(written, 0);
         assert!(fifo_write.error.as_deref().unwrap_or("").contains("seek:"));
@@ -2356,7 +2395,7 @@ mod tests {
             .open(&fifo_path)
             .unwrap();
         let (fifo_write_with_reader, written) =
-            handle_write_file(&fifo_str, vec![0xAA; FS_INLINE_MAX_BYTES], None, None).await;
+            handle_write_file(&fifo_str, vec![0xAA; FS_INLINE_MAX_BYTES], None, None, None).await;
         assert!(!fifo_write_with_reader.ok);
         assert_eq!(written, 0);
         assert!(
@@ -2430,6 +2469,7 @@ mod tests {
             &mut state,
             &mut out_buf,
             &tx,
+            None,
         )
         .await
         .unwrap();
@@ -2464,6 +2504,7 @@ mod tests {
             &mut state,
             &mut out_buf,
             &tx,
+            None,
         )
         .await
         .unwrap();
@@ -2501,6 +2542,7 @@ mod tests {
             &mut state,
             &mut out_buf,
             &tx,
+            None,
         )
         .await
         .unwrap();
