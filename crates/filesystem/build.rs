@@ -7,7 +7,7 @@ use std::time::SystemTime;
 #[cfg(feature = "embed-binaries")]
 use microsandbox_utils::AGENTD_BINARY;
 #[cfg(feature = "download-binaries")]
-use microsandbox_utils::{PREBUILT_VERSION, agentd_download_url, http_client};
+use microsandbox_utils::{PREBUILT_VERSION, agentd_download_url};
 
 #[cfg(feature = "embed-binaries")]
 #[path = "lib/agentd/format.rs"]
@@ -164,12 +164,24 @@ fn newest_tree_mtime(root: &Path) -> Option<SystemTime> {
 }
 
 #[cfg(feature = "download-binaries")]
+fn build_http_client() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .new_agent()
+}
+
+#[cfg(feature = "download-binaries")]
 fn download_to(url: &str, destination: &Path) {
     use std::io::Write as _;
 
     println!("cargo:warning=downloading agentd from {url}");
     let part_path = destination.with_extension("part");
-    let response = http_client()
+    let response = build_http_client()
         .get(url)
         .call()
         .unwrap_or_else(|error| panic!("failed to download {url}: {error}"));

@@ -4120,6 +4120,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "typed-path",
+ "ureq",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -4262,6 +4263,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "ureq",
  "windows-sys 0.61.2",
  "zeroize",
 ]

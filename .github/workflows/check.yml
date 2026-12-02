@@ -408,6 +408,8 @@ jobs:
         with:
           cache-bin: false
           cache-targets: true
+          shared-key: agentd-aarch64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install agentd build deps
         run: scripts/ci/install-apt-packages.sh musl-tools
@@ -441,6 +443,8 @@ jobs:
         with:
           cache-bin: false
           cache-targets: true
+          shared-key: agentd-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install agentd build deps
         run: scripts/ci/install-apt-packages.sh musl-tools
@@ -487,6 +491,8 @@ jobs:
         with:
           cache-bin: false
           cache-targets: true
+          shared-key: linux-x86_64-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install build deps
         run: scripts/ci/install-apt-packages.sh libcap-ng-dev gcc make flex bison libelf-dev bc python3-pyelftools
@@ -551,12 +557,13 @@ jobs:
 
   go-ffi-build:
     name: Build Go FFI (linux-x86_64)
-    needs: [build-linux-x86_64, changes]
+    needs: [build-agentd-x86_64, changes]
     if: needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_go == 'true'
     runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
+      MSB_SKIP_BUILD_TIME_RUNTIME_INSTALL: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -566,14 +573,16 @@ jobs:
         with:
           cache-bin: false
           cache-targets: true
+          shared-key: linux-x86_64-ci
+          save-if: "false"
 
       - name: Install build deps
         run: scripts/ci/install-apt-packages.sh libcap-ng-dev
 
-      - name: Download runtime artifacts
+      - name: Download agentd
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: msb-linux-x86_64
+          name: agentd-x86_64-linux-musl
           path: build/
 
       - name: Set up mold
@@ -610,6 +619,8 @@ jobs:
         with:
           cache-bin: false
           cache-targets: true
+          shared-key: linux-x86_64-integration
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2
         with:
@@ -635,7 +646,9 @@ jobs:
           # The KVM job supplies both the host runtime and Agentd explicitly,
           # so this archive needs neither download nor embedded binary features.
           # Include SSH so the exec and SFTP VM regressions are present in the archive.
-          mold -run cargo nextest archive -p microsandbox --tests \
+          # Archive only the library test binary and consolidated integration binary
+          # (2 binaries instead of 48) so uploads and KVM extractions stay small.
+          mold -run cargo nextest archive -p microsandbox --lib --test integration \
             --no-default-features --features keyring,local,net,ssh \
             --archive-file artifacts/rust-integration-tests.tar.zst
 
@@ -668,7 +681,7 @@ jobs:
   # ---------------------------------------------------------------------------
   test-linux-x86_64:
     name: Test (linux-x86_64)
-    needs: [build-linux-x86_64, changes]
+    needs: [build-agentd-x86_64, changes]
     if: needs.changes.outputs.core == 'true' || needs.changes.outputs.rust == 'true'
     uses: ./.github/workflows/test-platform.yml
     with:
@@ -676,6 +689,7 @@ jobs:
       runner: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
       os: linux
       agentd_target: x86_64-unknown-linux-musl
+      agentd_artifact: agentd-x86_64-linux-musl
 
   # ---------------------------------------------------------------------------
   # Windows build/check and host-filesystem unit tests.
@@ -718,8 +732,20 @@ jobs:
           # Preserve Cargo fingerprints and linked outputs across quality runs.
           cache-targets: true
           shared-key: windows-quality-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache libkrunfw
+        id: cache-libkrunfw
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/libkrunfw/libkrunfw.dll
+            vendor/libkrunfw/libkrunfw.lib
+            build/libkrunfw.dll
+          key: libkrunfw-${{ matrix.target }}-${{ env.LIBKRUNFW_VERSION }}-${{ env.LIBKRUNFW_ABI }}-${{ matrix.vs_arch }}-${{ matrix.vs_host_arch }}-${{ hashFiles('vendor/libkrunfw/**', '.github/actions/cache-libkrunfw-kernel/action.yml') }}
 
       - name: Download kernel.c
+        if: steps.cache-libkrunfw.outputs.cache-hit != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.kernel_artifact }}
@@ -732,6 +758,7 @@ jobs:
           path: build/
 
       - name: Build libkrunfw.dll
+        if: steps.cache-libkrunfw.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -745,108 +772,82 @@ jobs:
           New-Item -ItemType Directory -Force -Path build | Out-Null
           Copy-Item vendor\libkrunfw\libkrunfw.dll build\libkrunfw.dll -Force
 
+      - name: Configure MSVC environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
+          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
+          $beforePath = @($before['PATH'] -split ';' | Where-Object { $_ })
+          $newPath = @($env:PATH -split ';' | Where-Object { $_ -and ($beforePath -notcontains $_) })
+          # GITHUB_PATH prepends each line sequentially, so reverse to keep VsDevCmd order.
+          [Array]::Reverse($newPath)
+          foreach ($entry in $newPath) {
+            Add-Content -Path $env:GITHUB_PATH -Value $entry
+          }
+          Get-ChildItem Env: | ForEach-Object {
+            $upper = $_.Name.ToUpperInvariant()
+            if ($upper -eq 'PATH') { return }
+            if ((-not $before.ContainsKey($upper) -or $before[$upper] -ne $_.Value) -and ($_.Value -notmatch "[\r\n]")) {
+              Add-Content -Path $env:GITHUB_ENV -Value "$($_.Name)=$($_.Value)"
+            }
+          }
+
       - name: Clippy msb
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
           # `--all-targets` covers library, binary, `#[cfg(test)]`, and integration
           # targets in one pass without running a separate `cargo check`.
           cargo +stable clippy --no-default-features --features net,ssh,keyring -p microsandbox-cli --target ${{ matrix.rust_target }} --all-targets -- -D warnings
 
-      - name: Test bind rootfs backend
+      - name: Test runtime bind rootfs, checkpoint, and branch publication
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
-          cargo +stable test --no-default-features --features net,runner -p microsandbox-runtime --lib --target ${{ matrix.rust_target }} test_bind_rootfs_backend_exposes_host_file_and_init
+          cargo +stable test --no-default-features --features net,runner -p microsandbox-runtime --lib --target ${{ matrix.rust_target }} -- `
+            test_bind_rootfs_backend_exposes_host_file_and_init `
+            checkpoint::coordinator::tests `
+            checkpoint::local_memory::tests
 
-      - name: Test runtime checkpoint and branch publication
+      - name: Test SDK patches, paths, metrics, volumes, lifecycle, and storage recovery
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
-          foreach ($filter in @(
-            'checkpoint::coordinator::tests',
-            'checkpoint::local_memory::tests'
-          )) {
-            cargo +stable test --no-default-features --features net,runner -p microsandbox-runtime --lib --target ${{ matrix.rust_target }} $filter
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-      - name: Test bind rootfs patches
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
-          cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} sandbox::patch::tests::bind_patch_
-
-      - name: Test host paths, metrics registries, and confined volumes
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
-          cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} host_paths
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} config_paths
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} metrics_lookup
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} volume::fs
-
-      - name: Test Windows lifecycle handoff and stdio cleanup
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
-          cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} runtime::spawn::tests::windows_
-
-      - name: Test storage cleanup and recovery
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
-          foreach ($filter in @(
-            'image::cleanup::tests',
-            'context::local::snapshot::group::capture::tests',
-            'context::local::snapshot::store::tests',
-            'checkpoint_store',
-            'consumed_capture',
-            'full_snapshot_publication_removes_its_capture_directory',
-            'external_import_alias_has_one_row_and_preserves_distinct_copies',
-            'import_requires_durable_ownership_and_recovers_failed_completion',
-            'storage::usage::local_usage::tests',
-            'stopped_memory_sweep_registration_clears_on_runtime_shutdown',
-            'legacy_terminal_row_waits_for_exact_process_even_without_its_sidecar',
-            'modern_lifecycle_lock_release_still_waits_for_recorded_process_exit'
-          )) {
-            cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} $filter
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} -- `
+            sandbox::patch::tests::bind_patch_ `
+            host_paths `
+            config_paths `
+            metrics_lookup `
+            volume::fs `
+            runtime::spawn::tests::windows_ `
+            image::cleanup::tests `
+            context::local::snapshot::group::capture::tests `
+            context::local::snapshot::store::tests `
+            checkpoint_store `
+            consumed_capture `
+            full_snapshot_publication_removes_its_capture_directory `
+            external_import_alias_has_one_row_and_preserves_distinct_copies `
+            import_requires_durable_ownership_and_recovers_failed_completion `
+            storage::usage::local_usage::tests `
+            stopped_memory_sweep_registration_clears_on_runtime_shutdown `
+            legacy_terminal_row_waits_for_exact_process_even_without_its_sidecar `
+            modern_lifecycle_lock_release_still_waits_for_recorded_process_exit
 
       - name: Test Windows DNS resolver and strict UDP egress
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
-          cargo +stable test -p microsandbox-network --lib --target ${{ matrix.rust_target }} dns::windows_resolver::
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test -p microsandbox-network --lib --target ${{ matrix.rust_target }} strict_udp
+          cargo +stable test -p microsandbox-network --lib --target ${{ matrix.rust_target }} -- `
+            dns::windows_resolver:: `
+            strict_udp
 
       - name: Test Windows passthrough filesystem
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
           cargo +stable test --no-default-features -p microsandbox-filesystem --lib --target ${{ matrix.rust_target }} backends::passthroughfs::windows::
 
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
@@ -861,8 +862,6 @@ jobs:
           PYTHONFAULTHANDLER: "1"
         run: |
           $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
           Push-Location sdk/python
           uv sync --group dev --no-install-project
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -907,8 +906,21 @@ jobs:
           # Retain exact Cargo outputs, including release links.
           cache-targets: true
           shared-key: windows-build-${{ matrix.target }}-${{ matrix.component }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache libkrunfw
+        if: matrix.component == 'CLI'
+        id: cache-libkrunfw
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/libkrunfw/libkrunfw.dll
+            vendor/libkrunfw/libkrunfw.lib
+            build/libkrunfw.dll
+          key: libkrunfw-${{ matrix.target }}-${{ env.LIBKRUNFW_VERSION }}-${{ env.LIBKRUNFW_ABI }}-${{ matrix.vs_arch }}-${{ matrix.vs_host_arch }}-${{ hashFiles('vendor/libkrunfw/**', '.github/actions/cache-libkrunfw-kernel/action.yml') }}
 
       - name: Download kernel.c
+        if: matrix.component == 'CLI' && steps.cache-libkrunfw.outputs.cache-hit != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.kernel_artifact }}
@@ -921,6 +933,7 @@ jobs:
           path: build/
 
       - name: Build libkrunfw.dll
+        if: matrix.component == 'CLI' && steps.cache-libkrunfw.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -934,16 +947,36 @@ jobs:
           New-Item -ItemType Directory -Force -Path build | Out-Null
           Copy-Item vendor\libkrunfw\libkrunfw.dll build\libkrunfw.dll -Force
 
-      # Go's Rust binding enables download-binaries. Build and stage the same-source
-      # runtime in both lanes so an unreleased version never needs release assets.
+      - name: Configure MSVC environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
+          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
+          $beforePath = @($before['PATH'] -split ';' | Where-Object { $_ })
+          $newPath = @($env:PATH -split ';' | Where-Object { $_ -and ($beforePath -notcontains $_) })
+          # GITHUB_PATH prepends each line sequentially, so reverse to keep VsDevCmd order.
+          [Array]::Reverse($newPath)
+          foreach ($entry in $newPath) {
+            Add-Content -Path $env:GITHUB_PATH -Value $entry
+          }
+          Get-ChildItem Env: | ForEach-Object {
+            $upper = $_.Name.ToUpperInvariant()
+            if ($upper -eq 'PATH') { return }
+            if ((-not $before.ContainsKey($upper) -or $before[$upper] -ne $_.Value) -and ($_.Value -notmatch "[\r\n]")) {
+              Add-Content -Path $env:GITHUB_ENV -Value "$($_.Name)=$($_.Value)"
+            }
+          }
+
       - name: Build msb
+        if: matrix.component == 'CLI'
         shell: pwsh
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
           cargo +stable build --profile ci --no-default-features --features embed-binaries,net,ssh,keyring -p microsandbox-cli --target ${{ matrix.rust_target }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "target\${{ matrix.rust_target }}\ci\msb.exe" build\msb.exe -Force
@@ -969,8 +1002,6 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE/vendor/libkrunfw/scripts/msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
           node scripts/prune-platform-optional-deps.mjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm ci --ignore-scripts
@@ -1004,8 +1035,6 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture amd64 -HostArchitecture amd64
           ./scripts/ci/build-windows-whp-tests.ps1 -Revision $env:GITHUB_SHA
 
       - name: Upload Windows WHP test bundle
@@ -1022,11 +1051,9 @@ jobs:
         shell: pwsh
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-          MSB_EMBED_ARTIFACTS_DIR: ${{ github.workspace }}/build
+          MSB_SKIP_BUILD_TIME_RUNTIME_INSTALL: "1"
         run: |
           $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
           cargo +stable build --profile ci -p microsandbox-go --target ${{ matrix.rust_target }}
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -1046,8 +1073,6 @@ jobs:
           GOOS: windows
         run: |
           $ErrorActionPreference = "Stop"
-          . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
-          Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
           go build ./...
           go test -count=1 .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1126,12 +1151,13 @@ jobs:
   # ---------------------------------------------------------------------------
   rust-quality:
     name: Rust Quality
-    needs: [build-linux-x86_64, changes]
+    needs: [build-agentd-x86_64, changes]
     if: needs.changes.outputs.core == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
+      MSB_SKIP_BUILD_TIME_RUNTIME_INSTALL: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1143,14 +1169,16 @@ jobs:
         with:
           cache-bin: false
           cache-targets: true
+          shared-key: linux-x86_64-quality
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install build deps
         run: scripts/ci/install-apt-packages.sh libcap-ng-dev
 
-      - name: Download runtime artifacts
+      - name: Download agentd
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: msb-linux-x86_64
+          name: agentd-x86_64-linux-musl
           path: build/
 
       - name: Format
@@ -1228,6 +1256,8 @@ jobs:
         with:
           cache-bin: false
           cache-targets: true
+          shared-key: linux-x86_64-ci
+          save-if: "false"
 
       - name: Set up mold
         uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # 2.41.0
@@ -1329,6 +1359,8 @@ jobs:
         with:
           cache-bin: false
           cache-targets: true
+          shared-key: linux-x86_64-ci
+          save-if: "false"
 
       - name: Set up mold
         uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # 2.41.0
@@ -1406,26 +1438,22 @@ jobs:
           uv run --project sdk/python --no-sync ruff check sdk/python
 
   ruby-sdk:
-    name: Ruby ${{ matrix.ruby }} / Linux x86_64
+    name: Ruby / Linux x86_64
     needs: [changes]
     if: needs.changes.outputs.ruby == 'true'
     runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        ruby: ${{ fromJSON(needs.changes.outputs.ruby_versions) }}
+    timeout-minutes: 25
     env:
       CARGO_INCREMENTAL: "0"
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ruby-${{ matrix.ruby }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ruby-ci
       RB_SYS_CARGO_PROFILE: ci
-      RB_SYS_CARGO_TARGET_DIR: ${{ github.workspace }}/target/ruby-${{ matrix.ruby }}
+      RB_SYS_CARGO_TARGET_DIR: ${{ github.workspace }}/target/ruby-ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
         with:
-          ruby-version: ${{ matrix.ruby }}
+          ruby-version: "4.0"
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
@@ -1436,30 +1464,56 @@ jobs:
 
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
-          workspaces: . -> target/ruby-${{ matrix.ruby }}
-          key: ruby-${{ matrix.ruby }}-ci
+          workspaces: . -> target/ruby-ci
+          key: ruby-ci
           cache-bin: false
           cache-targets: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set up mold
         uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # 2.41.0
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libcap-ng-dev
+        run: scripts/ci/install-apt-packages.sh libcap-ng-dev
 
-      - name: Install Ruby build dependencies
+      - name: Install Ruby 4.0 build dependencies
         run: gem install rake rake-compiler test-unit rb_sys --no-document
 
       - name: Check Rust extension
-        if: matrix.ruby == '4.0'
         working-directory: sdk/ruby/ext/microsandbox
         run: |
           cargo fmt -- --check
           cargo clippy --profile ci -- -D warnings
 
-      - name: Compile and test source tree
+      - name: Compile and test source tree (Ruby 4.0)
         working-directory: sdk/ruby
         run: mold -run rake test
+
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
+        if: contains(needs.changes.outputs.ruby_versions, '"3.4"')
+        with:
+          ruby-version: "3.4"
+
+      - name: Compile and test source tree (Ruby 3.4)
+        if: contains(needs.changes.outputs.ruby_versions, '"3.4"')
+        working-directory: sdk/ruby
+        run: |
+          gem install rake rake-compiler test-unit rb_sys --no-document
+          rm -rf tmp lib/microsandbox/*.so
+          mold -run rake test
+
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
+        if: contains(needs.changes.outputs.ruby_versions, '"3.3"')
+        with:
+          ruby-version: "3.3"
+
+      - name: Compile and test source tree (Ruby 3.3)
+        if: contains(needs.changes.outputs.ruby_versions, '"3.3"')
+        working-directory: sdk/ruby
+        run: |
+          gem install rake rake-compiler test-unit rb_sys --no-document
+          rm -rf tmp lib/microsandbox/*.so
+          mold -run rake test
 
       - name: Restore standalone Ruby lockfile
         if: always()
@@ -1494,6 +1548,7 @@ jobs:
           key: ruby-4.0-source-gem
           cache-bin: false
           cache-targets: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set up mold
         uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # 2.41.0
@@ -1539,6 +1594,7 @@ jobs:
           key: ruby-standalone-pin
           cache-bin: false
           cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check the standalone Ruby SDK pin
         run: scripts/ci/check-ruby-standalone-pin.sh
@@ -1585,6 +1641,7 @@ jobs:
           key: ruby-platform-${{ matrix.platform }}-ci
           cache-bin: false
           cache-targets: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set up mold (Linux)
         if: contains(matrix.platform, 'linux')
@@ -2128,7 +2185,7 @@ jobs:
             --workspace-remap "${{ github.workspace }}" \
             --run-ignored=only \
             "${partition_args[@]}" \
-            -E "not (binary(=jobs) or binary(=creation_progress_live) or binary(=eager_lifecycle_live) or binary(=portable_defaults_live) or test(/^context::local::control::.*::live_/) or test(=context::local::control::database_tests::database_child) or test(=runtime::handle::reap_tests::reaping_performance) or test(=runtime::owned_volumes::tests::disk_teardown_probe_worker) or test(/^runtime::launch_contract::tests::released_/) or test(/^context::local::snapshot::/) or test(/^context::local::database::tests::live_sdk_upgrades_catalog_with_previous_version_runtime$/)) and not ($saved_config_tests)" \
+            -E "not ((binary(=integration) & (test(/^jobs::/) or test(/^creation_progress_live::/) or test(/^eager_lifecycle_live::/) or test(/^portable_defaults_live::/))) or test(/^context::local::control::.*::live_/) or test(=context::local::control::database_tests::database_child) or test(=runtime::handle::reap_tests::reaping_performance) or test(=runtime::owned_volumes::tests::disk_teardown_probe_worker) or test(/^runtime::launch_contract::tests::released_/) or test(/^context::local::snapshot::/) or test(/^context::local::database::tests::live_sdk_upgrades_catalog_with_previous_version_runtime$/)) and not ($saved_config_tests)" \
             --test-threads "$test_threads"
 
       - name: Extract nextest archive once for fixture suites

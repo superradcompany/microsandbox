@@ -48,7 +48,7 @@ def test_command(extracted, workspace, test):
             "--target-dir-remap", str(target),
             "--workspace-remap", str(workspace), "--run-ignored=only",
             "--test-threads", "1", "--no-tests", "fail",
-            "-E", f"binary(=jobs) & test(={test})"]
+            "-E", f"binary(=integration) & test(=jobs::{test})"]
 
 
 class Suite:
