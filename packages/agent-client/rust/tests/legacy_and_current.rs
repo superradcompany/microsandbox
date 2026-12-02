@@ -33,6 +33,7 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
         let ready = AgentReadyPayload {
             exec_limits: None,
+            fs_inline_max_bytes: None,
             bulk_transport: None,
             local_transport: None,
             relay_lease: None,
@@ -86,6 +87,7 @@ mod tests {
             .unwrap();
         let ready = AgentReadyPayload {
             exec_limits: None,
+            fs_inline_max_bytes: None,
             bulk_transport: None,
             local_transport: None,
             relay_lease: None,
@@ -375,6 +377,7 @@ mod tests {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
         let ready = AgentReadyPayload {
             exec_limits: None,
+            fs_inline_max_bytes: None,
             bulk_transport: None,
             local_transport: None,
             relay_lease: None,

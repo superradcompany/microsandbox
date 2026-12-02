@@ -5,10 +5,10 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::io::IoSlice;
+use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,8 +20,8 @@ use microsandbox_protocol::bulk::{
 };
 use microsandbox_protocol::codec;
 use microsandbox_protocol::fs::{
-    FS_CHUNK_SIZE, FsData, FsEntryInfo, FsOp, FsOpenOptions, FsRequest, FsResponse, FsResponseData,
-    FsSetAttrs,
+    FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsEntryInfo, FsOp, FsOpenOptions, FsRequest,
+    FsResponse, FsResponseData, FsSetAttrs,
 };
 use microsandbox_protocol::message::{Message, MessageType};
 use microsandbox_protocol::transport::relay_client_slot;
@@ -74,6 +74,18 @@ pub struct FsReadSession {
     handle: u64,
     task: JoinHandle<()>,
     credit_tx: Option<watch::Sender<Option<BulkCredit>>>,
+}
+
+/// Result of handling a single `FsRequest`.
+pub enum FsRequestOutcome {
+    /// Request completed inline with its terminal response already encoded.
+    Completed {
+        /// Payload bytes transferred inline, for activity accounting.
+        fs_bytes: usize,
+    },
+
+    /// Request started an asynchronous streaming session.
+    Streaming(FsStreamSession),
 }
 
 /// A filesystem stream session started by a request.
@@ -331,7 +343,7 @@ pub async fn handle_fs_request(
     state: &mut FsState,
     out_buf: &mut Vec<u8>,
     session_tx: &SessionOutputSender,
-) -> Result<Option<FsStreamSession>, String> {
+) -> Result<FsRequestOutcome, String> {
     let FsRequest { op, bulk } = req;
     if bulk.is_some() && protocol_version < BULK_PROTOCOL_VERSION {
         encode_response(
@@ -341,7 +353,7 @@ pub async fn handle_fs_request(
             )),
             out_buf,
         )?;
-        return Ok(None);
+        return Ok(FsRequestOutcome::Completed { fs_bytes: 0 });
     }
     if bulk.is_some() && !matches!(&op, FsOp::Read { .. } | FsOp::Write { .. }) {
         encode_response(
@@ -349,14 +361,14 @@ pub async fn handle_fs_request(
             error_response("raw bulk is only valid for streaming reads and writes".into()),
             out_buf,
         )?;
-        return Ok(None);
+        return Ok(FsRequestOutcome::Completed { fs_bytes: 0 });
     }
 
     match op {
         FsOp::RealPath { path } => {
             let resp = handle_realpath(&path).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::Stat {
             path,
@@ -364,7 +376,7 @@ pub async fn handle_fs_request(
         } => {
             let resp = handle_stat(&path, follow_symlink).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::SetStat {
             path,
@@ -373,17 +385,17 @@ pub async fn handle_fs_request(
         } => {
             let resp = handle_setstat(&path, follow_symlink, attrs).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::List { path } => {
             let resp = handle_list(&path).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::ReadLink { path } => {
             let resp = handle_readlink(&path).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::Symlink {
             target,
@@ -392,47 +404,47 @@ pub async fn handle_fs_request(
         } => {
             let resp = handle_symlink(&target, &link_path, user).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::Mkdir { path, mode, user } => {
             let resp = handle_mkdir(&path, mode, user).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::Remove { path } => {
             let resp = handle_remove(&path).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::RemoveDir { path, recursive } => {
             let resp = handle_remove_dir(&path, recursive).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::Copy { src, dst } => {
             let resp = handle_copy(&src, &dst).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::Rename { src, dst } => {
             let resp = handle_rename(&src, &dst).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::OpenFile { path, options } => {
             let resp = handle_open_file(id, state, &path, options).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::OpenDir { path } => {
             let resp = handle_open_dir(id, state, &path).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::CloseHandle { handle } => {
             let resp = handle_close_handle(id, state, handle).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::Read {
             handle,
@@ -466,16 +478,18 @@ pub async fn handle_fs_request(
                         (task, None)
                     }
                 };
-                Ok(Some(FsStreamSession::Read(FsReadSession {
-                    owner_id: id,
-                    handle,
-                    task,
-                    credit_tx,
-                })))
+                Ok(FsRequestOutcome::Streaming(FsStreamSession::Read(
+                    FsReadSession {
+                        owner_id: id,
+                        handle,
+                        task,
+                        credit_tx,
+                    },
+                )))
             }
             Err(e) => {
                 encode_response(id, error_response(format!("read: {e}")), out_buf)?;
-                Ok(None)
+                Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
             }
         },
         FsOp::Write {
@@ -501,36 +515,53 @@ pub async fn handle_fs_request(
                     }
                     None => None,
                 };
-                Ok(Some(FsStreamSession::Write(FsWriteSession {
-                    owner_id: id,
-                    handle,
-                    file,
-                    offset,
-                    append,
-                    expected_len: len,
-                    written: 0,
-                    bulk,
-                })))
+                Ok(FsRequestOutcome::Streaming(FsStreamSession::Write(
+                    FsWriteSession {
+                        owner_id: id,
+                        handle,
+                        file,
+                        offset,
+                        append,
+                        expected_len: len,
+                        written: 0,
+                        bulk,
+                    },
+                )))
             }
             Err(e) => {
                 encode_response(id, error_response(format!("write: {e}")), out_buf)?;
-                Ok(None)
+                Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
             }
         },
         FsOp::ReadDir { handle, limit } => {
             let resp = handle_read_dir(id, state, handle, limit).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::FStat { handle } => {
             let resp = handle_fstat(id, state, handle).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
         }
         FsOp::FSetStat { handle, attrs } => {
             let resp = handle_fsetstat(id, state, handle, attrs).await;
             encode_response(id, resp, out_buf)?;
-            Ok(None)
+            Ok(FsRequestOutcome::Completed { fs_bytes: 0 })
+        }
+        FsOp::ReadFile { path, max_bytes } => {
+            let (resp, fs_bytes) = handle_read_file(&path, max_bytes).await;
+            encode_response(id, resp, out_buf)?;
+            Ok(FsRequestOutcome::Completed { fs_bytes })
+        }
+        FsOp::WriteFile {
+            path,
+            data,
+            mode,
+            user,
+        } => {
+            let (resp, fs_bytes) = handle_write_file(&path, data, mode, user).await;
+            encode_response(id, resp, out_buf)?;
+            Ok(FsRequestOutcome::Completed { fs_bytes })
         }
     }
 }
@@ -1101,6 +1132,175 @@ async fn handle_rename(src: &str, dst: &str) -> FsResponse {
     match tokio::fs::rename(src, dst).await {
         Ok(()) => ok_response(None),
         Err(e) => error_response(format!("rename: {e}")),
+    }
+}
+
+async fn handle_read_file(path: &str, max_bytes: u64) -> (FsResponse, usize) {
+    let limit = max_bytes.min(FS_INLINE_MAX_BYTES as u64);
+    let path = path.to_string();
+
+    let result = tokio::task::spawn_blocking(move || -> Result<FsResponseData, String> {
+        let pre_meta = std::fs::metadata(&path).map_err(|e| format!("open: {e}"))?;
+        if pre_meta.is_dir() {
+            return Err(format!(
+                "read: {}",
+                std::io::Error::from_raw_os_error(libc::EISDIR)
+            ));
+        }
+        if !pre_meta.is_file() {
+            return Ok(FsResponseData::TooLarge { size: None });
+        }
+        if pre_meta.len() > limit {
+            return Ok(FsResponseData::TooLarge {
+                size: Some(pre_meta.len()),
+            });
+        }
+
+        let mut open_options = std::fs::OpenOptions::new();
+        // Avoid blocking on a concurrent swap to a FIFO or device between stat and open.
+        open_options.read(true).custom_flags(libc::O_NONBLOCK);
+        let file = match open_options.open(&path) {
+            Ok(file) => file,
+            // O_NONBLOCK returns EWOULDBLOCK on a regular file held under a Linux write lease;
+            // fall back to the streaming path which waits for lease break.
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Ok(FsResponseData::TooLarge { size: None });
+            }
+            Err(e) => return Err(format!("open: {e}")),
+        };
+
+        let meta = file.metadata().map_err(|e| format!("stat: {e}"))?;
+        if meta.is_dir() {
+            return Err(format!(
+                "read: {}",
+                std::io::Error::from_raw_os_error(libc::EISDIR)
+            ));
+        }
+        if !meta.is_file() {
+            return Ok(FsResponseData::TooLarge { size: None });
+        }
+        let reported_len = meta.len();
+        if reported_len > limit {
+            return Ok(FsResponseData::TooLarge {
+                size: Some(reported_len),
+            });
+        }
+
+        let capacity = (reported_len as usize).min(limit as usize);
+        let mut buf = Vec::with_capacity(capacity);
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read: {e}"))?;
+        if buf.len() as u64 > limit {
+            return Ok(FsResponseData::TooLarge { size: None });
+        }
+
+        Ok(FsResponseData::Data(buf))
+    })
+    .await;
+
+    match result {
+        Ok(Ok(FsResponseData::Data(data))) => {
+            let len = data.len();
+            (ok_response(Some(FsResponseData::Data(data))), len)
+        }
+        Ok(Ok(data)) => (ok_response(Some(data)), 0),
+        Ok(Err(e)) => (error_response(e), 0),
+        Err(e) => (error_response(format!("read_file task: {e}")), 0),
+    }
+}
+
+async fn handle_write_file(
+    path: &str,
+    data: Vec<u8>,
+    mode: Option<u32>,
+    user: Option<String>,
+) -> (FsResponse, usize) {
+    if data.len() > FS_INLINE_MAX_BYTES {
+        return (
+            error_response(format!(
+                "write_file: payload of {} bytes exceeds inline limit of {FS_INLINE_MAX_BYTES} bytes",
+                data.len()
+            )),
+            0,
+        );
+    }
+
+    let len = data.len();
+    let path = path.to_string();
+    let result = run_as_user(user, move || -> Result<(), String> {
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.file_type().is_fifo()
+        {
+            return Err(format!(
+                "seek: {}",
+                std::io::Error::from_raw_os_error(libc::ESPIPE)
+            ));
+        }
+
+        let mut file = open_write_target(&path, mode)?;
+        // Match the streaming write path: reject non-seekable descriptors (pipes/FIFOs)
+        // before writing so a stalled reader cannot block the guest agent loop.
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("seek: {e}"))?;
+        file.write_all(&data).map_err(|e| format!("write: {e}"))?;
+        file.flush().map_err(|e| format!("flush: {e}"))?;
+        Ok(())
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => (ok_response(None), len),
+        Ok(Err(e)) => (error_response(e), 0),
+        Err(e) => (error_response(e), 0),
+    }
+}
+
+fn open_write_target(path: &str, mode: Option<u32>) -> Result<std::fs::File, String> {
+    let mut open_options = std::fs::OpenOptions::new();
+    // Avoid blocking if a regular file is swapped for a readerless FIFO after the pre-check.
+    open_options
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NONBLOCK);
+    if let Some(mode) = mode {
+        open_options.mode(mode);
+    }
+
+    match open_options.open(path) {
+        Ok(file) => Ok(file),
+        Err(e)
+            if e.raw_os_error() == Some(libc::ENXIO)
+                && std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo()) =>
+        {
+            Err(format!(
+                "seek: {}",
+                std::io::Error::from_raw_os_error(libc::ESPIPE)
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            // A regular file under a Linux lease can return EWOULDBLOCK on O_NONBLOCK open;
+            // confirm it is still a regular file before retrying with a blocking open.
+            let meta = std::fs::metadata(path).map_err(|_| format!("open: {e}"))?;
+            if meta.file_type().is_fifo() {
+                return Err(format!(
+                    "seek: {}",
+                    std::io::Error::from_raw_os_error(libc::ESPIPE)
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!("open: {e}"));
+            }
+
+            let mut blocking = std::fs::OpenOptions::new();
+            blocking.write(true).create(true).truncate(true);
+            if let Some(mode) = mode {
+                blocking.mode(mode);
+            }
+            blocking.open(path).map_err(|err| format!("open: {err}"))
+        }
+        Err(e) => Err(format!("open: {e}")),
     }
 }
 
@@ -1940,6 +2140,203 @@ mod tests {
         for check in checks {
             assert_eq!(check.await.unwrap(), root_groups);
         }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inline_write_and_read_roundtrip_empty_exact_cap_and_truncate() {
+        let dir = test_path("inline-roundtrip");
+        std::fs::create_dir(&dir).unwrap();
+        let file_path = dir.join("sample.bin");
+        let file_str = file_path.to_string_lossy().into_owned();
+
+        let (resp, written) = handle_write_file(&file_str, Vec::new(), None, None).await;
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(written, 0);
+        let (resp, read_bytes) = handle_read_file(&file_str, FS_INLINE_MAX_BYTES as u64).await;
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(read_bytes, 0);
+        assert!(matches!(resp.data, Some(FsResponseData::Data(ref d)) if d.is_empty()));
+
+        let exact_max = vec![0xAB; FS_INLINE_MAX_BYTES];
+        let (resp, written) = handle_write_file(&file_str, exact_max.clone(), None, None).await;
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(written, FS_INLINE_MAX_BYTES);
+        let (resp, read_bytes) = handle_read_file(&file_str, FS_INLINE_MAX_BYTES as u64).await;
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(read_bytes, FS_INLINE_MAX_BYTES);
+        assert!(matches!(resp.data, Some(FsResponseData::Data(ref d)) if *d == exact_max));
+
+        let smaller = vec![0x42; 4096];
+        let (resp, written) = handle_write_file(&file_str, smaller.clone(), None, None).await;
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(written, smaller.len());
+        let (resp, read_bytes) = handle_read_file(&file_str, FS_INLINE_MAX_BYTES as u64).await;
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(read_bytes, smaller.len());
+        assert!(matches!(resp.data, Some(FsResponseData::Data(ref d)) if *d == smaller));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inline_read_enforces_caller_and_server_size_caps() {
+        let dir = test_path("inline-caps");
+        std::fs::create_dir(&dir).unwrap();
+        let small_path = dir.join("small.bin");
+        let small_str = small_path.to_string_lossy().into_owned();
+        std::fs::write(&small_path, vec![0x42; 4096]).unwrap();
+
+        let (too_large, read_bytes) = handle_read_file(&small_str, 1024).await;
+        assert!(too_large.ok);
+        assert_eq!(read_bytes, 0);
+        assert!(matches!(
+            too_large.data,
+            Some(FsResponseData::TooLarge { size: Some(4096) })
+        ));
+
+        let big_path = dir.join("over-cap.bin");
+        let big_str = big_path.to_string_lossy().into_owned();
+        std::fs::write(&big_path, vec![0x55; FS_INLINE_MAX_BYTES + 1]).unwrap();
+        let (clamped, read_bytes) =
+            handle_read_file(&big_str, (FS_INLINE_MAX_BYTES * 2) as u64).await;
+        assert!(clamped.ok);
+        assert_eq!(read_bytes, 0);
+        assert!(matches!(
+            clamped.data,
+            Some(FsResponseData::TooLarge { size: Some(s) }) if s == (FS_INLINE_MAX_BYTES + 1) as u64
+        ));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inline_write_rejects_oversized_payload_without_modifying_target() {
+        let dir = test_path("inline-oversized-write");
+        std::fs::create_dir(&dir).unwrap();
+        let file_path = dir.join("sample.bin");
+        let file_str = file_path.to_string_lossy().into_owned();
+        let original = vec![0x42; 128];
+        std::fs::write(&file_path, &original).unwrap();
+
+        let (oversized_write, written) =
+            handle_write_file(&file_str, vec![0xCD; FS_INLINE_MAX_BYTES + 1], None, None).await;
+        assert!(!oversized_write.ok);
+        assert_eq!(written, 0);
+        assert_eq!(std::fs::read(&file_path).unwrap(), original);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inline_write_applies_mode_and_follows_symlinks() {
+        let dir = test_path("inline-mode-symlink");
+        std::fs::create_dir(&dir).unwrap();
+
+        let mode_path = dir.join("mode.txt");
+        let mode_str = mode_path.to_string_lossy().into_owned();
+        let (resp, _) = handle_write_file(&mode_str, b"secret".to_vec(), Some(0o600), None).await;
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(std::fs::metadata(&mode_path).unwrap().mode() & 0o777, 0o600);
+
+        let link_path = dir.join("link.txt");
+        std::os::unix::fs::symlink(&mode_path, &link_path).unwrap();
+        let link_str = link_path.to_string_lossy().into_owned();
+        let (resp, _) = handle_read_file(&link_str, FS_INLINE_MAX_BYTES as u64).await;
+        assert!(matches!(resp.data, Some(FsResponseData::Data(ref d)) if d == b"secret"));
+
+        let (resp, _) = handle_write_file(&link_str, b"via-link".to_vec(), None, None).await;
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(std::fs::read(&mode_path).unwrap(), b"via-link");
+
+        let dangling = dir.join("dangling");
+        std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+        let (resp, _) =
+            handle_read_file(dangling.to_str().unwrap(), FS_INLINE_MAX_BYTES as u64).await;
+        assert!(!resp.ok);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inline_ops_handle_directory_fifo_and_zero_length_procfs() {
+        let dir = test_path("inline-special");
+        std::fs::create_dir(&dir).unwrap();
+
+        let dir_str = dir.to_string_lossy().into_owned();
+        let (dir_resp, _) = handle_read_file(&dir_str, FS_INLINE_MAX_BYTES as u64).await;
+        assert!(!dir_resp.ok);
+        assert!(dir_resp.error.as_deref().unwrap_or("").contains("read:"));
+
+        let fifo_path = dir.join("pipe");
+        let fifo_c = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let fifo_str = fifo_path.to_string_lossy().into_owned();
+
+        let (fifo_read, fifo_bytes) = handle_read_file(&fifo_str, FS_INLINE_MAX_BYTES as u64).await;
+        assert!(fifo_read.ok);
+        assert_eq!(fifo_bytes, 0);
+        assert!(matches!(
+            fifo_read.data,
+            Some(FsResponseData::TooLarge { size: None })
+        ));
+
+        let (fifo_write, written) =
+            handle_write_file(&fifo_str, b"hello".to_vec(), None, None).await;
+        assert!(!fifo_write.ok);
+        assert_eq!(written, 0);
+        assert!(fifo_write.error.as_deref().unwrap_or("").contains("seek:"));
+
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_path)
+            .unwrap();
+        let (fifo_write_with_reader, written) =
+            handle_write_file(&fifo_str, vec![0xAA; FS_INLINE_MAX_BYTES], None, None).await;
+        assert!(!fifo_write_with_reader.ok);
+        assert_eq!(written, 0);
+        assert!(
+            fifo_write_with_reader
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("seek:")
+        );
+        let mut probe = [0u8; 16];
+        match reader.read(&mut probe) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("expected no bytes on FIFO reader, got {other:?}"),
+        }
+
+        if Path::new("/proc/version").exists() {
+            let (proc_resp, proc_bytes) =
+                handle_read_file("/proc/version", FS_INLINE_MAX_BYTES as u64).await;
+            assert!(proc_resp.ok, "{:?}", proc_resp.error);
+            assert!(proc_bytes > 0);
+            assert!(matches!(
+                proc_resp.data,
+                Some(FsResponseData::Data(ref d)) if !d.is_empty()
+            ));
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inline_write_open_nonblock_rejects_readerless_fifo_without_precheck() {
+        let dir = test_path("inline-fifo-toctou");
+        std::fs::create_dir(&dir).unwrap();
+
+        let fifo_path = dir.join("pipe");
+        let fifo_c = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let fifo_str = fifo_path.to_string_lossy().into_owned();
+
+        let err = open_write_target(&fifo_str, None).unwrap_err();
+        assert!(err.contains("seek:"), "unexpected error: {err}");
 
         std::fs::remove_dir_all(dir).unwrap();
     }

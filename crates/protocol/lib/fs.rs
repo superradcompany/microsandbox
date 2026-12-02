@@ -13,6 +13,10 @@ use crate::bulk::BulkOffer;
 /// This stays safely under the 4 MiB frame limit after CBOR envelope overhead.
 pub const FS_CHUNK_SIZE: usize = 3 * 1024 * 1024;
 
+/// Maximum byte payload accepted by single-RPC inline filesystem operations
+/// (`FsOp::ReadFile` and `FsOp::WriteFile`).
+pub const FS_INLINE_MAX_BYTES: usize = 256 * 1024;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -185,6 +189,33 @@ pub enum FsOp {
         /// Attributes to update.
         attrs: FsSetAttrs,
     },
+
+    /// Read an entire small file in one request/response round trip.
+    ReadFile {
+        /// Guest file path to read.
+        path: String,
+
+        /// Maximum number of bytes to return inline.
+        max_bytes: u64,
+    },
+
+    /// Create or truncate and write an entire small file in one request/response round trip.
+    WriteFile {
+        /// Guest file path to write.
+        path: String,
+
+        /// Complete file contents to write.
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+
+        /// Permission bits to set on creation (e.g. 0o644).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+
+        /// Guest user (`user[:group]`) to open the file as. `None` uses root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+    },
 }
 
 /// Attributes accepted by setstat-style filesystem operations.
@@ -294,6 +325,16 @@ pub enum FsResponseData {
 
     /// Resolved path or symlink target.
     Path(String),
+
+    /// Complete file contents returned by [`FsOp::ReadFile`].
+    Data(#[serde(with = "serde_bytes")] Vec<u8>),
+
+    /// File exceeded `max_bytes` or is not suitable for inline read; caller falls back to streaming.
+    TooLarge {
+        /// Observed file size in bytes when known from metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+    },
 }
 
 /// Terminal response for a filesystem operation.
@@ -323,4 +364,115 @@ pub struct FsData {
     /// The raw file data.
     #[serde(with = "serde_bytes")]
     pub data: Vec<u8>,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        codec,
+        message::{Message, MessageType},
+    };
+
+    #[test]
+    fn inline_fs_payloads_roundtrip_cbor() {
+        let read_req = FsRequest {
+            op: FsOp::ReadFile {
+                path: "/tmp/small.txt".into(),
+                max_bytes: FS_INLINE_MAX_BYTES as u64,
+            },
+            bulk: None,
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&read_req, &mut bytes).unwrap();
+        let decoded: FsRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert!(matches!(
+            decoded.op,
+            FsOp::ReadFile { path, max_bytes }
+                if path == "/tmp/small.txt" && max_bytes == FS_INLINE_MAX_BYTES as u64
+        ));
+
+        let write_req = FsRequest {
+            op: FsOp::WriteFile {
+                path: "/tmp/out.bin".into(),
+                data: vec![0, 1, 2, 255],
+                mode: Some(0o640),
+                user: Some("app".into()),
+            },
+            bulk: None,
+        };
+        bytes.clear();
+        ciborium::into_writer(&write_req, &mut bytes).unwrap();
+        let decoded: FsRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert!(matches!(
+            decoded.op,
+            FsOp::WriteFile { path, data, mode, user }
+                if path == "/tmp/out.bin"
+                    && data == [0, 1, 2, 255]
+                    && mode == Some(0o640)
+                    && user.as_deref() == Some("app")
+        ));
+
+        let data_resp = FsResponse {
+            ok: true,
+            error: None,
+            data: Some(FsResponseData::Data(b"hello".to_vec())),
+        };
+        bytes.clear();
+        ciborium::into_writer(&data_resp, &mut bytes).unwrap();
+        let decoded: FsResponse = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert!(matches!(decoded.data, Some(FsResponseData::Data(d)) if d == b"hello"));
+
+        let too_large = FsResponse {
+            ok: true,
+            error: None,
+            data: Some(FsResponseData::TooLarge {
+                size: Some(512 * 1024),
+            }),
+        };
+        bytes.clear();
+        ciborium::into_writer(&too_large, &mut bytes).unwrap();
+        let decoded: FsResponse = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert!(matches!(
+            decoded.data,
+            Some(FsResponseData::TooLarge {
+                size: Some(524_288)
+            })
+        ));
+    }
+
+    #[test]
+    fn max_inline_payloads_encode_as_compact_cbor_bytes_within_frame_limit() {
+        let payload = vec![0xA5; FS_INLINE_MAX_BYTES];
+
+        let write_req = FsRequest {
+            op: FsOp::WriteFile {
+                path: "/tmp/max.bin".into(),
+                data: payload.clone(),
+                mode: None,
+                user: None,
+            },
+            bulk: None,
+        };
+        let write_msg = Message::with_payload(MessageType::FsRequest, 1, &write_req).unwrap();
+        let mut write_frame = Vec::new();
+        codec::encode_to_buf(&write_msg, &mut write_frame).unwrap();
+        assert!(write_frame.len() < FS_INLINE_MAX_BYTES + 1024);
+        assert!(write_frame.len() <= codec::MAX_FRAME_SIZE as usize);
+
+        let read_resp = FsResponse {
+            ok: true,
+            error: None,
+            data: Some(FsResponseData::Data(payload)),
+        };
+        let read_msg = Message::with_payload(MessageType::FsResponse, 1, &read_resp).unwrap();
+        let mut read_frame = Vec::new();
+        codec::encode_to_buf(&read_msg, &mut read_frame).unwrap();
+        assert!(read_frame.len() < FS_INLINE_MAX_BYTES + 1024);
+        assert!(read_frame.len() <= codec::MAX_FRAME_SIZE as usize);
+    }
 }

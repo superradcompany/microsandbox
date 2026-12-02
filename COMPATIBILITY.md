@@ -99,6 +99,10 @@ PTY completion follows the tracked process's exit rather than waiting for every 
 
 No wire fields, protocol versions, SDK signatures, or persisted layouts change. Older SDKs can observe the corrected completion through the existing event; newer SDKs still encounter the bug when the running guest uses an unpatched agent. Deploying the corrected guest agent requires a new guest boot; replacing the SDK alone or restoring a memory snapshot containing the old agent does not apply the fix. Validation includes the released 0.7.15 SDK/runtime with the patched agent and the revamp SDK with that runtime, plus legacy and flow-controlled agent tests. `scripts/smoke/managed-job-pty-exit.mjs` verifies normal exit, explicit kill, repeatable waits, exact final output, and descendant survival in a disposable local home.
 
+### Inline small-file filesystem RPCs
+
+`FsOp::ReadFile` and `FsOp::WriteFile` (returning `FsResponseData::Data` or `FsResponseData::TooLarge`) reuse `core.fs.request` and `core.fs.response` without bumping the protocol generation or changing framing. `agentd` advertises its byte cap (currently 256 KiB) through the optional `Ready.fs_inline_max_bytes` field. Older guests and relays that omit this field cause newer SDKs to fall back to handle-based streaming; older SDKs ignore the additive `Ready` field and keep using handle-based operations against newer guests. Disk and catalog formats are unchanged, and full-memory restores preserve the captured `Ready` capability verbatim so restored older guests stay on the handle-based path.
+
 ## 2. Bootstrap, Init, and Guest Runtime Contract
 
 The first current-protocol host frame is `core.bootstrap` with message ID zero and no flags. The guest then reports resolved init state, the relay installs identity mappings, the host acknowledges init, and only then may the guest become ready.

@@ -473,3 +473,38 @@ async fn concurrent_bulk_writes_land_intact_beside_an_abandoned_write() {
     sandbox.stop().await.unwrap();
     Sandbox::remove(name).await.unwrap();
 }
+
+#[msb_test]
+async fn fs_read_over_inline_cap_falls_back_to_bulk_stream() {
+    const INLINE_SMALL: usize = 4 * 1024;
+    const INLINE_CAP: usize = 256 * 1024;
+    const OVER_INLINE_CAP: usize = 512 * 1024;
+
+    let name = "bulk-limits-inline-fallback";
+    let sandbox = create_sandbox(name, 512).await;
+
+    for (index, (path, size)) in [
+        ("/tmp/inline-small.bin", INLINE_SMALL),
+        ("/tmp/inline-cap.bin", INLINE_CAP),
+        ("/tmp/over-inline-cap.bin", OVER_INLINE_CAP),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = known_bytes(size, index as u8 + 11);
+        with_timeout(sandbox.fs().write(path, &expected))
+            .await
+            .unwrap();
+        let copy = with_timeout(sandbox.fs().read(path)).await.unwrap();
+        assert_eq!(
+            copy.len(),
+            expected.len(),
+            "length mismatch for {path} ({size} bytes)"
+        );
+        assert!(copy == expected, "byte mismatch for {path} ({size} bytes)");
+    }
+
+    assert_serving(&sandbox).await;
+    sandbox.stop().await.unwrap();
+    Sandbox::remove(name).await.unwrap();
+}

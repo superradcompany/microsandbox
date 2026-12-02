@@ -36,7 +36,9 @@ use microsandbox_protocol::exec::{
     ExecStarted, ExecStderr, ExecStdin, ExecStdinAck, ExecStdinError, ExecStdout,
     MAX_EXEC_CONTROL_BYTES,
 };
-use microsandbox_protocol::fs::{FS_CHUNK_SIZE, FsData, FsRequest, FsResponse};
+use microsandbox_protocol::fs::{
+    FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsRequest, FsResponse,
+};
 use microsandbox_protocol::heartbeat::{ActivityCounters, Heartbeat};
 use microsandbox_protocol::init_observation::InitObservation;
 use microsandbox_protocol::message::{FRAME_HEADER_SIZE, Message, MessageType};
@@ -55,7 +57,7 @@ use microsandbox_protocol::transport::{
 
 use crate::config::{AgentdConfig, scripts_path};
 use crate::error::{AgentdError, AgentdResult};
-use crate::fs::{FsReadSession, FsState, FsStreamSession, FsWriteSession};
+use crate::fs::{FsReadSession, FsRequestOutcome, FsState, FsStreamSession, FsWriteSession};
 use crate::process::ProcessManager;
 use crate::serial::{AGENT_BULK_PORT_NAME, AGENT_PORT_NAME, InputCharge, InputLane, InputWindow};
 use crate::session::{
@@ -575,6 +577,7 @@ pub async fn run(
                 workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
                 replace_default_env_version: config.replace_default_env_version(),
                 exec_limits: config.exec_limits,
+                fs_inline_max_bytes: Some(FS_INLINE_MAX_BYTES as u32),
             },
             applied_security_profile: Some(match config.security_profile {
                 crate::config::SecurityProfile::Default => {
@@ -3131,13 +3134,17 @@ async fn handle_message_with_charge(
             match fs::handle_fs_request(msg.id, msg.v, req, &mut state.fs, out_buf, &session_tx)
                 .await
             {
-                Ok(Some(FsStreamSession::Read(rs))) => {
+                Ok(FsRequestOutcome::Completed { fs_bytes }) => {
+                    if fs_bytes > 0 {
+                        activity.add_fs_bytes(fs_bytes);
+                    }
+                }
+                Ok(FsRequestOutcome::Streaming(FsStreamSession::Read(rs))) => {
                     state.read_sessions.insert(msg.id, rs);
                 }
-                Ok(Some(FsStreamSession::Write(ws))) => {
+                Ok(FsRequestOutcome::Streaming(FsStreamSession::Write(ws))) => {
                     state.write_sessions.insert(msg.id, ws);
                 }
-                Ok(None) => {}
                 Err(e) => {
                     eprintln!("fs request error for {}: {e}", msg.id);
                 }

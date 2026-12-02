@@ -35,7 +35,8 @@ use microsandbox_protocol::AGENT_RELAY_MAX_CLIENTS;
 use microsandbox_protocol::bulk::BulkRecord;
 use microsandbox_protocol::bulk::{
     BULK_FLOW_MASK_GUEST_TO_HOST, BULK_HEADER_SIZE, BulkAccepted, BulkCancel, BulkCancelReason,
-    BulkCredit, BulkFinish, BulkFlow, BulkKind, MAX_BULK_RECORD_PAYLOAD, MAX_BULK_WINDOW,
+    BulkCredit, BulkFinish, BulkFlow, BulkKind, BulkOffer, MAX_BULK_RECORD_PAYLOAD,
+    MAX_BULK_WINDOW,
 };
 use microsandbox_protocol::codec::{self, MAX_FRAME_SIZE, MAX_WIRE_FRAME};
 #[cfg(test)]
@@ -50,7 +51,7 @@ use microsandbox_protocol::exec_bindings::{DeferredCommandBindings, ExecBindingA
 use microsandbox_protocol::exec_control::{
     EXEC_CONTROL_VERSION, ExecControlAdvertisement, ExecControlReady,
 };
-use microsandbox_protocol::fs::{FsRequest, FsResponse};
+use microsandbox_protocol::fs::FsResponse;
 use microsandbox_protocol::init_observation::ObservedReady;
 use microsandbox_protocol::message::{
     FLAG_BULK, FLAG_SESSION_START, FLAG_SHUTDOWN, FLAG_TERMINAL, FRAME_HEADER_SIZE, Message,
@@ -574,6 +575,14 @@ struct RestoreActivationRecord<'a> {
     attempt_id: &'a str,
     vm_generation_id: String,
     state: &'a str,
+}
+
+/// Minimal payload probe that inspects only `bulk` so inline `FsOp::WriteFile`
+/// frames do not allocate a copy of their file payload in the host relay.
+#[derive(serde::Deserialize)]
+struct BulkFieldProbe {
+    #[serde(default)]
+    bulk: Option<BulkOffer>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -4595,6 +4604,20 @@ async fn read_raw_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> RuntimeResul
     })
 }
 
+fn opened_bulk_kind(message: &Message) -> Option<BulkKind> {
+    match message.t {
+        MessageType::FsRequest => message
+            .payload::<BulkFieldProbe>()
+            .ok()
+            .and_then(|probe| probe.bulk.map(|_| BulkKind::Filesystem)),
+        MessageType::TcpConnect => message
+            .payload::<TcpConnect>()
+            .ok()
+            .and_then(|request| request.bulk.map(|_| BulkKind::Tcp)),
+        _ => None,
+    }
+}
+
 fn admit_bulk_open(
     active_bulk: &std::sync::Mutex<HashMap<u32, BulkKind>>,
     id: u32,
@@ -5028,19 +5051,7 @@ async fn client_reader_task(
             }
         }
 
-        let opened_bulk_kind = decoded_message
-            .as_ref()
-            .and_then(|message| match message.t {
-                MessageType::FsRequest => message
-                    .payload::<FsRequest>()
-                    .ok()
-                    .and_then(|request| request.bulk.map(|_| BulkKind::Filesystem)),
-                MessageType::TcpConnect => message
-                    .payload::<TcpConnect>()
-                    .ok()
-                    .and_then(|request| request.bulk.map(|_| BulkKind::Tcp)),
-                _ => None,
-            });
+        let opened_bulk_kind = decoded_message.as_ref().and_then(opened_bulk_kind);
 
         if let Some(kind) = opened_bulk_kind {
             match admit_bulk_open(&active_bulk, frame.id, kind) {
@@ -12087,5 +12098,91 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn opened_bulk_kind_classifies_inline_and_streaming_fs_requests() {
+        use microsandbox_protocol::fs::{FS_INLINE_MAX_BYTES, FsOp, FsRequest};
+
+        let offer = BulkOffer {
+            format: BULK_FORMAT_RAW_V1,
+            max_record_payload: DEFAULT_BULK_RECORD_PAYLOAD,
+            guest_to_host_credit_limit: DEFAULT_BULK_WINDOW,
+        };
+
+        let inline_write = Message::with_payload(
+            MessageType::FsRequest,
+            1,
+            &FsRequest {
+                op: FsOp::WriteFile {
+                    path: "/tmp/inline.bin".into(),
+                    data: vec![0xAB; FS_INLINE_MAX_BYTES],
+                    mode: None,
+                    user: None,
+                },
+                bulk: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(opened_bulk_kind(&inline_write), None);
+
+        let inline_read = Message::with_payload(
+            MessageType::FsRequest,
+            2,
+            &FsRequest {
+                op: FsOp::ReadFile {
+                    path: "/tmp/inline.bin".into(),
+                    max_bytes: FS_INLINE_MAX_BYTES as u64,
+                },
+                bulk: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(opened_bulk_kind(&inline_read), None);
+
+        let streaming_read = Message::with_payload(
+            MessageType::FsRequest,
+            3,
+            &FsRequest {
+                op: FsOp::Read {
+                    handle: 7,
+                    offset: 0,
+                    len: None,
+                },
+                bulk: Some(offer),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            opened_bulk_kind(&streaming_read),
+            Some(BulkKind::Filesystem)
+        );
+
+        let streaming_read_no_bulk = Message::with_payload(
+            MessageType::FsRequest,
+            4,
+            &FsRequest {
+                op: FsOp::Read {
+                    handle: 7,
+                    offset: 0,
+                    len: None,
+                },
+                bulk: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(opened_bulk_kind(&streaming_read_no_bulk), None);
+
+        let tcp_bulk = Message::with_payload(
+            MessageType::TcpConnect,
+            5,
+            &TcpConnect {
+                host: "127.0.0.1".into(),
+                port: 8080,
+                bulk: Some(offer),
+            },
+        )
+        .unwrap();
+        assert_eq!(opened_bulk_kind(&tcp_bulk), Some(BulkKind::Tcp));
     }
 }
