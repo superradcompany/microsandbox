@@ -11,7 +11,12 @@ on:
       - .github/workflows/release-linux.yml
       - .github/workflows/release-macos.yml
       - .github/workflows/release-windows.yml
+      - .github/workflows/release-ruby.yml
       - .github/actions/cache-libkrunfw-kernel/action.yml
+      - scripts/ci/ruby-release.rb
+      - scripts/ci/test-ruby-release.rb
+      - scripts/ci/ruby-sdk-checkout.sh
+      - sdk/ruby/**
       - scripts/ci/release-channel.cjs
       - scripts/ci/test-release-channel.mjs
       - scripts/ci/install-apt-packages.sh
@@ -1033,8 +1038,18 @@ jobs:
           name: release-${{ matrix.target }}
           path: artifacts/
 
+  ruby:
+    name: Ruby SDK
+    needs: [release-context, agentd-x86_64, agentd-aarch64]
+    uses: ./.github/workflows/release-ruby.yml
+    with:
+      source_sha: ${{ needs.release-context.outputs.source_sha }}
+      release_tag: ${{ needs.release-context.outputs.tag }}
+
   # Completeness barrier: no publisher may run until every platform and SDK
   # payload has been built and the exact release manifest has been verified.
+  # Ruby's registry-locked source gem is finalized only after crates-publish
+  # makes its exact Rust dependency available.
   release-ready:
     name: Validate complete release
     if: always()
@@ -1045,6 +1060,7 @@ jobs:
       - darwin-aarch64
       - windows-x86_64
       - windows-aarch64
+      - ruby
     runs-on: ubuntu-latest
     steps:
       - name: Assert every platform build succeeded
@@ -1055,6 +1071,7 @@ jobs:
           test "${{ needs.darwin-aarch64.result }}" = success
           test "${{ needs.windows-x86_64.result }}" = success
           test "${{ needs.windows-aarch64.result }}" = success
+          test "${{ needs.ruby.result }}" = success
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1091,6 +1108,22 @@ jobs:
 
       - name: Collect Python wheels without overlapping writes
         run: python3 scripts/ci/python_release.py collect --source python-downloads --destination python-artifacts
+
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
+        with:
+          ruby-version: "4.0"
+
+      - name: Download Ruby platform gems
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ruby-downloads
+          pattern: ruby-sdk-*
+
+      - name: Collect and validate Ruby platform gems
+        run: |
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml").read())["workspace"]["package"]["version"])')
+          ruby scripts/ci/ruby-release.rb collect ruby-downloads ruby-platform-artifacts "$VERSION" \
+            x86_64-linux-gnu aarch64-linux-gnu arm64-darwin x64-mingw-ucrt
 
       - name: Download selected Node providers
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1238,6 +1271,13 @@ jobs:
         with:
           name: python-release-wheels
           path: python-artifacts/*.whl
+          if-no-files-found: error
+
+      - name: Preserve validated Ruby platform gems for publishing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ruby-release-platform-gems
+          path: ruby-platform-artifacts/*.gem
           if-no-files-found: error
 
       - name: Upload validation manifest
@@ -1781,6 +1821,135 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: python3 scripts/ci/publish-crates.py
+
+  # ---------------------------------------------------------------------------
+  # Publish Ruby SDK to RubyGems (precompiled platform gems + source gem)
+  #
+  # The source archive is finalized only after crates-publish and assemble
+  # complete so its Cargo.lock pins the exact published Rust SDK and the live
+  # smoke install exercises real crates.io + GitHub Releases resolution.
+  # ---------------------------------------------------------------------------
+  ruby-source-release:
+    name: Package Ruby source release
+    needs: [release-context, release-ready, assemble, crates-publish]
+    if: needs.release-context.outputs.publish == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-context.outputs.source_sha }}
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
+        with:
+          ruby-version: "4.0"
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Download release CI tools
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-release-tools
+          path: ${{ runner.temp }}/ci-release-tools
+
+      - name: Install source gem build dependencies
+        run: |
+          bash "$RUNNER_TEMP/ci-release-tools/install-apt-packages.sh" libcap-ng-dev
+          gem install rake rake-compiler rb_sys --no-document
+
+      - name: Resolve the published Rust SDK
+        working-directory: sdk/ruby/ext/microsandbox
+        run: |
+          version="${MSB_RELEASE_TAG#v}"
+          # The final Rust publish can finish before its sparse-index entry is
+          # visible. Bound retries; never fall back to a stale or local SDK.
+          for attempt in {1..18}; do
+            if cargo update -p microsandbox --precise "$version"; then
+              cargo fetch --locked
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::could not resolve the published microsandbox $version"
+          exit 1
+
+      - name: Package and smoke test the source gem
+        working-directory: sdk/ruby
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          rake version_check
+          mkdir -p ../../ruby-gems
+          gem build microsandbox.gemspec
+          mv ./*.gem ../../ruby-gems/
+          gem install --local ../../ruby-gems/*.gem --no-document
+          ruby --disable-gems -e 'require "rubygems"; require "microsandbox"; abort "native version mismatch" unless Microsandbox.version == Microsandbox::VERSION'
+
+      - name: Validate the final Ruby source gem
+        run: ruby scripts/ci/ruby-release.rb validate ruby-gems "${MSB_RELEASE_TAG#v}" ruby
+
+      - name: Preserve the source gem for publication retries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ruby-sdk-source
+          path: ruby-gems/*.gem
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  rubygems-publish:
+    name: Publish Ruby SDK
+    needs: [release-context, release-ready, ruby-source-release]
+    if: needs.release-context.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: rubygems
+      url: https://rubygems.org/gems/microsandbox
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-context.outputs.source_sha }}
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
+        with:
+          ruby-version: "4.0"
+
+      - name: Download validated platform gems
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ruby-release-platform-gems
+          path: ruby-gems/platform
+
+      - name: Download validated source gem
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ruby-sdk-source
+          path: ruby-gems/source
+
+      - name: Stage and validate the complete RubyGems payload
+        run: |
+          mkdir -p ruby-gems/batch
+          cp ruby-gems/platform/*.gem ruby-gems/source/*.gem ruby-gems/batch/
+          ruby scripts/ci/ruby-release.rb validate ruby-gems/batch "${MSB_RELEASE_TAG#v}" \
+            ruby x86_64-linux-gnu aarch64-linux-gnu arm64-darwin x64-mingw-ucrt
+
+      # Request short-lived credentials only after packaging and validation have
+      # passed, so compilation cannot consume the token's lifetime.
+      - name: Authenticate to RubyGems using trusted publishing
+        uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+
+      - name: Publish gems and wait for indexing
+        env:
+          MSB_RELEASE_PUBLISH: ${{ needs.release-context.outputs.publish }}
+          MSB_RELEASE_TAG: ${{ needs.release-context.outputs.tag }}
+        run: |
+          ruby scripts/ci/ruby-release.rb publish ruby-gems/batch "${MSB_RELEASE_TAG#v}" \
+            ruby x86_64-linux-gnu aarch64-linux-gnu arm64-darwin x64-mingw-ucrt
 
   # ---------------------------------------------------------------------------
   # Publish Python SDK to PyPI

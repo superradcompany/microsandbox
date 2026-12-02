@@ -277,8 +277,13 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
+        with:
+          ruby-version: "4.0"
       - name: Test Python release collection and publication
         run: python3 -m unittest scripts.ci.test_python_release
+      - name: Test Ruby release collection and publication
+        run: ruby scripts/ci/test-ruby-release.rb
       - name: Check release note contracts
         run: |
           python3 -m venv "$RUNNER_TEMP/release-note-checks"
