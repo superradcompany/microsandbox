@@ -467,6 +467,7 @@ impl TcpProxy {
                     network_policy.clone(),
                     shared.clone(),
                 )
+                .with_dns_forwarder(dns_forwarder.clone())
                 .with_require_http(strict_hostname_only),
             )
         } else if !secrets.secrets.is_empty() {
@@ -483,7 +484,7 @@ impl TcpProxy {
         // Replay the buffered first flight — run through secrets handler first.
         if !initial_buf.is_empty() {
             let out: Cow<[u8]> = match secrets_handler.as_mut() {
-                Some(h) => match h.substitute(&initial_buf) {
+                Some(h) => match h.substitute(&initial_buf).await {
                     // Borrow the input when nothing was substituted; only a chunk
                     // that actually carries a placeholder is reallocated.
                     Ok(cow) => cow,
@@ -545,7 +546,7 @@ impl TcpProxy {
                             // No handler (no secrets / TLS) is the common path: forward
                             // the chunk borrowed, with no per-chunk allocation or copy.
                             let out: Cow<[u8]> = match secrets_handler.as_mut() {
-                                Some(h) => match h.substitute(&bytes) {
+                                Some(h) => match h.substitute(&bytes).await {
                                     Ok(cow) => cow,
                                     Err(action) => {
                                         if matches!(action, SecretViolationAction::BlockAndTerminate)
@@ -751,7 +752,8 @@ async fn handle_connect_tunnel(
         parse_connect_request(buffer_connect_request(initial_buf, &mut from_smoltcp).await?)?;
 
     let connect_headers =
-        match sanitize_connect_headers(connect_req.header_bytes(), &tls_state.secrets.load()) {
+        match sanitize_connect_headers(connect_req.header_bytes(), &tls_state.secrets.load()).await
+        {
             Ok(headers) => headers,
             Err(action) => {
                 if matches!(action, SecretViolationAction::BlockAndTerminate) {
@@ -1007,7 +1009,7 @@ async fn read_connect_response_headers(stream: &mut TcpStream) -> io::Result<(Ve
     })?
 }
 
-fn sanitize_connect_headers<'a>(
+async fn sanitize_connect_headers<'a>(
     header_bytes: &'a [u8],
     secrets: &SecretsConfig,
 ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
@@ -1016,7 +1018,7 @@ fn sanitize_connect_headers<'a>(
     }
 
     let mut handler = SecretsHandler::new_plain_http_untrusted_metadata(secrets);
-    handler.substitute(header_bytes)
+    handler.substitute(header_bytes).await
 }
 
 /// Returns the byte offset just past the `\r\n\r\n` header terminator, or `None`.
@@ -2177,8 +2179,8 @@ mod tests {
         assert_eq!(extract_http_host(buf_with_port), Some("2001:db8::1".into()));
     }
 
-    #[test]
-    fn extract_http_host_ipv6_substitutes_plain_http_secret() {
+    #[tokio::test]
+    async fn extract_http_host_ipv6_substitutes_plain_http_secret() {
         let mut secret = SecretEntry {
             env_var: "KEY".into(),
             value: zeroize::Zeroizing::new("real-secret".into()),
@@ -2206,7 +2208,7 @@ mod tests {
         ] {
             let host = extract_http_host(req).unwrap();
             let mut handler = SecretsHandler::new_plain_http(&config, &host, guest_ip, &shared);
-            let out = handler.substitute(req).unwrap();
+            let out = handler.substitute(req).await.unwrap();
             assert!(
                 String::from_utf8_lossy(out.as_ref()).contains("Authorization: Bearer real-secret")
             );
@@ -2227,7 +2229,7 @@ mod tests {
             "192.168.1.10".parse().unwrap(),
             &shared,
         );
-        let ipv4_out = ipv4_handler.substitute(ipv4_req).unwrap();
+        let ipv4_out = ipv4_handler.substitute(ipv4_req).await.unwrap();
         assert_eq!(
             ipv4_out.as_ref(),
             b"GET / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: 192.168.1.10:8080\r\n\r\n"
@@ -2330,36 +2332,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sanitize_connect_headers_blocks_placeholder_metadata_header_by_default() {
+    #[tokio::test]
+    async fn sanitize_connect_headers_blocks_placeholder_metadata_header_by_default() {
         let secrets = make_host_bound_secret("$MSB_KEY", "real-secret-value", "example.com");
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\nUser-Agent: curl\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets),
+            sanitize_connect_headers(headers, &secrets).await,
             Err(SecretViolationAction::BlockAndLog)
         );
     }
 
-    #[test]
-    fn sanitize_connect_headers_respects_block_and_terminate() {
+    #[tokio::test]
+    async fn sanitize_connect_headers_respects_block_and_terminate() {
         let mut secrets = make_host_bound_secret("$MSB_KEY", "real-secret-value", "example.com");
         secrets.violation_action = SecretViolationAction::BlockAndTerminate;
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets),
+            sanitize_connect_headers(headers, &secrets).await,
             Err(SecretViolationAction::BlockAndTerminate)
         );
     }
 
-    #[test]
-    fn sanitize_connect_headers_respects_explicit_passthrough() {
+    #[tokio::test]
+    async fn sanitize_connect_headers_respects_explicit_passthrough() {
         let mut secrets = make_host_bound_secret("$MSB_KEY", "real-secret-value", "example.com");
         secrets.secrets[0].passthrough_hosts = vec![HostPattern::Any];
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\n\r\n";
 
-        let sanitized = sanitize_connect_headers(headers, &secrets).unwrap();
+        let sanitized = sanitize_connect_headers(headers, &secrets).await.unwrap();
 
         assert_eq!(sanitized.as_ref(), headers);
         assert!(
@@ -2368,24 +2370,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sanitize_connect_headers_keeps_safe_metadata_headers() {
+    #[tokio::test]
+    async fn sanitize_connect_headers_keeps_safe_metadata_headers() {
         let secrets = make_host_bound_secret("$MSB_KEY", "real-secret-value", "example.com");
         let headers =
             b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nUser-Agent: curl\r\n\r\n";
 
-        let sanitized = sanitize_connect_headers(headers, &secrets).unwrap();
+        let sanitized = sanitize_connect_headers(headers, &secrets).await.unwrap();
 
         assert_eq!(sanitized.as_ref(), headers);
     }
 
-    #[test]
-    fn sanitize_connect_headers_blocks_placeholder_in_request_line() {
+    #[tokio::test]
+    async fn sanitize_connect_headers_blocks_placeholder_in_request_line() {
         let secrets = make_host_bound_secret("$MSB_KEY", "real-secret-value", "example.com");
         let headers = b"CONNECT $MSB_KEY:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets),
+            sanitize_connect_headers(headers, &secrets).await,
             Err(SecretViolationAction::BlockAndLog)
         );
     }
