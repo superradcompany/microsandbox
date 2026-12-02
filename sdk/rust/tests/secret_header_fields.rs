@@ -315,6 +315,8 @@ async fn exercise_header_policy(http2: bool) -> Result<()> {
 
         probe(&sb, &mut server, http2, false, &fields).await?;
         probe(&sb, &mut server, http2, true, &fields).await?;
+        // Keep the owner alive until explicit shutdown finishes.
+        sb.stop().await?;
         drop(sb);
 
         // Change only the header names, preserving material and the other scopes.
@@ -344,6 +346,7 @@ async fn exercise_header_policy(http2: bool) -> Result<()> {
             probe(&restarted, &mut server, http2, false, &fields).await?;
             probe(&restarted, &mut server, http2, true, &fields).await?;
 
+            restarted.stop().await?;
             drop(restarted);
         }
 

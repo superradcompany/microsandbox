@@ -15,7 +15,7 @@ use serde::Deserialize;
 use tokio::sync::watch;
 
 use crate::context::local::snapshot::deletion::{StoreCleanup, release_store_objects};
-use crate::db::entity::run;
+use crate::db::entity::{run, sandbox};
 use crate::sandbox::SandboxStatus;
 use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig};
 
@@ -26,6 +26,8 @@ use super::LocalContext;
 //--------------------------------------------------------------------------------------------------
 
 const BRANCH_STATE_LIMIT: u64 = 16 * 1024 * 1024;
+const DISPATCH_EXIT_GRACE: Duration = Duration::from_secs(1);
+const DISPATCH_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const STORE_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 static STOP_MEMORY_SWEEPS: LazyLock<Mutex<HashMap<PathBuf, StopMemorySweep>>> =
@@ -190,7 +192,8 @@ impl LocalContext {
             })
             .transpose()?
             .flatten();
-        let lock_owned = try_acquire_lifecycle_guard(&run_dir, name)?.is_none();
+        #[allow(unused_mut)]
+        let mut lock_owned = try_acquire_lifecycle_guard(&run_dir, name)?.is_none();
         #[cfg(windows)]
         let legacy_alive = match &owner {
             Some(owner) if !owner.lifecycle_lock => owner
@@ -216,16 +219,21 @@ impl LocalContext {
             run.as_ref(),
             &microsandbox_runtime::ipc::lifecycle_lock_path(&run_dir, name),
         ) {
-            // A foreign PID after reboot can deny descriptor inspection. With no
-            // runtime owner, stop still waits for the selected generation's disk locks.
-            Err(error) if !lock_owned && error.kind() == std::io::ErrorKind::PermissionDenied => {
-                if microsandbox_runtime::ipc::SandboxSocketPaths::in_sandboxes_dir(
-                    &run_dir,
-                    &self.sandboxes_dir(),
-                    name,
-                )
-                .may_be_live()
-                .await?
+            // A foreign PID after reboot, or an exiting runtime that released its
+            // locks between the probe above and procfs inspection, can deny
+            // descriptor access. Re-check lifecycle ownership before failing.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                if lock_owned {
+                    lock_owned = try_acquire_lifecycle_guard(&run_dir, name)?.is_none();
+                }
+                if lock_owned
+                    || microsandbox_runtime::ipc::SandboxSocketPaths::in_sandboxes_dir(
+                        &run_dir,
+                        &self.sandboxes_dir(),
+                        name,
+                    )
+                    .may_be_live()
+                    .await?
                 {
                     return Err(error.into());
                 }
@@ -237,21 +245,18 @@ impl LocalContext {
         // runtime to signal. A stale Running row must still converge successfully.
         if (lock_owned || legacy_alive)
             && let Err(error) = self.request_stop_owned(name, &model).await
+            && !self
+                .wait_for_exiting_owner_after_dispatch_error(
+                    name,
+                    &model,
+                    run_id,
+                    &error,
+                    #[cfg(windows)]
+                    owner.as_ref(),
+                )
+                .await?
         {
-            // The runtime can finish between the ownership probe and dispatch.
-            // Preserve a real unreachable-owner failure; reconcile only after
-            // proving that this run has released its runtime resources.
-            #[cfg(windows)]
-            let legacy_alive = owner
-                .as_ref()
-                .filter(|owner| !owner.lifecycle_lock)
-                .and_then(|owner| owner.process.as_ref())
-                .map(|process| process.alive())
-                .transpose()?
-                .unwrap_or(false);
-            if try_acquire_lifecycle_guard(&run_dir, name)?.is_none() || legacy_alive {
-                return Err(error);
-            }
+            return Err(error);
         }
         // Exit cleanup also needs transition ownership. Never retain this guard while waiting.
         drop(transition);
@@ -272,6 +277,72 @@ impl LocalContext {
             owner,
         )
         .await
+    }
+
+    /// Distinguish a genuinely unreachable live runtime from one already in its
+    /// exit observer (which unlinks its agent socket before updating SQLite and
+    /// releasing its lifecycle lock at `_exit`).
+    async fn wait_for_exiting_owner_after_dispatch_error(
+        &self,
+        name: &str,
+        model: &sandbox::Model,
+        run_id: Option<i32>,
+        error: &MicrosandboxError,
+        #[cfg(windows)] owner: Option<&crate::runtime::ownership::RecordedOwner>,
+    ) -> MicrosandboxResult<bool> {
+        if matches!(error, MicrosandboxError::SandboxReplaced { .. }) {
+            return Ok(false);
+        }
+        if crate::sandbox::pause::projected_status(self, name, model.status).await
+            == SandboxStatus::Paused
+        {
+            return Ok(false);
+        }
+
+        let run_dir = self.config().run_dir();
+        let deadline = tokio::time::Instant::now() + DISPATCH_EXIT_GRACE;
+        loop {
+            #[cfg(windows)]
+            let legacy_alive = owner
+                .filter(|owner| !owner.lifecycle_lock)
+                .and_then(|owner| owner.process.as_ref())
+                .map(|process| process.alive())
+                .transpose()?
+                .unwrap_or(false);
+            #[cfg(not(windows))]
+            let legacy_alive = false;
+            if try_acquire_lifecycle_guard(&run_dir, name)?.is_some() && !legacy_alive {
+                return Ok(true);
+            }
+
+            let pools = self.db().await?;
+            let current = microsandbox_db::catalog::sandbox_query(pools.read())
+                .await?
+                .filter(sandbox::Column::Id.eq(model.id))
+                .one(pools.read())
+                .await?;
+            let latest = self.latest_stop_run(model.id).await?;
+            let terminal_sandbox = match current {
+                None => model.ephemeral,
+                Some(current) => matches!(
+                    current.status,
+                    SandboxStatus::Created | SandboxStatus::Stopped | SandboxStatus::Crashed
+                ),
+            };
+            let terminal_run = run_id.is_some()
+                && latest.as_ref().map(|run| run.id) == run_id
+                && latest
+                    .as_ref()
+                    .is_some_and(|run| run.status == run::RunStatus::Terminated);
+            if terminal_sandbox || terminal_run {
+                return Ok(true);
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(DISPATCH_EXIT_POLL_INTERVAL).await;
+        }
     }
 
     async fn latest_stop_run(&self, id: i32) -> MicrosandboxResult<Option<run::Model>> {
@@ -659,7 +730,6 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::db::entity::sandbox;
     use crate::sandbox::SandboxConfig;
 
     #[tokio::test]
@@ -1616,5 +1686,143 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_converges_when_exiting_runtime_releases_ownership_after_missing_endpoint() {
+        let (_home, backend, id, run_id) = fixture("exiting-no-socket").await;
+        run::Entity::update_many()
+            .col_expr(
+                run::Column::Status,
+                sea_orm::sea_query::Expr::value(run::RunStatus::Running),
+            )
+            .filter(run::Column::Id.eq(run_id))
+            .exec(backend.db().await.unwrap().write())
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(
+            backend.db().await.unwrap().write(),
+            id,
+            SandboxStatus::Running,
+        )
+        .await
+        .unwrap();
+        let owner = try_acquire_lifecycle_guard(&backend.config().run_dir(), "exiting-no-socket")
+            .unwrap()
+            .unwrap();
+        let release = tokio::spawn(async move {
+            // Model the VM exit observer unlinking agent.sock before releasing
+            // its lifecycle guard at _exit().
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            drop(owner);
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.stop_complete("exiting-no-socket", id, false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        release.await.unwrap();
+        assert_eq!(
+            backend.latest_stop_run(id).await.unwrap().unwrap().status,
+            run::RunStatus::Terminated
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_converges_when_exiting_runtime_marks_terminal_after_missing_endpoint() {
+        let (_home, backend, id, run_id) = fixture("exiting-terminal-row").await;
+        run::Entity::update_many()
+            .col_expr(
+                run::Column::Status,
+                sea_orm::sea_query::Expr::value(run::RunStatus::Running),
+            )
+            .filter(run::Column::Id.eq(run_id))
+            .exec(backend.db().await.unwrap().write())
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(
+            backend.db().await.unwrap().write(),
+            id,
+            SandboxStatus::Running,
+        )
+        .await
+        .unwrap();
+        let owner =
+            try_acquire_lifecycle_guard(&backend.config().run_dir(), "exiting-terminal-row")
+                .unwrap()
+                .unwrap();
+        let finish = {
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                // Exit observer marks the run/sandbox terminal before _exit()
+                // finally drops the lifecycle lock.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                run::Entity::update_many()
+                    .col_expr(
+                        run::Column::Status,
+                        sea_orm::sea_query::Expr::value(run::RunStatus::Terminated),
+                    )
+                    .filter(run::Column::Id.eq(run_id))
+                    .exec(backend.db().await.unwrap().write())
+                    .await
+                    .unwrap();
+                LocalContext::update_sandbox_status(
+                    backend.db().await.unwrap().write(),
+                    id,
+                    SandboxStatus::Stopped,
+                )
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                drop(owner);
+            })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.stop_complete("exiting-terminal-row", id, false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        finish.await.unwrap();
+        assert!(
+            try_acquire_lifecycle_guard(&backend.config().run_dir(), "exiting-terminal-row")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_reports_missing_endpoint_when_runtime_stays_live() {
+        let (_home, backend, id, run_id) = fixture("wedged-no-socket").await;
+        run::Entity::update_many()
+            .col_expr(
+                run::Column::Status,
+                sea_orm::sea_query::Expr::value(run::RunStatus::Running),
+            )
+            .filter(run::Column::Id.eq(run_id))
+            .exec(backend.db().await.unwrap().write())
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(
+            backend.db().await.unwrap().write(),
+            id,
+            SandboxStatus::Running,
+        )
+        .await
+        .unwrap();
+        let _owner = try_acquire_lifecycle_guard(&backend.config().run_dir(), "wedged-no-socket")
+            .unwrap()
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.stop_complete("wedged-no-socket", id, false),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(error, MicrosandboxError::SandboxNotRunning(_)));
     }
 }
