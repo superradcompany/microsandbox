@@ -169,6 +169,7 @@ The `examples/rust/*` projects are workspace members as well.
 | --- | --- | --- |
 | `microsandbox` (npm) | `sdk/node-ts` | TypeScript/Node.js SDK (NAPI bindings, plus per-platform sub-packages) |
 | `microsandbox` (PyPI) | `sdk/python` | Python SDK (PyO3 bindings) |
+| `microsandbox` (RubyGems) | `sdk/ruby` | Ruby SDK (Magnus native extension, precompiled platform gems + source gem) |
 | `github.com/superradcompany/microsandbox/sdk/go` | `sdk/go` | Go SDK (CGO over `microsandbox-go`), versioned via `sdk/go/vX.Y.Z` tags |
 | `@microsandbox/protocol-client` (npm) | `packages/protocol-client/typescript` | Generic framed protocol engine and byte transports |
 | `@microsandbox/control-client` (npm) | `packages/control-client/typescript` | Framed control and explicit JSON compatibility |
@@ -357,6 +358,7 @@ Dispatch the **Release version bump** workflow (`.github/workflows/release-bump.
 - `packages/control-client/typescript/package.json`
 - `packages/microsandbox-types/typescript/package.json`
 - `sdk/go/setup.go` (`sdkVersion`)
+- `sdk/ruby/lib/microsandbox/version.rb` and `sdk/ruby/ext/microsandbox/Cargo.toml`
 - `examples/typescript/*/package.json` (`microsandbox` dependency pins)
 
 The workflow then regenerates `Cargo.lock`, the shared `packages/package-lock.json`, and the SDK npm lockfile and opens a PR titled `chore: release vX.Y.Z`.
@@ -384,7 +386,18 @@ The release workflow (`.github/workflows/release.yml`) will:
 8. Tag the Go SDK (`sdk/go/vX.Y.Z`)
 9. Build and publish Docker images to GHCR
 10. Update the Homebrew tap and winget manifests
-11. Sync docs to Mintlify and refresh the npm lockfile on `main`
+11. Sync docs to Mintlify and refresh the npm and Ruby lockfiles on `main`
+12. Build and smoke-test precompiled Ruby platform gems (`x86_64-linux-gnu`, `aarch64-linux-gnu`, `arm64-darwin`, `x64-mingw-ucrt`) and candidate source installation before `release-ready`, then finalize the registry-locked Ruby source gem after `crates-publish` + `assemble` and publish all five gems to RubyGems via OIDC trusted publishing
+
+### RubyGems publishing
+
+The Ruby release pipeline runs from `.github/workflows/release.yml` and `.github/workflows/release-ruby.yml`. Before the shared `release-ready` barrier passes, `release-ruby.yml` checks that `Microsandbox::VERSION` matches the release tag, smoke-tests source installation against the checkout, compiles release-profile native extensions for Ruby 3.3, 3.4, and 4.0 across all four shipped platforms (`x86_64-linux-gnu`, `aarch64-linux-gnu`, `arm64-darwin`, `x64-mingw-ucrt`), audits the Linux glibc 2.35 symbol floor, and smoke-tests every platform gem across all three Ruby versions (plus a stock `ruby:3.4-slim` container for Linux). PR and build-only manual Release runs perform all of these checks without publishing.
+
+`release-ready` collects and validates the four platform gems into one immutable `ruby-release-platform-gems` artifact. On a publishing release, `ruby-source-release` waits for `crates-publish` and `assemble`, refreshes `sdk/ruby/ext/microsandbox/Cargo.lock` against the published `microsandbox` crate on crates.io, builds and smoke-tests the source gem with no workspace patch, and saves it as `ruby-sdk-source`. `rubygems-publish` downloads both validated artifacts, re-validates all five gems, exchanges GitHub OIDC identity for short-lived RubyGems credentials (`rubygems/configure-rubygems-credentials`), pushes the four platform gems followed by the `ruby` source gem, and waits until all five exact SHA-256 digests appear in the RubyGems versions API.
+
+Retrying `rubygems-publish` reuses the saved artifacts without rebuilding: a matching `(version, platform)` already on RubyGems is skipped only when its SHA-256 matches the local archive, and a checksum mismatch aborts immediately.
+
+RubyGems trusted publishing is configured on the `microsandbox` gem for owner `superradcompany`, repository `microsandbox`, workflow `release.yml`, and GitHub environment `rubygems` (restricted to `v*` tags and `main` for release recovery). No static RubyGems API key is required. SemVer prereleases (for example `0.9.0-rc.1`) normalize to RubyGems prerelease versions (`0.9.0.pre.rc.1`) automatically without affecting stable installs. This workflow does not publish the optional `microsandbox-binaries` companion gem; local users install the runtime with `Microsandbox.install`.
 
 ### Release candidates
 
