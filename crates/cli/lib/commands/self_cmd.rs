@@ -70,7 +70,7 @@ pub struct SelfArgs {
 /// `msb self` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum SelfCommand {
-    /// Check host setup, or inspect a named sandbox.
+    /// Check host setup, inspect a named sandbox, or validate a Sandboxfile with --sandboxfile.
     #[command(visible_alias = "check")]
     Doctor(DoctorArgs),
 

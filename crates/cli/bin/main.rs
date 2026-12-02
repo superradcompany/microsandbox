@@ -192,7 +192,7 @@ enum Commands {
     /// Remove an installed sandbox command.
     Uninstall(uninstall::UninstallArgs),
 
-    /// Check host setup, or inspect a named sandbox.
+    /// Check host setup, inspect a named sandbox, or validate a Sandboxfile with --sandboxfile.
     Doctor(self_cmd::DoctorArgs),
 
     /// Update msb and libkrunfw to the latest release (alias for `self update`).

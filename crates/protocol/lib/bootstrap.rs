@@ -357,6 +357,39 @@ mod tests {
     };
 
     #[test]
+    fn unique_rlimit_resource_rejects_a_seen_resource() {
+        let seen = vec!["nofile".to_string(), "nproc".to_string()];
+
+        assert_eq!(
+            validate_unique_rlimit_resource("nproc", &seen),
+            Err("duplicate resource: nproc".to_string())
+        );
+    }
+
+    #[test]
+    fn unique_rlimit_resource_accepts_a_new_resource() {
+        let seen = vec!["nofile".to_string()];
+
+        assert!(validate_unique_rlimit_resource("nproc", &seen).is_ok());
+    }
+
+    #[test]
+    fn nonempty_bootstrap_string_rejects_empty_and_nul_values() {
+        for value in ["", "root\0user"] {
+            assert_eq!(
+                validate_nonempty_bootstrap_string("bootstrap user", value),
+                Err("bootstrap user must be non-empty and must not contain NUL".to_string()),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonempty_bootstrap_string_accepts_a_user_value() {
+        assert!(validate_nonempty_bootstrap_string("bootstrap user", "1000:1000").is_ok());
+    }
+
+    #[test]
     fn guest_bootstrap_round_trips_transport_sensitive_values() {
         let bootstrap = GuestBootstrap {
             storage_preview_oci: false,

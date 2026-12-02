@@ -96,14 +96,44 @@ pub fn validate_symlink_target(target: &[u8]) -> std::io::Result<()> {
 // Tests
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::ffi::OsStr;
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
     use std::path::{Component, Path};
 
+    #[cfg(unix)]
     use super::validate_destination;
+    use super::validate_symlink_target;
 
+    #[test]
+    fn symlink_target_rejects_empty_and_nul_values() {
+        for target in [b"".as_slice(), b"target\0name".as_slice()] {
+            let error = validate_symlink_target(target).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "symlink target must be non-empty and contain no NUL bytes",
+                "{target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn symlink_target_accepts_unresolved_guest_paths() {
+        for target in [
+            b"../missing".as_slice(),
+            b"/missing".as_slice(),
+            b"name\xff".as_slice(),
+        ] {
+            assert!(validate_symlink_target(target).is_ok(), "{target:?}");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn destination_validation_preserves_the_editors_unix_path_rules() {
         // Synthetic byte paths include separators, dot components, backslashes,
