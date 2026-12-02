@@ -232,7 +232,9 @@ async fn fixture() -> (
 
 #[tokio::test]
 async fn timeout_keeps_each_completed_resource_reply() {
-    let test_budget = Duration::from_millis(120);
+    // Leaves >= 250ms slack above the 100ms inter-poll sleep in the
+    // `delay_pass = 2` case while still keeping the test well under 2s total.
+    let test_budget = Duration::from_millis(350);
     for (delay_pass, check_once, expected_cpu_reads, expected_statuses) in [
         (1, false, 1, 1),
         (2, false, 2, 2),

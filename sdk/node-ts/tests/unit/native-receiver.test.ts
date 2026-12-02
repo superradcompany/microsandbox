@@ -20,7 +20,9 @@ const native = createRequire(import.meta.url)(nativePath);
 const results = {};
 
 for (const [key, className, methodName, receiverKind] of cases) {
-  // Emit a progress marker to stderr only on unexpected crash diagnosis via lastCase.
+  // Emit a progress marker to stderr before each probe so a native crash
+  // identifies the exact class, method, and receiver in childDiagnostic.
+  process.stderr.write("probe: " + key + "\n");
   let errorDetail = null;
   try {
     const NativeClass = native[className];

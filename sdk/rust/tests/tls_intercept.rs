@@ -41,6 +41,7 @@ struct HostHttps {
     port: u16,
     requests: mpsc::UnboundedReceiver<io::Result<ReceivedRequest>>,
     handle: Option<JoinHandle<()>>,
+    workers: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
 }
 
 /// Local DNS fixture supplies real cache evidence for the policy matrix.
@@ -156,6 +157,9 @@ impl HostHttps {
         let v6_listener = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await?;
 
         let (tx, requests) = mpsc::unbounded_channel();
+        let workers: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accept_workers = Arc::clone(&workers);
         let handle = tokio::spawn(async move {
             let acceptor = TlsAcceptor::from(config.await);
             loop {
@@ -168,13 +172,14 @@ impl HostHttps {
                 };
                 let acceptor = acceptor.clone();
                 let tx = tx.clone();
-                tokio::spawn(async move {
+                let worker = tokio::spawn(async move {
                     let result = match acceptor.accept(stream).await {
                         Ok(tls) => handle_https_request(tls).await,
                         Err(error) => Err(error),
                     };
                     let _ = tx.send(result);
                 });
+                accept_workers.lock().unwrap().push(worker);
             }
         });
 
@@ -182,6 +187,7 @@ impl HostHttps {
             port,
             requests,
             handle: Some(handle),
+            workers,
         })
     }
 
@@ -202,10 +208,26 @@ impl HostHttps {
 
     /// Assert that no valid HTTP request reached the upstream fixture.
     ///
-    /// Call after guest teardown (or after a rejected probe completes) so
-    /// negative checks do not block for seconds waiting on a connection that
-    /// will never arrive.
+    /// Call after guest teardown so every accepted connection has already
+    /// observed peer EOF and its handler task finishes cleanly before we drain
+    /// all queued results.
     async fn assert_no_valid_request(&mut self, context: &str) {
+        tokio::task::yield_now().await;
+        loop {
+            let pending = std::mem::take(&mut *self.workers.lock().unwrap());
+            if pending.is_empty() {
+                break;
+            }
+            for worker in pending {
+                tokio::time::timeout(Duration::from_secs(5), worker)
+                    .await
+                    .unwrap_or_else(|_| panic!("{context}: upstream connection worker timed out"))
+                    .unwrap_or_else(|error| {
+                        panic!("{context}: upstream connection worker panicked: {error}")
+                    });
+            }
+            tokio::task::yield_now().await;
+        }
         while let Ok(item) = self.requests.try_recv() {
             if let Ok(request) = item {
                 assert!(
@@ -213,14 +235,6 @@ impl HostHttps {
                     "{context}: denied request reached upstream"
                 );
             }
-        }
-        if let Ok(Some(Ok(request))) =
-            tokio::time::timeout(Duration::from_millis(100), self.requests.recv()).await
-        {
-            assert!(
-                request.headers.is_empty(),
-                "{context}: denied request reached upstream"
-            );
         }
     }
 }
@@ -237,6 +251,9 @@ impl Drop for HostHttps {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             handle.abort();
+        }
+        for worker in std::mem::take(&mut *self.workers.lock().unwrap()) {
+            worker.abort();
         }
     }
 }
@@ -1259,10 +1276,13 @@ async fn run_tls_legacy_bypass_and_malformed_hello_matrix(ipv6: bool) {
         .unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let workers: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let accept_workers = Arc::clone(&workers);
     let server = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let tx = tx.clone();
-            tokio::spawn(async move {
+            let worker = tokio::spawn(async move {
                 let mut received = Vec::new();
                 let read = async {
                     let mut buf = [0; 16384];
@@ -1282,6 +1302,7 @@ async fn run_tls_legacy_bypass_and_malformed_hello_matrix(ipv6: bool) {
                 let _ = tokio::time::timeout(Duration::from_secs(8), read).await;
                 let _ = tx.send(received);
             });
+            accept_workers.lock().unwrap().push(worker);
         }
     });
     let name = if ipv6 {
@@ -1358,14 +1379,15 @@ async fn run_tls_legacy_bypass_and_malformed_hello_matrix(ipv6: bool) {
 
     teardown(sb, name).await;
     server.abort();
-    while let Ok(received) = rx.try_recv() {
-        assert!(
-            received.is_empty(),
-            "malformed TLS reached upstream ({} bytes)",
-            received.len()
-        );
+    let _ = server.await;
+    let pending = std::mem::take(&mut *workers.lock().unwrap());
+    for worker in pending {
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("raw upstream worker timed out")
+            .expect("raw upstream worker panicked");
     }
-    if let Ok(Some(received)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+    while let Ok(received) = rx.try_recv() {
         assert!(
             received.is_empty(),
             "malformed TLS reached upstream ({} bytes)",
