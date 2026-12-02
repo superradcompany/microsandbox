@@ -12,7 +12,7 @@ use tokio::time::timeout;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-const IMAGE: &str = "mirror.gcr.io/library/alpine";
+const IMAGE: &str = "ghcr.io/superradcompany/ci/alpine";
 
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers

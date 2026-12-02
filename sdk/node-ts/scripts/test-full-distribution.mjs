@@ -87,7 +87,7 @@ async function testInstall() {
       assert.equal(version.trim(), "msb " + platform.version);
       if (process.argv[3] === "--boot") {
         const name = "npm-candidate";
-        const sandbox = await Sandbox.builder(name).image("mirror.gcr.io/library/alpine:3.22")
+        const sandbox = await Sandbox.builder(name).image("ghcr.io/superradcompany/ci/alpine:3.22")
           .cpus(1).memory(256).maxDurationSeconds(180).create();
         try {
           await sandbox.fs().write("/tmp/marker", "from-npm");

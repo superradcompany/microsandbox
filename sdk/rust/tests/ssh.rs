@@ -223,7 +223,7 @@ async fn ssh_attach_interactive_shell_accepts_tty_input() {
 
 async fn create_sandbox(name: &str) -> Sandbox {
     Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()

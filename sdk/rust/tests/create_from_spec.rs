@@ -9,7 +9,7 @@
 use microsandbox::{Sandbox, sandbox::SandboxBuilder};
 use test_utils::msb_test;
 
-const IMAGE: &str = "mirror.gcr.io/library/alpine";
+const IMAGE: &str = "ghcr.io/superradcompany/ci/alpine";
 const FROM_SPEC_VALUE: &str = "{\"message\":\"hello\",\"nested\":{\"quote\":\"a=b\"}}";
 
 async fn cleanup(name: &str) {

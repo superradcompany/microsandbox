@@ -9,8 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "new version (e.g. 0.4.6 or 0.4.6-rc.1)"
+        description: "new version (e.g. 0.4.6 or 0.9.0-rc.1)"
         required: true
+        type: string
+      base:
+        description: "target branch to bump (e.g. main or releases/v0.9.0)"
+        required: false
+        default: "main"
         type: string
 
 permissions:
@@ -30,6 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.base }}
 
       - name: Validate semver
         run: |
@@ -108,5 +115,5 @@ jobs:
             3. `release.yml` runs and publishes to crates.io, npm, pypi, ghcr, and tags `sdk/go/v${{ inputs.version }}`.
           branch: release/v${{ inputs.version }}
           commit-message: "chore: bump to v${{ inputs.version }}"
-          base: main
+          base: ${{ inputs.base }}
           delete-branch: true

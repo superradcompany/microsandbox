@@ -35,7 +35,7 @@ async fn msb(args: &[&str]) -> Output {
 async fn wait_observes_shutdown_and_timeout_leaves_sandbox_running() {
     let name = "cli-wait-lifecycle";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()

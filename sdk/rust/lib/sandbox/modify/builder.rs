@@ -46,9 +46,22 @@ pub struct SandboxModificationBuilder {
     /// Retain local identity across supervisor dispatch, including same-name replacement.
     #[cfg(feature = "local")]
     local_id: Option<i32>,
+    /// The live [`Sandbox`](crate::sandbox::Sandbox) binding whose active config
+    /// a successful local apply updates so subsequent execs see live changes.
+    #[cfg(feature = "local")]
+    pub(super) refresh: Option<ConfigRefresh>,
     /// The Cloud sandbox this builder was taken from; requests address it by id.
     #[cfg(feature = "cloud")]
     cloud_id: Option<String>,
+}
+
+/// The live [`Sandbox`](crate::sandbox::Sandbox) binding whose config a
+/// successful local apply updates.
+#[cfg(feature = "local")]
+#[derive(Clone)]
+pub(super) struct ConfigRefresh {
+    pub(super) identity: SandboxIdentity,
+    pub(super) binding: Arc<crate::sandbox::state::SandboxBinding>,
 }
 
 /// Fluent builder for one declarative secret spec inside a modification
@@ -77,9 +90,22 @@ impl SandboxModificationBuilder {
             policy: ModificationPolicy::NoRestart,
             #[cfg(feature = "local")]
             local_id: None,
+            #[cfg(feature = "local")]
+            refresh: None,
             #[cfg(feature = "cloud")]
             cloud_id: None,
         }
+    }
+
+    /// Update `binding`'s retained session config once a local apply persists it.
+    #[cfg(feature = "local")]
+    pub(crate) fn refreshing(
+        mut self,
+        identity: SandboxIdentity,
+        binding: Arc<crate::sandbox::state::SandboxBinding>,
+    ) -> Self {
+        self.refresh = Some(ConfigRefresh { identity, binding });
+        self
     }
 
     /// Bind the builder to the sandbox it was taken from, so a Cloud request
@@ -136,13 +162,15 @@ impl SandboxModificationBuilder {
         self
     }
 
-    /// Set an environment variable for future execs.
+    /// Set an environment variable for future execs. On a running sandbox it
+    /// applies live to commands started afterwards.
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.patch.env.push(EnvVar::new(key, value));
         self
     }
 
-    /// Remove an environment variable.
+    /// Remove an environment variable. On a running sandbox it applies live
+    /// when the guest agent can drop it from new commands.
     pub fn remove_env(mut self, key: impl Into<String>) -> Self {
         self.patch.env_remove.push(key.into());
         self
@@ -161,6 +189,11 @@ impl SandboxModificationBuilder {
     }
 
     /// Set the working directory for future execs.
+    ///
+    /// The path must be absolute, as at create. When the change reaches a
+    /// running sandbox now (live, or under `restart`), it must also be a
+    /// directory in the guest, checked before anything is saved or the
+    /// sandbox stops.
     pub fn workdir(mut self, path: impl Into<String>) -> Self {
         self.patch.workdir = Some(path.into());
         self
@@ -328,7 +361,11 @@ impl SandboxModificationBuilder {
             && let Some(sandbox) =
                 crate::supervisor::supervised_locator(local, &self.name, self.local_id).await?
         {
-            return Ok(crate::supervisor::modify(
+            let _modify_guard = match &self.refresh {
+                Some(refresh) => Some(refresh.binding.lock_modify().await),
+                None => None,
+            };
+            let result = crate::supervisor::modify(
                 local,
                 &self.name,
                 sandbox,
@@ -336,8 +373,9 @@ impl SandboxModificationBuilder {
                 self.policy,
                 false,
             )
-            .await?
-            .plan);
+            .await?;
+            local::refresh_binding_after_modify(&self.backend, &self.name, self.refresh).await;
+            return Ok(result.plan);
         }
         #[cfg(feature = "cloud")]
         if let Some(cloud) = self.backend.as_cloud() {
@@ -359,7 +397,11 @@ impl SandboxModificationBuilder {
             && let Some(sandbox) =
                 crate::supervisor::supervised_locator(local, &self.name, self.local_id).await?
         {
-            return crate::supervisor::modify(
+            let _modify_guard = match &self.refresh {
+                Some(refresh) => Some(refresh.binding.lock_modify().await),
+                None => None,
+            };
+            let result = crate::supervisor::modify(
                 local,
                 &self.name,
                 sandbox,
@@ -367,7 +409,9 @@ impl SandboxModificationBuilder {
                 self.policy,
                 true,
             )
-            .await;
+            .await?;
+            local::refresh_binding_after_modify(&self.backend, &self.name, self.refresh).await;
+            return Ok(result);
         }
         // Keep the binding API available in lean remote builds without applying
         // an untracked cloud modification in place of the requested operation.

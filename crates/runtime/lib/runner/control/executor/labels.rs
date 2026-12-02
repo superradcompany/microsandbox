@@ -1,11 +1,14 @@
 //! Runtime-owned active-label changes under the existing mutation authority.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use microsandbox_db::DbWriteConnection;
 use microsandbox_protocol::control::ControlError;
-use microsandbox_protocol::labels::{CallerOverridesDelta, LabelsRequest, LabelsResponse};
+use microsandbox_protocol::labels::{
+    CallerOverridesDelta, ExecDefaultsUpdate, LabelsRequest, LabelsResponse, WorkdirUpdate,
+};
+use microsandbox_types::EnvVar;
 use sea_orm::{ActiveValue::Set, ConnectionTrait, DbBackend, DbErr, EntityTrait, Statement};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -25,6 +28,12 @@ enum DesiredConfig<'a> {
         encoded: &'a str,
         overrides: Option<&'a CallerOverridesDelta>,
     },
+}
+
+struct ActiveMetadataUpdate<'a> {
+    labels_set: &'a BTreeMap<String, String>,
+    labels_remove: &'a [String],
+    exec_defaults: Option<&'a ExecDefaultsUpdate>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -50,53 +59,58 @@ impl RuntimeControlExecutor {
             .as_ref()
             .ok_or_else(|| error("unsupported_operation", "runtime has no local catalog"))?;
         let runtime_boot_id = state.runtime_boot_id.clone();
-        let (expected_boot, expected_active_sha256, desired, set, remove) = match &request {
-            LabelsRequest::Hello => {
-                return Ok(LabelsResponse::Supported {
+        let (expected_boot, expected_active_sha256, desired, set, remove, exec_defaults) =
+            match &request {
+                LabelsRequest::Hello => {
+                    return Ok(LabelsResponse::Supported {
+                        runtime_boot_id,
+                        config_delta: true,
+                        caller_overrides_delta: true,
+                        exec_defaults: true,
+                    });
+                }
+                LabelsRequest::Update {
                     runtime_boot_id,
-                    config_delta: true,
-                    caller_overrides_delta: true,
-                });
-            }
-            LabelsRequest::Update {
-                runtime_boot_id,
-                expected_active_sha256,
-                desired_config_json,
-                set,
-                remove,
-            } => (
-                runtime_boot_id,
-                expected_active_sha256,
-                DesiredConfig::Complete(desired_config_json),
-                set,
-                remove,
-            ),
-            LabelsRequest::UpdateDelta {
-                runtime_boot_id,
-                expected_active_sha256,
-                expected_desired_sha256,
-                desired_delta_json,
-                caller_overrides,
-                set,
-                remove,
-            } => (
-                runtime_boot_id,
-                expected_active_sha256,
-                DesiredConfig::Delta {
-                    expected: expected_desired_sha256,
-                    encoded: desired_delta_json,
-                    overrides: caller_overrides.as_ref(),
-                },
-                set,
-                remove,
-            ),
-            _ => {
-                return Err(error(
-                    "unsupported_operation",
-                    "unsupported label operation",
-                ));
-            }
-        };
+                    expected_active_sha256,
+                    desired_config_json,
+                    set,
+                    remove,
+                } => (
+                    runtime_boot_id,
+                    expected_active_sha256,
+                    DesiredConfig::Complete(desired_config_json),
+                    set,
+                    remove,
+                    None,
+                ),
+                LabelsRequest::UpdateDelta {
+                    runtime_boot_id,
+                    expected_active_sha256,
+                    expected_desired_sha256,
+                    desired_delta_json,
+                    caller_overrides,
+                    exec_defaults,
+                    set,
+                    remove,
+                } => (
+                    runtime_boot_id,
+                    expected_active_sha256,
+                    DesiredConfig::Delta {
+                        expected: expected_desired_sha256,
+                        encoded: desired_delta_json,
+                        overrides: caller_overrides.as_ref(),
+                    },
+                    set,
+                    remove,
+                    exec_defaults.as_ref(),
+                ),
+                _ => {
+                    return Err(error(
+                        "unsupported_operation",
+                        "unsupported label operation",
+                    ));
+                }
+            };
         if expected_boot != &runtime_boot_id {
             return Err(error(
                 "runtime_changed",
@@ -124,8 +138,11 @@ impl RuntimeControlExecutor {
             db,
             expected_active_sha256,
             desired,
-            set,
-            remove,
+            ActiveMetadataUpdate {
+                labels_set: set,
+                labels_remove: remove,
+                exec_defaults,
+            },
             |journal, source| journal.confirm(source),
         ));
         // Confirmation can fail after the catalog effect; fence subsequent mutations
@@ -190,8 +207,11 @@ async fn update_labels_with(
         db,
         expected,
         DesiredConfig::Complete(desired_config_json),
-        set,
-        remove,
+        ActiveMetadataUpdate {
+            labels_set: set,
+            labels_remove: remove,
+            exec_defaults: None,
+        },
         confirm,
     )
     .await
@@ -202,10 +222,14 @@ async fn update_labels_plan(
     db: &DbWriteConnection,
     expected: &str,
     desired_plan: DesiredConfig<'_>,
-    set: &BTreeMap<String, String>,
-    remove: &[String],
+    update: ActiveMetadataUpdate<'_>,
     confirm: impl FnOnce(&mut RetentionJournal, Option<Value>) -> std::io::Result<()>,
 ) -> Result<(), ControlError> {
+    let ActiveMetadataUpdate {
+        labels_set: set,
+        labels_remove: remove,
+        exec_defaults,
+    } = update;
     // Match existing SDK rules: reserved keys may be removed to repair an old record.
     if set.keys().any(|key| {
         key.is_empty()
@@ -217,6 +241,9 @@ async fn update_labels_plan(
         || !expected.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(error("invalid_request", "invalid label update"));
+    }
+    if let Some(exec_defaults) = exec_defaults {
+        validate_exec_defaults_update(exec_defaults)?;
     }
     let owner = journal.record().owner.clone();
     let file = db
@@ -381,6 +408,9 @@ async fn update_labels_plan(
             "desired labels do not match label update",
         ));
     }
+    if let Some(exec_defaults) = exec_defaults {
+        validate_desired_exec_defaults(object, exec_defaults)?;
+    }
     let mut after: Value = serde_json::from_str(&before).map_err(|_| {
         error(
             "configuration_not_applied",
@@ -393,16 +423,21 @@ async fn update_labels_plan(
             "invalid active label configuration",
         )
     })?;
-    let labels = object
-        .entry("labels")
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .ok_or_else(|| error("configuration_not_applied", "invalid active labels"))?;
-    for (key, value) in set {
-        labels.insert(key.clone(), value.clone().into());
+    if !set.is_empty() || !remove.is_empty() {
+        let labels = object
+            .entry("labels")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| error("configuration_not_applied", "invalid active labels"))?;
+        for (key, value) in set {
+            labels.insert(key.clone(), value.clone().into());
+        }
+        for key in remove {
+            labels.remove(key);
+        }
     }
-    for key in remove {
-        labels.remove(key);
+    if let Some(exec_defaults) = exec_defaults {
+        apply_exec_defaults_to_active(object, exec_defaults)?;
     }
     let after_json = serde_json::to_string(&after)
         .map_err(|_| error("configuration_not_applied", "cannot encode updated labels"))?;
@@ -485,6 +520,158 @@ async fn update_labels_plan(
         )
     })?;
     Ok(())
+}
+
+fn validate_exec_defaults_update(update: &ExecDefaultsUpdate) -> Result<(), ControlError> {
+    let mut seen = HashSet::with_capacity(update.env_set.len());
+    for var in &update.env_set {
+        if var.key.is_empty()
+            || var.key.contains('=')
+            || var.key.contains('\0')
+            || var.value.contains('\0')
+            || update.env_remove.contains(&var.key)
+            || !seen.insert(var.key.as_str())
+        {
+            return Err(error("invalid_request", "invalid exec default update"));
+        }
+    }
+    if update.env_remove.iter().any(|key| key.is_empty()) {
+        return Err(error("invalid_request", "invalid exec default update"));
+    }
+    if let Some(WorkdirUpdate::Set { path }) = &update.workdir
+        && (path.is_empty() || !path.starts_with('/') || path.contains('\0'))
+    {
+        return Err(error("invalid_request", "invalid exec default workdir"));
+    }
+    Ok(())
+}
+
+fn validate_desired_exec_defaults(
+    desired: &serde_json::Map<String, Value>,
+    update: &ExecDefaultsUpdate,
+) -> Result<(), ControlError> {
+    if !update.env_set.is_empty() || !update.env_remove.is_empty() {
+        let desired_env: Vec<EnvVar> = match desired.get("env") {
+            Some(Value::Null) | None => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|_| error("invalid_request", "invalid desired environment"))?,
+        };
+        if update.env_set.iter().any(|var| {
+            desired_env
+                .iter()
+                .rev()
+                .find(|entry| entry.key == var.key)
+                .map(|entry| entry.value.as_str())
+                != Some(var.value.as_str())
+        }) || update
+            .env_remove
+            .iter()
+            .any(|key| desired_env.iter().any(|entry| entry.key == *key))
+        {
+            return Err(error(
+                "invalid_request",
+                "desired environment does not match exec default update",
+            ));
+        }
+    }
+    if let Some(workdir) = &update.workdir {
+        let desired_workdir = desired
+            .get("runtime")
+            .and_then(Value::as_object)
+            .and_then(|runtime| runtime.get("workdir"));
+        let matches = match workdir {
+            WorkdirUpdate::Set { path } => {
+                desired_workdir.and_then(Value::as_str) == Some(path.as_str())
+            }
+            WorkdirUpdate::Clear => desired_workdir.is_none_or(Value::is_null),
+        };
+        if !matches {
+            return Err(error(
+                "invalid_request",
+                "desired workdir does not match exec default update",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_exec_defaults_to_active(
+    active: &mut serde_json::Map<String, Value>,
+    update: &ExecDefaultsUpdate,
+) -> Result<(), ControlError> {
+    if !update.env_set.is_empty() || !update.env_remove.is_empty() {
+        let mut environment: Vec<EnvVar> = match active.get("env") {
+            Some(Value::Null) | None => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|_| error("configuration_not_applied", "invalid active environment"))?,
+        };
+        for var in &update.env_set {
+            upsert_last_env_var(&mut environment, var);
+        }
+        environment.retain(|entry| !update.env_remove.contains(&entry.key));
+        prune_stale_env_provenance(active, &environment);
+        let encoded = serde_json::to_value(environment).map_err(|_| {
+            error(
+                "configuration_not_applied",
+                "cannot encode active environment",
+            )
+        })?;
+        active.insert("env".into(), encoded);
+    }
+    if let Some(workdir) = &update.workdir {
+        let runtime = active
+            .entry("runtime")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| {
+                error(
+                    "configuration_not_applied",
+                    "invalid active runtime options",
+                )
+            })?;
+        let value = match workdir {
+            WorkdirUpdate::Set { path } => Value::String(path.clone()),
+            WorkdirUpdate::Clear => Value::Null,
+        };
+        runtime.insert("workdir".into(), value);
+    }
+    Ok(())
+}
+
+fn upsert_last_env_var(environment: &mut Vec<EnvVar>, var: &EnvVar) {
+    let Some(last) = environment.iter().rposition(|entry| entry.key == var.key) else {
+        environment.push(var.clone());
+        return;
+    };
+    if environment[last].value == var.value {
+        return;
+    }
+    let mut rest = environment.split_off(last);
+    rest[0].value = var.value.clone();
+    environment.retain(|entry| entry.key != var.key);
+    environment.append(&mut rest);
+}
+
+fn prune_stale_env_provenance(active: &mut serde_json::Map<String, Value>, environment: &[EnvVar]) {
+    let Some(provenance_env) = active
+        .get_mut("environment_provenance")
+        .and_then(Value::as_object_mut)
+        .and_then(|provenance| provenance.get_mut("env"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let current: BTreeMap<&str, &str> = environment
+        .iter()
+        .map(|entry| (entry.key.as_str(), entry.value.as_str()))
+        .collect();
+    provenance_env.retain(|key, entry| {
+        let Some(value) = current.get(key.as_str()) else {
+            return false;
+        };
+        let expected = serde_json::json!(Sha256::digest(value.as_bytes()).as_slice());
+        entry.get("digest") == Some(&expected)
+    });
 }
 
 fn error(code: &str, message: &str) -> ControlError {

@@ -22,7 +22,7 @@ use tokio::time::timeout;
 async fn exec_stream_drives_guest_turn_by_turn() {
     let name = "cli-exec-stream-turns";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()

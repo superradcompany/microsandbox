@@ -191,7 +191,7 @@ async fn authenticated_socks5_proxy_routes_udp() {
     let _password = EnvGuard::set(PASSWORD_ENV, PROXY_PASSWORD);
     let name = "socks5-authenticated-udp";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/python:3.12-alpine")
+        .image("ghcr.io/superradcompany/ci/python:3.12-alpine")
         .cpus(1)
         .memory(256)
         .proxy(|p| {

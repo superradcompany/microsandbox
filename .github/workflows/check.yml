@@ -4,6 +4,8 @@ on:
   # Qualify an exact branch revision for internal commit-image publication,
   # including stacked PRs whose base is not main. This workflow publishes nothing.
   workflow_dispatch:
+  merge_group:
+    branches: [main]
   push:
     branches: [main, "releases/**"]
   pull_request:
@@ -46,17 +48,52 @@ jobs:
       pull-requests: read
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      core: ${{ steps.filter.outputs.core }}
+      rust: ${{ steps.filter.outputs.rust }}
+      sdk_python: ${{ steps.filter.outputs.sdk_python }}
+      sdk_node: ${{ steps.filter.outputs.sdk_node }}
+      sdk_go: ${{ steps.filter.outputs.sdk_go }}
+      sdk_ruby: ${{ steps.filter.outputs.sdk_ruby }}
       ruby: ${{ steps.filter.outputs.ruby }}
       ruby_package: ${{ steps.filter.outputs.ruby_package }}
       ruby_platform: ${{ steps.filter.outputs.ruby_platform }}
+      ruby_versions: ${{ steps.matrices.outputs.ruby_versions }}
+      check_targets: ${{ steps.matrices.outputs.check_targets }}
+      windows_quality_matrix: ${{ steps.matrices.outputs.windows_quality_matrix }}
+      windows_build_matrix: ${{ steps.matrices.outputs.windows_build_matrix }}
+      integration_suites: ${{ steps.matrices.outputs.integration_suites }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
+          predicate-quantifier: 'some-with-excludes'
           filters: |
             code:
+              - '**'
               - '!docs/**'
+            core:
+              - '**'
+              - '!docs/**'
+              - '!sdk/python/**'
+              - '!sdk/node-ts/**'
+              - '!sdk/go/**'
+              - '!sdk/ruby/**'
+            rust:
+              - '**/*.rs'
+              - '**/Cargo.toml'
+              - '**/Cargo.lock'
+            sdk_python:
+              - 'sdk/python/**'
+            sdk_node:
+              - 'sdk/node-ts/**'
+              - 'packages/microsandbox-types/**'
+            sdk_go:
+              - 'sdk/go/**'
+            sdk_ruby:
+              - 'sdk/ruby/**'
+              - 'scripts/ci/ruby-sdk-checkout.sh'
+              - 'scripts/ci/check-ruby-standalone-pin.sh'
             ruby:
               - '.github/workflows/check.yml'
               - 'Cargo.lock'
@@ -92,6 +129,111 @@ jobs:
               - 'sdk/ruby/microsandbox.gemspec'
               - 'sdk/rust/**'
 
+      - name: Select check matrices
+        id: matrices
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SDK_RUBY: ${{ steps.filter.outputs.sdk_ruby }}
+          KVM_RUNNER: ${{ vars.CI_LINUX_KVM_RUNNER }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+
+          full_matrix = os.environ["EVENT_NAME"] not in ("pull_request", "merge_group")
+          sdk_ruby = os.environ["SDK_RUBY"] == "true"
+          kvm_runner = os.environ.get("KVM_RUNNER", "").strip()
+          isolated_kvm = bool(kvm_runner) and not kvm_runner.startswith("self-hosted")
+
+          ruby_versions = ["3.3", "3.4", "4.0"] if (full_matrix or sdk_ruby) else ["4.0"]
+          check_targets = ["linux-aarch64", "darwin-aarch64"] if full_matrix else ["darwin-aarch64"]
+          integration_suites = (
+              [
+                  "standard-1",
+                  "standard-2",
+                  "standard-3",
+                  "saved-config",
+                  "managed-job",
+                  "catalog-history",
+                  "snapshot-compat",
+                  "checkpoint-lifecycle",
+              ]
+              if isolated_kvm
+              else ["standard", "fixtures"]
+          )
+
+          win_quality = [
+              {
+                  "target": "windows-x86_64",
+                  "rust_target": "x86_64-pc-windows-msvc",
+                  "kernel_artifact": "kernel-c-windows-x86_64",
+                  "agentd_artifact": "agentd-x86_64-linux-musl",
+                  "vs_arch": "amd64",
+                  "vs_host_arch": "amd64",
+              }
+          ]
+          win_build = [
+              {
+                  "target": "windows-x86_64",
+                  "component": "CLI",
+                  "rust_target": "x86_64-pc-windows-msvc",
+                  "kernel_artifact": "kernel-c-windows-x86_64",
+                  "agentd_artifact": "agentd-x86_64-linux-musl",
+                  "vs_arch": "amd64",
+                  "vs_host_arch": "amd64",
+              },
+              {
+                  "target": "windows-x86_64",
+                  "component": "Go",
+                  "rust_target": "x86_64-pc-windows-msvc",
+                  "go_arch": "amd64",
+                  "go_cc": "clang -fuse-ld=lld",
+                  "kernel_artifact": "kernel-c-windows-x86_64",
+                  "agentd_artifact": "agentd-x86_64-linux-musl",
+                  "vs_arch": "amd64",
+                  "vs_host_arch": "amd64",
+              },
+          ]
+          if full_matrix:
+              win_quality.insert(0, {
+                  "target": "windows-aarch64",
+                  "rust_target": "aarch64-pc-windows-msvc",
+                  "kernel_artifact": "kernel-c-aarch64",
+                  "agentd_artifact": "agentd-aarch64-linux-musl",
+                  "vs_arch": "arm64",
+                  "vs_host_arch": "arm64",
+              })
+              win_build = [
+                  {
+                      "target": "windows-aarch64",
+                      "component": "CLI",
+                      "rust_target": "aarch64-pc-windows-msvc",
+                      "kernel_artifact": "kernel-c-aarch64",
+                      "agentd_artifact": "agentd-aarch64-linux-musl",
+                      "vs_arch": "arm64",
+                      "vs_host_arch": "arm64",
+                  },
+                  win_build[0],
+                  {
+                      "target": "windows-aarch64",
+                      "component": "Go",
+                      "rust_target": "aarch64-pc-windows-msvc",
+                      "go_arch": "arm64",
+                      "go_cc": "clang",
+                      "kernel_artifact": "kernel-c-aarch64",
+                      "agentd_artifact": "agentd-aarch64-linux-musl",
+                      "vs_arch": "arm64",
+                      "vs_host_arch": "arm64",
+                  },
+                  win_build[1],
+              ]
+
+          print(f"ruby_versions={json.dumps(ruby_versions)}")
+          print(f"check_targets={json.dumps(check_targets)}")
+          print(f"windows_quality_matrix={json.dumps(win_quality)}")
+          print(f"windows_build_matrix={json.dumps(win_build)}")
+          print(f"integration_suites={json.dumps(integration_suites)}")
+          PY
+
   # ---------------------------------------------------------------------------
   # Keep TypeScript as the default SDK in generic documentation surfaces.
   # ---------------------------------------------------------------------------
@@ -102,6 +244,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check TypeScript-first documentation
         run: python3 scripts/check-docs-language-order.py
+
+  # Offline installer fixtures need neither a built runtime nor KVM.
+  installer-tests:
+    name: Linux installer tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install ACL test tools
+        run: scripts/ci/install-apt-packages.sh acl
+      - name: Test installer including inherited ACLs
+        run: python3 -m unittest discover -s scripts/ci -p test_install.py -v
 
   trust-helper:
     name: Application trust helper
@@ -135,8 +291,8 @@ jobs:
   build-kernel:
     name: Build kernel.c (aarch64)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04-arm
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ${{ vars.CI_LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -175,8 +331,8 @@ jobs:
   build-kernel-x86_64:
     name: Build Windows kernel.c (x86_64)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -218,8 +374,8 @@ jobs:
   build-agentd-aarch64:
     name: Build agentd (aarch64-linux-musl)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04-arm
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_ruby == 'true'
+    runs-on: ${{ vars.CI_LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
     env:
       CARGO_INCREMENTAL: "0"
     steps:
@@ -287,7 +443,7 @@ jobs:
   build-linux-x86_64:
     name: Build runtime (linux-x86_64)
     needs: [build-agentd-x86_64, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_python == 'true' || needs.changes.outputs.sdk_node == 'true' || needs.changes.outputs.sdk_go == 'true'
     # CI_LINUX_X86_RUNNER can point at an organization larger-runner label.
     # Default to a standard hosted runner so unconfigured repositories do not queue indefinitely.
     runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
@@ -380,7 +536,7 @@ jobs:
   go-ffi-build:
     name: Build Go FFI (linux-x86_64)
     needs: [build-linux-x86_64, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_go == 'true'
     runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
@@ -419,7 +575,7 @@ jobs:
   rust-integration-build:
     name: Build Rust integration tests
     needs: [build-agentd-x86_64, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core == 'true'
     runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
@@ -477,28 +633,18 @@ jobs:
   check:
     name: Check (${{ matrix.target }})
     needs: [build-kernel, build-agentd-aarch64, changes]
-    if: always() && needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.core == 'true' && needs.build-kernel.result == 'success' && needs.build-agentd-aarch64.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: linux-aarch64
-            runner: ubuntu-24.04-arm
-            os: linux
-            agentd_target: aarch64-unknown-linux-musl
-            libkrunfw_file: libkrunfw.so.5.6.1
-          - target: darwin-aarch64
-            runner: macos-15
-            os: darwin
-            agentd_target: ""
-            libkrunfw_file: libkrunfw.5.dylib
+        target: ${{ fromJSON(needs.changes.outputs.check_targets) }}
     uses: ./.github/workflows/check-platform.yml
     with:
       target: ${{ matrix.target }}
-      runner: ${{ matrix.runner }}
-      os: ${{ matrix.os }}
-      agentd_target: ${{ matrix.agentd_target }}
-      libkrunfw_file: ${{ matrix.libkrunfw_file }}
+      runner: ${{ matrix.target == 'darwin-aarch64' && (vars.CI_MACOS_ARM64_RUNNER || 'macos-15') || (vars.CI_LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm') }}
+      os: ${{ matrix.target == 'darwin-aarch64' && 'darwin' || 'linux' }}
+      agentd_target: ${{ matrix.target == 'darwin-aarch64' && '' || 'aarch64-unknown-linux-musl' }}
+      libkrunfw_file: ${{ matrix.target == 'darwin-aarch64' && 'libkrunfw.5.dylib' || 'libkrunfw.so.5.6.1' }}
 
   # ---------------------------------------------------------------------------
   # Unit tests reuse the runtime artifacts produced above. Keeping them in the
@@ -507,7 +653,7 @@ jobs:
   test-linux-x86_64:
     name: Test (linux-x86_64)
     needs: [build-linux-x86_64, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.rust == 'true'
     uses: ./.github/workflows/test-platform.yml
     with:
       target: linux-x86_64
@@ -526,8 +672,8 @@ jobs:
   windows-quality:
     name: Windows Quality (${{ matrix.target }})
     needs: [build-kernel, build-kernel-x86_64, build-agentd-aarch64, build-agentd-x86_64, changes]
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ matrix.runner }}
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ${{ matrix.target == 'windows-aarch64' && (vars.CI_WINDOWS_ARM64_RUNNER || 'windows-11-arm') || (vars.CI_WINDOWS_X86_RUNNER || 'windows-latest') }}
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
@@ -537,21 +683,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: windows-aarch64
-            runner: windows-11-arm
-            rust_target: aarch64-pc-windows-msvc
-            kernel_artifact: kernel-c-aarch64
-            agentd_artifact: agentd-aarch64-linux-musl
-            vs_arch: arm64
-            vs_host_arch: arm64
-          - target: windows-x86_64
-            runner: windows-latest
-            rust_target: x86_64-pc-windows-msvc
-            kernel_artifact: kernel-c-windows-x86_64
-            agentd_artifact: agentd-x86_64-linux-musl
-            vs_arch: amd64
-            vs_host_arch: amd64
+        include: ${{ fromJSON(needs.changes.outputs.windows_quality_matrix) }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -701,13 +833,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable test -p microsandbox-network --lib --target ${{ matrix.rust_target }} strict_udp
 
-      - name: Test Windows filesystem DAX mappings
+      - name: Test Windows passthrough filesystem
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           . "$env:GITHUB_WORKSPACE\vendor\libkrunfw\scripts\msvc-env.ps1"
           Set-MsvcEnvironment -Architecture ${{ matrix.vs_arch }} -HostArchitecture ${{ matrix.vs_host_arch }}
-          cargo +stable test --no-default-features -p microsandbox-filesystem --lib --target ${{ matrix.rust_target }} dax_
+          cargo +stable test --no-default-features -p microsandbox-filesystem --lib --target ${{ matrix.rust_target }} backends::passthroughfs::windows::
 
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
@@ -741,51 +873,15 @@ jobs:
   windows-build:
     name: Build Windows ${{ matrix.component }} (${{ matrix.target }})
     needs: [build-kernel, build-kernel-x86_64, build-agentd-aarch64, build-agentd-x86_64, changes]
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ matrix.runner }}
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ${{ matrix.target == 'windows-aarch64' && (vars.CI_WINDOWS_ARM64_RUNNER || 'windows-11-arm') || (vars.CI_WINDOWS_X86_RUNNER || 'windows-latest') }}
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: windows-aarch64
-            component: CLI
-            runner: windows-11-arm
-            rust_target: aarch64-pc-windows-msvc
-            kernel_artifact: kernel-c-aarch64
-            agentd_artifact: agentd-aarch64-linux-musl
-            vs_arch: arm64
-            vs_host_arch: arm64
-          - target: windows-x86_64
-            component: CLI
-            runner: windows-latest
-            rust_target: x86_64-pc-windows-msvc
-            kernel_artifact: kernel-c-windows-x86_64
-            agentd_artifact: agentd-x86_64-linux-musl
-            vs_arch: amd64
-            vs_host_arch: amd64
-          - target: windows-aarch64
-            component: Go
-            runner: windows-11-arm
-            rust_target: aarch64-pc-windows-msvc
-            go_arch: arm64
-            go_cc: clang
-            kernel_artifact: kernel-c-aarch64
-            agentd_artifact: agentd-aarch64-linux-musl
-            vs_arch: arm64
-            vs_host_arch: arm64
-          - target: windows-x86_64
-            component: Go
-            runner: windows-latest
-            rust_target: x86_64-pc-windows-msvc
-            go_arch: amd64
-            go_cc: clang -fuse-ld=lld
-            kernel_artifact: kernel-c-windows-x86_64
-            agentd_artifact: agentd-x86_64-linux-musl
-            vs_arch: amd64
-            vs_host_arch: amd64
+        include: ${{ fromJSON(needs.changes.outputs.windows_build_matrix) }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -962,7 +1058,7 @@ jobs:
   windows-whp:
     name: Windows WHP (${{ matrix.os }})
     needs: [changes, windows-build]
-    if: needs.changes.outputs.code == 'true' && vars.WINDOWS_WHP_CI_ENABLED == 'true'
+    if: needs.changes.outputs.core == 'true' && vars.WINDOWS_WHP_CI_ENABLED == 'true'
     # The private controller provisions a fresh VM for this exact run attempt.
     # It registers only this run/attempt/platform label, with no generic labels.
     runs-on:
@@ -1023,7 +1119,7 @@ jobs:
   rust-quality:
     name: Rust Quality
     needs: [build-linux-x86_64, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
@@ -1100,7 +1196,7 @@ jobs:
   node-sdk-build:
     name: TypeScript and Node Quality
     needs: [build-linux-x86_64, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_node == 'true'
     runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
@@ -1193,7 +1289,7 @@ jobs:
   python-wheel-build:
     name: Build Python wheel (linux-x86_64)
     needs: [build-linux-x86_64, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_python == 'true'
     runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
     # Healthy runs complete in roughly three minutes. Leave ample build
     # headroom while preventing a bad hosted runner from blocking every
@@ -1256,7 +1352,7 @@ jobs:
   python-quality:
     name: Python Quality
     needs: [python-wheel-build, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_python == 'true'
     runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
@@ -1295,7 +1391,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ruby: ["3.3", "3.4", "4.0"]
+        ruby: ${{ fromJSON(needs.changes.outputs.ruby_versions) }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/ruby-${{ matrix.ruby }}
@@ -1355,7 +1451,7 @@ jobs:
   ruby-source-gem:
     name: Ruby source gem / 4.0
     needs: [build-agentd-x86_64, changes]
-    if: needs.changes.outputs.ruby == 'true' && (github.event_name == 'push' || needs.changes.outputs.ruby_package == 'true')
+    if: needs.changes.outputs.ruby == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || (needs.changes.outputs.sdk_ruby == 'true' && needs.changes.outputs.ruby_package == 'true'))
     runs-on: ${{ vars.CI_LINUX_X86_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
@@ -1438,7 +1534,7 @@ jobs:
   ruby-platform:
     name: Ruby platform gem / ${{ matrix.platform }}
     needs: [build-agentd-aarch64, build-agentd-x86_64, changes]
-    if: needs.changes.outputs.ruby_platform == 'true'
+    if: needs.changes.outputs.ruby_platform == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.sdk_ruby == 'true')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
@@ -1458,12 +1554,12 @@ jobs:
             runner: ubuntu-22.04-arm
             agentd: aarch64
           - platform: arm64-darwin
-            runner: macos-15
+            runner: ${{ vars.CI_MACOS_ARM64_RUNNER || 'macos-15' }}
             agentd: aarch64
           # RubyInstaller uses MinGW-ucrt, so this needs the windows-gnu Rust
           # target rather than the MSVC target used by the rest of Windows CI.
           - platform: x64-mingw-ucrt
-            runner: windows-latest
+            runner: ${{ vars.CI_WINDOWS_X86_RUNNER || 'windows-latest' }}
             agentd: x86_64
     env:
       CARGO_INCREMENTAL: "0"
@@ -1646,7 +1742,7 @@ jobs:
   ruby-platform-smoke-clean:
     name: Smoke Ruby platform gem / x86_64-linux-gnu / clean container
     needs: [changes, ruby-platform]
-    if: needs.changes.outputs.ruby_platform == 'true'
+    if: needs.changes.outputs.ruby_platform == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.sdk_ruby == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1664,7 +1760,7 @@ jobs:
   go-quality:
     name: Go Quality
     needs: [build-linux-x86_64, go-ffi-build, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1708,7 +1804,7 @@ jobs:
   previous-release-upgrade-smoke:
     name: Previous Release Upgrade Smoke
     needs: [build-linux-x86_64, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1738,11 +1834,18 @@ jobs:
   cli-smoke-test:
     name: CLI Smoke Tests
     needs: [build-linux-x86_64, changes]
-    if: needs.changes.outputs.code == 'true'
-    runs-on: self-hosted-ubuntu-2404-x64
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ${{ vars.CI_LINUX_KVM_RUNNER || 'self-hosted-ubuntu-2404-x64' }}
     # Bound a wedged run so it can't squat a shared runner for the 6h default.
     timeout-minutes: 45
     steps:
+      - name: Ensure /dev/kvm access (hosted Linux)
+        if: runner.environment == 'github-hosted'
+        run: |
+          if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+            sudo chmod 0666 /dev/kvm
+          fi
+
       - name: Clean workspace
         run: |
           rm -rf "${{ github.workspace }}"/build
@@ -1770,7 +1873,6 @@ jobs:
 
       - name: CI helper and snapshot runner unit tests
         run: |
-          python3 -m unittest discover -s scripts/ci -p test_install.py
           python3 -m unittest discover -s scripts/ci -p test_bump_version.py
           python3 -m unittest discover -s scripts/ci -p test_runner_storage.py
           python3 -m unittest discover -s scripts/smoke/cli -p test_snapshot_branch.py
@@ -1845,18 +1947,24 @@ jobs:
   integration-suites:
     name: Integration Tests (${{ matrix.suite }})
     needs: [build-linux-x86_64, rust-integration-build, changes]
-    if: always() && needs.changes.outputs.code == 'true' && needs.build-linux-x86_64.result == 'success' && needs.rust-integration-build.result == 'success'
-    runs-on: self-hosted-ubuntu-2404-x64
-    # Give the main batch and serial fixture suites independent deadlines.
-    # Two runner users provide isolated workspaces/homes; cap fan-out because
-    # their microVMs still share the physical KVM host and root disk.
+    if: ${{ !cancelled() && needs.changes.outputs.core == 'true' && needs.build-linux-x86_64.result == 'success' && needs.rust-integration-build.result == 'success' }}
+    runs-on: ${{ vars.CI_LINUX_KVM_RUNNER || 'self-hosted-ubuntu-2404-x64' }}
+    # Isolated hosted runners fan out into 8 suites; the shared self-hosted
+    # fallback emits only [standard, fixtures] so at most 2 jobs share the host.
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 8
       matrix:
-        suite: [standard, fixtures]
+        suite: ${{ fromJSON(needs.changes.outputs.integration_suites) }}
     timeout-minutes: 45
     steps:
+      - name: Ensure /dev/kvm access (hosted Linux)
+        if: runner.environment == 'github-hosted'
+        run: |
+          if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+            sudo chmod 0666 /dev/kvm
+          fi
+
       - name: Clean workspace
         run: |
           rm -rf "${{ github.workspace }}"/{build}
@@ -1909,7 +2017,7 @@ jobs:
       # this at two: stdin-heavy tests and overlapping microVM boots have lost
       # relay/session readiness when the shared KVM host is oversubscribed.
       - name: Run integration tests
-        if: matrix.suite == 'standard'
+        if: matrix.suite == 'standard' || startsWith(matrix.suite, 'standard-')
         env:
           MSB_TEST_ISOLATE_HOME: "1"
           # Self-provisioning fixtures may select a fresh backend home. Resolve the
@@ -1918,6 +2026,8 @@ jobs:
           MSB_LIBKRUNFW_PATH: ${{ github.workspace }}/build/libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}
           MSB_TEST_RUNTIME_DIR: ${{ github.workspace }}/build
           MSB_AGENTD_PATH: ${{ github.workspace }}/build/agentd
+          RUNNER_ENV: ${{ runner.environment }}
+          SUITE_NAME: ${{ matrix.suite }}
         run: |
           export PATH="$HOME/.microsandbox/bin:$PATH"
           export LD_LIBRARY_PATH="${{ github.workspace }}/build:$HOME/.microsandbox/lib"
@@ -1950,17 +2060,27 @@ jobs:
             --extract-to build/nextest \
             --workspace-remap "${{ github.workspace }}" \
             --list-type binaries-only
+          partition_args=()
+          test_threads=2
+          if [[ "$SUITE_NAME" == standard-* ]]; then
+            shard="${SUITE_NAME#standard-}"
+            partition_args=(--partition "hash:${shard}/3")
+            if [ "$RUNNER_ENV" = "github-hosted" ]; then
+              test_threads=4
+            fi
+          fi
           cargo-nextest nextest run \
             --cargo-metadata build/nextest/target/nextest/cargo-metadata.json \
             --binaries-metadata build/nextest/target/nextest/binaries-metadata.json \
             --target-dir-remap build/nextest/target \
             --workspace-remap "${{ github.workspace }}" \
             --run-ignored=only \
+            "${partition_args[@]}" \
             -E "not (binary(=jobs) or binary(=creation_progress_live) or binary(=eager_lifecycle_live) or binary(=portable_defaults_live) or test(/^context::local::control::.*::live_/) or test(/^runtime::launch_contract::tests::released_/) or test(/^context::local::snapshot::/) or test(/^context::local::database::tests::live_sdk_upgrades_catalog_with_previous_version_runtime$/)) and not ($saved_config_tests)" \
-            --test-threads 2
+            --test-threads "$test_threads"
 
       - name: Saved configuration integration fixtures
-        if: ${{ !cancelled() && matrix.suite == 'fixtures' && steps.integration_ready.outcome == 'success' }}
+        if: ${{ !cancelled() && (matrix.suite == 'fixtures' || matrix.suite == 'saved-config') && steps.integration_ready.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           export LD_LIBRARY_PATH="${{ github.workspace }}/build:$HOME/.microsandbox/lib"
@@ -1971,7 +2091,7 @@ jobs:
             --output build/saved-config-integration-results
 
       - name: Upload saved configuration diagnostics
-        if: ${{ always() && matrix.suite == 'fixtures' }}
+        if: ${{ always() && (matrix.suite == 'fixtures' || matrix.suite == 'saved-config') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: saved-config-integration-results
@@ -1981,7 +2101,7 @@ jobs:
       - name: Managed-job integration fixtures
         # Keep independent test results after a test failure, but never launch fixtures
         # when admission/download/install failed and their binaries are unavailable.
-        if: ${{ !cancelled() && matrix.suite == 'fixtures' && steps.integration_ready.outcome == 'success' }}
+        if: ${{ !cancelled() && (matrix.suite == 'fixtures' || matrix.suite == 'managed-job') && steps.integration_ready.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           python3 scripts/smoke/cli/managed-job-integration.py \
@@ -1992,7 +2112,7 @@ jobs:
             --output build/managed-job-integration-results
 
       - name: Upload managed-job integration results
-        if: ${{ always() && matrix.suite == 'fixtures' }}
+        if: ${{ always() && (matrix.suite == 'fixtures' || matrix.suite == 'managed-job') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: managed-job-integration-results
@@ -2003,7 +2123,7 @@ jobs:
       # Keep its signal even when an unrelated test in the generic batch fails.
       - name: Historical catalog compatibility (v0.6.18)
         # A failed test may be followed by independent fixtures; failed setup may not.
-        if: ${{ !cancelled() && matrix.suite == 'fixtures' && steps.integration_ready.outcome == 'success' }}
+        if: ${{ !cancelled() && (matrix.suite == 'fixtures' || matrix.suite == 'catalog-history') && steps.integration_ready.outcome == 'success' }}
         timeout-minutes: 10
         run: |
           python3 scripts/smoke/cli/catalog-history.py \
@@ -2013,7 +2133,7 @@ jobs:
             --output build/catalog-history-results
 
       - name: Upload historical catalog results
-        if: ${{ always() && matrix.suite == 'fixtures' }}
+        if: ${{ always() && (matrix.suite == 'fixtures' || matrix.suite == 'catalog-history') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: catalog-history-results
@@ -2021,7 +2141,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Snapshot reader compatibility (v0.7.8)
-        if: ${{ !cancelled() && matrix.suite == 'fixtures' && steps.integration_ready.outcome == 'success' }}
+        if: ${{ !cancelled() && (matrix.suite == 'fixtures' || matrix.suite == 'snapshot-compat') && steps.integration_ready.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           python3 scripts/smoke/cli/snapshot-compatibility.py \
@@ -2030,7 +2150,7 @@ jobs:
             --output build/snapshot-compatibility-results
 
       - name: Upload snapshot compatibility results
-        if: ${{ always() && matrix.suite == 'fixtures' }}
+        if: ${{ always() && (matrix.suite == 'fixtures' || matrix.suite == 'snapshot-compat') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: snapshot-compatibility-results
@@ -2041,7 +2161,7 @@ jobs:
       # explicitly, including all three eager modes, even if the general batch failed.
       - name: Checkpoint lifecycle integration fixtures
         # A failed test may be followed by independent fixtures; failed setup may not.
-        if: ${{ !cancelled() && matrix.suite == 'fixtures' && steps.integration_ready.outcome == 'success' }}
+        if: ${{ !cancelled() && (matrix.suite == 'fixtures' || matrix.suite == 'checkpoint-lifecycle') && steps.integration_ready.outcome == 'success' }}
         run: |
           export LD_LIBRARY_PATH="${{ github.workspace }}/build:$HOME/.microsandbox/lib"
           python3 scripts/smoke/cli/checkpoint-integration.py \
@@ -2052,7 +2172,7 @@ jobs:
             --output build/checkpoint-integration-results
 
       - name: Upload checkpoint lifecycle results
-        if: ${{ always() && matrix.suite == 'fixtures' }}
+        if: ${{ always() && (matrix.suite == 'fixtures' || matrix.suite == 'checkpoint-lifecycle') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checkpoint-integration-results
@@ -2063,11 +2183,11 @@ jobs:
         if: always()
         run: scripts/ci/clean-runner-disk.sh --finish
 
-  # Preserve the existing required check name while requiring both suites.
+  # Preserve the existing required check name while requiring all suites.
   integration-test:
     name: Integration Tests
     needs: [integration-suites, changes]
-    if: ${{ always() && needs.changes.outputs.code == 'true' }}
+    if: ${{ always() && needs.changes.outputs.core == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -2096,8 +2216,8 @@ jobs:
   node-sdk-test:
     name: Node.js SDK Tests (${{ matrix.runtime }})
     needs: [build-linux-x86_64, node-sdk-build, changes]
-    if: always() && needs.changes.outputs.code == 'true' && needs.build-linux-x86_64.result == 'success' && needs.node-sdk-build.result == 'success'
-    runs-on: self-hosted-ubuntu-2404-x64
+    if: ${{ !cancelled() && (needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_node == 'true') && needs.build-linux-x86_64.result == 'success' && needs.node-sdk-build.result == 'success' }}
+    runs-on: ${{ vars.CI_LINUX_KVM_RUNNER || 'self-hosted-ubuntu-2404-x64' }}
     # Bound a wedged run so it can't squat a shared runner for the 6h default.
     timeout-minutes: 45
     strategy:
@@ -2106,6 +2226,13 @@ jobs:
       matrix:
         runtime: [node, bun]
     steps:
+      - name: Ensure /dev/kvm access (hosted Linux)
+        if: runner.environment == 'github-hosted'
+        run: |
+          if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+            sudo chmod 0666 /dev/kvm
+          fi
+
       - name: Clean workspace
         run: |
           rm -rf "${{ github.workspace }}"/{sdk,build,packages/microsandbox-types}
@@ -2236,11 +2363,18 @@ jobs:
   python-sdk-test:
     name: Python SDK Tests
     needs: [build-linux-x86_64, python-wheel-build, changes]
-    if: always() && needs.changes.outputs.code == 'true' && needs.build-linux-x86_64.result == 'success' && needs.python-wheel-build.result == 'success'
-    runs-on: self-hosted-ubuntu-2404-x64
+    if: ${{ !cancelled() && (needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_python == 'true') && needs.build-linux-x86_64.result == 'success' && needs.python-wheel-build.result == 'success' }}
+    runs-on: ${{ vars.CI_LINUX_KVM_RUNNER || 'self-hosted-ubuntu-2404-x64' }}
     # Bound a wedged run so it can't squat a shared runner for the 6h default.
     timeout-minutes: 45
     steps:
+      - name: Ensure /dev/kvm access (hosted Linux)
+        if: runner.environment == 'github-hosted'
+        run: |
+          if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+            sudo chmod 0666 /dev/kvm
+          fi
+
       - name: Clean workspace
         run: |
           rm -rf "${{ github.workspace }}/build" "${{ github.workspace }}/sdk/python/.venv"
@@ -2326,7 +2460,7 @@ jobs:
   python-sdk-lower-bound:
     name: Python SDK (3.10 lower bound)
     needs: [python-wheel-build, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -2368,8 +2502,8 @@ jobs:
   go-sdk-test:
     name: Go SDK Tests (shard ${{ matrix.label }})
     needs: [build-linux-x86_64, go-ffi-build, changes]
-    if: needs.changes.outputs.code == 'true'
-    runs-on: self-hosted-ubuntu-2404-x64
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_go == 'true'
+    runs-on: ${{ vars.CI_LINUX_KVM_RUNNER || 'self-hosted-ubuntu-2404-x64' }}
     # Bound a wedged run so it can't squat a shared runner for the 6h default.
     timeout-minutes: 45
     strategy:
@@ -2384,6 +2518,13 @@ jobs:
             total: 2
             label: 2/2
     steps:
+      - name: Ensure /dev/kvm access (hosted Linux)
+        if: runner.environment == 'github-hosted'
+        run: |
+          if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+            sudo chmod 0666 /dev/kvm
+          fi
+
       - name: Clean workspace
         run: |
           rm -rf "${{ github.workspace }}"/build
@@ -2496,6 +2637,7 @@ jobs:
     needs:
       - changes
       - docs-language-order
+      - installer-tests
       - test-linux-x86_64
       - check
     runs-on: ubuntu-latest
@@ -2516,6 +2658,7 @@ jobs:
     needs:
       - changes
       - docs-language-order
+      - installer-tests
       - trust-helper
       - build-kernel
       - build-kernel-x86_64

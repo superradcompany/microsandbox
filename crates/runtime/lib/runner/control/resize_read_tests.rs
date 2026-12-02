@@ -279,6 +279,7 @@ async fn fenced_labels_and_resize_requests_honor_boot_revision_and_dedup() {
             runtime_boot_id,
             config_delta: true,
             caller_overrides_delta: true,
+            exec_defaults: true,
         } if runtime_boot_id == state.runtime_boot_id
     ));
 

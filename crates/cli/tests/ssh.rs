@@ -19,7 +19,7 @@ use test_utils::msb_test;
 async fn msb_ssh_remote_command_uses_native_client() {
     let name = "cli-ssh-remote-command";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -64,7 +64,7 @@ async fn msb_ssh_interactive_session_works_under_tmux() {
 
     let name = "cli-ssh-interactive-tmux";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()
@@ -126,7 +126,7 @@ async fn msb_ssh_serve_supports_openssh_local_forwarding() {
 
     let name = "cli-ssh-direct-tcpip";
     let sandbox = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .replace()

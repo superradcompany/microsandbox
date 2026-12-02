@@ -138,7 +138,7 @@ async fn attached_sdk_command_exits_after_output() {
     }
 
     let sandbox = Sandbox::builder(NAME)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .create()
@@ -209,7 +209,7 @@ async fn attached_sdk_command_handles_duplex_input() {
     }
 
     let sandbox = Sandbox::builder(INPUT_NAME)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .create()
@@ -286,7 +286,7 @@ async fn attached_sdk_command_can_detach_while_guest_stdin_is_blocked() {
     }
 
     let sandbox = Sandbox::builder(DETACH_NAME)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .create()
