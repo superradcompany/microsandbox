@@ -16,6 +16,7 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader, ReadBuf};
 use tokio_tar as tar;
 
+use super::pax::EmptyXattrFilter;
 use crate::tree::{
     DataSpool, DeviceNode, DirectoryNode, FileData, FileTree, FileTreeError, InodeMetadata,
     RegularFileId, RegularFileNode, ResourceLimits, SPOOL_THRESHOLD, SymlinkNode, TreeNode, Xattr,
@@ -192,7 +193,7 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
     limits: &ResourceLimits,
     mut spool: Option<&mut DataSpool>,
 ) -> Result<FileTree, IngestError> {
-    let mut archive = tar::Archive::new(reader);
+    let mut archive = tar::Archive::new(EmptyXattrFilter::new(reader));
     let mut tree = FileTree::new();
     let mut entry_count: u64 = 0;
     let mut total_size: u64 = 0;
@@ -463,6 +464,34 @@ pub async fn ingest_compressed_tar<R: AsyncRead + Unpin>(
             })
         }
     }
+}
+
+/// Hash a bounded decompressed archive layer when its filesystem tree is cached.
+pub(crate) async fn hash_compressed_tar<R: AsyncRead + Unpin>(
+    reader: R,
+    compression: Compression,
+    limit: u64,
+) -> Result<String, IngestError> {
+    match compression {
+        Compression::None => hash_layer(reader, limit).await,
+        Compression::Gzip => {
+            let reader = BufReader::with_capacity(COMPRESSED_INPUT_BUFFER_SIZE, reader);
+            hash_layer(GzipDecoder::new(reader), limit).await
+        }
+        Compression::Zstd => {
+            let reader = BufReader::with_capacity(COMPRESSED_INPUT_BUFFER_SIZE, reader);
+            hash_layer(ZstdDecoder::new(reader), limit).await
+        }
+    }
+}
+
+async fn hash_layer<R: AsyncRead + Unpin>(reader: R, limit: u64) -> Result<String, IngestError> {
+    let mut hashing = HashingReader::new(reader.take(limit.saturating_add(1)));
+    drain_reader(&mut hashing).await?;
+    if hashing.inner.limit() == 0 {
+        return Err(IngestError::TotalSizeExceeded);
+    }
+    Ok(hashing.hex_digest())
 }
 
 /// Read all remaining bytes from a reader to ensure the full stream is

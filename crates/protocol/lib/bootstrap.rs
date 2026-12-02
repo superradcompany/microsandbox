@@ -17,6 +17,9 @@ use crate::exec::ExecRlimit;
 /// starts. The surrounding protocol envelope supplies the schema generation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestBootstrap {
+    /// Assemble the read-only OCI view in a dedicated recovery VM after data mounts are ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub storage_preview_oci: bool,
     /// The host saves startup failures before acknowledging or terminating the guest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub init_failure_ack: bool,
@@ -71,6 +74,11 @@ pub struct GuestBootstrap {
     /// values. Explicit exec and handoff environment entries take precedence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_env: Vec<BootstrapEnvVar>,
+
+    /// Keys of the `default_env` entries that carry secret placeholders. `None`
+    /// (an older runtime) turns off replacing the default environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env_keys: Option<Vec<String>>,
 
     /// In-guest security policy.
     #[serde(default)]
@@ -329,6 +337,7 @@ mod tests {
     #[test]
     fn guest_bootstrap_round_trips_transport_sensitive_values() {
         let bootstrap = GuestBootstrap {
+            storage_preview_oci: false,
             exec_limits: None,
             init_failure_ack: true,
             block_root: Some(BootstrapBlockRoot::OciErofs {
@@ -405,7 +414,12 @@ mod tests {
                     key: "EMPTY".to_string(),
                     value: String::new(),
                 },
+                BootstrapEnvVar {
+                    key: "API_KEY".to_string(),
+                    value: "$MSB_API_KEY".to_string(),
+                },
             ],
+            secret_env_keys: Some(vec!["API_KEY".to_string()]),
             security_profile: BootstrapSecurityProfile::Restricted,
             handoff_init: Some(BootstrapHandoffInit {
                 cmd: "/sbin/init".to_string(),
@@ -424,5 +438,42 @@ mod tests {
         codec::encode_to_buf(&message, &mut frame).unwrap();
         let decoded = codec::decode_message_frame(&frame).unwrap();
         assert_eq!(decoded.payload::<GuestBootstrap>().unwrap(), bootstrap);
+    }
+
+    #[test]
+    fn bootstrap_without_secret_env_keys_is_unchanged_on_the_wire() {
+        let bootstrap = GuestBootstrap {
+            default_env: vec![BootstrapEnvVar {
+                key: "MODE".to_string(),
+                value: "dev".to_string(),
+            }],
+            ..GuestBootstrap::default()
+        };
+
+        let value = serde_json::to_value(&bootstrap).unwrap();
+        assert!(value.get("secret_env_keys").is_none(), "{value}");
+        let older: GuestBootstrap = serde_json::from_value(
+            serde_json::json!({"default_env": [{"key": "MODE", "value": "dev"}]}),
+        )
+        .unwrap();
+        assert_eq!(older, bootstrap);
+        assert_eq!(older.secret_env_keys, None);
+    }
+
+    #[test]
+    fn empty_secret_env_keys_stay_distinct_from_absent() {
+        let bootstrap = GuestBootstrap {
+            secret_env_keys: Some(Vec::new()),
+            ..GuestBootstrap::default()
+        };
+
+        let message = Message::with_payload(MessageType::Bootstrap, 0, &bootstrap).unwrap();
+        let mut frame = Vec::new();
+        codec::encode_to_buf(&message, &mut frame).unwrap();
+        let decoded = codec::decode_message_frame(&frame).unwrap();
+        assert_eq!(
+            decoded.payload::<GuestBootstrap>().unwrap().secret_env_keys,
+            Some(Vec::new())
+        );
     }
 }

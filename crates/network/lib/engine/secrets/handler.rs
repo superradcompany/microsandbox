@@ -13,6 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use httlib_hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
 use percent_encoding::percent_decode;
 
+use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
 use super::hpack::check_header_block;
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
@@ -21,6 +22,8 @@ use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::secrets::config::{
     HostPattern, MAX_SECRET_PLACEHOLDER_BYTES, SecretEntry, SecretViolationAction, SecretsConfig,
 };
+
+mod websocket;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -108,6 +111,8 @@ pub struct SecretsHandler {
     http_authority: Option<HttpAuthorityValidator>,
     /// Whether a proven non-HTTP stream should bypass HTTP framing permanently.
     opaque: bool,
+    /// Present when hostname policy requires a verified request or WebSocket handshake.
+    strict_upgrade: Option<UpgradeTracker>,
     /// Current HTTP/1 request metadata while processing body continuations.
     http1_request_summary: Option<RequestSummary>,
     /// Buffered HTTP bytes while waiting for complete headers or a complete
@@ -737,6 +742,7 @@ impl SecretsHandler {
             http_state: HttpState::AwaitingHeaders,
             http_authority,
             opaque: false,
+            strict_upgrade: None,
             http1_request_summary: None,
             http_pending: Vec::new(),
             unsupported_body_tail: Vec::new(),
@@ -751,6 +757,22 @@ impl SecretsHandler {
     pub fn with_guest_dst(mut self, guest_dst: SocketAddr) -> Self {
         self.guest_dst = Some(guest_dst);
         self
+    }
+
+    /// A hostname-only admission requires HTTP authority until a verified upgrade.
+    pub(crate) fn with_require_http(mut self, require_http: bool) -> Self {
+        self.strict_upgrade = require_http.then(UpgradeTracker::default);
+        self
+    }
+
+    /// Only the upstream peer can confirm a WebSocket protocol switch.
+    pub(crate) fn observe_upstream(&mut self, data: &[u8]) {
+        if !self.opaque
+            && self.http2_state.is_none()
+            && let Some(tracker) = &mut self.strict_upgrade
+        {
+            self.opaque = tracker.observe_response(data);
+        }
     }
 
     /// Substitute secrets in plaintext data (guest → server direction).
@@ -779,6 +801,14 @@ impl SecretsHandler {
             return self.scan_opaque(data);
         }
 
+        if self
+            .strict_upgrade
+            .as_ref()
+            .is_some_and(UpgradeTracker::awaiting_upgrade)
+        {
+            return Err(SecretViolationAction::Block);
+        }
+
         if self.http2_state.is_some() {
             return self.substitute_http2(data);
         }
@@ -803,6 +833,9 @@ impl SecretsHandler {
 
         if self.http_pending.is_empty() {
             if has_complete_http2_preface(data) {
+                if self.strict_upgrade.is_some() && self.http1_requests != 0 {
+                    return Err(SecretViolationAction::Block);
+                }
                 self.http2_state = Some(Http2State::default());
                 return self.substitute_http2(data);
             }
@@ -815,6 +848,9 @@ impl SecretsHandler {
             pending_prefix.extend_from_slice(&self.http_pending);
             pending_prefix.extend_from_slice(data);
             if has_complete_http2_preface(&pending_prefix) {
+                if self.strict_upgrade.is_some() && self.http1_requests != 0 {
+                    return Err(SecretViolationAction::Block);
+                }
                 self.http_pending.clear();
                 self.http2_state = Some(Http2State::default());
                 return self.substitute_http2(&pending_prefix);
@@ -833,7 +869,7 @@ impl SecretsHandler {
                 let output = self.scan_opaque(&pending)?.into_owned();
                 return Ok(Cow::Owned(output));
             }
-            if self.http_pending.len() > MAX_HTTP_HEADER_BYTES {
+            if header_boundary.unwrap_or(self.http_pending.len()) > MAX_HTTP_HEADER_BYTES {
                 return Err(SecretViolationAction::Block);
             }
             if header_boundary.is_none() {
@@ -841,7 +877,7 @@ impl SecretsHandler {
                     || !looks_like_http_request_prefix(&self.http_pending)
                 {
                     let pending = std::mem::take(&mut self.http_pending);
-                    let output = self.substitute_headers(&pending)?.into_owned();
+                    let output = self.scan_opaque(&pending)?.into_owned();
                     return Ok(Cow::Owned(output));
                 }
                 return Ok(Cow::Owned(Vec::new()));
@@ -856,10 +892,10 @@ impl SecretsHandler {
             return self.scan_opaque(data);
         }
 
-        if find_header_boundary(data).is_none()
-            && looks_like_http_request_prefix(data)
-            && !first_line_is_not_http_request(data)
-        {
+        if find_header_boundary(data).is_none() {
+            if !looks_like_http_request_prefix(data) || first_line_is_not_http_request(data) {
+                return self.scan_opaque(data);
+            }
             if data.len() > MAX_HTTP_HEADER_BYTES {
                 return Err(SecretViolationAction::Block);
             }
@@ -878,10 +914,12 @@ impl SecretsHandler {
     }
 
     fn scan_opaque<'a>(&mut self, data: &'a [u8]) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
-        // Fail closed when invalid bytes still resemble an HTTP request that
-        // requires authority validation. Conclusively opaque streams rely on
-        // the proxy's connection-level placeholder policy.
-        if !self.opaque && self.http_authority.is_some() && opaque_prefix_might_be_http(data) {
+        // Hostname-only strict flows enter opaque mode only after the upstream
+        // WebSocket handshake. Other flows retain their connection-level policy.
+        if !self.opaque
+            && (self.strict_upgrade.is_some()
+                || (self.http_authority.is_some() && opaque_prefix_might_be_http(data)))
+        {
             return Err(SecretViolationAction::Block);
         }
         self.opaque = true;
@@ -962,10 +1000,43 @@ impl SecretsHandler {
         // Split raw bytes at the header boundary BEFORE converting to owned strings.
         // This avoids position shifts from from_utf8_lossy replacement chars.
         let boundary = find_header_boundary(data);
+        if self.strict_upgrade.is_some() {
+            if self.http_authority.is_none() {
+                return Err(SecretViolationAction::Block);
+            }
+            let end = boundary
+                .filter(|&end| end <= MAX_HTTP_HEADER_BYTES)
+                .ok_or(SecretViolationAction::Block)?;
+            let headers = &data[..end];
+            let mut slots = http_header_slots(headers);
+            // Enforce HTTP syntax as well as authority. Both parsers must agree
+            // where headers end before any data can go upstream.
+            if !has_crlf_lines(headers)
+                || httparse::Request::new(&mut slots).parse(headers)
+                    != Ok(httparse::Status::Complete(end))
+            {
+                return Err(SecretViolationAction::Block);
+            }
+        }
         let (header_bytes, after_headers) = match boundary {
             Some(pos) => (&data[..pos], &data[pos..]),
             None => (data, &[] as &[u8]),
         };
+
+        if boundary.is_some() {
+            if skip_leading_empty_http_lines(header_bytes).is_empty() {
+                if self.strict_upgrade.is_some() {
+                    return Err(SecretViolationAction::Block);
+                }
+            } else if !looks_like_http_request_prefix(header_bytes)
+                || first_line_is_not_http_request(header_bytes)
+            {
+                if self.http_authority.is_some() {
+                    return Err(SecretViolationAction::Block);
+                }
+                return self.scan_opaque(data);
+            }
+        }
 
         // A single chunk may carry headers + body + the start of the next
         // pipelined request. Compute how many post-boundary bytes belong to
@@ -976,10 +1047,14 @@ impl SecretsHandler {
         let (body_bytes, spillover) = if boundary.is_some() {
             let header_text = String::from_utf8_lossy(header_bytes);
             let request_summary = http1_request_summary(header_text.as_ref());
-            if let Some(validator) = self.http_authority.as_ref()
-                && let Some(metadata) = parse_http_request_metadata(header_bytes)?
-            {
-                validate_http1_authority(&metadata, validator)?;
+            if let Some(validator) = self.http_authority.as_ref() {
+                match parse_http_request_metadata(header_bytes)? {
+                    Some(metadata) => validate_http1_authority(&metadata, validator)?,
+                    None if self.strict_upgrade.is_some() => {
+                        return Err(SecretViolationAction::Block);
+                    }
+                    None => {}
+                }
             }
 
             let transfer_encoding = parse_transfer_encoding(header_text.as_ref())?;
@@ -989,6 +1064,9 @@ impl SecretsHandler {
             }
 
             if transfer_encoding == Some(TransferEncoding::Chunked) {
+                if let Some(tracker) = &mut self.strict_upgrade {
+                    tracker.record_request(&header_text);
+                }
                 return self.substitute_chunked_ready(
                     data,
                     header_bytes,
@@ -1016,6 +1094,9 @@ impl SecretsHandler {
                 return Ok(Cow::Owned(Vec::new()));
             }
 
+            if let Some(tracker) = &mut self.strict_upgrade {
+                tracker.record_request(&header_text);
+            }
             body_substitution_allowed = framing.body_substitution_allowed;
             self.http_state = framing.state;
             self.http1_request_summary = if matches!(self.http_state, HttpState::InBody { .. }) {
@@ -1419,6 +1500,7 @@ impl SecretsHandler {
     /// Returns true if this connection needs no secret substitution or violation detection.
     pub fn is_empty(&self) -> bool {
         self.http_authority.is_none()
+            && self.strict_upgrade.is_none()
             && self.http_pending.is_empty()
             && self.unsupported_body_tail.is_empty()
             && self.http1_request_summary.is_none()
@@ -2148,7 +2230,7 @@ fn is_authorization_header(line: &str) -> bool {
         .is_some_and(|bytes| bytes.eq_ignore_ascii_case(AUTHORIZATION_HEADER_NAME))
 }
 
-fn is_http2_preface_prefix(data: &[u8]) -> bool {
+pub(crate) fn is_http2_preface_prefix(data: &[u8]) -> bool {
     !data.is_empty()
         && if data.len() <= HTTP2_PREFACE.len() {
             HTTP2_PREFACE.starts_with(data)
@@ -2394,7 +2476,7 @@ fn parse_http_request_metadata(
     if version == "HTTP/2.0" {
         return Err(SecretViolationAction::Block);
     }
-    if !version.starts_with("HTTP/1.") {
+    if !is_http1_version(version) {
         return Err(SecretViolationAction::Block);
     }
 
@@ -2425,7 +2507,14 @@ fn parse_http_request_metadata(
 }
 
 fn http_request_version(request_line: &str) -> Option<&str> {
-    split_http_request_line(request_line).map(|(_, _, version)| version)
+    let (_, _, version) = split_http_request_line(request_line)?;
+    is_http1_version(version).then_some(version)
+}
+
+fn is_http1_version(version: &str) -> bool {
+    version
+        .strip_prefix("HTTP/1.")
+        .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn split_http_request_line(request_line: &str) -> Option<(&str, &str, &str)> {
@@ -2538,7 +2627,7 @@ pub(crate) fn looks_like_http_request_prefix(data: &[u8]) -> bool {
     }
 
     let data = skip_leading_empty_http_lines(data);
-    if data.is_empty() {
+    if data.is_empty() || data == b"\r" {
         return true;
     }
 
@@ -3094,6 +3183,19 @@ fn update_content_length(headers: &str, new_len: usize) -> String {
         }
     }
     result
+}
+
+/// Size httparse's scratch space by field count rather than header byte length.
+fn http_header_slots(bytes: &[u8]) -> Vec<httparse::Header<'_>> {
+    vec![httparse::EMPTY_HEADER; bytes.iter().filter(|&&byte| byte == b'\n').count()]
+}
+
+/// The framing and authority parsers both use CRLF. Decline ambiguous line endings.
+fn has_crlf_lines(bytes: &[u8]) -> bool {
+    bytes.split_inclusive(|&b| b == b'\n').all(|line| {
+        line.strip_suffix(b"\r\n")
+            .is_some_and(|line| !line.contains(&b'\r'))
+    })
 }
 
 /// Find the `\r\n\r\n` boundary between HTTP headers and body.
@@ -4607,7 +4709,7 @@ mod tests {
                 Some(false) => secret.allow_placeholder_for("placeholder.example"),
                 None => secret,
             };
-            let config = make_config(vec![secret.build()]);
+            let config = make_config(vec![secret.build().unwrap()]);
             let input = b"POST / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nContent-Length: 15\r\n\r\n{\"key\": \"$KEY\"}";
             let mut allowed = SecretsHandler::new(&config, "api.openai.com", true);
             let output =
@@ -6252,6 +6354,141 @@ mod tests {
         );
     }
 
+    const WS_REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    const WS_ACCEPT: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+
+    fn strict_intercept_handler() -> SecretsHandler {
+        SecretsHandler::new_tls_intercepted_via_connect(&SecretsConfig::default(), "example.com")
+            .with_require_http(true)
+    }
+
+    #[test]
+    fn strict_intercept_validates_each_http_request() {
+        let mut handler = strict_intercept_handler();
+        let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut output = Vec::new();
+        for byte in request {
+            output.extend_from_slice(&handler.substitute(&[*byte]).unwrap());
+        }
+        assert_eq!(output, request);
+        for invalid in [
+            b"GET / HTTP/1.1\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: other.example\r\n\r\n",
+            b"unrecognized message\r\n",
+            &[0, 1, 2],
+        ] {
+            let mut reused = strict_intercept_handler();
+            assert_eq!(reused.substitute(request).unwrap(), request.as_slice());
+            assert_eq!(
+                reused.substitute(invalid).unwrap_err(),
+                SecretViolationAction::Block
+            );
+        }
+        for (authority, allowed) in [(b"example.com".as_slice(), true), (b"other.example", false)] {
+            let message = h2_request(
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", authority),
+                    (b":path", b"/"),
+                ],
+                true,
+            );
+            assert_eq!(
+                strict_intercept_handler().substitute(&message).is_ok(),
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn strict_websocket_needs_a_matching_upstream_handshake() {
+        let frame = [0x89, 0x80, 1, 2, 3, 4]; // A masked ping with an empty payload.
+        let rejected = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+        let wrong_key = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: wrong\r\n\r\n";
+        let missing_upgrade = b"HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+        for response in [
+            b"".as_slice(),
+            &WS_ACCEPT[..WS_ACCEPT.len() - 1],
+            rejected,
+            wrong_key,
+            missing_upgrade,
+        ] {
+            let mut handler = strict_intercept_handler();
+            assert_eq!(handler.substitute(WS_REQUEST).unwrap(), WS_REQUEST);
+            handler.observe_upstream(response);
+            assert_eq!(
+                handler.substitute(&frame).unwrap_err(),
+                SecretViolationAction::Block
+            );
+        }
+        let mut handler = strict_intercept_handler();
+        assert_eq!(handler.substitute(WS_REQUEST).unwrap(), WS_REQUEST);
+        handler.observe_upstream(b"HTTP/1.1 103 Early Hints\r\n\r\n");
+        for byte in WS_ACCEPT {
+            handler.observe_upstream(&[*byte]);
+        }
+        assert_eq!(handler.substitute(&frame).unwrap(), frame.as_slice());
+    }
+
+    #[test]
+    fn strict_websocket_preserves_opaque_secret_checks() {
+        let config = make_config(vec![make_secret("$PRIVATE", "value", "other.example")]);
+        let mut handler = SecretsHandler::new_tls_intercepted_via_connect(&config, "example.com")
+            .with_require_http(true);
+        handler.substitute(WS_REQUEST).unwrap();
+        handler.observe_upstream(WS_ACCEPT);
+        assert!(handler.opaque);
+        handler.substitute(b"$PRI").unwrap();
+        assert_eq!(
+            handler.substitute(b"VATE").unwrap_err(),
+            SecretViolationAction::Block
+        );
+    }
+
+    #[test]
+    fn strict_websocket_rejected_upgrade_can_resume_http() {
+        let mut handler = strict_intercept_handler();
+        handler.substitute(WS_REQUEST).unwrap();
+        handler.observe_upstream(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+        let retry = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        assert_eq!(handler.substitute(retry).unwrap().as_ref(), retry);
+        assert!(
+            handler
+                .substitute(b"GET / HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn strict_websocket_tracks_the_response_on_a_reused_connection() {
+        let fixed = format!("Content-Length: {}\r\n\r\n", WS_ACCEPT.len());
+        for (framing, chunked) in [
+            (fixed.as_str(), false),
+            ("Transfer-Encoding: chunked\r\n\r\n", true),
+        ] {
+            let mut handler = strict_intercept_handler();
+            handler
+                .substitute(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .unwrap();
+            handler.observe_upstream(format!("HTTP/1.1 200 OK\r\n{framing}").as_bytes());
+            handler.substitute(WS_REQUEST).unwrap();
+            if chunked {
+                handler.observe_upstream(format!("{:x}\r\n", WS_ACCEPT.len()).as_bytes());
+            }
+            handler.observe_upstream(WS_ACCEPT);
+            assert!(
+                !handler.opaque,
+                "the preceding response body cannot acknowledge an upgrade"
+            );
+            if chunked {
+                handler.observe_upstream(b"\r\n0\r\n\r\n");
+            }
+            handler.observe_upstream(WS_ACCEPT);
+            assert!(handler.opaque);
+        }
+    }
+
     #[test]
     fn tls_intercepted_http2_authority_must_match_sni() {
         let ip = Ipv4Addr::new(203, 0, 113, 33);
@@ -7339,5 +7576,63 @@ mod tests {
         append_http2_frame(&mut request, 0x4, 0, 0, &[]).unwrap();
         append_http2_header_frames(&mut request, 1, true, &interspersed).unwrap();
         assert!(handler.substitute(&request).is_ok());
+    }
+
+    #[test]
+    fn non_http_ascii_first_line_never_receives_secret_substitution() {
+        let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
+        secret.passthrough_hosts = vec![HostPattern::Exact("api.openai.com".into())];
+        let config = make_config(vec![secret]);
+
+        // Single write without \r\n\r\n.
+        let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
+        let payload = b"SSH-2.0-OpenSSH_9.0\r\nAuthorization: Bearer $KEY\r\n";
+        assert_eq!(handler.substitute(payload).unwrap().as_ref(), payload);
+
+        // Split writes: banner first, then placeholder line without \r\n\r\n.
+        let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
+        assert_eq!(
+            handler
+                .substitute(b"SSH-2.0-OpenSSH_9.0\r\n")
+                .unwrap()
+                .as_ref(),
+            b"SSH-2.0-OpenSSH_9.0\r\n"
+        );
+        assert_eq!(
+            handler
+                .substitute(b"Authorization: Bearer $KEY\r\n")
+                .unwrap()
+                .as_ref(),
+            b"Authorization: Bearer $KEY\r\n"
+        );
+
+        // Non-HTTP first line even with \r\n\r\n in the stream.
+        let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
+        let with_crlf_crlf = b"SSH-2.0-OpenSSH_9.0\r\nAuthorization: Bearer $KEY\r\n\r\n";
+        assert_eq!(
+            handler.substitute(with_crlf_crlf).unwrap().as_ref(),
+            with_crlf_crlf
+        );
+    }
+
+    #[test]
+    fn non_http_three_token_first_line_is_not_buffered_as_http() {
+        let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
+        secret.passthrough_hosts = vec![HostPattern::Exact("api.openai.com".into())];
+        let config = make_config(vec![secret]);
+        let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
+
+        let payload = b"SSH-2.0-OpenSSH_9.0 foo bar\r\nAuthorization: Bearer $KEY\r\n";
+        assert_eq!(handler.substitute(payload).unwrap().as_ref(), payload);
+    }
+
+    #[test]
+    fn empty_header_block_is_blocked_when_require_http_is_enabled() {
+        let mut handler = SecretsHandler::new(&SecretsConfig::default(), "api.openai.com", true)
+            .with_require_http(true);
+        assert_eq!(
+            handler.substitute(b"\r\n\r\n").unwrap_err(),
+            SecretViolationAction::Block
+        );
     }
 }

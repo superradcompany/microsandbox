@@ -20,7 +20,7 @@ use microsandbox::Sandbox;
 use microsandbox::logs::{LogOptions, LogSource, LogStreamOptions, LogStreamStart};
 use test_utils::msb_test;
 
-const ALPINE: &str = "mirror.gcr.io/library/alpine";
+const ALPINE: &str = "ghcr.io/superradcompany/ci/alpine";
 
 async fn stop_and_remove(name: &str) {
     let handle = Sandbox::get(name).await.expect("get");

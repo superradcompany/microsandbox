@@ -58,7 +58,7 @@ fn require_test_init() -> Option<PathBuf> {
 /// distinguish our init from the image's own `/sbin/init` (busybox on alpine).
 async fn boot_with_test_init(name: &str, init_bin: &Path) -> Sandbox {
     Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(256)
         .replace()
@@ -165,11 +165,7 @@ async fn shutdown_via_signal_path_terminates_guest() {
     // shutdown timeout.
     let handle = Sandbox::get(name).await.expect("get sandbox");
     handle.stop().await.expect("stop");
-    let status = handle
-        .refresh()
-        .await
-        .expect("refresh stopped sandbox")
-        .status_snapshot();
+    let status = handle.status().await.expect("inspect stopped sandbox");
     let _ = Sandbox::remove(name).await;
 
     assert_eq!(status, SandboxStatus::Stopped);

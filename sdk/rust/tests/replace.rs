@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use microsandbox::{MicrosandboxError, Sandbox};
 use test_utils::msb_test;
 
-const IMAGE: &str = "mirror.gcr.io/library/alpine";
+const IMAGE: &str = "ghcr.io/superradcompany/ci/alpine";
 
 async fn cleanup(name: &str) {
     if let Ok(h) = Sandbox::get(name).await {
         let _ = h.kill().await;
-        let _ = h.remove().await;
+        let _ = h.destroy().await;
     }
 }
 

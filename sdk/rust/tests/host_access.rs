@@ -1,5 +1,7 @@
 //! Integration tests for the `host.microsandbox.internal` alias.
 
+#![cfg(feature = "net")]
+
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -88,7 +90,7 @@ impl Drop for HostHttp {
 /// Boot an alpine sandbox with the given policy (or the default when `None`).
 async fn spawn_sandbox(name: &str, policy: Option<NetworkPolicy>) -> Sandbox {
     let builder = Sandbox::builder(name)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(256)
         .replace();

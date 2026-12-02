@@ -1,9 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Sandbox } from "../dist/index.js";
 import { msbPath } from "../dist/internal/resolve-binary.js";
 import type { PullProgress, SecretModifySpec } from "../dist/index.js";
 
-const SANDBOX_NAME = "sdk-smoke-test";
+const SANDBOX_NAME = `sdk-smoke-${randomUUID()}`;
 
 
 async function waitForSandboxMetrics(sb: Sandbox) {
@@ -34,13 +35,12 @@ describe.skipIf(!msbPath())("end-to-end smoke", () => {
 
   beforeAll(async () => {
     sb = await Sandbox.builder(SANDBOX_NAME)
-      .image("mirror.gcr.io/library/alpine")
+      .image("ghcr.io/superradcompany/ci/alpine")
       .cpus(1)
       .memory(512)
       .label("setup_db", "one").label("setupDb", "two")
       .script("setup_db", "echo one").script("setupDb", "echo two")
       .network(n => n.secretEnvSimple("SDK_SECRET_TOKEN", "dummy-private-value", "example.com"))
-      .replace()
       .create();
   });
 
@@ -55,7 +55,8 @@ describe.skipIf(!msbPath())("end-to-end smoke", () => {
     expect(out.stdout()).toBe("$MSB_SDK_SECRET_TOKEN");
     expect(out.stdout()).not.toContain("dummy-private-value");
     const handle = await Sandbox.get(SANDBOX_NAME);
-    for (const config of [await sb.config(), handle.config()]) {
+    for (const observation of [await sb.config(), await handle.config()]) {
+      const config = observation.spec;
       expect(config.labels).toEqual({ setup_db: "one", setupDb: "two" });
       expect(config.runtime.scripts).toEqual({ setup_db: "echo one", setupDb: "echo two" });
     }
@@ -280,7 +281,7 @@ describe("Node.js SDK Pull Progress", () => {
 		// resolving→resolved→complete milestone sequence. Layer events may or
 		// may not appear depending on local cache state.
 		const session = await Sandbox.builder(NAME_ITER)
-			.image("mirror.gcr.io/library/alpine")
+			.image("ghcr.io/superradcompany/ci/alpine")
 			.cpus(1)
 			.memory(512)
 			.replace()
@@ -327,7 +328,7 @@ describe("Node.js SDK Pull Progress", () => {
 
 	it("streams events via recv() without the async iterator", async () => {
 		const session = await Sandbox.builder(NAME_RECV)
-			.image("mirror.gcr.io/library/alpine")
+			.image("ghcr.io/superradcompany/ci/alpine")
 			.cpus(1)
 			.memory(512)
 			.replace()
@@ -351,7 +352,7 @@ describe("Node.js SDK Pull Progress", () => {
 
 	it("detached createWithPullProgress yields events and creates a detached sandbox", async () => {
 		const session = await Sandbox.builder(NAME_DETACHED)
-			.image("mirror.gcr.io/library/alpine")
+			.image("ghcr.io/superradcompany/ci/alpine")
 			.cpus(1)
 			.memory(512)
 			.replace()
@@ -389,7 +390,7 @@ describe("Node.js SDK Pull Progress", () => {
 
 	it("awaitSandbox() rejects on the second call", async () => {
 		const session = await Sandbox.builder(NAME_DOUBLE)
-			.image("mirror.gcr.io/library/alpine")
+			.image("ghcr.io/superradcompany/ci/alpine")
 			.cpus(1)
 			.memory(512)
 			.replace()
@@ -414,7 +415,7 @@ describe.skipIf(!msbPath())("listWith by labels", () => {
 
   const build = (name: string) =>
     Sandbox.builder(name)
-      .image("mirror.gcr.io/library/alpine")
+      .image("ghcr.io/superradcompany/ci/alpine")
       .cpus(1)
       .memory(512)
       .replace();
@@ -445,7 +446,7 @@ describe.skipIf(!msbPath())("listWith by labels", () => {
 
     const web = handles.find((h) => h.name === webName);
     expect(web).toBeDefined();
-    await expect(web!.refresh()).resolves.toMatchObject({ name: webName });
+    await expect(web!.info()).resolves.toMatchObject({ name: webName });
   });
 
   it("AND-matches multiple labels", async () => {

@@ -82,12 +82,7 @@ fn terminal_output(mut master: File, ready: Option<mpsc::SyncSender<()>>) -> Vec
 }
 
 async fn attach_child_process() {
-    let sandbox = Sandbox::get(NAME)
-        .await
-        .expect("get sandbox")
-        .connect()
-        .await
-        .expect("connect to sandbox");
+    let sandbox = Sandbox::get(NAME).await.expect("get sandbox");
 
     let code = sandbox
         .attach("echo", ["hello"])
@@ -105,12 +100,7 @@ async fn attach_child_process() {
 }
 
 async fn attach_input_child_process() {
-    let sandbox = Sandbox::get(INPUT_NAME)
-        .await
-        .expect("get sandbox")
-        .connect()
-        .await
-        .expect("connect to sandbox");
+    let sandbox = Sandbox::get(INPUT_NAME).await.expect("get sandbox");
 
     let code = sandbox
         .attach(
@@ -126,12 +116,7 @@ async fn attach_input_child_process() {
 }
 
 async fn attach_detach_child_process() {
-    let sandbox = Sandbox::get(DETACH_NAME)
-        .await
-        .expect("get sandbox")
-        .connect()
-        .await
-        .expect("connect to sandbox");
+    let sandbox = Sandbox::get(DETACH_NAME).await.expect("get sandbox");
 
     sandbox
         .attach("sh", ["-c", "stty raw -echo; printf 'READY\\n'; sleep 60"])
@@ -153,7 +138,7 @@ async fn attached_sdk_command_exits_after_output() {
     }
 
     let sandbox = Sandbox::builder(NAME)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .create()
@@ -224,7 +209,7 @@ async fn attached_sdk_command_handles_duplex_input() {
     }
 
     let sandbox = Sandbox::builder(INPUT_NAME)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .create()
@@ -301,7 +286,7 @@ async fn attached_sdk_command_can_detach_while_guest_stdin_is_blocked() {
     }
 
     let sandbox = Sandbox::builder(DETACH_NAME)
-        .image("mirror.gcr.io/library/alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(512)
         .create()
