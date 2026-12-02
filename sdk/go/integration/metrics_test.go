@@ -15,7 +15,7 @@ import (
 // few snapshots. Each must carry a non-decreasing uptime and a
 // sandbox-attached memory limit.
 func TestMetricsStreamRecv(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	stream, err := sb.MetricsStream(ctx, 100*time.Millisecond)
@@ -44,7 +44,7 @@ func TestMetricsStreamRecv(t *testing.T) {
 // resources and a subsequent Recv on the closed stream returns an error
 // promptly rather than hanging.
 func TestMetricsStreamCloseStopsBackgroundTask(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	stream, err := sb.MetricsStream(ctx, 200*time.Millisecond)

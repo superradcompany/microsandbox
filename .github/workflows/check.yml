@@ -544,6 +544,11 @@ jobs:
           name: msb-linux-x86_64
           path: build/
 
+      # Runs pure-CLI image archive load/save checks off KVM without delaying
+      # downstream KVM jobs that consume the uploaded runtime artifact above.
+      - name: Smoke test CLI image archives
+        run: scripts/smoke/cli/image-archive.sh
+
   go-ffi-build:
     name: Build Go FFI (linux-x86_64)
     needs: [build-linux-x86_64, changes]
@@ -1250,6 +1255,14 @@ jobs:
           node scripts/prune-platform-optional-deps.mjs
           npm ci --ignore-scripts
           npm run build:ci
+          npm run typecheck
+          npm run test:unit
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+
+      - name: Run Node SDK unit tests (Bun)
+        working-directory: sdk/node-ts
+        run: bunx --bun vitest run tests/unit tests/jobs.test.ts tests/lifecycle-concurrency.test.ts
 
       - name: Test a clean install of the candidate npm tarball
         run: node sdk/node-ts/scripts/test-full-distribution.mjs
@@ -1838,6 +1851,32 @@ jobs:
   # It runs alongside the integration lanes so failures retain a direct signal
   # without delaying SDK coverage.
   # ---------------------------------------------------------------------------
+  # ---------------------------------------------------------------------------
+  # CI helper & fixture harness unit tests (pure Python, no KVM required)
+  # ---------------------------------------------------------------------------
+  ci-script-tests:
+    name: CI Script Unit Tests
+    needs: changes
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run CI helper and snapshot runner unit tests
+        run: |
+          python3 -m unittest discover -s scripts/ci -p test_bump_version.py
+          python3 -m unittest discover -s scripts/ci -p test_runner_storage.py
+          python3 -m unittest discover -s scripts/smoke/cli -p test_snapshot_branch.py
+          python3 -m unittest discover -s scripts/smoke/cli -p test_restore_resource_intent.py
+          python3 -m unittest discover -s scripts/smoke/cli -p test_snapshot_compatibility.py
+          python3 -m unittest discover -s scripts/smoke/cli -p test_checkpoint_integration.py
+          python3 -m unittest discover -s scripts/smoke/cli -p test_catalog_history.py
+          python3 -m unittest discover -s scripts/smoke/cli -p test_lifecycle_evidence.py
+          python3 -m unittest discover -s scripts/smoke/cli -p test_saved_config_integration.py
+          python3 -m unittest discover -s scripts/smoke/cli -p test_saved_evidence_cleanup.py
+          python3 -m unittest discover -s scripts/smoke/cli -p test_managed_job_integration.py
+
   cli-smoke-test:
     name: CLI Smoke Tests
     needs: [build-linux-x86_64, changes]
@@ -1869,28 +1908,20 @@ jobs:
           name: msb-linux-x86_64
           path: build/
 
-      - name: Run CLI smoke tests
+      - name: Run CLI KVM smoke tests
         run: |
           chmod +x build/msb
           ln -sf libkrunfw.so.${{ env.LIBKRUNFW_VERSION }} build/libkrunfw.so.${{ env.LIBKRUNFW_ABI }}
           ln -sf libkrunfw.so.${{ env.LIBKRUNFW_ABI }} build/libkrunfw.so
-          scripts/smoke/cli/image-archive.sh
-          scripts/smoke/cli/split-irqchip-bind-net.sh
-          python3 scripts/smoke/cli/hpack-secret-guard.py
-
-      - name: CI helper and snapshot runner unit tests
-        run: |
-          python3 -m unittest discover -s scripts/ci -p test_bump_version.py
-          python3 -m unittest discover -s scripts/ci -p test_runner_storage.py
-          python3 -m unittest discover -s scripts/smoke/cli -p test_snapshot_branch.py
-          python3 -m unittest discover -s scripts/smoke/cli -p test_restore_resource_intent.py
-          python3 -m unittest discover -s scripts/smoke/cli -p test_snapshot_compatibility.py
-          python3 -m unittest discover -s scripts/smoke/cli -p test_checkpoint_integration.py
-          python3 -m unittest discover -s scripts/smoke/cli -p test_catalog_history.py
-          python3 -m unittest discover -s scripts/smoke/cli -p test_lifecycle_evidence.py
-          python3 -m unittest discover -s scripts/smoke/cli -p test_saved_config_integration.py
-          python3 -m unittest discover -s scripts/smoke/cli -p test_saved_evidence_cleanup.py
-          python3 -m unittest discover -s scripts/smoke/cli -p test_managed_job_integration.py
+          # Each script creates its own isolated temp MSB_HOME, so they can run in parallel.
+          scripts/smoke/cli/split-irqchip-bind-net.sh &
+          pid_net=$!
+          python3 scripts/smoke/cli/hpack-secret-guard.py &
+          pid_hpack=$!
+          status=0
+          wait "$pid_net" || status=$?
+          wait "$pid_hpack" || status=$?
+          exit "$status"
 
       - name: Snapshot and branch live smoke
         # The short operation deadline excludes image setup and bounded cleanup.
@@ -1901,17 +1932,21 @@ jobs:
           MSB_AGENTD_PATH: ${{ github.workspace }}/build/agentd
           LD_LIBRARY_PATH: ${{ github.workspace }}/build
         run: |
-          status=0
           # Short isolated homes avoid Unix socket limits and cross-layout reuse.
-          # Run both even if one fails so the artifact reports retain both outcomes.
-          # Allow aggregate I/O contention across the many operations on shared runners;
-          # each operation still has its independent 30-second deadline.
-          for layout in managed flat; do
-            python3 scripts/smoke/cli/snapshot-branch.py \
-              --binary "${{ github.workspace }}/build/msb" \
-              --output "/tmp/msb-smoke-${{ github.run_id }}-${{ github.run_attempt }}-$layout" \
-              --layout "$layout" --suite-timeout 240 || status=$?
-          done
+          # Run both layouts in parallel and collect both outcomes so reports retain both.
+          python3 scripts/smoke/cli/snapshot-branch.py \
+            --binary "${{ github.workspace }}/build/msb" \
+            --output "/tmp/msb-smoke-${{ github.run_id }}-${{ github.run_attempt }}-managed" \
+            --layout managed --suite-timeout 240 &
+          pid_managed=$!
+          python3 scripts/smoke/cli/snapshot-branch.py \
+            --binary "${{ github.workspace }}/build/msb" \
+            --output "/tmp/msb-smoke-${{ github.run_id }}-${{ github.run_attempt }}-flat" \
+            --layout flat --suite-timeout 240 &
+          pid_flat=$!
+          status=0
+          wait "$pid_managed" || status=$?
+          wait "$pid_flat" || status=$?
           exit "$status"
 
       - name: Collect snapshot smoke reports and logs
@@ -2343,16 +2378,17 @@ jobs:
           ln -sf libkrunfw.so.${{ env.LIBKRUNFW_VERSION }} libkrunfw.so.${{ env.LIBKRUNFW_ABI }}
           ln -sf libkrunfw.so.${{ env.LIBKRUNFW_ABI }} libkrunfw.so
 
-      - name: Run SDK tests (Node)
+      - name: Run SDK live tests (Node)
         if: matrix.runtime == 'node'
         working-directory: sdk/node-ts
         # Linux unix-socket paths are 108 bytes — anchor MSB_HOME under
         # /tmp with a cleanup-friendly prefix so sandboxes/<long-name>/runtime/agent.sock fits.
+        # Unit tests already ran on ubuntu-latest in node-sdk-build.
         run: |
           MSB_HOME=$(mktemp -d -p /tmp msb-node-XXXXXX)
           trap "rm -rf '$MSB_HOME'" EXIT
           export MSB_HOME
-          npm test
+          npm run test:live
 
       # setup-bun downloads a zipped release. The host provisioner installs
       # unzip so pull-request jobs never need sudo access.
@@ -2367,16 +2403,17 @@ jobs:
       - if: matrix.runtime == 'bun'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
 
-      - name: Run SDK tests (Bun)
+      - name: Run SDK live tests (Bun)
         if: matrix.runtime == 'bun'
         working-directory: sdk/node-ts
         # Linux unix-socket paths are 108 bytes — anchor MSB_HOME under
         # /tmp with a cleanup-friendly prefix so sandboxes/<long-name>/runtime/agent.sock fits.
+        # Unit tests already ran on ubuntu-latest in node-sdk-build.
         run: |
           MSB_HOME=$(mktemp -d -p /tmp msb-node-XXXXXX)
           trap "rm -rf '$MSB_HOME'" EXIT
           export MSB_HOME
-          bunx --bun vitest run
+          bunx --bun vitest run tests/smoke.test.ts tests/revamp-live.test.ts
 
       - name: Disk usage
         if: always()
@@ -2528,23 +2565,12 @@ jobs:
   # Mirrors the node-sdk-test pattern.
   # ---------------------------------------------------------------------------
   go-sdk-test:
-    name: Go SDK Tests (shard ${{ matrix.label }})
+    name: Go SDK Tests
     needs: [build-linux-x86_64, go-ffi-build, changes]
     if: needs.changes.outputs.core == 'true' || needs.changes.outputs.sdk_go == 'true'
     runs-on: ${{ vars.CI_LINUX_KVM_RUNNER || 'self-hosted-ubuntu-2404-x64' }}
     # Bound a wedged run so it can't squat a shared runner for the 6h default.
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        include:
-          - shard: 0
-            total: 2
-            label: 1/2
-          - shard: 1
-            total: 2
-            label: 2/2
     steps:
       - name: Ensure /dev/kvm access (hosted Linux)
         if: runner.environment == 'github-hosted'
@@ -2566,9 +2592,15 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: stable
-          # No cache-dependency-path: sdk/go has zero external deps,
-          # nothing to cache.
+          # No cache-dependency-path: sdk/go has zero external deps.
           cache: false
+
+      - name: Cache Go build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-linux-x86_64-${{ hashFiles('sdk/go/**') }}
+          restore-keys: go-build-linux-x86_64-
 
       # -- Download pre-built artifacts (msb + libkrunfw + cdylib all in build/) --
       - name: Download build artifacts
@@ -2599,7 +2631,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          MSB_HOME=$(mktemp -d -p /tmp msb-go-${{ matrix.shard }}-XXXXXX)
+          MSB_HOME=$(mktemp -d -p /tmp msb-go-XXXXXX)
           trap "rm -rf '$MSB_HOME'" EXIT
           export MSB_HOME
 
@@ -2614,27 +2646,9 @@ jobs:
           export PATH="$MSB_HOME/bin:$PATH"
           export LD_LIBRARY_PATH="${{ github.workspace }}/build:$MSB_HOME/lib"
 
-          if ! test_listing=$(go test -tags "integration microsandbox_ffi_path" -list '^Test' ./integration 2>&1); then
-            printf '%s\n' "$test_listing" >&2
-            exit 1
-          fi
-          mapfile -t all_tests < <(printf '%s\n' "$test_listing" | sed -n '/^Test/p')
-          selected_tests=()
-          for index in "${!all_tests[@]}"; do
-            if (( index % ${{ matrix.total }} == ${{ matrix.shard }} )); then
-              selected_tests+=("${all_tests[$index]}")
-            fi
-          done
-          if (( ${#selected_tests[@]} == 0 )); then
-            echo "no Go integration tests selected for shard ${{ matrix.label }}" >&2
-            exit 1
-          fi
-
-          test_pattern=$(IFS='|'; echo "${selected_tests[*]}")
-          echo "running ${#selected_tests[@]} Go integration tests in shard ${{ matrix.label }}"
           status=0
           go test -v -tags "integration microsandbox_ffi_path" -count=1 -timeout 45m \
-            -run "^(${test_pattern})$" ./integration || status=$?
+            ./integration || status=$?
 
           if [ "$status" -ne 0 ]; then
             echo "::group::Go sandbox runtime logs without core.ready"
@@ -2712,6 +2726,7 @@ jobs:
       - ruby-platform-smoke-clean
       - go-quality
       - previous-release-upgrade-smoke
+      - ci-script-tests
       - cli-smoke-test
       - integration-test
       - node-sdk-test

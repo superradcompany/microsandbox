@@ -164,6 +164,7 @@ def execute(args):
         test_failure = error
         raise
     finally:
+        cleanup_failed = False
         try:
             with (output / "cleanup.log").open("w") as log:
                 try:
@@ -172,11 +173,14 @@ def execute(args):
                     traceback.print_exc(file=log)
                     raise
         except Exception as error:
+            cleanup_failed = True
             if test_failure is None:
                 raise
             detail = f"Cleanup also failed: {error}; see {output / 'cleanup.log'}"
             test_failure.add_note(detail)
             print(detail, file=sys.stderr)
+        if test_failure is None and not cleanup_failed:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

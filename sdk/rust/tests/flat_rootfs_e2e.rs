@@ -23,7 +23,7 @@ async fn cleanup(name: &str) {
 
 async fn create_flat(name: &str) -> Sandbox {
     Sandbox::builder(name)
-        .image("alpine:3.20")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .root_disk_with(|disk| disk.flat().size(512u32).clone_strategy(FlatClone::Copy))
         .cpus(1)
         .memory(512)

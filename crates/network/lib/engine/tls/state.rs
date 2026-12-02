@@ -345,17 +345,22 @@ fn build_upstream_connector(
         };
         #[cfg(not(windows))]
         let verified = {
+            static NATIVE_ROOT_CERTS: std::sync::OnceLock<Vec<CertificateDer<'static>>> =
+                std::sync::OnceLock::new();
+            let native_certs = NATIVE_ROOT_CERTS.get_or_init(|| {
+                let certs = rustls_native_certs::load_native_certs();
+                if !certs.errors.is_empty() {
+                    tracing::warn!(
+                        count = certs.errors.len(),
+                        "errors loading native certificates"
+                    );
+                }
+                certs.certs
+            });
             let mut root_store = rustls::RootCertStore::empty();
-            let certs = rustls_native_certs::load_native_certs();
-            if !certs.errors.is_empty() {
-                tracing::warn!(
-                    count = certs.errors.len(),
-                    "errors loading native certificates"
-                );
-            }
             let mut added = 0usize;
-            for cert in certs.certs {
-                if root_store.add(cert).is_ok() {
+            for cert in native_certs {
+                if root_store.add(cert.clone()).is_ok() {
                     added += 1;
                 }
             }

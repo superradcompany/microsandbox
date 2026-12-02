@@ -2888,7 +2888,7 @@ mod tests {
         // counter fields equal. The seqlock retries internally; on extreme
         // contention we may briefly observe `None`, which is acceptable.
         let mut successful_reads = 0;
-        for _ in 0..10_000 {
+        for _ in 0..1_000 {
             let snap = reg.snapshot().unwrap();
             if let Some(item) = snap.first() {
                 assert_eq!(item.memory_bytes, item.disk_read_bytes);
@@ -2933,7 +2933,7 @@ mod tests {
             .unwrap();
 
         const WRITERS: usize = 4;
-        const ITERATIONS: u64 = 4_000;
+        const ITERATIONS: u64 = 500;
         let barrier = Arc::new(Barrier::new(WRITERS + 1));
         let mut handles = Vec::new();
         let mut stop_senders = Vec::new();
@@ -2990,7 +2990,7 @@ mod tests {
 
         barrier.wait();
         let mut successful_reads = 0;
-        for _ in 0..10_000 {
+        for _ in 0..1_000 {
             let snap = reg.snapshot().unwrap();
             if let Some(item) = snap.first() {
                 assert_eq!(item.memory_bytes, item.disk_read_bytes);

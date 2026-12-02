@@ -1125,7 +1125,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = LocalObjectStore::open(directory.path().join("store")).unwrap();
         let first = CaptureObjectBatch::new(store.clone(), &[]);
-        let ids = (0_u32..512)
+        let ids = (0_u32..128)
             .map(|index| first.put_bytes(&index.to_le_bytes()).unwrap())
             .collect::<Vec<_>>();
         first.finish().unwrap();

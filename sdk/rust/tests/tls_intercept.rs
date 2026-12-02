@@ -14,6 +14,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use test_utils::msb_test;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -33,9 +34,13 @@ const IPV6_GATEWAY: &str = "fd42:6d73:62:ffff::1";
 //--------------------------------------------------------------------------------------------------
 
 /// Minimal HTTPS server bound to `127.0.0.1` and `::1` on the same port.
+///
+/// Accepts multiple connections across a shared sandbox session and forwards
+/// each connection outcome to `requests`.
 struct HostHttps {
     port: u16,
-    handle: Option<JoinHandle<io::Result<ReceivedRequest>>>,
+    requests: mpsc::UnboundedReceiver<io::Result<ReceivedRequest>>,
+    handle: Option<JoinHandle<()>>,
 }
 
 /// Local DNS fixture supplies real cache evidence for the policy matrix.
@@ -150,18 +155,32 @@ impl HostHttps {
         let port = v4_listener.local_addr()?.port();
         let v6_listener = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await?;
 
+        let (tx, requests) = mpsc::unbounded_channel();
         let handle = tokio::spawn(async move {
             let acceptor = TlsAcceptor::from(config.await);
-            let (stream, _) = tokio::select! {
-                accept = v4_listener.accept() => accept?,
-                accept = v6_listener.accept() => accept?,
-            };
-            let tls = acceptor.accept(stream).await?;
-            handle_https_request(tls).await
+            loop {
+                let accepted = tokio::select! {
+                    accept = v4_listener.accept() => accept,
+                    accept = v6_listener.accept() => accept,
+                };
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let result = match acceptor.accept(stream).await {
+                        Ok(tls) => handle_https_request(tls).await,
+                        Err(error) => Err(error),
+                    };
+                    let _ = tx.send(result);
+                });
+            }
         });
 
         Ok(Self {
             port,
+            requests,
             handle: Some(handle),
         })
     }
@@ -171,19 +190,38 @@ impl HostHttps {
     }
 
     async fn received_request(&mut self) -> io::Result<ReceivedRequest> {
-        // Keep ownership while awaiting so cancellation still lets Drop abort.
-        let result = self
-            .handle
-            .as_mut()
-            .expect("https fixture already consumed")
+        self.requests
+            .recv()
             .await
-            .map_err(io::Error::other)?;
-        self.handle.take();
-        result
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "https fixture closed"))?
     }
 
     async fn received_body(&mut self) -> io::Result<Vec<u8>> {
         self.received_request().await.map(|request| request.body)
+    }
+
+    /// Assert that no valid HTTP request reached the upstream fixture.
+    ///
+    /// Call after guest teardown (or after a rejected probe completes) so
+    /// negative checks do not block for seconds waiting on a connection that
+    /// will never arrive.
+    async fn assert_no_valid_request(&mut self, context: &str) {
+        while let Ok(item) = self.requests.try_recv() {
+            if let Ok(request) = item {
+                assert!(
+                    request.headers.is_empty(),
+                    "{context}: denied request reached upstream"
+                );
+            }
+        }
+        if let Ok(Some(Ok(request))) =
+            tokio::time::timeout(Duration::from_millis(100), self.requests.recv()).await
+        {
+            assert!(
+                request.headers.is_empty(),
+                "{context}: denied request reached upstream"
+            );
+        }
     }
 }
 
@@ -544,13 +582,8 @@ echo "status=$status"
         out.stderr().unwrap_or_default()
     );
 
-    let received = tokio::time::timeout(Duration::from_secs(5), server.received_body()).await;
-    assert!(
-        received.is_err() || received.expect("timeout checked").is_err(),
-        "upstream fixture should not receive a valid HTTP request"
-    );
-
     teardown(sb, name).await;
+    server.assert_no_valid_request("host/SNI mismatch").await;
 }
 
 #[msb_test]
@@ -831,24 +864,21 @@ echo "status=$status"
         out.stderr().unwrap_or_default()
     );
 
-    let received = tokio::time::timeout(Duration::from_secs(5), server.received_body()).await;
-    assert!(
-        received.is_err() || received.expect("timeout checked").is_err(),
-        "upstream fixture should not receive a valid HTTP request"
-    );
-
     teardown(sb, name).await;
+    server
+        .assert_no_valid_request("secret without DNS pin")
+        .await;
 }
 
 // A real guest client must receive the complete JSON before the TLS proxy closes.
 #[msb_test]
 async fn tls_secret_denial_delivers_json_to_guest() {
-    for version in ["1.0", "1.1"] {
-        let mut server = HostHttps::start().await.expect("https fixture");
-        let port = server.port();
-        let name = "tls-secret-deny-json";
-        let sb = spawn_secret_curl_sandbox(name, port, "api.allowed.test", true).await;
+    let mut server = HostHttps::start().await.expect("https fixture");
+    let port = server.port();
+    let name = "tls-secret-deny-json";
+    let sb = spawn_secret_curl_sandbox(name, port, "api.allowed.test", true).await;
 
+    for version in ["1.0", "1.1"] {
         let out = sb
             .shell(format!(
                 r#"curl -k --http{version} -m 10 -sS -o /tmp/denial -w '%{{http_code}}\n' \
@@ -858,13 +888,12 @@ async fn tls_secret_denial_delivers_json_to_guest() {
             .await
             .expect("curl denied secret");
 
-        teardown(sb, name).await;
         let stdout = out.stdout().expect("utf8 stdout");
         let (code, body) = stdout.split_once('\n').expect("HTTP status and body");
         assert_eq!(
             code,
             "403",
-            "stdout: {stdout}, stderr: {}",
+            "http/{version} stdout: {stdout}, stderr: {}",
             out.stderr().unwrap_or_default()
         );
         let error: serde_json::Value = serde_json::from_str(body).expect("complete JSON body");
@@ -881,6 +910,8 @@ async fn tls_secret_denial_delivers_json_to_guest() {
             .expect("upstream connection closes");
         assert!(received.is_err(), "rejected request reached upstream");
     }
+
+    teardown(sb, name).await;
 }
 
 fn probe_interface(ipv6: bool) -> InterfaceOverrides {
@@ -903,124 +934,170 @@ async fn tls_intercept_ip_destination_without_sni_ipv6() {
 }
 
 async fn run_tls_intercept_ip_destination_without_sni(ipv6: bool) {
-    for (trust_ca, matching_ip, send_secret) in [
-        (true, true, false),
-        (false, true, false),
-        (true, false, false),
-        (true, true, true),
-    ] {
-        let ca_key = rcgen::KeyPair::generate().unwrap();
-        let mut ca_params = CertificateParams::default();
-        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
-        let ca = ca_params.clone().self_signed(&ca_key).unwrap();
-        let ca_file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(ca_file.path(), ca.pem()).unwrap();
-        let (config_tx, config_rx) = tokio::sync::oneshot::channel();
-        let mut server = HostHttps::start_with_config(async { config_rx.await.unwrap() })
-            .await
-            .expect("https fixture");
-        let port = server.port();
-        let name = if ipv6 {
-            "tls-intercept-ip-destination-v6"
-        } else {
-            "tls-intercept-ip-destination"
-        };
-        let sb = Sandbox::builder(name)
-            .image(CURL_IMAGE)
-            .cpus(1)
-            .memory(256)
-            .user("0")
-            .replace()
-            .secret(|s| {
-                s.env("API_KEY")
-                    .value("real-secret")
-                    .allow("api.allowed.test")
-            })
-            .network(|n| {
-                n.interface(probe_interface(ipv6))
-                    .policy(NetworkPolicy::allow_all())
-                    .tls(|t| {
-                        let t = t.intercepted_ports(vec![port]).verify_upstream(true);
-                        if trust_ca {
-                            t.upstream_ca_cert(ca_file.path())
-                        } else {
-                            t
-                        }
-                    })
-            })
-            .create()
-            .await
-            .expect("create sandbox");
-        let ip = if ipv6 { IPV6_GATEWAY } else { "172.30.255.1" };
-        let authority = if ipv6 {
-            format!("[{ip}]")
-        } else {
-            ip.to_string()
-        };
-        let identity = if matching_ip {
-            ip.to_string()
-        } else {
-            if ipv6 { "2001:db8::1" } else { "192.0.2.1" }.to_string()
-        };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    let ca = ca_params.clone().self_signed(&ca_key).unwrap();
+    let ca_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(ca_file.path(), ca.pem()).unwrap();
+
+    let ip = if ipv6 { IPV6_GATEWAY } else { "172.30.255.1" };
+    let authority = if ipv6 {
+        format!("[{ip}]")
+    } else {
+        ip.to_string()
+    };
+    let family = if ipv6 { 6 } else { 4 };
+    let mismatch_identity = if ipv6 { "2001:db8::1" } else { "192.0.2.1" };
+
+    let make_server_config = |identity: &str| {
         let key = rcgen::KeyPair::generate().unwrap();
         let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
-        let cert = CertificateParams::new(vec![identity])
+        let cert = CertificateParams::new(vec![identity.to_string()])
             .unwrap()
             .signed_by(&key, &issuer)
             .unwrap();
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.der().clone(), ca.der().clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-            )
-            .unwrap();
-        config_tx.send(Arc::new(config)).unwrap();
-        let header = if send_secret {
-            "-H \"Authorization: Bearer $API_KEY\""
-        } else {
-            ""
-        };
-        let out = sb
-            .shell(format!(
-                r#"curl --noproxy '*' -{family} -k --http1.1 -m 15 -sS -o /tmp/response -w '%{{http_code}}\n' --data 'probe' {header} https://{authority}:{port}/
-"#,
-                family = if ipv6 { 6 } else { 4 },
-            ))
-            .await
-            .expect("curl IP destination");
-        teardown(sb, name).await;
-        let status = out.stdout().unwrap_or_default();
-        if !trust_ca || !matching_ip {
-            assert!(
-                !out.status().success,
-                "untrusted or mismatched upstream must be rejected"
-            );
-            assert_eq!(status.trim(), "000");
-        } else {
-            assert!(out.status().success, "{}", out.stderr().unwrap_or_default());
-            assert_eq!(status.trim(), if send_secret { "403" } else { "200" });
-        }
-        let received =
-            tokio::time::timeout(Duration::from_secs(2), server.received_request()).await;
-        if trust_ca && matching_ip && !send_secret {
-            let received = received
-                .expect("upstream request")
-                .expect("valid HTTP request");
-            assert_eq!(received.peer.is_ipv6(), ipv6, "upstream address family");
-            assert_eq!(received.body, b"probe");
-        } else if let Ok(Ok(request)) = received {
-            assert!(
-                request.headers.is_empty(),
-                "denied request reached upstream"
-            );
-        }
-    }
+        Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone(), ca.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+                )
+                .unwrap(),
+        )
+    };
+
+    let matching_config = make_server_config(ip);
+    let mismatch_config = make_server_config(mismatch_identity);
+    let mut matching_server = HostHttps::start_with_config(async move { matching_config })
+        .await
+        .expect("matching https fixture");
+    let mut mismatch_server = HostHttps::start_with_config(async move { mismatch_config })
+        .await
+        .expect("mismatch https fixture");
+    let matching_port = matching_server.port();
+    let mismatch_port = mismatch_server.port();
+
+    let name = if ipv6 {
+        "tls-intercept-ip-destination-v6"
+    } else {
+        "tls-intercept-ip-destination"
+    };
+
+    // Share one VM for all three trust_ca=true cases (allow, secret deny, SAN mismatch).
+    let sb = Sandbox::builder(name)
+        .image(CURL_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .user("0")
+        .replace()
+        .secret(|s| {
+            s.env("API_KEY")
+                .value("real-secret")
+                .allow("api.allowed.test")
+        })
+        .network(|n| {
+            n.interface(probe_interface(ipv6))
+                .policy(NetworkPolicy::allow_all())
+                .tls(|t| {
+                    t.intercepted_ports(vec![matching_port, mismatch_port])
+                        .verify_upstream(true)
+                        .upstream_ca_cert(ca_file.path())
+                })
+        })
+        .create()
+        .await
+        .expect("create trusted CA sandbox");
+
+    // 1. Trusted CA + matching IP + no secret -> 200 and reaches upstream.
+    let out = sb
+        .shell(format!(
+            r#"curl --noproxy '*' -{family} -k --http1.1 -m 15 -sS -o /tmp/response -w '%{{http_code}}\n' --data 'probe' https://{authority}:{matching_port}/"#
+        ))
+        .await
+        .expect("curl IP destination");
+    assert!(out.status().success, "{}", out.stderr().unwrap_or_default());
+    assert_eq!(out.stdout().unwrap_or_default().trim(), "200");
+    let received = tokio::time::timeout(Duration::from_secs(5), matching_server.received_request())
+        .await
+        .expect("upstream request")
+        .expect("valid HTTP request");
+    assert_eq!(received.peer.is_ipv6(), ipv6, "upstream address family");
+    assert_eq!(received.body, b"probe");
+
+    // 2. Trusted CA + matching IP + secret -> 403 and does not reach upstream.
+    let out = sb
+        .shell(format!(
+            r#"curl --noproxy '*' -{family} -k --http1.1 -m 15 -sS -o /tmp/response -w '%{{http_code}}\n' --data 'probe' -H "Authorization: Bearer $API_KEY" https://{authority}:{matching_port}/"#
+        ))
+        .await
+        .expect("curl IP destination with secret");
+    assert!(out.status().success, "{}", out.stderr().unwrap_or_default());
+    assert_eq!(out.stdout().unwrap_or_default().trim(), "403");
+
+    // 3. Trusted CA + mismatched IP SAN -> rejected with 000.
+    let out = sb
+        .shell(format!(
+            r#"curl --noproxy '*' -{family} -k --http1.1 -m 15 -sS -o /tmp/response -w '%{{http_code}}\n' --data 'probe' https://{authority}:{mismatch_port}/"#
+        ))
+        .await
+        .expect("curl mismatched IP destination");
+    assert!(
+        !out.status().success,
+        "mismatched upstream must be rejected"
+    );
+    assert_eq!(out.stdout().unwrap_or_default().trim(), "000");
+
+    teardown(sb, name).await;
+    matching_server
+        .assert_no_valid_request("secret denied on IP destination")
+        .await;
+    mismatch_server
+        .assert_no_valid_request("mismatched IP SAN")
+        .await;
+
+    // 4. Untrusted CA + matching IP -> rejected with 000.
+    let sb = Sandbox::builder(name)
+        .image(CURL_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .user("0")
+        .replace()
+        .secret(|s| {
+            s.env("API_KEY")
+                .value("real-secret")
+                .allow("api.allowed.test")
+        })
+        .network(|n| {
+            n.interface(probe_interface(ipv6))
+                .policy(NetworkPolicy::allow_all())
+                .tls(|t| {
+                    t.intercepted_ports(vec![matching_port])
+                        .verify_upstream(true)
+                })
+        })
+        .create()
+        .await
+        .expect("create untrusted CA sandbox");
+    let out = sb
+        .shell(format!(
+            r#"curl --noproxy '*' -{family} -k --http1.1 -m 15 -sS -o /tmp/response -w '%{{http_code}}\n' --data 'probe' https://{authority}:{matching_port}/"#
+        ))
+        .await
+        .expect("curl untrusted IP destination");
+    teardown(sb, name).await;
+    assert!(!out.status().success, "untrusted upstream must be rejected");
+    assert_eq!(out.stdout().unwrap_or_default().trim(), "000");
+    matching_server
+        .assert_no_valid_request("untrusted CA on IP destination")
+        .await;
 }
 
-// Each policy has eight independent VM boots per address family. Give each
-// group its own nextest deadline and a distinct sandbox name for parallel runs.
+// Each policy runs its eight (version, sni, fragmented) probes in one VM per
+// address family. Give each group its own nextest test and distinct sandbox name.
 
 #[msb_test]
 async fn tls_versions_fragmentation_and_policy_matrix_ipv4_intercept() {
@@ -1067,57 +1144,58 @@ async fn run_tls_versions_fragmentation_and_policy_matrix(ipv6: bool, mode: &str
     let mut dns = HostDns::start().await;
     let family = if ipv6 { "v6" } else { "v4" };
     let name = format!("tls-matrix-{family}-{mode}");
+    let (config, certificate) = test_server_config_and_certificate();
+    let mut server = HostHttps::start_with_config(async move { config })
+        .await
+        .unwrap();
+    let port = server.port();
+    let domain_policy = matches!(mode, "domain-allow" | "strict-bypass");
+    let bypass = matches!(mode, "bypass" | "strict-bypass");
+    let blocked = mode == "strict-bypass";
+    let policy = if domain_policy {
+        NetworkPolicy::none().allow_domain("probe.example").unwrap()
+    } else {
+        NetworkPolicy::allow_all()
+    };
+    let sb = Sandbox::builder(&name)
+        .image("ghcr.io/superradcompany/ci/python:3.12-alpine")
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .network(|n| {
+            n.dns(|d| d.nameservers([dns.address]).rebind_protection(false))
+                .policy(policy)
+                .strict(true)
+                .interface(probe_interface(ipv6))
+                .tls(|t| {
+                    let t = t.intercepted_ports(vec![port]).verify_upstream(false);
+                    if bypass {
+                        t.bypass("probe.example").bypass(if ipv6 {
+                            IPV6_GATEWAY
+                        } else {
+                            "172.30.255.1"
+                        })
+                    } else {
+                        t
+                    }
+                })
+        })
+        .create()
+        .await
+        .expect("create matrix sandbox");
+    sb.fs()
+        .write("/tmp/tls_probe.py", include_str!("fixtures/tls_probe.py"))
+        .await
+        .unwrap();
+    sb.fs()
+        .write("/tmp/upstream.der", certificate)
+        .await
+        .unwrap();
+
     for version in [12, 13] {
         for named in [false, true] {
             for fragmented in [false, true] {
                 let label = format!("{mode}/tls{version}/sni={named}/fragmented={fragmented}");
-                let (config, certificate) = test_server_config_and_certificate();
-                let mut server = HostHttps::start_with_config(async move { config })
-                    .await
-                    .unwrap();
-                let port = server.port();
-                let domain_policy = matches!(mode, "domain-allow" | "strict-bypass");
-                let bypass = matches!(mode, "bypass" | "strict-bypass");
-                let blocked = mode == "strict-bypass";
-                let policy = if domain_policy {
-                    NetworkPolicy::none().allow_domain("probe.example").unwrap()
-                } else {
-                    NetworkPolicy::allow_all()
-                };
-                let sb = Sandbox::builder(&name)
-                    .image("ghcr.io/superradcompany/ci/python:3.12-alpine")
-                    .cpus(1)
-                    .memory(256)
-                    .replace()
-                    .network(|n| {
-                        n.dns(|d| d.nameservers([dns.address]).rebind_protection(false))
-                            .policy(policy)
-                            .strict(true)
-                            .interface(probe_interface(ipv6))
-                            .tls(|t| {
-                                let t = t.intercepted_ports(vec![port]).verify_upstream(false);
-                                if bypass {
-                                    t.bypass("probe.example").bypass(if ipv6 {
-                                        IPV6_GATEWAY
-                                    } else {
-                                        "172.30.255.1"
-                                    })
-                                } else {
-                                    t
-                                }
-                            })
-                    })
-                    .create()
-                    .await
-                    .expect("create matrix sandbox");
-                sb.fs()
-                    .write("/tmp/tls_probe.py", include_str!("fixtures/tls_probe.py"))
-                    .await
-                    .unwrap();
-                sb.fs()
-                    .write("/tmp/upstream.der", certificate)
-                    .await
-                    .unwrap();
                 let out = sb
                     .shell(format!(
                         "python3 /tmp/tls_probe.py {port} {version} {} {} {} {} {}",
@@ -1129,7 +1207,6 @@ async fn run_tls_versions_fragmentation_and_policy_matrix(ipv6: bool, mode: &str
                     ))
                     .await
                     .unwrap();
-                teardown(sb, &name).await;
                 dns.assert_running().await;
                 assert!(
                     out.status().success,
@@ -1137,18 +1214,14 @@ async fn run_tls_versions_fragmentation_and_policy_matrix(ipv6: bool, mode: &str
                     out.stdout().unwrap_or_default(),
                     out.stderr().unwrap_or_default()
                 );
-                let received =
-                    tokio::time::timeout(Duration::from_secs(2), server.received_request()).await;
                 if blocked {
                     assert!(out.stdout().unwrap().starts_with("blocked"), "{label}");
-                    assert!(
-                        !matches!(received, Ok(Ok(_))),
-                        "{label}: denied request reached upstream"
-                    );
                 } else {
-                    let received = received
-                        .expect("fixture response deadline")
-                        .expect("upstream HTTP request");
+                    let received =
+                        tokio::time::timeout(Duration::from_secs(5), server.received_request())
+                            .await
+                            .expect("fixture response deadline")
+                            .expect("upstream HTTP request");
                     assert_eq!(
                         received.peer.is_ipv6(),
                         ipv6,
@@ -1158,6 +1231,13 @@ async fn run_tls_versions_fragmentation_and_policy_matrix(ipv6: bool, mode: &str
                 }
             }
         }
+    }
+
+    teardown(sb, &name).await;
+    if blocked {
+        server
+            .assert_no_valid_request(&format!("{family}/{mode}"))
+            .await;
     }
 }
 
@@ -1174,21 +1254,15 @@ async fn tls_legacy_bypass_and_malformed_hello_matrix_ipv6() {
 }
 
 async fn run_tls_legacy_bypass_and_malformed_hello_matrix(ipv6: bool) {
-    for (kind, named) in [
-        ("legacy", false),
-        ("legacy", true),
-        ("duplicate-extension", true),
-        ("duplicate-name", true),
-        ("truncated-name", true),
-    ] {
-        for fragmented in [false, true] {
-            let label = format!("{kind}/sni={named}/fragmented={fragmented}");
-            let listener = TcpListener::bind(if ipv6 { "[::1]:0" } else { "127.0.0.1:0" })
-                .await
-                .unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let mut server = tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
+    let listener = TcpListener::bind(if ipv6 { "[::1]:0" } else { "127.0.0.1:0" })
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
                 let mut received = Vec::new();
                 let read = async {
                     let mut buf = [0; 16384];
@@ -1205,40 +1279,51 @@ async fn run_tls_legacy_bypass_and_malformed_hello_matrix(ipv6: bool) {
                         }
                     }
                 };
-                tokio::time::timeout(Duration::from_secs(8), read)
-                    .await
-                    .expect("raw fixture deadline");
-                received
+                let _ = tokio::time::timeout(Duration::from_secs(8), read).await;
+                let _ = tx.send(received);
             });
-            let name = if ipv6 {
-                "tls-raw-hello-matrix-v6"
-            } else {
-                "tls-raw-hello-matrix"
-            };
-            let sb = Sandbox::builder(name)
-                .image("ghcr.io/superradcompany/ci/python:3.12-alpine")
-                .cpus(1)
-                .memory(256)
-                .replace()
-                .network(|n| {
-                    n.policy(NetworkPolicy::allow_all())
-                        .interface(probe_interface(ipv6))
-                        .tls(|t| {
-                            t.intercepted_ports(vec![port])
-                                .bypass("host.microsandbox.internal")
-                                .bypass(if ipv6 { IPV6_GATEWAY } else { "172.30.255.1" })
-                        })
+        }
+    });
+    let name = if ipv6 {
+        "tls-raw-hello-matrix-v6"
+    } else {
+        "tls-raw-hello-matrix"
+    };
+    let sb = Sandbox::builder(name)
+        .image("ghcr.io/superradcompany/ci/python:3.12-alpine")
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .network(|n| {
+            n.policy(NetworkPolicy::allow_all())
+                .interface(probe_interface(ipv6))
+                .tls(|t| {
+                    t.intercepted_ports(vec![port])
+                        .bypass("host.microsandbox.internal")
+                        .bypass(if ipv6 { IPV6_GATEWAY } else { "172.30.255.1" })
                 })
-                .create()
-                .await
-                .expect("raw probe sandbox");
-            sb.fs()
-                .write(
-                    "/tmp/tls_raw_probe.py",
-                    include_str!("fixtures/tls_raw_probe.py"),
-                )
-                .await
-                .unwrap();
+        })
+        .create()
+        .await
+        .expect("raw probe sandbox");
+    sb.fs()
+        .write(
+            "/tmp/tls_raw_probe.py",
+            include_str!("fixtures/tls_raw_probe.py"),
+        )
+        .await
+        .unwrap();
+
+    // Run legacy cases first (each drains its echoed request), then malformed cases.
+    for (kind, named) in [
+        ("legacy", false),
+        ("legacy", true),
+        ("duplicate-extension", true),
+        ("duplicate-name", true),
+        ("truncated-name", true),
+    ] {
+        for fragmented in [false, true] {
+            let label = format!("{kind}/sni={named}/fragmented={fragmented}");
             let out = sb
                 .shell(format!(
                     "python3 /tmp/tls_raw_probe.py {port} {} {} {kind} {}",
@@ -1248,15 +1333,6 @@ async fn run_tls_legacy_bypass_and_malformed_hello_matrix(ipv6: bool) {
                 ))
                 .await
                 .unwrap();
-            teardown(sb, name).await;
-            let received = match tokio::time::timeout(Duration::from_secs(2), &mut server).await {
-                Ok(result) => result.unwrap(),
-                Err(_) => {
-                    server.abort();
-                    assert_ne!(kind, "legacy", "{label}: upstream never completed");
-                    Vec::new()
-                }
-            };
             assert!(
                 out.status().success,
                 "{label}: {} {}",
@@ -1264,6 +1340,10 @@ async fn run_tls_legacy_bypass_and_malformed_hello_matrix(ipv6: bool) {
                 out.stderr().unwrap_or_default()
             );
             if kind == "legacy" {
+                let received = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("legacy upstream deadline")
+                    .expect("raw fixture closed");
                 assert!(!received.is_empty(), "{label}: no upstream bytes");
                 assert_eq!(
                     out.stdout().unwrap().trim(),
@@ -1271,12 +1351,25 @@ async fn run_tls_legacy_bypass_and_malformed_hello_matrix(ipv6: bool) {
                     "{label}"
                 );
             } else {
-                assert!(
-                    received.is_empty(),
-                    "{label}: malformed TLS reached upstream"
-                );
                 assert_eq!(out.stdout().unwrap().trim(), "blocked", "{label}");
             }
         }
+    }
+
+    teardown(sb, name).await;
+    server.abort();
+    while let Ok(received) = rx.try_recv() {
+        assert!(
+            received.is_empty(),
+            "malformed TLS reached upstream ({} bytes)",
+            received.len()
+        );
+    }
+    if let Ok(Some(received)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+        assert!(
+            received.is_empty(),
+            "malformed TLS reached upstream ({} bytes)",
+            received.len()
+        );
     }
 }

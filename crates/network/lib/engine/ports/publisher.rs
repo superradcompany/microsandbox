@@ -1562,8 +1562,12 @@ mod tests {
             client
         }
 
-        /// One poll-loop pass, then give the relay tasks time to run.
+        /// One poll-loop pass, then yield so local relay tasks can make progress.
         async fn step(&mut self) {
+            self.step_with_pause(false).await;
+        }
+
+        async fn step_with_pause(&mut self, sleep_after_yield: bool) {
             self.now += SmolDuration::from_millis(self.step_millis);
             self.iface
                 .poll(self.now, &mut self.device, &mut self.sockets);
@@ -1579,7 +1583,10 @@ mod tests {
             if self.periodic_cleanup {
                 self.publisher.cleanup_closed(&mut self.sockets);
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            if sleep_after_yield {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
 
         async fn run_until(
@@ -1588,11 +1595,13 @@ mod tests {
             max_steps: usize,
             mut done: impl FnMut(&mut Self) -> bool,
         ) {
-            for _ in 0..max_steps {
+            for step in 0..max_steps {
                 if done(self) {
                     return;
                 }
-                self.step().await;
+                // Yield first so ready loopback work completes in microseconds;
+                // fall back to a brief sleep once a poll actually has to wait on I/O.
+                self.step_with_pause(step >= 8 && step % 4 == 0).await;
             }
             panic!("timed out waiting for {what}");
         }

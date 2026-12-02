@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use futures::future::join_all;
 use microsandbox::{Sandbox, agent::AgentClient};
 use microsandbox_protocol::{
     exec::{EXEC_OUTPUT_EVENT_OVERHEAD, ExecOutputAck, ExecRequest, ExecStdin, ExecStdout},
@@ -108,14 +109,20 @@ async fn admission_is_shared_and_exited_output_retains_its_slot() {
     // Exited-but-unacknowledged streams keep their admission slots: fill the
     // rest of the default allowance without acknowledging any output.
     let mut retained = Vec::new();
-    for _ in 1..ExecLimits::default().max_executions {
-        let (_, mut rx) = first
-            .stream(MessageType::ExecRequest, &request("printf retained"))
-            .await
-            .unwrap();
-        assert_eq!(rx.recv().await.unwrap().t, MessageType::ExecStarted);
-        assert_eq!(rx.recv().await.unwrap().t, MessageType::ExecStdout);
-        retained.push(rx);
+    let remaining = ExecLimits::default().max_executions - 1;
+    for chunk_start in (0..remaining).step_by(16) {
+        let batch_len = (remaining - chunk_start).min(16);
+        let batch = join_all((0..batch_len).map(|_| async {
+            let (_, mut rx) = first
+                .stream(MessageType::ExecRequest, &request("printf retained"))
+                .await
+                .unwrap();
+            assert_eq!(rx.recv().await.unwrap().t, MessageType::ExecStarted);
+            assert_eq!(rx.recv().await.unwrap().t, MessageType::ExecStdout);
+            rx
+        }))
+        .await;
+        retained.extend(batch);
     }
     let (_, mut denied) = second
         .stream(MessageType::ExecRequest, &request("true"))

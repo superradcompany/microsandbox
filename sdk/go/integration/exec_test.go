@@ -15,7 +15,7 @@ import (
 // in this change set: TakeStdin must return nil when the session was not
 // started with WithExecStdinPipe.
 func TestExecHandleTakeStdinReturnsNilWhenNotPiped(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	h, err := sb.ExecStream(ctx, "echo", []string{"hi"})
@@ -32,7 +32,7 @@ func TestExecHandleTakeStdinReturnsNilWhenNotPiped(t *testing.T) {
 // TestExecHandleTakeStdinSingleTake verifies that subsequent TakeStdin
 // calls return nil after the first one (single-take semantics).
 func TestExecHandleTakeStdinSingleTake(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	h, err := sb.ShellStream(ctx, "cat", microsandbox.WithExecStdinPipe())
@@ -45,6 +45,7 @@ func TestExecHandleTakeStdinSingleTake(t *testing.T) {
 	if first == nil {
 		t.Fatal("first TakeStdin: got nil with stdin pipe enabled")
 	}
+	defer first.Close()
 	second := h.TakeStdin()
 	if second != nil {
 		t.Errorf("second TakeStdin: got %v, want nil", second)
@@ -54,7 +55,7 @@ func TestExecHandleTakeStdinSingleTake(t *testing.T) {
 // TestExecHandleStdinPipeRoundtrip writes data to a long-running cat
 // process, closes stdin, and verifies the bytes echo back via stdout.
 func TestExecHandleStdinPipeRoundtrip(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	h, err := sb.ShellStream(ctx, "cat", microsandbox.WithExecStdinPipe())
@@ -104,7 +105,7 @@ done:
 // TestExecSinkEmptyWriteKeepsStdinOpen verifies that a zero-length Write is a
 // no-op, as io.Writer callers expect, and that only Close sends EOF.
 func TestExecSinkEmptyWriteKeepsStdinOpen(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	h, err := sb.ShellStream(ctx, "cat", microsandbox.WithExecStdinPipe())
@@ -142,7 +143,7 @@ func TestExecSinkEmptyWriteKeepsStdinOpen(t *testing.T) {
 // TestExecHandleTTYResize verifies that TTY allocation and resize remain
 // usable while another goroutine is blocked receiving process output.
 func TestExecHandleTTYResize(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	h, err := sb.ShellStream(
@@ -258,7 +259,7 @@ func TestExecHandleTTYResize(t *testing.T) {
 // TestExecHandleWaitReturnsExitCode verifies Wait blocks until the process
 // exits and returns the right code.
 func TestExecHandleWaitReturnsExitCode(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	h, err := sb.ShellStream(ctx, "exit 13")
@@ -279,7 +280,7 @@ func TestExecHandleWaitReturnsExitCode(t *testing.T) {
 // TestExecHandleKill sends SIGKILL to a running process via the dedicated
 // helper and verifies the stream ends.
 func TestExecHandleKill(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	h, err := sb.ShellStream(ctx, "sleep 60")
@@ -322,7 +323,7 @@ func TestExecHandleKill(t *testing.T) {
 // TestExecHandleID verifies that ID returns a non-empty correlation token
 // for the exec session.
 func TestExecHandleID(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	h, err := sb.ShellStream(ctx, "echo go-sdk-id-test")
@@ -348,7 +349,7 @@ func TestExecHandleID(t *testing.T) {
 // we only assert that we either see a Failed event or no Started event,
 // matching how the Node SDK validates this surface.
 func TestExecStreamFailedEventOnMissingBinary(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	h, err := sb.ExecStream(ctx, "/no/such/binary-go-sdk", nil)
@@ -394,19 +395,8 @@ done:
 // TestExecWithExecUserOverride verifies that WithExecUser overrides the
 // per-command user (independent of the sandbox-level WithUser).
 func TestExecWithExecUserOverride(t *testing.T) {
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
-	name := "go-sdk-execuser-" + t.Name()
-
-	sb, err := createSandbox(t, ctx, name, microsandbox.WithImage(goIntegrationImage))
-	if err != nil {
-		t.Fatalf("CreateSandbox: %v", err)
-	}
-	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = sb.Stop(stopCtx)
-		_ = sb.Close()
-	})
 
 	out, err := sb.Exec(ctx, "whoami", nil, microsandbox.WithExecUser("nobody"))
 	if err != nil {
@@ -451,7 +441,7 @@ func TestExecWithExecEnvOverlay(t *testing.T) {
 // TestExecOutputBytesAccessor verifies that StdoutBytes/StderrBytes return
 // raw byte slices alongside the string view.
 func TestExecOutputBytesAccessor(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	out, err := sb.Shell(ctx, "printf 'A\\x00B'")
@@ -467,7 +457,7 @@ func TestExecOutputBytesAccessor(t *testing.T) {
 // TestShellStream verifies that ShellStream wraps /bin/sh -c and emits
 // stream events end-to-end.
 func TestShellStream(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	h, err := sb.ShellStream(ctx, "for i in 1 2 3; do echo line-$i; done")
@@ -500,7 +490,7 @@ func TestShellStream(t *testing.T) {
 // Output exceeds the legacy 1 MiB JSON buffer. Neither direct execution nor
 // collection may rerun the command to retrieve a result that already completed.
 func TestCollectedLargeOutputAndRepeatableCompletion(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	const size = 2 * 1024 * 1024
 	command := "echo x >> /tmp/large-output-runs; head -c 2097152 /dev/zero; head -c 2097152 /dev/zero >&2; exit 7"

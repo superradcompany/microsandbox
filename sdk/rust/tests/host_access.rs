@@ -256,21 +256,21 @@ async fn host_alias_ipv6_falls_back_to_ipv4_only_listener() {
     teardown(sb, name).await;
 }
 
-/// `dig` skips `/etc/hosts`, so a successful answer proves the forwarder synthesises the alias.
+/// BusyBox `nslookup` queries the DNS server directly and skips `/etc/hosts`,
+/// so a successful answer proves the forwarder synthesises the alias.
 #[msb_test]
 async fn host_alias_dns_synth_bypasses_hosts_file() {
     let name = "host-alias-dns-synth";
     let sb = spawn_sandbox(name, None).await;
 
-    sb.shell("apk add --quiet --no-progress bind-tools >/dev/null 2>&1")
-        .await
-        .expect("install bind-tools");
-
     let gw = read_gateway_ip(&sb).await;
     let out = sb
-        .shell("dig +short +time=3 +tries=1 host.microsandbox.internal A")
+        .shell(format!(
+            "nslookup -type=A host.microsandbox.internal {gw} \
+             | awk '/^Name:/{{seen=1; next}} seen && /^Address/{{print $2; exit}}'"
+        ))
         .await
-        .expect("dig alias");
+        .expect("nslookup alias");
     let answer = out.stdout().unwrap().trim().to_owned();
     assert_eq!(
         answer,

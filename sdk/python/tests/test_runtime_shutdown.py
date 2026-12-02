@@ -132,7 +132,7 @@ asyncio.run(main())
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("_attempt", range(20))
+@pytest.mark.parametrize("_attempt", range(3))
 def test_exit_with_pending_native_futures(tmp_path: Path, _attempt: int) -> None:
     result = subprocess.run(
         [

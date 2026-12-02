@@ -604,15 +604,19 @@ async fn managed_job_bounds_rotation_and_pagination() -> Result<(), Box<dyn std:
     slow.detach().await?;
 
     // Completed history is pruned while an older active job remains owned and attachable.
+    // Batch 16-wide (well below the 32-active-job limit) to avoid 260 serial round-trips.
     let retained = sandbox
         .exec_detached("cat", std::iter::empty::<String>())
         .await?;
-    for _ in 0..260 {
-        sandbox
-            .exec_detached("true", std::iter::empty::<String>())
-            .await?
-            .wait()
-            .await?;
+    let mut completed = 0usize;
+    while completed < 260 {
+        let batch = (260 - completed).min(16);
+        let jobs = futures::future::try_join_all(
+            (0..batch).map(|_| sandbox.exec_detached("true", std::iter::empty::<String>())),
+        )
+        .await?;
+        futures::future::try_join_all(jobs.iter().map(|job| job.wait())).await?;
+        completed += batch;
     }
     let mut cursor = None;
     let mut count = 0;

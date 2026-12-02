@@ -232,6 +232,7 @@ async fn fixture() -> (
 
 #[tokio::test]
 async fn timeout_keeps_each_completed_resource_reply() {
+    let test_budget = Duration::from_millis(120);
     for (delay_pass, check_once, expected_cpu_reads, expected_statuses) in [
         (1, false, 1, 1),
         (2, false, 2, 2),
@@ -251,7 +252,7 @@ async fn timeout_keeps_each_completed_resource_reply() {
         let result = if check_once {
             let handle = super::super::SandboxRecord::from_local_model(backend, sandbox, None);
             handle
-                .check_resize_operations_with_budget(Some(&selected), Duration::from_secs(2))
+                .check_resize_operations_with_budget(Some(&selected), test_budget)
                 .await
         } else {
             wait_for_operations(
@@ -259,7 +260,7 @@ async fn timeout_keeps_each_completed_resource_reply() {
                 "resize-wait",
                 &identity,
                 Some(&selected),
-                Some(Duration::from_secs(2)),
+                Some(test_budget),
             )
             .await
         };
@@ -285,7 +286,7 @@ async fn timeout_keeps_each_completed_resource_reply() {
             if check_once {
                 Duration::ZERO
             } else {
-                Duration::from_secs(2)
+                test_budget
             }
         );
         if expected_statuses == 2 {
