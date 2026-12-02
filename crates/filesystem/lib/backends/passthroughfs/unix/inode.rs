@@ -29,7 +29,7 @@ use std::{
 
 use super::PassthroughFs;
 #[cfg(target_os = "linux")]
-use crate::backends::shared::inode_table::NamespaceAlias;
+use crate::backends::shared::inode_table::{AtomicCaseFold, CaseFoldState, NamespaceAlias};
 use crate::{
     Entry,
     backends::shared::{
@@ -334,9 +334,7 @@ fn do_lookup_linux(
         aliases: std::sync::RwLock::new(std::collections::BTreeSet::new()),
         anchor_children: std::sync::atomic::AtomicU64::new(0),
         retained_fd: std::sync::Mutex::new(None),
-        case_insensitive: std::sync::atomic::AtomicU8::new(
-            crate::backends::passthroughfs::hide_path::CASE_UNKNOWN,
-        ),
+        case_insensitive: AtomicCaseFold::new(CaseFoldState::Unknown),
     });
     inodes.insert(inode_num, alt_key, data.clone());
     register_alias_locked(&mut inodes, &data, alias);
@@ -414,9 +412,7 @@ pub(crate) fn register_created_fd(
         retained_fd: std::sync::Mutex::new(None),
         #[cfg(target_os = "macos")]
         unlinked_fd: std::sync::atomic::AtomicI64::new(-1),
-        case_insensitive: std::sync::atomic::AtomicU8::new(
-            crate::backends::passthroughfs::hide_path::CASE_UNKNOWN,
-        ),
+        case_insensitive: AtomicCaseFold::new(CaseFoldState::Unknown),
     });
     inodes.insert(inode_num, alt_key, data.clone());
     #[cfg(target_os = "linux")]

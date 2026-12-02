@@ -39,6 +39,9 @@ use crate::backends::{
     },
 };
 
+#[cfg(target_os = "linux")]
+use crate::backends::shared::inode_table::{AtomicCaseFold, CaseFoldState};
+
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
@@ -1017,9 +1020,7 @@ fn inode_data_from_fd(
             aliases: RwLock::new(aliases),
             anchor_children: std::sync::atomic::AtomicU64::new(anchor_children),
             retained_fd: Mutex::new(None),
-            case_insensitive: std::sync::atomic::AtomicU8::new(
-                crate::backends::passthroughfs::hide_path::CASE_UNKNOWN,
-            ),
+            case_insensitive: AtomicCaseFold::new(CaseFoldState::Unknown),
         }),
     ))
 }
@@ -1319,6 +1320,38 @@ mod tests {
             inject_init: false,
             stat_virtualization: StatVirtualization::Off,
             hide_path: vec!["secret".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        destination.init(FsOptions::empty()).unwrap();
+
+        let error = restore(&destination, &encoded).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("hidden by the mount hide-path list"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn restore_refuses_a_path_below_a_directory_the_destination_hides() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("secret")).unwrap();
+        std::fs::write(root.path().join("secret/data"), b"x").unwrap();
+        let source = backend(root.path());
+        source.init(FsOptions::empty()).unwrap();
+        let secret = source.lookup(context(), 1, c"secret").unwrap().inode;
+        source.lookup(context(), secret, c"data").unwrap();
+        // Drop the directory's own entry so only `secret/data` is stored.
+        source.forget(context(), secret, 1);
+        let encoded = capture(&source).unwrap();
+
+        let destination = PassthroughFs::new(super::super::PassthroughConfig {
+            root_dir: root.path().to_path_buf(),
+            inject_init: false,
+            stat_virtualization: StatVirtualization::Off,
+            hide_path: vec!["secret/".to_string()],
             ..Default::default()
         })
         .unwrap();

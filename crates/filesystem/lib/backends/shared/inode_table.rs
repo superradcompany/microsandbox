@@ -10,7 +10,7 @@ use std::{borrow::Borrow, collections::BTreeMap, sync::atomic::AtomicU64};
 use std::{
     collections::BTreeSet,
     fs::File,
-    sync::{Mutex, RwLock, atomic::AtomicU8},
+    sync::{Mutex, RwLock, atomic::AtomicU8, atomic::Ordering},
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -55,6 +55,27 @@ pub(crate) struct NamespaceAlias {
     pub name: Vec<u8>,
 }
 
+/// Cached per-directory casefold state for hide-path matching (Linux only).
+///
+/// Case folding is a per-directory property (ext4/btrfs `FS_CASEFOLD_FL`), so the
+/// hide-path matcher selects its case-insensitive variant per directory. Replaces
+/// the previous bare `u8` tri-state so every reader and writer names the state.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum CaseFoldState {
+    /// The directory has not been probed yet.
+    Unknown = 0,
+    /// The directory matches case-sensitively.
+    Sensitive = 1,
+    /// The directory folds case (`FS_CASEFOLD_FL` set).
+    Insensitive = 2,
+}
+
+/// Atomic holder for a [`CaseFoldState`].
+#[cfg(target_os = "linux")]
+pub(crate) struct AtomicCaseFold(AtomicU8);
+
 /// Per-inode data tracked by the filesystem backend.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) struct InodeData {
@@ -98,11 +119,11 @@ pub(crate) struct InodeData {
     ///
     /// Case folding is a per-directory property (ext4/btrfs `FS_CASEFOLD_FL`),
     /// so the hide_path matcher selects its case-insensitive variant per directory.
-    /// Holds `CASE_UNKNOWN` until a directory fd has been probed with
+    /// Holds [`CaseFoldState::Unknown`] until a directory fd has been probed with
     /// `FS_IOC_GETFLAGS`; the value is dropped with the inode when its refcount
     /// reaches zero, so it is re-probed for any later re-interning.
     #[cfg(target_os = "linux")]
-    pub case_insensitive: AtomicU8,
+    pub case_insensitive: AtomicCaseFold,
 
     /// Fd grabbed before unlink, keeping the file accessible after deletion.
     ///
@@ -194,6 +215,36 @@ where
     /// Iterate primary keys and values in deterministic key order.
     pub fn iter(&self) -> impl Iterator<Item = (&K1, &V)> {
         self.main.iter().map(|(key, (_, value))| (key, value))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CaseFoldState {
+    /// Decode a stored discriminant, treating any unknown byte as [`Self::Unknown`].
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Sensitive,
+            2 => Self::Insensitive,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AtomicCaseFold {
+    /// Create a holder initialized to `state`.
+    pub(crate) fn new(state: CaseFoldState) -> Self {
+        Self(AtomicU8::new(state as u8))
+    }
+
+    /// Load the current state with the given ordering.
+    pub(crate) fn load(&self, order: Ordering) -> CaseFoldState {
+        CaseFoldState::from_u8(self.0.load(order))
+    }
+
+    /// Store a new state with the given ordering.
+    pub(crate) fn store(&self, state: CaseFoldState, order: Ordering) {
+        self.0.store(state as u8, order);
     }
 }
 

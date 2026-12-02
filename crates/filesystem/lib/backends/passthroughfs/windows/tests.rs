@@ -2400,6 +2400,7 @@ fn hide_path_pattern_create_rejected_in_hidden_subtree() {
 #[test]
 fn hide_path_pattern_non_utf8_name_is_invalid() {
     let temp = TempDir::new();
+    std::fs::create_dir(temp.path.join("sub")).unwrap();
     let fs = fs_for_hide_path(&temp.path, vec!["sub/secret".to_string()]);
 
     // The parent directory is reachable.
@@ -2418,6 +2419,7 @@ fn hide_path_pattern_non_utf8_name_is_invalid() {
 #[test]
 fn hide_path_non_utf8_name_is_invalid_on_all_ops() {
     let temp = TempDir::new();
+    std::fs::create_dir(temp.path.join("sub")).unwrap();
     let fs = fs_for_hide_path(&temp.path, vec!["sub/secret".to_string()]);
 
     // The parent directory is reachable.
@@ -2479,8 +2481,9 @@ fn hide_path_normal_ops_unchanged() {
         .unwrap();
     let handle = handle.unwrap();
 
+    let payload = b"hello hide_path";
     let mut reader = SourceReader {
-        bytes: b"hello hide_path".to_vec(),
+        bytes: payload.to_vec(),
         pos: 0,
     };
     fs.write(
@@ -2488,7 +2491,7 @@ fn hide_path_normal_ops_unchanged() {
         entry.inode,
         handle,
         &mut reader,
-        10,
+        payload.len() as u32,
         0,
         None,
         false,
@@ -2498,8 +2501,17 @@ fn hide_path_normal_ops_unchanged() {
     .unwrap();
 
     let mut writer = CaptureWriter { bytes: Vec::new() };
-    fs.read(context(), entry.inode, handle, &mut writer, 10, 0, None, 0)
-        .unwrap();
+    fs.read(
+        context(),
+        entry.inode,
+        handle,
+        &mut writer,
+        payload.len() as u32,
+        0,
+        None,
+        0,
+    )
+    .unwrap();
     assert_eq!(writer.bytes, b"hello hide_path");
 
     // Unlink still works on a non-denied name.
@@ -2680,6 +2692,29 @@ fn windows_restore_refuses_path_hidden_by_destination_hide_path() {
     );
 }
 
+/// A stored entry below a directory the destination hide-path list hides must not be
+/// re-interned, even when the directory's own inode was forgotten before capture.
+#[test]
+fn windows_restore_refuses_path_below_hidden_directory() {
+    let temp = TempDir::new();
+    std::fs::create_dir(temp.path.join("secret")).unwrap();
+    std::fs::write(temp.path.join("secret").join("data"), b"secret").unwrap();
+    let source = fs_for(&temp.path);
+    let secret = source
+        .lookup(context(), ROOT_INODE, c"secret")
+        .unwrap()
+        .inode;
+    source.lookup(context(), secret, c"data").unwrap();
+    source.forget(context(), secret, 1);
+    let bytes = source.capture_state().unwrap();
+
+    let destination = fs_for_hide_path(&temp.path, vec!["secret/".to_string()]);
+    assert!(
+        destination.restore_state(&bytes).is_err(),
+        "restore must refuse an entry below a directory the destination hide-path list hides"
+    );
+}
+
 /// A saved hardlink alias whose name the destination hide-path list now hides must
 /// not be re-interned either.
 #[test]
@@ -2792,6 +2827,38 @@ fn default_owner_rejected_when_stat_virtualization_is_off() {
         Err(err) => err,
     };
     assert_eq!(err.raw_os_error(), Some(LINUX_EINVAL));
+}
+
+#[test]
+fn writable_mount_rejects_path_hide_pattern() {
+    let cfg = PassthroughConfig {
+        root_dir: PathBuf::from(r"Z:\this-path-must-not-be-resolved"),
+        readonly: false,
+        hide_path: vec!["sub/secret".to_string()],
+        ..Default::default()
+    };
+
+    // EINVAL proves validation happens before root resolution, which would
+    // otherwise return a host path-not-found error for this sentinel path.
+    let err = match PassthroughFs::new(cfg) {
+        Ok(_) => panic!("writable mount with a path hide pattern must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.raw_os_error(), Some(LINUX_EINVAL));
+}
+
+#[test]
+fn readonly_mount_accepts_path_hide_pattern() {
+    let temp = TempDir::new();
+    let fs = PassthroughFs::new(PassthroughConfig {
+        root_dir: temp.path.clone(),
+        inject_init: false,
+        readonly: true,
+        hide_path: vec!["sub/secret".to_string()],
+        ..Default::default()
+    })
+    .unwrap();
+    fs.init(FsOptions::empty()).unwrap();
 }
 
 #[test]
