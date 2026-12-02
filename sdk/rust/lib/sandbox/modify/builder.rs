@@ -356,27 +356,6 @@ impl SandboxModificationBuilder {
     /// within seconds, starting the sandbox is refused.
     /// Every other error means nothing was changed.
     pub async fn apply(self) -> MicrosandboxResult<SandboxModificationPlan> {
-        #[cfg(feature = "local")]
-        if let Some(local) = self.backend.as_local()
-            && let Some(sandbox) =
-                crate::supervisor::supervised_locator(local, &self.name, self.local_id).await?
-        {
-            let _modify_guard = match &self.refresh {
-                Some(refresh) => Some(refresh.binding.lock_modify().await),
-                None => None,
-            };
-            let result = crate::supervisor::modify(
-                local,
-                &self.name,
-                sandbox,
-                self.patch,
-                self.policy,
-                false,
-            )
-            .await?;
-            local::refresh_binding_after_modify(&self.backend, &self.name, self.refresh).await;
-            return Ok(result.plan);
-        }
         #[cfg(feature = "cloud")]
         if let Some(cloud) = self.backend.as_cloud() {
             return cloud
@@ -384,7 +363,7 @@ impl SandboxModificationBuilder {
                 .await;
         }
         #[cfg(feature = "local")]
-        return Ok(local::apply(self, false).await?.plan);
+        return Ok(self.apply_local(false).await?.plan);
         #[cfg(not(feature = "local"))]
         Err(local_engine_missing())
     }
@@ -392,36 +371,45 @@ impl SandboxModificationBuilder {
     /// Apply once and retain identities for live resize operations on a local sandbox.
     /// Older runtimes use their supported setter once and return no operation identities.
     pub async fn apply_with_resize_tracking(self) -> MicrosandboxResult<SandboxModificationResult> {
+        // Keep the binding API available in lean remote builds without applying
+        // an untracked cloud modification in place of the requested operation.
         #[cfg(feature = "local")]
+        if self.backend.as_local().is_some() {
+            return self.apply_local(true).await;
+        }
+        Err(crate::MicrosandboxError::local_only(
+            crate::error::Operation::SandboxModify,
+        ))
+    }
+
+    #[cfg(feature = "local")]
+    async fn apply_local(
+        self,
+        track_resize: bool,
+    ) -> MicrosandboxResult<SandboxModificationResult> {
+        // Serialize applies through this sandbox and its clones before mode lookup so
+        // each reads the config the previous one saved and the last stored is newest.
+        let _modify_guard = match &self.refresh {
+            Some(refresh) => Some(refresh.binding.lock_modify().await),
+            None => None,
+        };
         if let Some(local) = self.backend.as_local()
             && let Some(sandbox) =
                 crate::supervisor::supervised_locator(local, &self.name, self.local_id).await?
         {
-            let _modify_guard = match &self.refresh {
-                Some(refresh) => Some(refresh.binding.lock_modify().await),
-                None => None,
-            };
             let result = crate::supervisor::modify(
                 local,
                 &self.name,
                 sandbox,
                 self.patch,
                 self.policy,
-                true,
+                track_resize,
             )
             .await?;
             local::refresh_binding_after_modify(&self.backend, &self.name, self.refresh).await;
             return Ok(result);
         }
-        // Keep the binding API available in lean remote builds without applying
-        // an untracked cloud modification in place of the requested operation.
-        #[cfg(feature = "local")]
-        if self.backend.as_local().is_some() {
-            return local::apply(self, true).await;
-        }
-        Err(crate::MicrosandboxError::local_only(
-            crate::error::Operation::SandboxModify,
-        ))
+        local::apply(self, track_resize).await
     }
 
     /// The id of the Cloud sandbox this builder was taken from.

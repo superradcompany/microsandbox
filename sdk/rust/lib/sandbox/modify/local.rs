@@ -408,16 +408,11 @@ pub(super) async fn dry_run(
 
 /// Apply `builder`'s patch to a local sandbox: live changes first, then the
 /// persisted config, then a restart when the policy asks for one.
+/// Callers hold `builder.refresh.binding.lock_modify()` across mode lookup and apply.
 pub(super) async fn apply(
     builder: SandboxModificationBuilder,
     track_resize: bool,
 ) -> MicrosandboxResult<SandboxModificationResult> {
-    // Applies through this sandbox and its clones run one at a time, so each reads the
-    // config the previous one saved and the last config stored is the newest one.
-    let _modify_guard = match &builder.refresh {
-        Some(refresh) => Some(refresh.binding.lock_modify().await),
-        None => None,
-    };
     let handle = builder
         .backend
         .sandbox_ops()
