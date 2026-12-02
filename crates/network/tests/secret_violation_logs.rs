@@ -208,8 +208,8 @@ async fn assert_proxy_violation_logs(logs: &CapturedLogs) {
 // Tests
 //--------------------------------------------------------------------------------------------------
 
-#[test]
-fn secret_violation_logs_distinguish_blocking_from_allowed_placeholders() {
+#[tokio::test]
+async fn secret_violation_logs_distinguish_blocking_from_allowed_placeholders() {
     // Keep tracing capture in its own integration-test process so concurrent
     // unit tests cannot change callsite interest while these events are emitted.
     let logs = CapturedLogs::default();
@@ -246,7 +246,7 @@ fn secret_violation_logs_distinguish_blocking_from_allowed_placeholders() {
                     ..Default::default()
                 };
                 let mut handler = SecretsHandler::new(&config, "api.example.com", tls_intercepted);
-                let result = handler.substitute(request.as_bytes());
+                let result = handler.substitute(request.as_bytes()).await;
                 let events = logs.0.lock().unwrap();
 
                 if tls_intercepted {
@@ -301,13 +301,7 @@ fn secret_violation_logs_distinguish_blocking_from_allowed_placeholders() {
 
     // Use the same isolated process and subscriber to cover the real proxy's
     // logging and termination, not just the handler's returned action.
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), assert_proxy_violation_logs(&logs))
-                .await
-                .expect("proxy violation checks timed out");
-        });
+    tokio::time::timeout(Duration::from_secs(10), assert_proxy_violation_logs(&logs))
+        .await
+        .expect("proxy violation checks timed out");
 }
