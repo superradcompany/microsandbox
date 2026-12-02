@@ -54,6 +54,23 @@ impl SandboxConfig {
             parse_image_reference(&oci.reference)?;
         }
         SandboxBuilder::validate_contents(&mut config)?;
+        let mut seen_rlimits = Vec::new();
+        for rlimit in &config.spec.rlimits {
+            let resource = rlimit.resource.as_str();
+            microsandbox_protocol::bootstrap::validate_unique_rlimit_resource(
+                resource,
+                &seen_rlimits,
+            )
+            .map_err(MicrosandboxError::InvalidConfig)?;
+            seen_rlimits.push(resource.to_string());
+        }
+        if let Some(user) = &config.spec.runtime.user {
+            microsandbox_protocol::bootstrap::validate_nonempty_bootstrap_string(
+                "bootstrap user",
+                user,
+            )
+            .map_err(MicrosandboxError::InvalidConfig)?;
+        }
         let mut disk_paths = Vec::new();
         for mount in &config.spec.mounts {
             if let VolumeMount::DiskImage { host, .. } = mount {

@@ -139,6 +139,13 @@ pub struct WindowsSelfSwapArgs {
 /// Arguments for `msb doctor` and `msb self doctor`.
 #[derive(Debug, Args, Clone)]
 pub struct DoctorArgs {
+    /// Check a Sandboxfile without creating a sandbox. Silent on success.
+    /// Uses built-in defaults, without backend/managed settings or image/snapshot metadata.
+    /// Skips external resource availability, host path existence/type/identity checks, secret value
+    /// resolution, and runtime capability checks. Explicit patch files are still read.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["sandbox_flag", "sandbox", "all", "fix", "yes", "format"])]
+    pub sandboxfile: Option<PathBuf>,
+
     /// Inspect this sandbox's storage. Omit to check the host.
     #[arg(long = "sandbox", value_name = "SANDBOX", group = "storage_scope", conflicts_with_all = ["sandbox", "fix", "yes"])]
     pub sandbox_flag: Option<String>,

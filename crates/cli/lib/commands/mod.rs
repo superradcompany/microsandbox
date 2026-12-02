@@ -9,7 +9,6 @@ use crate::ui;
 //--------------------------------------------------------------------------------------------------
 
 pub mod branch;
-pub mod check;
 pub mod common;
 pub mod completion;
 pub mod context;

@@ -2101,6 +2101,10 @@ pub(crate) fn validate_snapshot_patch_paths(patches: &[Patch]) -> MicrosandboxRe
             patch_destination(patch).as_bytes(),
         )
         .map_err(|error| crate::MicrosandboxError::PatchFailed(error.to_string()))?;
+        if let Patch::Symlink { target, .. } = patch {
+            microsandbox_protocol::snapshot_patch::validate_symlink_target(target.as_bytes())
+                .map_err(|error| crate::MicrosandboxError::PatchFailed(error.to_string()))?;
+        }
     }
     Ok(())
 }

@@ -323,6 +323,28 @@ pub struct BootstrapHandoffInit {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Validate a required bootstrap string without resolving its guest-side meaning.
+pub fn validate_nonempty_bootstrap_string(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.contains('\0') {
+        return Err(format!(
+            "{label} must be non-empty and must not contain NUL"
+        ));
+    }
+    Ok(())
+}
+
+/// Reject a repeated resource name while preserving the caller's validation order.
+pub fn validate_unique_rlimit_resource(resource: &str, seen: &[String]) -> Result<(), String> {
+    if seen.iter().any(|name| name == resource) {
+        return Err(format!("duplicate resource: {resource}"));
+    }
+    Ok(())
+}
+
+//--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
 

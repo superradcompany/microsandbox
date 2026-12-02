@@ -11,6 +11,7 @@ use microsandbox_runtime::checkpoint::migration::CandidateSummary;
 use microsandbox_utils::format::format_bytes;
 
 use super::DoctorArgs;
+use crate::commands::common::{SandboxConfigKind, SandboxConfigSources};
 use crate::ui::OutputFormat;
 
 //--------------------------------------------------------------------------------------------------
@@ -42,6 +43,10 @@ impl std::error::Error for StorageDoctorExit {}
 
 /// Dispatch before host probes, which can create filesystem probe files.
 pub async fn run_doctor_command(mut args: DoctorArgs) -> anyhow::Result<()> {
+    if let Some(path) = args.sandboxfile.take() {
+        let sources = SandboxConfigSources::default().source(SandboxConfigKind::Root, path);
+        return crate::sandbox_config::check(&sources);
+    }
     // Resolve the explicit flag before host/storage dispatch, so a named request
     // never falls through to host probes merely because its positional field is empty.
     args.sandbox = args.sandbox_flag.take().or(args.sandbox);

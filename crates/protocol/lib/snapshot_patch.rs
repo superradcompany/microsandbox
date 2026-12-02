@@ -81,6 +81,17 @@ pub fn validate_destination(path: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Check a symlink target without resolving it in the guest filesystem.
+/// Relative, absolute and dangling targets remain valid.
+pub fn validate_symlink_target(target: &[u8]) -> std::io::Result<()> {
+    if target.is_empty() || target.contains(&0) {
+        return Err(std::io::Error::other(
+            "symlink target must be non-empty and contain no NUL bytes",
+        ));
+    }
+    Ok(())
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------

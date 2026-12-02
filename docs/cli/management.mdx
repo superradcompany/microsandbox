@@ -78,6 +78,7 @@ Downgrade checks compatibility and requires affected sandboxes to be stopped. Re
 
 | Flag | Subcommand | Description |
 |------|------------|-------------|
+| `--sandboxfile PATH` | `doctor` | Validate a Sandboxfile offline; silent success (0) or validation error (1) |
 | `--fix` | `doctor` | Try supported host setup fixes; on Windows this opens an elevated PowerShell prompt to enable Windows Hypervisor Platform without forcing an immediate reboot |
 | `-f`, `--force` | `update` | Re-download even if already on the latest version |
 | `-f`, `--force` | `downgrade` | Accepted for an explicit reinstall request; downgrade always reinstalls the target and this flag does not bypass safety checks |
@@ -89,6 +90,30 @@ Downgrade checks compatibility and requires affected sandboxes to be stopped. Re
 Doctor reports supported virtualization and storage capabilities. Disabled interrupt acceleration is a performance warning, not a failed health check; doctor does not reload kernel modules.
 
 A temporary clone probe checks whether flat roots can use native copy-on-write. Probe files are removed afterward. See [Performance](/sandboxes/optimization) for details.
+
+### Validate a Sandboxfile
+
+Validate a complete Sandboxfile without creating a sandbox:
+
+<CodeGroup>
+```bash Shell
+msb doctor --sandboxfile Sandboxfile
+```
+</CodeGroup>
+
+`--sandboxfile` takes one path. The same option works with `msb self doctor` and `msb self check`. It exits **0**, with no output, when the checks pass; validation errors go to stderr with exit code **1**. Invalid command-line arguments exit **2**. It uses the same YAML, interpolation, size, duration, image-syntax, mount, runtime-field, and secret-policy validation as creation. It does not accept `--file` layers, scoped configuration flags, or creation overrides. It conflicts with every other doctor option: `--sandbox`, a positional sandbox name, `--all`, `--fix`, `--yes`, and `--format`.
+
+Duplicate resource limits, empty or NUL-containing `user` values, and invalid snapshot patch destinations or symlink targets are also rejected. These checks reuse guest validation rules without booting a guest.
+
+The check uses built-in defaults. It does not select a backend, load global or managed settings, contact a registry, pull an image, create a sandbox, or write runtime state. An offline pass does not guarantee that the effective configuration can be created on a particular destination.
+
+<Accordion title="External checks and environment references">
+
+Image and snapshot availability, inherited image/snapshot settings, backend policy, runtime capabilities, host mount availability and disk identity, copy-source existence/type, and guest filesystem checks are skipped. Snapshot selector syntax is checked without opening the snapshot. Explicit `patch_files` are read and validated; patch copy sources are not read or inspected.
+
+Ordinary `${NAME}` references must be set in the checking process, as for `create`. Exact secret `value: "${NAME}"` references and omitted secret values remain unresolved; the secret policy is checked, but secret availability is not. Embedded references such as `prefix-${NAME}` interpolate immediately. `registry.password_env` must be set because creation reads it while loading configuration. Proxy password references remain deferred. No credential values are printed on success.
+
+</Accordion>
 
 ### Check sandbox storage
 
