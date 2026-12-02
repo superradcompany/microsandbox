@@ -12,6 +12,7 @@ use std::sync::Arc;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use httlib_hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
 use percent_encoding::percent_decode;
+use tokio::sync::watch;
 
 use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
@@ -617,7 +618,7 @@ impl SecretsHandler {
                 guest_dst,
                 network_policy,
                 shared: shared.clone(),
-                dns_forwarder: tokio::sync::watch::channel(None).1,
+                dns_forwarder: watch::channel(None).1,
                 secret_host: config.has_host_scoped_secrets().then(|| host.to_string()),
             }),
             false,
