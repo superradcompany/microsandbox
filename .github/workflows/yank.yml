@@ -38,10 +38,10 @@ jobs:
           for crate in \
             microsandbox-utils microsandbox-types-macros microsandbox-types microsandbox-protocol \
             microsandbox-agent-client microsandbox-agentd microsandbox-db \
-            microsandbox-supervisor-client \
+            microsandbox-jailer microsandbox-supervisor-client \
             microsandbox-migration microsandbox-image microsandbox-filesystem \
             microsandbox-network microsandbox-metrics microsandbox-metrics-collector \
-            microsandbox-runtime microsandbox microsandbox-cli; do
+            microsandbox-runtime microsandbox microsandbox-supervisor microsandbox-cli; do
             echo "Yanking $crate@${{ inputs.version }}..."
             cargo yank --version "${{ inputs.version }}" "$crate" || fail=1
           done
