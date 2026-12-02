@@ -2330,6 +2330,7 @@ mod tests {
             .unwrap();
         assert_eq!(run.status, run_entity::RunStatus::Terminated);
         assert!(run.terminated_at.is_some());
+        backend.finish_stopped_memory_cleanup().await;
         let guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
             &backend.config().run_dir(),
             "kill-start",
