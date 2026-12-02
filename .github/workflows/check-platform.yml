@@ -74,7 +74,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/libkrunfw*
-          key: libkrunfw-${{ inputs.target }}-${{ hashFiles('vendor/libkrunfw/**', '.github/actions/cache-libkrunfw-kernel/action.yml', 'scripts/ci/build-libkrunfw.sh') }}
+          key: libkrunfw-${{ inputs.target }}-${{ env.LIBKRUNFW_VERSION }}-${{ env.LIBKRUNFW_ABI }}-${{ hashFiles('vendor/libkrunfw/**', '.github/actions/cache-libkrunfw-kernel/action.yml', 'scripts/ci/build-libkrunfw.sh') }}
 
       - name: Prepare kernel source (Linux)
         if: steps.cache-libkrunfw.outputs.cache-hit != 'true' && inputs.os == 'linux'
