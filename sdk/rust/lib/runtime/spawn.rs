@@ -326,6 +326,7 @@ impl LocalContext {
         let resolved_runtime = crate::setup::resolve_runtime(global)?;
         ensure_sigchld_handler_uses_alt_stack_before_spawn().await?;
         launch_contract::require_protected_guest_state(&resolved_runtime.msb_path).await?;
+        launch_contract::validate_hide_path(&resolved_runtime.msb_path, config).await?;
         let launch_contract = launch_contract::resolve(&resolved_runtime.msb_path).await?;
         let retention_supported = launch_contract.machine
             && launch_contract::supports_configuration_retention(&resolved_runtime.msb_path).await;

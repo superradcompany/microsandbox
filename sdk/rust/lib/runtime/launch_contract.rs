@@ -764,6 +764,7 @@ pub(crate) async fn validate_runtime_config(
         Err(error) => return Err(error),
     };
     require_protected_guest_state(&runtime.msb_path).await?;
+    validate_hide_path(&runtime.msb_path, config).await?;
     if needs_guard {
         let advertisement = capabilities(&runtime.msb_path).await?;
         require_restore_guard(
@@ -1089,6 +1090,28 @@ pub(crate) async fn require_restore_backing(path: &Path) -> MicrosandboxResult<(
         path,
         |capabilities| capabilities.required_restore_backing,
         "relaxed external-object validation with required resource backing",
+    )
+    .await
+}
+
+/// Probe only when a bind mount requests a hide-path list. Released `machine` runtimes
+/// advertise protocol 2 but decode mounts leniently and would drop the `hide-path=`
+/// option, re-exposing hidden host paths, so they must advertise `hide_path` explicitly.
+pub(crate) async fn validate_hide_path(
+    path: &Path,
+    config: &SandboxConfig,
+) -> MicrosandboxResult<()> {
+    let requested =
+        config.spec.mounts.iter().any(
+            |mount| matches!(mount, VolumeMount::Bind { hide_path, .. } if !hide_path.is_empty()),
+        );
+    if !requested {
+        return Ok(());
+    }
+    require_capability(
+        path,
+        |capabilities| capabilities.hide_path,
+        "bind mount hide-path lists",
     )
     .await
 }
@@ -2243,6 +2266,56 @@ mod tests {
             r#"printf '%s' '{"protocols":[2,1],"fs_state_limit":true}'"#,
         );
         validate_fs_state_limit(&path, &global).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hide_path_requires_an_advertising_runtime_only_when_requested() {
+        let _fixture_guard = PROBE_FIXTURES.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SandboxConfig::default();
+        // No hide-path list means no probe, so an absent runtime is fine.
+        validate_hide_path(&dir.path().join("no-probe"), &config)
+            .await
+            .unwrap();
+        config.spec.mounts = vec![
+            crate::sandbox::MountBuilder::new("/data")
+                .bind("/host/data")
+                .hide_path([".env"])
+                .build()
+                .unwrap(),
+        ];
+        // A failed probe is also a refusal: hide_path must never be assumed.
+        let path = script(dir.path(), "unprobeable-hide-path", "exit 1");
+        assert!(matches!(
+            validate_hide_path(&path, &config).await.unwrap_err(),
+            MicrosandboxError::Runtime(_)
+        ));
+        // Released machine runtimes advertise protocol 2 but omit `hide_path`; a lenient
+        // decoder would drop `hide-path=`, so they must be refused, not launched.
+        for response in [
+            r#"printf '%s' '{"protocols":[2,1]}'"#,
+            r#"printf '%s' '{"protocols":[2,1],"hide_path":false}'"#,
+            r#"printf '%s' '{"protocols":[1],"hide_path":true}'"#,
+        ] {
+            let path = script(dir.path(), "unsupported-hide-path", response);
+            let error = validate_hide_path(&path, &config).await.unwrap_err();
+            assert!(matches!(error, MicrosandboxError::Runtime(_)), "{error:?}");
+            assert!(error.to_string().contains("hide-path"), "{error}");
+        }
+        // A malformed advertisement is still a refusal, never an assumption of support.
+        let path = script(
+            dir.path(),
+            "malformed-hide-path",
+            r#"printf '%s' '{"protocols":[2,1],"hide_path":"true"}'"#,
+        );
+        assert!(validate_hide_path(&path, &config).await.is_err());
+        let path = script(
+            dir.path(),
+            "supports-hide-path",
+            r#"printf '%s' '{"protocols":[2,1],"hide_path":true}'"#,
+        );
+        validate_hide_path(&path, &config).await.unwrap();
     }
 
     #[cfg(unix)]

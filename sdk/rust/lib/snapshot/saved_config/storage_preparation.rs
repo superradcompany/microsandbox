@@ -208,6 +208,7 @@ pub fn prepare_storage_configuration(
         .iter()
         .map(|capture| (capture.mount_id.as_str(), capture))
         .collect();
+    let hide_path_by_guest = captured_hide_path_by_guest(manifest)?;
     let mut budget = InputBudget::default();
     let mut mounts = Vec::with_capacity(selection.mounts.len());
     let mut captured_owned_ids = Vec::new();
@@ -229,7 +230,7 @@ pub fn prepare_storage_configuration(
                 captured_owned_ids.push(mount_id.clone());
                 captured.mount.to_mount()
             } else {
-                prepare_mount(saved, inputs, &mut budget)?
+                prepare_mount(saved, inputs, &mut budget, &hide_path_by_guest)?
             }
         };
         mounts.push(mount);
@@ -261,10 +262,27 @@ pub fn prepare_storage_configuration(
     })
 }
 
+/// Bind-mount hide-path policies are owned by the manifest's must-understand
+/// `microsandbox.bind-mount-hide_path` extension, not by the portable document.
+/// Join them back by guest path so a reconstructed bind is not silently weakened.
+fn captured_hide_path_by_guest(
+    manifest: &Manifest,
+) -> MicrosandboxResult<BTreeMap<String, Vec<String>>> {
+    let policies = manifest
+        .external_mount_policies()
+        .map_err(|_| error("SCFG_IDENTITY", "invalid captured hide-path inventory"))?;
+    Ok(policies
+        .unwrap_or_default()
+        .into_iter()
+        .map(|policy| (policy.guest_path, policy.hide_path))
+        .collect())
+}
+
 fn prepare_mount(
     source: &SavedMount,
     inputs: &BTreeMap<String, StorageBindingInput>,
     budget: &mut InputBudget,
+    hide_path_by_guest: &BTreeMap<String, Vec<String>>,
 ) -> MicrosandboxResult<VolumeMount> {
     Ok(match source {
         SavedMount::Bind {
@@ -286,6 +304,7 @@ fn prepare_mount(
                 host_permissions: destination_host_permissions,
                 follow_root_symlinks: destination_follow_root_symlinks,
                 quota_mib: destination_quota_mib,
+                hide_path: destination_hide_path,
                 ..
             } = &mut mount
             {
@@ -294,6 +313,13 @@ fn prepare_mount(
                 *destination_host_permissions = *host_permissions;
                 *destination_follow_root_symlinks = *follow_root_symlinks;
                 *destination_quota_mib = *quota_mib;
+                // The portable document does not own the hide_path policy; it lives in
+                // the manifest's must-understand extension. Re-apply it by guest path so
+                // a reconstructed bind is not silently weakened.
+                *destination_hide_path = hide_path_by_guest
+                    .get(guest.as_str())
+                    .cloned()
+                    .unwrap_or_default();
             }
             mount
         }

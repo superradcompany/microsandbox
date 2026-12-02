@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
+use microsandbox_types::snapshot::ExternalMountPolicy;
 use microsandbox_types::snapshot::saved_config::{
     MAX_SAVED_CONFIG_BYTES, MAX_SAVED_TEXT_BYTES, SavedBindRootKind, SavedBindingReference,
     SavedMount, SavedMountOptions, SavedNamedStorage, SavedOrigin, SavedStorageConfig,
@@ -155,6 +156,39 @@ fn prepares_shared_backing_each_mount_policy_and_routes_without_source_lookup() 
     assert_eq!(plan.selection().remaining_bindings.len(), 2);
     assert_eq!(serde_json::to_vec(&saved).unwrap(), original);
     assert!(!format!("{inputs:?} {plan:?}").contains("SENTINEL"));
+}
+
+#[test]
+fn reconstructed_bind_reapplies_the_captured_hide_path_policy() {
+    let mut manifest = manifest(false);
+    manifest
+        .set_external_mount_policies(vec![ExternalMountPolicy {
+            guest_path: "/data".into(),
+            hide_path: vec![".env".into(), "sub/secret".into()],
+        }])
+        .unwrap();
+    let saved = source(vec![bind("/data", "data")], vec![]);
+    let inputs = BTreeMap::from([(
+        "data".into(),
+        StorageBindingInput::FilesystemDirectory("bound/SENTINEL".into()),
+    )]);
+    let plan = prepare_storage_configuration(
+        &saved,
+        &manifest,
+        &SandboxSpecPatch::new(),
+        SnapshotConfigMode::Saved,
+        false,
+        &inputs,
+    )
+    .unwrap();
+    let mut destination = SandboxSpec::default();
+    plan.apply_to(&mut destination).unwrap();
+    let VolumeMount::Bind { hide_path, .. } = &destination.mounts[0] else {
+        panic!()
+    };
+    // The document does not carry the policy; restore joins it from the extension so a
+    // reconstructed bind cannot silently drop the captured hide_path list.
+    assert_eq!(hide_path, &[".env".to_string(), "sub/secret".to_string()]);
 }
 
 #[test]
