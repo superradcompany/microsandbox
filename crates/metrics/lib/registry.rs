@@ -2878,9 +2878,10 @@ mod tests {
                     upper_host_allocated_bytes: None,
                 };
                 writer_clone.write_sample(sample).unwrap();
-                // Yield occasionally so the reader has a quiescent window;
+                // Pause briefly so the reader has a quiescent window across
+                // cores (yield_now alone starves readers on multi-core ARM64);
                 // production writers sample at ~1 Hz, not in a tight loop.
-                std::thread::yield_now();
+                thread::sleep(Duration::from_micros(50));
             }
         });
 
