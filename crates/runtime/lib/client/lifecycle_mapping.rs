@@ -178,11 +178,23 @@ mod tests {
                 }
             }
             let probe = open_lock_file(&path).unwrap();
-            assert_eq!(
-                try_lock_exclusive(&probe).unwrap(),
-                mode == "collision",
-                "only a successful witness must fence legacy reaping"
-            );
+            if mode == "collision" {
+                // Another parallel Command::spawn may briefly inherit the CLOEXEC witness
+                // between fork and exec before `drop(locked)` takes effect process-wide.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !try_lock_exclusive(&probe).unwrap() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "only a successful witness must fence legacy reaping"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                assert!(
+                    !try_lock_exclusive(&probe).unwrap(),
+                    "only a successful witness must fence legacy reaping"
+                );
+            }
             child.0.stdin.take().unwrap().write_all(b"x").unwrap();
             assert!(child.0.wait().unwrap().success());
             // Another parallel Command::spawn may briefly inherit the CLOEXEC witness

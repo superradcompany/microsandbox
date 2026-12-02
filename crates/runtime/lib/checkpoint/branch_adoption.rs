@@ -890,7 +890,16 @@ mod tests {
         adopted.file().read_exact_at(&mut bytes, 0).unwrap();
         assert_eq!(&bytes, b"legacy-bytes");
         drop(old_pin);
-        assert!(microsandbox_utils::process_lock::try_lock_exclusive(&lease_file).unwrap());
+        // Another parallel test's Command::spawn may briefly inherit the CLOEXEC lease fd
+        // between fork and exec; wait briefly for that exec to release the flock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !microsandbox_utils::process_lock::try_lock_exclusive(&lease_file).unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dropping old_pin must release the source lease lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(lease.exists());
     }
 
