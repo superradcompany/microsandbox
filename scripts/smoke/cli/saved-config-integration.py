@@ -75,6 +75,8 @@ def released_launch_runtime(args, root, version):
 def extract_tests(args, root):
     if args.test_binary:
         return None
+    if getattr(args, "extracted_archive", None):
+        return args.extracted_archive / "target"
     # The archive contains the whole workspace. Re-extracting it for every
     # runtime dominates the matrix and can exhaust the CI step's deadline.
     extracted = root / "tests"
@@ -306,6 +308,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("build/saved-config-integration-results"))
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--archive", type=Path)
+    mode.add_argument("--extracted-archive", type=Path)
     mode.add_argument("--test-binary", type=Path)
     args = parser.parse_args()
     for name, path in vars(args).items():
