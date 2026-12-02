@@ -2853,6 +2853,8 @@ mod tests {
 
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_w = Arc::clone(&stop);
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_w = Arc::clone(&ready);
         let writer_clone = writer.clone();
         let writer_thread = thread::spawn(move || {
             let mut counter: u64 = 0;
@@ -2878,12 +2880,19 @@ mod tests {
                     upper_host_allocated_bytes: None,
                 };
                 writer_clone.write_sample(sample).unwrap();
+                ready_w.store(true, Ordering::Release);
                 // Pause briefly so the reader has a quiescent window across
                 // cores (yield_now alone starves readers on multi-core ARM64);
                 // production writers sample at ~1 Hz, not in a tight loop.
                 thread::sleep(Duration::from_micros(50));
             }
         });
+
+        // Wait for the writer thread to publish its first sample so the
+        // reader loop cannot finish all 1,000 snapshots before thread startup.
+        while !ready.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
 
         // Coherence check: any snapshot we manage to read must have all five
         // counter fields equal. The seqlock retries internally; on extreme
