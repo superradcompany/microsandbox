@@ -679,3 +679,47 @@ async fn metrics_stream_keeps_running_through_a_missing_slot() {
     assert_eq!(stream.next().await.unwrap().unwrap().memory_bytes, 5);
     cleanup(&names);
 }
+
+#[tokio::test]
+async fn metrics_stream_ends_when_the_runtime_process_is_gone() {
+    use futures::StreamExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut local = LocalContext::builder().home(home.path()).build().unwrap();
+    let tag = Utc::now().timestamp_nanos_opt().unwrap() as u64;
+    Arc::get_mut(&mut local.inner)
+        .unwrap()
+        .metrics_registry_names = vec![format!("/msb-stream-{tag:x}")];
+    let mut config = SandboxConfig::default();
+    config.spec.name = "stream-crashed".into();
+    let names = local.inner.metrics_registry_names.clone();
+
+    let pools = local.db().await.unwrap();
+    let id = LocalContext::insert_sandbox_record(pools.write(), &config)
+        .await
+        .unwrap();
+    // The catalog still reports a `Running` run, but no process owns it — an
+    // external kill or crash that never ran the exit callback.
+    run::Entity::insert(run::ActiveModel {
+        sandbox_id: Set(id),
+        pid: Set(Some(i32::MAX)),
+        status: Set(run::RunStatus::Running),
+        started_at: Set(Some(Utc::now().naive_utc())),
+        ..Default::default()
+    })
+    .exec(pools.write())
+    .await
+    .unwrap();
+
+    let mut stream = crate::sandbox::metrics::local_metrics_stream(
+        Arc::new(local),
+        "stream-crashed".into(),
+        config,
+        std::time::Duration::from_millis(1),
+    );
+
+    // The owning runtime is gone, so the stream ends instead of erroring every
+    // tick on the now-unverifiable slot.
+    assert!(stream.next().await.is_none());
+    cleanup(&names);
+}

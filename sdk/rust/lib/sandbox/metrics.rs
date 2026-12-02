@@ -17,6 +17,8 @@ use microsandbox_db::DbReadConnection;
 #[cfg(feature = "local")]
 use microsandbox_metrics::{LiveMetric, LiveMetricState};
 #[cfg(feature = "local")]
+use microsandbox_utils::process::pid_is_alive;
+#[cfg(feature = "local")]
 use sea_orm::{ColumnTrait, QueryFilter};
 
 use crate::MicrosandboxResult;
@@ -186,11 +188,12 @@ pub(crate) async fn local_metrics(
 ///
 /// The stream is pinned to the run it first observes and ends once that run is
 /// no longer the active `Running` run: when the sandbox stops or exits, when a
-/// restart supersedes it with a new run, or when the name is removed from the
-/// catalog. A caller that restarts the sandbox opens a fresh stream, which
-/// observes the new run. Transient conditions — a missing metrics slot or a
-/// catalog read error — still surface as per-tick error items rather than
-/// ending the stream.
+/// restart supersedes it with a new run, when the owning runtime process is
+/// gone (a crash or external kill that skipped the exit callback), or when the
+/// name is removed from the catalog. A caller that restarts the sandbox opens a
+/// fresh stream, which observes the new run. Transient conditions — a missing
+/// metrics slot or a catalog read error while the owning runtime is alive —
+/// still surface as per-tick error items rather than ending the stream.
 #[cfg(feature = "local")]
 pub(crate) fn local_metrics_stream(
     backend: Arc<dyn Context>,
@@ -263,6 +266,15 @@ pub(crate) fn local_metrics_stream(
             // A different run is now active — a restart or a reused name
             // superseded the observed run. End the pinned stream.
             if observed_run.is_some_and(|observed| observed != active_run.id) {
+                return None;
+            }
+            // A `Running` run can outlive its runtime process: an external kill
+            // or a crash before the exit callback leaves the catalog row
+            // `Running` and its metrics slot unverified, with no observer to
+            // clear them. The owning process is the authority for liveness, so
+            // end the stream once it is gone instead of emitting a missing-slot
+            // error every tick.
+            if active_run.pid.is_none_or(|pid| !pid_is_alive(pid)) {
                 return None;
             }
             let effective = model_effective_config(&model).unwrap_or_else(|| config.clone());
