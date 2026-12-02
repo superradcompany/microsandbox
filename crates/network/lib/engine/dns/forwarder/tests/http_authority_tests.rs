@@ -1,31 +1,52 @@
 //! Synthetic TTL-zero DNS replies exercise the real forwarder and HTTP parser.
 
+use std::sync::atomic::AtomicU32;
+
+use httlib_hpack::Encoder;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
+
 use super::*;
-use crate::secrets::config::{HostPattern, SecretEntry, SecretSubstitution, SecretsConfig};
+use crate::engine::tcp::connection::ProxyConnectState;
+use crate::engine::tcp::proxy::TcpProxy;
+use crate::engine::tcp::upstream::UpstreamTcpTarget;
+use crate::policy::{EgressEvaluation, HostnameSource};
+use crate::secrets::config::{
+    HostPattern, SecretEntry, SecretSubstitution, SecretViolationAction, SecretsConfig,
+};
 use crate::secrets::handler::SecretsHandler;
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
 
 // A public address in synthetic replies; no connection is made to it.
 const PUBLIC: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
 
+//--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
 struct TtlZeroFixture {
     forwarder: Arc<DnsForwarder>,
-    answer: Arc<std::sync::atomic::AtomicU32>,
+    answer: Arc<AtomicU32>,
     hits: Arc<AtomicUsize>,
-    server: tokio::task::JoinHandle<()>,
+    server: JoinHandle<()>,
 }
 
-impl Drop for TtlZeroFixture {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
-}
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
 
 impl TtlZeroFixture {
     async fn new() -> Self {
-        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream = socket.local_addr().unwrap();
-        let answer = Arc::new(std::sync::atomic::AtomicU32::new(u32::from(PUBLIC)));
+        let answer = Arc::new(AtomicU32::new(u32::from(PUBLIC)));
         let hits = Arc::new(AtomicUsize::new(0));
         let server_answer = answer.clone();
         let server_hits = hits.clone();
@@ -94,6 +115,53 @@ impl TtlZeroFixture {
     }
 }
 
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl Drop for TtlZeroFixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// One HTTP/2 preface plus a HEADERS frame (END_STREAM | END_HEADERS) on stream 1.
+fn h2_request(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut encoder = Encoder::default();
+    let mut headers = Vec::new();
+    for (name, value) in fields {
+        encoder
+            .encode(
+                (name.to_vec(), value.to_vec(), Encoder::NEVER_INDEXED),
+                &mut headers,
+            )
+            .unwrap();
+    }
+    let len = headers.len();
+    let mut request = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    request.extend_from_slice(&[
+        (len >> 16) as u8,
+        (len >> 8) as u8,
+        len as u8,
+        1,
+        5,
+        0,
+        0,
+        0,
+        1,
+    ]);
+    request.extend_from_slice(&headers);
+    request
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
 #[tokio::test]
 async fn http_authority_ttl_zero_first_request_refreshes_same_answer() {
     let fixture = TtlZeroFixture::new().await;
@@ -117,13 +185,8 @@ async fn http_authority_ttl_zero_keep_alive_second_request_refreshes() {
 
 #[tokio::test]
 async fn http_authority_ttl_zero_tcp_relay_keeps_connection_after_expiry() {
-    use crate::engine::tcp::connection::ProxyConnectState;
-    use crate::engine::tcp::proxy::TcpProxy;
-    use crate::engine::tcp::upstream::UpstreamTcpTarget;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let fixture = TtlZeroFixture::new().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         // Both requests must reach the same accepted TCP stream.
@@ -138,8 +201,8 @@ async fn http_authority_ttl_zero_tcp_relay_keeps_connection_after_expiry() {
                 .unwrap();
         }
     });
-    let (from_guest, guest_rx) = tokio::sync::mpsc::channel(8);
-    let (guest_tx, mut to_guest) = tokio::sync::mpsc::channel(8);
+    let (from_guest, guest_rx) = mpsc::channel(8);
+    let (guest_tx, mut to_guest) = mpsc::channel(8);
     from_guest.send(Bytes::from_static(REQUEST)).await.unwrap();
     let relay = tokio::spawn(
         TcpProxy::new(
@@ -193,7 +256,7 @@ async fn http_authority_ttl_zero_private_fresh_answer_denies() {
 
     assert_eq!(
         handler.substitute(REQUEST).await.unwrap_err(),
-        crate::secrets::config::SecretViolationAction::Block
+        SecretViolationAction::Block
     );
     assert_eq!(fixture.hits.load(Ordering::SeqCst), 2);
     assert!(
@@ -209,10 +272,10 @@ async fn http_authority_ttl_zero_refresh_keeps_secret_host_bound() {
     let fixture = TtlZeroFixture::new().await;
     let secrets = SecretsConfig {
         passthrough_hosts: None,
-        violation_action: crate::secrets::config::SecretViolationAction::Block,
+        violation_action: SecretViolationAction::Block,
         secrets: vec![SecretEntry {
             env_var: "TEST_KEY".into(),
-            value: zeroize::Zeroizing::new("synthetic-authority-secret".into()),
+            value: Zeroizing::new("synthetic-authority-secret".into()),
             source: None,
             placeholder: "$KEY".into(),
             allowed_hosts: vec![HostPattern::Exact("example.com".into())],
@@ -248,16 +311,16 @@ async fn http_authority_ttl_zero_refresh_keeps_secret_host_bound() {
                 SocketAddr::new(PUBLIC.into(), 80),
                 Protocol::Tcp,
                 &fixture.forwarder.shared,
-                crate::policy::HostnameSource::Sni("other.example")
+                HostnameSource::Sni("other.example")
             ),
-        crate::policy::EgressEvaluation::Allow
+        EgressEvaluation::Allow
     );
     assert_eq!(
         handler
             .substitute(b"GET / HTTP/1.1\r\nHost: other.example\r\nAuth: $KEY\r\n\r\n")
             .await
             .unwrap_err(),
-        crate::secrets::config::SecretViolationAction::Block
+        SecretViolationAction::Block
     );
     assert_eq!(fixture.hits.load(Ordering::SeqCst), 2);
 }
@@ -276,37 +339,4 @@ async fn http_authority_ttl_zero_http2_refreshes_authority() {
 
     assert!(!handler.substitute(&request).await.unwrap().is_empty());
     assert_eq!(fixture.hits.load(Ordering::SeqCst), 2);
-}
-
-/// One HTTP/2 preface plus a HEADERS frame (END_STREAM | END_HEADERS) on stream 1.
-fn h2_request(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let mut encoder = httlib_hpack::Encoder::default();
-    let mut headers = Vec::new();
-    for (name, value) in fields {
-        encoder
-            .encode(
-                (
-                    name.to_vec(),
-                    value.to_vec(),
-                    httlib_hpack::Encoder::NEVER_INDEXED,
-                ),
-                &mut headers,
-            )
-            .unwrap();
-    }
-    let len = headers.len();
-    let mut request = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-    request.extend_from_slice(&[
-        (len >> 16) as u8,
-        (len >> 8) as u8,
-        len as u8,
-        1,
-        5,
-        0,
-        0,
-        0,
-        1,
-    ]);
-    request.extend_from_slice(&headers);
-    request
 }
