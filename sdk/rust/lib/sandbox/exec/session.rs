@@ -302,7 +302,9 @@ impl ExecOptionsBuilder {
 
     /// Finalize the options. Called automatically when using the closure form.
     ///
-    /// Returns an error if any rlimit entry has `soft > hard`.
+    /// Returns an error if any rlimit entry has `soft > hard`, or if any env
+    /// entry has an empty key, a key containing `=` or NUL, or a value
+    /// containing NUL. Empty values and values containing `=` are accepted.
     pub fn build(self) -> MicrosandboxResult<ExecOptions> {
         validate_rlimits(&self.options.rlimits)?;
         for var in &self.options.env {
