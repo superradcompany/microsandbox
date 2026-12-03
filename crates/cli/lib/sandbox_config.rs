@@ -5,17 +5,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use microsandbox::SandboxConfigPatch;
 use microsandbox::sandbox::{
-    DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, MountBuilder, Patch,
-    PullPolicy, Rlimit, RlimitResource, SandboxBuilder, SandboxPolicyPatch, SandboxResourcesPatch,
-    SandboxRuntimeOptionsPatch, SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount,
+    DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, ImageBuilder,
+    IntoImage, MountBuilder, Patch, PullPolicy, Rlimit, RlimitResource, RootfsSource,
+    SandboxBuilder, SandboxPolicyPatch, SandboxResourcesPatch, SandboxRuntimeOptionsPatch,
+    SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount,
 };
 #[cfg(feature = "net")]
 use microsandbox::sandbox::{
     DnsConfigPatch, HttpConfigPatch, NetworkPolicy, NetworkProfile, NetworkSpecPatch,
     SecretsConfigPatch, TlsConfigPatch,
 };
+use microsandbox::{SandboxConfig, SandboxConfigPatch};
 use microsandbox_image::RegistryAuth;
 use microsandbox_types::HttpDenyResponseFormat;
 use microsandbox_types_macros::ConfigPatch;
@@ -608,25 +609,44 @@ impl ResolvedImage {
     pub fn apply(&self, builder: SandboxBuilder) -> anyhow::Result<SandboxBuilder> {
         Ok(match self {
             Self::Image(image) => builder.override_image(image.as_str()),
+            Self::Snapshot(snapshot) => builder.override_snapshot(snapshot),
+            _ => {
+                let image = self.image_builder()?;
+                builder.override_image_with(|_| image)
+            }
+        })
+    }
+
+    fn rootfs_source(&self) -> anyhow::Result<RootfsSource> {
+        match self {
+            Self::Image(image) => Ok(image.as_str().into_rootfs_source()?),
+            _ => Ok(self.image_builder()?.build()?),
+        }
+    }
+
+    fn image_builder(&self) -> anyhow::Result<ImageBuilder> {
+        let image = ImageBuilder::new();
+        Ok(match self {
             Self::Oci {
                 reference,
                 upper_size,
             } => match upper_size {
-                Some(value) => {
-                    let size = parse_size("image.upper_size", value)?;
-                    builder.override_image_with(|image| image.oci(reference).root_disk(size))
-                }
-                None => builder.override_image_with(|image| image.oci(reference)),
+                Some(value) => image
+                    .oci(reference)
+                    .root_disk(parse_size("image.upper_size", value)?),
+                None => image.oci(reference),
             },
-            Self::Disk { path, fstype } => builder.override_image_with(|mut image| {
-                image = image.disk(path);
-                if let Some(fstype) = fstype {
-                    image = image.fstype(fstype);
+            Self::Disk { path, fstype } => {
+                let image = image.disk(path);
+                match fstype {
+                    Some(fstype) => image.fstype(fstype),
+                    None => image,
                 }
-                image
-            }),
-            Self::Bind(path) => builder.override_image_with(|image| image.bind(path)),
-            Self::Snapshot(snapshot) => builder.override_snapshot(snapshot),
+            }
+            Self::Bind(path) => image.bind(path),
+            Self::Image(_) | Self::Snapshot(_) => {
+                unreachable!("handled before image builder lowering")
+            }
         })
     }
 
@@ -688,6 +708,44 @@ impl From<HostPermissionsInput> for HostPermissions {
 
 /// Load and merge the root and scoped sparse configuration inputs.
 pub fn resolve(sources: &SandboxConfigSources) -> anyhow::Result<ResolvedSandboxConfig> {
+    resolve_with_host_sources(sources, true)
+}
+
+/// Check a complete Sandboxfile without a backend, network, or runtime state.
+pub fn check(sources: &SandboxConfigSources) -> anyhow::Result<()> {
+    let resolved = resolve_with_host_sources(sources, false)?;
+    let image = resolved.image.ok_or_else(|| {
+        anyhow::anyhow!("missing required sandbox field `image`; set `image` in the checked file")
+    })?;
+    let mut patch = SandboxConfigPatch::new().spec(resolved.config_patch);
+    patch.spec.name = Some("config-check".to_string());
+    let snapshot = if let ResolvedImage::Snapshot(source) = &image {
+        use crate::snapshot_source::{SnapshotLaunchSource, SnapshotSourceArgs};
+
+        let source = SnapshotSourceArgs::default()
+            .resolve(Some(source), false)?
+            .expect("a configured snapshot supplies a source")
+            .anchor_paths(&std::env::current_dir()?)?;
+        Some(match source {
+            SnapshotLaunchSource::Group { name, .. } => {
+                microsandbox::snapshot::SnapshotReference::auto(name)
+            }
+            SnapshotLaunchSource::Paths { paths, .. } => {
+                microsandbox::snapshot::SnapshotReference::path(paths[0].to_string_lossy())
+            }
+        })
+    } else {
+        patch.spec.image = Some(image.rootfs_source()?);
+        None
+    };
+    SandboxConfig::validate_offline(patch, snapshot)?;
+    Ok(())
+}
+
+fn resolve_with_host_sources(
+    sources: &SandboxConfigSources,
+    inspect_host_sources: bool,
+) -> anyhow::Result<ResolvedSandboxConfig> {
     let mut input = SandboxConfigInput::default();
     let mut image = None;
     let mut registry_auth = None;
@@ -795,7 +853,7 @@ pub fn resolve(sources: &SandboxConfigSources) -> anyhow::Result<ResolvedSandbox
         validate_script_name(name)?;
     }
 
-    let config_patch = materialize_config_patch(&input)?;
+    let config_patch = materialize_config_patch(&input, inspect_host_sources)?;
     #[cfg(feature = "net")]
     let config_patch = {
         let network = materialize_network_patch(
@@ -1199,7 +1257,10 @@ fn bind_mount_separator(spec: &str) -> Option<usize> {
 // Functions: Image and Runtime
 //--------------------------------------------------------------------------------------------------
 
-fn materialize_config_patch(input: &SandboxConfigInput) -> anyhow::Result<SandboxSpecPatch> {
+fn materialize_config_patch(
+    input: &SandboxConfigInput,
+    inspect_host_sources: bool,
+) -> anyhow::Result<SandboxSpecPatch> {
     let mut config_patch = SandboxSpecPatch::new();
     if let Some(policy) = input.pull_policy {
         config_patch = config_patch.pull_policy(match policy {
@@ -1299,14 +1360,14 @@ fn materialize_config_patch(input: &SandboxConfigInput) -> anyhow::Result<Sandbo
     }
     if input.patch_files.is_some() || input.patches.is_some() {
         let mut patches = match &input.patch_files {
-            Some(paths) => materialize_patch_files(paths)?,
+            Some(paths) => materialize_patch_files(paths, inspect_host_sources)?,
             None => Vec::new(),
         };
         if let Some(inline) = &input.patches {
             patches.extend(
                 inline
                     .iter()
-                    .map(materialize_patch)
+                    .map(|input| materialize_patch(input, inspect_host_sources))
                     .collect::<anyhow::Result<Vec<_>>>()?,
             );
         }
@@ -1517,20 +1578,23 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
     mount.build().map_err(Into::into)
 }
 
-fn materialize_patch_files(paths: &[PathBuf]) -> anyhow::Result<Vec<Patch>> {
+fn materialize_patch_files(
+    paths: &[PathBuf],
+    inspect_host_sources: bool,
+) -> anyhow::Result<Vec<Patch>> {
     let mut patches = Vec::new();
     for path in paths {
         let mut patch_file = load_typed::<PatchFileInput>(path, "rootfs patch file")?;
         let base = config_base(path)?;
         absolutize_patch_inputs(&mut patch_file.patches, &base);
         for input in &patch_file.patches {
-            patches.push(materialize_patch(input)?);
+            patches.push(materialize_patch(input, inspect_host_sources)?);
         }
     }
     Ok(patches)
 }
 
-fn materialize_patch(input: &PatchInput) -> anyhow::Result<Patch> {
+fn materialize_patch(input: &PatchInput, inspect_host_sources: bool) -> anyhow::Result<Patch> {
     match input {
         PatchInput::Text(input) => Ok(Patch::Text {
             path: validate_guest_path("patch.text.path", &input.path)?,
@@ -1547,7 +1611,9 @@ fn materialize_patch(input: &PatchInput) -> anyhow::Result<Patch> {
             replace: input.replace,
         }),
         PatchInput::CopyFile(input) => {
-            validate_host_patch_source("patch.copy_file.src", &input.src, false)?;
+            if inspect_host_sources {
+                validate_host_patch_source("patch.copy_file.src", &input.src, false)?;
+            }
             Ok(Patch::CopyFile {
                 src: input.src.clone(),
                 dst: validate_guest_path("patch.copy_file.dst", &input.dst)?,
@@ -1556,7 +1622,9 @@ fn materialize_patch(input: &PatchInput) -> anyhow::Result<Patch> {
             })
         }
         PatchInput::CopyDir(input) => {
-            validate_host_patch_source("patch.copy_dir.src", &input.src, true)?;
+            if inspect_host_sources {
+                validate_host_patch_source("patch.copy_dir.src", &input.src, true)?;
+            }
             Ok(Patch::CopyDir {
                 src: input.src.clone(),
                 dst: validate_guest_path("patch.copy_dir.dst", &input.dst)?,
@@ -3423,7 +3491,7 @@ network:
             replace: false,
         });
 
-        let error = materialize_patch(&input).unwrap_err().to_string();
+        let error = materialize_patch(&input, true).unwrap_err().to_string();
         assert!(error.contains("patch.copy_file.src"));
     }
 }
