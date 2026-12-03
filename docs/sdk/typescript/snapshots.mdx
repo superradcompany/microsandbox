@@ -947,7 +947,7 @@ With divergent tips, the existing head stays selected; a new group has no head. 
 #### <span className="msb-recv">handle.</span><span className="msb-hn">checkpoint()</span>
 
 ```typescript
-snapshot(name: string): Promise<Checkpoint>
+checkpoint(name: string): Promise<Checkpoint>
 ```
 
 Checkpoint this sandbox into its default group with the given member name. Called on a [`Sandbox`](/sdk/typescript/sandbox#sandbox). Local live disk captures preserve the source's running or paused state. Cloud requires a stopped persistent source. Use the returned artifact path or `sandbox:member` to open it later.
