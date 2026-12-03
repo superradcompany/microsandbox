@@ -118,7 +118,7 @@ export class RemoteContextBuilder {
   requestTimeoutMs(requestTimeoutMs: number): this { this.options = { ...this.options, requestTimeoutMs }; return this; }
   computeType(computeType: ComputeType): this;
   /** @deprecated Use `"performance"` instead. */
-  computeType(computeType: "standard"): this;
+  computeType(computeType: ComputeType | "standard"): this;
   computeType(computeType: ComputeType | "standard"): this { this.options = { ...this.options, computeType }; return this; }
   userAgent(userAgent: string): this { this.options = { ...this.options, userAgent }; return this; }
   build(): RemoteContext {
