@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use microsandbox_types::{
     HostPermissions, MountOptions, NetworkSpecPatch, SandboxPolicyPatch, SandboxResources,
     SandboxResourcesPatch, SandboxRuntimeOptionsPatch, SandboxSpec, SandboxSpecPatch,
-    SecurityProfile, StatVirtualization, VolumeMount,
+    SecurityProfile, StatVirtualization,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -55,15 +55,15 @@ fn destination_inputs_compose_families_without_reapplying_the_raw_patch() {
         .resources(SandboxResourcesPatch::new().cpus(3))
         .lifecycle(SandboxPolicyPatch::new().ephemeral(true))
         .network(NetworkSpecPatch::new().max_udp_connections(0))
-        .mounts(vec![VolumeMount::Bind {
-            host: "/missing/MOUNT_SENTINEL".into(),
-            guest: "/data".into(),
-            options: MountOptions::default(),
-            stat_virtualization: StatVirtualization::Strict,
-            host_permissions: HostPermissions::Private,
-            follow_root_symlinks: false,
-            quota_mib: Some(7),
-        }]);
+        .mounts(vec![crate::sandbox::bind_mount_with(
+            "/missing/MOUNT_SENTINEL",
+            "/data",
+            MountOptions::default(),
+            StatVirtualization::Strict,
+            HostPermissions::Private,
+            false,
+            Some(7),
+        )]);
     let inputs = prepare(
         &saved,
         &explicit,

@@ -988,6 +988,17 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
     {
         return Err(unsupported("named volume inline create"));
     }
+    // The cloud wire format has no hide_path field, so a non-empty hide-path list would
+    // silently create a sandbox that exposes the files the caller asked to
+    // hide; hide-path lists are only enforceable on host bind mounts.
+    if config
+        .spec
+        .mounts
+        .iter()
+        .any(|mount| matches!(mount, VolumeMount::Bind { hide_path, .. } if !hide_path.is_empty()))
+    {
+        return Err(unsupported("bind mount hide-path list"));
+    }
     if config
         .spec
         .mounts
@@ -2688,6 +2699,20 @@ mod tests {
     }
 
     #[test]
+    fn cloud_create_request_rejects_bind_mount_hide_path_list() {
+        let mut config = base_cloud_config();
+        config.spec.mounts.push(
+            crate::sandbox::MountBuilder::new("/data")
+                .bind("/data")
+                .hide_path([".env"])
+                .build()
+                .unwrap(),
+        );
+
+        assert_unsupported_config_field(config, "bind mount hide-path list");
+    }
+
+    #[test]
     fn cloud_create_rejects_owned_storage_before_sending_request() {
         for mount in [
             crate::sandbox::MountBuilder::new("/data")
@@ -2715,19 +2740,19 @@ mod tests {
     #[test]
     fn cloud_create_request_preserves_mount_owner() {
         let mut config = base_cloud_config();
-        config.spec.mounts.push(VolumeMount::Bind {
-            host: "/host/data".into(),
-            guest: "/data".into(),
-            options: MountOptions {
+        config.spec.mounts.push(crate::sandbox::bind_mount_with(
+            "/host/data",
+            "/data",
+            MountOptions {
                 override_uid: Some(1000),
                 override_gid: Some(1000),
                 ..MountOptions::default()
             },
-            stat_virtualization: StatVirtualization::Strict,
-            host_permissions: HostPermissions::Private,
-            follow_root_symlinks: false,
-            quota_mib: None,
-        });
+            StatVirtualization::Strict,
+            HostPermissions::Private,
+            false,
+            None,
+        ));
 
         let request = CloudCreateBody::try_from(config).unwrap();
         let body = serde_json::to_value(request).unwrap();

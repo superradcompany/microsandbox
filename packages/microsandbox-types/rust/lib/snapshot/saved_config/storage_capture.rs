@@ -101,6 +101,13 @@ impl SavedMount {
                     host_permissions,
                     follow_root_symlinks,
                     quota_mib,
+                    // A bind mount's hide_path policy is owned by the separate
+                    // must-understand `microsandbox.bind-mount-hide_path` extension, not
+                    // by this portable document. It is deliberately not projected here;
+                    // restore joins it back by guest path so the policy is never silently
+                    // dropped. Keep destructuring the field so a future source field still
+                    // forces a policy decision.
+                    hide_path: _,
                 },
                 Some(SavedExternalMountCapture::Bind { binding, root_kind }),
             ) => Self::Bind {

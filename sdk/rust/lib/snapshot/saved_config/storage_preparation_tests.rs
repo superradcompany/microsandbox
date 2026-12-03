@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
+use microsandbox_types::snapshot::ExternalMountPolicy;
 use microsandbox_types::snapshot::saved_config::{
     MAX_SAVED_CONFIG_BYTES, MAX_SAVED_TEXT_BYTES, SavedBindRootKind, SavedBindingReference,
     SavedMount, SavedMountOptions, SavedNamedStorage, SavedOrigin, SavedStorageConfig,
@@ -158,6 +159,39 @@ fn prepares_shared_backing_each_mount_policy_and_routes_without_source_lookup() 
 }
 
 #[test]
+fn reconstructed_bind_reapplies_the_captured_hide_path_policy() {
+    let mut manifest = manifest(false);
+    manifest
+        .set_external_mount_policies(vec![ExternalMountPolicy {
+            guest_path: "/data".into(),
+            hide_path: vec![".env".into(), "sub/secret".into()],
+        }])
+        .unwrap();
+    let saved = source(vec![bind("/data", "data")], vec![]);
+    let inputs = BTreeMap::from([(
+        "data".into(),
+        StorageBindingInput::FilesystemDirectory("bound/SENTINEL".into()),
+    )]);
+    let plan = prepare_storage_configuration(
+        &saved,
+        &manifest,
+        &SandboxSpecPatch::new(),
+        SnapshotConfigMode::Saved,
+        false,
+        &inputs,
+    )
+    .unwrap();
+    let mut destination = SandboxSpec::default();
+    plan.apply_to(&mut destination).unwrap();
+    let VolumeMount::Bind { hide_path, .. } = &destination.mounts[0] else {
+        panic!()
+    };
+    // The document does not carry the policy; restore joins it from the extension so a
+    // reconstructed bind cannot silently drop the captured hide_path list.
+    assert_eq!(hide_path, &[".env".to_string(), "sub/secret".to_string()]);
+}
+
+#[test]
 fn named_disk_and_external_image_preserve_semantics_without_provisioning() {
     let saved = source(
         vec![
@@ -226,15 +260,15 @@ fn named_disk_and_external_image_preserve_semantics_without_provisioning() {
 #[test]
 fn explicit_mapping_masks_only_its_consumer_of_a_shared_binding() {
     let saved = source(vec![bind("/a", "shared"), bind("/b", "shared")], vec![]);
-    let explicit = SandboxSpecPatch::new().mounts(vec![VolumeMount::Bind {
-        host: "explicit/SENTINEL".into(),
-        guest: "/a".into(),
-        options: MountOptions::default(),
-        stat_virtualization: StatVirtualization::Strict,
-        host_permissions: HostPermissions::Private,
-        follow_root_symlinks: false,
-        quota_mib: Some(99),
-    }]);
+    let explicit = SandboxSpecPatch::new().mounts(vec![crate::sandbox::bind_mount_with(
+        "explicit/SENTINEL",
+        "/a",
+        MountOptions::default(),
+        StatVirtualization::Strict,
+        HostPermissions::Private,
+        false,
+        Some(99),
+    )]);
     let inputs = BTreeMap::from([(
         "shared".into(),
         StorageBindingInput::FilesystemDirectory("bound/SENTINEL".into()),
@@ -533,15 +567,15 @@ fn legacy_external_mount_cannot_disappear_when_no_logical_binding_was_recorded()
         .unwrap_err(),
         "SCFG_BINDING",
     );
-    let explicit = SandboxSpecPatch::new().mounts(vec![VolumeMount::Bind {
-        guest: "/legacy".into(),
-        host: "destination/SENTINEL".into(),
-        options: MountOptions::default(),
-        stat_virtualization: StatVirtualization::Strict,
-        host_permissions: HostPermissions::Private,
-        follow_root_symlinks: false,
-        quota_mib: None,
-    }]);
+    let explicit = SandboxSpecPatch::new().mounts(vec![crate::sandbox::bind_mount_with(
+        "destination/SENTINEL",
+        "/legacy",
+        MountOptions::default(),
+        StatVirtualization::Strict,
+        HostPermissions::Private,
+        false,
+        None,
+    )]);
     let plan = prepare_storage_configuration(
         &saved,
         &manifest,

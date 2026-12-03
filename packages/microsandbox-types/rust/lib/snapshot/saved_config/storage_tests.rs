@@ -389,6 +389,33 @@ fn malformed_authoritative_owned_options_fail_without_echoing_source_values() {
 }
 
 #[test]
+fn bind_hide_path_is_owned_by_the_policy_extension_not_the_document() {
+    let source = VolumeMount::Bind {
+        host: PathBuf::from("/host/data"),
+        guest: "/bind".into(),
+        options: MountOptions::default(),
+        stat_virtualization: StatVirtualization::Strict,
+        host_permissions: HostPermissions::Private,
+        follow_root_symlinks: false,
+        quota_mib: None,
+        hide_path: vec![".env".into(), "secrets".into()],
+    };
+    let projected = SavedMount::from_source(
+        &source,
+        Some(SavedExternalMountCapture::Bind {
+            binding: reference("filesystem"),
+            root_kind: SavedBindRootKind::Directory,
+        }),
+    )
+    .unwrap();
+    let json = serde_json::to_value(projected).unwrap();
+    // The portable document must not carry the policy; the manifest's must-understand
+    // `microsandbox.bind-mount-hide_path` extension owns it, so a non-empty list is
+    // neither dropped nor refused here.
+    assert!(json.get("hide_path").is_none());
+}
+
+#[test]
 fn projection_excludes_source_paths_socket_names_and_transient_named_creation() {
     let source = VolumeMount::Bind {
         host: PathBuf::from("/SENTINEL_PRIVATE/nonexistent"),
@@ -398,6 +425,7 @@ fn projection_excludes_source_paths_socket_names_and_transient_named_creation() 
         host_permissions: HostPermissions::Private,
         follow_root_symlinks: false,
         quota_mib: Some(0),
+        hide_path: Vec::new(),
     };
     let projected = SavedMount::from_source(
         &source,

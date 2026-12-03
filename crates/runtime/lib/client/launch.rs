@@ -137,6 +137,12 @@ pub struct LaunchCapabilities {
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub restored_exec_limits: bool,
+
+    /// Bind-mount `hide_path` lists are honored by the runtime. Released `machine`
+    /// runtimes advertise protocol 2 but omit this capability and would reject or
+    /// silently drop the `hide-path=` mount option, re-exposing hidden host paths.
+    #[serde(default)]
+    pub hide_path: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.

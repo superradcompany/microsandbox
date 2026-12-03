@@ -133,6 +133,7 @@ typedef char *(*msb_sandbox_pause_fn)(uint64_t cancel_id, uint64_t handle, uint8
 typedef char *(*msb_sandbox_pause_with_guest_flush_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *expected_id, const char *policy, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_branch_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *child, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_branch_with_options_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *child, bool record_integrity, uint8_t *buf, size_t buf_len);
+typedef bool (*msb_hide_path_supported_fn)(void);
 typedef msb_sandbox_branch_with_options_fn msb_sandbox_branch_many_fn;
 typedef char *(*msb_sandbox_resume_fn)(uint64_t cancel_id, uint64_t handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_handle_pause_fn)(uint64_t cancel_id, const char *name, uint8_t *buf, size_t buf_len);
@@ -354,6 +355,7 @@ struct msb_library {
     msb_sandbox_branch_fn ptr_msb_sandbox_branch;
     msb_sandbox_branch_with_options_fn ptr_msb_sandbox_branch_with_options;
     msb_sandbox_branch_with_options_fn ptr_msb_sandbox_branch_many;
+    msb_hide_path_supported_fn ptr_msb_hide_path_supported;
     msb_sandbox_resume_fn ptr_msb_sandbox_resume;
     msb_sandbox_handle_pause_fn ptr_msb_sandbox_handle_pause;
     msb_sandbox_handle_resume_fn ptr_msb_sandbox_handle_resume;
@@ -646,6 +648,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_sandbox_branch);
 	RESOLVE_OPTIONAL(msb_sandbox_branch_with_options);
 	RESOLVE_OPTIONAL(msb_sandbox_branch_many);
+	RESOLVE_OPTIONAL(msb_hide_path_supported);
 	RESOLVE(msb_sandbox_resume);
 	RESOLVE(msb_sandbox_handle_pause);
 	RESOLVE(msb_sandbox_handle_resume);
@@ -958,6 +961,8 @@ bool provider_has_branch_integrity(msb_library *library) { return library->ptr_m
 bool has_branch_integrity(void) { return provider_has_branch_integrity(&default_library); }
 bool provider_has_guest_flush(msb_library *library) { return library->ptr_msb_sandbox_pause_with_guest_flush != NULL; }
 bool has_guest_flush(void) { return provider_has_guest_flush(&default_library); }
+bool provider_has_hide_path(msb_library *library) { return library->ptr_msb_hide_path_supported != NULL; }
+bool has_hide_path(void) { return provider_has_hide_path(&default_library); }
 char * provider_call_msb_sandbox_pause_with_guest_flush(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *source, const char *expected_id, const char *policy, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_sandbox_pause_with_guest_flush ? library->ptr_msb_sandbox_pause_with_guest_flush(cancel_id, handle, source, expected_id, policy, buf, buf_len) : NULL;
 }
@@ -2226,25 +2231,26 @@ type RootDiskSpec struct {
 
 // MountSpec describes a volume mount for a sandbox.
 type MountSpec struct {
-	Bind               string  `json:"bind,omitempty"`
-	Named              string  `json:"named,omitempty"`
-	NamedMode          string  `json:"named_mode,omitempty"`
-	NamedKind          string  `json:"named_kind,omitempty"`
-	Owned              string  `json:"owned,omitempty"`
-	Tmpfs              bool    `json:"tmpfs,omitempty"`
-	Disk               string  `json:"disk,omitempty"`
-	Format             string  `json:"format,omitempty"`
-	Fstype             string  `json:"fstype,omitempty"`
-	Readonly           bool    `json:"readonly,omitempty"`
-	Noexec             bool    `json:"noexec,omitempty"`
-	Nosuid             bool    `json:"nosuid,omitempty"`
-	Nodev              bool    `json:"nodev,omitempty"`
-	SizeMiB            uint32  `json:"size_mib,omitempty"`
-	QuotaMiB           uint32  `json:"quota_mib,omitempty"`
-	StatVirtualization string  `json:"stat_virtualization,omitempty"`
-	HostPermissions    string  `json:"host_permissions,omitempty"`
-	OverrideUid        *uint32 `json:"override_uid,omitempty"`
-	OverrideGid        *uint32 `json:"override_gid,omitempty"`
+	Bind               string   `json:"bind,omitempty"`
+	Named              string   `json:"named,omitempty"`
+	NamedMode          string   `json:"named_mode,omitempty"`
+	NamedKind          string   `json:"named_kind,omitempty"`
+	Owned              string   `json:"owned,omitempty"`
+	Tmpfs              bool     `json:"tmpfs,omitempty"`
+	Disk               string   `json:"disk,omitempty"`
+	Format             string   `json:"format,omitempty"`
+	Fstype             string   `json:"fstype,omitempty"`
+	Readonly           bool     `json:"readonly,omitempty"`
+	Noexec             bool     `json:"noexec,omitempty"`
+	Nosuid             bool     `json:"nosuid,omitempty"`
+	Nodev              bool     `json:"nodev,omitempty"`
+	SizeMiB            uint32   `json:"size_mib,omitempty"`
+	QuotaMiB           uint32   `json:"quota_mib,omitempty"`
+	HidePath           []string `json:"hide_path,omitempty"`
+	StatVirtualization string   `json:"stat_virtualization,omitempty"`
+	HostPermissions    string   `json:"host_permissions,omitempty"`
+	OverrideUid        *uint32  `json:"override_uid,omitempty"`
+	OverrideGid        *uint32  `json:"override_gid,omitempty"`
 }
 
 // HTTPConfig carries HTTP denial settings to the native SDK.
@@ -2973,6 +2979,25 @@ func validateGuestFlushSupport(policy string, diskOnly, supported bool) error {
 	}
 	if (diskOnly || (policy != "" && policy != "auto")) && !supported {
 		return &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support guest flush policies; update the native SDK"}
+	}
+	return nil
+}
+
+// checkHidePath prevents older native libraries from silently ignoring hide_path,
+// which would mount the paths the caller asked to hide. It gates on the specific
+// library instance so a selected older provider cannot bypass the check.
+func checkHidePath(library *Library, volumes map[string]MountSpec) error {
+	return validateHidePathSupport(volumes, bool(C.provider_has_hide_path(library.table)))
+}
+
+func validateHidePathSupport(volumes map[string]MountSpec, supported bool) error {
+	if supported {
+		return nil
+	}
+	for _, spec := range volumes {
+		if len(spec.HidePath) > 0 {
+			return &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support bind-mount hide_path; update the native SDK"}
+		}
 	}
 	return nil
 }
@@ -5573,6 +5598,9 @@ func (library *Library) createSandbox(ctx context.Context, name string, opts Cre
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
 	}
+	if err := checkHidePath(library, opts.Volumes); err != nil {
+		return nil, err
+	}
 
 	optsJSON, err := json.Marshal(opts)
 	if err != nil {
@@ -5620,6 +5648,9 @@ func (library *Library) RestoreSandbox(ctx context.Context, name string, opts Re
 	}
 	if !bool(C.provider_has_sandbox_restore(library.table)) {
 		return nil, &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support Sandbox restore; update the native SDK"}
+	}
+	if err := checkHidePath(library, opts.Volumes); err != nil {
+		return nil, err
 	}
 
 	optsJSON, err := json.Marshal(opts)
@@ -6187,6 +6218,9 @@ func (library *Library) BranchManyByName(ctx context.Context, handle uint64, sou
 		flush = policy[0]
 	}
 	if err := library.checkGuestFlush(flush, false); err != nil {
+		return nil, err
+	}
+	if err := checkHidePath(library, volumes); err != nil {
 		return nil, err
 	}
 	if names == nil {

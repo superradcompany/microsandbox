@@ -256,8 +256,8 @@ mod restore_warnings;
 mod stop;
 #[cfg(feature = "local")]
 pub(crate) use external_mounts::{
-    external_bind_guest_paths, require_guest_mounts, require_recorded_mounts,
-    resolve_external_mounts,
+    external_bind_guest_paths, require_guest_mounts, require_preserved_bind_hide_path,
+    require_preserved_inherited_bind_hide_path, require_recorded_mounts, resolve_external_mounts,
 };
 pub use microsandbox_protocol::resize::{
     ResizeObservation, ResizeOperation, ResizeOutcome, ResizeTarget, ResizeTracking,
@@ -289,6 +289,9 @@ pub use types::{
     OwnedVolumeStorage, Patch, PatchBuilder, RootDisk, RootDiskBuilder, RootfsSource,
     SecurityProfile, StatVirtualization, VolumeMount,
 };
+
+#[cfg(test)]
+pub(crate) use types::bind_mount_with;
 
 //--------------------------------------------------------------------------------------------------
 // Constants

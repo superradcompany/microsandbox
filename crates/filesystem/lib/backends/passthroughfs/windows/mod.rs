@@ -28,6 +28,7 @@ mod create_ops;
 mod dax;
 mod dir_ops;
 mod file_ops;
+mod hide_path_match;
 mod inode;
 mod memory_mapping;
 mod metadata;
@@ -163,6 +164,8 @@ pub struct PassthroughFs {
     init_file: Option<Mutex<File>>,
     stat_store: Option<StatStore>,
     quota: Option<super::quota::DirQuota>,
+    /// Matcher for the hide-path list (empty = allow everything).
+    hide_path: super::hide_path::HidePathList,
     invalid_inodes: RwLock<std::collections::BTreeSet<u64>>,
     /// Installed DAX mappings, keyed by guest address.
     map_windows: Mutex<DaxWindows>,
@@ -267,6 +270,13 @@ fn validate_component(name: &CStr) -> io::Result<&str> {
         || is_reserved_name(component)
     {
         return Err(linux_error(LINUX_EPERM));
+    }
+    // Win32 strips a trailing dot or space from a name before it reaches the
+    // filesystem, so `.env.` or `node_modules ` would resolve to a *different*
+    // node than the component spells. Reject such a component rather than let
+    // it address a denied (or any) entry under a surprising name.
+    if component.ends_with('.') || component.ends_with(' ') {
+        return Err(linux_error(LINUX_EINVAL));
     }
 
     Ok(component)

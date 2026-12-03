@@ -481,6 +481,13 @@ fn admit_mount_shape(
         | VolumeMount::Owned { options, .. }
         | VolumeMount::DiskImage { options, .. }
         | VolumeMount::Tmpfs { options, .. } => options,
+        _ => {
+            return Err(error(
+                "SCFG_FULL_STATE",
+                "storage.mounts",
+                "unsupported destination mount kind",
+            ));
+        }
     };
     if *saved_options != SavedMountOptions::from(target_options) {
         return Err(error(

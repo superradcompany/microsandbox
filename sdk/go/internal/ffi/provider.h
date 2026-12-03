@@ -55,6 +55,7 @@ char * provider_call_msb_sandbox_pause(msb_library *library, uint64_t cancel_id,
 char * provider_call_msb_sandbox_branch(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *source, const char *child, uint8_t *buf, size_t buf_len);
 bool provider_has_branch_integrity(msb_library *library);
 bool provider_has_guest_flush(msb_library *library);
+bool provider_has_hide_path(msb_library *library);
 char * provider_call_msb_sandbox_pause_with_guest_flush(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *source, const char *expected_id, const char *policy, uint8_t *buf, size_t buf_len);
 bool provider_has_branch_many(msb_library *library);
 char * provider_call_msb_sandbox_branch_many(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *source, const char *names, bool record_integrity, uint8_t *buf, size_t buf_len);

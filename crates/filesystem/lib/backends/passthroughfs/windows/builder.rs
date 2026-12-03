@@ -94,6 +94,11 @@ pub struct PassthroughConfig {
     /// virtualization is enabled.
     pub default_owner: Option<(u32, u32)>,
 
+    /// Gitignore-style patterns whose matching paths are hidden from the guest.
+    ///
+    /// Empty means no paths are denied.
+    pub hide_path: Vec<String>,
+
     /// Explicit external-mount checkpoint policy and destination diagnostic report.
     pub external_checkpoint: Option<super::super::ExternalCheckpointOptions>,
 
@@ -136,6 +141,15 @@ impl PassthroughFs {
         cfg: PassthroughConfig,
         probe_name: Option<&CStr>,
     ) -> io::Result<Self> {
+        // Defence in depth: a path pattern on a writable mount can be laundered
+        // by renaming an ancestor directory, so the SDK/runtime reject it at
+        // configuration time. Re-check here too, via the shared validator (the
+        // single source of truth), so a caller that reaches the backend
+        // constructor directly cannot bypass the rule.
+        if !cfg.readonly {
+            microsandbox_types::reject_writable_path_patterns(&cfg.hide_path)
+                .map_err(|_| linux_error(LINUX_EINVAL))?;
+        }
         if cfg.owned_checkpoint.is_some() && cfg.external_checkpoint.is_some() {
             return Err(linux_error(LINUX_EINVAL));
         }
@@ -187,6 +201,9 @@ impl PassthroughFs {
             )
         });
 
+        let hide_path =
+            super::super::hide_path::HidePathList::new(&root, &cfg.hide_path, cfg.readonly)?;
+
         Ok(Self {
             cfg,
             root,
@@ -198,6 +215,7 @@ impl PassthroughFs {
             init_file,
             stat_store,
             quota,
+            hide_path,
             invalid_inodes: RwLock::new(std::collections::BTreeSet::new()),
             map_windows: Mutex::new(DaxWindows::default()),
             dax_files: DaxFiles::default(),
@@ -265,6 +283,7 @@ impl Default for PassthroughConfig {
             quota_bytes: None,
             quota_root: None,
             default_owner: None,
+            hide_path: Vec::new(),
             external_checkpoint: None,
             owned_checkpoint: None,
         }

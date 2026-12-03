@@ -94,6 +94,7 @@ impl SandboxConfig {
                     crate::sandbox::require_guest_mounts(
                         self,
                         crate::sandbox::external_bind_guest_paths(&checkpoint.resources)?,
+                        None,
                     )?;
                 } else {
                     crate::sandbox::apply_checkpoint_restore_constraints(self, state, &checkpoint)?;

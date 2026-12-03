@@ -12,6 +12,8 @@ mod dir_ops;
 mod file_metadata;
 mod file_ops;
 mod handle_table;
+mod hide_path_case;
+mod hide_path_match;
 mod host_mode;
 pub(crate) mod inode;
 mod metadata;
@@ -48,6 +50,11 @@ use crate::{
     },
     stat64, statvfs64,
 };
+
+use super::hide_path::HidePathList;
+
+#[cfg(target_os = "linux")]
+use crate::backends::shared::inode_table::{AtomicCaseFold, CaseFoldState};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -191,6 +198,11 @@ pub struct PassthroughConfig {
     /// Single-file mounts anchor pathname resolution at the parent directory,
     /// while accounting only the selected file. `None` uses `root_dir`.
     pub quota_root: Option<PathBuf>,
+
+    /// Gitignore-style patterns whose matching paths are hidden from the guest.
+    ///
+    /// Empty means no paths are denied.
+    pub hide_path: Vec<String>,
 }
 
 /// Passthrough filesystem backend.
@@ -205,6 +217,11 @@ pub struct PassthroughFs {
 
     /// Open file descriptor for the root directory.
     pub(crate) root_fd: File,
+
+    /// Canonical host path of the mount root, used to strip the root prefix
+    /// when reconstructing mount-relative paths for hide-path matching (macOS only).
+    #[cfg(target_os = "macos")]
+    pub(crate) root_path: PathBuf,
 
     /// Inode table with dual-key lookup (FUSE inode + host identity).
     pub(crate) inodes: RwLock<MultikeyBTreeMap<u64, InodeAltKey, Arc<InodeData>>>,
@@ -240,6 +257,9 @@ pub struct PassthroughFs {
 
     /// Optional guest-write byte budget for this mount's subtree.
     pub(crate) quota: Option<super::quota::DirQuota>,
+
+    /// Matcher for the hide-path list (empty = allow everything).
+    pub(crate) hide_path: HidePathList,
 }
 
 /// Open directory handle with a lazy point-in-time snapshot.
@@ -330,6 +350,16 @@ impl PassthroughFs {
         cfg: PassthroughConfig,
         probe_name: Option<&CStr>,
     ) -> io::Result<Self> {
+        // Defence in depth: a path pattern on a writable mount can be laundered
+        // by renaming an ancestor directory, so the SDK/runtime reject it at
+        // configuration time. Re-check here too, via the shared validator (the
+        // single source of truth), so a caller that reaches the backend
+        // constructor directly cannot bypass the rule.
+        if !cfg.readonly() {
+            microsandbox_types::reject_writable_path_patterns(&cfg.hide_path)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+        }
+
         if cfg.owned_checkpoint.is_some() && (cfg.external_checkpoint.is_some() || cfg.inject_init)
         {
             return Err(io::Error::new(
@@ -398,10 +428,21 @@ impl PassthroughFs {
             )
         });
 
+        let hide_path_patterns = cfg.hide_path.clone();
+
+        let hide_path = HidePathList::new(&cfg.root_dir, &hide_path_patterns, cfg.readonly)?;
+
+        // Canonical host path of the mount root for hide_path path-pattern matching.
+        #[cfg(target_os = "macos")]
+        let root_path =
+            platform::path_from_fd(root_fd.as_raw_fd()).unwrap_or_else(|_| cfg.root_dir.clone());
+
         Ok(Self {
             invalid_inodes: RwLock::new(std::collections::BTreeSet::new()),
             cfg,
             root_fd,
+            #[cfg(target_os = "macos")]
+            root_path,
             inodes: RwLock::new(MultikeyBTreeMap::new()),
             next_inode: AtomicU64::new(3), // 1=root, 2=init
             handles: RwLock::new(Default::default()),
@@ -414,6 +455,7 @@ impl PassthroughFs {
             #[cfg(target_os = "linux")]
             proc_self_fd,
             quota,
+            hide_path,
         })
     }
 }
@@ -471,6 +513,8 @@ impl PassthroughFs {
             anchor_children: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             retained_fd: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            case_insensitive: AtomicCaseFold::new(CaseFoldState::Unknown),
             #[cfg(target_os = "macos")]
             unlinked_fd: std::sync::atomic::AtomicI64::new(-1),
         });
@@ -498,7 +542,9 @@ impl PassthroughFs {
             CachePolicy::Always => OpenOptions::CACHE_DIR,
         }
     }
+}
 
+impl PassthroughFs {
     /// Whether this mount exposes the synthetic init binary.
     pub(crate) fn injects_init(&self) -> bool {
         self.cfg.inject_init
@@ -580,6 +626,7 @@ impl Default for PassthroughConfig {
             bind_identity_map: None,
             quota_bytes: None,
             quota_root: None,
+            hide_path: Vec::new(),
         }
     }
 }

@@ -129,6 +129,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+microsandbox-types = { workspace = true, features = ["test-support"] }
 h2 = "0.4"
 hex.workspace = true
 http = "1"

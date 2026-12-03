@@ -596,6 +596,14 @@ impl LaunchContract {
         // These mount settings are supplied after host-side mount resolution, so
         // reject unsupported intent before replacement as well as at launch.
         for mount in &config.spec.mounts {
+            // Deny lists ship only with the current machine-protocol runtime; a
+            // v0.6.x runtime would reject the `hide-path=` mount option, so refuse
+            // with an upgrade-required error instead of a generic parse failure.
+            if let VolumeMount::Bind { hide_path, .. } = mount
+                && !hide_path.is_empty()
+            {
+                return unsupported("bind mount hide-path lists");
+            }
             if self.patch < 16
                 && let VolumeMount::Bind { host, .. } = mount
                 && host.is_file()
@@ -616,6 +624,7 @@ impl LaunchContract {
                 VolumeMount::Owned { options, .. }
                 | VolumeMount::Tmpfs { options, .. }
                 | VolumeMount::DiskImage { options, .. } => (options, false),
+                _ => return unsupported("unrecognized volume mount"),
             };
             if (self.patch < 7 && follow_root_symlinks)
                 || (self.patch < 15
@@ -755,6 +764,7 @@ pub(crate) async fn validate_runtime_config(
         Err(error) => return Err(error),
     };
     require_protected_guest_state(&runtime.msb_path).await?;
+    validate_hide_path(&runtime.msb_path, config).await?;
     if needs_guard {
         let advertisement = capabilities(&runtime.msb_path).await?;
         require_restore_guard(
@@ -1084,6 +1094,28 @@ pub(crate) async fn require_restore_backing(path: &Path) -> MicrosandboxResult<(
     .await
 }
 
+/// Probe only when a bind mount requests a hide-path list. Released `machine` runtimes
+/// advertise protocol 2 but decode mounts leniently and would drop the `hide-path=`
+/// option, re-exposing hidden host paths, so they must advertise `hide_path` explicitly.
+pub(crate) async fn validate_hide_path(
+    path: &Path,
+    config: &SandboxConfig,
+) -> MicrosandboxResult<()> {
+    let requested =
+        config.spec.mounts.iter().any(
+            |mount| matches!(mount, VolumeMount::Bind { hide_path, .. } if !hide_path.is_empty()),
+        );
+    if !requested {
+        return Ok(());
+    }
+    require_capability(
+        path,
+        |capabilities| capabilities.hide_path,
+        "bind mount hide-path lists",
+    )
+    .await
+}
+
 /// Probe only when an accept queue size is requested. `machine` runtimes that predate the field decode
 /// network JSON leniently and would drop it, leaving published ports on mio's 128.
 #[cfg(feature = "net")]
@@ -1356,6 +1388,43 @@ mod tests {
             }
         }
         assert!(legacy_checked);
+    }
+
+    #[test]
+    fn launch_rejects_bind_hide_path_for_legacy_runtime() {
+        let mut config = SandboxConfig::default();
+        config.spec.mounts = vec![
+            crate::sandbox::MountBuilder::new("/data")
+                .bind("/host/data")
+                .hide_path([".env"])
+                .build()
+                .unwrap(),
+        ];
+
+        // A v0.6.x runtime does not accept the `hide-path=` mount option; the SDK must
+        // refuse with an upgrade-required error rather than a generic parse error.
+        let legacy = LaunchContract {
+            patch: 18,
+            machine: false,
+            header_fields: false,
+        };
+        assert!(
+            legacy
+                .validate_launch_intent(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("bind mount hide-path lists"),
+            "legacy runtime must reject hide-path lists"
+        );
+
+        // The current machine-protocol runtime supports hide_path.
+        LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        }
+        .validate_launch_intent(&config)
+        .unwrap();
     }
 
     #[cfg(feature = "net")]
@@ -2197,6 +2266,56 @@ mod tests {
             r#"printf '%s' '{"protocols":[2,1],"fs_state_limit":true}'"#,
         );
         validate_fs_state_limit(&path, &global).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hide_path_requires_an_advertising_runtime_only_when_requested() {
+        let _fixture_guard = PROBE_FIXTURES.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SandboxConfig::default();
+        // No hide-path list means no probe, so an absent runtime is fine.
+        validate_hide_path(&dir.path().join("no-probe"), &config)
+            .await
+            .unwrap();
+        config.spec.mounts = vec![
+            crate::sandbox::MountBuilder::new("/data")
+                .bind("/host/data")
+                .hide_path([".env"])
+                .build()
+                .unwrap(),
+        ];
+        // A failed probe is also a refusal: hide_path must never be assumed.
+        let path = script(dir.path(), "unprobeable-hide-path", "exit 1");
+        assert!(matches!(
+            validate_hide_path(&path, &config).await.unwrap_err(),
+            MicrosandboxError::Runtime(_)
+        ));
+        // Released machine runtimes advertise protocol 2 but omit `hide_path`; a lenient
+        // decoder would drop `hide-path=`, so they must be refused, not launched.
+        for response in [
+            r#"printf '%s' '{"protocols":[2,1]}'"#,
+            r#"printf '%s' '{"protocols":[2,1],"hide_path":false}'"#,
+            r#"printf '%s' '{"protocols":[1],"hide_path":true}'"#,
+        ] {
+            let path = script(dir.path(), "unsupported-hide-path", response);
+            let error = validate_hide_path(&path, &config).await.unwrap_err();
+            assert!(matches!(error, MicrosandboxError::Runtime(_)), "{error:?}");
+            assert!(error.to_string().contains("hide-path"), "{error}");
+        }
+        // A malformed advertisement is still a refusal, never an assumption of support.
+        let path = script(
+            dir.path(),
+            "malformed-hide-path",
+            r#"printf '%s' '{"protocols":[2,1],"hide_path":"true"}'"#,
+        );
+        assert!(validate_hide_path(&path, &config).await.is_err());
+        let path = script(
+            dir.path(),
+            "supports-hide-path",
+            r#"printf '%s' '{"protocols":[2,1],"hide_path":true}'"#,
+        );
+        validate_hide_path(&path, &config).await.unwrap();
     }
 
     #[cfg(unix)]
