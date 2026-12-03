@@ -1114,7 +1114,7 @@ impl LocalContext {
         terminal_status: SandboxStatus,
         reason: run_entity::TerminationReason,
     ) -> MicrosandboxResult<()> {
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             let now = chrono::Utc::now().naive_utc();
 
             if let Some(run_id) = run_id {
@@ -1180,7 +1180,7 @@ impl LocalContext {
         sandbox_id: i32,
         status: SandboxStatus,
     ) -> MicrosandboxResult<()> {
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             let mut update = sandbox_entity::Entity::update_many()
                 .col_expr(sandbox_entity::Column::Status, Expr::value(status))
                 .col_expr(
@@ -1700,14 +1700,17 @@ mod tests {
     #[cfg(unix)]
     use std::process::Command;
     use std::sync::Arc;
-    #[cfg(unix)]
     use std::time::Duration;
 
     use futures::StreamExt;
+    use microsandbox_db::DbWriteConnection;
     use microsandbox_db::entity::run as run_entity;
     use microsandbox_db::pool::DbPools;
     use microsandbox_migration::{Migrator, MigratorTrait};
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+    use sea_orm::{
+        ColumnTrait, EntityTrait, QueryFilter, Set, SqliteTransactionMode, TransactionOptions,
+        TransactionTrait,
+    };
     use tempfile::tempdir;
 
     use super::{SpawnMode, sandbox_entity};
@@ -2168,10 +2171,31 @@ mod tests {
             std::fs::remove_file(&socket).unwrap();
         }
 
-        let (recovered, _) = backend
-            .sandbox_handle_state("abandoned", Some(id))
+        let other_writer = DbWriteConnection::open(
+            &home.path().join("db/msb.db"),
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let writer_lock = other_writer
+            .inner()
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
             .await
             .unwrap();
+        let recover = backend.sandbox_handle_state("abandoned", Some(id));
+        tokio::pin!(recover);
+
+        // Hold the writer longer than the retry backoff but within SQLite's busy timeout.
+        if let Ok(result) = tokio::time::timeout(Duration::from_secs(2), &mut recover).await {
+            panic!("recovery completed while the catalog writer was held: {result:?}");
+        }
+        writer_lock.commit().await.unwrap();
+
+        let (recovered, _) = recover.await.unwrap();
         assert_eq!(recovered.status, SandboxStatus::Crashed);
         let persisted: SandboxConfig = serde_json::from_str(&recovered.config).unwrap();
         assert!(LocalContext::validate_completed_restore(&persisted).is_err());
