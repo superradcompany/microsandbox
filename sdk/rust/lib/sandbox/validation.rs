@@ -2,6 +2,10 @@
 
 #[cfg(feature = "local")]
 use microsandbox_image::Reference;
+#[cfg(feature = "local")]
+use microsandbox_protocol::bootstrap::{
+    validate_nonempty_bootstrap_string, validate_unique_rlimit_resource,
+};
 
 #[cfg(feature = "local")]
 use super::{
@@ -57,23 +61,29 @@ impl SandboxConfig {
         let mut seen_rlimits = Vec::new();
         for rlimit in &config.spec.rlimits {
             let resource = rlimit.resource.as_str();
-            microsandbox_protocol::bootstrap::validate_unique_rlimit_resource(
-                resource,
-                &seen_rlimits,
-            )
-            .map_err(MicrosandboxError::InvalidConfig)?;
+            validate_unique_rlimit_resource(resource, &seen_rlimits)
+                .map_err(MicrosandboxError::InvalidConfig)?;
             seen_rlimits.push(resource.to_string());
         }
         if let Some(user) = &config.spec.runtime.user {
-            microsandbox_protocol::bootstrap::validate_nonempty_bootstrap_string(
-                "bootstrap user",
-                user,
-            )
-            .map_err(MicrosandboxError::InvalidConfig)?;
+            validate_nonempty_bootstrap_string("bootstrap user", user)
+                .map_err(MicrosandboxError::InvalidConfig)?;
+        }
+        if let RootfsSource::DiskImage {
+            fstype: Some(fstype),
+            ..
+        } = &config.spec.image
+        {
+            validate_nonempty_bootstrap_string("disk root fstype", fstype)
+                .map_err(MicrosandboxError::InvalidConfig)?;
         }
         let mut disk_paths = Vec::new();
         for mount in &config.spec.mounts {
-            if let VolumeMount::DiskImage { host, .. } = mount {
+            if let VolumeMount::DiskImage { host, fstype, .. } = mount {
+                if let Some(fstype) = fstype {
+                    validate_nonempty_bootstrap_string("disk mount fstype", fstype)
+                        .map_err(MicrosandboxError::InvalidConfig)?;
+                }
                 reject_duplicate_disk_path(&mut disk_paths, host)?;
             }
         }

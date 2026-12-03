@@ -19,7 +19,7 @@ fn check(dir: &Path, contents: &str) -> Output {
         .env("MSB_CONFIG_PATH", dir.join("invalid-config.json"))
         .env("MSB_BACKEND", "invalid-backend")
         .env("NO_COLOR", "1")
-        .args(["doctor", "--sandboxfile"])
+        .args(["check", "sandboxfile"])
         .arg(file)
         .output()
         .unwrap()
@@ -81,7 +81,7 @@ fn parity(dir: &Path, contents: &str, valid: bool) {
         if create {
             command.args(["create", "--name", "config-check-parity", "--file"]);
         } else {
-            command.args(["doctor", "--sandboxfile"]);
+            command.args(["check", "sandboxfile"]);
         }
         command.arg(&file).output().unwrap()
     };
@@ -328,7 +328,7 @@ fn image_references_are_checked_without_contacting_the_registry() {
 #[test]
 fn help_explains_the_external_checks_that_are_skipped() {
     let output = Command::new(env!("CARGO_BIN_EXE_msb"))
-        .args(["doctor", "--help"])
+        .args(["check", "sandboxfile", "--help"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -338,13 +338,6 @@ fn help_explains_the_external_checks_that_are_skipped() {
         "{help}"
     );
     assert!(help.contains("Silent on success"), "{help}");
-    for flag in ["--local", "--remote"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_msb"))
-            .args(["doctor", "--sandboxfile", "Sandboxfile", flag])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2));
-    }
 }
 
 #[cfg(not(windows))]
@@ -460,6 +453,37 @@ fn upper_size_content_checks_do_not_pull() {
 }
 
 #[test]
+fn disk_filesystem_types_are_checked_without_opening_the_disks() {
+    let dir = tempfile::tempdir().unwrap();
+    for (contents, field) in [
+        (
+            "image: {disk: ./root.raw, fstype: \"ext4\\0\"}\n",
+            "disk root fstype",
+        ),
+        (
+            "image: alpine\nmounts: [{disk: ./data.raw, target: /data, fstype: \"ext4\\0\"}]\n",
+            "disk mount fstype",
+        ),
+    ] {
+        let output = check(dir.path(), contents);
+        assert_eq!(output.status.code(), Some(1), "{field}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(field) && stderr.contains("must not contain NUL"),
+            "{stderr}"
+        );
+    }
+
+    let output = check(
+        dir.path(),
+        "image: {disk: ./root.raw, fstype: ext4}\nmounts: [{disk: ./data.raw, target: /data, fstype: ext4}]\n",
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn duplicate_missing_disk_paths_are_rejected_without_inspection() {
     let dir = tempfile::tempdir().unwrap();
     let output = check(
@@ -527,55 +551,41 @@ fn snapshot_symlink_targets_are_checked_offline() {
 }
 
 #[test]
-fn sandboxfile_conflicts_with_other_doctor_options() {
-    for prefix in [
-        vec!["doctor"],
-        vec!["self", "doctor"],
-        vec!["self", "check"],
+fn check_requires_one_sandboxfile_path_without_destination_flags() {
+    for (args, message) in [
+        (&["check", "sandboxfile"][..], "<PATH>"),
+        (
+            &["check", "sandboxfile", "Sandboxfile", "other.yaml"][..],
+            "unexpected argument",
+        ),
+        (
+            &["check", "sandboxfile", "Sandboxfile", "--local"][..],
+            "apply only to",
+        ),
+        (
+            &["check", "sandboxfile", "Sandboxfile", "--remote"][..],
+            "apply only to",
+        ),
     ] {
-        for extra in [
-            vec!["--sandbox", "app"],
-            vec!["app"],
-            vec!["--all"],
-            vec!["--fix"],
-            vec!["--yes"],
-            vec!["--format", "json"],
-        ] {
-            let output = Command::new(env!("CARGO_BIN_EXE_msb"))
-                .args(&prefix)
-                .args(["--sandboxfile", "Sandboxfile"])
-                .args(&extra)
-                .output()
-                .unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(2),
-                "{prefix:?} {extra:?}: {output:?}"
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("cannot be used with"),
-                "{output:?}"
-            );
-        }
+        let output = Command::new(env!("CARGO_BIN_EXE_msb"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{args:?}: {output:?}"
+        );
     }
 }
 
 #[test]
-fn self_doctor_checks_sandboxfiles() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("Sandboxfile");
-    std::fs::write(&file, "image: alpine\n").unwrap();
-    for alias in ["doctor", "check"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_msb"))
-            .args(["self", alias, "--sandboxfile"])
-            .arg(&file)
-            .env("MSB_HOME", dir.path().join("runtime"))
-            .env("MSB_BACKEND", "invalid-backend")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(output.stdout.is_empty());
-        assert!(output.stderr.is_empty());
-    }
-    assert!(!dir.path().join("runtime").exists());
+fn check_help_lists_sandboxfile() {
+    let output = Command::new(env!("CARGO_BIN_EXE_msb"))
+        .args(["check", "--help"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("sandboxfile"));
 }
