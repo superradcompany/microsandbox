@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -493,7 +494,13 @@ func TestCollectedLargeOutputAndRepeatableCompletion(t *testing.T) {
 	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	const size = 2 * 1024 * 1024
-	command := "echo x >> /tmp/large-output-runs; head -c 2097152 /dev/zero; head -c 2097152 /dev/zero >&2; exit 7"
+	marker := fmt.Sprintf("/tmp/large-output-runs-%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = sb.Shell(cleanCtx, "rm -f "+marker)
+	})
+	command := fmt.Sprintf("echo x >> %s; head -c 2097152 /dev/zero; head -c 2097152 /dev/zero >&2; exit 7", marker)
 	output, err := sb.Shell(ctx, command)
 	if err != nil {
 		t.Fatal(err)
@@ -519,7 +526,7 @@ func TestCollectedLargeOutputAndRepeatableCompletion(t *testing.T) {
 			t.Fatalf("retained completion: %d, %v", status, err)
 		}
 	}
-	count, err := sb.Shell(ctx, "wc -l < /tmp/large-output-runs")
+	count, err := sb.Shell(ctx, "wc -l < "+marker)
 	if err != nil {
 		t.Fatal(err)
 	}
