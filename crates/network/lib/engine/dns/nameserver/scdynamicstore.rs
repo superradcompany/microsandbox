@@ -29,6 +29,8 @@ use core_foundation::string::CFString;
 use system_configuration::dynamic_store::SCDynamicStoreBuilder;
 use system_configuration::sys::schema_definitions::kSCPropNetDNSServerAddresses;
 
+use super::{nameserver_addr, split_zone};
+
 /// Read the primary DNS servers from the macOS dynamic store.
 ///
 /// Returns the list of `SocketAddr`s on port 53 in the order `configd`
@@ -76,10 +78,10 @@ pub fn read_dns_servers() -> io::Result<Vec<SocketAddr>> {
         // On an IPv6-only network the dynamic store hands back scoped link-local
         // entries such as `fe80::1%en0`. `IpAddr`'s parser rejects the RFC 4007
         // zone, so strip it first and carry it through as an interface scope.
-        let (address, zone) = super::split_zone(&s);
+        let (address, zone) = split_zone(&s);
         match address.parse::<IpAddr>() {
             Ok(ip) => {
-                if let Some(address) = super::nameserver_addr(ip, zone) {
+                if let Some(address) = nameserver_addr(ip, zone) {
                     out.push(address);
                 }
             }
