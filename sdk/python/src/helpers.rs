@@ -2340,15 +2340,17 @@ fn parse_proxy_credentials(proxy: &Bound<'_, PyDict>) -> PyResult<Option<(String
 
     let source = require_mapping_dict(&password, "proxy password source")?;
     let kind = extract_required::<String>(&source, "kind")?;
-    if kind != "env" {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unsupported proxy password source {kind:?}; only env is supported"
-        )));
-    }
+    let password = match kind.as_str() {
+        "env" => SecretSource::env(extract_required::<String>(&source, "var")?),
+        "store" => SecretSource::store(extract_required::<String>(&source, "reference")?),
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported proxy password source {kind:?}; expected env or store"
+            )));
+        }
+    };
 
-    let var = extract_required::<String>(&source, "var")?;
-
-    Ok(Some((username, SecretSource::env(var))))
+    Ok(Some((username, password)))
 }
 
 /// Serialize one concrete public SDK configuration object.

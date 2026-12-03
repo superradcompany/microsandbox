@@ -51,10 +51,7 @@ use windows_sys::Win32::System::Threading::{
 use microsandbox_image::{Digest, GlobalCache};
 use microsandbox_metrics::{MetricsRegistry, ReserveSlot, SlotReservation};
 #[cfg(feature = "net")]
-use microsandbox_network::{
-    ResolvedNetworkConfig,
-    config::{EnvNetworkSecretResolver, MultiTenantConfig},
-};
+use microsandbox_network::{ResolvedNetworkConfig, config::MultiTenantConfig};
 use microsandbox_protocol::{
     bootstrap::{
         BootstrapBlockRoot, BootstrapBlockRootUpper, BootstrapDirMount, BootstrapDiskMount,
@@ -333,15 +330,16 @@ impl LocalContext {
         // the selected executable may have changed since creation. Validate its
         // effective configuration here for both initial launch and later starts.
         launch_contract.validate_launch_intent(config)?;
+        // Durable configuration stores only host-side source references. Resolve
+        // them into the private runtime configuration before the sandbox process
+        // is spawned.
         #[cfg(feature = "net")]
         let resolved_network = {
             let mut network = config.local_network_config()?;
             network.http =
                 launch_contract::select_http_deny_response(&resolved_runtime.msb_path, config)
                     .await?;
-            network
-                .resolve(&EnvNetworkSecretResolver)
-                .map_err(|error| MicrosandboxError::InvalidConfig(error.to_string()))?
+            crate::secret_store::resolve_network_config(network).await?
         };
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_guest_clock(&resolved_runtime.msb_path, config).await?;

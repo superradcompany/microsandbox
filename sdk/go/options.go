@@ -1138,13 +1138,19 @@ type OutboundProxy struct {
 
 // SecretSource identifies a host-side source for secret material.
 type SecretSource struct {
-	kind    string
-	varName string
+	kind      string
+	varName   string
+	reference string
 }
 
 // SecretSourceEnv resolves secret material from a host environment variable.
 func SecretSourceEnv(variable string) SecretSource {
 	return SecretSource{kind: "env", varName: variable}
+}
+
+// SecretSourceStore resolves secret material from a host secret-store reference.
+func SecretSourceStore(reference string) SecretSource {
+	return SecretSource{kind: "store", reference: reference}
 }
 
 // SOCKS4ProxyOptions configures optional SOCKS4 handshake fields.

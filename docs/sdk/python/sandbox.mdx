@@ -1779,7 +1779,7 @@ Desired state for one secret. `env`, `value`, and `store` are mutually exclusive
 |-----|------|-------------|
 | `env` | `str` | Host environment variable to resolve when applying the modification |
 | `value` | `str` | Raw secret value. Stored in the durable sandbox config until replaced by a source reference |
-| `store` | `str` | Reserved for a host-side secret store reference; currently unsupported |
+| `store` | `str` | OS credential-store reference to resolve when applying the modification |
 | `placeholder` | `str` | Explicit guest-visible placeholder. New secrets default to `$MSB_<NAME>` |
 | `allowed_hosts` | `list[str]` | Desired allowed host patterns. A new secret requires at least one; an empty list leaves existing hosts unchanged |
 | `substitution` | [`SecretSubstitution`](/sdk/python/secrets#secretsubstitution) | Desired substitution locations. Omission preserves the existing policy; new secrets default to headers only |

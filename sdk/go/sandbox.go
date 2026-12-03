@@ -560,8 +560,9 @@ func buildFFIOutboundProxy(proxy *OutboundProxy) *ffi.OutboundProxyOptions {
 	if proxy.hasCredentials {
 		result.Username = &proxy.username
 		result.PasswordSource = &ffi.SecretSourceOptions{
-			Kind: proxy.password.kind,
-			Var:  proxy.password.varName,
+			Kind:      proxy.password.kind,
+			Var:       proxy.password.varName,
+			Reference: proxy.password.reference,
 		}
 	}
 	return result

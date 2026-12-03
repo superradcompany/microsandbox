@@ -11,7 +11,7 @@ use microsandbox_cli::{
     commands::{
         check, completion, context, image, install, pull, registry,
         sandbox::{self, SandboxCommands},
-        self_cmd, service,
+        secret, self_cmd, service,
         snapshot::{self, SnapshotCommands},
         storage, uninstall, volume,
     },
@@ -43,6 +43,10 @@ const TOP_LEVEL_COMMAND_GROUPS: &[CommandGroup] = &[
     CommandGroup {
         heading: "Services",
         commands: &["service"],
+    },
+    CommandGroup {
+        heading: "Security",
+        commands: &["secret"],
     },
     CommandGroup {
         heading: "Installation",
@@ -150,6 +154,10 @@ enum Commands {
 
     /// Manage registry credentials.
     Registry(registry::RegistryArgs),
+
+    /// Manage host-side secrets.
+    #[command(visible_alias = "secrets")]
+    Secret(secret::SecretArgs),
 
     /// Connect to a sandbox over SSH.
     #[cfg(feature = "ssh")]
@@ -881,6 +889,7 @@ fn run_async_command_anyhow(
             Commands::Load(args) => image::run_load(args).await,
             Commands::Save(args) => image::run_save(args).await,
             Commands::Registry(args) => registry::run(args).await,
+            Commands::Secret(args) => secret::run(args).await,
             #[cfg(feature = "ssh")]
             Commands::Ssh(args) => microsandbox_cli::commands::ssh::run(args).await,
             Commands::Images(args) => image::run_list(args).await,
@@ -969,6 +978,7 @@ fn is_backend_independent_command(command: &Commands) -> bool {
         Commands::Context(args) => args.command.is_some(),
         Commands::SchemaBaseline(_)
         | Commands::Check { .. }
+        | Commands::Secret(_)
         | Commands::Doctor(_)
         | Commands::Update(_)
         | Commands::Downgrade(_)
@@ -1252,6 +1262,9 @@ mod command_tests {
                 .unwrap()
                 .command,
             Cli::try_parse_from(["msb", "completion", "bash"])
+                .unwrap()
+                .command,
+            Cli::try_parse_from(["msb", "secret", "remove", "proxy/production"])
                 .unwrap()
                 .command,
         ];

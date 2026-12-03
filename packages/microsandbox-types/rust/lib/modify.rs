@@ -199,6 +199,13 @@ impl SecretSource {
     pub fn env(var: impl Into<String>) -> Self {
         Self::Env { var: var.into() }
     }
+
+    /// Creates a host secret-store source.
+    pub fn store(reference: impl Into<String>) -> Self {
+        Self::Store {
+            reference: reference.into(),
+        }
+    }
 }
 
 /// Serializable dry-run or apply plan for a sandbox modification.

@@ -519,6 +519,49 @@ describe("SandboxBuilder.build", () => {
     });
   });
 
+  it("renders store-backed HTTP CONNECT credentials", async () => {
+    const cfg = await Sandbox.builder("x")
+      .image("alpine")
+      .proxy((p) =>
+        p
+          .httpConnect("127.0.0.1:3128")
+          .credentials("sandbox", SecretSource.store("proxy/http")),
+      )
+      .build();
+
+    expect(cfg.network?.outboundProxy).toMatchObject({
+      protocol: "http_connect",
+      credentials: {
+        username: "sandbox",
+        password: {
+          kind: "store",
+          reference: "proxy/http",
+        },
+      },
+    });
+  });
+
+  it("renders store-backed SOCKS5 credentials", async () => {
+    const cfg = await Sandbox.builder("x")
+      .image("alpine")
+      .proxy((p) =>
+        p
+          .socks5("127.0.0.1:1080")
+          .credentials("sandbox", SecretSource.store("proxy/production")),
+      )
+      .build();
+
+    expect(cfg.network?.outboundProxy).toMatchObject({
+      credentials: {
+        username: "sandbox",
+        password: {
+          kind: "store",
+          reference: "proxy/production",
+        },
+      },
+    });
+  });
+
   it("renders a SOCKS4 proxy with an optional user ID", async () => {
     const cfg = await Sandbox.builder("x")
       .image("alpine")

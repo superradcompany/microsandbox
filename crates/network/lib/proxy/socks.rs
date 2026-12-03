@@ -30,7 +30,7 @@ use crate::engine::dns::forwarder::{DnsForwarder, DnsForwarderHandle};
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Environment-backed username/password credentials for a SOCKS5 proxy.
+/// Source-backed username/password credentials for a SOCKS5 proxy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Socks5Credentials {
     username: String,
@@ -340,9 +340,12 @@ impl Socks5Credentials {
                 })
             }
             SecretSource::Env { .. } => Ok(()),
-            SecretSource::Store { .. } => Err(OutboundProxyBuildError::InvalidSocks5Credentials {
-                reason: "store-backed password sources are not supported yet",
-            }),
+            SecretSource::Store { reference } if reference.is_empty() => {
+                Err(OutboundProxyBuildError::InvalidSocks5Credentials {
+                    reason: "password store reference must not be empty",
+                })
+            }
+            SecretSource::Store { .. } => Ok(()),
         }
     }
 }
@@ -953,14 +956,28 @@ mod tests {
         assert!(
             OutboundProxyBuilder::new()
                 .socks5("127.0.0.1:1080")
-                .credentials(
-                    "username",
-                    SecretSource::Store {
-                        reference: "production/socks5-password".into(),
-                    },
-                )
+                .credentials("username", SecretSource::store(""))
                 .build()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn builder_accepts_store_backed_socks5_password() {
+        let proxy = OutboundProxyBuilder::new()
+            .socks5("127.0.0.1:1080")
+            .credentials(
+                "username",
+                SecretSource::store("production/socks5-password"),
+            )
+            .build()
+            .unwrap();
+
+        let json = serde_json::to_value(proxy).unwrap();
+        assert_eq!(json["credentials"]["password"]["kind"], "store");
+        assert_eq!(
+            json["credentials"]["password"]["reference"],
+            "production/socks5-password"
         );
     }
 

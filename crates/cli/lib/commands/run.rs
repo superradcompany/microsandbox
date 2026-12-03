@@ -778,6 +778,34 @@ mod tests {
             http.sandbox.http_connect_password_env.as_deref(),
             Some("HTTP_CONNECT_PASSWORD")
         );
+
+        let http_stored = parse_run_args(&[
+            "--proxy",
+            "http://127.0.0.1:3128",
+            "--http-connect-username",
+            "sandbox",
+            "--http-connect-password-store",
+            "proxy/http",
+            "alpine",
+        ]);
+        assert_eq!(
+            http_stored.sandbox.http_connect_password_store.as_deref(),
+            Some("proxy/http")
+        );
+
+        let stored = parse_run_args(&[
+            "--proxy",
+            "socks5://127.0.0.1:1080",
+            "--socks5-username",
+            "sandbox",
+            "--socks5-password-store",
+            "proxy/production",
+            "alpine",
+        ]);
+        assert_eq!(
+            stored.sandbox.socks5_password_store.as_deref(),
+            Some("proxy/production")
+        );
     }
 
     #[cfg(feature = "net")]
@@ -786,6 +814,7 @@ mod tests {
         for auth in [
             &["--http-connect-username", "sandbox"][..],
             &["--http-connect-password-env", "HTTP_CONNECT_PASSWORD"][..],
+            &["--http-connect-password-store", "proxy/http"][..],
         ] {
             let argv = ["msb", "--proxy", "http://127.0.0.1:3128"]
                 .into_iter()
@@ -802,6 +831,7 @@ mod tests {
         for auth in [
             &["--socks5-username", "sandbox"][..],
             &["--socks5-password-env", "SOCKS5_PASSWORD"][..],
+            &["--socks5-password-store", "proxy/production"][..],
         ] {
             let argv = ["msb", "--proxy", "socks5://127.0.0.1:1080"]
                 .into_iter()

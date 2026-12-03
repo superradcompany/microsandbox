@@ -51,10 +51,12 @@ pub struct JsSocks5ProxyBuilder {
 /// Host-side source for secret material.
 #[napi(object, js_name = "SecretSourceInput")]
 pub struct JsSecretSourceInput {
-    /// Source kind. Currently only `env` is supported for proxy credentials.
+    /// Source kind (`env` or `store`).
     pub kind: String,
     /// Host environment variable name.
-    pub var: String,
+    pub var: Option<String>,
+    /// Host secret-store reference.
+    pub reference: Option<String>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -211,22 +213,33 @@ fn apply_selection_credentials(
     username: String,
     password: JsSecretSourceInput,
 ) -> Result<()> {
-    if password.kind != "env" {
-        return Err(napi::Error::from_reason(format!(
-            "unsupported {protocol} password source {:?}; only env is supported",
-            password.kind
-        )));
-    }
+    let password = match (password.kind.as_str(), password.var, password.reference) {
+        ("env", Some(var), None) => SecretSource::env(var),
+        ("env", _, _) => {
+            return Err(napi::Error::from_reason(
+                "environment secret source requires only var",
+            ));
+        }
+        ("store", None, Some(reference)) => SecretSource::store(reference),
+        ("store", _, _) => {
+            return Err(napi::Error::from_reason(
+                "store secret source requires only reference",
+            ));
+        }
+        (kind, _, _) => {
+            return Err(napi::Error::from_reason(format!(
+                "unsupported {protocol} password source {kind:?}; expected env or store"
+            )));
+        }
+    };
 
     let builder = selection
         .borrow_mut()
         .take()
         .ok_or_else(|| napi::Error::from_reason(format!("{builder_name} already consumed")))?;
-    let selected = builder
-        .credentials(username, SecretSource::env(password.var))
-        .ok_or_else(|| {
-            napi::Error::from_reason(format!("{builder_name} selection was replaced"))
-        })?;
+    let selected = builder.credentials(username, password).ok_or_else(|| {
+        napi::Error::from_reason(format!("{builder_name} selection was replaced"))
+    })?;
     *selection.borrow_mut() = Some(selected);
 
     Ok(())

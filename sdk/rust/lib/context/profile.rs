@@ -23,6 +23,8 @@ use super::{Context, ContextKind};
 #[cfg(feature = "cloud")]
 use super::{RemoteContext, RemoteContextBuilder};
 #[cfg(feature = "cloud")]
+use crate::config::keyring::KeyringStore;
+#[cfg(feature = "cloud")]
 use crate::{MicrosandboxError, config::layers::BackendConfig};
 use crate::{MicrosandboxResult, config::backend::BackendSelection};
 
@@ -274,24 +276,38 @@ fn resolve_api_key_ref(profile: &str, key_ref: &str) -> MicrosandboxResult<Strin
     if let Some(rest) = key_ref.strip_prefix("keyring:") {
         // Format: keyring:<service>:<name>
         let mut parts = rest.splitn(2, ':');
-        let _service = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
+        let service = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
             MicrosandboxError::InvalidConfig(format!(
                 "profile {profile:?}: api_key_ref 'keyring:' requires <service>:<name>"
             ))
         })?;
-        let _entry = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
+        let entry = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
             MicrosandboxError::InvalidConfig(format!(
                 "profile {profile:?}: api_key_ref 'keyring:<service>:<name>' requires <name>"
             ))
         })?;
-        // Keyring lookup is gated by the `keyring` feature on the microsandbox
-        // crate. When the feature is enabled, integrate with the existing
-        // keyring path (see `crate::config::get_registry_keyring_auth` for the
-        // analogous registry-auth code).
-        return Err(MicrosandboxError::InvalidConfig(format!(
-            "profile {profile:?}: api_key_ref 'keyring:' resolution is not yet wired \
-             — use 'env:' or 'inline:' for now"
-        )));
+        let value = KeyringStore::new(service)
+            .get(entry)
+            .map_err(|error| {
+                MicrosandboxError::InvalidConfig(format!("profile {profile:?}: {error}"))
+            })?
+            .ok_or_else(|| {
+                MicrosandboxError::InvalidConfig(format!(
+                    "profile {profile:?}: keyring entry {entry:?} in service {service:?} was not found"
+                ))
+            })?;
+        let api_key = std::str::from_utf8(&value).map_err(|_| {
+            MicrosandboxError::InvalidConfig(format!(
+                "profile {profile:?}: keyring entry {entry:?} does not contain valid UTF-8"
+            ))
+        })?;
+        let api_key = api_key.trim();
+        if api_key.is_empty() {
+            return Err(MicrosandboxError::InvalidConfig(format!(
+                "profile {profile:?}: keyring entry {entry:?} must not be empty"
+            )));
+        }
+        return Ok(api_key.to_owned());
     }
     Err(MicrosandboxError::InvalidConfig(format!(
         "profile {profile:?}: api_key_ref must start with 'env:', 'inline:', or 'keyring:' — got {key_ref:?}"
@@ -559,10 +575,65 @@ mod tests {
 
     #[test]
     #[cfg(feature = "cloud")]
-    fn api_key_ref_keyring_returns_explicit_error_for_now() {
-        // Keyring path is parsed (validates the format) but signals "not yet wired".
-        let err = resolve_api_key_ref("p", "keyring:msb:prod").unwrap_err();
-        assert!(err.to_string().contains("not yet wired"));
+    fn api_key_ref_keyring_rejects_incomplete_references() {
+        for reference in [
+            "keyring:",
+            "keyring:service",
+            "keyring::name",
+            "keyring:service:",
+        ] {
+            let error = resolve_api_key_ref("work", reference)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("profile \"work\""));
+            assert!(error.contains("requires"));
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "cloud", not(feature = "keyring")))]
+    fn api_key_ref_keyring_reports_disabled_feature() {
+        let error = resolve_api_key_ref("work", "keyring:msb:prod").unwrap_err();
+        assert!(error.to_string().contains("enable the `keyring` feature"));
+    }
+
+    #[test]
+    #[cfg(all(feature = "cloud", feature = "keyring"))]
+    #[ignore = "writes disposable credentials to the current user's OS keyring"]
+    fn api_key_ref_keyring_reads_credentials_and_reports_invalid_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = format!(
+            "dev.microsandbox.test.{}",
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
+        let store = KeyringStore::new(&service);
+        let reference = format!("keyring:{service}:profile-api-key");
+        let _cleanup = scopeguard::guard((), |_| {
+            let _ = store.remove("profile-api-key");
+        });
+
+        let error = resolve_api_key_ref("work", &reference).unwrap_err();
+        assert!(error.to_string().contains("was not found"));
+
+        store
+            .set("profile-api-key", b"  disposable-api-key  ")
+            .unwrap();
+        assert_eq!(
+            resolve_api_key_ref("work", &reference).unwrap(),
+            "disposable-api-key"
+        );
+
+        for (value, expected) in [
+            (&b"   "[..], "must not be empty"),
+            (&b"\xff"[..], "valid UTF-8"),
+        ] {
+            store.set("profile-api-key", value).unwrap();
+            let error = resolve_api_key_ref("work", &reference)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("profile \"work\""));
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[cfg(feature = "cloud")]
