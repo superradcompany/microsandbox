@@ -3688,7 +3688,7 @@ async fn insert_run(
         started_at: Set(Some(now)),
         ..Default::default()
     };
-    db.transaction(|txn| {
+    db.transaction_immediate(|txn| {
         let record = record.clone();
         async move {
             let policy = crate::command_bindings::admit(&txn, sandbox_id).await?;

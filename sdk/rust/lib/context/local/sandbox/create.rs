@@ -1386,7 +1386,7 @@ impl LocalContext {
         // Construction needs the original boot geometry, but future starts/modifications need
         // the captured requested sizes. Replace only values that still match construction:
         // a concurrent explicit desired edit must survive this readiness publication.
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             let before = microsandbox_db::catalog::sandbox_query(&txn)
                 .await?
                 .filter(sandbox_entity::Column::Id.eq(sandbox_id))
@@ -2609,7 +2609,7 @@ impl LocalContext {
         sandbox_id: i32,
         manifest_digest: &str,
     ) -> MicrosandboxResult<()> {
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             Self::replace_oci_manifest_pin(&txn, sandbox_id, manifest_digest).await?;
             Ok((txn, ()))
         })
