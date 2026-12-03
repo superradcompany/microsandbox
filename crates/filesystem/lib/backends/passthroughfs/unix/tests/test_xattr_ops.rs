@@ -57,14 +57,55 @@ fn test_user_xattrs_work_in_every_stat_virtualization_mode() {
 }
 
 #[test]
-fn test_host_xattr_namespaces_are_rejected_in_every_stat_virtualization_mode() {
-    let protected_names = [
+fn test_host_xattr_namespaces_read_as_absent_in_every_stat_virtualization_mode() {
+    // Names outside user.* are a namespace the mount does not carry. The guest
+    // kernel reads security.capability on exec and tools read the POSIX ACL
+    // names, so the answers must be the ones they treat as "none", not EACCES.
+    let host_namespace_names = [
         "system.posix_acl_access",
         "system.posix_acl_default",
         "security.selinux",
         "security.capability",
         "trusted.example",
         "com.apple.quarantine",
+    ];
+
+    for stat_virtualization in [
+        StatVirtualization::Strict,
+        StatVirtualization::Relaxed,
+        StatVirtualization::Off,
+    ] {
+        let sb = TestSandbox::with_config(|mut cfg| {
+            cfg.stat_virtualization = stat_virtualization;
+            cfg
+        });
+        let (entry, _handle) = sb.fuse_create_root("xattr.txt").unwrap();
+
+        for name in host_namespace_names {
+            let key = TestSandbox::cstr(name);
+            TestSandbox::assert_errno(
+                sb.fs.setxattr(sb.ctx(), entry.inode, &key, b"value", 0),
+                LINUX_EOPNOTSUPP,
+            );
+            TestSandbox::assert_errno(
+                sb.fs.getxattr(sb.ctx(), entry.inode, &key, 64),
+                LINUX_ENODATA,
+            );
+            TestSandbox::assert_errno(
+                sb.fs.getxattr(sb.ctx(), entry.inode, &key, 0),
+                LINUX_ENODATA,
+            );
+            TestSandbox::assert_errno(
+                sb.fs.removexattr(sb.ctx(), entry.inode, &key),
+                LINUX_ENODATA,
+            );
+        }
+    }
+}
+
+#[test]
+fn test_reserved_user_xattr_names_are_rejected_in_every_stat_virtualization_mode() {
+    let reserved_names = [
         "user.msb",
         "user.msb.future",
         "user.overlay",
@@ -82,7 +123,7 @@ fn test_host_xattr_namespaces_are_rejected_in_every_stat_virtualization_mode() {
         });
         let (entry, _handle) = sb.fuse_create_root("xattr.txt").unwrap();
 
-        for name in protected_names {
+        for name in reserved_names {
             let key = TestSandbox::cstr(name);
             TestSandbox::assert_errno(
                 sb.fs.setxattr(sb.ctx(), entry.inode, &key, b"value", 0),

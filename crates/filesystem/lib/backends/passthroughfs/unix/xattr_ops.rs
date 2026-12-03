@@ -7,6 +7,21 @@
 //! The same policy applies in every stat-virtualization mode. That setting
 //! controls Microsandbox's own stat overlay, not access to arbitrary host xattrs.
 //!
+//! ## Answers for refused names
+//!
+//! A name outside user.* is answered as a namespace this mount does not carry:
+//! getxattr and removexattr return ENODATA, and setxattr returns EOPNOTSUPP. The
+//! answer never depends on the host file, so it reveals nothing about host xattrs,
+//! and it agrees with listxattr, which never lists these names.
+//!
+//! EACCES is the wrong answer for these names. The guest kernel reads
+//! security.capability on every exec from a mount without nosuid and fails the
+//! exec on any error other than ENODATA or EOPNOTSUPP. Tools that keep ACLs
+//! (cp -a, mv across mounts, sed -i, ls -l) read system.posix_acl_access and
+//! report EACCES as a failure, while they treat the answers above as "no ACL".
+//!
+//! The reserved user.msb and user.overlay names keep EACCES for every operation.
+//!
 //! ## listxattr sizing
 //!
 //! The host list is filtered before either reporting its size or comparing it with the
@@ -57,7 +72,7 @@ pub(crate) fn do_setxattr(
     }
 
     if !guest_xattr_name_allowed(name.to_bytes()) {
-        return Err(platform::eacces());
+        return Err(refused_set_error(name.to_bytes()));
     }
 
     with_xattr_fd(fs, ino, |fd| {
@@ -114,7 +129,7 @@ pub(crate) fn do_getxattr(
     }
 
     if !guest_xattr_name_allowed(name.to_bytes()) {
-        return Err(platform::eacces());
+        return Err(refused_get_error(name.to_bytes()));
     }
 
     with_xattr_fd(fs, ino, |fd| {
@@ -226,7 +241,7 @@ pub(crate) fn do_removexattr(
     }
 
     if !guest_xattr_name_allowed(name.to_bytes()) {
-        return Err(platform::eacces());
+        return Err(refused_remove_error(name.to_bytes()));
     }
 
     with_xattr_fd(fs, ino, |fd| {
@@ -266,6 +281,40 @@ fn guest_xattr_name_allowed(name: &[u8]) -> bool {
         && !name.starts_with(INTERNAL_XATTR_PREFIX)
         && name != OVERLAYFS_XATTR_NAMESPACE
         && !name.starts_with(OVERLAYFS_XATTR_PREFIX)
+}
+
+/// Whether a refused name is one of the reserved `user.*` names.
+///
+/// Every other refused name belongs to a namespace the mount does not carry.
+fn refused_name_is_reserved_user_name(name: &[u8]) -> bool {
+    name.starts_with(USER_XATTR_PREFIX)
+}
+
+/// Error for a guest read of a refused name. See the module docs.
+fn refused_get_error(name: &[u8]) -> io::Error {
+    if refused_name_is_reserved_user_name(name) {
+        platform::eacces()
+    } else {
+        platform::enodata()
+    }
+}
+
+/// Error for a guest write of a refused name. See the module docs.
+fn refused_set_error(name: &[u8]) -> io::Error {
+    if refused_name_is_reserved_user_name(name) {
+        platform::eacces()
+    } else {
+        platform::eopnotsupp()
+    }
+}
+
+/// Error for a guest removal of a refused name. See the module docs.
+fn refused_remove_error(name: &[u8]) -> io::Error {
+    if refused_name_is_reserved_user_name(name) {
+        platform::eacces()
+    } else {
+        platform::enodata()
+    }
 }
 
 /// Filter a nul-separated host xattr list to names allowed for guest access.
@@ -405,5 +454,54 @@ mod tests {
         }
 
         assert!(guest_xattr_name_allowed(b"user.app_metadata"));
+    }
+
+    #[test]
+    fn refused_names_outside_user_namespace_read_as_absent() {
+        for name in [
+            b"system.posix_acl_access".as_slice(),
+            b"security.capability".as_slice(),
+            b"trusted.example".as_slice(),
+            b"com.apple.quarantine".as_slice(),
+        ] {
+            assert_eq!(
+                refused_get_error(name).raw_os_error(),
+                platform::enodata().raw_os_error(),
+                "get {name:?}"
+            );
+            assert_eq!(
+                refused_set_error(name).raw_os_error(),
+                platform::eopnotsupp().raw_os_error(),
+                "set {name:?}"
+            );
+            assert_eq!(
+                refused_remove_error(name).raw_os_error(),
+                platform::enodata().raw_os_error(),
+                "remove {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_user_names_stay_denied() {
+        for name in [
+            b"user.".as_slice(),
+            b"user.msb".as_slice(),
+            b"user.msb.override_stat".as_slice(),
+            b"user.overlay".as_slice(),
+            b"user.overlay.redirect".as_slice(),
+        ] {
+            for error in [
+                refused_get_error(name),
+                refused_set_error(name),
+                refused_remove_error(name),
+            ] {
+                assert_eq!(
+                    error.raw_os_error(),
+                    platform::eacces().raw_os_error(),
+                    "{name:?}"
+                );
+            }
+        }
     }
 }
