@@ -15,7 +15,7 @@ use std::{future::Future, path::Path, time::Duration};
 
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, ExecResult,
-    QueryResult, Statement, TransactionTrait,
+    QueryResult, SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
 };
 
 use crate::{pool, retry, retry::IsSqliteBusy};
@@ -135,6 +135,11 @@ impl DbWriteConnection {
     /// Single-statement writes don't need this — auto-commit `.exec(db)`
     /// already retries via the `ConnectionTrait` impl below.
     ///
+    /// The transaction takes the write lock when it begins, where
+    /// `busy_timeout` covers the wait. It does not cover upgrading after a
+    /// read: SQLite then refuses the write at once while another connection
+    /// is writing, or after one has committed.
+    ///
     /// `f` is invoked once per attempt with a freshly opened transaction.
     /// Return `Ok((txn, value))` to commit, or any `Err` to roll back (the
     /// helper drops the transaction on failure, which sea-orm rolls back).
@@ -152,7 +157,13 @@ impl DbWriteConnection {
         E: From<DbErr> + IsSqliteBusy,
     {
         retry::retry_on_busy(|| async {
-            let txn = self.0.begin().await?;
+            let txn = self
+                .0
+                .begin_with_options(TransactionOptions {
+                    sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                    ..Default::default()
+                })
+                .await?;
             let (txn, value) = f(txn).await?;
             txn.commit().await?;
             Ok(value)
@@ -241,6 +252,11 @@ impl ConnectionTrait for DbWriteConnection {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -370,5 +386,115 @@ mod tests {
                 crate::pool::PRIVATE_DATABASE_FILE_MODE
             );
         }
+    }
+
+    #[tokio::test]
+    async fn transaction_that_reads_first_can_still_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let writer = DbWriteConnection::open(&path, TIMEOUT, TIMEOUT)
+            .await
+            .unwrap();
+        writer
+            .execute_unprepared("CREATE TABLE contended (value INTEGER)")
+            .await
+            .unwrap();
+
+        // Another process's writer, which gives up at once instead of waiting.
+        let other = DbWriteConnection::open(&path, TIMEOUT, Duration::from_millis(1))
+            .await
+            .unwrap();
+
+        let attempts = AtomicUsize::new(0);
+        writer
+            .transaction(|txn| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let other = other.clone();
+
+                async move {
+                    txn.query_all_raw(Statement::from_string(
+                        DbBackend::Sqlite,
+                        "SELECT value FROM contended",
+                    ))
+                    .await?;
+
+                    // A commit here would leave the transaction on a stale snapshot,
+                    // which SQLite refuses to write from. The lock is already held, so
+                    // the other writer must be refused instead.
+                    let refused = other
+                        .inner()
+                        .execute_unprepared("INSERT INTO contended VALUES (1)")
+                        .await;
+                    assert!(
+                        refused.is_err_and(|error| error.is_sqlite_busy()),
+                        "the other writer should find the write lock held"
+                    );
+
+                    txn.execute_unprepared("INSERT INTO contended VALUES (2)")
+                        .await?;
+
+                    Ok::<_, DbErr>((txn, ()))
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn transaction_that_reads_first_waits_for_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let holder = DbWriteConnection::open(&path, TIMEOUT, TIMEOUT)
+            .await
+            .unwrap();
+        holder
+            .execute_unprepared("CREATE TABLE contended (value INTEGER)")
+            .await
+            .unwrap();
+        let waiter = DbWriteConnection::open(&path, TIMEOUT, TIMEOUT)
+            .await
+            .unwrap();
+
+        let held = holder.inner().begin().await.unwrap();
+        held.execute_unprepared("INSERT INTO contended VALUES (1)")
+            .await
+            .unwrap();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let waiting = tokio::spawn({
+            let attempts = Arc::clone(&attempts);
+
+            async move {
+                waiter
+                    .transaction(|txn| {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+
+                        async move {
+                            let rows = txn
+                                .query_all_raw(Statement::from_string(
+                                    DbBackend::Sqlite,
+                                    "SELECT value FROM contended",
+                                ))
+                                .await?;
+                            txn.execute_unprepared("INSERT INTO contended VALUES (2)")
+                                .await?;
+
+                            Ok::<_, DbErr>((txn, rows.len()))
+                        }
+                    })
+                    .await
+            }
+        });
+
+        // Longer than all retry delays together, so only a wait inside SQLite succeeds.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        held.commit().await.unwrap();
+
+        let seen = waiting.await.unwrap().unwrap();
+
+        assert_eq!(seen, 1, "the waiter should read the holder's commit");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

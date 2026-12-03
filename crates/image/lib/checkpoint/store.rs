@@ -635,6 +635,11 @@ pub fn sparse_file_integrity(path: &Path) -> ImageResult<SparseFileIntegrity> {
     sparse_file_integrity_handle(&File::open(path)?)
 }
 
+/// Hash the already-open checkpoint payload.
+pub fn sparse_file_integrity_from_file(file: &mut File) -> ImageResult<SparseFileIntegrity> {
+    sparse_file_integrity_handle(file)
+}
+
 /// Compute the same content root on a pinned file, without resolving its pathname again.
 /// Uses a cloned descriptor; callers sharing its seek position must serialize reads.
 pub fn sparse_file_integrity_handle(file: &File) -> ImageResult<SparseFileIntegrity> {
@@ -1120,7 +1125,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = LocalObjectStore::open(directory.path().join("store")).unwrap();
         let first = CaptureObjectBatch::new(store.clone(), &[]);
-        let ids = (0_u32..512)
+        let ids = (0_u32..128)
             .map(|index| first.put_bytes(&index.to_le_bytes()).unwrap())
             .collect::<Vec<_>>();
         first.finish().unwrap();

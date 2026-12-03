@@ -9,9 +9,12 @@ edition.workspace = true
 
 [lib]
 path = "lib/lib.rs"
+doctest = false
 
 [dependencies]
 bincode = { version = "2.0.1", features = ["serde"] }
+cap-primitives.workspace = true
+cap-std.workspace = true
 crossbeam-channel = "0.5"
 hex.workspace = true
 libc.workspace = true
@@ -24,14 +27,16 @@ serde.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [features]
 default = ["download-binaries", "embed-binaries"]
-download-binaries = ["embed-binaries", "microsandbox-utils/http-client"]
+download-binaries = ["embed-binaries"]
 embed-binaries = []
 
 [build-dependencies]
 microsandbox-utils.workspace = true
+ureq.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_IO", "Win32_System_Memory", "Win32_System_SystemInformation"] }

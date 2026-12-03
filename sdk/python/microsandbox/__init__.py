@@ -1,8 +1,11 @@
 """microsandbox — Python SDK for secure, fast microVM-based sandboxing."""
 
 from microsandbox._microsandbox import (
-    BackendInfo,
     BranchOutcome,
+    CheckpointCaptureResult,
+    CheckpointRemoveResult,
+    Checkpoints,
+    Context,
     ExecEvent,
     ExecHandle,
     ExecOutput,
@@ -30,8 +33,8 @@ from microsandbox._microsandbox import (
     PullEvent,
     PullSession,
     Sandbox,
+    Sandboxes,
     SandboxFsOps,
-    SandboxHandle,
     SandboxMetrics,
     SandboxPage,
     SandboxPingResult,
@@ -41,10 +44,12 @@ from microsandbox._microsandbox import (
     Service,
     ServicePage,
     SftpClient,
-    Snapshot,
     SnapshotArchive,
     SnapshotCopyBuilder,
-    SnapshotHandle,
+    SnapshotCreateResult,
+    SnapshotImportResult,
+    SnapshotRemoveResult,
+    Snapshots,
     SshClient,
     SshOutput,
     SshServer,
@@ -54,13 +59,16 @@ from microsandbox._microsandbox import (
     StorageRecovery,
     StorageUsage,
     Volume,
-    VolumeHandle,
+    Volumes,
     all_sandbox_metrics,
-    backend_scope,
-    default_backend_info,
-    default_backend_kind,
-    set_default_backend,
+    configured_context,
     version,
+)
+from microsandbox._microsandbox import (
+    Snapshot as Checkpoint,
+)
+from microsandbox._microsandbox import (
+    SnapshotGroup as Snapshot,
 )
 from microsandbox._microsandbox import (
     set_packaged_msb_path as _set_packaged_msb_path,
@@ -95,6 +103,9 @@ from microsandbox.errors import (
     NoDefaultCommandError,
     PathNotFoundError,
     PublishedSnapshotArtifact,
+    ResizeTimeoutError,
+    ResizeWaitError,
+    ResizeWaitFailure,
     RuntimeIncompleteError,
     RuntimeNotInstalledError,
     SandboxAlreadyExistsError,
@@ -107,15 +118,35 @@ from microsandbox.errors import (
     ServiceAlreadyExistsError,
     ServiceError,
     ServiceNotFoundError,
+    SnapshotGroupRemovalRecoveryError,
+    SnapshotImportError,
     SnapshotMigrationError,
+    SnapshotRemovalRecoveryError,
     SnapshotSourceRecoveryError,
+    SnapshotVerificationError,
     StopTimeoutError,
     TlsError,
     UnsupportedError,
     UnsupportedOperationError,
     VolumeNotFoundError,
 )
-from microsandbox.jobs import JobEvent, JobExit, JobInfo, JobLogEntry, JobPage, JobState
+from microsandbox.inspection import (
+    SandboxConfigInspection,
+    SandboxInspectionSpec,
+    SandboxRuntimeInspection,
+)
+from microsandbox.jobs import (
+    JobCompletedEvent,
+    JobEvent,
+    JobExit,
+    JobGapEvent,
+    JobInfo,
+    JobLogEntry,
+    JobOutputEvent,
+    JobOutputSource,
+    JobPage,
+    JobState,
+)
 from microsandbox.setup import (
     InstallOptions,
     ResolvedRuntime,
@@ -136,11 +167,14 @@ from microsandbox.storage_diagnosis import (
 )
 from microsandbox.types import (
     Action,
-    BackendKind,
     ChangeKind,
     ChangeState,
+    ComputeType,
     ConfigPlannedChange,
+    ContextInfo,
+    ContextKind,
     CpuPlacement,
+    CpuResizeTarget,
     DeploymentProfile,
     DestGroup,
     Destination,
@@ -165,6 +199,7 @@ from microsandbox.types import (
     LogLevel,
     LogReadSource,
     LogSource,
+    MemoryResizeTarget,
     MiB,
     ModificationConflict,
     ModificationDisposition,
@@ -193,6 +228,10 @@ from microsandbox.types import (
     PullPolicy,
     RateLimiter,
     RegistryAuth,
+    ResizeObservation,
+    ResizeOperation,
+    ResizeOutcome,
+    ResizeTarget,
     ResourceConvergenceState,
     ResourceKind,
     ResourceResizeStatus,
@@ -202,7 +241,9 @@ from microsandbox.types import (
     RootDiskConfig,
     RootDiskKind,
     Rule,
+    SandboxInfo,
     SandboxModificationPlan,
+    SandboxModificationResult,
     SandboxStatus,
     ScopedUpstreamCACert,
     ScopedVerifyUpstream,
@@ -219,7 +260,10 @@ from microsandbox.types import (
     ServiceTarget,
     Size,
     SnapshotFormat,
+    SnapshotGroupInfo,
     SnapshotScope,
+    SnapshotSourceBinding,
+    SnapshotSourceStatus,
     SnapshotStateKind,
     StatVirtualization,
     Stdin,
@@ -227,6 +271,7 @@ from microsandbox.types import (
     TlsConfig,
     TokenBucket,
     ViolationAction,
+    VolumeInfo,
     VolumeKind,
     VsockRoute,
     VsockSocketType,
@@ -234,15 +279,27 @@ from microsandbox.types import (
 
 # Register package discovery separately from explicit user overrides. Rust checks
 # the resolved runtime home before this candidate on each resolution.
+from .contexts import LocalContext, RemoteContext
+
 _bundled_msb = _msb_path()
 if _bundled_msb.is_file():
     _set_packaged_msb_path(str(_bundled_msb))
 
+
 __all__ = [
+    "configured_context",
+    "ContextInfo",
+    "SandboxConfigInspection",
+    "SandboxInspectionSpec",
+    "SandboxRuntimeInspection",
     "Job",
     "JobAttachment",
     "JobLogStream",
     "JobError",
+    "JobCompletedEvent",
+    "JobGapEvent",
+    "JobOutputEvent",
+    "JobOutputSource",
     "JobEvent",
     "JobExit",
     "JobInfo",
@@ -250,11 +307,8 @@ __all__ = [
     "JobPage",
     "JobState",
     # Backend selection
-    "BackendInfo",
-    "default_backend_info",
     # Sandbox lifecycle (native)
     "Sandbox",
-    "SandboxHandle",
     "SandboxPage",
     "SandboxStopResult",
     "SandboxPingResult",
@@ -264,6 +318,7 @@ __all__ = [
     "ForkOutcome",
     "PullSession",
     "SandboxStatus",
+    "SandboxInfo",
     "ModificationPolicy",
     "SandboxModificationPlan",
     "DiskCompactionDiskResult",
@@ -275,6 +330,13 @@ __all__ = [
     "ModificationConflict",
     "ModificationWarning",
     "ResourceResizeStatus",
+    "ResizeOutcome",
+    "ResizeObservation",
+    "ResizeOperation",
+    "ResizeTarget",
+    "CpuResizeTarget",
+    "MemoryResizeTarget",
+    "SandboxModificationResult",
     "ChangeKind",
     "SecretChangeKind",
     "ModificationDisposition",
@@ -320,7 +382,6 @@ __all__ = [
     "FsEntryKind",
     # Volumes
     "Volume",
-    "VolumeHandle",
     # Services
     "Service",
     "ServicePage",
@@ -332,13 +393,22 @@ __all__ = [
     "MountKind",
     "StatVirtualization",
     "HostPermissions",
+    "VolumeInfo",
     "VolumeKind",
     "NamedVolumeMode",
     # Snapshots
     "Snapshot",
+    "Checkpoint",
+    "SnapshotCreateResult",
+    "SnapshotImportResult",
+    "CheckpointCaptureResult",
+    "CheckpointRemoveResult",
+    "SnapshotRemoveResult",
+    "SnapshotGroupInfo",
+    "SnapshotSourceBinding",
+    "SnapshotSourceStatus",
     "SnapshotArchive",
     "SnapshotCopyBuilder",
-    "SnapshotHandle",
     "SnapshotStateKind",
     "SnapshotFormat",
     "SnapshotScope",
@@ -435,6 +505,9 @@ __all__ = [
     "SandboxStopTimedOutError",
     "ExecTimeoutError",
     "StopTimeoutError",
+    "ResizeTimeoutError",
+    "ResizeWaitError",
+    "ResizeWaitFailure",
     "ExecFailedError",
     "FilesystemError",
     "PathNotFoundError",
@@ -449,6 +522,10 @@ __all__ = [
     "SecretViolationError",
     "SnapshotMigrationError",
     "SnapshotSourceRecoveryError",
+    "SnapshotImportError",
+    "SnapshotVerificationError",
+    "SnapshotRemovalRecoveryError",
+    "SnapshotGroupRemovalRecoveryError",
     "PublishedSnapshotArtifact",
     "TlsError",
     "IoError",
@@ -472,9 +549,12 @@ __all__ = [
     "ResolvedRuntime",
     "RuntimeOrigin",
     "set_libkrunfw_path",
-    "set_default_backend",
-    "backend_scope",
-    "default_backend_kind",
-    "BackendKind",
+    "ComputeType",
+    "ContextKind",
     "version",
+]
+
+
+__all__ += [
+    "Context", "LocalContext", "RemoteContext", "Sandboxes", "Volumes", "Snapshots", "Checkpoints",
 ]

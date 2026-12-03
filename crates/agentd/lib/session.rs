@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::{iter, mem, ptr};
 
+use nix::fcntl::OFlag;
 use nix::pty;
 use nix::sys::signal::Signal;
+use nix::unistd::pipe2;
 use tokio::io::AsyncReadExt;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
@@ -39,6 +41,13 @@ const PR_CAPBSET_DROP: libc::c_int = 24;
 const PR_CAP_AMBIENT: libc::c_int = 47;
 const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_int = 4;
 const DEFAULT_USER_SPEC: &str = "0:0";
+
+/// Bound only the drain after the tracked process exits, not its total output.
+/// Linux PTYs have a 640 KiB flip-buffer budget plus the 4 KiB N_TTY buffer;
+/// 1 MiB covers that queued tail while a continuously writing descendant cannot
+/// keep a completed execution alive. Preserve output-window backpressure while
+/// sending these bytes; a wall-clock deadline could discard a slow reader's tail.
+const PTY_EXIT_DRAIN_LIMIT: usize = 1024 * 1024;
 
 /// Aggregate guest-to-host data retained outside the serial output buffer.
 const SESSION_OUTPUT_BYTE_CAPACITY: usize = 32 * 1024 * 1024;
@@ -919,9 +928,13 @@ impl ExecSession {
     ///
     /// If `req.tty` is true, uses a PTY. Otherwise, uses piped stdin/stdout/stderr.
     /// A background task is spawned to read output and send events via `tx`.
+    /// The child does not inherit the variables named in `removed_env`; the
+    /// request's own entries and `HOME` are set afterwards.
+    #[allow(clippy::too_many_arguments)] // Forwards every launch input to the selected spawn mode.
     pub(crate) fn spawn(
         id: u32,
         req: &ExecRequest,
+        removed_env: &[String],
         tx: SessionOutputSender,
         default_user: Option<&str>,
         security_profile: SecurityProfile,
@@ -933,6 +946,7 @@ impl ExecSession {
             Self::spawn_pty(
                 id,
                 req,
+                removed_env,
                 tx,
                 default_user,
                 security_profile,
@@ -944,6 +958,7 @@ impl ExecSession {
             Self::spawn_pipe(
                 id,
                 req,
+                removed_env,
                 tx,
                 default_user,
                 security_profile,
@@ -1236,6 +1251,7 @@ impl ExecSession {
     fn spawn_pty(
         id: u32,
         req: &ExecRequest,
+        removed_env: &[String],
         tx: SessionOutputSender,
         default_user: Option<&str>,
         security_profile: SecurityProfile,
@@ -1246,6 +1262,9 @@ impl ExecSession {
         let output_window = OutputWindow::new(policy.map(|p| p.output_limit))?;
         let pty = pty::openpty(None, None)?;
         let err_pipe = new_exec_error_pipe()?;
+        // Closing the write end wakes the PTY reader without signalling any process.
+        // Allocate before fork so failure cannot strand an already-started command.
+        let exit_pipe = pipe2(OFlag::O_CLOEXEC)?;
 
         // Set initial window size.
         let ws = libc::winsize {
@@ -1279,7 +1298,11 @@ impl ExecSession {
             .chain(iter::once(ptr::null()))
             .collect();
 
-        // Pre-parse environment variables into CStrings.
+        // Pre-build the inherited variables to drop, then the ones to set.
+        let c_removed_env: Vec<CString> = removed_env
+            .iter()
+            .filter_map(|key| CString::new(key.as_str()).ok())
+            .collect();
         let c_env: Vec<(CString, CString)> = req
             .env
             .iter()
@@ -1365,7 +1388,12 @@ impl ExecSession {
                 }
             }
 
-            // Set environment variables using pre-built CStrings.
+            // Drop and set environment variables using pre-built CStrings.
+            for key in &c_removed_env {
+                unsafe {
+                    libc::unsetenv(key.as_ptr());
+                }
+            }
             for (key, val) in &c_env {
                 unsafe {
                     libc::setenv(key.as_ptr(), val.as_ptr(), 1);
@@ -1460,6 +1488,7 @@ impl ExecSession {
             id,
             reader_fd,
             exit_watcher,
+            exit_pipe,
             tx,
             output_window.clone(),
             policy.map_or(4096, |p| p.output_chunk_size as usize),
@@ -1490,6 +1519,7 @@ impl ExecSession {
     fn spawn_pipe(
         id: u32,
         req: &ExecRequest,
+        removed_env: &[String],
         tx: SessionOutputSender,
         default_user: Option<&str>,
         security_profile: SecurityProfile,
@@ -1504,6 +1534,9 @@ impl ExecSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        for key in removed_env {
+            cmd.env_remove(key);
+        }
         for var in &req.env {
             if let Some((key, val)) = var.split_once('=') {
                 cmd.env(key, val);
@@ -2087,7 +2120,8 @@ fn default_home_dir(
     Ok(resolve_user_spec(DEFAULT_USER_SPEC)?.home_dir)
 }
 
-fn env_contains_key(env: &[String], key: &str) -> bool {
+/// Whether `env`, a list of `KEY=VALUE` entries, sets `key`.
+pub(crate) fn env_contains_key(env: &[String], key: &str) -> bool {
     env.iter().any(|entry| {
         entry
             .split_once('=')
@@ -2126,15 +2160,23 @@ fn write_nonblocking_fd(fd: RawFd, data: &[u8]) -> std::io::Result<usize> {
     }
 }
 
-fn wait_fd_readable(fd: RawFd) -> AgentdResult<()> {
-    let mut pollfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
+/// Wait for output or leader exit. Both descriptors stay owned by the reader.
+fn wait_pty_readable(fd: RawFd, exit_fd: RawFd, timeout: i32) -> AgentdResult<bool> {
+    let mut pollfds = [
+        libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: exit_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
 
     loop {
-        let ret = unsafe { libc::poll(&mut pollfd, 1, -1) };
+        let ret = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, timeout) };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -2142,11 +2184,9 @@ fn wait_fd_readable(fd: RawFd) -> AgentdResult<()> {
             }
             return Err(AgentdError::Io(err));
         }
-        if ret == 0 {
-            continue;
-        }
-        // Always retry read on HUP/ERR too: a PTY may still contain final output before EIO.
-        return Ok(());
+        // HUP on the private pipe means the exit watcher has resolved (or its task
+        // was cancelled). Do not mistake HUP on the PTY for an empty output tail.
+        return Ok(pollfds[1].revents != 0);
     }
 }
 
@@ -2155,26 +2195,39 @@ async fn pty_reader_task(
     id: u32,
     master_fd: OwnedFd,
     exit_watcher: ProcessExitWatcher,
+    exit_pipe: (OwnedFd, OwnedFd),
     tx: SessionOutputSender,
     output_window: Option<Arc<OutputWindow>>,
     chunk_size: usize,
 ) {
+    let (exit_read, exit_write) = exit_pipe;
     let tx_output = tx.clone();
     let runtime_handle = tokio::runtime::Handle::current();
-    let read_result = tokio::task::spawn_blocking(move || {
-        // PTY masters are safer with a dedicated blocking read loop than with
-        // edge-driven readiness. Fast writers followed by process exit can
-        // strand the tail behind a missed wakeup/HUP transition.
+    let reader = tokio::task::spawn_blocking(move || {
+        // Keep nonblocking reads on the dedicated worker: edge-driven readiness
+        // alone can strand final output. The duplicate shares flags with stdin.
         let raw = master_fd.as_raw_fd();
-        // The duplicated master shares O_NONBLOCK with stdin. Never clear that flag here:
-        // a blocked write would otherwise strand lifecycle handling on the agent actor.
-
+        let mut remaining = None;
         let mut buf = vec![0u8; chunk_size];
         loop {
-            let n = unsafe { libc::read(raw, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if remaining.is_none() {
+                match wait_pty_readable(raw, exit_read.as_raw_fd(), 0) {
+                    Ok(true) => remaining = Some(PTY_EXIT_DRAIN_LIMIT),
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            }
+            let len = remaining.map_or(buf.len(), |n| n.min(buf.len()));
+            if len == 0 {
+                break;
+            }
+            let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), len) };
 
             if n > 0 {
                 let n = n as usize;
+                if let Some(remaining) = &mut remaining {
+                    *remaining -= n;
+                }
                 let sent = runtime_handle.block_on(async {
                     if let Some(window) = &output_window
                         && !window.acquire(n).await
@@ -2193,29 +2246,33 @@ async fn pty_reader_task(
                 }
                 continue;
             }
-
             if n == 0 {
                 break;
             }
 
-            let err = std::io::Error::last_os_error();
-            match err.raw_os_error() {
+            match std::io::Error::last_os_error().raw_os_error() {
                 Some(libc::EINTR) => continue,
-                Some(libc::EAGAIN) => {
-                    if wait_fd_readable(raw).is_err() {
+                Some(libc::EAGAIN) if remaining.is_none() => {
+                    // Exit may race this empty read. Wake and retry the read before
+                    // finishing so bytes queued just before exit are not discarded.
+                    if wait_pty_readable(raw, exit_read.as_raw_fd(), -1).is_err() {
                         break;
                     }
                 }
-                Some(libc::EIO) => break,
+                // A nonblocking Linux PTY read flushes pending flip-buffer work
+                // before EAGAIN. After leader exit, do not wait for descendant EOF.
+                Some(libc::EAGAIN | libc::EIO) => break,
                 _ => break,
             }
         }
-    })
-    .await;
+    });
 
-    let _ = read_result;
-
+    // Observe exit concurrently with the reader, then wake its poll. Waiting for
+    // the reader first deadlocks when a descendant retains a slave descriptor.
     let code = exit_watcher.await;
+    drop(exit_write);
+    let _ = reader.await;
+    // All accepted output precedes completion, including flow-controlled output.
     let _ = tx.send(id, SessionOutput::Exited(code)).await;
 }
 
@@ -2526,10 +2583,20 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
+            replace_default_env: false,
         };
 
-        let session = ExecSession::spawn(17, &req, tx, None, SecurityProfile::Default, None, None)
-            .expect("spawn background descendant session");
+        let session = ExecSession::spawn(
+            17,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .expect("spawn background descendant session");
         let leader_pid = session.pid() as i32;
         let mut stdout = Vec::new();
         time::timeout(Duration::from_secs(10), async {
@@ -2670,10 +2737,12 @@ mod tests {
                     rows: 24,
                     cols: 80,
                     rlimits: Vec::new(),
+                    replace_default_env: false,
                 };
                 ExecSession::spawn(
                     100 + offset,
                     &req,
+                    &[],
                     tx,
                     None,
                     SecurityProfile::Default,
@@ -2767,9 +2836,19 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
+            replace_default_env: false,
         };
-        let _session = ExecSession::spawn(id, &req, tx, None, SecurityProfile::Default, None, None)
-            .expect("spawn session on replacement runtime");
+        let _session = ExecSession::spawn(
+            id,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .expect("spawn session on replacement runtime");
 
         let actual = time::timeout(Duration::from_secs(5), async {
             loop {
@@ -2948,8 +3027,9 @@ mod tests {
                             hard: 0,
                         },
                     ],
+                    replace_default_env: false,
                 };
-                let session = ExecSession::spawn(7, &req, tx, None, profile, None, None)
+                let session = ExecSession::spawn(7, &req, &[], tx, None, profile, None, None)
                     .expect("spawn non-root command with raised memlock and nofile=0");
                 let result = time::timeout(Duration::from_secs(10), async {
                     let mut output = Vec::new();
@@ -2987,6 +3067,86 @@ mod tests {
         );
     }
 
+    /// Run `/usr/bin/env` and return its output.
+    async fn spawned_env(tty: bool, env: Vec<String>, removed_env: &[String]) -> String {
+        let (tx, mut rx) = SessionOutputSender::channel();
+        let req = ExecRequest {
+            cmd: "/usr/bin/env".to_string(),
+            args: Vec::new(),
+            env,
+            cwd: None,
+            user: None,
+            tty,
+            rows: 24,
+            cols: 80,
+            rlimits: Vec::new(),
+            replace_default_env: true,
+        };
+        let session = ExecSession::spawn(
+            7,
+            &req,
+            removed_env,
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .expect("spawn env session");
+        let result = time::timeout(Duration::from_secs(10), async {
+            let mut output = Vec::new();
+            while let Some(envelope) = rx.recv().await {
+                match envelope.output {
+                    SessionOutput::Exited(code) => return (code, output),
+                    SessionOutput::Stdout(data) | SessionOutput::Stderr(data) => {
+                        output.extend(data)
+                    }
+                    SessionOutput::Raw(_) | SessionOutput::Bulk(_) => {}
+                }
+            }
+            panic!("session closed without an exit status");
+        })
+        .await;
+        if result.is_err() {
+            let _ = session.send_signal(libc::SIGKILL);
+        }
+        let (code, output) = result.expect("env session timed out");
+        let output = String::from_utf8_lossy(&output).replace('\r', "");
+        assert_eq!(code, 0, "{output}");
+        output
+    }
+
+    #[tokio::test]
+    async fn test_spawn_drops_removed_env_and_keeps_request_env() {
+        // The test process always has PATH, so the child inherits it unless dropped.
+        assert!(std::env::var_os("PATH").is_some());
+        for tty in [false, true] {
+            let kept = spawned_env(tty, vec!["KEPT=1".to_string()], &[]).await;
+            assert!(kept.lines().any(|line| line.starts_with("PATH=")), "{kept}");
+
+            let dropped = spawned_env(
+                tty,
+                vec!["KEPT=1".to_string()],
+                &["PATH".to_string(), "KEPT".to_string()],
+            )
+            .await;
+            assert!(
+                !dropped.lines().any(|line| line.starts_with("PATH=")),
+                "tty={tty}: {dropped}"
+            );
+            // Request entries are set after the drop, so they win.
+            assert!(
+                dropped.lines().any(|line| line == "KEPT=1"),
+                "tty={tty}: {dropped}"
+            );
+            // HOME is set per exec after the drop when the request has none.
+            assert!(
+                dropped.lines().any(|line| line.starts_with("HOME=")),
+                "tty={tty}: {dropped}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn stdin_acknowledgements_require_runtime_policy() {
         for tty in [false, true] {
@@ -2998,9 +3158,17 @@ mod tests {
                     "tty": tty,
                 }))
                 .unwrap();
-                let mut session =
-                    ExecSession::spawn(19, &req, tx, None, SecurityProfile::Default, None, policy)
-                        .expect("spawn stdin credit session");
+                let mut session = ExecSession::spawn(
+                    19,
+                    &req,
+                    &[],
+                    tx,
+                    None,
+                    SecurityProfile::Default,
+                    None,
+                    policy,
+                )
+                .expect("spawn stdin credit session");
                 assert_eq!(session.take_stdin_ack(), None);
                 session.enqueue_stdin(b"hello\n".to_vec(), None).unwrap();
                 assert_eq!(session.take_stdin_ack(), policy.map(|_| 6));
@@ -3052,6 +3220,208 @@ mod tests {
         }
     }
 
+    /// Own only the descendant created by this test, including assertion failures.
+    struct PtyTestChild(i32);
+
+    impl Drop for PtyTestChild {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+
+    #[tokio::test]
+    async fn pty_leader_exit_preserves_tail_and_background_child() {
+        check_pty_leader_exit(false).await;
+    }
+
+    #[tokio::test]
+    async fn pty_kill_preserves_tail_and_background_child() {
+        check_pty_leader_exit(true).await;
+    }
+
+    async fn check_pty_leader_exit(kill: bool) {
+        for controlled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let pidfile = dir.path().join("child");
+            let after_output = if kill {
+                "while :; do sleep 1; done"
+            } else {
+                "exit 7"
+            };
+            // A separate process group models an interactive shell's background job.
+            // Ignore HUP, which the kernel/shell can send independently of agentd.
+            let command = format!(
+                "trap '' HUP; setsid sh -c 'trap \"\" HUP; echo $$ > {}; exec sleep 30' & \
+                 while [ ! -s {} ]; do sleep .01; done; \
+                 head -c 2097152 /dev/zero | tr '\\000' x; printf '<END>'; {after_output}",
+                pidfile.display(),
+                pidfile.display(),
+            );
+            let req: ExecRequest = serde_json::from_value(serde_json::json!({
+                "cmd": "/bin/sh", "args": ["-c", command], "tty": true,
+            }))
+            .unwrap();
+            let policy = controlled.then(|| ExecLimits {
+                output_limit: 1024,
+                output_chunk_size: 512,
+                ..ExecLimits::default()
+            });
+            let (tx, mut rx) = SessionOutputSender::channel();
+            let mut session = ExecSession::spawn(
+                71,
+                &req,
+                &[],
+                tx,
+                None,
+                SecurityProfile::Default,
+                None,
+                policy,
+            )
+            .unwrap();
+            let child = time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Ok(pid) = std::fs::read_to_string(&pidfile)
+                        && let Ok(pid) = pid.trim().parse::<i32>()
+                    {
+                        break PtyTestChild(pid);
+                    }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("background child starts");
+            // Exercise a full output window before allowing the consumer to drain.
+            time::sleep(Duration::from_millis(100)).await;
+            let mut output = Vec::new();
+            let mut consumed = 0;
+            let mut signalled = false;
+            let result = time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = rx.recv().await.expect("completion event");
+                    match event.output {
+                        SessionOutput::Stdout(data) => {
+                            consumed += data.len() as u64 + u64::from(EXEC_OUTPUT_EVENT_OVERHEAD);
+                            output.extend_from_slice(&data);
+                            if controlled {
+                                session.acknowledge_output(consumed).unwrap();
+                            }
+                            if kill && !signalled && output.ends_with(b"<END>") {
+                                session.send_signal(libc::SIGKILL).unwrap();
+                                signalled = true;
+                            }
+                        }
+                        SessionOutput::Exited(code) => break code,
+                        _ => panic!("unexpected PTY event"),
+                    }
+                }
+            })
+            .await;
+            if result.is_err() {
+                let _ = session.send_signal(libc::SIGKILL);
+            }
+            let code = result.expect("leader completion must not wait for its child");
+            assert_eq!(code, if kill { -1 } else { 7 });
+            let mut expected = vec![b'x'; 2097152];
+            expected.extend_from_slice(b"<END>");
+            assert_eq!(output, expected, "preserve every byte before completion");
+            assert_eq!(session.finish(code), Some(code));
+            drop(session);
+            time::sleep(Duration::from_millis(20)).await;
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.0)).unwrap();
+            assert!(
+                !stat.split_once(") ").unwrap().1.starts_with('Z'),
+                "child became a zombie"
+            );
+            assert_eq!(
+                unsafe { libc::kill(child.0, 0) },
+                0,
+                "completion must not kill the child"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pty_noisy_descendant_cannot_postpone_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child");
+        let command = format!(
+            "trap '' HUP; setsid sh -c 'trap \"\" HUP PIPE; echo $$ > {}; \
+             while :; do printf cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc; done' & \
+             while [ ! -s {} ]; do sleep .01; done; exit 7",
+            pidfile.display(),
+            pidfile.display(),
+        );
+        let req: ExecRequest = serde_json::from_value(serde_json::json!({
+            "cmd": "/bin/sh", "args": ["-c", command], "tty": true,
+        }))
+        .unwrap();
+        let (tx, mut rx) = SessionOutputSender::channel();
+        let session = ExecSession::spawn(
+            73,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .unwrap();
+        let child = time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pidfile)
+                    && let Ok(pid) = pid.trim().parse::<i32>()
+                {
+                    break PtyTestChild(pid);
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let result = time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = rx.recv().await.expect("completion event");
+                if let SessionOutput::Exited(code) = event.output {
+                    break code;
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.expect("noisy child must not prolong completion"), 7);
+        drop(session);
+        assert_eq!(unsafe { libc::kill(child.0, 0) }, 0);
+    }
+
+    #[tokio::test]
+    async fn pty_closed_output_does_not_complete_a_live_leader() {
+        let (tx, mut rx) = SessionOutputSender::channel();
+        let req: ExecRequest = serde_json::from_value(serde_json::json!({
+            "cmd": "/bin/sh", "args": ["-c", "exec </dev/null >/dev/null 2>&1; sleep .3; exit 9"], "tty": true,
+        })).unwrap();
+        let _session = ExecSession::spawn(
+            72,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err()
+        );
+        let event = time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event.output, SessionOutput::Exited(9)));
+    }
+
     #[tokio::test]
     async fn test_pty_reader_drains_ready_fd() {
         let (tx, mut rx) = SessionOutputSender::channel();
@@ -3069,10 +3439,12 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
+            replace_default_env: false,
         };
 
-        let session = ExecSession::spawn(7, &req, tx, None, SecurityProfile::Default, None, None)
-            .expect("spawn pty session");
+        let session =
+            ExecSession::spawn(7, &req, &[], tx, None, SecurityProfile::Default, None, None)
+                .expect("spawn pty session");
         let mut stdout = Vec::new();
         let mut exit = None;
 
@@ -3133,6 +3505,7 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
+            replace_default_env: false,
         };
 
         let resolved = resolve_requested_user(&req, Some("0:0")).expect("resolve requested user");
@@ -3151,6 +3524,7 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
+            replace_default_env: false,
         };
 
         let uid = unsafe { libc::getuid() };
@@ -3174,6 +3548,7 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
+            replace_default_env: false,
         };
 
         let resolved = resolve_requested_user(&req, None).expect("resolve absent user");
@@ -3198,6 +3573,7 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
+            replace_default_env: false,
         };
         let user = ResolvedUser {
             uid: 1000,
@@ -3227,6 +3603,7 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
+            replace_default_env: false,
         };
         let root = resolve_user_spec(DEFAULT_USER_SPEC).expect("resolve implicit root");
 
@@ -3251,6 +3628,7 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
+            replace_default_env: false,
         };
         let user = ResolvedUser {
             uid: 1000,
@@ -3279,6 +3657,7 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
+            replace_default_env: false,
         };
 
         // Use the process-wide manager because other tests may have already
@@ -3288,6 +3667,7 @@ mod tests {
         let err = ExecSession::spawn_pipe(
             9,
             &req,
+            &[],
             tx,
             None,
             SecurityProfile::Default,

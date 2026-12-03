@@ -1,4 +1,22 @@
+import type { HeadUpdate } from "./snapshot.js";
+import type { CheckpointRemoveResult, SnapshotRemoveResult } from "./snapshot-removal.js";
+import type { SnapshotGroupVerifyReport } from "./snapshot-verification.js";
+import type { ResourceResizeStatus } from "./modify.js";
+
 export type MicrosandboxErrorCode =
+  | "agentClient"
+  | "bootStart"
+  | "execFailed"
+  | "invalidCursor"
+  | "missedRotation"
+  | "networkBuilder"
+  | "snapshotAlreadyExists"
+  | "snapshotImageMissing"
+  | "snapshotIntegrity"
+  | "snapshotMigration"
+  | "snapshotNotFound"
+  | "snapshotSandboxRunning"
+  | "windowsHostSetup"
   | "io"
   | "http"
   | "cloudHttp"
@@ -20,6 +38,8 @@ export type MicrosandboxErrorCode =
   | "nix"
   | "execTimeout"
   | "stopTimeout"
+  | "resizeTimeout"
+  | "resizeWait"
   | "terminal"
   | "sandboxFsOps"
   | "imageNotFound"
@@ -32,6 +52,10 @@ export type MicrosandboxErrorCode =
   | "image"
   | "patchFailed"
   | "snapshotSourceRecovery"
+  | "snapshotImport"
+  | "snapshotVerification"
+  | "snapshotRemovalRecovery"
+  | "snapshotGroupRemovalRecovery"
   | "metricsDisabled"
   | "metricsUnavailable"
   | "unsupportedOperation"
@@ -56,6 +80,84 @@ export class MicrosandboxError extends Error {
     this.code = code;
     this.changed = (options as ChangeErrorOptions | undefined)?.changed;
     this.name = new.target.name;
+  }
+}
+
+export class AgentClientError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("agentClient", message, options);
+  }
+}
+
+export class BootStartError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("bootStart", message, options);
+  }
+}
+
+export class ExecFailedError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("execFailed", message, options);
+  }
+}
+
+export class InvalidCursorError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("invalidCursor", message, options);
+  }
+}
+
+export class MissedRotationError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("missedRotation", message, options);
+  }
+}
+
+export class NetworkBuilderError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("networkBuilder", message, options);
+  }
+}
+
+export class SnapshotAlreadyExistsError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("snapshotAlreadyExists", message, options);
+  }
+}
+
+export class SnapshotImageMissingError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("snapshotImageMissing", message, options);
+  }
+}
+
+export class SnapshotIntegrityError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("snapshotIntegrity", message, options);
+  }
+}
+
+export class SnapshotMigrationError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("snapshotMigration", message, options);
+  }
+}
+
+export class SnapshotNotFoundError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("snapshotNotFound", message, options);
+  }
+}
+
+export class SnapshotSandboxRunningError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("snapshotSandboxRunning", message, options);
+  }
+}
+
+export class WindowsHostSetupError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("windowsHostSetup", message, options);
   }
 }
 
@@ -186,6 +288,38 @@ export class ExecTimeoutError extends MicrosandboxError {
 export class StopTimeoutError extends MicrosandboxError {
   constructor(message: string, options?: ErrorOptions) {
     super("stopTimeout", message, options);
+  }
+}
+
+/**
+ * A live resize did not converge before its deadline; completion is unconfirmed and the resize is not undone.
+ * `status` is the last observed resize status, empty when no read completed before the deadline.
+ */
+export class ResizeTimeoutError extends MicrosandboxError {
+  constructor(
+    message: string,
+    readonly status: ResourceResizeStatus[] = [],
+    options?: ErrorOptions,
+  ) {
+    super("resizeTimeout", message, options);
+  }
+}
+
+export type ResizeWaitFailure =
+  | "superseded" | "interrupted" | "history_unavailable"
+  | "invalid_response" | "observation_unavailable";
+
+/** Observation failed; no rollback or successful completion is implied. */
+export class ResizeWaitError extends MicrosandboxError {
+  constructor(
+    message: string,
+    readonly reason: ResizeWaitFailure,
+    readonly sandbox: string | null,
+    readonly operationId: string | null,
+    readonly status: ResourceResizeStatus[],
+    options?: ErrorOptions,
+  ) {
+    super("resizeWait", message, options);
   }
 }
 
@@ -325,6 +459,8 @@ export interface PublishedSnapshotArtifact {
   readonly path: string;
   readonly snapshotId: string;
   readonly digest: string;
+  /** This publication’s outcome; omitted by older producers and archive-only captures. */
+  readonly headUpdate?: HeadUpdate | null;
 }
 
 /** Recovery locators do not imply that the source is running or safe to resume. */
@@ -346,6 +482,45 @@ export class SnapshotSourceRecoveryError extends MicrosandboxError {
     options?: ErrorOptions,
   ) {
     super("snapshotSourceRecovery", message, options);
+  }
+}
+
+/** Known publication state of a failed archive batch. Unknown requires recovery. */
+export type SnapshotImportOutcome = "not_committed" | "committed" | "unknown";
+
+export interface SnapshotImportDetails {
+  readonly operationId: string;
+  readonly archives: readonly string[];
+  readonly groupPath: string | null;
+  readonly outcome: SnapshotImportOutcome;
+  readonly detail: string;
+}
+
+/** Preserve partial success: a failed call may have committed its entire batch. */
+export class SnapshotImportError extends MicrosandboxError {
+  constructor(message: string, readonly details: SnapshotImportDetails, options?: ErrorOptions) {
+    super("snapshotImport", message, options);
+  }
+}
+
+/** Removal committed, but catalog/cleanup recovery is still required. */
+export class SnapshotRemovalRecoveryError extends MicrosandboxError {
+  constructor(message: string, readonly result: CheckpointRemoveResult, readonly detail: string, options?: ErrorOptions) {
+    super("snapshotRemovalRecovery", message, options);
+  }
+}
+
+/** Whole-group removal committed, but catalog/cleanup recovery remains pending. */
+export class SnapshotGroupRemovalRecoveryError extends MicrosandboxError {
+  constructor(message: string, readonly result: SnapshotRemoveResult, readonly detail: string, options?: ErrorOptions) {
+    super("snapshotGroupRemovalRecovery", message, options);
+  }
+}
+
+/** Failed verification retains results for every selected checkpoint. */
+export class SnapshotVerificationError extends MicrosandboxError {
+  constructor(message: string, readonly report: SnapshotGroupVerifyReport, options?: ErrorOptions) {
+    super("snapshotVerification", message, options);
   }
 }
 
