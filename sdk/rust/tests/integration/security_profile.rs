@@ -4,7 +4,7 @@
 //! that Docker-in-Docker and sudo-like workflows depend on. They are
 //! `#[ignore]`-gated via `#[msb_test]`; run with:
 //!
-//!     cargo nextest run -p microsandbox --test security_profile --run-ignored=only
+//!     cargo nextest run -p microsandbox --test integration --run-ignored=only security_profile::
 
 use std::time::Duration;
 

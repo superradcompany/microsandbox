@@ -5,7 +5,7 @@
 //! attribute marks them `#[ignore]`, so plain `cargo test --workspace`
 //! skips them. Run them via:
 //!
-//!     cargo nextest run -p microsandbox --test long_sandbox_name --run-ignored=only
+//!     cargo nextest run -p microsandbox --test integration --run-ignored=only long_sandbox_name::
 
 use microsandbox::{MAX_HOSTNAME_BYTES, MAX_SANDBOX_NAME_BYTES, Sandbox};
 use test_utils::msb_test;

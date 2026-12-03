@@ -17,7 +17,7 @@
 //! Requires KVM (or libkrun on macOS); skipped under plain
 //! `cargo test`. Run via:
 //!
-//!     cargo nextest run -p microsandbox --test stop_flush --run-ignored=only
+//!     cargo nextest run -p microsandbox --test integration --run-ignored=only stop_flush::
 
 use microsandbox::Sandbox;
 use test_utils::msb_test;

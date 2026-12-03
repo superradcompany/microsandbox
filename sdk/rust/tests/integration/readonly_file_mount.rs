@@ -1,6 +1,6 @@
 //! Real-VM regression coverage for file overlays inside read-only shares.
 //!
-//! Run with `cargo test -p microsandbox --test readonly_file_mount -- --ignored`.
+//! Run with `cargo test -p microsandbox --test integration readonly_file_mount:: -- --ignored`.
 
 use std::fs;
 use std::time::Duration;

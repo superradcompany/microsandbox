@@ -18,7 +18,7 @@
 //! 2. A working microsandbox install (`msb`, `libkrunfw`).
 //!
 //! Tests are `#[ignore]`-gated like the rest of the integration suite —
-//! run with `cargo test -p microsandbox --test init_handoff -- --ignored`.
+//! run with `cargo test -p microsandbox --test integration init_handoff:: -- --ignored`.
 //!
 //! What they verify:
 //! - `/proc/1/comm` matches the test init (i.e. handoff happened)

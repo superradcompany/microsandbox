@@ -11,7 +11,7 @@
 //! attribute marks them `#[ignore]`, so plain `cargo test --workspace`
 //! skips them. Run them via:
 //!
-//!     cargo nextest run -p microsandbox --test log_stream_e2e --run-ignored=only
+//!     cargo nextest run -p microsandbox --test integration --run-ignored=only log_stream_e2e::
 
 use std::time::Duration;
 

@@ -4,7 +4,7 @@
 //! attribute marks them `#[ignore]`, so plain `cargo test --workspace`
 //! skips them. Run them via:
 //!
-//!     cargo nextest run -p microsandbox --test parent_watchdog --run-ignored=only
+//!     cargo nextest run -p microsandbox --test integration --run-ignored=only parent_watchdog::
 
 use std::{
     path::{Path, PathBuf},

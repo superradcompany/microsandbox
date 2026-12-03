@@ -1,7 +1,7 @@
 //! Live execution credit, cancellation, and concurrent slow-reader checks.
 //!
 //! Run with an isolated MSB_HOME and a signed MSB_PATH built from this revision:
-//! cargo test -p microsandbox --test exec_limits_live -- --ignored --test-threads=1
+//! cargo test -p microsandbox --test integration exec_limits_live:: -- --ignored --test-threads=1
 
 use std::time::Duration;
 

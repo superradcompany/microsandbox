@@ -742,7 +742,7 @@ jobs:
             vendor/libkrunfw/libkrunfw.dll
             vendor/libkrunfw/libkrunfw.lib
             build/libkrunfw.dll
-          key: libkrunfw-${{ matrix.target }}-${{ env.LIBKRUNFW_VERSION }}-${{ env.LIBKRUNFW_ABI }}-${{ matrix.vs_arch }}-${{ matrix.vs_host_arch }}-${{ hashFiles('vendor/libkrunfw/**', '.github/actions/cache-libkrunfw-kernel/action.yml') }}
+          key: libkrunfw-${{ matrix.target }}-${{ env.LIBKRUNFW_VERSION }}-${{ env.LIBKRUNFW_ABI }}-${{ matrix.vs_arch }}-${{ matrix.vs_host_arch }}-${{ hashFiles('vendor/libkrunfw/**', 'scripts/ci/build-libkrunfw.sh', '.github/actions/cache-libkrunfw-kernel/action.yml') }}
 
       - name: Download kernel.c
         if: steps.cache-libkrunfw.outputs.cache-hit != 'true'
@@ -917,7 +917,7 @@ jobs:
             vendor/libkrunfw/libkrunfw.dll
             vendor/libkrunfw/libkrunfw.lib
             build/libkrunfw.dll
-          key: libkrunfw-${{ matrix.target }}-${{ env.LIBKRUNFW_VERSION }}-${{ env.LIBKRUNFW_ABI }}-${{ matrix.vs_arch }}-${{ matrix.vs_host_arch }}-${{ hashFiles('vendor/libkrunfw/**', '.github/actions/cache-libkrunfw-kernel/action.yml') }}
+          key: libkrunfw-${{ matrix.target }}-${{ env.LIBKRUNFW_VERSION }}-${{ env.LIBKRUNFW_ABI }}-${{ matrix.vs_arch }}-${{ matrix.vs_host_arch }}-${{ hashFiles('vendor/libkrunfw/**', 'scripts/ci/build-libkrunfw.sh', '.github/actions/cache-libkrunfw-kernel/action.yml') }}
 
       - name: Download kernel.c
         if: matrix.component == 'CLI' && steps.cache-libkrunfw.outputs.cache-hit != 'true'

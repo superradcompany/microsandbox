@@ -4,7 +4,7 @@
 //! attribute marks them `#[ignore]`, so plain `cargo test --workspace`
 //! skips them. Run them via:
 //!
-//!     cargo test -p microsandbox --features ssh --test ssh -- --ignored
+//!     cargo test -p microsandbox --features ssh --test integration ssh:: -- --ignored
 
 use std::io::SeekFrom;
 

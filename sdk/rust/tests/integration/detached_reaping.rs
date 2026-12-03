@@ -1,5 +1,5 @@
 //! Host VM-child reaping, distinct from agentd's in-guest child reaping tests.
-//! Run on Linux KVM with `cargo test -p microsandbox --test detached_reaping -- --ignored`.
+//! Run on Linux KVM with `cargo test -p microsandbox --test integration detached_reaping:: -- --ignored`.
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

@@ -4,7 +4,7 @@
 //! libkrun on macOS. Run it explicitly with:
 //!
 //! ```text
-//! cargo test -p microsandbox --test child_reaping -- --ignored --nocapture
+//! cargo test -p microsandbox --test integration child_reaping:: -- --ignored --nocapture
 //! ```
 
 use std::panic::{AssertUnwindSafe, resume_unwind};

@@ -4,7 +4,7 @@
 //! workspace tests. Run it explicitly on a supported host with:
 //!
 //! ```sh
-//! cargo test -p microsandbox --test flat_rootfs_e2e -- --ignored
+//! cargo test -p microsandbox --test integration flat_rootfs_e2e:: -- --ignored
 //! ```
 
 use microsandbox::{Sandbox, sandbox::FlatClone};

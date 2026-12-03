@@ -4,7 +4,7 @@
 //! These require KVM (or libkrun on macOS). The `#[msb_test]` attribute marks
 //! them `#[ignore]`, so plain `cargo test` skips them. Run via:
 //!
-//!     cargo nextest run -p microsandbox --test create_from_spec --run-ignored=only
+//!     cargo nextest run -p microsandbox --test integration --run-ignored=only create_from_spec::
 
 use microsandbox::{Sandbox, sandbox::SandboxBuilder};
 use test_utils::msb_test;

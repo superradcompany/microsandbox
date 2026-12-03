@@ -1,5 +1,5 @@
 //! Real-VM signal dispatch through independent SDK lookups on Linux and macOS.
-//! Run with `cargo test -p microsandbox --test runtime_signals -- --ignored`.
+//! Run with `cargo test -p microsandbox --test integration runtime_signals:: -- --ignored`.
 
 // These fixtures exercise local runtime processes and require the local SDK surface.
 use std::os::unix::fs::PermissionsExt;
