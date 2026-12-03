@@ -1438,9 +1438,9 @@ type RestoreNetworkOptions struct {
 }
 ```
 
-Set destination network overrides in one scope. `RestoreNetworkOptions` holds only the settings a restore can change. Nil fields leave the matching setting unchanged; omitted settings use destination defaults, not the source sandbox's settings. `WithRestoreNetworkPolicy`, `WithRestoreMaxTCPConnections`, `WithRestoreMaxUDPConnections` and the matching `RestoreConfig` fields set the same values.
+Set destination network overrides in one scope. `RestoreNetworkOptions` holds only the settings a restore can change. Nil fields leave the matching setting unchanged. `WithRestoreNetworkPolicy`, `WithRestoreMaxTCPConnections`, `WithRestoreMaxUDPConnections` and the matching `RestoreConfig` fields set the same values.
 
-The DNS rebind protection override is available for local restores.
+The DNS rebind protection override is available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot. An explicit override requires a native Go library that supports it.
 
 <Accordion title="Example">
 

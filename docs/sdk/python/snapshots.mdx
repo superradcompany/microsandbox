@@ -1309,9 +1309,9 @@ RestoreNetwork(
 )
 ```
 
-Keyword option for `Sandbox.restore()` and `restore_with_progress()`. Set destination network overrides in one scope. `RestoreNetwork` holds only the settings a restore can change; `None` leaves a setting unset. Omitted settings use destination defaults, not the source sandbox's settings. `network_policy`, `max_tcp_connections`, `max_connections` and `max_udp_connections` set the same values. Giving a setting both as one of these keywords and in `network` raises `ValueError`.
+Keyword option for `Sandbox.restore()` and `restore_with_progress()`. Set destination network overrides in one scope. `RestoreNetwork` holds only the settings a restore can change; `None` leaves a setting unset. `network_policy`, `max_tcp_connections`, `max_connections` and `max_udp_connections` set the same values. Giving a setting both as one of these keywords and in `network` raises `ValueError`.
 
-The DNS rebind protection override is available for local restores.
+The DNS rebind protection override is available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot.
 
 <Accordion title="Example">
 

@@ -2112,8 +2112,7 @@ class Network:
 class RestoreNetwork:
     """Destination network settings that a restore can change.
 
-    ``None`` leaves a setting unset: the restored sandbox uses destination
-    defaults, not the source sandbox's settings."""
+    ``None`` leaves a setting unset."""
 
     policy: NetworkPolicy | None = None
     """Host-side policy. Restore accepts only rules and default actions."""
@@ -2122,9 +2121,9 @@ class RestoreNetwork:
     max_udp_connections: int | None = None
     """UDP session limit; zero means unlimited."""
     dns_rebind_protection: bool | None = None
-    """DNS rebind protection on the destination resolver. Defaults to enabled;
-    disable it to let hostnames resolve to private addresses, with the policy
-    deciding."""
+    """DNS rebind protection on the destination resolver. Full restores default
+    to enabled. With protection disabled, the network policy controls access
+    to private addresses."""
 
     def _to_dict(self) -> dict:
         d: dict = {}

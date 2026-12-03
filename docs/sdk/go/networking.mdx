@@ -421,7 +421,7 @@ For dedicated snapshot restore, use `WithRestoreMaxTCPConnections` and `WithRest
 
 `WithRestoreMaxConnections` and `RestoreConfig.MaxConnections` remain deprecated TCP aliases with the same duplicate-alias restriction. These limits are destination resource overrides; `WithRestoreNetworkPolicy` accepts only policy rules and default actions.
 
-`WithRestoreNetwork(RestoreNetworkOptions{DNSRebindProtection: &enabled})` (or `RestoreConfig.DNSRebindProtection`) sets DNS rebind protection on a local restore. Omitted uses the default (enabled), not the source sandbox's setting.
+`WithRestoreNetwork(RestoreNetworkOptions{DNSRebindProtection: &enabled})` (or `RestoreConfig.DNSRebindProtection`) sets DNS rebind protection on a local restore. Full restores use the destination default (enabled) when you omit this setting.
 
 `WithRestoreTCPAcceptQueueSize` (or `RestoreConfig.TCPAcceptQueueSize`) sets the accept-queue depth for the listeners a restored child publishes.
 

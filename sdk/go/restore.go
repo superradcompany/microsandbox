@@ -55,7 +55,7 @@ type RestoreConfig struct {
 	// MaxUDPConnections caps destination UDP relay sessions; zero means unlimited.
 	MaxUDPConnections *uint
 	DisableNetwork    bool
-	// DNSRebindProtection overrides the destination resolver's rebind protection; nil keeps the default (enabled).
+	// DNSRebindProtection overrides the destination resolver's rebind protection. Nil leaves it unset.
 	DNSRebindProtection *bool
 	// Explicit guest security requires disk scope or SnapshotDiskOnly.
 	SecurityProfile SecurityProfile
@@ -89,7 +89,6 @@ type RestoreConfig struct {
 }
 
 // RestoreNetworkOptions groups the destination network settings a restore can change.
-// Omitted settings use destination defaults, not the source sandbox's settings.
 type RestoreNetworkOptions struct {
 	// Policy accepts only Rules, DefaultEgress, and DefaultIngress.
 	Policy *NetworkConfig

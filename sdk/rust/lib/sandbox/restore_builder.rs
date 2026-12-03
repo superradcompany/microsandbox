@@ -3,17 +3,19 @@
 use std::time::Duration;
 
 #[cfg(feature = "net")]
-use microsandbox_network::builder::NetworkBuilder;
-#[cfg(feature = "net")]
 use microsandbox_network::policy::NetworkPolicy;
 #[cfg(feature = "net")]
 use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
+#[cfg(feature = "net")]
+use microsandbox_types::{DnsConfigPatch, NetworkSpecPatch, SandboxSpecPatch};
 
 use super::config::SnapshotRestoreMode;
 use super::{
     ExternalMountRestorePolicy, InitOptionsBuilder, MountBuilder, PullPolicy, Sandbox,
     SandboxBuilder, SecurityProfile,
 };
+#[cfg(feature = "net")]
+use crate::sandbox::SandboxConfigPatch;
 use crate::size::Mebibytes;
 use crate::snapshot::SnapshotReference;
 use crate::{MicrosandboxError, MicrosandboxResult, Operation, UnsupportedReason};
@@ -35,11 +37,16 @@ use crate::{MicrosandboxError, MicrosandboxResult, Operation, UnsupportedReason}
 /// ```
 pub struct RestoreBuilder {
     pub(crate) inner: SandboxBuilder,
+    #[cfg(feature = "net")]
+    dns_rebind_protection_requested: bool,
 }
 
 /// Destination network settings that a restore can change, passed to [`RestoreBuilder::network`].
 #[cfg(feature = "net")]
-pub struct RestoreNetworkBuilder(NetworkBuilder);
+pub struct RestoreNetworkBuilder {
+    policy: Option<NetworkPolicy>,
+    patch: NetworkSpecPatch,
+}
 
 /// Explicit boot-policy requests must survive deferred source resolution, even when their
 /// values equal defaults. Captured execution cannot acquire a different guest security setup.
@@ -148,7 +155,11 @@ impl RestoreBuilder {
             .restore_resources
             .get_or_insert_with(Default::default)
             .require_complete = true;
-        Self { inner }
+        Self {
+            inner,
+            #[cfg(feature = "net")]
+            dns_rebind_protection_requested: false,
+        }
     }
 
     /// Resume even when captured external resources have no destination backing.
@@ -346,29 +357,31 @@ impl RestoreBuilder {
     }
 
     /// Set destination network overrides in one scope. It exposes only settings a restore can
-    /// change; omitted settings use destination defaults, not the source sandbox's settings.
+    /// change; omitted settings follow the existing restore behavior.
     #[cfg(feature = "net")]
     pub fn network(
         mut self,
         configure: impl FnOnce(RestoreNetworkBuilder) -> RestoreNetworkBuilder,
     ) -> Self {
-        let remote = self.inner.context().kind() == crate::ContextKind::Remote;
-        let mut unsupported_dns_override = false;
-        self.inner = self.inner.network(|network| {
-            let RestoreNetworkBuilder(network) = configure(RestoreNetworkBuilder(network));
-            unsupported_dns_override = remote
-                && network
-                    .explicit_policy_fields()
-                    .contains("dns.rebind_protection");
-            network
+        let RestoreNetworkBuilder { policy, mut patch } = configure(RestoreNetworkBuilder {
+            policy: None,
+            patch: NetworkSpecPatch::new(),
         });
-        if unsupported_dns_override && self.inner.build_error.is_none() {
-            self.inner.build_error = Some(MicrosandboxError::unsupported(
-                Operation::SandboxCreate,
-                UnsupportedReason::ConfigField(
-                    "restore network.dns.rebind_protection (local-only)",
-                ),
-            ));
+        if let Some(policy) = policy {
+            match serde_json::to_value(policy).and_then(serde_json::from_value) {
+                Ok(policy) => patch.policy = Some(policy),
+                Err(error) => {
+                    self.inner.build_error.get_or_insert_with(|| error.into());
+                    return self;
+                }
+            }
+        }
+
+        self.dns_rebind_protection_requested |= patch.dns.is_some();
+        if !patch.is_empty() {
+            self.inner = self
+                .inner
+                .overlay(SandboxConfigPatch::new().spec(SandboxSpecPatch::new().network(patch)));
         }
         self
     }
@@ -439,6 +452,7 @@ impl RestoreBuilder {
 
     /// Restore and return the detached sandbox when it is ready.
     pub async fn restore(self) -> MicrosandboxResult<Sandbox> {
+        self.validate_destination()?;
         self.inner.create_detached().await
     }
 
@@ -449,31 +463,54 @@ impl RestoreBuilder {
         crate::CreationProgressHandle,
         tokio::task::JoinHandle<MicrosandboxResult<Sandbox>>,
     )> {
+        self.validate_destination()?;
         self.inner.create_detached_with_progress()
+    }
+
+    fn validate_destination(&self) -> MicrosandboxResult<()> {
+        // Retained checkpoints can replace the builder's original context before launch.
+        #[cfg(feature = "net")]
+        if self.dns_rebind_protection_requested
+            && self.inner.context().kind() == crate::ContextKind::Remote
+            && self.inner.build_error.is_none()
+        {
+            return Err(MicrosandboxError::unsupported(
+                Operation::SandboxCreate,
+                UnsupportedReason::ConfigField(
+                    "restore network.dns.rebind_protection (local-only)",
+                ),
+            ));
+        }
+
+        Ok(())
     }
 }
 
 #[cfg(feature = "net")]
 impl RestoreNetworkBuilder {
     /// Set the destination host's network policy. See [`RestoreBuilder::network_policy`].
-    pub fn policy(self, policy: NetworkPolicy) -> Self {
-        Self(self.0.policy(policy))
+    pub fn policy(mut self, policy: NetworkPolicy) -> Self {
+        self.policy = Some(policy);
+        self
     }
 
     /// Set the destination's concurrent TCP connection limit; zero explicitly means unlimited.
-    pub fn max_tcp_connections(self, limit: usize) -> Self {
-        Self(self.0.max_tcp_connections(limit))
+    pub fn max_tcp_connections(mut self, limit: usize) -> Self {
+        self.patch.max_tcp_connections = Some(limit);
+        self
     }
 
     /// Set the destination's concurrent UDP session limit; zero explicitly means unlimited.
-    pub fn max_udp_connections(self, limit: usize) -> Self {
-        Self(self.0.max_udp_connections(limit))
+    pub fn max_udp_connections(mut self, limit: usize) -> Self {
+        self.patch.max_udp_connections = Some(limit);
+        self
     }
 
     /// Enable or disable DNS rebind protection on the local destination host's resolver. With
     /// protection off, a hostname may resolve to a private address and the policy decides.
-    pub fn dns_rebind_protection(self, enabled: bool) -> Self {
-        Self(self.0.dns_overlay(|dns| dns.rebind_protection(enabled)))
+    pub fn dns_rebind_protection(mut self, enabled: bool) -> Self {
+        self.patch.dns = Some(DnsConfigPatch::new().rebind_protection(enabled));
+        self
     }
 }
 
@@ -890,15 +927,21 @@ mod tests {
             .network_policy(NetworkPolicy::none())
             .max_tcp_connections(8)
             .max_udp_connections(4);
-        let network = config(&restore).local_network_config().unwrap();
-        assert!(network.enabled);
-        assert_eq!(
-            serde_json::to_value(network.policy).unwrap(),
-            serde_json::to_value(NetworkPolicy::none()).unwrap()
-        );
-        assert_eq!(network.max_tcp_connections, Some(8.into()));
-        assert_eq!(network.max_udp_connections, Some(4.into()));
-        assert!(network.interface.mac.is_none());
+        let scoped = Sandbox::restore("saved").name("child").network(|network| {
+            network
+                .policy(NetworkPolicy::none())
+                .max_tcp_connections(8)
+                .max_udp_connections(4)
+        });
+        let deny_all = serde_json::to_value(NetworkPolicy::none()).unwrap();
+        for builder in [&restore, &scoped] {
+            let network = config(builder).local_network_config().unwrap();
+            assert!(network.enabled);
+            assert_eq!(serde_json::to_value(network.policy).unwrap(), deny_all);
+            assert_eq!(network.max_tcp_connections, Some(8.into()));
+            assert_eq!(network.max_udp_connections, Some(4.into()));
+            assert!(network.interface.mac.is_none());
+        }
         assert!(restore.inner.config.spec.security_profile.is_none());
         let unlimited = Sandbox::restore("saved")
             .name("child")
@@ -919,16 +962,6 @@ mod tests {
                 .unwrap()
                 .max_udp_connections,
             Some(microsandbox_network::config::ConnectionLimit::Unlimited)
-        );
-        let scoped = Sandbox::restore("saved").name("child").network(|network| {
-            network
-                .policy(NetworkPolicy::none())
-                .max_tcp_connections(8)
-                .max_udp_connections(4)
-        });
-        assert_eq!(
-            serde_json::to_value(&config(&scoped).spec.network).unwrap(),
-            serde_json::to_value(&config(&restore).spec.network).unwrap()
         );
         let unprotected =
             Sandbox::restore("saved").network(|network| network.dns_rebind_protection(false));

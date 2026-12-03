@@ -903,9 +903,16 @@ Resize `Read` and `Current` return the latest retained operation evidence and co
 
 The restore SDKs group destination policy and connection limits with an optional
 DNS rebind protection override. This reuses the existing local launch network
-configuration. Omission keeps the destination default, with protection enabled.
-Remote restores reject an explicit DNS override before sending an allocation
-request. The runtime wire format, snapshot descriptors and catalog are unchanged.
+configuration. The DNS override replaces only the rebind setting, preserving
+other network settings selected during restore, including the saved firewall
+policy of portable disk snapshots. Omission keeps existing restore behavior.
+Remote restores reject an explicit DNS override against the final destination
+before sending an allocation request, including when spawning from a retained
+checkpoint. The runtime wire format, snapshot descriptors and catalog are unchanged.
+
+Go requires the loaded native library to acknowledge `dns_rebind_protection`
+through the existing restore-options capability response before sending an
+explicit value. Omitted overrides require no new capability.
 
 The Node wrapper initializes the restore network builder when the native addon
 exports it. Older addons continue to support existing restore entry points and

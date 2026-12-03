@@ -103,6 +103,9 @@ func (library *Library) CheckRestoreBootOptions(ctx context.Context, options Res
 	if options.Proxy != nil {
 		requested = append(requested, "proxy")
 	}
+	if options.DNSRebindProtection != nil {
+		requested = append(requested, "dns_rebind_protection")
+	}
 	if options.Workdir != nil {
 		requested = append(requested, "workdir")
 	}
@@ -163,7 +166,7 @@ func (library *Library) CheckRestoreBootOptions(ctx context.Context, options Res
 			}
 		}
 		if !found {
-			return &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support restore option " + option}
+			return &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support restore option " + option + "; update the native SDK"}
 		}
 	}
 	return nil

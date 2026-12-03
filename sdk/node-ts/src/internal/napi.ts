@@ -329,7 +329,7 @@ export interface NapiRestoreNetworkBuilderSetters {
   maxTcpConnections(count: number): this;
   /** Zero selects unlimited; omission retains destination defaults. */
   maxUdpConnections(count: number): this;
-  /** Omission uses the default (enabled), not the source sandbox's setting. */
+  /** Full restores use the destination default (enabled) when omitted. */
   dnsRebindProtection(enabled: boolean): this;
 }
 
