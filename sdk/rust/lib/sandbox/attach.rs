@@ -205,6 +205,9 @@ impl AttachOptionsBuilder {
     /// Returns an error if any rlimit entry has `soft > hard`.
     pub fn build(self) -> MicrosandboxResult<AttachOptions> {
         super::exec::validate_rlimits(&self.options.rlimits)?;
+        for var in &self.options.env {
+            crate::sandbox::init::validate_env_pair("attach env", &var.key, &var.value)?;
+        }
         Ok(self.options)
     }
 }
@@ -1031,6 +1034,35 @@ mod tests {
             keys.sequence(),
             &mut match_pos
         ));
+    }
+
+    #[test]
+    fn test_attach_build_rejects_invalid_env_pairs() {
+        use crate::sandbox::AttachOptionsBuilder;
+        assert!(
+            AttachOptionsBuilder::default()
+                .env("", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            AttachOptionsBuilder::default()
+                .env("A=B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            AttachOptionsBuilder::default()
+                .env("K", "a\0b")
+                .build()
+                .is_err()
+        );
+        assert!(
+            AttachOptionsBuilder::default()
+                .env("K", "v=x")
+                .build()
+                .is_ok()
+        );
     }
 
     #[test]
