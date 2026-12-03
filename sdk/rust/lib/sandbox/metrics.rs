@@ -207,25 +207,12 @@ pub(crate) fn local_metrics_stream(
         move |(mut ticker, backend, name, config)| async move {
             ticker.tick().await;
             let item = match backend.as_local() {
-                Some(local) => match local.db().await {
-                    Ok(pools) => match async {
-                        microsandbox_db::catalog::sandbox_query(pools.read())
-                            .await?
-                            .filter(sandbox_entity::Column::Name.eq(&name))
-                            .one(pools.read())
-                            .await
-                    }
-                    .await
-                    {
-                        Ok(Some(model)) => {
-                            let effective =
-                                model_effective_config(&model).unwrap_or_else(|| config.clone());
-                            metrics_for_sandbox(pools.read(), local, model.id, &effective).await
-                        }
-                        Ok(None) => Err(MicrosandboxError::SandboxNotFound(name.clone())),
-                        Err(e) => Err(e.into()),
-                    },
-                    Err(err) => Err(err),
+                Some(local) => match metrics_stream_tick(local, &name, &config).await {
+                    // The sandbox has no active run; end the stream, which
+                    // surfaces to SDK callers as the documented (nil, nil).
+                    Ok(None) => return None,
+                    Ok(Some(metrics)) => Ok(metrics),
+                    Err(error) => Err(error),
                 },
                 None => Err(MicrosandboxError::local_only(
                     Operation::SandboxMetricsStream,
@@ -236,9 +223,83 @@ pub(crate) fn local_metrics_stream(
     ))
 }
 
+/// One metrics-stream tick. `Ok(None)` means the sandbox no longer has an
+/// active run: the stream then ends with the documented (nil, nil) signal
+/// instead of a per-tick error.
+#[cfg(feature = "local")]
+async fn metrics_stream_tick(
+    local: &LocalContext,
+    name: &str,
+    config: &SandboxConfig,
+) -> MicrosandboxResult<Option<SandboxMetrics>> {
+    let pools = local.db().await?;
+    let Some(model) = microsandbox_db::catalog::sandbox_query(pools.read())
+        .await?
+        .filter(sandbox_entity::Column::Name.eq(name))
+        .one(pools.read())
+        .await?
+    else {
+        // Ephemeral teardown can remove the catalog row entirely.
+        return Ok(None);
+    };
+    // The run is gone: no active run row, or the runtime released its
+    // ownership of this sandbox.
+    if LocalContext::load_active_run(pools.read(), model.id)
+        .await?
+        .is_none()
+        || runtime_released(local, name).await?
+    {
+        return Ok(None);
+    }
+    let effective = model_effective_config(&model).unwrap_or_else(|| config.clone());
+    match metrics_for_sandbox(pools.read(), local, model.id, &effective).await {
+        Ok(metrics) => Ok(Some(metrics)),
+        // A stop completing between the check and the read still ends the
+        // stream rather than surfacing a timing-dependent error.
+        Err(error) => {
+            if runtime_released(local, name).await? {
+                Ok(None)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// Whether the runtime has released ownership of this sandbox.
+///
+/// Runtimes newer than 0.8.x patch 9 hold the lifecycle lock, and Windows
+/// runtimes have owned it since v0.6.16, so a free lock is exit evidence —
+/// but older supported Unix runtimes never take the lock, and a free lock
+/// alone must not end a live sandbox's stream. The sandbox socket answering
+/// is the ownership check both generations share.
+#[cfg(feature = "local")]
+async fn runtime_released(local: &LocalContext, name: &str) -> MicrosandboxResult<bool> {
+    let run_dir = local.config().run_dir();
+    if microsandbox_runtime::ipc::try_acquire_lifecycle_guard(&run_dir, name)?.is_none() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        Ok(
+            !microsandbox_runtime::ipc::SandboxSocketPaths::in_sandboxes_dir(
+                &run_dir,
+                &local.sandboxes_dir(),
+                name,
+            )
+            .may_be_live()
+            .await?,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(true)
+    }
+}
 
 /// Get the latest metrics snapshot for every running sandbox from the active local backend.
 #[cfg(feature = "local")]
@@ -586,5 +647,180 @@ mod tests {
         let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
 
         assert!(!is_missing_registry_io_error(&err));
+    }
+
+    #[tokio::test]
+    async fn metrics_stream_ends_when_sandbox_has_no_active_run() {
+        use futures::StreamExt;
+        use sea_orm::{ActiveModelTrait, Set};
+        use serde_json;
+        use std::sync::Arc;
+
+        use crate::context::{Context, LocalContext};
+        use crate::db::entity::sandbox as sandbox_entity;
+        use crate::sandbox::SandboxStatus;
+
+        let temp = tempfile::tempdir().unwrap();
+        let backend: Arc<dyn Context> = Arc::new(
+            LocalContext::builder()
+                .config_path(temp.path().join("config.json"))
+                .managed_config_path(temp.path().join("managed.json"))
+                .home(temp.path())
+                .build()
+                .unwrap(),
+        );
+        let pools = backend.as_local().unwrap().db().await.unwrap();
+
+        let mut config = SandboxConfig::default();
+        config.spec.name = "metrics".to_string();
+        let stored = serde_json::to_string(&config).unwrap();
+        sandbox_entity::ActiveModel {
+            name: Set(config.spec.name.clone()),
+            config: Set(stored),
+            active_config: Set(None),
+            status: Set(SandboxStatus::Stopped),
+            ephemeral: Set(false),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+
+        // A stopped sandbox has no active run: the documented end-of-stream
+        // signal is (nil, nil), not a per-tick error.
+        let mut stream = super::local_metrics_stream(
+            backend,
+            "metrics".to_string(),
+            config,
+            Duration::from_millis(1),
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn metrics_stream_ends_when_active_run_has_no_live_runtime() {
+        use futures::StreamExt;
+        use sea_orm::{ActiveModelTrait, Set};
+        use serde_json;
+        use std::sync::Arc;
+
+        use crate::context::{Context, LocalContext};
+        use crate::db::entity::{run as run_entity, sandbox as sandbox_entity};
+        use crate::sandbox::SandboxStatus;
+
+        let temp = tempfile::tempdir().unwrap();
+        let backend: Arc<dyn Context> = Arc::new(
+            LocalContext::builder()
+                .config_path(temp.path().join("config.json"))
+                .managed_config_path(temp.path().join("managed.json"))
+                .home(temp.path())
+                .build()
+                .unwrap(),
+        );
+        let pools = backend.as_local().unwrap().db().await.unwrap();
+
+        let mut config = SandboxConfig::default();
+        config.spec.name = "crashed".to_string();
+        let stored = serde_json::to_string(&config).unwrap();
+        let model = sandbox_entity::ActiveModel {
+            name: Set(config.spec.name.clone()),
+            config: Set(stored),
+            active_config: Set(None),
+            status: Set(SandboxStatus::Running),
+            ephemeral: Set(false),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+        // A crash or external SIGKILL can leave the run row Running while no
+        // runtime holds the lifecycle lock; the stream must still end.
+        run_entity::ActiveModel {
+            sandbox_id: Set(model.id),
+            status: Set(run_entity::RunStatus::Running),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+
+        let mut stream = super::local_metrics_stream(
+            backend,
+            "crashed".to_string(),
+            config,
+            Duration::from_millis(1),
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn metrics_stream_continues_while_lock_free_runtime_answers() {
+        use futures::StreamExt;
+        use sea_orm::{ActiveModelTrait, Set};
+        use serde_json;
+        use std::sync::Arc;
+
+        use crate::context::{Context, LocalContext};
+        use crate::db::entity::{run as run_entity, sandbox as sandbox_entity};
+        use crate::sandbox::SandboxStatus;
+
+        let temp = tempfile::tempdir().unwrap();
+        let backend: Arc<dyn Context> = Arc::new(
+            LocalContext::builder()
+                .config_path(temp.path().join("config.json"))
+                .managed_config_path(temp.path().join("managed.json"))
+                .home(temp.path())
+                .build()
+                .unwrap(),
+        );
+        let pools = backend.as_local().unwrap().db().await.unwrap();
+
+        let mut config = SandboxConfig::default();
+        config.spec.name = "legacy".to_string();
+        let stored = serde_json::to_string(&config).unwrap();
+        let model = sandbox_entity::ActiveModel {
+            name: Set(config.spec.name.clone()),
+            config: Set(stored),
+            active_config: Set(None),
+            status: Set(SandboxStatus::Running),
+            ephemeral: Set(false),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+        // Runtimes older than 0.8.x patch 9 never take the lifecycle lock,
+        // so a free lock alone must not end a live sandbox's stream: the
+        // answering sandbox socket keeps it open.
+        run_entity::ActiveModel {
+            sandbox_id: Set(model.id),
+            status: Set(run_entity::RunStatus::Running),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+        let local = backend.as_local().unwrap();
+        let _listeners: Vec<tokio::net::UnixListener> = local
+            .agent_socket_paths("legacy")
+            .into_iter()
+            .map(|path| {
+                if let Some(directory) = path.parent() {
+                    std::fs::create_dir_all(directory).unwrap();
+                }
+                tokio::net::UnixListener::bind(&path).unwrap()
+            })
+            .collect();
+
+        let mut stream = super::local_metrics_stream(
+            backend,
+            "legacy".to_string(),
+            config,
+            Duration::from_millis(1),
+        );
+        assert!(
+            stream.next().await.is_some(),
+            "a live lock-free runtime must keep its metrics stream open"
+        );
     }
 }
