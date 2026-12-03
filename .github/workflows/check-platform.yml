@@ -58,6 +58,8 @@ jobs:
         with:
           cache-bin: false
           cache-targets: true
+          shared-key: ci-${{ inputs.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install build deps (Linux)
         if: inputs.os == 'linux'
@@ -144,6 +146,8 @@ jobs:
         with:
           cache-bin: false
           cache-targets: true
+          shared-key: ci-${{ inputs.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -211,10 +215,10 @@ jobs:
 
   unit-test:
     name: Test (${{ inputs.target }})
-    needs: build-runtime
     uses: ./.github/workflows/test-platform.yml
     with:
       target: ${{ inputs.target }}
       runner: ${{ inputs.runner }}
       os: ${{ inputs.os }}
       agentd_target: ${{ inputs.agentd_target }}
+      agentd_artifact: agentd-aarch64-linux-musl

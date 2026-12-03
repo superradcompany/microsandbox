@@ -21,7 +21,7 @@ SPEC.loader.exec_module(HARNESS)
 class ManagedJobIntegrationTests(unittest.TestCase):
     def test_every_rust_vm_test_has_a_provisioned_ci_case(self):
         root = Path(__file__).resolve().parents[3]
-        source = (root / "sdk/rust/tests/jobs.rs").read_text()
+        source = (root / "sdk/rust/tests/integration/jobs.rs").read_text()
         tests = re.findall(r"#\[tokio::test\]\s*(?:#\[[^\]]*\]\s*)*async fn (\w+)", source)
         self.assertTrue(tests)
         self.assertCountEqual(HARNESS.CASES, tests)
@@ -29,7 +29,7 @@ class ManagedJobIntegrationTests(unittest.TestCase):
             command = HARNESS.test_command(Path("/extracted"), Path("/workspace"), test)
             self.assertIn("--run-ignored=only", command)
             self.assertEqual(command[command.index("--no-tests") + 1], "fail")
-            self.assertEqual(command[-1], f"binary(=jobs) & test(={test})")
+            self.assertEqual(command[-1], f"binary(=integration) & test(=jobs::{test})")
 
     def test_candidate_artifacts_and_home_replace_ambient_settings(self):
         with unittest.mock.patch.dict(os.environ, {

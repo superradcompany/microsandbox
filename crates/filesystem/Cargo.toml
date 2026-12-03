@@ -31,11 +31,12 @@ zeroize.workspace = true
 
 [features]
 default = ["download-binaries", "embed-binaries"]
-download-binaries = ["embed-binaries", "microsandbox-utils/http-client"]
+download-binaries = ["embed-binaries"]
 embed-binaries = []
 
 [build-dependencies]
 microsandbox-utils.workspace = true
+ureq.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_IO", "Win32_System_Memory", "Win32_System_SystemInformation"] }

@@ -30,7 +30,7 @@ def test_command(extracted, workspace, binary, test):
             "--binaries-metadata", str(target / "nextest/binaries-metadata.json"),
             "--target-dir-remap", str(target),
             "--workspace-remap", str(workspace), "--run-ignored=only", "--test-threads", "1",
-            "--no-tests", "fail", "-E", f"binary(={binary}) & test(={test})"]
+            "--no-tests", "fail", "-E", f"binary(=integration) & test(={binary}::{test})"]
 
 
 def fixture_environment(home, binary, agent, firmware):

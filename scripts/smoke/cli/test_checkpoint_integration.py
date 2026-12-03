@@ -24,7 +24,7 @@ class CheckpointIntegrationTests(unittest.TestCase):
                          "cancelled_backing_preparation_reaps_and_reconciles")
         for binary, test, _ in HARNESS.CASES:
             command = HARNESS.test_command(Path("/archive"), Path("/workspace"), binary, test)
-            self.assertEqual(command[-1], f"binary(={binary}) & test(={test})")
+            self.assertEqual(command[-1], f"binary(=integration) & test(={binary}::{test})")
             self.assertIn("--run-ignored=only", command)
             self.assertEqual(command[command.index("--no-tests") + 1], "fail")
 

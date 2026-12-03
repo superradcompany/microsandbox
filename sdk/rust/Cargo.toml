@@ -56,7 +56,6 @@ keyring = ["dep:dbus", "dep:keyring"]
 ssh = ["dep:anyhow", "dep:russh", "dep:russh-sftp"]
 download-binaries = [
     "local",
-    "microsandbox-utils/http-client",
 ]
 embed-binaries = [
     "local",
@@ -127,6 +126,7 @@ flate2.workspace = true
 microsandbox-utils.workspace = true
 tar.workspace = true
 tempfile.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
