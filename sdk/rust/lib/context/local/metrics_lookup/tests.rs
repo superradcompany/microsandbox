@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use chrono::Utc;
 use microsandbox_metrics::{
     ActivateSlot, MetricsSlotWriter, ReleaseMode, ReserveSlot, SampleWrite,
@@ -9,8 +11,19 @@ use crate::SandboxConfig;
 use crate::context::Context;
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+static NEXT_STREAM_REGISTRY_ID: AtomicU32 = AtomicU32::new(0);
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+fn stream_registry_name() -> String {
+    let counter = NEXT_STREAM_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
+    format!("/msb-stream-{:x}-{counter:x}", std::process::id())
+}
 
 async fn catalog_run(local: &LocalContext, name: &str) -> (i32, i32) {
     let pools = local.db().await.unwrap();
@@ -31,6 +44,20 @@ async fn catalog_run(local: &LocalContext, name: &str) -> (i32, i32) {
     .unwrap()
     .last_insert_id;
     (id, run)
+}
+
+async fn terminate_run(local: &LocalContext, id: i32, writer: MetricsSlotWriter) {
+    let pools = local.db().await.unwrap();
+    run::Entity::update(run::ActiveModel {
+        id: Set(id),
+        status: Set(run::RunStatus::Terminated),
+        terminated_at: Set(Some(Utc::now().naive_utc())),
+        ..Default::default()
+    })
+    .exec(pools.write())
+    .await
+    .unwrap();
+    writer.release(ReleaseMode::Stale).unwrap();
 }
 
 fn write(
@@ -432,14 +459,13 @@ async fn metrics_stream_ends_when_the_run_terminates() {
 
     let home = tempfile::tempdir().unwrap();
     let mut local = LocalContext::builder().home(home.path()).build().unwrap();
-    let tag = Utc::now().timestamp_nanos_opt().unwrap() as u64;
     Arc::get_mut(&mut local.inner)
         .unwrap()
-        .metrics_registry_names = vec![format!("/msb-stream-{tag:x}")];
+        .metrics_registry_names = vec![stream_registry_name()];
     let registry =
         MetricsRegistry::open_or_create(&local.inner.metrics_registry_names[0], 4).unwrap();
     let (id, run) = catalog_run(&local, "stream-stop").await;
-    let _writer = write(&registry, "stream-stop", id, run, 7);
+    let writer = write(&registry, "stream-stop", id, run, 7);
     let mut config = SandboxConfig::default();
     config.spec.name = "stream-stop".into();
     let names = local.inner.metrics_registry_names.clone();
@@ -457,21 +483,23 @@ async fn metrics_stream_ends_when_the_run_terminates() {
     assert_eq!(stream.next().await.unwrap().unwrap().memory_bytes, 7);
 
     // Terminating the run ends the stream rather than erroring.
-    let pools = backend
-        .as_local()
-        .expect("local backend")
-        .db()
+    let local = backend.as_local().unwrap();
+    let pools = local.db().await.unwrap();
+    let active_run = LocalContext::load_active_run(pools.read(), id)
         .await
+        .unwrap()
         .unwrap();
-    run::Entity::update(run::ActiveModel {
-        id: Set(run),
-        status: Set(run::RunStatus::Terminated),
-        ..Default::default()
-    })
-    .exec(pools.write())
-    .await
-    .unwrap();
+    terminate_run(local, run, writer).await;
 
+    // A tick that selected the run before it stopped also ends cleanly.
+    let in_flight_sample = crate::sandbox::metrics::stream_metrics_for_run(
+        local,
+        "stream-stop",
+        &active_run,
+        &SandboxConfig::default(),
+    )
+    .await;
+    assert!(matches!(in_flight_sample, Ok(None)), "{in_flight_sample:?}");
     assert!(stream.next().await.is_none());
     cleanup(&names);
 }
@@ -482,14 +510,13 @@ async fn metrics_stream_ends_when_a_newer_run_supersedes_it() {
 
     let home = tempfile::tempdir().unwrap();
     let mut local = LocalContext::builder().home(home.path()).build().unwrap();
-    let tag = Utc::now().timestamp_nanos_opt().unwrap() as u64;
     Arc::get_mut(&mut local.inner)
         .unwrap()
-        .metrics_registry_names = vec![format!("/msb-stream-{tag:x}")];
+        .metrics_registry_names = vec![stream_registry_name()];
     let registry =
         MetricsRegistry::open_or_create(&local.inner.metrics_registry_names[0], 4).unwrap();
     let (id, run) = catalog_run(&local, "stream-supersede").await;
-    let _writer = write(&registry, "stream-supersede", id, run, 7);
+    let writer = write(&registry, "stream-supersede", id, run, 7);
     let mut config = SandboxConfig::default();
     config.spec.name = "stream-supersede".into();
     let names = local.inner.metrics_registry_names.clone();
@@ -498,41 +525,59 @@ async fn metrics_stream_ends_when_a_newer_run_supersedes_it() {
     let mut stream = crate::sandbox::metrics::local_metrics_stream(
         backend.clone(),
         "stream-supersede".into(),
-        config,
+        config.clone(),
         std::time::Duration::from_millis(1),
     );
     assert_eq!(stream.next().await.unwrap().unwrap().memory_bytes, 7);
 
-    // Insert a newer Running run for the same sandbox id.
-    let pools = backend
-        .as_local()
-        .expect("local backend")
-        .db()
+    let local = backend.as_local().unwrap();
+    let pools = local.db().await.unwrap();
+    let active_run = LocalContext::load_active_run(pools.read(), id)
         .await
+        .unwrap()
         .unwrap();
-    run::Entity::insert(run::ActiveModel {
+    terminate_run(local, run, writer).await;
+
+    let next_run = run::Entity::insert(run::ActiveModel {
         sandbox_id: Set(id),
         pid: Set(Some(std::process::id() as i32)),
         status: Set(run::RunStatus::Running),
-        started_at: Set(Some(Utc::now().naive_utc() + chrono::Duration::seconds(1))),
+        started_at: Set(Some(Utc::now().naive_utc())),
         ..Default::default()
     })
     .exec(pools.write())
     .await
-    .unwrap();
+    .unwrap()
+    .last_insert_id;
+    let _writer = write(&registry, "stream-supersede", id, next_run, 8);
+
+    let in_flight_sample = crate::sandbox::metrics::stream_metrics_for_run(
+        local,
+        "stream-supersede",
+        &active_run,
+        &config,
+    )
+    .await;
+    assert!(matches!(in_flight_sample, Ok(None)), "{in_flight_sample:?}");
 
     assert!(stream.next().await.is_none());
+    let mut fresh_stream = crate::sandbox::metrics::local_metrics_stream(
+        backend,
+        "stream-supersede".into(),
+        config,
+        std::time::Duration::from_millis(1),
+    );
+    assert_eq!(fresh_stream.next().await.unwrap().unwrap().memory_bytes, 8);
     cleanup(&names);
 }
 
 #[tokio::test]
-async fn metrics_for_run_samples_the_pinned_run_not_the_active_one() {
+async fn metrics_stream_samples_the_pinned_run_not_the_active_one() {
     let home = tempfile::tempdir().unwrap();
     let mut local = LocalContext::builder().home(home.path()).build().unwrap();
-    let tag = Utc::now().timestamp_nanos_opt().unwrap() as u64;
     Arc::get_mut(&mut local.inner)
         .unwrap()
-        .metrics_registry_names = vec![format!("/msb-pin-{tag:x}")];
+        .metrics_registry_names = vec![stream_registry_name()];
     let registry =
         MetricsRegistry::open_or_create(&local.inner.metrics_registry_names[0], 4).unwrap();
     let (id, run) = catalog_run(&local, "stream-pinned").await;
@@ -543,6 +588,10 @@ async fn metrics_for_run_samples_the_pinned_run_not_the_active_one() {
 
     // A newer run becomes active; only the pinned run has a live slot.
     let pools = local.db().await.unwrap();
+    let active_run = LocalContext::load_active_run(pools.read(), id)
+        .await
+        .unwrap()
+        .unwrap();
     run::Entity::insert(run::ActiveModel {
         sandbox_id: Set(id),
         pid: Set(Some(std::process::id() as i32)),
@@ -555,9 +604,15 @@ async fn metrics_for_run_samples_the_pinned_run_not_the_active_one() {
     .unwrap();
 
     // Sampling by run id returns the pinned run's sample, not the active run's.
-    let metrics = crate::sandbox::metrics::metrics_for_run(&local, id, run, &config)
-        .await
-        .unwrap();
+    let metrics = crate::sandbox::metrics::stream_metrics_for_run(
+        &local,
+        "stream-pinned",
+        &active_run,
+        &config,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(metrics.memory_bytes, 7);
 
     cleanup(&names);
@@ -569,10 +624,9 @@ async fn metrics_stream_ends_when_the_name_is_removed() {
 
     let home = tempfile::tempdir().unwrap();
     let mut local = LocalContext::builder().home(home.path()).build().unwrap();
-    let tag = Utc::now().timestamp_nanos_opt().unwrap() as u64;
     Arc::get_mut(&mut local.inner)
         .unwrap()
-        .metrics_registry_names = vec![format!("/msb-stream-{tag:x}")];
+        .metrics_registry_names = vec![stream_registry_name()];
     let registry =
         MetricsRegistry::open_or_create(&local.inner.metrics_registry_names[0], 4).unwrap();
     let (id, run) = catalog_run(&local, "stream-removed").await;
@@ -618,10 +672,9 @@ async fn metrics_stream_ends_immediately_when_no_run_is_running() {
 
     let home = tempfile::tempdir().unwrap();
     let mut local = LocalContext::builder().home(home.path()).build().unwrap();
-    let tag = Utc::now().timestamp_nanos_opt().unwrap() as u64;
     Arc::get_mut(&mut local.inner)
         .unwrap()
-        .metrics_registry_names = vec![format!("/msb-stream-{tag:x}")];
+        .metrics_registry_names = vec![stream_registry_name()];
     let mut config = SandboxConfig::default();
     config.spec.name = "no-run".into();
     let names = local.inner.metrics_registry_names.clone();
@@ -653,10 +706,9 @@ async fn metrics_stream_keeps_running_through_a_missing_slot() {
 
     let home = tempfile::tempdir().unwrap();
     let mut local = LocalContext::builder().home(home.path()).build().unwrap();
-    let tag = Utc::now().timestamp_nanos_opt().unwrap() as u64;
     Arc::get_mut(&mut local.inner)
         .unwrap()
-        .metrics_registry_names = vec![format!("/msb-stream-{tag:x}")];
+        .metrics_registry_names = vec![stream_registry_name()];
     let registry =
         MetricsRegistry::open_or_create(&local.inner.metrics_registry_names[0], 4).unwrap();
     let (id, run) = catalog_run(&local, "stream-wait").await;
@@ -664,8 +716,15 @@ async fn metrics_stream_keeps_running_through_a_missing_slot() {
     config.spec.name = "stream-wait".into();
     let names = local.inner.metrics_registry_names.clone();
 
+    #[cfg(target_os = "linux")]
+    let _ownership = microsandbox_runtime::ipc::acquire_lifecycle_guard(
+        &local.config().run_dir(),
+        "stream-wait",
+    )
+    .unwrap();
+    let backend: Arc<dyn Context> = Arc::new(local);
     let mut stream = crate::sandbox::metrics::local_metrics_stream(
-        Arc::new(local),
+        backend.clone(),
         "stream-wait".into(),
         config,
         std::time::Duration::from_millis(1),
@@ -674,6 +733,31 @@ async fn metrics_stream_keeps_running_through_a_missing_slot() {
     // The run exists but has no slot yet: an error item, not an end.
     assert!(stream.next().await.unwrap().is_err());
 
+    #[cfg(target_os = "linux")]
+    {
+        let pools = backend.as_local().unwrap().db().await.unwrap();
+        let started_at = Utc::now().naive_utc();
+        // A wall-clock shift can make the live owner's birth appear later than
+        // the catalog's run start. Its lifecycle lock still proves ownership.
+        run::Entity::update(run::ActiveModel {
+            id: Set(run),
+            started_at: Set(Some(chrono::DateTime::UNIX_EPOCH.naive_utc())),
+            ..Default::default()
+        })
+        .exec(pools.write())
+        .await
+        .unwrap();
+        assert!(stream.next().await.unwrap().is_err());
+        run::Entity::update(run::ActiveModel {
+            id: Set(run),
+            started_at: Set(Some(started_at)),
+            ..Default::default()
+        })
+        .exec(pools.write())
+        .await
+        .unwrap();
+    }
+
     // Publishing a slot lets the same stream continue.
     let _writer = write(&registry, "stream-wait", id, run, 5);
     assert_eq!(stream.next().await.unwrap().unwrap().memory_bytes, 5);
@@ -681,45 +765,51 @@ async fn metrics_stream_keeps_running_through_a_missing_slot() {
 }
 
 #[tokio::test]
-async fn metrics_stream_ends_when_the_runtime_process_is_gone() {
+async fn metrics_stream_ends_when_the_runtime_process_is_gone_or_its_pid_reused() {
     use futures::StreamExt;
 
     let home = tempfile::tempdir().unwrap();
     let mut local = LocalContext::builder().home(home.path()).build().unwrap();
-    let tag = Utc::now().timestamp_nanos_opt().unwrap() as u64;
     Arc::get_mut(&mut local.inner)
         .unwrap()
-        .metrics_registry_names = vec![format!("/msb-stream-{tag:x}")];
-    let mut config = SandboxConfig::default();
-    config.spec.name = "stream-crashed".into();
+        .metrics_registry_names = vec![stream_registry_name()];
     let names = local.inner.metrics_registry_names.clone();
 
-    let pools = local.db().await.unwrap();
-    let id = LocalContext::insert_sandbox_record(pools.write(), &config)
+    let backend: Arc<dyn Context> = Arc::new(local);
+    let pools = backend.as_local().unwrap().db().await.unwrap();
+    for (name, pid) in [
+        ("stream-crashed", i32::MAX),
+        ("stream-pid-reused", std::process::id() as i32),
+        #[cfg(target_os = "macos")]
+        ("stream-protected-pid", 1),
+    ] {
+        let mut config = SandboxConfig::default();
+        config.spec.name = name.into();
+        let id = LocalContext::insert_sandbox_record(pools.write(), &config)
+            .await
+            .unwrap();
+        // Model an unreconciled run whose PID is absent or now belongs to a
+        // process born after the run was recorded.
+        run::Entity::insert(run::ActiveModel {
+            sandbox_id: Set(id),
+            pid: Set(Some(pid)),
+            status: Set(run::RunStatus::Running),
+            started_at: Set(Some(chrono::DateTime::UNIX_EPOCH.naive_utc())),
+            ..Default::default()
+        })
+        .exec(pools.write())
         .await
         .unwrap();
-    // The catalog still reports a `Running` run, but no process owns it — an
-    // external kill or crash that never ran the exit callback.
-    run::Entity::insert(run::ActiveModel {
-        sandbox_id: Set(id),
-        pid: Set(Some(i32::MAX)),
-        status: Set(run::RunStatus::Running),
-        started_at: Set(Some(Utc::now().naive_utc())),
-        ..Default::default()
-    })
-    .exec(pools.write())
-    .await
-    .unwrap();
 
-    let mut stream = crate::sandbox::metrics::local_metrics_stream(
-        Arc::new(local),
-        "stream-crashed".into(),
-        config,
-        std::time::Duration::from_millis(1),
-    );
+        let mut stream = crate::sandbox::metrics::local_metrics_stream(
+            backend.clone(),
+            name.into(),
+            config,
+            std::time::Duration::from_millis(1),
+        );
 
-    // The owning runtime is gone, so the stream ends instead of erroring every
-    // tick on the now-unverifiable slot.
-    assert!(stream.next().await.is_none());
+        let item = stream.next().await;
+        assert!(item.is_none(), "{name}: {item:?}");
+    }
     cleanup(&names);
 }

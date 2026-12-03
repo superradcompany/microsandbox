@@ -102,22 +102,12 @@ func TestMetricsStreamEndsWhenSandboxStops(t *testing.T) {
 	defer cancel()
 	for {
 		m, err := stream.Recv(recvCtx)
-		if m == nil && err == nil {
-			return // stream ended as required
-		}
 		if err != nil {
-			if recvCtx.Err() != nil {
-				t.Fatalf("metrics stream did not end within the timeout; last error: %v", err)
-			}
-			// A sub-tick race can surface one transient "is not running" error
-			// between the stop and the stream ending; that is not a permanent
-			// error, so tolerate it and keep draining.
-			if !strings.Contains(err.Error(), "is not running") {
-				t.Fatalf("Recv after Stop: unexpected error: %v", err)
-			}
-			continue
+			t.Fatalf("Recv after Stop: %v", err)
 		}
-		// m != nil: a buffered snapshot; keep draining until the end signal.
+		if m == nil {
+			return
+		}
 	}
 }
 

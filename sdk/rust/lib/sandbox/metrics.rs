@@ -17,8 +17,6 @@ use microsandbox_db::DbReadConnection;
 #[cfg(feature = "local")]
 use microsandbox_metrics::{LiveMetric, LiveMetricState};
 #[cfg(feature = "local")]
-use microsandbox_utils::process::pid_is_alive;
-#[cfg(feature = "local")]
 use sea_orm::{ColumnTrait, QueryFilter};
 
 use crate::MicrosandboxResult;
@@ -26,7 +24,7 @@ use crate::MicrosandboxResult;
 use crate::{
     MicrosandboxError,
     context::{Context, LocalContext, sandbox::MetricsStream},
-    db::entity::sandbox as sandbox_entity,
+    db::entity::{run as run_entity, sandbox as sandbox_entity},
     error::Operation,
 };
 
@@ -268,17 +266,12 @@ pub(crate) fn local_metrics_stream(
             if observed_run.is_some_and(|observed| observed != active_run.id) {
                 return None;
             }
-            // A `Running` run can outlive its runtime process: an external kill
-            // or a crash before the exit callback leaves the catalog row
-            // `Running` and its metrics slot unverified, with no observer to
-            // clear them. The owning process is the authority for liveness, so
-            // end the stream once it is gone instead of emitting a missing-slot
-            // error every tick.
-            if active_run.pid.is_none_or(|pid| !pid_is_alive(pid)) {
-                return None;
-            }
             let effective = model_effective_config(&model).unwrap_or_else(|| config.clone());
-            let item = metrics_for_run(local, model.id, active_run.id, &effective).await;
+            let item = match stream_metrics_for_run(local, &name, &active_run, &effective).await {
+                Ok(Some(sample)) => Ok(sample),
+                Ok(None) => return None,
+                Err(error) => Err(error),
+            };
             Some((item, (ticker, backend, name, config, Some(active_run.id))))
         },
     ))
@@ -426,33 +419,54 @@ pub(super) async fn metrics_for_sandbox(
             ))
         })?;
 
-    metrics_for_run(local, sandbox_id, run.id, config).await
+    read_metrics_for_run(local, run.id, config, true)
+        .await?
+        .ok_or_else(|| missing_metrics_slot(sandbox_id))
 }
 
-/// Sample metrics for one specific run.
-///
-/// Callers that already resolved the run they are observing — for example the
-/// run-pinned stream — use this instead of [`metrics_for_sandbox`] so a restart
-/// cannot slip a different run's sample into an older caller.
+/// Read one streaming tick for the run selected before the metrics lookup.
 #[cfg(feature = "local")]
-pub(crate) async fn metrics_for_run(
+pub(crate) async fn stream_metrics_for_run(
     local: &LocalContext,
-    sandbox_id: i32,
+    name: &str,
+    run: &run_entity::Model,
+    config: &SandboxConfig,
+) -> MicrosandboxResult<Option<SandboxMetrics>> {
+    if let Some(sample) = read_metrics_for_run(local, run.id, config, false).await? {
+        return Ok(Some(sample));
+    }
+
+    // Stop or restart can race the lookup. Check the same run again before
+    // reporting a missing slot as a transient error.
+    let pools = local.db().await?;
+    if let Some(active) = LocalContext::load_active_run(pools.read(), run.sandbox_id).await?
+        && active.id == run.id
+        && !local.metrics_runtime_has_exited(name, &active).await?
+    {
+        return Err(missing_metrics_slot(run.sandbox_id));
+    }
+
+    Ok(None)
+}
+
+#[cfg(feature = "local")]
+async fn read_metrics_for_run(
+    local: &LocalContext,
     run_id: i32,
     config: &SandboxConfig,
-) -> MicrosandboxResult<SandboxMetrics> {
-    let live = local
-        .verified_metrics(Some(run_id), true)
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            MicrosandboxError::Custom(format!(
-                "sandbox {sandbox_id} has no verified live metrics slot"
-            ))
-        })?;
+    include_exited: bool,
+) -> MicrosandboxResult<Option<SandboxMetrics>> {
+    let live = local.verified_metrics(Some(run_id), include_exited).await?;
+    Ok(live
+        .first()
+        .map(|live| to_sandbox_metrics(live, Some(config))))
+}
 
-    Ok(to_sandbox_metrics(&live, Some(config)))
+#[cfg(feature = "local")]
+fn missing_metrics_slot(sandbox_id: i32) -> MicrosandboxError {
+    MicrosandboxError::Custom(format!(
+        "sandbox {sandbox_id} has no verified live metrics slot"
+    ))
 }
 
 #[cfg(feature = "local")]
