@@ -192,7 +192,7 @@ The parser also accepts the internal wire spellings `single_tenant` and `multi_t
 | `url` | `null` | Database URL. Uses SQLite under `home` when null |
 | `max_connections` | `5` | Maximum connection pool size |
 | `connect_timeout_secs` | `30` | Timeout when acquiring a database connection from the pool |
-| `busy_timeout_secs` | `30` | How long SQLite waits for a write lock before returning an error |
+| `busy_timeout_secs` | `5` | How long SQLite waits for a write lock before returning an error |
 
 ## `paths`
 
