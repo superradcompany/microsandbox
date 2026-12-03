@@ -28,7 +28,7 @@ export interface LocalContextOptions {
   readonly configPath?: string;
 }
 
-export type ComputeType = "standard" | "shared";
+export type ComputeType = "shared" | "performance";
 
 export interface RemoteContextOptions {
   readonly url?: string;
