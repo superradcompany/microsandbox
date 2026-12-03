@@ -452,4 +452,39 @@ mod tests {
         assert!(read_frame.len() < FS_INLINE_MAX_BYTES + 1024);
         assert!(read_frame.len() <= codec::MAX_FRAME_SIZE as usize);
     }
+
+    #[test]
+    fn inline_fs_payloads_match_golden_cbor() {
+        let mut bytes = Vec::new();
+
+        let read_req = FsReadFileRequest {
+            path: "/a".into(),
+            max_bytes: 256,
+        };
+        ciborium::into_writer(&read_req, &mut bytes).unwrap();
+        assert_eq!(bytes, b"\xa2\x64path\x62/a\x69max_bytes\x19\x01\x00");
+
+        bytes.clear();
+        let write_req = FsWriteFileRequest {
+            path: "/a".into(),
+            data: vec![0x00, 0x01, 0x02, 0xff],
+        };
+        ciborium::into_writer(&write_req, &mut bytes).unwrap();
+        assert_eq!(bytes, b"\xa2\x64path\x62/a\x64data\x44\x00\x01\x02\xff");
+
+        bytes.clear();
+        let data_variant = FsResponseData::Data(b"hi".to_vec());
+        ciborium::into_writer(&data_variant, &mut bytes).unwrap();
+        assert_eq!(bytes, b"\xa1\x64Data\x42hi");
+
+        bytes.clear();
+        let too_large_sized = FsResponseData::TooLarge { size: Some(512) };
+        ciborium::into_writer(&too_large_sized, &mut bytes).unwrap();
+        assert_eq!(bytes, b"\xa1\x68TooLarge\xa1\x64size\x19\x02\x00");
+
+        bytes.clear();
+        let too_large_unsized = FsResponseData::TooLarge { size: None };
+        ciborium::into_writer(&too_large_unsized, &mut bytes).unwrap();
+        assert_eq!(bytes, b"\xa1\x68TooLarge\xa0");
+    }
 }

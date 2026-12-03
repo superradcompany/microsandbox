@@ -1157,3 +1157,30 @@ async fn inline_fs_fails_closed_when_capability_absent_or_zero() {
         assert_eq!(gateway.upgrades(), 1);
     }
 }
+
+#[tokio::test]
+async fn inline_fs_falls_back_to_streaming_on_gen_11_peer_even_with_cap_advertised() {
+    let hello = Ready {
+        fs_inline_max_bytes: Some(microsandbox_protocol::fs::FS_INLINE_MAX_BYTES as u32),
+        ..Default::default()
+    };
+    let gateway = FakeGateway::start_with_version(hello, Some(11)).await;
+    let sandbox = gateway.sandbox();
+
+    sandbox.fs().write("/work/a.txt", b"small").await.unwrap();
+    let data = sandbox.fs().read("/work/a.txt").await.unwrap();
+
+    assert_eq!(data.as_ref(), b"file-contents");
+    assert_eq!(
+        gateway.take_fs_ops(),
+        [
+            "open_file",
+            "write",
+            "close_handle",
+            "open_file",
+            "read",
+            "close_handle",
+        ]
+    );
+    assert_eq!(gateway.upgrades(), 1);
+}

@@ -12224,4 +12224,404 @@ mod tests {
         .unwrap();
         assert_eq!(opened_bulk_kind(&tcp_bulk), Some(BulkKind::Tcp));
     }
+
+    #[tokio::test]
+    async fn inline_fs_routes_with_bulk_credit_for_write_without_merger_registration() {
+        use microsandbox_protocol::fs::{
+            FS_INLINE_MAX_BYTES, FsReadFileRequest, FsWriteFileRequest,
+        };
+
+        let slot = 0u32;
+        let (id_start, id_end_exclusive) = relay_client_id_range(slot).unwrap();
+        let incarnation = [0x61; CLIENT_INCARNATION_SIZE];
+        let (mut peer, reader) = tokio::io::duplex(1024 * 1024);
+        let (agent_tx, mut agent_rx) = ControlWriter::new();
+        let (bulk_tx, _bulk_rx) = mpsc::channel(4);
+        let bulk_budget = Arc::new(Semaphore::new(4 * 1024 * 1024));
+        let (write_tx, _write_rx) = mpsc::unbounded_channel();
+        #[cfg(unix)]
+        let (local_write_tx, _local_write_rx) = mpsc::unbounded_channel();
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let write_budget = Arc::new(Semaphore::new(CLIENT_OUTPUT_PER_CLIENT_BYTE_CAPACITY));
+        let active_bulk = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let clients = Arc::new(Mutex::new(HashMap::from([(
+            slot,
+            ClientState {
+                exec_control: None,
+                execution_tracker: Arc::clone(&agent_tx.execution_tracker),
+                incarnation: Some(incarnation),
+                active_sessions: HashSet::new(),
+                active_bulk: Arc::clone(&active_bulk),
+                completed_bulk_ids: None,
+                write_tx: write_tx.clone(),
+                write_budget: Arc::clone(&write_budget),
+                disconnect_tx,
+                #[cfg(unix)]
+                local_outbound: None,
+            },
+        )])));
+        let used_slots = Arc::new(Mutex::new(HashSet::from([slot])));
+        let (drain_tx, _drain_rx) = mpsc::channel(1);
+        let (merge_command_tx, mut merge_command_rx) = mpsc::channel(4);
+        let pending_disconnects = Arc::new(Mutex::new(HashMap::new()));
+
+        let task = tokio::spawn(client_reader_task(
+            slot,
+            reader,
+            agent_tx,
+            Arc::clone(&clients),
+            Arc::clone(&used_slots),
+            drain_tx,
+            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(AtomicU64::new(1)),
+            Some(bulk_tx),
+            Some(bulk_budget),
+            merge_command_tx,
+            pending_disconnects,
+            id_start,
+            id_end_exclusive,
+            Some(incarnation),
+            Arc::clone(&active_bulk),
+            write_tx,
+            write_budget,
+            disconnect_rx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(unix)]
+            local_write_tx,
+        ));
+
+        let write_wire = encoded_message_id(
+            MessageType::FsWriteFile,
+            id_start,
+            &FsWriteFileRequest {
+                path: "/tmp/max.bin".into(),
+                data: vec![0xCD; FS_INLINE_MAX_BYTES],
+            },
+        );
+        peer.write_all(&write_wire).await.unwrap();
+        let admitted_write = tokio::time::timeout(Duration::from_secs(1), agent_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted_write.data.as_ref(), write_wire);
+        assert!(
+            admitted_write.uses_data_credit,
+            "FsWriteFile must charge bulk data credit"
+        );
+        assert!(matches!(
+            admitted_write.order,
+            ControlOrder::Correlation(id) if id == id_start
+        ));
+
+        let read_wire = encoded_message_id(
+            MessageType::FsReadFile,
+            id_start + 1,
+            &FsReadFileRequest {
+                path: "/tmp/max.bin".into(),
+                max_bytes: FS_INLINE_MAX_BYTES as u64,
+            },
+        );
+        peer.write_all(&read_wire).await.unwrap();
+        let admitted_read = tokio::time::timeout(Duration::from_secs(1), agent_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted_read.data.as_ref(), read_wire);
+        assert!(
+            !admitted_read.uses_data_credit,
+            "FsReadFile must use control credit"
+        );
+        assert!(matches!(
+            admitted_read.order,
+            ControlOrder::Correlation(id) if id == id_start + 1
+        ));
+
+        assert!(
+            merge_command_rx.try_recv().is_err(),
+            "inline FS ops must not register with GuestFrameMerger"
+        );
+        assert!(active_bulk.lock().unwrap().is_empty());
+        assert!(clients.lock().await[&slot].active_sessions.is_empty());
+
+        // GuestFrameMerger forwards unregistered 256 KiB FsResponse frames opaquely.
+        let mut merger = GuestFrameMerger::default();
+        let merger_budget = Arc::new(Semaphore::new(2 * 1024 * 1024));
+        let mut resp_env = Envelope::new(PROTOCOL_VERSION, "core.fs.response", &()).unwrap();
+        resp_env.p = vec![0xff; FS_INLINE_MAX_BYTES];
+        let body = resp_env.encode().unwrap();
+        let frame_len = (FRAME_HEADER_SIZE + body.len()) as u32;
+        let mut raw_resp = Vec::with_capacity(LEN_PREFIX_SIZE + frame_len as usize);
+        raw_resp.extend_from_slice(&frame_len.to_be_bytes());
+        raw_resp.extend_from_slice(&(id_start + 1).to_be_bytes());
+        raw_resp.push(FLAG_TERMINAL);
+        raw_resp.extend_from_slice(&body);
+        let forwarded = merger
+            .push(lane_frame_with_incarnation(
+                raw_resp,
+                &merger_budget,
+                incarnation,
+            ))
+            .unwrap();
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].frame.id, id_start + 1);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn paused_relay_rejects_inline_fs_without_decoding_payload() {
+        use microsandbox_protocol::fs::FS_INLINE_MAX_BYTES;
+
+        let slot = 0u32;
+        let (id_start, id_end_exclusive) = relay_client_id_range(slot).unwrap();
+        let incarnation = [0x62; CLIENT_INCARNATION_SIZE];
+        let (mut peer, reader) = tokio::io::duplex(1024 * 1024);
+        let (agent_tx, mut agent_rx) = ControlWriter::new();
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
+        #[cfg(unix)]
+        let (local_write_tx, _local_write_rx) = mpsc::unbounded_channel();
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let write_budget = Arc::new(Semaphore::new(CLIENT_OUTPUT_PER_CLIENT_BYTE_CAPACITY));
+        let active_bulk = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let clients = Arc::new(Mutex::new(HashMap::from([(
+            slot,
+            ClientState {
+                exec_control: None,
+                execution_tracker: Arc::clone(&agent_tx.execution_tracker),
+                incarnation: Some(incarnation),
+                active_sessions: HashSet::new(),
+                active_bulk: Arc::clone(&active_bulk),
+                completed_bulk_ids: None,
+                write_tx: write_tx.clone(),
+                write_budget: Arc::clone(&write_budget),
+                disconnect_tx,
+                #[cfg(unix)]
+                local_outbound: None,
+            },
+        )])));
+        let used_slots = Arc::new(Mutex::new(HashSet::from([slot])));
+        let (drain_tx, _drain_rx) = mpsc::channel(1);
+        let (merge_command_tx, _merge_command_rx) = mpsc::channel(1);
+        let pending_disconnects = Arc::new(Mutex::new(HashMap::new()));
+
+        let task = tokio::spawn(client_reader_task(
+            slot,
+            reader,
+            agent_tx,
+            clients,
+            used_slots,
+            drain_tx,
+            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(AtomicU64::new(1)),
+            None,
+            None,
+            merge_command_tx,
+            pending_disconnects,
+            id_start,
+            id_end_exclusive,
+            Some(incarnation),
+            active_bulk,
+            write_tx,
+            write_budget,
+            disconnect_rx,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            #[cfg(unix)]
+            local_write_tx,
+        ));
+
+        for (offset, wire_name, payload_len) in [
+            (0u32, "core.fs.read_file", 32usize),
+            (1u32, "core.fs.write_file", FS_INLINE_MAX_BYTES),
+        ] {
+            let mut env = Envelope::new(PROTOCOL_VERSION, wire_name, &()).unwrap();
+            // Non-CBOR payload verifies the relay rejects paused requests from envelope headers alone.
+            env.p = vec![0xff; payload_len];
+            let body = env.encode().unwrap();
+            let frame_len = (FRAME_HEADER_SIZE + body.len()) as u32;
+            let mut wire = Vec::with_capacity(LEN_PREFIX_SIZE + frame_len as usize);
+            wire.extend_from_slice(&frame_len.to_be_bytes());
+            wire.extend_from_slice(&(id_start + offset).to_be_bytes());
+            wire.push(FLAG_SESSION_START);
+            wire.extend_from_slice(&body);
+
+            peer.write_all(&wire).await.unwrap();
+            let rejected = tokio::time::timeout(Duration::from_secs(1), write_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ClientWriteData::Inline(bytes) = &rejected.data else {
+                panic!("pause rejection must use control lane");
+            };
+            let response = decode_frame(bytes).unwrap();
+            assert_eq!(response.id, id_start + offset);
+            assert_eq!(response.t, MessageType::CoreError);
+            assert_eq!(response.v, PROTOCOL_VERSION);
+            let error: CoreError = response.payload().unwrap();
+            assert_eq!(error.kind, CoreErrorKind::InvalidSession);
+            assert!(agent_rx.try_recv().is_err());
+        }
+
+        task.abort();
+    }
+
+    #[test]
+    fn fs_write_file_bulk_exhaustion_bypasses_control_and_fences_shutdown() {
+        use microsandbox_protocol::core::{
+            WORKLOAD_TRANSPORT_CONTROL_BYTES, WORKLOAD_TRANSPORT_CONTROL_FRAMES,
+            WorkloadTransportCredit, WorkloadTransportPosition,
+        };
+        use microsandbox_protocol::fs::{FS_INLINE_MAX_BYTES, FsWriteFileRequest};
+
+        let shared = workload_test_shared(4096, false);
+        let workload = &shared.workload_control;
+        let mut credit = WorkloadTransportCredit {
+            control_bytes: WORKLOAD_TRANSPORT_CONTROL_BYTES,
+            control_frames: WORKLOAD_TRANSPORT_CONTROL_FRAMES,
+            bulk_bytes: 0,
+            bulk_frames: 0,
+        };
+        workload
+            .restore(WorkloadTransportPosition::default(), credit, 0)
+            .unwrap();
+
+        let write_wire = Bytes::from(encoded_message_id(
+            MessageType::FsWriteFile,
+            10,
+            &FsWriteFileRequest {
+                path: "/tmp/blocked.bin".into(),
+                data: vec![0x77; FS_INLINE_MAX_BYTES],
+            },
+        ));
+        let exec_wire = Bytes::from(encoded_message_id(MessageType::ExecRequest, 11, &()));
+        let signal_wire = Bytes::from(encoded_message_id(
+            MessageType::ExecSignal,
+            11,
+            &ExecSignal { signal: 15 },
+        ));
+        let ping_wire = Bytes::from(encoded_message_id(MessageType::Ping, 12, &()));
+        let shutdown_wire = Bytes::from(encoded_message_id(MessageType::Shutdown, 0, &()));
+
+        let mut signal_write = ControlWrite::ordinary(signal_wire.clone(), 11, false);
+        let decoded_signal = decode_frame(&signal_wire).unwrap();
+        signal_write.classify_message_order(11, None, Some(&decoded_signal));
+
+        let mut shutdown_write = ControlWrite::ordinary(shutdown_wire.clone(), 0, false);
+        let decoded_shutdown = decode_frame(&shutdown_wire).unwrap();
+        shutdown_write.classify_message_order(0, None, Some(&decoded_shutdown));
+
+        let mut pending = VecDeque::from([
+            ControlWrite::ordinary(write_wire.clone(), 10, true),
+            ControlWrite::ordinary(exec_wire.clone(), 11, false),
+            signal_write,
+            ControlWrite::ordinary(ping_wire.clone(), 12, false),
+            shutdown_write,
+        ]);
+
+        // ExecRequest, ExecSignal, and Ping must bypass the bulk-blocked FsWriteFile immediately.
+        let first = next_control_write(&mut pending, workload)
+            .unwrap()
+            .expect("ExecRequest must bypass bulk-blocked FsWriteFile");
+        assert_eq!(first.data, exec_wire);
+        let second = next_control_write(&mut pending, workload)
+            .unwrap()
+            .expect("ExecSignal must bypass bulk-blocked FsWriteFile");
+        assert_eq!(second.data, signal_wire);
+        let third = next_control_write(&mut pending, workload)
+            .unwrap()
+            .expect("Ping must bypass bulk-blocked FsWriteFile");
+        assert_eq!(third.data, ping_wire);
+
+        // ShutdownFence must remain fenced behind the blocked FsWriteFile.
+        assert!(
+            next_control_write(&mut pending, workload)
+                .unwrap()
+                .is_none(),
+            "ShutdownFence must not bypass pending FsWriteFile"
+        );
+        assert_eq!(pending.len(), 2);
+
+        // Once bulk credit arrives, FsWriteFile drains before ShutdownFence.
+        credit.bulk_bytes = write_wire.len() as u64;
+        credit.bulk_frames = 1;
+        workload.update_credit(credit).unwrap();
+
+        let fourth = next_control_write(&mut pending, workload)
+            .unwrap()
+            .expect("FsWriteFile should drain once bulk credit is granted");
+        assert_eq!(fourth.data, write_wire);
+        let fifth = next_control_write(&mut pending, workload)
+            .unwrap()
+            .expect("ShutdownFence should drain after FsWriteFile");
+        assert_eq!(fifth.data, shutdown_wire);
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn guarded_relay_admits_inline_fs_and_rejects_unknown_session_start() {
+        use microsandbox_protocol::fs::{FsReadFileRequest, FsWriteFileRequest};
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (reader, mut client) = tokio::io::duplex(512 * 1024);
+            let (mut agent, mut guest) = ControlWriter::new();
+            agent.command_bindings = Some(Arc::new(DeferredCommandBindings {
+                env: [("TOKEN".into(), "deploy".into())].into(),
+                ..Default::default()
+            }));
+            let (write_tx, _responses) = mpsc::unbounded_channel();
+            let (drain_tx, _drain_rx) = mpsc::channel(1);
+            let registry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let task = tokio::spawn(namespace_client_reader_task(
+                0,
+                reader,
+                agent,
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(Mutex::new(HashSet::from([0]))),
+                drain_tx,
+                registry,
+                Arc::new(AtomicU64::new(1)),
+                10,
+                20,
+                write_tx,
+            ));
+
+            let read_wire = encoded_message_id(
+                MessageType::FsReadFile,
+                10,
+                &FsReadFileRequest {
+                    path: "/tmp/a.txt".into(),
+                    max_bytes: 1024,
+                },
+            );
+            client.write_all(&read_wire).await.unwrap();
+            let admitted_read = guest.recv().await.unwrap();
+            assert_eq!(admitted_read.data.as_ref(), read_wire);
+            assert!(!admitted_read.uses_data_credit);
+
+            let write_wire = encoded_message_id(
+                MessageType::FsWriteFile,
+                11,
+                &FsWriteFileRequest {
+                    path: "/tmp/a.txt".into(),
+                    data: b"hello".to_vec(),
+                },
+            );
+            client.write_all(&write_wire).await.unwrap();
+            let admitted_write = guest.recv().await.unwrap();
+            assert_eq!(admitted_write.data.as_ref(), write_wire);
+            assert!(admitted_write.uses_data_credit);
+
+            // An unknown FLAG_SESSION_START opener must disconnect on a guarded relay
+            // without forwarding the opener to the guest (only disconnect cleanup is sent).
+            client
+                .write_all(&packet("core.future.opener", 12, FLAG_SESSION_START))
+                .await
+                .unwrap();
+            task.await.unwrap();
+            let cleanup = decode_frame(&guest.recv().await.unwrap().data).unwrap();
+            assert_eq!(cleanup.t, MessageType::RelayClientDisconnected);
+            assert!(guest.try_recv().is_err());
+        })
+        .await
+        .expect("guarded relay test stalled");
+    }
 }

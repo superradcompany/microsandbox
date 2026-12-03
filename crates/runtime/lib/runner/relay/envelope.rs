@@ -339,6 +339,76 @@ mod tests {
     }
 
     #[test]
+    fn handles_adversarial_indefinite_multibyte_and_malformed_version_envelopes() {
+        // Indefinite-length text chunks spelling "core.fs.write_file".
+        assert_eq!(
+            inspect(b"\xa2\x61v\x0c\x61t\x7f\x68core.fs.\x6awrite_file\xff"),
+            Ok(InspectedEnvelope {
+                version: Some(12),
+                message_type: Some(MessageType::FsWriteFile),
+            })
+        );
+
+        // > 64 B control.* name must still be rejected as ControlNamespace (definite and chunked).
+        let long_control = format!("control.{}", "a".repeat(100));
+        let long_control_env = Envelope::new(12, &long_control, &())
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert_eq!(inspect(&long_control_env), Err(Rejection::ControlNamespace));
+
+        let mut chunked_long_control = b"\xa1\x61t\x7f\x64cont\x64rol.".to_vec();
+        chunked_long_control.push(0x78);
+        chunked_long_control.push(100);
+        chunked_long_control.extend(std::iter::repeat_n(b'a', 100));
+        chunked_long_control.push(0xff);
+        assert_eq!(
+            inspect(&chunked_long_control),
+            Err(Rejection::ControlNamespace)
+        );
+
+        // > 64 B non-control name with a 2-byte UTF-8 character ("é" = 0xC3 0xA9) crossing byte 64.
+        let multibyte = format!("core.{}é{}", "a".repeat(58), "b".repeat(10));
+        assert_eq!(multibyte.as_bytes()[63], 0xc3);
+        assert_eq!(multibyte.as_bytes()[64], 0xa9);
+        let multibyte_env = Envelope::new(12, &multibyte, &())
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert_eq!(
+            inspect(&multibyte_env),
+            Ok(InspectedEnvelope {
+                version: Some(12),
+                message_type: None,
+            })
+        );
+
+        // Out-of-range u8 (256), negative integer (-1), and string ("12") versions yield `None`.
+        for bytes in [
+            b"\xa2\x61v\x19\x01\x00\x61t\x71core.fs.read_file".as_slice(),
+            b"\xa2\x61v\x20\x61t\x71core.fs.read_file",
+            b"\xa2\x61v\x6212\x61t\x71core.fs.read_file",
+        ] {
+            assert_eq!(
+                inspect(bytes),
+                Ok(InspectedEnvelope {
+                    version: None,
+                    message_type: Some(MessageType::FsReadFile),
+                })
+            );
+        }
+
+        // CBOR-tagged version `tag(0, 12)` unwraps cleanly to `Some(12)`.
+        assert_eq!(
+            inspect(b"\xa2\x61v\xc0\x0c\x61t\x71core.fs.read_file"),
+            Ok(InspectedEnvelope {
+                version: Some(12),
+                message_type: Some(MessageType::FsReadFile),
+            })
+        );
+    }
+
+    #[test]
     fn checks_chunked_keys_and_names_without_prefix_false_positives() {
         for bytes in [
             b"\xa1\x61t\x7f\x63con\x65trol.\xff".as_slice(),

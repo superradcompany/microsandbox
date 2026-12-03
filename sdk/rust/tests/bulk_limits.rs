@@ -508,3 +508,78 @@ async fn fs_read_over_inline_cap_falls_back_to_bulk_stream() {
     sandbox.stop().await.unwrap();
     Sandbox::remove(name).await.unwrap();
 }
+
+#[msb_test]
+async fn inline_fs_concurrent_with_exec_and_pause_resume() {
+    const INLINE_CAP: usize = 256 * 1024;
+    const CONCURRENCY: usize = 6;
+
+    let name = "bulk-limits-inline-live";
+    let sandbox = create_sandbox(name, 512).await;
+
+    // Run concurrent 256 KiB inline writes/reads alongside exec on the same sandbox.
+    let mut fs_tasks = Vec::new();
+    for idx in 0..CONCURRENCY {
+        let fs = sandbox.fs();
+        let path = format!("/tmp/inline-conc-{idx}.bin");
+        let payload = known_bytes(INLINE_CAP, idx as u8 + 21);
+        fs_tasks.push(tokio::spawn(async move {
+            with_timeout(fs.write(&path, &payload)).await?;
+            let read_back = with_timeout(fs.read(&path)).await?;
+            assert_eq!(read_back.len(), payload.len());
+            assert!(
+                read_back == payload,
+                "concurrent inline mismatch for {path}"
+            );
+            Ok::<_, MicrosandboxError>(())
+        }));
+    }
+
+    let mut exec_tasks = Vec::new();
+    for idx in 0..CONCURRENCY {
+        let sbx = sandbox.clone();
+        exec_tasks.push(tokio::spawn(async move {
+            let out = with_timeout(sbx.exec("echo", [format!("ok-{idx}")])).await?;
+            assert!(out.status().success);
+            assert_eq!(out.stdout().unwrap().trim(), format!("ok-{idx}"));
+            Ok::<_, MicrosandboxError>(())
+        }));
+    }
+
+    for task in fs_tasks {
+        task.await.unwrap().unwrap();
+    }
+    for task in exec_tasks {
+        task.await.unwrap().unwrap();
+    }
+
+    // Pause rejects inline fs.read and fs.write; resume restores both cleanly.
+    with_timeout(sandbox.pause()).await.unwrap();
+    let paused_read = with_timeout(sandbox.fs().read("/tmp/inline-conc-0.bin")).await;
+    assert!(
+        paused_read.is_err(),
+        "inline fs.read must be rejected while sandbox is paused"
+    );
+    let paused_write = with_timeout(sandbox.fs().write("/tmp/paused-inline.bin", b"nope")).await;
+    assert!(
+        paused_write.is_err(),
+        "inline fs.write must be rejected while sandbox is paused"
+    );
+
+    with_timeout(sandbox.resume()).await.unwrap();
+    let after_resume = known_bytes(INLINE_CAP, 99);
+    with_timeout(sandbox.fs().write("/tmp/after-resume.bin", &after_resume))
+        .await
+        .unwrap();
+    let read_after_resume = with_timeout(sandbox.fs().read("/tmp/after-resume.bin"))
+        .await
+        .unwrap();
+    assert!(
+        read_after_resume == after_resume,
+        "inline fs roundtrip after resume did not match"
+    );
+
+    assert_serving(&sandbox).await;
+    sandbox.stop().await.unwrap();
+    Sandbox::remove(name).await.unwrap();
+}
