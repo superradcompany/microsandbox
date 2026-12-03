@@ -1704,12 +1704,6 @@ jobs:
 
             puts "platform gem spec OK: #{File.basename(path)}"'
 
-      - if: ${{ matrix.platform == 'x86_64-linux-gnu' || failure() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ruby-sdk-${{ matrix.platform }}
-          path: sdk/ruby/pkg/*.gem
-
       - name: Smoke test platform gem (Ruby 4.0)
         run: |
           gem install --local sdk/ruby/pkg/microsandbox-*.gem --no-document
@@ -1744,6 +1738,13 @@ jobs:
             loaded = $LOADED_FEATURES.grep(%r{microsandbox/\d+\.\d+/microsandbox\.(so|bundle)$})
             abort "precompiled ABI binary not used: #{$LOADED_FEATURES.grep(/microsandbox/).inspect}" if loaded.empty?
             abort "native/ruby version mismatch" unless Microsandbox.version == Microsandbox::VERSION'
+
+      - if: ${{ (success() && matrix.platform == 'x86_64-linux-gnu') || failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ruby-sdk-${{ matrix.platform }}
+          path: sdk/ruby/pkg/*.gem
+          if-no-files-found: ignore
 
   ruby-platform-smoke-clean:
     name: Smoke Ruby platform gem / x86_64-linux-gnu / clean container
