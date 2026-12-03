@@ -81,6 +81,9 @@ type RestoreConfig struct {
 	// listeners, 1 to 2147483647. Nil keeps the default, 1024.
 	TCPAcceptQueueSize *uint32
 
+	// DNSExpiryGraceSecs sets grace in seconds (0..3600); strict mode disables it.
+	DNSExpiryGraceSecs *uint64
+
 	// MaxInboundTCPConnections caps active inbound TCP connections; zero is unlimited. Nil uses the runtime default.
 	MaxInboundTCPConnections *uint
 	Vsock                    []VsockRoute
@@ -234,6 +237,12 @@ func WithRestoreMaxInboundTCPConnections(value uint) RestoreOption {
 	return func(o *RestoreConfig) { o.MaxInboundTCPConnections = &value }
 }
 
+// WithRestoreDNSExpiryGraceSecs sets DNS grace in seconds (0..3600).
+// Zero disables grace independently of strict mode.
+func WithRestoreDNSExpiryGraceSecs(secs uint64) RestoreOption {
+	return func(o *RestoreConfig) { o.DNSExpiryGraceSecs = &secs }
+}
+
 // WithRestoreTCPAcceptQueueSize sets the accept-queue depth for the child's published TCP
 // listeners, 1 to 2147483647. The host kernel clamps it to its somaxconn.
 func WithRestoreTCPAcceptQueueSize(size uint32) RestoreOption {
@@ -346,6 +355,7 @@ func buildFFIRestoreOptions[T SnapshotSeed](snapshot T, config RestoreConfig) ff
 		AllowMissingResources:       config.AllowMissingResources,
 		Volumes:                     resources.Volumes, CapturedVolumes: config.CapturedVolumes,
 		Ports: buildFFIPortBindings(config.Ports), TCPAcceptQueueSize: config.TCPAcceptQueueSize,
+		DNSExpiryGraceSecs: config.DNSExpiryGraceSecs,
 		MaxInboundTCPConnections: config.MaxInboundTCPConnections,
 		Vsock:                    buildFFIVsockRoutes(config.Vsock),
 	}

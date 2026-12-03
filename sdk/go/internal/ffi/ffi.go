@@ -2268,6 +2268,7 @@ type NetworkOptions struct {
 	Ports                    map[uint16]uint16          `json:"ports,omitempty"`
 	PortBindings             []PortBindingOptions       `json:"port_bindings,omitempty"`
 	TCPAcceptQueueSize       *uint32                    `json:"tcp_accept_queue_size,omitempty"`
+	DNSExpiryGraceSecs *uint64                    `json:"dns_expiry_grace_secs,omitempty"`
 	MaxInboundTCPConnections *uint                      `json:"max_inbound_tcp_connections,omitempty"`
 	IPv4Pool                 string                     `json:"ipv4_pool,omitempty"`
 	IPv6Pool                 string                     `json:"ipv6_pool,omitempty"`
@@ -5570,6 +5571,11 @@ func (library *Library) CloseCreationProgress(id uint64) error {
 }
 
 func (library *Library) createSandbox(ctx context.Context, name string, opts CreateOptions, connectOrCreate bool) (*Sandbox, error) {
+	if opts.Network != nil {
+		if err := library.CheckDNSExpiryGrace(ctx, opts.Network.DNSExpiryGraceSecs); err != nil {
+			return nil, err
+		}
+	}
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
 	}

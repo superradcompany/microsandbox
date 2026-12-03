@@ -18,8 +18,8 @@ use microsandbox_protocol::bootstrap::{
 };
 use microsandbox_protocol::{ENV_HOST_ALIAS, ENV_NET, ENV_NET_IPV4, ENV_NET_IPV6};
 use microsandbox_types::{
-    DeploymentProfile, MAX_DNS_REVALIDATION_GRACE_SECS, NetworkRateLimitDirection,
-    RateLimitConfigError, RateLimiterConfig,
+    DeploymentProfile, MAX_DNS_EXPIRY_GRACE_SECS, NetworkRateLimitDirection, RateLimitConfigError,
+    RateLimiterConfig,
 };
 use msb_krun::backends::net::NetBackend;
 
@@ -28,7 +28,7 @@ use crate::engine::tls::state::{TlsState, TlsStateError};
 use crate::netstack::{
     backend::SmoltcpBackend,
     poll::{self, GatewayIps, PollLoopConfig},
-    shared::{DEFAULT_QUEUE_CAPACITY, REVALIDATION_GRACE, SharedState},
+    shared::{DEFAULT_QUEUE_CAPACITY, SharedState},
 };
 use crate::policy::{NetworkPolicy, NetworkProfile};
 use crate::ports::{BoundPublishedPorts, PublishedPortBindError};
@@ -118,7 +118,7 @@ pub enum NetworkInitError {
 
     /// The configured SNI revalidation grace period exceeds the supported maximum.
     #[error("invalid DNS revalidation grace period {secs}s: must be at most 3600 seconds")]
-    InvalidDnsRevalidationGrace {
+    InvalidDnsExpiryGrace {
         /// Requested grace period in seconds.
         secs: u64,
     },
@@ -348,10 +348,15 @@ impl SmoltcpNetwork {
         // Packet queue capacity is independent of the optional connection cap:
         // a large cap must not allocate a correspondingly large packet queue.
         // Stored launch configs bypass the builder, so validate the range again here.
-        let revalidation_grace = match config.dns_revalidation_grace_secs {
-            None => REVALIDATION_GRACE,
-            Some(secs) if secs <= MAX_DNS_REVALIDATION_GRACE_SECS => Duration::from_secs(secs),
-            Some(secs) => return Err(NetworkInitError::InvalidDnsRevalidationGrace { secs }),
+        let revalidation_grace = match config.dns_expiry_grace_secs {
+            None => Duration::ZERO,
+            Some(secs) if secs <= MAX_DNS_EXPIRY_GRACE_SECS => Duration::from_secs(secs),
+            Some(secs) => return Err(NetworkInitError::InvalidDnsExpiryGrace { secs }),
+        };
+        let revalidation_grace = if config.strict {
+            Duration::ZERO
+        } else {
+            revalidation_grace
         };
         let shared = Arc::new(
             SharedState::new(DEFAULT_QUEUE_CAPACITY).with_revalidation_grace(revalidation_grace),
@@ -922,6 +927,7 @@ mod tests {
     use super::*;
     use crate::config::{EnvNetworkSecretResolver, NetworkConfig, PortProtocol, PublishedPort};
     use crate::dns::Nameserver;
+    use crate::netstack::shared::ResolvedHostnameFamily;
 
     fn resolved(config: NetworkConfig) -> ResolvedNetworkConfig {
         config.resolve(&EnvNetworkSecretResolver).unwrap()
@@ -932,6 +938,47 @@ mod tests {
             ipv4,
             ipv6,
             ..HostRoutes::default()
+        }
+    }
+
+    #[test]
+    fn dns_expiry_grace_respects_strict_mode_and_missing_fields() {
+        let address = Ipv4Addr::new(198, 51, 100, 23).into();
+        for (strict, grace, allowed) in [
+            (true, Some(60), false),
+            (true, Some(0), false),
+            (false, None, false),
+            (false, Some(0), false),
+            (false, Some(60), true),
+        ] {
+            let config = NetworkConfig {
+                strict,
+                dns_expiry_grace_secs: grace,
+                ..NetworkConfig::default()
+            };
+            let network = SmoltcpNetwork::build(
+                resolved(config),
+                7,
+                DeploymentProfile::SingleTenant,
+                routes(true, false),
+            )
+            .unwrap();
+            assert!(network.shared.cache_resolved_hostname(
+                "pool.example",
+                ResolvedHostnameFamily::Ipv4,
+                [address],
+                Duration::ZERO,
+            ));
+
+            let renewed = network.shared.renew_recent_resolved_hostname(
+                "pool.example",
+                ResolvedHostnameFamily::Ipv4,
+                address,
+                Duration::from_secs(60),
+            );
+
+            assert_eq!(renewed, allowed, "strict={strict}, grace={grace:?}");
+            assert!(!network.shared.any_resolved_hostname(address, |_| true));
         }
     }
 

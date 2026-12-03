@@ -602,7 +602,7 @@ const network = new NetworkBuilder()
 strict(enabled: boolean): this
 ```
 
-Require hostname-based policy allows to use an inspectable request authority. Default: `true`. Plain HTTP exposes that authority in `Host`; HTTPS only exposes it when TLS interception is enabled and not bypassed. Without that visibility, strict mode denies HTTPS that would otherwise be allowed only by a hostname rule.
+Require hostname-based policy allows to use an inspectable request authority. Default: `true`. Plain HTTP exposes that authority in `Host`; HTTPS only exposes it when TLS interception is enabled and not bypassed. Without that visibility, strict mode denies HTTPS that would otherwise be allowed only by a hostname rule. Strict mode also disables DNS revalidation grace, regardless of the configured duration.
 
 <p className="msb-label">Parameters</p>
 
@@ -620,6 +620,16 @@ maxInboundTcpConnections(max: number): this
 ```
 
 Limit active inbound TCP connections across published ports. Accepts non-negative safe integers; `0` means unlimited. When omitted, the runtime defaults to unlimited in **0.7.9+**, or **256** in older versions. Local-only; unsupported overrides fail with an upgrade-required error. Also available on `Sandbox.restore(...)`.
+
+#### dnsExpiryGraceSecs()
+
+```typescript
+dnsExpiryGraceSecs(seconds: number): this
+```
+
+DNS revalidation grace in seconds, from `0` to `3600`. Current SDK default: `60` when the runtime supports it. Strict mode always disables grace; `0` also disables it.
+
+`Sandbox.restore(...).dnsExpiryGraceSecs(seconds)` sets grace for the restored child.
 
 #### tcpAcceptQueueSize()
 

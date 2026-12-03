@@ -59,12 +59,12 @@ pub use cloud::{
 #[doc(hidden)]
 pub use command::{CommandResolutionError, ResolvedCommand, resolve_default_command};
 pub use domain::{
-    Action, CertCacheConfig, CpuPlacement, DEFAULT_DNS_REVALIDATION_GRACE_SECS,
+    Action, CertCacheConfig, CpuPlacement, DEFAULT_DNS_EXPIRY_GRACE_SECS,
     DEFAULT_METRICS_SAMPLE_INTERVAL_MS, DEFAULT_SANDBOX_CPUS, DEFAULT_SANDBOX_MEMORY_MIB,
     DeploymentProfile, Destination, DestinationGroup, Direction, DiskImageFormat, DnsConfig,
     DnsConfigPatch, EnvVar, FlatClone, GuestClockPolicy, HandoffInit, HostPattern, HostPermissions,
     HttpConfig, HttpConfigPatch, HttpConnectCredentials, HttpDenyResponseFormat, InterceptCaConfig,
-    InterfaceOverrides, InterfaceOverridesPatch, LogSource, MAX_DNS_REVALIDATION_GRACE_SECS,
+    InterfaceOverrides, InterfaceOverridesPatch, LogSource, MAX_DNS_EXPIRY_GRACE_SECS,
     MAX_SECRET_PLACEHOLDER_BYTES, MemoryPlacement, MountOptions, NamedVolumeCreate,
     NamedVolumeMode, NetworkPolicy, NetworkRateLimitDirection, NetworkRateLimiterConfig,
     NetworkRateLimiterConfigPatch, NetworkSpec, NetworkSpecPatch, NumaPlacement, OciRootfsSource,

@@ -97,7 +97,7 @@ pub enum BuildError {
 
     /// The SNI revalidation grace period exceeds the supported maximum.
     #[error("invalid DNS revalidation grace period {secs}s: must be at most 3600 seconds")]
-    InvalidDnsRevalidationGrace {
+    InvalidDnsExpiryGrace {
         /// Requested grace period in seconds.
         secs: u64,
     },

@@ -18,12 +18,12 @@ use std::{
 use microsandbox_network::policy::{Action, Destination, Direction};
 use microsandbox_protocol::bootstrap::*;
 use microsandbox_runtime::launch::{LaunchCapabilities, LaunchConfig};
-#[cfg(feature = "net")]
-use microsandbox_types::HttpDenyResponseFormat;
 use microsandbox_types::compat as types_compat;
 use microsandbox_types::{
     CpuPlacement, RootDisk, RootfsSource, TransparentHugePagePolicy, VolumeMount,
 };
+#[cfg(feature = "net")]
+use microsandbox_types::{DEFAULT_DNS_EXPIRY_GRACE_SECS, HttpDenyResponseFormat};
 use semver::Version;
 use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, process::Command, sync::Mutex};
@@ -109,8 +109,8 @@ impl LaunchContract {
             require_tcp_accept_queue_size(msb_path).await?;
         }
 
-        if self.machine && network.dns_revalidation_grace_secs.is_some() {
-            require_dns_revalidation_grace(msb_path).await?;
+        if self.machine && network.dns_expiry_grace_secs.is_some() {
+            require_dns_expiry_grace(msb_path).await?;
         }
 
         if self.machine
@@ -168,12 +168,12 @@ impl LaunchContract {
             return unsupported("per-header secret substitution scope");
         }
         // Deserialized configs bypass the builder; refuse before spawning rather than at VM start.
-        if let Some(secs) = network.dns_revalidation_grace_secs
-            && secs > microsandbox_types::MAX_DNS_REVALIDATION_GRACE_SECS
+        if let Some(secs) = network.dns_expiry_grace_secs
+            && secs > microsandbox_types::MAX_DNS_EXPIRY_GRACE_SECS
         {
             return Err(MicrosandboxError::InvalidConfig(format!(
                 "invalid DNS revalidation grace period {secs}s: must be at most {} seconds",
-                microsandbox_types::MAX_DNS_REVALIDATION_GRACE_SECS
+                microsandbox_types::MAX_DNS_EXPIRY_GRACE_SECS
             )));
         }
         if self.machine {
@@ -198,7 +198,7 @@ impl LaunchContract {
         if network.tcp_accept_queue_size.is_some() {
             return unsupported("TCP accept queue size");
         }
-        if network.dns_revalidation_grace_secs.is_some() {
+        if network.dns_expiry_grace_secs.is_some() {
             return unsupported("DNS revalidation grace period");
         }
         if let Some(limit) = network.max_tcp_connections {
@@ -425,7 +425,7 @@ impl LaunchContract {
             if let Some(fields) = network.as_object_mut() {
                 fields.remove("max_udp_connections");
                 fields.remove("tcp_accept_queue_size");
-                fields.remove("dns_revalidation_grace_secs");
+                fields.remove("dns_expiry_grace_secs");
             }
             // Pin the previous default at the boundary; omission on the current contract
             // intentionally has a different meaning and must not broaden an old launch.
@@ -1019,13 +1019,32 @@ async fn require_tcp_accept_queue_size(path: &Path) -> MicrosandboxResult<()> {
     .await
 }
 
+/// Select the default only for runtimes that advertise support. Omission at the runtime
+/// boundary means zero grace, so an older SDK dropping an unknown field fails closed.
+#[cfg(feature = "net")]
+pub(crate) async fn select_dns_expiry_grace(path: &Path, requested: Option<u64>) -> Option<u64> {
+    if requested.is_some() {
+        return requested;
+    }
+
+    let supported = capabilities(path)
+        .await
+        .ok()
+        .is_some_and(|capabilities| capabilities.dns_expiry_grace);
+    if supported {
+        Some(DEFAULT_DNS_EXPIRY_GRACE_SECS)
+    } else {
+        None
+    }
+}
+
 /// Probe only when a grace period is requested. `machine` runtimes that predate the field
 /// decode network JSON leniently and would drop it, keeping their previous revalidation rules.
 #[cfg(feature = "net")]
-async fn require_dns_revalidation_grace(path: &Path) -> MicrosandboxResult<()> {
+async fn require_dns_expiry_grace(path: &Path) -> MicrosandboxResult<()> {
     require_capability(
         path,
-        |capabilities| capabilities.dns_revalidation_grace,
+        |capabilities| capabilities.dns_expiry_grace,
         "a configurable DNS revalidation grace period",
     )
     .await
@@ -1354,7 +1373,7 @@ mod tests {
 
     #[cfg(all(unix, feature = "net"))]
     #[tokio::test]
-    async fn dns_revalidation_grace_probe_refuses_runtimes_that_would_drop_it() {
+    async fn dns_expiry_grace_probe_refuses_runtimes_that_would_drop_it() {
         let _fixture_guard = PROBE_FIXTURES.lock().await;
         use microsandbox_network::config::NetworkConfig;
         let dir = tempfile::tempdir().unwrap();
@@ -1367,7 +1386,7 @@ mod tests {
         let new = script(
             dir.path(),
             "new-capabilities",
-            "printf '%s' '{\"protocols\":[2,1],\"dns_revalidation_grace\":true}'",
+            "printf '%s' '{\"protocols\":[2,1],\"dns_expiry_grace\":true}'",
         );
         // Probing this path fails, so an Ok below proves no probe ran.
         let absent = dir.path().join("absent-msb");
@@ -1377,7 +1396,7 @@ mod tests {
             header_fields: true,
         };
         let strict: NetworkConfig =
-            serde_json::from_value(json!({ "dns_revalidation_grace_secs": 0 })).unwrap();
+            serde_json::from_value(json!({ "dns_expiry_grace_secs": 0 })).unwrap();
 
         let error = machine
             .require_network_capabilities(&old, &strict)
@@ -1395,6 +1414,11 @@ mod tests {
             .require_network_capabilities(&absent, &NetworkConfig::default())
             .await
             .unwrap();
+
+        assert_eq!(select_dns_expiry_grace(&new, None).await, Some(60));
+        assert_eq!(select_dns_expiry_grace(&old, None).await, None);
+        assert_eq!(select_dns_expiry_grace(&absent, None).await, None);
+        assert_eq!(select_dns_expiry_grace(&new, Some(0)).await, Some(0));
     }
 
     /// Explicit published-port overrides require support; omission leaves runtime defaults alone.
@@ -2715,13 +2739,12 @@ mod encoding {
 
     #[cfg(feature = "net")]
     #[test]
-    fn dns_revalidation_grace_requires_current_launch_contract() {
+    fn dns_expiry_grace_requires_current_launch_contract() {
         use microsandbox_network::config::{EnvNetworkSecretResolver, NetworkConfig};
 
         for requested in [None, Some(0), Some(30)] {
             let network: NetworkConfig =
-                serde_json::from_value(json!({ "dns_revalidation_grace_secs": requested }))
-                    .unwrap();
+                serde_json::from_value(json!({ "dns_expiry_grace_secs": requested })).unwrap();
             let launch = LaunchConfig {
                 network: Some(network.clone().resolve(&EnvNetworkSecretResolver).unwrap()),
                 ..Default::default()
@@ -2735,7 +2758,7 @@ mod encoding {
             .encode(&launch)
             .unwrap();
 
-            let encoded = current["network"]["config"].get("dns_revalidation_grace_secs");
+            let encoded = current["network"]["config"].get("dns_expiry_grace_secs");
             assert_eq!(encoded.and_then(Value::as_u64), requested);
             for patch in 0..=18 {
                 let result = LaunchContract {
@@ -2766,7 +2789,7 @@ mod encoding {
                     } else {
                         &value["network"]
                     };
-                    assert!(network.get("dns_revalidation_grace_secs").is_none());
+                    assert!(network.get("dns_expiry_grace_secs").is_none());
                 }
             }
         }
@@ -2774,11 +2797,11 @@ mod encoding {
 
     #[cfg(feature = "net")]
     #[test]
-    fn dns_revalidation_grace_above_the_maximum_is_refused_before_launch() {
+    fn dns_expiry_grace_above_the_maximum_is_refused_before_launch() {
         use microsandbox_network::config::NetworkConfig;
 
         let network: NetworkConfig =
-            serde_json::from_value(json!({ "dns_revalidation_grace_secs": 3601 })).unwrap();
+            serde_json::from_value(json!({ "dns_expiry_grace_secs": 3601 })).unwrap();
 
         let error = LaunchContract {
             patch: 18,

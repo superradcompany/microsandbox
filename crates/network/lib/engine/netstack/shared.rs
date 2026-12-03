@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
 use ipnetwork::{Ipv4Network, Ipv6Network};
-use microsandbox_types::{DEFAULT_DNS_REVALIDATION_GRACE_SECS, HttpConfig};
+use microsandbox_types::{DEFAULT_DNS_EXPIRY_GRACE_SECS, HttpConfig};
 use microsandbox_utils::ttl_reverse_index::TtlReverseIndex;
 pub use microsandbox_utils::wake_pipe::WakePipe;
 use parking_lot::RwLock;
@@ -45,8 +45,7 @@ pub(crate) const MAX_BINDINGS_PER_HOSTNAME: usize = 1_024;
 /// to another pool member while clients keep using the address they cached.
 /// This is a policy grace period, not DNS semantics: it never authorizes a
 /// connection by itself, see [`SharedState::renew_recent_resolved_hostname`].
-pub(crate) const REVALIDATION_GRACE: Duration =
-    Duration::from_secs(DEFAULT_DNS_REVALIDATION_GRACE_SECS);
+pub(crate) const REVALIDATION_GRACE: Duration = Duration::from_secs(DEFAULT_DNS_EXPIRY_GRACE_SECS);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -336,7 +335,7 @@ impl SharedState {
     /// Returns `false` if the complete answer would exceed either the hostname
     /// or sandbox binding limit; existing bindings are preserved on rejection.
     ///
-    /// Accepted answers are also remembered for [`REVALIDATION_GRACE`] beyond
+    /// Accepted answers are also remembered for the configured grace period beyond
     /// their TTL. That copy is best effort: when it is full, revalidation
     /// simply falls back to requiring a fresh answer with the same address.
     pub fn cache_resolved_hostname(

@@ -97,7 +97,7 @@ pub struct SavedNetworkConfig {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_present"
     )]
-    pub dns_revalidation_grace_secs: Option<SavedValue<u64>>,
+    pub dns_expiry_grace_secs: Option<SavedValue<u64>>,
     /// Configured token buckets; host-side accounting starts fresh.
     #[serde(
         default,

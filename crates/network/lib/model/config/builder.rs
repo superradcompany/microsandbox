@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use ipnetwork::{Ipv4Network, Ipv6Network};
 use microsandbox_types::{
-    HttpDenyResponseFormat, MAX_DNS_REVALIDATION_GRACE_SECS, NetworkRateLimitDirection,
+    HttpDenyResponseFormat, MAX_DNS_EXPIRY_GRACE_SECS, NetworkRateLimitDirection,
     NetworkRateLimiterConfig, RateLimiterConfig, ScopedUpstreamCaCert, ScopedVerifyUpstream,
     TlsConfig, TokenBucketConfig,
 };
@@ -460,15 +460,15 @@ impl NetworkBuilder {
     /// Set how many seconds after a DNS answer's TTL a TLS reconnect may still revalidate an
     /// address that answer returned. Defaults to 60.
     ///
-    /// Zero requires a fresh, policy-filtered answer to contain the address. Values above
-    /// [`MAX_DNS_REVALIDATION_GRACE_SECS`] record
-    /// [`BuildError::InvalidDnsRevalidationGrace`].
-    pub fn dns_revalidation_grace_secs(mut self, secs: u64) -> Self {
-        if secs > MAX_DNS_REVALIDATION_GRACE_SECS {
-            self.errors
-                .push(BuildError::InvalidDnsRevalidationGrace { secs });
+    /// Strict mode always disables grace, regardless of this value. Zero also requires a
+    /// fresh, policy-filtered answer to contain the address. Values above
+    /// [`MAX_DNS_EXPIRY_GRACE_SECS`] record
+    /// [`BuildError::InvalidDnsExpiryGrace`].
+    pub fn dns_expiry_grace_secs(mut self, secs: u64) -> Self {
+        if secs > MAX_DNS_EXPIRY_GRACE_SECS {
+            self.errors.push(BuildError::InvalidDnsExpiryGrace { secs });
         } else {
-            self.config.dns_revalidation_grace_secs = Some(secs);
+            self.config.dns_expiry_grace_secs = Some(secs);
         }
         self
     }
@@ -1239,29 +1239,29 @@ mod tests {
     }
 
     #[test]
-    fn dns_revalidation_grace_is_unset_by_default_and_rejects_values_above_the_maximum() {
+    fn dns_expiry_grace_is_unset_by_default_and_rejects_values_above_the_maximum() {
         let default = NetworkBuilder::new().build().unwrap();
         let strict = NetworkBuilder::new()
-            .dns_revalidation_grace_secs(0)
+            .dns_expiry_grace_secs(0)
             .build()
             .unwrap();
         let longest = NetworkBuilder::new()
-            .dns_revalidation_grace_secs(MAX_DNS_REVALIDATION_GRACE_SECS)
+            .dns_expiry_grace_secs(MAX_DNS_EXPIRY_GRACE_SECS)
             .build()
             .unwrap();
         let err = NetworkBuilder::new()
-            .dns_revalidation_grace_secs(MAX_DNS_REVALIDATION_GRACE_SECS + 1)
+            .dns_expiry_grace_secs(MAX_DNS_EXPIRY_GRACE_SECS + 1)
             .build()
             .unwrap_err();
 
-        assert_eq!(default.dns_revalidation_grace_secs, None);
-        assert_eq!(strict.dns_revalidation_grace_secs, Some(0));
+        assert_eq!(default.dns_expiry_grace_secs, None);
+        assert_eq!(strict.dns_expiry_grace_secs, Some(0));
         assert_eq!(
-            longest.dns_revalidation_grace_secs,
-            Some(MAX_DNS_REVALIDATION_GRACE_SECS)
+            longest.dns_expiry_grace_secs,
+            Some(MAX_DNS_EXPIRY_GRACE_SECS)
         );
         assert!(
-            matches!(err, BuildError::InvalidDnsRevalidationGrace { secs } if secs == 3601),
+            matches!(err, BuildError::InvalidDnsExpiryGrace { secs } if secs == 3601),
             "{err}"
         );
     }

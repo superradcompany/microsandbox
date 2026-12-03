@@ -88,7 +88,7 @@ TLS interception configuration
 
 Default: `True`.
 
-Require hostname-based policy allows to use an inspectable request authority. Plain HTTP exposes that authority in `Host`; HTTPS only exposes it when TLS interception is enabled and not bypassed. Without that visibility, strict mode denies HTTPS that would otherwise be allowed only by a hostname rule.
+Require hostname-based policy allows to use an inspectable request authority. Plain HTTP exposes that authority in `Host`; HTTPS only exposes it when TLS interception is enabled and not bypassed. Without that visibility, strict mode denies HTTPS that would otherwise be allowed only by a hostname rule. Strict mode also disables DNS revalidation grace, regardless of the configured duration.
 
 #### <span className="msb-recv">network.</span><span className="msb-hn">ipv4_pool</span>
 
@@ -111,6 +111,16 @@ IPv6 pool used for per-sandbox `/64` guest prefixes. Defaults to `fd42:6d73:62::
 `int \| None` · Default: `None`
 
 Limit active inbound TCP connections across published ports; `0` means unlimited. `None` uses the runtime default: unlimited in **0.7.9+**, or **256** in older versions. Local-only; unsupported overrides fail with an upgrade-required error. Pass by keyword: `Network(max_inbound_tcp_connections=512)`. Restore accepts the same keyword.
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">dns_expiry_grace_secs</span>
+
+```python
+dns_expiry_grace_secs: int | None
+```
+
+DNS revalidation grace in seconds, from `0` to `3600`. Current SDK default: `60` when the runtime supports it. Strict mode always disables grace; `0` also disables it.
+
+`Sandbox.restore()` and `Sandbox.restore_with_progress()` accept the same `dns_expiry_grace_secs` keyword.
 
 #### <span className="msb-recv">network.</span><span className="msb-hn">tcp_accept_queue_size</span>
 

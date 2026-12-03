@@ -67,6 +67,7 @@ pub(super) struct RestoreOptions {
     #[serde(default)]
     ports: Vec<PortBindingOpts>,
     tcp_accept_queue_size: Option<u32>,
+    dns_expiry_grace_secs: Option<u64>,
     max_inbound_tcp_connections: Option<usize>,
     #[serde(default)]
     vsock: Vec<VsockRouteOpts>,
@@ -274,6 +275,9 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
     }
     if let Some(value) = opts.max_inbound_tcp_connections {
         builder = builder.max_inbound_tcp_connections(value);
+    }
+    if let Some(secs) = opts.dns_expiry_grace_secs {
+        builder = builder.dns_expiry_grace_secs(secs);
     }
     if let Some(size) = opts.tcp_accept_queue_size {
         builder = builder.tcp_accept_queue_size(size);

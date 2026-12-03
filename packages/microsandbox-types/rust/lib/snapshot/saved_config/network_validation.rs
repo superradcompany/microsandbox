@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    Destination, HostPattern, MAX_DNS_REVALIDATION_GRACE_SECS, PortProtocol, SecretEntry,
+    Destination, HostPattern, MAX_DNS_EXPIRY_GRACE_SECS, PortProtocol, SecretEntry,
     SecretSubstitution, SnapshotManifestResult,
 };
 
@@ -112,14 +112,14 @@ impl SavedNetworkConfig {
             );
         }
         if let Some(grace) = self
-            .dns_revalidation_grace_secs
+            .dns_expiry_grace_secs
             .as_ref()
             .and_then(SavedValue::value)
-            && *grace > MAX_DNS_REVALIDATION_GRACE_SECS
+            && *grace > MAX_DNS_EXPIRY_GRACE_SECS
         {
             return invalid(
                 "SCFG_VALUE",
-                "active.network.dns_revalidation_grace_secs",
+                "active.network.dns_expiry_grace_secs",
                 "grace period must be between 0 and 3600 seconds",
             );
         }

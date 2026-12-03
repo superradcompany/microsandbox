@@ -924,6 +924,7 @@ struct NetworkOpts {
     port_bindings: Vec<PortBindingOpts>,
     /// Accept-queue depth for published TCP port listeners.
     tcp_accept_queue_size: Option<u32>,
+    dns_expiry_grace_secs: Option<u64>,
     max_inbound_tcp_connections: Option<usize>,
     /// IPv4 pool used to derive per-sandbox /30 guest subnets.
     ipv4_pool: Option<String>,
@@ -1591,6 +1592,9 @@ fn apply_network(
     }
     if let Some(value) = net.max_inbound_tcp_connections {
         builder = builder.network(move |n| n.max_inbound_tcp_connections(value));
+    }
+    if let Some(secs) = net.dns_expiry_grace_secs {
+        builder = builder.network(move |n| n.dns_expiry_grace_secs(secs));
     }
     if let Some(size) = net.tcp_accept_queue_size {
         builder = builder.network(move |n| n.tcp_accept_queue_size(size));
@@ -8118,21 +8122,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_accept_queue_size_reaches_the_sandbox_config() {
+    async fn network_options_reach_the_sandbox_config() {
         let omitted: super::NetworkOpts = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(omitted.tcp_accept_queue_size, None);
 
         let net: super::NetworkOpts = serde_json::from_value(serde_json::json!({
             "ports": {"8080": 80}, "tcp_accept_queue_size": 4096,
-            "max_inbound_tcp_connections": 0
+            "max_inbound_tcp_connections": 0, "dns_expiry_grace_secs": 0
         }))
         .unwrap();
         let builder = microsandbox::Sandbox::builder("accept-queue").image("alpine");
         let Ok(builder) = super::apply_network(builder, &net) else {
-            panic!("apply_network rejected a valid accept queue size");
+            panic!("apply_network rejected valid network options");
         };
         let config = builder.build().await.unwrap();
         assert_eq!(config.spec.network.tcp_accept_queue_size, Some(4096));
+        assert_eq!(config.spec.network.dns_expiry_grace_secs, Some(0));
         assert_eq!(config.spec.network.max_inbound_tcp_connections, Some(0));
     }
 

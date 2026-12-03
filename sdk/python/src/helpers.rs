@@ -355,6 +355,7 @@ pub(crate) fn restore_builder_from_reference(
             "captured_volumes",
             "ports",
             "tcp_accept_queue_size",
+            "dns_expiry_grace_secs",
             "max_inbound_tcp_connections",
             "vsock",
             "external_mount_policy",
@@ -548,6 +549,9 @@ pub(crate) fn restore_builder_from_reference(
     }
     if let Some(value) = extract_opt::<usize>(kwargs, "max_inbound_tcp_connections")? {
         builder = builder.max_inbound_tcp_connections(value);
+    }
+    if let Some(secs) = extract_opt::<u64>(kwargs, "dns_expiry_grace_secs")? {
+        builder = builder.dns_expiry_grace_secs(secs);
     }
     if let Some(size) = extract_opt::<u32>(kwargs, "tcp_accept_queue_size")? {
         builder = builder.tcp_accept_queue_size(size);
@@ -1793,6 +1797,9 @@ fn apply_network(
     }
     if let Some(value) = extract_opt::<usize>(net, "max_inbound_tcp_connections")? {
         builder = builder.network(|n| n.max_inbound_tcp_connections(value));
+    }
+    if let Some(secs) = extract_opt::<u64>(net, "dns_expiry_grace_secs")? {
+        builder = builder.network(|n| n.dns_expiry_grace_secs(secs));
     }
     if let Some(size) = extract_opt::<u32>(net, "tcp_accept_queue_size")? {
         builder = builder.network(|n| n.tcp_accept_queue_size(size));

@@ -867,8 +867,8 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
     }
     // The cloud create contract has no grace setting; silently dropping it would apply the
     // service's own revalidation rules instead.
-    if config.spec.network.dns_revalidation_grace_secs.is_some() {
-        return Err(unsupported("network.dns_revalidation_grace_secs"));
+    if config.spec.network.dns_expiry_grace_secs.is_some() {
+        return Err(unsupported("network.dns_expiry_grace_secs"));
     }
 
     if config
@@ -2464,11 +2464,11 @@ mod tests {
     }
 
     #[test]
-    fn cloud_create_request_rejects_dns_revalidation_grace() {
+    fn cloud_create_request_rejects_dns_expiry_grace() {
         let mut config = base_cloud_config();
-        config.spec.network.dns_revalidation_grace_secs = Some(0);
+        config.spec.network.dns_expiry_grace_secs = Some(0);
 
-        assert_unsupported_config_field(config, "network.dns_revalidation_grace_secs");
+        assert_unsupported_config_field(config, "network.dns_expiry_grace_secs");
     }
 
     #[test]

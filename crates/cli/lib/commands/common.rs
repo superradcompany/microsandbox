@@ -401,6 +401,11 @@ pub struct SandboxOpts {
     #[arg(long, value_name = "DEPTH", value_parser = clap::value_parser!(u32).range(1..=i64::from(i32::MAX)))]
     pub tcp_accept_queue_size: Option<u32>,
 
+    /// DNS revalidation grace in seconds (default: 60); zero disables grace. Strict mode always disables it.
+    #[cfg(feature = "net")]
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(0..=3600))]
+    pub dns_expiry_grace_secs: Option<u64>,
+
     /// Maximum active inbound TCP connections across published ports; zero is unlimited.
     #[cfg(feature = "net")]
     #[arg(long)]
@@ -959,6 +964,7 @@ impl SandboxOpts {
             || self.max_tcp_connections.is_some()
             || self.max_udp_connections.is_some()
             || self.tcp_accept_queue_size.is_some()
+            || self.dns_expiry_grace_secs.is_some()
             || self.max_inbound_tcp_connections.is_some()
             || self.net_strict.is_some()
             || self.trust_host_cas
@@ -1216,6 +1222,7 @@ impl SandboxOpts {
             || self.max_tcp_connections.is_some()
             || self.max_udp_connections.is_some()
             || self.tcp_accept_queue_size.is_some()
+            || self.dns_expiry_grace_secs.is_some()
             || self.max_inbound_tcp_connections.is_some()
             || self.net_strict.is_some()
             || self.trust_host_cas
@@ -2732,6 +2739,7 @@ fn apply_network_opts(
         let max_conn = opts.max_tcp_connections.or(opts.max_connections);
         let max_udp_conn = opts.max_udp_connections;
         let tcp_accept_queue_size = opts.tcp_accept_queue_size;
+        let dns_expiry_grace_secs = opts.dns_expiry_grace_secs;
         let max_inbound_tcp_connections = opts.max_inbound_tcp_connections;
         let ipv4_pool = opts
             .net_ipv4_pool
@@ -2802,6 +2810,9 @@ fn apply_network_opts(
             }
             if let Some(size) = tcp_accept_queue_size {
                 n = n.tcp_accept_queue_size(size);
+            }
+            if let Some(secs) = dns_expiry_grace_secs {
+                n = n.dns_expiry_grace_secs(secs);
             }
             if let Some(pool) = ipv4_pool {
                 n = n.ipv4_pool(pool);

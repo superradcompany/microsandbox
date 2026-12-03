@@ -324,6 +324,11 @@ impl LocalContext {
         #[cfg(feature = "net")]
         let resolved_network = {
             let mut network = config.local_network_config()?;
+            network.dns_expiry_grace_secs = launch_contract::select_dns_expiry_grace(
+                &resolved_runtime.msb_path,
+                network.dns_expiry_grace_secs,
+            )
+            .await;
             network.http =
                 launch_contract::select_http_deny_response(&resolved_runtime.msb_path, config)
                     .await?;
