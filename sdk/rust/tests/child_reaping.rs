@@ -112,12 +112,16 @@ async fn agentd_manages_concurrent_exits_and_adopted_descendants() {
             );
         }
 
+        // Emit 65,536x "abcd" on stdout and 65,536x "wxyz" on stderr in 16 KiB
+        // interleaved bursts via shell string doubling instead of 65,536 ash iterations.
         let output_then_exit = sandbox
-        .shell(
-            "i=0; while [ $i -lt 65536 ]; do printf abcd; printf wxyz >&2; i=$((i+1)); done; printf tail; printf err-tail >&2; exit 39",
-        )
-        .await
-        .expect("run output-heavy exec");
+            .shell(
+                "a=abcd; b=wxyz; i=0; while [ $i -lt 12 ]; do a=$a$a; b=$b$b; i=$((i+1)); done; \
+                 i=0; while [ $i -lt 16 ]; do printf %s \"$a\"; printf %s \"$b\" >&2; i=$((i+1)); done; \
+                 printf tail; printf err-tail >&2; exit 39",
+            )
+            .await
+            .expect("run output-heavy exec");
 
         let signaled_pipe = sandbox
             .shell("kill -TERM $$")

@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -171,6 +172,8 @@ class Suite:
                 raise RuntimeError("managed-job fixture cases failed: " + "; ".join(failures))
         finally:
             self.cleanup("final")
+        if not failures and hasattr(self, "root") and self.root.exists():
+            shutil.rmtree(self.root, ignore_errors=True)
 
 
 def main():

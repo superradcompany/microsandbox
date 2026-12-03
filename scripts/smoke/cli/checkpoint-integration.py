@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -164,6 +165,8 @@ class Suite:
                 raise RuntimeError("checkpoint fixture cases failed: " + "; ".join(failures))
         finally:
             self.cleanup()
+        if not failures and self.home.parent.exists():
+            shutil.rmtree(self.home.parent, ignore_errors=True)
 
 
 def main():

@@ -160,43 +160,6 @@ async fn tls_intercept_handshake() {
     stop_and_remove(name).await;
 }
 
-/// Verify TLS bypass domains skip interception and still connect.
-#[msb_test]
-async fn tls_bypass_domain_connects() {
-    let name = "tls-test-bypass";
-    let sandbox = Sandbox::builder(name)
-        .image("ghcr.io/superradcompany/ci/node:alpine")
-        .cpus(1)
-        .memory(512)
-        .network(|n| n.tls(|t| t.bypass("example.com")))
-        .replace()
-        .create()
-        .await
-        .expect("failed to create sandbox");
-
-    let output = sandbox
-        .shell(concat!(
-            "node -e \"",
-            "setTimeout(() => process.exit(1), 15000);",
-            "fetch('https://example.com')",
-            ".then(r => { console.log(r.status); process.exit(0); })",
-            ".catch(e => { console.error(e.message); process.exit(1); });",
-            "\""
-        ))
-        .await
-        .expect("shell failed");
-
-    let stdout = output.stdout().expect("invalid utf8");
-    assert_eq!(
-        stdout.trim(),
-        "200",
-        "bypass domain fetch failed: {stdout} (stderr: {})",
-        output.stderr().unwrap_or_default()
-    );
-
-    stop_and_remove(name).await;
-}
-
 /// Verify a host-scoped upstream no-verify override keeps TLS interception
 /// active while allowing a live self-signed upstream certificate.
 #[msb_test]

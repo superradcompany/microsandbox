@@ -62,27 +62,13 @@ fn allow_domain_suffix_https(suffix: &str) -> Rule {
     }
 }
 
-/// Create an Alpine sandbox with the given policy and install `curl`.
-///
-/// Base Alpine ships only busybox wget, which has uneven TLS behaviour
-/// across versions. `curl` gives us a portable `%{http_code}` and a
-/// deterministic non-zero exit for connection failures, which we turn
-/// into the [`CURL_FAIL`] sentinel.
-///
-/// The policy is prepended with an allow rule for `*.alpinelinux.org:443`
-/// so that `apk add curl` can reach the package mirror even when the
-/// caller supplies a default-deny policy. Test targets live on other
-/// domains, so this injection never shadows the rules under test.
-async fn setup_alpine(name: &str, policy: NetworkPolicy) -> Sandbox {
-    let mut policy = policy;
-    policy
-        .rules
-        .insert(0, allow_domain_suffix_https(".alpinelinux.org"));
+/// Create a bare Alpine sandbox for DNS-only policy tests (no curl needed).
+async fn setup_alpine_dns(name: &str, policy: NetworkPolicy) -> Sandbox {
     let builder = Sandbox::builder(name)
         .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
-        .memory(512)
-        // These cases exercise DNS/SNI policy without TLS interception.
+        .memory(256)
+        // These cases exercise DNS policy without TLS interception.
         .network(|n| n.policy(policy).strict(false));
     // A fresh isolated home has nothing to replace. Avoid probing old-runtime
     // endpoints on busy CI runners; preserve replacement for manual reruns.
@@ -91,11 +77,7 @@ async fn setup_alpine(name: &str, policy: NetworkPolicy) -> Sandbox {
     } else {
         builder.replace()
     };
-    let sb = builder.create().await.expect("create sandbox");
-    sb.shell("apk add --quiet --no-progress curl >/dev/null 2>&1")
-        .await
-        .expect("install curl");
-    sb
+    builder.create().await.expect("create sandbox")
 }
 
 /// Create a curl sandbox without doing any in-guest package install.
@@ -339,7 +321,7 @@ async fn domain_policy_allows_whitelisted_https() {
             allow_domain_https("www.cloudflare.com"),
         ],
     };
-    let sb = setup_alpine(name, policy).await;
+    let sb = setup_curl(name, policy, Some(false)).await;
 
     // DNS resolution must succeed for `cloudflare.com`: the Domain
     // allow rule matches by name at DNS-decision time (ignoring its
@@ -384,7 +366,7 @@ async fn domain_policy_deny_domain_denies_dns() {
             "example.com".parse().expect("valid domain"),
         ))],
     };
-    let sb = setup_alpine(name, policy).await;
+    let sb = setup_alpine_dns(name, policy).await;
 
     // Denied: gateway returns NXDOMAIN, getent prints nothing.
     let denied = sb
@@ -397,9 +379,7 @@ async fn domain_policy_deny_domain_denies_dns() {
         "example.com DNS lookup should be denied: got `{denied_out}`"
     );
 
-    // Companion: an unrelated name still resolves. We pick the alpine
-    // mirror because `setup_alpine` just resolved it via apk, so the
-    // forwarder has demonstrably reached it once already.
+    // Companion: an unrelated name still resolves under default-allow.
     let allowed_out = dns_lookup(&sb, "dl-cdn.alpinelinux.org").await;
     assert!(
         !allowed_out.is_empty(),
@@ -427,7 +407,7 @@ async fn domain_policy_deny_domain_blocks_sni_direct_ip_without_dns_cache() {
             DENIED_HOST.parse().expect("valid domain"),
         ))],
     };
-    let sb = setup_alpine(name, policy).await;
+    let sb = setup_curl(name, policy, Some(false)).await;
 
     // Baseline the bypass shape itself: `curl --resolve` connects by IP
     // and sends SNI without asking the sandbox DNS resolver.
@@ -459,7 +439,7 @@ async fn domain_policy_http_host_header_must_match_allowed_domain() {
         default_ingress: Action::Allow,
         rules: vec![allow_domain_http(ALLOWED_HOST)],
     };
-    let sb = setup_alpine(name, policy).await;
+    let sb = setup_curl(name, policy, Some(false)).await;
 
     let allowed_ip = dns_lookup(&sb, ALLOWED_HOST).await;
     assert!(
@@ -539,7 +519,7 @@ async fn domain_policy_deny_suffix_denies_dns_apex_and_subdomain() {
             ".example.com".parse().expect("valid domain suffix"),
         ))],
     };
-    let sb = setup_alpine(name, policy).await;
+    let sb = setup_alpine_dns(name, policy).await;
 
     // Apex: `.example.com` suffix matches `example.com` itself.
     let apex = sb
@@ -590,7 +570,7 @@ async fn domain_policy_sni_disambiguates_shared_cdn_ip() {
             allow_domain_https("files.pythonhosted.org"),
         ],
     };
-    let sb = setup_alpine(name, policy).await;
+    let sb = setup_curl(name, policy, Some(false)).await;
 
     // Resolve both names so the DNS cache associates each with its IP
     // (and any shared Fastly addresses with both names). Both lookups
@@ -641,7 +621,7 @@ async fn domain_policy_sni_spoof_on_unrelated_ip_is_denied() {
         // DNS opens via the gateway, HTTPS allowed only for example.com.
         rules: vec![Rule::allow_dns(), allow_domain_https("example.com")],
     };
-    let sb = setup_alpine(name, policy).await;
+    let sb = setup_curl(name, policy, Some(false)).await;
 
     // Prime an unrelated CDN's IP into the cache under its real name.
     // The same IP will be reused as the spoof target; nothing will
@@ -701,7 +681,7 @@ async fn domain_policy_suffix_allows_subdomain_https() {
         default_ingress: Action::Allow,
         rules: vec![allow_domain_suffix_https(".cloudflare.com")],
     };
-    let sb = setup_alpine(name, policy).await;
+    let sb = setup_curl(name, policy, Some(false)).await;
 
     let www = probe_https_with_retry(&sb, "https://www.cloudflare.com/").await;
     assert!(

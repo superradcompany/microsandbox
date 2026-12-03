@@ -1837,6 +1837,8 @@ pub fn report_init_context(
     wait_for_init_ack(fd, boot_console, deadline)
 }
 
+const LEGACY_INIT_FAILURE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Reports a fatal startup error before exiting the guest.
 ///
 /// The host acknowledges only after saving the diagnostic for CLI and SDK
@@ -1848,10 +1850,26 @@ pub fn report_init_failure(
     message: &str,
     error: &AgentdError,
 ) -> AgentdResult<()> {
+    report_init_failure_with_wait(
+        port_file,
+        boot_console,
+        message,
+        error,
+        LEGACY_INIT_FAILURE_WAIT,
+    )
+}
+
+fn report_init_failure_with_wait(
+    port_file: &File,
+    boot_console: &mut BootConsoleState,
+    message: &str,
+    error: &AgentdError,
+    legacy_wait: std::time::Duration,
+) -> AgentdResult<()> {
     let deadline = if boot_console.init_failure_ack {
         None
     } else {
-        Some(Instant::now() + std::time::Duration::from_secs(2))
+        Some(Instant::now() + legacy_wait)
     };
     let fd = port_file.as_raw_fd();
     set_nonblocking(fd)?;
@@ -5425,6 +5443,8 @@ mod tests {
         use std::os::unix::net::UnixStream;
         use std::sync::mpsc;
 
+        assert_eq!(LEGACY_INIT_FAILURE_WAIT, std::time::Duration::from_secs(2));
+        let legacy_wait = std::time::Duration::from_millis(80);
         for supported in [false, true] {
             let (guest, mut host) = UnixStream::pair().unwrap();
             let guest = File::from(OwnedFd::from(guest));
@@ -5446,11 +5466,12 @@ mod tests {
             let (done_tx, done_rx) = mpsc::channel();
             let worker = std::thread::spawn(move || {
                 let (_, mut state) = receive_bootstrap(&guest).unwrap();
-                let result = report_init_failure(
+                let result = report_init_failure_with_wait(
                     &guest,
                     &mut state,
                     "missing user",
                     &AgentdError::UserNotFound("iggy".into()),
+                    legacy_wait,
                 );
                 done_tx.send(result).unwrap();
             });
@@ -5463,7 +5484,7 @@ mod tests {
             .unwrap();
             assert_eq!(report.t, MessageType::CoreError);
 
-            let result = done_rx.recv_timeout(std::time::Duration::from_secs(3));
+            let result = done_rx.recv_timeout(std::time::Duration::from_millis(200));
             if supported {
                 assert!(
                     matches!(result, Err(mpsc::RecvTimeoutError::Timeout)),

@@ -170,7 +170,7 @@ async fn udp_published_port_round_trips() {
     let guest_port = 5353;
 
     let sandbox = Sandbox::builder(name)
-        .image("ghcr.io/superradcompany/ci/node:alpine")
+        .image("ghcr.io/superradcompany/ci/python:3.12-alpine")
         .cpus(1)
         .memory(512)
         .port_udp(host_port, guest_port)
@@ -183,15 +183,15 @@ async fn udp_published_port_round_trips() {
     sandbox
         .shell(format!(
             "rm -f {UDP_ECHO_READY_PATH} {UDP_ECHO_LOG_PATH}; \
-             node -e \"{}\" >{UDP_ECHO_LOG_PATH} 2>&1 &",
-            udp_echo_server_js(guest_port)
+             python3 -c \"{}\" >{UDP_ECHO_LOG_PATH} 2>&1 &",
+            udp_echo_server_py(guest_port)
         ))
         .await
         .expect("start UDP echo server");
     wait_for_udp_echo_server(&sandbox).await;
 
     let guest_probe = sandbox
-        .shell(format!("node -e \"{}\"", udp_echo_client_js(guest_port)))
+        .shell(format!("python3 -c \"{}\"", udp_echo_client_py(guest_port)))
         .await
         .expect("probe UDP echo server inside guest");
     let guest_stdout = guest_probe.stdout().unwrap_or_default();
@@ -351,25 +351,24 @@ async fn reserve_udp_port() -> u16 {
     socket.local_addr().expect("local UDP addr").port()
 }
 
-fn udp_echo_server_js(port: u16) -> String {
+fn udp_echo_server_py(port: u16) -> String {
     format!(
-        "const d=require('dgram');\
-         const fs=require('fs');\
-         const s=d.createSocket('udp4');\
-         s.on('message',(m,r)=>s.send(Buffer.concat([Buffer.from('guest:'),m]),r.port,r.address));\
-         s.on('error',e=>{{console.error(e.stack||e);process.exit(1);}});\
-         s.bind({port},'0.0.0.0',()=>fs.writeFileSync('{UDP_ECHO_READY_PATH}','ready'));\
-         setInterval(()=>{{}},1000);"
+        "import pathlib, socket\n\
+         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n\
+         s.bind(('0.0.0.0', {port}))\n\
+         pathlib.Path('{UDP_ECHO_READY_PATH}').write_text('ready')\n\
+         while True:\n\
+         \tm, r = s.recvfrom(65535)\n\
+         \ts.sendto(b'guest:' + m, r)"
     )
 }
 
-fn udp_echo_client_js(port: u16) -> String {
+fn udp_echo_client_py(port: u16) -> String {
     format!(
-        "const d=require('dgram');\
-         const s=d.createSocket('udp4');\
-         const t=setTimeout(()=>process.exit(1),2000);\
-         s.on('message',m=>{{clearTimeout(t);console.log(m.toString());s.close(()=>process.exit(0));}});\
-         s.send(Buffer.from('probe'),{port},'127.0.0.1');\
-         "
+        "import socket\n\
+         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n\
+         s.settimeout(2.0)\n\
+         s.sendto(b'probe', ('127.0.0.1', {port}))\n\
+         print(s.recvfrom(65535)[0].decode())"
     )
 }

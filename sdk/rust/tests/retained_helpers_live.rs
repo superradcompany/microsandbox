@@ -12,7 +12,7 @@ use test_utils::msb_test;
 
 async fn create(name: &str) -> Sandbox {
     Sandbox::builder(name)
-        .image("alpine")
+        .image("ghcr.io/superradcompany/ci/alpine")
         .cpus(1)
         .memory(256)
         .replace()

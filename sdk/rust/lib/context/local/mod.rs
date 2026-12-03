@@ -1750,7 +1750,7 @@ mod tests {
             context
                 .sandboxes()
                 .builder(name)
-                .image("alpine:3.21")
+                .image("ghcr.io/superradcompany/ci/alpine")
                 .cpus(8)
                 .memory(768u32)
                 .workdir("/")

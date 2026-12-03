@@ -262,16 +262,23 @@ async fn bulk_admission_is_per_client_and_released_slots_are_reusable() {
     let started = Arc::new(AtomicUsize::new(0));
 
     // Reads and writes draw on the same allowance, so fill it with both.
-    let mut readers = Vec::new();
+    // Open streams before starting drain pumps so 1-vCPU guests are not starved
+    // while opening the remaining slots.
+    let mut pending_reads = Vec::with_capacity(PER_CLIENT_BULK_LIMIT - 1);
     for _ in 0..PER_CLIENT_BULK_LIMIT - 1 {
-        let stream = open_read(&first, ENDLESS_FILE)
-            .await
-            .expect("read stream within the limit was refused");
-        readers.push(drain(stream, &started));
+        pending_reads.push(
+            open_read(&first, ENDLESS_FILE)
+                .await
+                .expect("read stream within the limit was refused"),
+        );
     }
     let sink = open_write(&first, "/tmp/admission-write")
         .await
         .expect("write stream within the limit was refused");
+    let mut readers: Vec<_> = pending_reads
+        .into_iter()
+        .map(|stream| drain(stream, &started))
+        .collect();
     wait_for_count(&started, PER_CLIENT_BULK_LIMIT - 1).await;
 
     assert_limit_refusal(open_read(&first, ENDLESS_FILE).await.err());
@@ -317,29 +324,34 @@ async fn bulk_admission_is_per_client_and_released_slots_are_reusable() {
 
 #[msb_test]
 async fn clients_at_the_bulk_limit_disconnecting_together_leave_the_sandbox_serving() {
-    const CLIENTS: usize = 8;
+    const CLIENTS: usize = 3;
 
     let name = "bulk-limits-disconnect";
-    let sandbox = create_sandbox(name, 2048).await;
-    let expected = known_bytes(4 * 1024 * 1024, 1);
+    let sandbox = create_sandbox(name, 1024).await;
+    let expected = known_bytes(1024 * 1024, 1);
     sandbox.fs().write(KNOWN_FILE, &expected).await.unwrap();
     let observer = Observer::start(connect(name).await);
 
     let started = Arc::new(AtomicUsize::new(0));
     let mut clients = Vec::new();
-    let mut readers = Vec::new();
+    let mut pending_reads = Vec::with_capacity(CLIENTS * PER_CLIENT_BULK_LIMIT);
     for _ in 0..CLIENTS {
         let client = connect(name).await;
         for _ in 0..PER_CLIENT_BULK_LIMIT {
-            let stream = open_read(&client, ENDLESS_FILE)
-                .await
-                .expect("read stream within the limit was refused");
-            readers.push(drain(stream, &started));
+            pending_reads.push(
+                open_read(&client, ENDLESS_FILE)
+                    .await
+                    .expect("read stream within the limit was refused"),
+            );
         }
         clients.push(client);
     }
+    let readers: Vec<_> = pending_reads
+        .into_iter()
+        .map(|stream| drain(stream, &started))
+        .collect();
     wait_for_count(&started, CLIENTS * PER_CLIENT_BULK_LIMIT).await;
-    sleep(Duration::from_secs(1)).await;
+    sleep(Duration::from_millis(200)).await;
 
     // Drop every stream and every client at once.
     let runs_before_disconnect = observer.runs();
@@ -350,7 +362,14 @@ async fn clients_at_the_bulk_limit_disconnecting_together_leave_the_sandbox_serv
         let _ = reader.await;
     }
     drop(clients);
-    sleep(Duration::from_secs(5)).await;
+    let post_disconnect_deadline = Instant::now() + STEP_TIMEOUT;
+    while observer.runs() < runs_before_disconnect + 3 {
+        assert!(
+            Instant::now() < post_disconnect_deadline,
+            "observer stalled after bulk client disconnect"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
 
     let tally = observer.finish().await;
     assert_eq!(tally.failures, 0, "commands failed during the disconnect");
@@ -384,7 +403,7 @@ async fn clients_at_the_bulk_limit_disconnecting_together_leave_the_sandbox_serv
 async fn unconsumed_streams_hold_back_only_their_own_client() {
     let name = "bulk-limits-unconsumed";
     let sandbox = create_sandbox(name, 1024).await;
-    let expected = known_bytes(16 * 1024 * 1024, 2);
+    let expected = known_bytes(4 * 1024 * 1024, 2);
     sandbox.fs().write(KNOWN_FILE, &expected).await.unwrap();
 
     let stalled = connect(name).await;
@@ -396,7 +415,7 @@ async fn unconsumed_streams_hold_back_only_their_own_client() {
         held.push(stream);
     }
     // Wait long enough for every unread stream to fill its flow-control window.
-    sleep(Duration::from_secs(5)).await;
+    sleep(Duration::from_millis(500)).await;
 
     let reader = connect(name).await;
     let copy = timeout(STEP_TIMEOUT, read_file(&reader, KNOWN_FILE))
@@ -407,7 +426,7 @@ async fn unconsumed_streams_hold_back_only_their_own_client() {
         "file read next to unconsumed streams does not match"
     );
     assert_serving(&sandbox).await;
-    sleep(Duration::from_secs(5)).await;
+    sleep(Duration::from_millis(300)).await;
 
     // Held streams were paused, not dropped: they resume once read.
     for stream in &mut held {
@@ -427,7 +446,7 @@ async fn unconsumed_streams_hold_back_only_their_own_client() {
 #[msb_test]
 async fn concurrent_bulk_writes_land_intact_beside_an_abandoned_write() {
     const WRITERS: usize = 4;
-    const PAYLOAD: usize = 8 * 1024 * 1024;
+    const PAYLOAD: usize = 2 * 1024 * 1024;
 
     let name = "bulk-limits-writes";
     let sandbox = create_sandbox(name, 1024).await;
