@@ -102,6 +102,26 @@ class CheckpointIntegrationTests(unittest.TestCase):
         extracted = Path(command[command.index("--extract-to") + 1])
         self.assertFalse(extracted.exists())
 
+    def test_pre_extracted_archive_skips_extraction_and_keeps_caller_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            extracted = Path(directory)
+            suite = object.__new__(HARNESS.Suite)
+            suite.args = SimpleNamespace(workspace=Path("/repo"), archive=None,
+                                         extracted_archive=extracted, image="alpine")
+            suite.output = Path("/output")
+            suite.home = Path("/tmp/cbh-test/home")
+            suite.env = {"MSB_PROGRESS_SNAPSHOT": "ci-progress:baseline"}
+            suite.msb = mock.Mock()
+            suite.cleanup = mock.Mock()
+            suite.run = mock.Mock()
+            suite.execute()
+            self.assertEqual(suite.run.call_count, 7)  # shim + all six cases (zero extraction)
+            for call in suite.run.call_args_list[1:]:
+                command = call.args[1]
+                self.assertNotIn("--archive-file", command)
+                self.assertEqual(command[command.index("--target-dir-remap") + 1], str(extracted / "target"))
+            self.assertTrue(extracted.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

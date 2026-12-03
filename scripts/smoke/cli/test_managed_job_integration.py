@@ -122,6 +122,20 @@ class ManagedJobIntegrationTests(unittest.TestCase):
         self.assertEqual(test.kwargs["env"]["MSB_HOME"], "/private-fixture")
         self.assertEqual(suite.cleanup.call_count, 2)
 
+    def test_pre_extracted_archive_skips_extraction_and_keeps_caller_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            extracted = Path(directory)
+            suite = self.suite()
+            suite.args.archive = None
+            suite.args.extracted_archive = extracted
+            suite.run = unittest.mock.Mock()
+            suite.execute()
+            labels = [call.args[0] for call in suite.run.call_args_list]
+            self.assertNotIn("extract-tests", labels)
+            first_case = suite.run.call_args_list[1].args[1]
+            self.assertEqual(first_case[first_case.index("--target-dir-remap") + 1], str(extracted / "target"))
+            self.assertTrue(extracted.exists())
+
     def test_timeout_reaps_runner_and_records_failure_for_ci_artifact(self):
         with tempfile.TemporaryDirectory() as directory:
             suite = self.suite()

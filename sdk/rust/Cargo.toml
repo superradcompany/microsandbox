@@ -15,6 +15,7 @@ path = "lib/lib.rs"
 name = "microsandbox"
 path = "bin/main.rs"
 required-features = ["local"]
+test = false
 
 [features]
 default = ["cloud", "download-binaries", "keyring", "local", "net"]

@@ -117,7 +117,12 @@ def cleanup_catalog(env, root, log):
 
 
 def execute(args):
-    archive = args.archive.resolve(strict=True)
+    extracted_archive = getattr(args, "extracted_archive", None)
+    if extracted_archive is not None:
+        extracted_archive = extracted_archive.resolve(strict=True)
+        archive = None
+    else:
+        archive = args.archive.resolve(strict=True)
     workspace = args.workspace.resolve(strict=True)
     candidate = args.cleanup_binary.resolve(strict=True)
     output = args.output.resolve()
@@ -134,6 +139,15 @@ def execute(args):
                 shutil.copyfileobj(source, target)
         unpack_verified_release(root / BUNDLE, (root / "checksums.sha256").read_text(), root)
     env = fixture_environment(root, root)
+    if extracted_archive is not None:
+        target = extracted_archive / "target"
+        nextest_source = [
+            "--cargo-metadata", str(target / "nextest/cargo-metadata.json"),
+            "--binaries-metadata", str(target / "nextest/binaries-metadata.json"),
+            "--target-dir-remap", str(target),
+        ]
+    else:
+        nextest_source = ["--archive-file", str(archive)]
     test_failure = None
     try:
         with (output / "test.log").open("w") as log:
@@ -141,7 +155,7 @@ def execute(args):
             # supervisor, so timed-out tests cannot keep creating VMs in cleanup.
             subprocess.run([
                 "timeout", "--kill-after=10s", "180s", "cargo-nextest", "nextest", "run",
-                "--archive-file", str(archive), "--workspace-remap", str(workspace),
+                *nextest_source, "--workspace-remap", str(workspace),
                 "--run-ignored=only", "-E", f"test(={TEST})", "--test-threads", "1",
             ], env=env, cwd=root, stdout=log, stderr=subprocess.STDOUT, check=True)
     except BaseException as error:
@@ -167,7 +181,9 @@ def execute(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--archive", type=Path)
+    source.add_argument("--extracted-archive", type=Path)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--cleanup-binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
