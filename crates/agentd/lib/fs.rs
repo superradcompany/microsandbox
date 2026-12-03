@@ -21,8 +21,8 @@ use microsandbox_protocol::bulk::{
 };
 use microsandbox_protocol::codec;
 use microsandbox_protocol::fs::{
-    FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsEntryInfo, FsOp, FsOpenOptions, FsRequest,
-    FsResponse, FsResponseData, FsSetAttrs,
+    FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsEntryInfo, FsOp, FsOpenOptions,
+    FsReadFileRequest, FsRequest, FsResponse, FsResponseData, FsSetAttrs, FsWriteFileRequest,
 };
 use microsandbox_protocol::message::{Message, MessageType};
 use microsandbox_protocol::transport::relay_client_slot;
@@ -112,7 +112,7 @@ enum FsHandleEntry {
 //--------------------------------------------------------------------------------------------------
 
 impl FsState {
-    /// Returns whether any queued or running inline `WriteFile` task may still touch disk.
+    /// Returns whether any queued or running inline `FsWriteFile` task may still touch disk.
     pub fn has_active_inline_writes(&self) -> bool {
         self.active_inline_writes.load(Ordering::Acquire) != 0
     }
@@ -348,14 +348,13 @@ fn same_relay_client(left: u32, right: u32) -> bool {
 }
 
 /// Handles an incoming `FsRequest` message.
-pub(crate) async fn handle_fs_request(
+pub async fn handle_fs_request(
     id: u32,
     protocol_version: u8,
     req: FsRequest,
     state: &mut FsState,
     out_buf: &mut Vec<u8>,
     session_tx: &SessionOutputSender,
-    input_charge: Option<InputCharge>,
 ) -> Result<Option<FsStreamSession>, String> {
     let FsRequest { op, bulk } = req;
     if bulk.is_some() && protocol_version < BULK_PROTOCOL_VERSION {
@@ -557,62 +556,77 @@ pub(crate) async fn handle_fs_request(
             encode_response(id, resp, out_buf)?;
             Ok(None)
         }
-        FsOp::ReadFile { path, max_bytes } => {
-            let tx = session_tx.clone();
-            let task = tokio::spawn(async move {
-                let reserved_bytes =
-                    (max_bytes.min(FS_INLINE_MAX_BYTES as u64) as usize).saturating_add(4096);
-                let Some(permit) = tx.reserve(reserved_bytes).await else {
-                    return;
-                };
-                let (resp, fs_bytes) = handle_read_file(&path, max_bytes).await;
-                send_inline_fs_response(id, resp, fs_bytes, &tx, permit, reserved_bytes).await;
-            });
-            Ok(Some(FsStreamSession::Read(FsReadSession {
-                owner_id: id,
-                handle: 0,
-                task,
-                credit_tx: None,
-            })))
-        }
-        FsOp::WriteFile {
-            path,
-            data,
-            mode,
-            user,
-        } => {
-            if data.len() > FS_INLINE_MAX_BYTES {
-                encode_response(
-                    id,
-                    error_response(format!(
-                        "write_file: payload of {} bytes exceeds inline limit of {FS_INLINE_MAX_BYTES} bytes",
-                        data.len()
-                    )),
-                    out_buf,
-                )?;
-                return Ok(None);
-            }
-            let write_guard = InlineWriteGuard::acquire(Arc::clone(&state.active_inline_writes));
-            let tx = session_tx.clone();
-            let task = tokio::spawn(async move {
-                let _input_charge = input_charge;
-                let reserved_bytes = 4096;
-                let Some(permit) = tx.reserve(reserved_bytes).await else {
-                    return;
-                };
-                let (resp, fs_bytes) =
-                    handle_write_file(&path, data, mode, user, Some(write_guard)).await;
-                drop(_input_charge);
-                send_inline_fs_response(id, resp, fs_bytes, &tx, permit, reserved_bytes).await;
-            });
-            Ok(Some(FsStreamSession::Read(FsReadSession {
-                owner_id: id,
-                handle: 0,
-                task,
-                credit_tx: None,
-            })))
-        }
     }
+}
+
+/// Handles an incoming generation-12 `FsReadFile` message in a tracked session task.
+pub(crate) fn handle_read_file(
+    id: u32,
+    req: FsReadFileRequest,
+    session_tx: &SessionOutputSender,
+) -> FsReadSession {
+    let FsReadFileRequest { path, max_bytes } = req;
+    let tx = session_tx.clone();
+    let task = tokio::spawn(async move {
+        let reserved_bytes =
+            (max_bytes.min(FS_INLINE_MAX_BYTES as u64) as usize).saturating_add(4096);
+        let Some(permit) = tx.reserve(reserved_bytes).await else {
+            return;
+        };
+        let (resp, fs_bytes) = read_file_inline(&path, max_bytes).await;
+        send_inline_fs_response(id, resp, fs_bytes, &tx, permit, reserved_bytes).await;
+    });
+    FsReadSession {
+        owner_id: id,
+        handle: 0,
+        task,
+        credit_tx: None,
+    }
+}
+
+/// Handles an incoming generation-12 `FsWriteFile` message in a tracked session task.
+///
+/// Retains the bulk-lane `input_charge` until the blocking write finishes and tracks
+/// the write in `state.active_inline_writes` so checkpoint freeze knows whether an
+/// inline write is still in flight.
+pub(crate) fn handle_write_file(
+    id: u32,
+    req: FsWriteFileRequest,
+    state: &FsState,
+    out_buf: &mut Vec<u8>,
+    session_tx: &SessionOutputSender,
+    input_charge: Option<InputCharge>,
+) -> Result<Option<FsReadSession>, String> {
+    let FsWriteFileRequest { path, data } = req;
+    if data.len() > FS_INLINE_MAX_BYTES {
+        encode_response(
+            id,
+            error_response(format!(
+                "write_file: payload of {} bytes exceeds inline limit of {FS_INLINE_MAX_BYTES} bytes",
+                data.len()
+            )),
+            out_buf,
+        )?;
+        return Ok(None);
+    }
+
+    let write_guard = InlineWriteGuard::acquire(Arc::clone(&state.active_inline_writes));
+    let tx = session_tx.clone();
+    let task = tokio::spawn(async move {
+        let reserved_bytes = 4096;
+        let Some(permit) = tx.reserve(reserved_bytes).await else {
+            return;
+        };
+        let (resp, fs_bytes) =
+            write_file_inline(&path, data, Some(write_guard), input_charge).await;
+        send_inline_fs_response(id, resp, fs_bytes, &tx, permit, reserved_bytes).await;
+    });
+    Ok(Some(FsReadSession {
+        owner_id: id,
+        handle: 0,
+        task,
+        credit_tx: None,
+    }))
 }
 
 /// Handles an incoming `FsData` message for a streaming write session.
@@ -1184,7 +1198,7 @@ async fn handle_rename(src: &str, dst: &str) -> FsResponse {
     }
 }
 
-async fn handle_read_file(path: &str, max_bytes: u64) -> (FsResponse, usize) {
+async fn read_file_inline(path: &str, max_bytes: u64) -> (FsResponse, usize) {
     let limit = max_bytes.min(FS_INLINE_MAX_BYTES as u64);
     let path = path.to_string();
 
@@ -1259,12 +1273,11 @@ async fn handle_read_file(path: &str, max_bytes: u64) -> (FsResponse, usize) {
     }
 }
 
-async fn handle_write_file(
+async fn write_file_inline(
     path: &str,
     data: Vec<u8>,
-    mode: Option<u32>,
-    user: Option<String>,
     write_guard: Option<InlineWriteGuard>,
+    input_charge: Option<InputCharge>,
 ) -> (FsResponse, usize) {
     if data.len() > FS_INLINE_MAX_BYTES {
         return (
@@ -1278,7 +1291,8 @@ async fn handle_write_file(
 
     let len = data.len();
     let path = path.to_string();
-    let result = run_as_user(user, move || -> Result<(), String> {
+    let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _input_charge = input_charge;
         let _write_guard = write_guard;
         if let Ok(meta) = std::fs::metadata(&path)
             && meta.file_type().is_fifo()
@@ -1289,7 +1303,7 @@ async fn handle_write_file(
             ));
         }
 
-        let mut file = open_write_target(&path, mode)?;
+        let mut file = open_write_target(&path)?;
         // Match the streaming write path: reject non-seekable descriptors (pipes/FIFOs)
         // before writing so a stalled reader cannot block the guest agent loop.
         file.seek(SeekFrom::Start(0))
@@ -1303,11 +1317,11 @@ async fn handle_write_file(
     match result {
         Ok(Ok(())) => (ok_response(None), len),
         Ok(Err(e)) => (error_response(e), 0),
-        Err(e) => (error_response(e), 0),
+        Err(e) => (error_response(format!("write_file task: {e}")), 0),
     }
 }
 
-fn open_write_target(path: &str, mode: Option<u32>) -> Result<std::fs::File, String> {
+fn open_write_target(path: &str) -> Result<std::fs::File, String> {
     let mut open_options = std::fs::OpenOptions::new();
     // Avoid blocking if a regular file is swapped for a readerless FIFO after the pre-check.
     open_options
@@ -1315,9 +1329,6 @@ fn open_write_target(path: &str, mode: Option<u32>) -> Result<std::fs::File, Str
         .create(true)
         .truncate(true)
         .custom_flags(libc::O_NONBLOCK);
-    if let Some(mode) = mode {
-        open_options.mode(mode);
-    }
 
     match open_options.open(path) {
         Ok(file) => Ok(file),
@@ -1346,9 +1357,6 @@ fn open_write_target(path: &str, mode: Option<u32>) -> Result<std::fs::File, Str
 
             let mut blocking = std::fs::OpenOptions::new();
             blocking.write(true).create(true).truncate(true);
-            if let Some(mode) = mode {
-                blocking.mode(mode);
-            }
             blocking.open(path).map_err(|err| format!("open: {err}"))
         }
         Err(e) => Err(format!("open: {e}")),
@@ -2244,29 +2252,28 @@ mod tests {
         let file_path = dir.join("sample.bin");
         let file_str = file_path.to_string_lossy().into_owned();
 
-        let (resp, written) = handle_write_file(&file_str, Vec::new(), None, None, None).await;
+        let (resp, written) = write_file_inline(&file_str, Vec::new(), None, None).await;
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(written, 0);
-        let (resp, read_bytes) = handle_read_file(&file_str, FS_INLINE_MAX_BYTES as u64).await;
+        let (resp, read_bytes) = read_file_inline(&file_str, FS_INLINE_MAX_BYTES as u64).await;
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(read_bytes, 0);
         assert!(matches!(resp.data, Some(FsResponseData::Data(ref d)) if d.is_empty()));
 
         let exact_max = vec![0xAB; FS_INLINE_MAX_BYTES];
-        let (resp, written) =
-            handle_write_file(&file_str, exact_max.clone(), None, None, None).await;
+        let (resp, written) = write_file_inline(&file_str, exact_max.clone(), None, None).await;
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(written, FS_INLINE_MAX_BYTES);
-        let (resp, read_bytes) = handle_read_file(&file_str, FS_INLINE_MAX_BYTES as u64).await;
+        let (resp, read_bytes) = read_file_inline(&file_str, FS_INLINE_MAX_BYTES as u64).await;
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(read_bytes, FS_INLINE_MAX_BYTES);
         assert!(matches!(resp.data, Some(FsResponseData::Data(ref d)) if *d == exact_max));
 
         let smaller = vec![0x42; 4096];
-        let (resp, written) = handle_write_file(&file_str, smaller.clone(), None, None, None).await;
+        let (resp, written) = write_file_inline(&file_str, smaller.clone(), None, None).await;
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(written, smaller.len());
-        let (resp, read_bytes) = handle_read_file(&file_str, FS_INLINE_MAX_BYTES as u64).await;
+        let (resp, read_bytes) = read_file_inline(&file_str, FS_INLINE_MAX_BYTES as u64).await;
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(read_bytes, smaller.len());
         assert!(matches!(resp.data, Some(FsResponseData::Data(ref d)) if *d == smaller));
@@ -2282,7 +2289,7 @@ mod tests {
         let small_str = small_path.to_string_lossy().into_owned();
         std::fs::write(&small_path, vec![0x42; 4096]).unwrap();
 
-        let (too_large, read_bytes) = handle_read_file(&small_str, 1024).await;
+        let (too_large, read_bytes) = read_file_inline(&small_str, 1024).await;
         assert!(too_large.ok);
         assert_eq!(read_bytes, 0);
         assert!(matches!(
@@ -2294,7 +2301,7 @@ mod tests {
         let big_str = big_path.to_string_lossy().into_owned();
         std::fs::write(&big_path, vec![0x55; FS_INLINE_MAX_BYTES + 1]).unwrap();
         let (clamped, read_bytes) =
-            handle_read_file(&big_str, (FS_INLINE_MAX_BYTES * 2) as u64).await;
+            read_file_inline(&big_str, (FS_INLINE_MAX_BYTES * 2) as u64).await;
         assert!(clamped.ok);
         assert_eq!(read_bytes, 0);
         assert!(matches!(
@@ -2314,14 +2321,8 @@ mod tests {
         let original = vec![0x42; 128];
         std::fs::write(&file_path, &original).unwrap();
 
-        let (oversized_write, written) = handle_write_file(
-            &file_str,
-            vec![0xCD; FS_INLINE_MAX_BYTES + 1],
-            None,
-            None,
-            None,
-        )
-        .await;
+        let (oversized_write, written) =
+            write_file_inline(&file_str, vec![0xCD; FS_INLINE_MAX_BYTES + 1], None, None).await;
         assert!(!oversized_write.ok);
         assert_eq!(written, 0);
         assert_eq!(std::fs::read(&file_path).unwrap(), original);
@@ -2330,31 +2331,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inline_write_applies_mode_and_follows_symlinks() {
-        let dir = test_path("inline-mode-symlink");
+    async fn inline_ops_follow_symlinks_and_reject_dangling_reads() {
+        let dir = test_path("inline-symlink");
         std::fs::create_dir(&dir).unwrap();
 
-        let mode_path = dir.join("mode.txt");
-        let mode_str = mode_path.to_string_lossy().into_owned();
-        let (resp, _) =
-            handle_write_file(&mode_str, b"secret".to_vec(), Some(0o600), None, None).await;
+        let target_path = dir.join("target.txt");
+        let target_str = target_path.to_string_lossy().into_owned();
+        let (resp, _) = write_file_inline(&target_str, b"secret".to_vec(), None, None).await;
         assert!(resp.ok, "{:?}", resp.error);
-        assert_eq!(std::fs::metadata(&mode_path).unwrap().mode() & 0o777, 0o600);
 
         let link_path = dir.join("link.txt");
-        std::os::unix::fs::symlink(&mode_path, &link_path).unwrap();
+        std::os::unix::fs::symlink(&target_path, &link_path).unwrap();
         let link_str = link_path.to_string_lossy().into_owned();
-        let (resp, _) = handle_read_file(&link_str, FS_INLINE_MAX_BYTES as u64).await;
+        let (resp, _) = read_file_inline(&link_str, FS_INLINE_MAX_BYTES as u64).await;
         assert!(matches!(resp.data, Some(FsResponseData::Data(ref d)) if d == b"secret"));
 
-        let (resp, _) = handle_write_file(&link_str, b"via-link".to_vec(), None, None, None).await;
+        let (resp, _) = write_file_inline(&link_str, b"via-link".to_vec(), None, None).await;
         assert!(resp.ok, "{:?}", resp.error);
-        assert_eq!(std::fs::read(&mode_path).unwrap(), b"via-link");
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"via-link");
 
         let dangling = dir.join("dangling");
         std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
         let (resp, _) =
-            handle_read_file(dangling.to_str().unwrap(), FS_INLINE_MAX_BYTES as u64).await;
+            read_file_inline(dangling.to_str().unwrap(), FS_INLINE_MAX_BYTES as u64).await;
         assert!(!resp.ok);
 
         std::fs::remove_dir_all(dir).unwrap();
@@ -2366,7 +2365,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
 
         let dir_str = dir.to_string_lossy().into_owned();
-        let (dir_resp, _) = handle_read_file(&dir_str, FS_INLINE_MAX_BYTES as u64).await;
+        let (dir_resp, _) = read_file_inline(&dir_str, FS_INLINE_MAX_BYTES as u64).await;
         assert!(!dir_resp.ok);
         assert!(dir_resp.error.as_deref().unwrap_or("").contains("read:"));
 
@@ -2375,7 +2374,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
         let fifo_str = fifo_path.to_string_lossy().into_owned();
 
-        let (fifo_read, fifo_bytes) = handle_read_file(&fifo_str, FS_INLINE_MAX_BYTES as u64).await;
+        let (fifo_read, fifo_bytes) = read_file_inline(&fifo_str, FS_INLINE_MAX_BYTES as u64).await;
         assert!(fifo_read.ok);
         assert_eq!(fifo_bytes, 0);
         assert!(matches!(
@@ -2384,7 +2383,7 @@ mod tests {
         ));
 
         let (fifo_write, written) =
-            handle_write_file(&fifo_str, b"hello".to_vec(), None, None, None).await;
+            write_file_inline(&fifo_str, b"hello".to_vec(), None, None).await;
         assert!(!fifo_write.ok);
         assert_eq!(written, 0);
         assert!(fifo_write.error.as_deref().unwrap_or("").contains("seek:"));
@@ -2395,7 +2394,7 @@ mod tests {
             .open(&fifo_path)
             .unwrap();
         let (fifo_write_with_reader, written) =
-            handle_write_file(&fifo_str, vec![0xAA; FS_INLINE_MAX_BYTES], None, None, None).await;
+            write_file_inline(&fifo_str, vec![0xAA; FS_INLINE_MAX_BYTES], None, None).await;
         assert!(!fifo_write_with_reader.ok);
         assert_eq!(written, 0);
         assert!(
@@ -2414,7 +2413,7 @@ mod tests {
 
         if Path::new("/proc/version").exists() {
             let (proc_resp, proc_bytes) =
-                handle_read_file("/proc/version", FS_INLINE_MAX_BYTES as u64).await;
+                read_file_inline("/proc/version", FS_INLINE_MAX_BYTES as u64).await;
             assert!(proc_resp.ok, "{:?}", proc_resp.error);
             assert!(proc_bytes > 0);
             assert!(matches!(
@@ -2436,7 +2435,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
         let fifo_str = fifo_path.to_string_lossy().into_owned();
 
-        let err = open_write_target(&fifo_str, None).unwrap_err();
+        let err = open_write_target(&fifo_str).unwrap_err();
         assert!(err.contains("seek:"), "unexpected error: {err}");
 
         std::fs::remove_dir_all(dir).unwrap();
@@ -2450,31 +2449,24 @@ mod tests {
         let file_str = file_path.to_string_lossy().into_owned();
         let payload = vec![0x5A; FS_INLINE_MAX_BYTES];
 
-        let mut state = FsState::default();
+        let state = FsState::default();
         let (tx, mut rx) = SessionOutputSender::channel();
 
         let mut out_buf = Vec::new();
-        let outcome = handle_fs_request(
+        let outcome = handle_write_file(
             1,
-            BULK_PROTOCOL_VERSION,
-            FsRequest {
-                op: FsOp::WriteFile {
-                    path: file_str.clone(),
-                    data: payload.clone(),
-                    mode: None,
-                    user: None,
-                },
-                bulk: None,
+            FsWriteFileRequest {
+                path: file_str.clone(),
+                data: payload.clone(),
             },
-            &mut state,
+            &state,
             &mut out_buf,
             &tx,
             None,
         )
-        .await
         .unwrap();
         assert!(out_buf.is_empty());
-        assert!(matches!(outcome, Some(FsStreamSession::Read(_))));
+        assert!(outcome.is_some());
 
         let write_env = rx.recv().await.unwrap();
         assert_eq!(write_env.id, 1);
@@ -2490,26 +2482,14 @@ mod tests {
         let write_resp: FsResponse = write_msg.payload().unwrap();
         assert!(write_resp.ok, "{:?}", write_resp.error);
 
-        let mut out_buf = Vec::new();
-        let outcome = handle_fs_request(
+        let _read_session = handle_read_file(
             2,
-            BULK_PROTOCOL_VERSION,
-            FsRequest {
-                op: FsOp::ReadFile {
-                    path: file_str.clone(),
-                    max_bytes: FS_INLINE_MAX_BYTES as u64,
-                },
-                bulk: None,
+            FsReadFileRequest {
+                path: file_str.clone(),
+                max_bytes: FS_INLINE_MAX_BYTES as u64,
             },
-            &mut state,
-            &mut out_buf,
             &tx,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(out_buf.is_empty());
-        assert!(matches!(outcome, Some(FsStreamSession::Read(_))));
+        );
 
         let read_env = rx.recv().await.unwrap();
         assert_eq!(read_env.id, 2);
@@ -2527,24 +2507,17 @@ mod tests {
         assert!(matches!(read_resp.data, Some(FsResponseData::Data(d)) if d == payload));
 
         let mut out_buf = Vec::new();
-        let oversized = handle_fs_request(
+        let oversized = handle_write_file(
             3,
-            BULK_PROTOCOL_VERSION,
-            FsRequest {
-                op: FsOp::WriteFile {
-                    path: file_str,
-                    data: vec![0xFF; FS_INLINE_MAX_BYTES + 1],
-                    mode: None,
-                    user: None,
-                },
-                bulk: None,
+            FsWriteFileRequest {
+                path: file_str,
+                data: vec![0xFF; FS_INLINE_MAX_BYTES + 1],
             },
-            &mut state,
+            &state,
             &mut out_buf,
             &tx,
             None,
         )
-        .await
         .unwrap();
         assert!(oversized.is_none());
         let err_msg = codec::try_decode_from_buf(&mut out_buf).unwrap().unwrap();

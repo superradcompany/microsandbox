@@ -93,9 +93,9 @@ pub struct Ready {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_limits: Option<ExecLimits>,
 
-    /// Maximum byte payload accepted by single-RPC inline filesystem operations
-    /// (`FsOp::ReadFile` and `FsOp::WriteFile`). Absent on older agents, which
-    /// require handle-based open/read|write/close.
+    /// Maximum byte payload accepted by generation-12 single-RPC inline filesystem
+    /// operations (`core.fs.read_file` and `core.fs.write_file`). Absent on older
+    /// agents that require handle-based streaming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_inline_max_bytes: Option<u32>,
 }

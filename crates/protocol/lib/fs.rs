@@ -14,7 +14,7 @@ use crate::bulk::BulkOffer;
 pub const FS_CHUNK_SIZE: usize = 3 * 1024 * 1024;
 
 /// Maximum byte payload accepted by single-RPC inline filesystem operations
-/// (`FsOp::ReadFile` and `FsOp::WriteFile`).
+/// (`core.fs.read_file` and `core.fs.write_file`).
 pub const FS_INLINE_MAX_BYTES: usize = 256 * 1024;
 
 //--------------------------------------------------------------------------------------------------
@@ -189,33 +189,32 @@ pub enum FsOp {
         /// Attributes to update.
         attrs: FsSetAttrs,
     },
+}
 
-    /// Read an entire small file in one request/response round trip.
-    ReadFile {
-        /// Guest file path to read.
-        path: String,
+/// Request payload for `core.fs.read_file` in generation 12.
+///
+/// Reads an entire small file in one round trip. Replies with
+/// [`FsResponseData::Data`] or [`FsResponseData::TooLarge`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsReadFileRequest {
+    /// Guest file path to read.
+    pub path: String,
 
-        /// Maximum number of bytes to return inline.
-        max_bytes: u64,
-    },
+    /// Maximum number of bytes to return inline.
+    pub max_bytes: u64,
+}
 
-    /// Create or truncate and write an entire small file in one request/response round trip.
-    WriteFile {
-        /// Guest file path to write.
-        path: String,
+/// Request payload for `core.fs.write_file` in generation 12.
+///
+/// Creates or truncates and writes an entire small file in one round trip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsWriteFileRequest {
+    /// Guest file path to write.
+    pub path: String,
 
-        /// Complete file contents to write.
-        #[serde(with = "serde_bytes")]
-        data: Vec<u8>,
-
-        /// Permission bits to set on creation (e.g. 0o644).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mode: Option<u32>,
-
-        /// Guest user (`user[:group]`) to open the file as. `None` uses root.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        user: Option<String>,
-    },
+    /// Complete file contents to write.
+    #[serde(with = "serde_bytes")]
+    pub data: Vec<u8>,
 }
 
 /// Attributes accepted by setstat-style filesystem operations.
@@ -326,7 +325,7 @@ pub enum FsResponseData {
     /// Resolved path or symlink target.
     Path(String),
 
-    /// Complete file contents returned by [`FsOp::ReadFile`].
+    /// Complete file contents returned by `core.fs.read_file`.
     Data(#[serde(with = "serde_bytes")] Vec<u8>),
 
     /// File exceeded `max_bytes` or is not suitable for inline read; caller falls back to streaming.
@@ -380,42 +379,25 @@ mod tests {
 
     #[test]
     fn inline_fs_payloads_roundtrip_cbor() {
-        let read_req = FsRequest {
-            op: FsOp::ReadFile {
-                path: "/tmp/small.txt".into(),
-                max_bytes: FS_INLINE_MAX_BYTES as u64,
-            },
-            bulk: None,
+        let read_req = FsReadFileRequest {
+            path: "/tmp/small.txt".into(),
+            max_bytes: FS_INLINE_MAX_BYTES as u64,
         };
         let mut bytes = Vec::new();
         ciborium::into_writer(&read_req, &mut bytes).unwrap();
-        let decoded: FsRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
-        assert!(matches!(
-            decoded.op,
-            FsOp::ReadFile { path, max_bytes }
-                if path == "/tmp/small.txt" && max_bytes == FS_INLINE_MAX_BYTES as u64
-        ));
+        let decoded: FsReadFileRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.path, "/tmp/small.txt");
+        assert_eq!(decoded.max_bytes, FS_INLINE_MAX_BYTES as u64);
 
-        let write_req = FsRequest {
-            op: FsOp::WriteFile {
-                path: "/tmp/out.bin".into(),
-                data: vec![0, 1, 2, 255],
-                mode: Some(0o640),
-                user: Some("app".into()),
-            },
-            bulk: None,
+        let write_req = FsWriteFileRequest {
+            path: "/tmp/out.bin".into(),
+            data: vec![0, 1, 2, 255],
         };
         bytes.clear();
         ciborium::into_writer(&write_req, &mut bytes).unwrap();
-        let decoded: FsRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
-        assert!(matches!(
-            decoded.op,
-            FsOp::WriteFile { path, data, mode, user }
-                if path == "/tmp/out.bin"
-                    && data == [0, 1, 2, 255]
-                    && mode == Some(0o640)
-                    && user.as_deref() == Some("app")
-        ));
+        let decoded: FsWriteFileRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.path, "/tmp/out.bin");
+        assert_eq!(decoded.data, [0, 1, 2, 255]);
 
         let data_resp = FsResponse {
             ok: true,
@@ -449,16 +431,11 @@ mod tests {
     fn max_inline_payloads_encode_as_compact_cbor_bytes_within_frame_limit() {
         let payload = vec![0xA5; FS_INLINE_MAX_BYTES];
 
-        let write_req = FsRequest {
-            op: FsOp::WriteFile {
-                path: "/tmp/max.bin".into(),
-                data: payload.clone(),
-                mode: None,
-                user: None,
-            },
-            bulk: None,
+        let write_req = FsWriteFileRequest {
+            path: "/tmp/max.bin".into(),
+            data: payload.clone(),
         };
-        let write_msg = Message::with_payload(MessageType::FsRequest, 1, &write_req).unwrap();
+        let write_msg = Message::with_payload(MessageType::FsWriteFile, 1, &write_req).unwrap();
         let mut write_frame = Vec::new();
         codec::encode_to_buf(&write_msg, &mut write_frame).unwrap();
         assert!(write_frame.len() < FS_INLINE_MAX_BYTES + 1024);

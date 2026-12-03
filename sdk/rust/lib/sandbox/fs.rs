@@ -1410,8 +1410,8 @@ pub(crate) mod agent {
             BulkOffer, BulkReceiveState, BulkSendState,
         },
         fs::{
-            FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsOp, FsOpenOptions, FsRequest, FsResponseData,
-            FsSetAttrs,
+            FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsOp, FsOpenOptions, FsReadFileRequest, FsRequest,
+            FsResponseData, FsSetAttrs, FsWriteFileRequest,
         },
         message::MessageType,
     };
@@ -1736,7 +1736,10 @@ pub(crate) mod agent {
         check_response(resp_msg)
     }
 
-    fn inline_fs_max_bytes(client: &AgentClient) -> Option<usize> {
+    fn inline_fs_max_bytes(client: &AgentClient, message_type: MessageType) -> Option<usize> {
+        if !client.supports(message_type) {
+            return None;
+        }
         let advertised = client.ready().ok()?.fs_inline_max_bytes?;
         let capped = (advertised as usize).min(FS_INLINE_MAX_BYTES);
         (capped > 0).then_some(capped)
@@ -1748,15 +1751,12 @@ pub(crate) mod agent {
         path: &str,
     ) -> MicrosandboxResult<Bytes> {
         let client = Arc::new(backend.fs_agent(name).await?);
-        if let Some(max_bytes) = inline_fs_max_bytes(&client) {
-            let req = FsRequest {
-                op: FsOp::ReadFile {
-                    path: path.to_owned(),
-                    max_bytes: max_bytes as u64,
-                },
-                bulk: None,
+        if let Some(max_bytes) = inline_fs_max_bytes(&client, MessageType::FsReadFile) {
+            let req = FsReadFileRequest {
+                path: path.to_owned(),
+                max_bytes: max_bytes as u64,
             };
-            let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+            let resp_msg = client.request(MessageType::FsReadFile, &req).await?;
             let resp = filesystem_response(resp_msg)?;
             if !resp.ok {
                 client.finish();
@@ -1823,19 +1823,14 @@ pub(crate) mod agent {
         data: Vec<u8>,
     ) -> MicrosandboxResult<()> {
         let client = Arc::new(backend.fs_agent(name).await?);
-        if let Some(max_bytes) = inline_fs_max_bytes(&client)
+        if let Some(max_bytes) = inline_fs_max_bytes(&client, MessageType::FsWriteFile)
             && data.len() <= max_bytes
         {
-            let req = FsRequest {
-                op: FsOp::WriteFile {
-                    path: path.to_owned(),
-                    data,
-                    mode: None,
-                    user: None,
-                },
-                bulk: None,
+            let req = FsWriteFileRequest {
+                path: path.to_owned(),
+                data,
             };
-            let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+            let resp_msg = client.request(MessageType::FsWriteFile, &req).await?;
             let resp = filesystem_response(resp_msg)?;
             if !resp.ok {
                 client.finish();

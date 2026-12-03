@@ -37,7 +37,8 @@ use microsandbox_protocol::exec::{
     MAX_EXEC_CONTROL_BYTES,
 };
 use microsandbox_protocol::fs::{
-    FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsRequest, FsResponse,
+    FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsReadFileRequest, FsRequest, FsResponse,
+    FsWriteFileRequest,
 };
 use microsandbox_protocol::heartbeat::{ActivityCounters, Heartbeat};
 use microsandbox_protocol::init_observation::InitObservation;
@@ -3133,16 +3134,8 @@ async fn handle_message_with_charge(
             let Some(req) = decode_payload_or_core_error::<FsRequest>(&msg, out_buf)? else {
                 return Ok(());
             };
-            match fs::handle_fs_request(
-                msg.id,
-                msg.v,
-                req,
-                &mut state.fs,
-                out_buf,
-                &session_tx,
-                input_charge.take(),
-            )
-            .await
+            match fs::handle_fs_request(msg.id, msg.v, req, &mut state.fs, out_buf, &session_tx)
+                .await
             {
                 Ok(Some(FsStreamSession::Read(rs))) => {
                     state.read_sessions.insert(msg.id, rs);
@@ -3153,6 +3146,38 @@ async fn handle_message_with_charge(
                 Ok(None) => {}
                 Err(e) => {
                     eprintln!("fs request error for {}: {e}", msg.id);
+                }
+            }
+        }
+
+        MessageType::FsReadFile => {
+            let Some(req) = decode_payload_or_core_error::<FsReadFileRequest>(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            let rs = fs::handle_read_file(msg.id, req, &session_tx);
+            state.read_sessions.insert(msg.id, rs);
+        }
+
+        MessageType::FsWriteFile => {
+            let Some(req) = decode_payload_or_core_error::<FsWriteFileRequest>(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            match fs::handle_write_file(
+                msg.id,
+                req,
+                &state.fs,
+                out_buf,
+                &session_tx,
+                input_charge.take(),
+            ) {
+                Ok(Some(rs)) => {
+                    state.read_sessions.insert(msg.id, rs);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("fs write_file error for {}: {e}", msg.id);
                 }
             }
         }
@@ -7173,7 +7198,6 @@ mod tests {
                 &mut state.fs,
                 &mut encoded,
                 sender,
-                None,
             )
             .await
             .unwrap();
@@ -7444,8 +7468,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inline_write_retains_input_charge_and_blocks_external_mount_sync_on_freeze() {
-        use microsandbox_protocol::fs::{FS_INLINE_MAX_BYTES, FsOp, FsResponse};
+    async fn inline_write_retains_bulk_input_charge_and_blocks_external_mount_sync_on_freeze() {
+        use microsandbox_protocol::fs::{FS_INLINE_MAX_BYTES, FsResponse, FsWriteFileRequest};
 
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("queued.bin");
@@ -7466,26 +7490,29 @@ mod tests {
         let heartbeat = heartbeat::HeartbeatControl::default();
         let mut workload = crate::workload::tests::fake_latch();
 
-        // Saturate the outbound control budget so the WriteFile task stays queued.
+        // Saturate the outbound control budget so the FsWriteFile task stays queued.
         let saturated_budget = sender.reserve(32 * 1024 * 1024).await.unwrap();
         let ledger = state.input_window.clone();
         let initial_credit = ledger.credit().unwrap();
-        let charge_bytes = payload.len() + 64;
-        let charge = ledger.admit(InputLane::Control, charge_bytes).unwrap();
+        let initial_position = ledger.position();
         let req = Message::with_payload(
-            MessageType::FsRequest,
+            MessageType::FsWriteFile,
             1,
-            &FsRequest {
-                op: FsOp::WriteFile {
-                    path: file_str,
-                    data: payload.clone(),
-                    mode: None,
-                    user: None,
-                },
-                bulk: None,
+            &FsWriteFileRequest {
+                path: file_str,
+                data: payload.clone(),
             },
         )
         .unwrap();
+        assert!(req.t.uses_workload_data_credit());
+        let lane = if req.t.uses_workload_data_credit() {
+            InputLane::Bulk
+        } else {
+            InputLane::Control
+        };
+        assert!(matches!(lane, InputLane::Bulk));
+        let charge_bytes = payload.len() + 64;
+        let charge = ledger.admit(lane, charge_bytes).unwrap();
 
         let mut out = Vec::new();
         handle_message_with_charge(
@@ -7503,7 +7530,19 @@ mod tests {
         .unwrap();
         assert!(out.is_empty());
         assert!(state.fs.has_active_inline_writes());
-        // Credit is cumulative: while InputCharge is retained, no refund is granted yet.
+        // Bulk input credit is cumulative and held until completion; control lane is untouched.
+        assert_eq!(
+            ledger.position().control_bytes,
+            initial_position.control_bytes
+        );
+        assert_eq!(
+            ledger.position().bulk_bytes,
+            initial_position.bulk_bytes + charge_bytes as u64
+        );
+        assert_eq!(
+            ledger.credit().unwrap().bulk_bytes,
+            initial_credit.bulk_bytes
+        );
         assert_eq!(
             ledger.credit().unwrap().control_bytes,
             initial_credit.control_bytes
@@ -7538,7 +7577,7 @@ mod tests {
             .unwrap();
         assert!(!frozen.external_mounts_synced);
 
-        // Release the output budget so the queued inline write finishes and refunds credit.
+        // Release the output budget so the queued inline write finishes and refunds bulk credit.
         drop(saturated_budget);
         let envelope = test_timeout(output.recv()).await.unwrap();
         let SessionOutput::Raw(mut raw) = envelope.output else {
@@ -7550,8 +7589,12 @@ mod tests {
         assert_eq!(std::fs::read(&file_path).unwrap(), payload);
         assert!(!state.fs.has_active_inline_writes());
         assert_eq!(
+            ledger.credit().unwrap().bulk_bytes,
+            initial_credit.bulk_bytes + charge_bytes as u64
+        );
+        assert_eq!(
             ledger.credit().unwrap().control_bytes,
-            initial_credit.control_bytes + charge_bytes as u64
+            initial_credit.control_bytes
         );
     }
 }

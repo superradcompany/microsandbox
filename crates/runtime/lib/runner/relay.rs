@@ -31,12 +31,13 @@ use microsandbox_agent_client::local_shm::{
 #[cfg(unix)]
 use microsandbox_filesystem::{BindIdentityMap, BindIdentityMapHandle};
 use microsandbox_protocol::AGENT_RELAY_MAX_CLIENTS;
+#[cfg(test)]
+use microsandbox_protocol::bulk::BulkOffer;
 #[cfg(unix)]
 use microsandbox_protocol::bulk::BulkRecord;
 use microsandbox_protocol::bulk::{
     BULK_FLOW_MASK_GUEST_TO_HOST, BULK_HEADER_SIZE, BulkAccepted, BulkCancel, BulkCancelReason,
-    BulkCredit, BulkFinish, BulkFlow, BulkKind, BulkOffer, MAX_BULK_RECORD_PAYLOAD,
-    MAX_BULK_WINDOW,
+    BulkCredit, BulkFinish, BulkFlow, BulkKind, MAX_BULK_RECORD_PAYLOAD, MAX_BULK_WINDOW,
 };
 use microsandbox_protocol::codec::{self, MAX_FRAME_SIZE, MAX_WIRE_FRAME};
 #[cfg(test)]
@@ -51,11 +52,11 @@ use microsandbox_protocol::exec_bindings::{DeferredCommandBindings, ExecBindingA
 use microsandbox_protocol::exec_control::{
     EXEC_CONTROL_VERSION, ExecControlAdvertisement, ExecControlReady,
 };
-use microsandbox_protocol::fs::FsResponse;
+use microsandbox_protocol::fs::{FsRequest, FsResponse};
 use microsandbox_protocol::init_observation::ObservedReady;
 use microsandbox_protocol::message::{
     FLAG_BULK, FLAG_SESSION_START, FLAG_SHUTDOWN, FLAG_TERMINAL, FRAME_HEADER_SIZE, Message,
-    MessageType,
+    MessageType, PROTOCOL_VERSION,
 };
 use microsandbox_protocol::resources::{
     RESOURCE_OBSERVATION_RELAY_VERSION, ResourceRelayAdvertisement,
@@ -577,14 +578,6 @@ struct RestoreActivationRecord<'a> {
     state: &'a str,
 }
 
-/// Minimal payload probe that inspects only `bulk` so inline `FsOp::WriteFile`
-/// frames do not allocate a copy of their file payload in the host relay.
-#[derive(serde::Deserialize)]
-struct BulkFieldProbe {
-    #[serde(default)]
-    bulk: Option<BulkOffer>,
-}
-
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
@@ -924,18 +917,19 @@ impl GuestFrameMerger {
             return self.push_raw(lane_frame);
         }
 
-        // Route well-formed future names opaquely. A typed Message decoder
-        // rejects an unknown name and used to tear down the whole VM here.
-        // Bulk ordering still applies to terminal frames regardless of name.
-        let message =
-            Envelope::decode(&lane_frame.frame.data[LEN_PREFIX_SIZE + FRAME_HEADER_SIZE..])
-                .map_err(|error| {
-                    RuntimeError::Custom(format!("decode routing envelope: {error}"))
-                })?;
+        // Route well-formed future names and non-bulk payloads opaquely without copying
+        // `p`. Only bulk control frames decode the envelope body; bulk ordering still
+        // applies to terminal frames regardless of name.
+        let body = &lane_frame.frame.data[LEN_PREFIX_SIZE + FRAME_HEADER_SIZE..];
+        let inspected = envelope::inspect(body)
+            .map_err(|error| RuntimeError::Custom(format!("decode routing envelope: {error:?}")))?;
         let id = lane_frame.frame.id;
         let key = (incarnation, id);
-        match MessageType::from_wire_str(&message.t) {
+        match inspected.message_type {
             Some(MessageType::BulkAccepted) => {
+                let message = Envelope::decode(body).map_err(|error| {
+                    RuntimeError::Custom(format!("decode routing envelope: {error}"))
+                })?;
                 let accepted: BulkAccepted = message.payload().map_err(|error| {
                     RuntimeError::Custom(format!("decode bulk acceptance: {error}"))
                 })?;
@@ -968,6 +962,9 @@ impl GuestFrameMerger {
                 Ok(ready)
             }
             Some(MessageType::BulkFinish) => {
+                let message = Envelope::decode(body).map_err(|error| {
+                    RuntimeError::Custom(format!("decode routing envelope: {error}"))
+                })?;
                 let finish: BulkFinish = message.payload().map_err(|error| {
                     RuntimeError::Custom(format!("decode bulk finish: {error}"))
                 })?;
@@ -1017,6 +1014,9 @@ impl GuestFrameMerger {
                 Ok(ready)
             }
             Some(MessageType::BulkCancel) => {
+                Envelope::decode(body).map_err(|error| {
+                    RuntimeError::Custom(format!("decode routing envelope: {error}"))
+                })?;
                 let Some(flow) = self.flows.get_mut(&key) else {
                     return if self.is_retired(incarnation, id) {
                         Ok(Vec::new())
@@ -3027,9 +3027,18 @@ async fn write_client_batch<W: AsyncWrite + Unpin>(
 /// primary session. Best-effort: any decode error is logged and
 /// dropped — capture failures must never disrupt the routing path.
 fn tap_frame_into_log(frame: &RawFrame, writer: &LogWriter, session_registry: &SessionRegistry) {
-    // Decode the message envelope to learn the type. The full CBOR
-    // decode is small (the envelope is a 3-field map; the heavy
-    // payload is left as opaque bytes in `Message::p`).
+    // Check the exec session registry before decoding the frame envelope.
+    // Non-exec frames (such as 256 KiB inline `FsResponse` payloads) are never
+    // registered here and return immediately without copying `Message::p`.
+    let Some(info) = session_registry
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&frame.id).copied())
+    else {
+        return;
+    };
+
+    // Decode the message envelope to learn the type.
     let msg = match decode_frame(frame.data.as_ref()) {
         Ok(m) => m,
         Err(err) => {
@@ -3038,19 +3047,9 @@ fn tap_frame_into_log(frame: &RawFrame, writer: &LogWriter, session_registry: &S
         }
     };
 
-    // Look up the session info recorded by `client_reader_task` when
-    // the ExecRequest arrived. Returns `None` for frames whose
-    // session predates the relay's lifetime or whose ExecRequest
-    // we missed (defensive — shouldn't happen in normal operation).
-    let session_info = session_registry
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&msg.id).copied());
-
     match msg.t {
         // ExecRequest flows host→guest, observed in `client_reader_task`.
         MessageType::ExecStdout => {
-            let Some(info) = session_info else { return };
             // pty mode merges stdout+stderr into a single stream
             // shipped over ExecStdout frames; tag as `Output`
             // accordingly.
@@ -3066,7 +3065,6 @@ fn tap_frame_into_log(frame: &RawFrame, writer: &LogWriter, session_registry: &S
         }
         MessageType::ExecStderr => {
             // ExecStderr frames are pipe-mode-only by construction.
-            let Some(info) = session_info else { return };
             match msg.payload::<ExecStderr>() {
                 Ok(p) => writer.write_chunk(LogSource::Stderr, info.session_id, &p.data),
                 Err(err) => tracing::debug!(error = %err, "exec_log: stderr payload decode failed"),
@@ -3082,7 +3080,7 @@ fn tap_frame_into_log(frame: &RawFrame, writer: &LogWriter, session_registry: &S
     if (frame.flags & FLAG_TERMINAL) != 0
         && let Ok(mut registry) = session_registry.lock()
     {
-        registry.remove(&msg.id);
+        registry.remove(&frame.id);
     }
 }
 
@@ -4604,12 +4602,36 @@ async fn read_raw_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> RuntimeResul
     })
 }
 
+/// Returns whether the relay needs to decode a client frame's CBOR payload.
+///
+/// Message types that only need envelope header classification (such as
+/// `FsReadFile`, `FsWriteFile`, `FsData`, `TcpData`, and `TcpEof`) skip
+/// `decode_frame` so large inline payloads are never copied on the relay hot path.
+fn needs_client_payload_decode(message_type: Option<MessageType>) -> bool {
+    matches!(
+        message_type,
+        Some(
+            MessageType::ExecRequest
+                | MessageType::ExecStdin
+                | MessageType::ExecSignal
+                | MessageType::ExecOutputAck
+                | MessageType::ExecStdinAck
+                | MessageType::ExecResize
+                | MessageType::FsRequest
+                | MessageType::TcpConnect
+                | MessageType::BulkFinish
+                | MessageType::BulkCredit
+                | MessageType::Shutdown
+        )
+    )
+}
+
 fn opened_bulk_kind(message: &Message) -> Option<BulkKind> {
     match message.t {
         MessageType::FsRequest => message
-            .payload::<BulkFieldProbe>()
+            .payload::<FsRequest>()
             .ok()
-            .and_then(|probe| probe.bulk.map(|_| BulkKind::Filesystem)),
+            .and_then(|request| request.bulk.map(|_| BulkKind::Filesystem)),
         MessageType::TcpConnect => message
             .payload::<TcpConnect>()
             .ok()
@@ -4923,29 +4945,44 @@ async fn client_reader_task(
 
         // Raw bulk records and local arena messages have their own codecs.
         // All guest-bound CBOR envelopes must stay outside the host namespace.
-        if frame.flags != FLAG_BULK
+        let inspected = if frame.flags != FLAG_BULK
             && (!is_shutdown || frame.data.len() > LEN_PREFIX_SIZE + FRAME_HEADER_SIZE)
-            && envelope::inspect(&frame.data[LEN_PREFIX_SIZE + FRAME_HEADER_SIZE..]).is_err()
         {
-            tracing::warn!("agent relay: rejecting invalid or host-control envelope slot={slot}");
-            break;
-        }
+            match envelope::inspect(&frame.data[LEN_PREFIX_SIZE + FRAME_HEADER_SIZE..]) {
+                Ok(inspected) => Some(inspected),
+                Err(_) => {
+                    tracing::warn!(
+                        "agent relay: rejecting invalid or host-control envelope slot={slot}"
+                    );
+                    break;
+                }
+            }
+        } else {
+            None
+        };
 
-        let decoded_message = (frame.flags != FLAG_BULK)
-            .then(|| decode_frame(frame.data.as_ref()).ok())
-            .flatten();
-        let message_type = decoded_message.as_ref().map(|message| message.t);
+        let inspected_type = inspected.and_then(|envelope| envelope.message_type);
+        let decoded_message = if needs_client_payload_decode(inspected_type) {
+            decode_frame(frame.data.as_ref()).ok()
+        } else {
+            None
+        };
+        let message_type = if needs_client_payload_decode(inspected_type) {
+            decoded_message.as_ref().map(|message| message.t)
+        } else {
+            inspected_type
+        };
         // A guest with a newer decoder might interpret an unfamiliar session opener.
         // A guarded relay must understand the opener before passing it to that guest.
-        if is_session_start && agent_tx.command_bindings.is_some() && decoded_message.is_none() {
+        if is_session_start && agent_tx.command_bindings.is_some() && message_type.is_none() {
             break;
         }
         // A suspended guest cannot reject new work itself. Existing stream data keeps the
         // bounded transport path; this does not touch guest slot ownership or bulk state.
         if is_session_start && resident_paused.load(Ordering::Acquire) {
-            let Some(request) = decoded_message.as_ref() else {
+            if message_type.is_none() {
                 break;
-            };
+            }
             let error = CoreError {
                 kind: microsandbox_protocol::core::CoreErrorKind::InvalidSession,
                 message: "sandbox is paused; resume it before starting guest work".into(),
@@ -4957,7 +4994,11 @@ async fn client_reader_task(
             else {
                 break;
             };
-            response.v = request.v;
+            response.v = decoded_message
+                .as_ref()
+                .map(|request| request.v)
+                .or_else(|| inspected.and_then(|envelope| envelope.version))
+                .unwrap_or(PROTOCOL_VERSION);
             if message_type == Some(MessageType::ExecRequest) {
                 let map = clients.lock().await;
                 if let Some(connection) = map
@@ -5242,8 +5283,8 @@ async fn client_reader_task(
         let mut is_exec_session_start = false;
         if is_session_start && message_type == Some(MessageType::ExecRequest) {
             is_exec_session_start = true;
-            let pty = decode_frame(frame.data.as_ref())
-                .ok()
+            let pty = decoded_message
+                .as_ref()
                 .and_then(|msg| msg.payload::<ExecRequest>().ok())
                 .map(|request| request.tty)
                 .unwrap_or(false);
@@ -12102,7 +12143,9 @@ mod tests {
 
     #[test]
     fn opened_bulk_kind_classifies_inline_and_streaming_fs_requests() {
-        use microsandbox_protocol::fs::{FS_INLINE_MAX_BYTES, FsOp, FsRequest};
+        use microsandbox_protocol::fs::{
+            FS_INLINE_MAX_BYTES, FsOp, FsReadFileRequest, FsRequest, FsWriteFileRequest,
+        };
 
         let offer = BulkOffer {
             format: BULK_FORMAT_RAW_V1,
@@ -12110,31 +12153,27 @@ mod tests {
             guest_to_host_credit_limit: DEFAULT_BULK_WINDOW,
         };
 
+        assert!(!needs_client_payload_decode(Some(MessageType::FsReadFile)));
+        assert!(!needs_client_payload_decode(Some(MessageType::FsWriteFile)));
+        assert!(needs_client_payload_decode(Some(MessageType::FsRequest)));
+
         let inline_write = Message::with_payload(
-            MessageType::FsRequest,
+            MessageType::FsWriteFile,
             1,
-            &FsRequest {
-                op: FsOp::WriteFile {
-                    path: "/tmp/inline.bin".into(),
-                    data: vec![0xAB; FS_INLINE_MAX_BYTES],
-                    mode: None,
-                    user: None,
-                },
-                bulk: None,
+            &FsWriteFileRequest {
+                path: "/tmp/inline.bin".into(),
+                data: vec![0xAB; FS_INLINE_MAX_BYTES],
             },
         )
         .unwrap();
         assert_eq!(opened_bulk_kind(&inline_write), None);
 
         let inline_read = Message::with_payload(
-            MessageType::FsRequest,
+            MessageType::FsReadFile,
             2,
-            &FsRequest {
-                op: FsOp::ReadFile {
-                    path: "/tmp/inline.bin".into(),
-                    max_bytes: FS_INLINE_MAX_BYTES as u64,
-                },
-                bulk: None,
+            &FsReadFileRequest {
+                path: "/tmp/inline.bin".into(),
+                max_bytes: FS_INLINE_MAX_BYTES as u64,
             },
         )
         .unwrap();
