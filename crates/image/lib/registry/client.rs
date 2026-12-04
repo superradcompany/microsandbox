@@ -30,8 +30,8 @@ use tokio::{
 
 use crate::{
     cache::{
-        self, CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, GlobalCache,
-        VmdkWriteMode, lock::CacheLockGuard,
+        self, CacheAuthProvenance, CachedImageEntry, CachedImageMetadata, CachedLayerMetadata,
+        GlobalCache, VmdkWriteMode, lock::CacheLockGuard,
     },
     config::ImageConfig,
     digest::Digest,
@@ -686,7 +686,9 @@ impl Registry {
                     &entry.metadata,
                     options.materialization,
                     &self.platform,
-                ) {
+                )
+                .await
+                {
                     Ok(complete) => Some(complete),
                     Err(error) => {
                         tracing::warn!(
@@ -1849,7 +1851,7 @@ fn resolve_cached_pull_result(
         reference,
         options,
         &Platform::host_linux(),
-        |provenance| provenance.allows_unauthenticated_cache_hit(),
+        false,
     )
 }
 
@@ -1865,7 +1867,7 @@ fn resolve_cached_local_archive(
         reference,
         options,
         &Platform::host_linux(),
-        |provenance| provenance == CacheAuthProvenance::LocalArchive,
+        true,
     )?
     .map(|cached| (cached.result, cached.metadata)))
 }
@@ -1875,19 +1877,17 @@ fn resolve_cached_pull_result_for_platform(
     reference: &oci_client::Reference,
     options: &PullOptions,
     platform: &Platform,
-    accept: impl Fn(CacheAuthProvenance) -> bool,
+    credentialed: bool,
 ) -> ImageResult<Option<CachedPullInfo>> {
     if options.force || options.pull_policy == PullPolicy::Always {
         return Ok(None);
     }
 
-    let Some(metadata) = cache.read_image_entry(reference)? else {
+    let Some(entry) = admit_cached_pull_entry(cache.read_image_entry(reference), credentialed)?
+    else {
         return Ok(None);
     };
-    if !accept(metadata.pull_auth) {
-        return Ok(None);
-    }
-    let metadata = metadata.metadata;
+    let metadata = entry.metadata;
 
     let _leases = match cache.metadata_paths(&metadata) {
         Ok(paths) => cache.lease_paths(paths)?,
@@ -1976,19 +1976,10 @@ async fn resolve_cached_pull_result_async(
         return Ok(None);
     }
 
-    let Some(entry) = cache.read_image_entry_async(reference).await? else {
+    let cached = cache.read_image_entry_async(reference).await;
+    let Some(entry) = admit_cached_pull_entry(cached, is_authenticated(auth))? else {
         return Ok(None);
     };
-    if is_authenticated(auth) {
-        // `local_archive` provenance does not depend on how the caller
-        // authenticates, so credentialed callers may still reuse it. Every
-        // other authenticated-origin entry requires a registry revalidation.
-        if entry.pull_auth != CacheAuthProvenance::LocalArchive {
-            return Ok(None);
-        }
-    } else if !entry.pull_auth.allows_unauthenticated_cache_hit() {
-        return Ok(None);
-    }
 
     resolve_cached_metadata_pull_result_async(
         cache,
@@ -1997,6 +1988,29 @@ async fn resolve_cached_pull_result_async(
         platform,
     )
     .await
+}
+
+fn admit_cached_pull_entry(
+    cached: ImageResult<Option<CachedImageEntry>>,
+    credentialed: bool,
+) -> ImageResult<Option<CachedImageEntry>> {
+    let entry = match cached {
+        Err(error @ ImageError::Cache { .. }) if credentialed => {
+            // Credentialed pulls used to skip this read. Let the registry
+            // authenticate and repair the entry when its provenance cannot be read.
+            tracing::warn!(%error, "cannot read cached image metadata; continuing pull");
+            return Ok(None);
+        }
+        result => result?,
+    };
+
+    Ok(entry.filter(|entry| {
+        if credentialed {
+            entry.pull_auth == CacheAuthProvenance::LocalArchive
+        } else {
+            entry.pull_auth.allows_unauthenticated_cache_hit()
+        }
+    }))
 }
 
 async fn resolve_cached_pull_result_by_manifest_digest_async(
@@ -2317,6 +2331,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mark_local_archive_refuses_a_truncated_layered_descriptor() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference = "example.com/local/truncated:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_async(&reference, &metadata)
+            .await
+            .unwrap();
+        let descriptor = cache.vmdk_path(&parse_digest(&metadata.manifest_digest));
+        std::fs::write(descriptor, []).unwrap();
+
+        let error = mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, ImageError::LocalArchiveIncomplete { .. }));
+        let entry = cache.read_image_entry(&reference).unwrap().unwrap();
+        assert_eq!(entry.pull_auth, CacheAuthProvenance::Unknown);
+    }
+
+    #[tokio::test]
     async fn mark_local_archive_refuses_authenticated_entry() {
         let temp = tempdir().unwrap();
         let cache = GlobalCache::new(temp.path()).unwrap();
@@ -2433,6 +2469,7 @@ mod tests {
                 RootfsMaterialization::Flat,
                 &Platform::host_linux()
             )
+            .await
             .unwrap()
         );
     }
@@ -3226,7 +3263,12 @@ mod tests {
             let manifest_digest = parse_digest(&metadata.manifest_digest);
             erofs::write_erofs(&FileTree::new(), &cache.fsmeta_erofs_path(&manifest_digest))
                 .unwrap();
-            std::fs::write(cache.vmdk_path(&manifest_digest), b"# VMDK fixture").unwrap();
+            let diff_ids = metadata
+                .layers
+                .iter()
+                .map(|layer| parse_digest(&layer.diff_id))
+                .collect::<Vec<_>>();
+            cache.rewrite_vmdk(&manifest_digest, &diff_ids).unwrap();
         }
 
         metadata
@@ -3957,6 +3999,36 @@ mod tests {
         let requests_before = server.manifest_requests();
         let _ = registry.pull(&reference, &options).await.unwrap();
         assert!(server.manifest_requests() > requests_before);
+    }
+
+    #[tokio::test]
+    async fn authenticated_pull_recovers_unreadable_image_metadata() {
+        let server = MockOciRegistry::start(Some("Basic dGVuYW50LWE6c2VjcmV0LWE="));
+        let reference = server.reference("library/damaged-cache:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .auth(crate::RegistryAuth::Basic {
+                username: "tenant-a".into(),
+                password: "secret-a".into(),
+            })
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+        let options = PullOptions::default();
+        let original = registry.pull(&reference, &options).await.unwrap();
+        std::fs::write(cache.image_metadata_path(&reference), [0xff]).unwrap();
+        let requests_before = server.manifest_requests();
+
+        let fast_path =
+            super::Registry::pull_cached_local_archive_async(&cache, &reference, &options).await;
+        let pulled = registry.pull(&reference, &options).await;
+
+        assert!(matches!(fast_path, Ok(None)), "{fast_path:?}");
+        assert_eq!(pulled.unwrap().manifest_digest, original.manifest_digest);
+        assert!(server.manifest_requests() > requests_before);
+        let entry = cache.read_image_entry(&reference).unwrap().unwrap();
+        assert_eq!(entry.pull_auth, CacheAuthProvenance::Authenticated);
     }
 
     #[tokio::test]

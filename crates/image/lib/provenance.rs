@@ -17,7 +17,8 @@ use crate::{
 ///
 /// The operation is refused when the cache entry is missing, its recorded
 /// provenance was authenticated (which cannot be re-attributed locally), or its
-/// backing artifacts are incomplete for `materialization`. This completeness
+/// backing artifacts are incomplete for `materialization`. If the cache entry
+/// changes during validation, the mark is refused. The completeness
 /// check applies even when the entry is already `local_archive`, so an entry
 /// loaded for one materialization cannot report success for another it cannot
 /// actually serve. Re-marking a complete entry that is already `local_archive`
@@ -27,20 +28,13 @@ pub async fn mark_local_archive(
     reference: &Reference,
     materialization: RootfsMaterialization,
 ) -> ImageResult<()> {
-    // Serialize with `Registry::pull_scoped_inner`, which holds this same
-    // per-reference lock across its revalidation-and-publish. Without it, a
-    // concurrent credentialed pull could publish `Authenticated` between our
-    // read and write, and we would then overwrite it with `LocalArchive`,
-    // bypassing the refusal below. Mirror pull's lock order: shared reference
-    // lease first, then the exclusive image lock.
-    let _reference_lease = cache
+    // Retain the reference and its artifacts through validation and publication.
+    // Use the same lock order as a registry pull: reference lease, then image lock.
+    let cache = cache.operation_or_new();
+    cache
         .lease_paths_async(vec![cache.image_metadata_path(reference)])
         .await?;
-    let image_lock_path = cache.image_lock_path(reference);
-    let image_lock_guard = CacheLockGuard::acquire_async(&image_lock_path).await?;
-    // Lock files are intentionally never deleted — stable inodes prevent TOCTOU
-    // races where two processes flock different inodes at the same path.
-    let _image_lock_guard = image_lock_guard;
+    let _image_lock = CacheLockGuard::acquire_async(&cache.image_lock_path(reference)).await?;
 
     let Some(entry) = cache.read_image_entry_async(reference).await? else {
         return Err(ImageError::NotCached {
@@ -61,30 +55,19 @@ pub async fn mark_local_archive(
     }
 
     let platform = Platform::host_linux();
-    if !cached_entry_is_complete(cache, &entry.metadata, materialization, &platform)? {
+    if !cached_entry_is_complete(&cache, &entry.metadata, materialization, &platform).await? {
         return Err(ImageError::LocalArchiveIncomplete {
             reference: reference.to_string(),
         });
     }
 
-    // Already local and now confirmed complete for this materialization.
-    if entry.pull_auth == CacheAuthProvenance::LocalArchive {
-        return Ok(());
-    }
-
-    cache
-        .write_image_metadata_with_provenance_async(
-            reference,
-            &entry.metadata,
-            CacheAuthProvenance::LocalArchive,
-        )
-        .await
+    cache.mark_image_entry_local_async(reference, entry).await
 }
 
 /// Whether every backing artifact required by `materialization` is present for
 /// the cached entry. Missing artifacts report `Ok(false)`; only parse and I/O
 /// failures propagate.
-pub(crate) fn cached_entry_is_complete(
+pub(crate) async fn cached_entry_is_complete(
     cache: &GlobalCache,
     metadata: &CachedImageMetadata,
     materialization: RootfsMaterialization,
@@ -96,17 +79,24 @@ pub(crate) fn cached_entry_is_complete(
         .map(|layer| layer.diff_id.parse::<Digest>())
         .collect::<ImageResult<Vec<Digest>>>()?;
 
-    let layers_ok = cache.all_layers_materialized(&diff_ids);
-
     let manifest_digest = metadata.manifest_digest.parse::<Digest>()?;
 
-    let layered_ok = !materialization.includes_layered()
-        || (cache.is_fsmeta_materialized(&manifest_digest)
-            && cache.is_vmdk_materialized(&manifest_digest));
+    let cache = cache.clone();
+    let platform = platform.clone();
+    tokio::task::spawn_blocking(move || {
+        let layers_ok = if materialization.includes_layered() {
+            cache.is_vmdk_complete_for_layers(&manifest_digest, &diff_ids)
+        } else {
+            cache.all_layers_materialized(&diff_ids)
+        };
+        if !layers_ok {
+            return Ok(false);
+        }
 
-    let flat_ok = !materialization.includes_flat()
-        || crate::flat::read_current_flat_ref(cache, &manifest_digest, &diff_ids, platform)?
-            .is_some();
-
-    Ok(layers_ok && layered_ok && flat_ok)
+        Ok(!materialization.includes_flat()
+            || crate::flat::read_current_flat_ref(&cache, &manifest_digest, &diff_ids, &platform)?
+                .is_some())
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }

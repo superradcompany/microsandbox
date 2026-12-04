@@ -79,7 +79,7 @@ pub enum ImageError {
     },
 
     /// A cached image cannot be marked as a local archive because its backing
-    /// artifacts are missing for the requested materialization.
+    /// artifacts are missing or invalid for the requested materialization.
     #[error(
         "cached image {reference} is incomplete; re-load it from its archive before marking it local"
     )]

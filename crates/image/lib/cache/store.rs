@@ -1,7 +1,7 @@
 //! Global on-disk image and layer cache.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -812,17 +812,7 @@ impl GlobalCache {
             None => StorageLease::shared_keyed(&key)?,
         };
         let _gate = StorageLease::shared_keyed(&key.with_extension("publication"))?;
-        let data = match std::fs::read_to_string(path) {
-            Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => {
-                return Err(ImageError::Cache {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        };
-        let metadata = parse_cached_image_metadata(path, &data)?;
+        let metadata = read_cached_image_entry(path, path)?;
         if let Some(metadata) = &metadata {
             let Ok(paths) = self.metadata_paths(&metadata.metadata) else {
                 return Ok(None);
@@ -881,19 +871,10 @@ impl GlobalCache {
         let _gate = StorageLease::shared_async_keyed(key.with_extension("publication")).await?;
 
         let read_path = key.clone();
-        let metadata = tokio::task::spawn_blocking(move || {
-            let data = match std::fs::read_to_string(&read_path) {
-                Ok(data) => data,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(source) => {
-                    return Err(ImageError::Cache { path, source });
-                }
-            };
-
-            parse_cached_image_metadata(&path, &data)
-        })
-        .await
-        .map_err(std::io::Error::other)??;
+        let metadata =
+            tokio::task::spawn_blocking(move || read_cached_image_entry(&read_path, &path))
+                .await
+                .map_err(io::Error::other)??;
 
         if let Some(metadata) = &metadata {
             if manifest_digest
@@ -964,6 +945,51 @@ impl GlobalCache {
         })
         .await
         .map_err(std::io::Error::other)?
+    }
+
+    /// Mark the validated image entry under the gate shared by all metadata publishers.
+    pub(crate) async fn mark_image_entry_local_async(
+        &self,
+        reference: &Reference,
+        validated: CachedImageEntry,
+    ) -> ImageResult<()> {
+        let path = self.image_metadata_path(reference);
+        let reference = reference.to_string();
+        let cache = self.clone();
+        let gate = StorageLease::exclusive_async(path.with_extension("publication")).await?;
+
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            // The caller pins the validated backing artifacts. Recheck their ordered
+            // identities and provenance here because an archive load can retag this
+            // reference without taking the registry pull lock.
+            let current = read_cached_image_entry(&path, &path)?.filter(|entry| {
+                entry.pull_auth != CacheAuthProvenance::Authenticated
+                    && entry.pull_auth == validated.pull_auth
+                    && entry.metadata.manifest_digest == validated.metadata.manifest_digest
+                    && entry
+                        .metadata
+                        .layers
+                        .iter()
+                        .map(|layer| &layer.diff_id)
+                        .eq(validated.metadata.layers.iter().map(|layer| &layer.diff_id))
+            });
+            let Some(current) = current else {
+                return Err(ImageError::Cache {
+                    path,
+                    source: io::Error::other(format!(
+                        "cached image {reference} changed while marking it local; verify the image and retry"
+                    )),
+                });
+            };
+            if current.pull_auth == CacheAuthProvenance::LocalArchive {
+                return Ok(());
+            }
+
+            cache.write_image_metadata_file(&path, current.metadata, CacheAuthProvenance::LocalArchive)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     /// Install archived metadata without replacing an equivalent local entry. Recheck under
@@ -1195,8 +1221,18 @@ fn sync_directory(_path: &Path) -> ImageResult<()> {
     Ok(())
 }
 
-fn parse_cached_image_metadata(path: &Path, data: &str) -> ImageResult<Option<CachedImageEntry>> {
-    match serde_json::from_str::<CachedImageEntry>(data) {
+fn read_cached_image_entry(read_path: &Path, path: &Path) -> ImageResult<Option<CachedImageEntry>> {
+    let data = match std::fs::read_to_string(read_path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ImageError::Cache {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    match serde_json::from_str::<CachedImageEntry>(&data) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(e) => {
             tracing::warn!(
@@ -1329,6 +1365,51 @@ mod tests {
                 .contains("cache target already exists with different content")
         );
         assert_eq!(std::fs::read(path).unwrap(), retagged_bytes);
+    }
+
+    #[tokio::test]
+    async fn marking_local_preserves_a_replacement_published_after_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = GlobalCache::new(directory.path()).unwrap().operation();
+        let reference = "example.com/test:latest".parse().unwrap();
+        let original = CachedImageMetadata {
+            manifest_digest: digest('a').to_string(),
+            config_digest: digest('a').to_string(),
+            raw_manifest_json: "{}".into(),
+            raw_config_json: "{}".into(),
+            config: ImageConfig::default(),
+            layers: Vec::new(),
+        };
+        cache
+            .write_image_metadata_async(&reference, &original)
+            .await
+            .unwrap();
+        let validated = cache
+            .read_image_entry_async(&reference)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let replacement = CachedImageMetadata {
+            manifest_digest: digest('b').to_string(),
+            ..original
+        };
+        cache
+            .write_image_metadata_async(&reference, &replacement)
+            .await
+            .unwrap();
+        let error = cache
+            .mark_image_entry_local_async(&reference, validated)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("changed while marking it local"));
+        let current = cache.read_image_entry(&reference).unwrap().unwrap();
+        assert_eq!(
+            current.metadata.manifest_digest,
+            replacement.manifest_digest
+        );
+        assert_eq!(current.pull_auth, CacheAuthProvenance::Unknown);
     }
 
     #[test]
