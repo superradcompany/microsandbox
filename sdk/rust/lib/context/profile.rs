@@ -74,23 +74,41 @@ impl Profile {
     /// Resolve this profile's connection settings before backend construction.
     #[cfg(feature = "cloud")]
     pub(crate) fn cloud_builder(&self, name: &str) -> MicrosandboxResult<RemoteContextBuilder> {
+        let key_ref = self.remote_api_key_ref(name)?;
+        let api_key = resolve_api_key_ref(name, key_ref)?;
+        // A named profile's credentials belong to its own endpoint.
+        Ok(RemoteContext::builder()
+            .api_key(api_key)
+            .url(self.url.as_deref().unwrap_or(super::DEFAULT_CLOUD_API_URL)))
+    }
+
+    /// Resolve this profile's connection settings asynchronously, offloading keyring reads.
+    #[cfg(feature = "cloud")]
+    pub(crate) async fn cloud_builder_async(
+        &self,
+        name: &str,
+    ) -> MicrosandboxResult<RemoteContextBuilder> {
+        let key_ref = self.remote_api_key_ref(name)?;
+        let api_key = resolve_api_key_ref_async(name, key_ref).await?;
+        // A named profile's credentials belong to its own endpoint.
+        Ok(RemoteContext::builder()
+            .api_key(api_key)
+            .url(self.url.as_deref().unwrap_or(super::DEFAULT_CLOUD_API_URL)))
+    }
+
+    #[cfg(feature = "cloud")]
+    fn remote_api_key_ref(&self, name: &str) -> MicrosandboxResult<&str> {
         if self.kind != ProfileKind::Remote {
             return Err(MicrosandboxError::InvalidConfig(format!(
                 "profile {name:?} is not a remote profile"
             )));
         }
 
-        let key_ref = self.api_key_ref.as_ref().ok_or_else(|| {
+        self.api_key_ref.as_deref().ok_or_else(|| {
             MicrosandboxError::InvalidConfig(format!(
                 "profile {name:?} kind=remote requires an 'api_key_ref' field"
             ))
-        })?;
-
-        let api_key = resolve_api_key_ref(name, key_ref)?;
-        // A named profile's credentials belong to its own endpoint.
-        Ok(RemoteContext::builder()
-            .api_key(api_key)
-            .url(self.url.as_deref().unwrap_or(super::DEFAULT_CLOUD_API_URL)))
+        })
     }
 }
 
@@ -129,10 +147,25 @@ pub fn configured_context() -> Arc<dyn Context> {
     })
 }
 
+/// Capture the configured destination asynchronously for async SDK entry points,
+/// offloading OS keyring profile reads so async workers do not stall.
+pub(crate) async fn configured_context_async() -> Arc<dyn Context> {
+    resolve_default_backend_async()
+        .await
+        .unwrap_or_else(|error| {
+            Arc::new(super::misconfigured::ConfigurationErrorBackend::new(error))
+        })
+}
+
 /// Resolve the configured SDK or CLI destination, falling back to local when unset.
 #[doc(hidden)]
 pub fn resolve_default_backend() -> MicrosandboxResult<Arc<dyn Context>> {
     resolve_default_backend_from(&crate::config::config_path(), None)
+}
+
+/// Resolve the configured SDK or CLI destination asynchronously, offloading keyring reads.
+pub(crate) async fn resolve_default_backend_async() -> MicrosandboxResult<Arc<dyn Context>> {
+    resolve_default_backend_from_async(&crate::config::config_path(), None).await
 }
 
 /// Identify which native library to load in a split-provider SDK. The selected
@@ -148,6 +181,17 @@ pub fn configured_provider_kind() -> MicrosandboxResult<ContextKind> {
 pub fn resolve_cli_context(kind: Option<ContextKind>) -> MicrosandboxResult<Arc<dyn Context>> {
     match kind {
         None => resolve_default_backend(),
+        Some(kind) => resolve_explicit_context(kind, crate::config::layers::BackendConfig::load()?),
+    }
+}
+
+/// Resolve an explicit CLI destination asynchronously, offloading keyring profile reads.
+#[doc(hidden)]
+pub async fn resolve_cli_context_async(
+    kind: Option<ContextKind>,
+) -> MicrosandboxResult<Arc<dyn Context>> {
+    match kind {
+        None => resolve_default_backend_async().await,
         Some(kind) => resolve_explicit_context(kind, crate::config::layers::BackendConfig::load()?),
     }
 }
@@ -218,6 +262,50 @@ fn resolve_default_backend_from(
     }
 }
 
+async fn resolve_default_backend_from_async(
+    user_path: &Path,
+    managed_path: Option<&Path>,
+) -> MicrosandboxResult<Arc<dyn Context>> {
+    let (selection, source, config) = BackendSelection::resolve(user_path, managed_path)?;
+    #[cfg(not(feature = "local"))]
+    let _ = (&source, &config);
+    match selection {
+        #[cfg(not(feature = "local"))]
+        BackendSelection::Local { .. } => Err(crate::config::backend::feature_disabled("local")),
+        #[cfg(feature = "local")]
+        BackendSelection::Local { profile } => Ok(Arc::new(LocalContext::from_backend_config(
+            config.prepare_for_local_backend(Default::default())?,
+            source,
+            profile,
+        ))),
+
+        #[cfg(feature = "cloud")]
+        BackendSelection::Cloud { profile: None } => Ok(Arc::new(
+            RemoteContextBuilder::from_env()?
+                .config_sources(config)
+                .build()?
+                .with_selection_metadata(source, None),
+        )),
+
+        #[cfg(not(feature = "cloud"))]
+        BackendSelection::Cloud { .. } => Err(crate::config::backend::feature_disabled("cloud")),
+        #[cfg(feature = "cloud")]
+        BackendSelection::Cloud {
+            profile: Some(name),
+        } => {
+            let profile = config.resolved_config().profiles[&name].clone();
+            Ok(Arc::new(
+                profile
+                    .cloud_builder_async(&name)
+                    .await?
+                    .config_sources(config)
+                    .build()?
+                    .with_selection_metadata(source, Some(name)),
+            ))
+        }
+    }
+}
+
 #[cfg(feature = "cloud")]
 pub(crate) fn cloud_backend_from_profile(name: &str) -> MicrosandboxResult<RemoteContext> {
     let config = BackendConfig::load()?;
@@ -274,44 +362,76 @@ fn resolve_api_key_ref(profile: &str, key_ref: &str) -> MicrosandboxResult<Strin
         return Ok(api_key.to_string());
     }
     if let Some(rest) = key_ref.strip_prefix("keyring:") {
-        // Format: keyring:<service>:<name>
-        let mut parts = rest.splitn(2, ':');
-        let service = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
-            MicrosandboxError::InvalidConfig(format!(
-                "profile {profile:?}: api_key_ref 'keyring:' requires <service>:<name>"
-            ))
-        })?;
-        let entry = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
-            MicrosandboxError::InvalidConfig(format!(
-                "profile {profile:?}: api_key_ref 'keyring:<service>:<name>' requires <name>"
-            ))
-        })?;
-        let value = KeyringStore::new(service)
-            .get(entry)
-            .map_err(|error| {
-                MicrosandboxError::InvalidConfig(format!("profile {profile:?}: {error}"))
-            })?
-            .ok_or_else(|| {
-                MicrosandboxError::InvalidConfig(format!(
-                    "profile {profile:?}: keyring entry {entry:?} in service {service:?} was not found"
-                ))
-            })?;
-        let api_key = std::str::from_utf8(&value).map_err(|_| {
-            MicrosandboxError::InvalidConfig(format!(
-                "profile {profile:?}: keyring entry {entry:?} does not contain valid UTF-8"
-            ))
-        })?;
-        let api_key = api_key.trim();
-        if api_key.is_empty() {
-            return Err(MicrosandboxError::InvalidConfig(format!(
-                "profile {profile:?}: keyring entry {entry:?} must not be empty"
-            )));
-        }
-        return Ok(api_key.to_owned());
+        let (service, entry) = parse_keyring_api_key_ref(profile, rest)?;
+        return read_keyring_api_key(profile, service, entry);
     }
     Err(MicrosandboxError::InvalidConfig(format!(
         "profile {profile:?}: api_key_ref must start with 'env:', 'inline:', or 'keyring:' — got {key_ref:?}"
     )))
+}
+
+#[cfg(feature = "cloud")]
+async fn resolve_api_key_ref_async(profile: &str, key_ref: &str) -> MicrosandboxResult<String> {
+    if let Some(rest) = key_ref.strip_prefix("keyring:") {
+        let (service, entry) = parse_keyring_api_key_ref(profile, rest)?;
+        let profile = profile.to_owned();
+        let service = service.to_owned();
+        let entry = entry.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            read_keyring_api_key(&profile, &service, &entry)
+        })
+        .await
+        .map_err(|error| {
+            MicrosandboxError::InvalidConfig(format!(
+                "profile credential resolution task failed: {error}"
+            ))
+        })?;
+    }
+    resolve_api_key_ref(profile, key_ref)
+}
+
+#[cfg(feature = "cloud")]
+fn parse_keyring_api_key_ref<'a>(
+    profile: &str,
+    rest: &'a str,
+) -> MicrosandboxResult<(&'a str, &'a str)> {
+    // Format: keyring:<service>:<name>
+    let mut parts = rest.splitn(2, ':');
+    let service = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
+        MicrosandboxError::InvalidConfig(format!(
+            "profile {profile:?}: api_key_ref 'keyring:' requires <service>:<name>"
+        ))
+    })?;
+    let entry = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
+        MicrosandboxError::InvalidConfig(format!(
+            "profile {profile:?}: api_key_ref 'keyring:<service>:<name>' requires <name>"
+        ))
+    })?;
+    Ok((service, entry))
+}
+
+#[cfg(feature = "cloud")]
+fn read_keyring_api_key(profile: &str, service: &str, entry: &str) -> MicrosandboxResult<String> {
+    let value = KeyringStore::new(service)
+        .get(entry)
+        .map_err(|error| MicrosandboxError::InvalidConfig(format!("profile {profile:?}: {error}")))?
+        .ok_or_else(|| {
+            MicrosandboxError::InvalidConfig(format!(
+                "profile {profile:?}: keyring entry {entry:?} in service {service:?} was not found"
+            ))
+        })?;
+    let api_key = std::str::from_utf8(&value).map_err(|_| {
+        MicrosandboxError::InvalidConfig(format!(
+            "profile {profile:?}: keyring entry {entry:?} does not contain valid UTF-8"
+        ))
+    })?;
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return Err(MicrosandboxError::InvalidConfig(format!(
+            "profile {profile:?}: keyring entry {entry:?} must not be empty"
+        )));
+    }
+    Ok(api_key.to_owned())
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -590,6 +710,31 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(feature = "cloud")]
+    async fn async_profile_credential_resolution_runs_on_current_thread_runtime() {
+        assert_eq!(
+            resolve_api_key_ref_async("work", "inline:  msb_live_async  ")
+                .await
+                .unwrap(),
+            "msb_live_async"
+        );
+
+        let profile = Profile {
+            kind: ProfileKind::Remote,
+            url: None,
+            api_key_ref: Some("keyring:service:".to_string()),
+        };
+        let error = profile
+            .cloud_builder_async("work")
+            .await
+            .err()
+            .expect("incomplete keyring reference should fail")
+            .to_string();
+        assert!(error.contains("profile \"work\""));
+        assert!(error.contains("requires"));
+    }
+
     #[test]
     #[cfg(all(feature = "cloud", not(feature = "keyring")))]
     fn api_key_ref_keyring_reports_disabled_feature() {
@@ -620,6 +765,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             resolve_api_key_ref("work", &reference).unwrap(),
+            "disposable-api-key"
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(
+            rt.block_on(resolve_api_key_ref_async("work", &reference))
+                .unwrap(),
             "disposable-api-key"
         );
 

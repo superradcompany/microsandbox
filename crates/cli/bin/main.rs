@@ -861,7 +861,7 @@ fn run_async_command_anyhow(
         if !is_backend_independent_command(&command) {
             // Resolve once before dispatch so an invalid selection fails before any
             // command can touch a local catalog or contact a remote provider.
-            let backend = microsandbox::context::resolve_cli_context(selected)?;
+            let backend = microsandbox::context::resolve_cli_context_async(selected).await?;
             if requires_current_catalog(&command)
                 && let Some(local) = backend.as_local()
             {
