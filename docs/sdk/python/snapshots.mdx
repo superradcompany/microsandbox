@@ -1032,7 +1032,7 @@ Cloud raises `UnsupportedError`.
 #### <span className="msb-recv">handle.</span><span className="msb-hn">checkpoint()</span>
 
 ```python
-async def snapshot(self, name: str) -> Checkpoint
+async def checkpoint(self, name: str) -> Checkpoint
 ```
 
 Checkpoint this sandbox into its default group with the given member name. Local live disk captures preserve the source's running or paused state. Cloud requires a stopped persistent source. Use the returned artifact path or `sandbox:member` to open it later. Called on a [`Sandbox`](/sdk/python/sandbox#sandbox), obtained from [`Sandbox.get()`](/sdk/python/sandbox#sandbox-get).
