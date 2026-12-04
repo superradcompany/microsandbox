@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::passthroughfs::StatVirtualization;
 use crate::backends::shared::stat_override::OVERRIDE_XATTR_KEY;
 
 #[test]
@@ -27,6 +28,78 @@ fn test_setxattr_getxattr_roundtrip() {
     match reply {
         GetxattrReply::Value(v) => assert_eq!(&v[..], value),
         GetxattrReply::Count(_) => panic!("expected Value, got Count"),
+    }
+}
+
+#[test]
+fn test_user_xattrs_work_in_every_stat_virtualization_mode() {
+    for stat_virtualization in [
+        StatVirtualization::Strict,
+        StatVirtualization::Relaxed,
+        StatVirtualization::Off,
+    ] {
+        let sb = TestSandbox::with_config(|mut cfg| {
+            cfg.stat_virtualization = stat_virtualization;
+            cfg
+        });
+        let (entry, _handle) = sb.fuse_create_root("xattr.txt").unwrap();
+        let key = TestSandbox::cstr("user.app_metadata");
+
+        sb.fs
+            .setxattr(sb.ctx(), entry.inode, &key, b"value", 0)
+            .unwrap();
+
+        let reply = sb.fs.getxattr(sb.ctx(), entry.inode, &key, 64).unwrap();
+        assert!(matches!(reply, GetxattrReply::Value(value) if value == b"value"));
+
+        sb.fs.removexattr(sb.ctx(), entry.inode, &key).unwrap();
+    }
+}
+
+#[test]
+fn test_host_xattr_namespaces_are_hidden_in_every_stat_virtualization_mode() {
+    let protected_names = [
+        "system.posix_acl_access",
+        "system.posix_acl_default",
+        "security.selinux",
+        "security.capability",
+        "trusted.example",
+        "com.apple.quarantine",
+        "user.msb",
+        "user.msb.future",
+        "user.overlay",
+        "user.overlay.redirect",
+    ];
+
+    for stat_virtualization in [
+        StatVirtualization::Strict,
+        StatVirtualization::Relaxed,
+        StatVirtualization::Off,
+    ] {
+        let sb = TestSandbox::with_config(|mut cfg| {
+            cfg.stat_virtualization = stat_virtualization;
+            cfg
+        });
+        let (entry, _handle) = sb.fuse_create_root("xattr.txt").unwrap();
+
+        for name in protected_names {
+            let key = TestSandbox::cstr(name);
+            TestSandbox::assert_errno(
+                sb.fs.setxattr(sb.ctx(), entry.inode, &key, b"value", 0),
+                LINUX_EACCES,
+            );
+            // Reads see no such attribute: the guest kernel's execve reads
+            // security.capability and fails the exec on any other error.
+            TestSandbox::assert_errno(
+                sb.fs.getxattr(sb.ctx(), entry.inode, &key, 64),
+                LINUX_ENODATA,
+            );
+            TestSandbox::assert_errno(
+                sb.fs.getxattr(sb.ctx(), entry.inode, &key, 0),
+                LINUX_ENODATA,
+            );
+            TestSandbox::assert_errno(sb.fs.removexattr(sb.ctx(), entry.inode, &key), LINUX_EACCES);
+        }
     }
 }
 
@@ -184,6 +257,16 @@ fn test_listxattr_size_query_hides_override() {
         "size-query count must match filtered names length"
     );
 
+    let exact_size_reply = sb.fs.listxattr(sb.ctx(), entry.inode, count).unwrap();
+    match exact_size_reply {
+        ListxattrReply::Names(exact_names) => assert_eq!(exact_names, names),
+        ListxattrReply::Count(_) => panic!("expected Names for a non-zero exact-size query"),
+    }
+    TestSandbox::assert_errno(
+        sb.fs.listxattr(sb.ctx(), entry.inode, count - 1),
+        libc::ERANGE,
+    );
+
     // Verify the override key is absent from the names list.
     let override_key = OVERRIDE_XATTR_KEY.to_bytes();
     let name_list: Vec<&[u8]> = names.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
@@ -235,13 +318,13 @@ fn test_setxattr_override_rejected() {
 }
 
 #[test]
-fn test_getxattr_override_rejected() {
+fn test_getxattr_override_hidden() {
     let sb = TestSandbox::new();
     let (entry, _handle) = sb.fuse_create_root("xattr.txt").unwrap();
     let result = sb
         .fs
         .getxattr(sb.ctx(), entry.inode, OVERRIDE_XATTR_KEY, 256);
-    TestSandbox::assert_errno(result, LINUX_EACCES);
+    TestSandbox::assert_errno(result, LINUX_ENODATA);
 }
 
 #[test]

@@ -5,17 +5,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use microsandbox::SandboxConfigPatch;
 use microsandbox::sandbox::{
-    DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, MountBuilder, Patch,
-    PullPolicy, Rlimit, RlimitResource, SandboxBuilder, SandboxPolicyPatch, SandboxResourcesPatch,
-    SandboxRuntimeOptionsPatch, SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount,
+    DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, ImageBuilder,
+    IntoImage, MountBuilder, Patch, PullPolicy, Rlimit, RlimitResource, RootfsSource,
+    SandboxBuilder, SandboxPolicyPatch, SandboxResourcesPatch, SandboxRuntimeOptionsPatch,
+    SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount,
 };
 #[cfg(feature = "net")]
 use microsandbox::sandbox::{
     DnsConfigPatch, HttpConfigPatch, NetworkPolicy, NetworkProfile, NetworkSpecPatch,
     SecretsConfigPatch, TlsConfigPatch,
 };
+use microsandbox::{SandboxConfig, SandboxConfigPatch};
 use microsandbox_image::RegistryAuth;
 use microsandbox_types::HttpDenyResponseFormat;
 use microsandbox_types_macros::ConfigPatch;
@@ -25,7 +26,7 @@ use serde_json::Value;
 use serde_saphyr::granit_parser::{Event, Parser};
 use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, Options};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "net"))]
 use crate::commands::common::SandboxOpts;
 use crate::commands::common::{
     SandboxConfigKind, SandboxConfigSources, materialize_bind_mount, parse_duration_secs,
@@ -401,6 +402,9 @@ struct NetworkConfigInput {
     tls: Option<TlsInput>,
     strict: Option<bool>,
     trust_host_cas: Option<bool>,
+    // Endpoint and authentication replace together. Do not add nested patch merging:
+    // a higher-priority endpoint must never inherit credentials for the old proxy.
+    proxy: Option<ProxyInput>,
     #[serde(alias = "max_connections")]
     max_tcp_connections: Option<usize>,
     max_udp_connections: Option<usize>,
@@ -408,6 +412,25 @@ struct NetworkConfigInput {
     max_inbound_tcp_connections: Option<usize>,
     #[config_patch(nested)]
     http: Option<HttpInput>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+// Still parse the strict file shape without `net`; materialization reports unsupported.
+#[cfg_attr(not(feature = "net"), allow(dead_code))]
+enum ProxyInput {
+    Url(String),
+    Object(ProxyObjectInput),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(not(feature = "net"), allow(dead_code))]
+struct ProxyObjectInput {
+    url: String,
+    user_id: Option<String>,
+    username: Option<String>,
+    password_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
@@ -537,6 +560,14 @@ impl ResolvedSandboxConfig {
         Ok(self.registry_auth.clone())
     }
 
+    /// Configured snapshot spelling before explicit CLI source precedence.
+    pub fn snapshot_source(&self) -> Option<&str> {
+        match &self.image {
+            Some(ResolvedImage::Snapshot(source)) => Some(source),
+            _ => None,
+        }
+    }
+
     /// Resolve the final image after positional arguments override file fields.
     pub fn image(
         &self,
@@ -552,7 +583,7 @@ impl ResolvedSandboxConfig {
 
         self.image.clone().ok_or_else(|| {
             anyhow::anyhow!(
-                "missing required sandbox field `image`; provide an image argument or set `image` in --conf"
+                "missing required sandbox field `image`; provide an image argument or set `image` in a file passed with --file"
             )
         })
     }
@@ -578,25 +609,44 @@ impl ResolvedImage {
     pub fn apply(&self, builder: SandboxBuilder) -> anyhow::Result<SandboxBuilder> {
         Ok(match self {
             Self::Image(image) => builder.override_image(image.as_str()),
+            Self::Snapshot(snapshot) => builder.override_snapshot(snapshot),
+            _ => {
+                let image = self.image_builder()?;
+                builder.override_image_with(|_| image)
+            }
+        })
+    }
+
+    fn rootfs_source(&self) -> anyhow::Result<RootfsSource> {
+        match self {
+            Self::Image(image) => Ok(image.as_str().into_rootfs_source()?),
+            _ => Ok(self.image_builder()?.build()?),
+        }
+    }
+
+    fn image_builder(&self) -> anyhow::Result<ImageBuilder> {
+        let image = ImageBuilder::new();
+        Ok(match self {
             Self::Oci {
                 reference,
                 upper_size,
             } => match upper_size {
-                Some(value) => {
-                    let size = parse_size("image.upper_size", value)?;
-                    builder.override_image_with(|image| image.oci(reference).root_disk(size))
-                }
-                None => builder.override_image_with(|image| image.oci(reference)),
+                Some(value) => image
+                    .oci(reference)
+                    .root_disk(parse_size("image.upper_size", value)?),
+                None => image.oci(reference),
             },
-            Self::Disk { path, fstype } => builder.override_image_with(|mut image| {
-                image = image.disk(path);
-                if let Some(fstype) = fstype {
-                    image = image.fstype(fstype);
+            Self::Disk { path, fstype } => {
+                let image = image.disk(path);
+                match fstype {
+                    Some(fstype) => image.fstype(fstype),
+                    None => image,
                 }
-                image
-            }),
-            Self::Bind(path) => builder.override_image_with(|image| image.bind(path)),
-            Self::Snapshot(snapshot) => builder.override_snapshot(snapshot),
+            }
+            Self::Bind(path) => image.bind(path),
+            Self::Image(_) | Self::Snapshot(_) => {
+                unreachable!("handled before image builder lowering")
+            }
         })
     }
 
@@ -658,6 +708,44 @@ impl From<HostPermissionsInput> for HostPermissions {
 
 /// Load and merge the root and scoped sparse configuration inputs.
 pub fn resolve(sources: &SandboxConfigSources) -> anyhow::Result<ResolvedSandboxConfig> {
+    resolve_with_host_sources(sources, true)
+}
+
+/// Check a complete Sandboxfile without a backend, network, or runtime state.
+pub fn check(sources: &SandboxConfigSources) -> anyhow::Result<()> {
+    let resolved = resolve_with_host_sources(sources, false)?;
+    let image = resolved.image.ok_or_else(|| {
+        anyhow::anyhow!("missing required sandbox field `image`; set `image` in the checked file")
+    })?;
+    let mut patch = SandboxConfigPatch::new().spec(resolved.config_patch);
+    patch.spec.name = Some("config-check".to_string());
+    let snapshot = if let ResolvedImage::Snapshot(source) = &image {
+        use crate::snapshot_source::{SnapshotLaunchSource, SnapshotSourceArgs};
+
+        let source = SnapshotSourceArgs::default()
+            .resolve(Some(source), false)?
+            .expect("a configured snapshot supplies a source")
+            .anchor_paths(&std::env::current_dir()?)?;
+        Some(match source {
+            SnapshotLaunchSource::Group { name, .. } => {
+                microsandbox::snapshot::SnapshotReference::auto(name)
+            }
+            SnapshotLaunchSource::Paths { paths, .. } => {
+                microsandbox::snapshot::SnapshotReference::path(paths[0].to_string_lossy())
+            }
+        })
+    } else {
+        patch.spec.image = Some(image.rootfs_source()?);
+        None
+    };
+    SandboxConfig::validate_offline(patch, snapshot)?;
+    Ok(())
+}
+
+fn resolve_with_host_sources(
+    sources: &SandboxConfigSources,
+    inspect_host_sources: bool,
+) -> anyhow::Result<ResolvedSandboxConfig> {
     let mut input = SandboxConfigInput::default();
     let mut image = None;
     let mut registry_auth = None;
@@ -765,7 +853,7 @@ pub fn resolve(sources: &SandboxConfigSources) -> anyhow::Result<ResolvedSandbox
         validate_script_name(name)?;
     }
 
-    let config_patch = materialize_config_patch(&input)?;
+    let config_patch = materialize_config_patch(&input, inspect_host_sources)?;
     #[cfg(feature = "net")]
     let config_patch = {
         let network = materialize_network_patch(
@@ -965,7 +1053,7 @@ fn reject_scoped_wrapper(path: &Path, wrapper: &str, flag: &str) -> anyhow::Resu
         .is_some_and(|map| map.contains_key(wrapper))
     {
         anyhow::bail!(
-            "{}: {flag} expects the contents without a `{wrapper}:` wrapper; use --conf for a root-shaped file",
+            "{}: {flag} expects the contents without a `{wrapper}:` wrapper; use --file for a root-shaped file",
             path.display()
         );
     }
@@ -1083,7 +1171,10 @@ fn absolutize_image(image: &mut ImageInput, base: &Path) {
                 absolutize(path, base);
             }
             if let Some(snapshot) = &mut object.snapshot
-                && looks_like_local_path(snapshot)
+                && crate::snapshot_source::explicit_path(snapshot)
+                // Keep foreign absolute paths intact so launch can refuse them on
+                // this host, rather than disguising them as config-relative names.
+                && (cfg!(windows) || !crate::snapshot_source::windows_root(snapshot))
             {
                 *snapshot = absolute_path(Path::new(snapshot), base)
                     .to_string_lossy()
@@ -1166,7 +1257,10 @@ fn bind_mount_separator(spec: &str) -> Option<usize> {
 // Functions: Image and Runtime
 //--------------------------------------------------------------------------------------------------
 
-fn materialize_config_patch(input: &SandboxConfigInput) -> anyhow::Result<SandboxSpecPatch> {
+fn materialize_config_patch(
+    input: &SandboxConfigInput,
+    inspect_host_sources: bool,
+) -> anyhow::Result<SandboxSpecPatch> {
     let mut config_patch = SandboxSpecPatch::new();
     if let Some(policy) = input.pull_policy {
         config_patch = config_patch.pull_policy(match policy {
@@ -1266,14 +1360,14 @@ fn materialize_config_patch(input: &SandboxConfigInput) -> anyhow::Result<Sandbo
     }
     if input.patch_files.is_some() || input.patches.is_some() {
         let mut patches = match &input.patch_files {
-            Some(paths) => materialize_patch_files(paths)?,
+            Some(paths) => materialize_patch_files(paths, inspect_host_sources)?,
             None => Vec::new(),
         };
         if let Some(inline) = &input.patches {
             patches.extend(
                 inline
                     .iter()
-                    .map(materialize_patch)
+                    .map(|input| materialize_patch(input, inspect_host_sources))
                     .collect::<anyhow::Result<Vec<_>>>()?,
             );
         }
@@ -1484,20 +1578,23 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
     mount.build().map_err(Into::into)
 }
 
-fn materialize_patch_files(paths: &[PathBuf]) -> anyhow::Result<Vec<Patch>> {
+fn materialize_patch_files(
+    paths: &[PathBuf],
+    inspect_host_sources: bool,
+) -> anyhow::Result<Vec<Patch>> {
     let mut patches = Vec::new();
     for path in paths {
         let mut patch_file = load_typed::<PatchFileInput>(path, "rootfs patch file")?;
         let base = config_base(path)?;
         absolutize_patch_inputs(&mut patch_file.patches, &base);
         for input in &patch_file.patches {
-            patches.push(materialize_patch(input)?);
+            patches.push(materialize_patch(input, inspect_host_sources)?);
         }
     }
     Ok(patches)
 }
 
-fn materialize_patch(input: &PatchInput) -> anyhow::Result<Patch> {
+fn materialize_patch(input: &PatchInput, inspect_host_sources: bool) -> anyhow::Result<Patch> {
     match input {
         PatchInput::Text(input) => Ok(Patch::Text {
             path: validate_guest_path("patch.text.path", &input.path)?,
@@ -1514,7 +1611,9 @@ fn materialize_patch(input: &PatchInput) -> anyhow::Result<Patch> {
             replace: input.replace,
         }),
         PatchInput::CopyFile(input) => {
-            validate_host_patch_source("patch.copy_file.src", &input.src, false)?;
+            if inspect_host_sources {
+                validate_host_patch_source("patch.copy_file.src", &input.src, false)?;
+            }
             Ok(Patch::CopyFile {
                 src: input.src.clone(),
                 dst: validate_guest_path("patch.copy_file.dst", &input.dst)?,
@@ -1523,7 +1622,9 @@ fn materialize_patch(input: &PatchInput) -> anyhow::Result<Patch> {
             })
         }
         PatchInput::CopyDir(input) => {
-            validate_host_patch_source("patch.copy_dir.src", &input.src, true)?;
+            if inspect_host_sources {
+                validate_host_patch_source("patch.copy_dir.src", &input.src, true)?;
+            }
             Ok(Patch::CopyDir {
                 src: input.src.clone(),
                 dst: validate_guest_path("patch.copy_dir.dst", &input.dst)?,
@@ -1624,6 +1725,27 @@ fn materialize_network_patch(
         .unwrap_or_default();
     let tls_present = input.tls.is_some();
     let mut patch = NetworkSpecPatch::new();
+    if let Some(proxy) = &input.proxy {
+        let mut options = SandboxOpts::default();
+        match proxy {
+            ProxyInput::Url(url) => options.proxy = Some(url.clone()),
+            ProxyInput::Object(object) => {
+                options.proxy = Some(object.url.clone());
+                options.socks4_user_id = object.user_id.clone();
+                options.socks5_username = object.username.clone();
+                options.socks5_password_env = object.password_env.clone();
+            }
+        }
+        // Keep protocol/auth validation and deferred environment lookup identical to flags.
+        // Resolution must not read a credential simply to parse/merge a configuration file.
+        let proxy = options
+            .build_outbound_proxy()
+            .map_err(|error| anyhow::anyhow!("network.proxy: {error}"))?
+            .ok_or_else(|| anyhow::anyhow!("network.proxy requires a URL"))?;
+        // Network builders and persisted specs use distinct proxy types with the same
+        // serialized contract, as in the SDK's existing network/spec conversion.
+        patch = patch.outbound_proxy(serde_json::from_value(serde_json::to_value(proxy)?)?);
+    }
     let base_policy = input.policy.map(|base| match base {
         NetworkPreset::None => NetworkPolicy::none(),
         NetworkPreset::Public => NetworkPolicy::from_profiles([NetworkProfile::Public]),
@@ -1865,6 +1987,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn configured_snapshot_paths_use_the_contributing_file_directory() {
+        use crate::snapshot_source::{SnapshotLaunchSource, SnapshotSourceArgs};
+
+        let dir = tempfile::tempdir().unwrap();
+        // The config loader already anchors the contributing file's directory;
+        // use the real temporary root on macOS, where /var itself is a symlink.
+        let config_dir = dir.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&config_dir).unwrap();
+        let file = config_dir.join("launch.json");
+        for spelling in [
+            "backups/ready.msb",
+            "./ready.msb",
+            "link/../missing.msb",
+            "sub\\ready.msb",
+        ] {
+            std::fs::write(
+                &file,
+                serde_json::to_vec(&serde_json::json!({
+                    "image": {"snapshot": spelling}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let resolved = resolve(
+                &SandboxConfigSources::default().source(SandboxConfigKind::Root, file.clone()),
+            )
+            .unwrap();
+            let expected = config_dir.join(spelling);
+            assert_eq!(resolved.snapshot_source(), expected.to_str());
+            // A later launch from another cwd must retain the selected config-relative
+            // path, including unresolved symlinks and nonexistent inputs.
+            let selected = SnapshotSourceArgs::default()
+                .resolve(resolved.snapshot_source(), false)
+                .unwrap()
+                .unwrap()
+                .anchor_paths(&dir.path().join("caller"))
+                .unwrap();
+            let SnapshotLaunchSource::Paths { paths, .. } = selected else {
+                panic!("expected path")
+            };
+            assert_eq!(paths, [expected]);
+        }
+        for group in ["history", "backup.msb"] {
+            std::fs::write(
+                &file,
+                serde_json::to_vec(&serde_json::json!({
+                    "image": {"snapshot": group}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let resolved = resolve(
+                &SandboxConfigSources::default().source(SandboxConfigKind::Root, file.clone()),
+            )
+            .unwrap();
+            assert_eq!(resolved.snapshot_source(), Some(group));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn configured_foreign_snapshot_path_is_not_disguised_as_native_relative_path() {
+        use crate::snapshot_source::SnapshotSourceArgs;
+
+        let dir = tempfile::tempdir().unwrap();
+        for spelling in [r"C:\backups\ready.msb", r"\\server\share\ready.msb"] {
+            let mut image = ImageInput::Object(ImageObject {
+                snapshot: Some(spelling.into()),
+                ..Default::default()
+            });
+            absolutize_image(&mut image, dir.path());
+            let ImageInput::Object(object) = image else {
+                unreachable!()
+            };
+            assert_eq!(object.snapshot.as_deref(), Some(spelling));
+            assert!(
+                SnapshotSourceArgs::default()
+                    .resolve(object.snapshot.as_deref(), false)
+                    .unwrap()
+                    .unwrap()
+                    .anchor_paths(dir.path())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Windows host")
+            );
+        }
+    }
+
+    #[test]
     fn network_config_tcp_aliases_reject_duplicate_names() {
         for key in ["max_connections", "max_tcp_connections"] {
             let config: NetworkConfigInput = serde_json::from_value(serde_json::json!({
@@ -1894,6 +2105,90 @@ mod tests {
             .unwrap()
             .apply_to(&mut network);
         assert_eq!(network.max_inbound_tcp_connections, Some(0));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn file_proxy_supports_protocols_and_keeps_credentials_unresolved() {
+        for value in [
+            serde_json::json!("http://127.0.0.1:18080"),
+            serde_json::json!({"url":"socks4://127.0.0.1:1080", "user_id":"guest"}),
+            serde_json::json!({"url":"socks5://127.0.0.1:1080", "username":"guest",
+                              "password_env":"MSB_CONFIG_PROXY_UNREAD_ENV"}),
+        ] {
+            let input: NetworkInput =
+                serde_json::from_value(serde_json::json!({"proxy":value})).unwrap();
+            let mut network = microsandbox_types::NetworkSpec::default();
+            materialize_network_patch(Some(&input), None, None)
+                .unwrap()
+                .apply_to(&mut network);
+            let proxy = serde_json::to_value(network.outbound_proxy.unwrap()).unwrap();
+            match proxy["protocol"].as_str().unwrap() {
+                "http_connect" => {}
+                "socks4" => assert_eq!(proxy["user_id"], "guest"),
+                "socks5" => {
+                    assert_eq!(proxy["credentials"]["username"], "guest");
+                    assert_eq!(proxy["credentials"]["password"]["kind"], "env");
+                    assert_eq!(
+                        proxy["credentials"]["password"]["var"],
+                        "MSB_CONFIG_PROXY_UNREAD_ENV"
+                    );
+                }
+                other => panic!("unexpected protocol {other}"),
+            }
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn file_proxy_replacement_does_not_inherit_lower_credentials() {
+        let mut lower: NetworkInput = serde_json::from_value(serde_json::json!({
+            "proxy":{"url":"socks5://127.0.0.1:1080", "username":"old",
+                     "password_env":"OLD_PROXY_PASSWORD"},
+            "dns":{"rebind_protection":false}
+        }))
+        .unwrap();
+        let higher: NetworkInput = serde_json::from_value(serde_json::json!({
+            "proxy":"socks5://127.0.0.1:2080"
+        }))
+        .unwrap();
+        merge_network(&mut lower, higher);
+        let mut network = microsandbox_types::NetworkSpec::default();
+        materialize_network_patch(Some(&lower), None, None)
+            .unwrap()
+            .apply_to(&mut network);
+        let proxy = serde_json::to_value(network.outbound_proxy.unwrap()).unwrap();
+        assert_eq!(proxy["address"], "127.0.0.1:2080");
+        assert!(proxy["credentials"].is_null());
+        assert!(!network.dns.unwrap().rebind_protection);
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn file_proxy_rejects_incomplete_or_mismatched_authentication() {
+        for value in [
+            serde_json::json!({"url":"socks5://127.0.0.1:1080", "username":"guest"}),
+            serde_json::json!({"url":"socks5://127.0.0.1:1080", "password_env":"PASS"}),
+            serde_json::json!({"url":"socks4://127.0.0.1:1080", "username":"guest", "password_env":"PASS"}),
+            serde_json::json!({"url":"http://127.0.0.1:1080", "user_id":"guest"}),
+            serde_json::json!({"url":"socks5://127.0.0.1:1080", "user_id":"guest"}),
+            serde_json::json!("invalid-proxy"),
+        ] {
+            let input: NetworkInput =
+                serde_json::from_value(serde_json::json!({"proxy":value})).unwrap();
+            let error = materialize_network_patch(Some(&input), None, None).unwrap_err();
+            assert!(error.to_string().contains("network.proxy"));
+        }
+        // Literal password fields and partial credential-only replacements are not part of
+        // this file contract; environment references use the existing destination resolver.
+        for value in [
+            serde_json::json!({"url":"socks5://127.0.0.1:1080", "password":"literal"}),
+            serde_json::json!({"username":"guest", "password_env":"PASS"}),
+        ] {
+            assert!(
+                serde_json::from_value::<NetworkInput>(serde_json::json!({"proxy":value})).is_err()
+            );
+        }
     }
 
     #[cfg(feature = "net")]
@@ -3016,7 +3311,7 @@ secrets:
 
         let error = resolve(&sources).unwrap_err().to_string();
         assert!(error.contains("without a `network:` wrapper"));
-        assert!(error.contains("use --conf"));
+        assert!(error.contains("use --file"));
     }
 
     #[tokio::test]
@@ -3196,7 +3491,7 @@ network:
             replace: false,
         });
 
-        let error = materialize_patch(&input).unwrap_err().to_string();
+        let error = materialize_patch(&input, true).unwrap_err().to_string();
         assert!(error.contains("patch.copy_file.src"));
     }
 }

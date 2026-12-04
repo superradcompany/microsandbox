@@ -9,7 +9,7 @@ import time
 
 binary = os.environ["MSB_PATH"]
 # Match CI's public mirror; callers may select an explicit local fixture instead.
-image = os.environ.get("MSB_TEST_IMAGE", "mirror.gcr.io/library/alpine:latest")
+image = os.environ.get("MSB_TEST_IMAGE", "ghcr.io/superradcompany/ci/alpine:latest")
 root = Path(os.environ["STACK8_OUT"])
 root.mkdir(parents=True, exist_ok=True)
 prefix = os.environ.get("STACK8_PREFIX", f"branch8-{os.getpid()}")

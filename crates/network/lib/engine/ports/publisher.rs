@@ -84,6 +84,7 @@ const UDP_EPHEMERAL_PORT_COUNT: usize =
 #[derive(Debug, Default)]
 pub struct BoundPublishedPorts {
     ports: Vec<BoundPublishedPort>,
+    tcp_accept_queue_size: TcpAcceptQueueSize,
 }
 
 /// One published port and its host socket.
@@ -318,7 +319,72 @@ impl BoundPublishedPorts {
             });
         }
 
-        Ok(Self { ports: bound })
+        Ok(Self {
+            ports: bound,
+            tcp_accept_queue_size,
+        })
+    }
+
+    /// Reopen the reserved sockets to discard their queues before forwarding.
+    ///
+    /// Returns the failed endpoint and releases the entire set if any bind fails.
+    pub(crate) fn replace(
+        &mut self,
+        tokio_handle: &tokio::runtime::Handle,
+    ) -> Result<(), PublishedPortBindError> {
+        let _runtime = tokio_handle.enter();
+        self.ports = std::mem::take(&mut self.ports)
+            .into_iter()
+            .map(|port| port.reopen(self.tcp_accept_queue_size))
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    }
+}
+
+impl BoundPublishedPort {
+    fn reopen(mut self, backlog: TcpAcceptQueueSize) -> Result<Self, PublishedPortBindError> {
+        let protocol = match &self.socket {
+            BoundPortSocket::Tcp(_) => "TCP",
+            BoundPortSocket::Udp { .. } => "UDP",
+        };
+        let address = match &self.socket {
+            BoundPortSocket::Tcp(listener) => listener.local_addr(),
+            BoundPortSocket::Udp { socket, .. } => socket.local_addr(),
+        }
+        .map_err(|source| PublishedPortBindError {
+            bind_addr: self.bind_addr,
+            protocol,
+            source,
+        })?;
+
+        // Use the actual address so a port originally set to zero keeps its assigned number.
+        let socket = match self.socket {
+            BoundPortSocket::Tcp(listener) => {
+                drop(listener);
+                bind_listener(address, backlog).map(BoundPortSocket::Tcp)
+            }
+            BoundPortSocket::Udp {
+                socket,
+                guest_ip,
+                gateway_ip,
+            } => {
+                drop(socket);
+                bind_udp_socket(address).map(|socket| BoundPortSocket::Udp {
+                    socket,
+                    guest_ip,
+                    gateway_ip,
+                })
+            }
+        }
+        .map_err(|source| PublishedPortBindError {
+            bind_addr: address,
+            protocol,
+            source,
+        })?;
+
+        self.bind_addr = address;
+        self.socket = socket;
+        Ok(self)
     }
 }
 
