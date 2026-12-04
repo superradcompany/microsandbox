@@ -461,7 +461,9 @@ A local snapshot copy can retain its isolated cache in the descriptor-bound `ima
 
 Released SDKs and CLIs through v0.8.1 ignore both additions. Before rewriting local state, managed downgrade to those versions refuses sandbox configurations and retained snapshots with an isolated cache, even after the source sandbox is removed. Preflight checks the snapshot index and sidecars on standalone snapshots and group members in the managed snapshot directory. Run supporting SDKs and CLIs when opening homes that use isolated snapshots or sandboxes. Use separate cache roots for older tools because they can reuse authenticated entries without checking provenance. Already-running VMs retain their resolved disk path, and selecting an older VM runtime still uses the existing launch contract and capability checks. No new migration ledger entry, launch field, portable archive field, or stop-all-sandboxes gate is required. Rust callers can keep using existing `RegistryOptions` and `CachedImageMetadata` struct literals.
 
-Sources: [`crates/image/MATERIALIZATION.md`](crates/image/MATERIALIZATION.md), [`crates/image/lib/cache/store.rs`](crates/image/lib/cache/store.rs), and [`crates/image/lib/flat.rs`](crates/image/lib/flat.rs).
+`ImageConfig::parse` sorts the unordered OCI map-derived fields `exposed_ports` and `volumes` so newly written cached manifest entries are deterministic, and `image_metadata_json_equivalent` normalizes those two string arrays before comparison. New readers accept either sorted entries or pre-existing unsorted entries already on disk without clearing the cache; older readers keep order-sensitive array comparison on those two fields. Stored fields, ordered arrays (`env`, `cmd`, `entrypoint`, `layers`), and image digests are unchanged.
+
+Sources: [`crates/image/MATERIALIZATION.md`](crates/image/MATERIALIZATION.md), [`crates/image/lib/config.rs`](crates/image/lib/config.rs), [`crates/image/lib/cache/store.rs`](crates/image/lib/cache/store.rs), and [`crates/image/lib/flat.rs`](crates/image/lib/flat.rs).
 
 ## 11. Host Filesystem Metadata
 
