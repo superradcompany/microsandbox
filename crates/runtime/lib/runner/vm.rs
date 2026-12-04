@@ -838,6 +838,31 @@ fn run(
         Ok::<_, RuntimeError>((relay, db, run_db_id))
     })?;
 
+    #[cfg(target_os = "linux")]
+    let _run_owner = {
+        let lifecycle = crate::ipc::lifecycle_lock_path(&config.run_dir, &config.sandbox_name);
+        match crate::ipc::lock_run_owner(&lifecycle, run_db_id) {
+            Ok(file) => Some(file),
+            // Local filesystems normally support record locks. Keep the existing
+            // descriptor-based stop contract on mounts that cannot publish one.
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::ENOLCK | libc::EROFS | libc::ENOSYS)
+                ) =>
+            {
+                tracing::warn!(%error, "runtime owner record lock unavailable");
+                None
+            }
+            Err(error) => {
+                let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+                return Err(RuntimeError::Custom(format!(
+                    "cannot lock runtime ownership: {error}"
+                )));
+            }
+        }
+    };
+
     // This fence is durable before VM construction/activation or recovery can change guest
     // backing state. It does not change the shared catalog schema or active_config cleanup.
     let retention = (|| -> RuntimeResult<crate::retention::RetentionJournal> {
@@ -1536,10 +1561,20 @@ fn run(
                     return;
                 }
                 #[cfg(feature = "net")]
-                if let Some(network_activation) = network_activation_handle {
-                    // Published-port listeners and all packet processing start only after the
-                    // restored workload and local control surfaces are ready.
-                    network_activation.activate();
+                if let Some(network_activation) = network_activation_handle
+                    && let Err(error) = network_activation.activate()
+                {
+                    let error = RuntimeError::Custom(format!(
+                        "activate published network endpoints: {error}"
+                    ));
+                    tracing::error!(%error, "activate restored network");
+                    super::progress::publish_failure(&relay_boot_log_dir, &error);
+                    relay_exit_reason.store(
+                        EXIT_REASON_AGENT_UNRESPONSIVE,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    relay_exit_handle.trigger();
+                    return;
                 }
                 #[cfg(not(feature = "net"))]
                 let _ = network_activation_handle;
@@ -2121,8 +2156,7 @@ fn build_vm(
             Ok::<_, RuntimeError>(prepared)
         })
         .transpose()?;
-    let mut bootstrap = vm.bootstrap.clone();
-    bootstrap.init_failure_ack = true;
+    let mut bootstrap = guest_bootstrap(&vm.bootstrap);
     let balloon_stats_interval = config
         .metrics_sample_interval_ms
         .map(|interval_ms| Duration::from_millis(interval_ms.get()));
@@ -2924,7 +2958,7 @@ fn build_vm(
 
         bootstrap.network = Some(network.guest_bootstrap_network());
         bootstrap.host_alias = Some(network.guest_host_alias().to_string());
-        bootstrap.default_env.extend(network.guest_secret_env());
+        add_secret_env(&mut bootstrap, network.guest_secret_env());
 
         builder = builder.net(move |mut n| {
             n = n.mac(guest_mac);
@@ -3070,6 +3104,30 @@ fn build_vm(
         runtime_script_root,
         mounted_filesystems,
     ))
+}
+
+/// The bootstrap sent to agentd, before the network adds its secret placeholders.
+///
+/// It always names the placeholders, as an empty list until any are added, so
+/// agentd can tell this runtime from an older one that added them unnamed.
+fn guest_bootstrap(launch: &GuestBootstrap) -> GuestBootstrap {
+    let mut bootstrap = launch.clone();
+    bootstrap.init_failure_ack = true;
+    bootstrap.secret_env_keys.get_or_insert_with(Vec::new);
+    bootstrap
+}
+
+/// Add secret placeholders to the guest's default environment, naming each one.
+#[cfg(feature = "net")]
+fn add_secret_env(
+    bootstrap: &mut GuestBootstrap,
+    secret_env: Vec<microsandbox_protocol::bootstrap::BootstrapEnvVar>,
+) {
+    bootstrap
+        .secret_env_keys
+        .get_or_insert_with(Vec::new)
+        .extend(secret_env.iter().map(|variable| variable.key.clone()));
+    bootstrap.default_env.extend(secret_env);
 }
 
 fn encode_bootstrap_frame(bootstrap: &GuestBootstrap) -> RuntimeResult<Vec<u8>> {
@@ -3642,7 +3700,7 @@ async fn insert_run(
         started_at: Set(Some(now)),
         ..Default::default()
     };
-    db.transaction(|txn| {
+    db.transaction_immediate(|txn| {
         let record = record.clone();
         async move {
             let policy = crate::command_bindings::admit(&txn, sandbox_id).await?;
@@ -4197,12 +4255,10 @@ mod custom_backend_tests;
 #[cfg(test)]
 mod tests {
     use super::VmConfig;
-    #[cfg(feature = "net")]
-    use super::to_krun_network_rate_limiters;
     use super::{
         AGENT_BULK_QUEUE_SIZE, AGENT_CONTROL_QUEUE_SIZE, AgentTransportProfile, ConsoleSharedState,
         HostPermissions, StatVirtualization, agent_kernel_cmdline, agent_primary_queue_size,
-        append_block_root_env, bind_rootfs_backend, encode_bootstrap_frame,
+        append_block_root_env, bind_rootfs_backend, encode_bootstrap_frame, guest_bootstrap,
         guest_shutdown_flush_timeout, guest_shutdown_flush_timeout_with_override, parse_mount_spec,
         prepend_scripts_path, request_guest_shutdown, request_guest_shutdown_with_timeout,
         thp_kernel_cmdline, validate_disk_format,
@@ -4218,6 +4274,8 @@ mod tests {
         DiskMountSpec, UpperLayerSpec, UpperSpec, prepare_runtime_restore_namespace,
         recover_owned_disk_layers, validate_disk_mount_layers, validate_upper_layers,
     };
+    #[cfg(feature = "net")]
+    use super::{add_secret_env, to_krun_network_rate_limiters};
 
     use microsandbox_filesystem::{Context, DynFileSystem, FsOptions};
     use microsandbox_protocol::{bootstrap::GuestBootstrap, codec, message::MessageType};
@@ -5153,6 +5211,39 @@ mod tests {
         assert_eq!(message.v, microsandbox_protocol::message::PROTOCOL_VERSION);
         assert_eq!(message.payload::<GuestBootstrap>().unwrap(), bootstrap);
         assert!(frame.is_empty());
+    }
+
+    #[test]
+    fn test_guest_bootstrap_always_names_secret_placeholders() {
+        let bootstrap = guest_bootstrap(&GuestBootstrap::default());
+
+        assert!(bootstrap.init_failure_ack);
+        assert_eq!(bootstrap.secret_env_keys, Some(Vec::new()));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn test_secret_placeholders_are_named_as_they_are_added() {
+        use microsandbox_protocol::bootstrap::BootstrapEnvVar;
+
+        let mut bootstrap = guest_bootstrap(&GuestBootstrap {
+            default_env: vec![BootstrapEnvVar {
+                key: "MODE".to_string(),
+                value: "dev".to_string(),
+            }],
+            ..GuestBootstrap::default()
+        });
+        add_secret_env(
+            &mut bootstrap,
+            vec![BootstrapEnvVar {
+                key: "API_KEY".to_string(),
+                value: "$MSB_API_KEY".to_string(),
+            }],
+        );
+
+        assert_eq!(bootstrap.secret_env_keys, Some(vec!["API_KEY".to_string()]));
+        let keys: Vec<_> = bootstrap.default_env.iter().map(|var| &var.key).collect();
+        assert_eq!(keys, ["MODE", "API_KEY"]);
     }
 
     #[test]

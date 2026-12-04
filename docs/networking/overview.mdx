@@ -404,7 +404,7 @@ Domain and domain-suffix rules start with the hostname microsandbox can observe.
 
 For plaintext HTTP, microsandbox can inspect the `Host` header and require it to match the hostname that policy allowed. For HTTPS without TLS interception, or for a host that is configured to bypass interception, the HTTP `Host` header and HTTP/2 `:authority` value are encrypted. In that case microsandbox cannot prove which application hostname the request is using after the TLS session starts.
 
-Strict hostname policy mode is enabled by default: hostname allowlists fail closed unless microsandbox can inspect the request authority. In strict mode, hostname-based allow rules still work for plaintext HTTP and TLS-intercepted HTTPS. Non-intercepted HTTPS is denied when it would otherwise be allowed only by a hostname rule. Outside DNS forwarding, UDP traffic, including QUIC and HTTP/3, is also denied when the first matching rule allows it by hostname. IP, CIDR, group, and default allow rules are not treated as hostname-based allows. Set `--net-strict=false` or `network.strict: false` in sandbox configuration to opt out.
+Strict hostname policy mode is enabled by default: hostname allowlists fail closed unless microsandbox can inspect the request authority. In strict mode, hostname-based allow rules still work for plaintext HTTP and TLS-intercepted HTTPS. Non-intercepted HTTPS is denied when it would otherwise be allowed only by a hostname rule. Outside DNS forwarding, UDP traffic, including QUIC and HTTP/3, is also denied when the first matching rule allows it by hostname. IP, CIDR, group, and default allow rules are not treated as hostname-based allows. Set `--net-strict=false` or `network.strict: false` in sandbox configuration to opt out. Strict mode verifies the hostname on a WebSocket handshake and permits WebSocket frames after the upstream server confirms the upgrade.
 
 The `msb` runtime enforces strict UDP policy. If you upgrade only the SDK, an older runtime keeps its previous UDP behavior. Upgrade `msb` and restart running sandboxes to apply the new enforcement.
 
@@ -457,6 +457,8 @@ msb create python --name api -p 8080:80
 Use an explicit bind address, such as `0.0.0.0`, only when you intentionally want to listen beyond localhost. `-p 8080:80` and SDK helpers like `.port(8080, 80)` bind to `127.0.0.1`; `-p 127.0.0.1:8080:80` is the same loopback-only shape. `-p 0.0.0.0:8080:80` or a specific LAN interface address makes the host listener reachable outside the machine, subject to your OS firewall and network policy.
 
 If the host starts without IPv4 or IPv6 routes, microsandbox assigns private guest addresses for published ports unless guest addresses are already configured. A specific host bind address must still exist at startup.
+
+If a published TCP or UDP port cannot bind, startup fails and reports the address. During a full restore, queued UDP datagrams are dropped and queued TCP connections can be reset. Wait for the sandbox to become ready before sending requests.
 
 CLI `-p` and YAML `ports` lists also accept inclusive, equal-length port ranges: `-p 8000-8002:80-82` forwards three TCP ports, while `-p 0.0.0.0:10240-11264:10240-11264/udp` publishes 1,025 UDP ports. Ranges expand into the same individual mappings used by the SDKs, with one host socket per port. See [Published ports](/cli/sandbox-commands#published-ports) for validation and host resource requirements.
 

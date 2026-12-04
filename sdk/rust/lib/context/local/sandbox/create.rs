@@ -69,13 +69,13 @@ use crate::runtime::launch_contract;
 use crate::runtime::protected_state::StoragePreparation;
 use crate::runtime::{ProcessHandle, SpawnMode};
 use crate::sandbox::{
-    FsEntryKind, FsMetadata, PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder,
-    SandboxConfig, SandboxFsOps, SandboxStatus, apply_patches, build_flat_tree, build_upper_tree,
-    config::SnapshotRestoreMode, remove_dir_if_exists, validate_env, validate_hostname,
-    validate_labels, validate_sandbox_name, validate_volume_mounts,
+    PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxStatus,
+    apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
+    remove_dir_if_exists, validate_env, validate_guest_workdir, validate_hostname, validate_labels,
+    validate_sandbox_name, validate_volume_mounts, validate_workdir,
 };
 use crate::timing::{self, TARGET};
-use crate::{MicrosandboxError, MicrosandboxResult, WorkdirProblem};
+use crate::{MicrosandboxError, MicrosandboxResult};
 use cleanup::CreationCleanup;
 
 //--------------------------------------------------------------------------------------------------
@@ -271,6 +271,7 @@ impl LocalContext {
         Self::validate_rootfs_source(&config.spec.image)?;
         validate_env(&config.spec.env)?;
         validate_labels(&config.spec.labels)?;
+        validate_workdir(config.spec.runtime.workdir.as_deref())?;
         validate_volume_mounts(&mut config.spec.mounts)?;
         if let Some(init) = &config.spec.init {
             crate::sandbox::init::validate(init)?;
@@ -1231,10 +1232,7 @@ impl LocalContext {
 
             // Accept a workdir only after proving it is a directory in the ready guest.
             if let Some(workdir) = &sandbox.prepared_runtime()?.config.spec.runtime.workdir {
-                check_workdir(
-                    workdir,
-                    SandboxFsOps::stat_prepared(&sandbox, workdir).await,
-                )?;
+                validate_guest_workdir(&sandbox, workdir).await?;
             }
             Ok::<_, MicrosandboxError>(())
         }
@@ -1388,7 +1386,7 @@ impl LocalContext {
         // Construction needs the original boot geometry, but future starts/modifications need
         // the captured requested sizes. Replace only values that still match construction:
         // a concurrent explicit desired edit must survive this readiness publication.
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             let before = microsandbox_db::catalog::sandbox_query(&txn)
                 .await?
                 .filter(sandbox_entity::Column::Id.eq(sandbox_id))
@@ -1986,9 +1984,7 @@ impl LocalContext {
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<(PullResult, CachedImageMetadata)> {
         let platform = microsandbox_image::Platform::host_linux();
-        let image_ref: Reference = reference.parse().map_err(|e| {
-            MicrosandboxError::InvalidConfig(format!("invalid image reference: {e}"))
-        })?;
+        let image_ref = crate::sandbox::validation::parse_image_reference(reference)?;
         let options = PullOptions {
             pull_policy: Self::image_pull_policy(pull_policy),
             materialization,
@@ -2613,7 +2609,7 @@ impl LocalContext {
         sandbox_id: i32,
         manifest_digest: &str,
     ) -> MicrosandboxResult<()> {
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             Self::replace_oci_manifest_pin(&txn, sandbox_id, manifest_digest).await?;
             Ok((txn, ()))
         })
@@ -2821,31 +2817,6 @@ fn sandbox_transition_lock_path(run_dir: &Path, name: &str) -> PathBuf {
     microsandbox_runtime::ipc::sandbox_transition_lock_path(run_dir, name)
 }
 
-fn check_workdir(
-    path: &str,
-    answer: MicrosandboxResult<Result<FsMetadata, String>>,
-) -> MicrosandboxResult<()> {
-    match answer {
-        Err(error) => {
-            // A fast-exiting startup command can close the transport during stat.
-            Err(MicrosandboxError::InvalidConfig(format!(
-                "could not validate workdir in guest {path:?}: {error}"
-            )))
-        }
-        Ok(Err(message)) => Err(MicrosandboxError::InvalidWorkdir {
-            path: path.to_owned(),
-            problem: WorkdirProblem::StatFailed { message },
-        }),
-        Ok(Ok(metadata)) if metadata.kind != FsEntryKind::Directory => {
-            Err(MicrosandboxError::InvalidWorkdir {
-                path: path.to_owned(),
-                problem: WorkdirProblem::NotADirectory,
-            })
-        }
-        Ok(Ok(_)) => Ok(()),
-    }
-}
-
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -2871,13 +2842,14 @@ mod tests {
     use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
     use tempfile::tempdir;
 
-    use super::{check_workdir, sandbox_entity, sandbox_label_entity};
+    use super::{sandbox_entity, sandbox_label_entity};
     use crate::AgentClientError;
     use crate::config::RegistryOptions;
     use crate::context::local::creation::{self, CreationStorage};
     use crate::context::{Context, LocalContext};
     use crate::db::entity::{sandbox, volume};
     use crate::runtime::SpawnMode;
+    use crate::sandbox::check_workdir;
     use crate::sandbox::{
         FsEntryKind, FsMetadata, HostPermissions, MAX_HOSTNAME_BYTES, MountOptions,
         OciRootfsSource, PullPolicy, RootfsSource, SandboxBuilder, SandboxConfig,

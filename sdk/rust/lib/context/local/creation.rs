@@ -286,7 +286,7 @@ pub(crate) async fn complete(
     id: i32,
     status: SandboxStatus,
 ) -> MicrosandboxResult<()> {
-    db.transaction(|txn| async move {
+    db.transaction_immediate(|txn| async move {
         // Read the current desired configuration in the same transaction as publication.
         let row = txn.query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,

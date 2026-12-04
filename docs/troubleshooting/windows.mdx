@@ -90,6 +90,14 @@ Keep the Windows profile when you need to restart these sandboxes or restore sna
 
 The PowerShell installer checks both public executable names before changing the installation. If it reports that an executable is still running, stop the listed process or its active sandbox, then rerun the installer.
 
+## Guest ping times out
+
+Check the host runtime with `msb --version`. The stock v0.8.3 Windows release dropped external echo requests even with an explicit `icmpv4` or `icmpv6` allow rule.
+
+For an external destination, first ping the same numeric address from the Windows host with `ping -4` or `ping -6`. If that succeeds, check the sandbox and platform egress policies for the destination and the matching `icmpv4` or `icmpv6` protocol. Windows can send echo as a standard user. For an external IPv6 address, also check that the guest has an IPv6 default route with `ip -6 route`.
+
+For the sandbox gateway, use `ip route` or `ip -6 route` inside the guest to find its address. The gateway answers locally and the default public policy denies echo to it. To test gateway echo, allow `host` for the matching ICMP protocol. See [ICMP echo and network policy](/security/network#icmp-echo).
+
 ## Firewall and terminals
 
 Published ports open a listening socket on the Windows host. Windows Defender Firewall can prompt the first time `msb.exe` opens that listener. For local development, keep published ports bound to `127.0.0.1`; only allow private or public network access when you intentionally bind beyond loopback.
