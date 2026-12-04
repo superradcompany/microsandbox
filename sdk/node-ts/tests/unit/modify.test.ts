@@ -1,14 +1,21 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const native = vi.hoisted(() => ({}) as { supportsSecretPolicyModification?: () => boolean });
+const native = vi.hoisted(
+  () =>
+    ({}) as {
+      supportsSecretPolicyModification?: () => boolean;
+      supportsModifyMounts?: () => boolean;
+    },
+);
 vi.mock("../../dist/internal/napi.js", () => ({ napi: native }));
 import {
   modificationPlanFromJson,
   modifyOptionsToNapi,
+  resizeStatusFromJson,
+  validateResizeTimeout,
   type ModifyOptions,
 } from "../../dist/modify.js";
 import { UnsupportedOperationError } from "../../dist/errors.js";
-import { napi } from "../../dist/internal/napi.js";
 import type { NapiSandbox } from "../../dist/internal/napi.js";
 import { Sandbox } from "../../dist/sandbox.js";
 
@@ -261,22 +268,45 @@ describe("modificationPlanFromJson", () => {
   });
 });
 
+describe("resizeStatusFromJson", () => {
+  it("parses the native resize status array", () => {
+    const status = resizeStatusFromJson(
+      JSON.stringify([
+        { resource: "cpus", requested: "4", actual: "2", enforced: "4", state: "converging" },
+        { resource: "memory", requested: "8 GiB", actual: "8 GiB", enforced: "8 GiB", state: "applied" },
+      ]),
+    );
+    expect(status.map((entry) => [entry.resource, entry.state])).toEqual([
+      ["cpus", "converging"],
+      ["memory", "applied"],
+    ]);
+    expect(resizeStatusFromJson("[]")).toEqual([]);
+  });
+
+  it("rejects timeouts N-API cannot represent", () => {
+    expect(() => validateResizeTimeout(undefined)).not.toThrow();
+    expect(() => validateResizeTimeout(0)).not.toThrow();
+    expect(() => validateResizeTimeout(1500)).not.toThrow();
+    for (const value of [-1, NaN, Infinity]) {
+      expect(() => validateResizeTimeout(value)).toThrow(RangeError);
+    }
+  });
+});
+
 describe("modify mounts native capability", () => {
-  const native = napi as { supportsModifyMounts?: () => boolean };
-  const original = native.supportsModifyMounts;
   const plan = JSON.stringify({ sandbox: "api", status: "stopped", applied: true });
   const mount = {
     kind: "tmpfs", guest: "/scratch", readonly: false, noexec: false, nosuid: false, nodev: false,
   } as const;
 
   afterEach(() => {
-    native.supportsModifyMounts = original;
+    delete native.supportsModifyMounts;
   });
 
   it("refuses a mixed mount and env request before dispatch on an older native addon", async () => {
-    native.supportsModifyMounts = undefined;
     const modify = vi.fn(async () => plan);
-    const sandbox = new Sandbox({ modify } as unknown as NapiSandbox, "api");
+    const modifyWithResizeTracking = vi.fn();
+    const sandbox = new Sandbox({ modify, modifyWithResizeTracking } as unknown as NapiSandbox, "api");
     const handle = new Sandbox({ modify } as unknown as NapiSandbox);
     const mixed = { env: { A: "1" }, mounts: [mount] };
     const removal = { env: { A: "1" }, mountsRemove: ["/old"] };
@@ -286,17 +316,18 @@ describe("modify mounts native capability", () => {
       () => sandbox.modify(removal),
       () => handle.modify(mixed),
       () => handle.modify(removal),
+      () => sandbox.modifyWithResizeTracking(mixed),
     ]) {
       await expect(call()).rejects.toThrow(UnsupportedOperationError);
     }
     expect(modify).not.toHaveBeenCalled();
+    expect(modifyWithResizeTracking).not.toHaveBeenCalled();
   });
 
   it("still dispatches ordinary and mount requests when the capability is present", async () => {
     const modify = vi.fn(async () => plan);
     const sandbox = new Sandbox({ modify } as unknown as NapiSandbox, "api");
 
-    native.supportsModifyMounts = undefined;
     await sandbox.modify({ env: { A: "1" }, mounts: [] });
     expect(modify).toHaveBeenCalledTimes(1);
 

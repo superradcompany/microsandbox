@@ -16,7 +16,7 @@ use microsandbox_protocol::{
 
 use microsandbox_types::EnvVar;
 
-use crate::{MicrosandboxResult, agent::AgentClient};
+use crate::{MicrosandboxResult, agent::AgentConnection};
 
 use super::io::{self, EventReceiver, InputWindow};
 
@@ -55,6 +55,7 @@ pub struct ExecOptions {
 /// Builder for [`ExecOptions`].
 #[derive(Default)]
 pub struct ExecOptionsBuilder {
+    inherited_argv: bool,
     options: ExecOptions,
 }
 
@@ -110,8 +111,10 @@ pub struct ExecHandle {
     /// Stdin sink (only if `StdinMode::Pipe` was used).
     stdin: Option<ExecSink>,
 
-    /// Bridge reference for sending signals/stdin.
-    client: Arc<AgentClient>,
+    /// Bridge reference for sending signals/stdin. The session's owners hold the connection
+    /// between them: for an exclusive connection, the last to let go closes it, or hands it back
+    /// if the session finished.
+    client: Arc<AgentConnection>,
 
     /// Client-owned deadline state, shared with the independent event pump.
     timeout: Option<Arc<StreamTimeout>>,
@@ -143,7 +146,7 @@ pub struct ExecControl {
     id: u32,
 
     /// Bridge reference for sending control messages.
-    client: Arc<AgentClient>,
+    client: Arc<AgentConnection>,
 }
 
 /// Events emitted by a streaming exec session.
@@ -181,7 +184,7 @@ pub enum ExecEvent {
 /// Sink for writing to a running process's stdin.
 pub struct ExecSink {
     id: u32,
-    client: Arc<AgentClient>,
+    client: Arc<AgentConnection>,
     /// Guest-advertised stdin allowance; absent for legacy buffering.
     window: Option<Arc<io::InputWindow>>,
     /// Serializes writes and EOF; true once EOF is committed to the transport queue.
@@ -193,10 +196,14 @@ pub struct ExecSink {
 //--------------------------------------------------------------------------------------------------
 
 impl ExecOptionsBuilder {
-    /// Prepend arguments resolved by a higher-level execution helper.
-    pub(crate) fn prepend_args(mut self, args: impl IntoIterator<Item = String>) -> Self {
-        self.options.args.splice(0..0, args);
+    /// Mark a program or arguments resolved from sandbox defaults by a higher-level client.
+    pub fn with_inherited_command(mut self, inherited: bool) -> Self {
+        self.inherited_argv = inherited;
         self
+    }
+
+    pub(crate) fn explicit_argv(&self) -> bool {
+        !self.inherited_argv
     }
 
     /// Append a command-line argument (e.g., `"-la"` or `"/tmp"`).
@@ -317,6 +324,42 @@ pub(crate) fn validate_rlimits(rlimits: &[Rlimit]) -> MicrosandboxResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DefaultEnvPolicy {
+    Keep,
+    Replace,
+}
+
+impl DefaultEnvPolicy {
+    pub(crate) fn for_context(backend: &dyn crate::context::Context) -> Self {
+        if replaces_default_env(backend) {
+            Self::Replace
+        } else {
+            Self::Keep
+        }
+    }
+
+    pub(crate) fn replaces_default_env(self) -> bool {
+        matches!(self, Self::Replace)
+    }
+}
+
+/// Whether exec requests from a [`Sandbox`](crate::Sandbox) of this backend ask agentd to drop
+/// boot env defaults the config no longer has. Only local: its config is the one
+/// the VM runs, so its env is complete; a cloud config is the curated spec, which
+/// can leave env out.
+pub(crate) fn replaces_default_env(backend: &dyn crate::context::Context) -> bool {
+    #[cfg(feature = "local")]
+    {
+        backend.as_local().is_some()
+    }
+    #[cfg(not(feature = "local"))]
+    {
+        let _ = backend;
+        false
+    }
+}
+
 impl ExecOutput {
     /// Exit code and success flag of the completed process.
     pub fn status(&self) -> ExitStatus {
@@ -360,7 +403,7 @@ impl ExecHandle {
         id: u32,
         events: EventReceiver,
         stdin: Option<ExecSink>,
-        client: Arc<AgentClient>,
+        client: Arc<AgentConnection>,
         timeout: Option<Arc<StreamTimeout>>,
     ) -> Self {
         Self {
@@ -571,7 +614,7 @@ impl ExecControl {
 
 impl ExecSink {
     /// Create a new stdin sink.
-    fn new(id: u32, client: Arc<AgentClient>, window: Option<Arc<InputWindow>>) -> Self {
+    fn new(id: u32, client: Arc<AgentConnection>, window: Option<Arc<InputWindow>>) -> Self {
         Self {
             id,
             client,
@@ -651,6 +694,9 @@ pub(crate) mod agent {
     //! Local exec dispatch keyed by `(sandbox_name, cmd, opts)`.
     //!
     //! Opens a fresh agent UDS each call (option A in the parity plan).
+    //!
+    //! On cloud, a remote context may give a call an idle connection kept open after an earlier
+    //! call finished. The call still has that connection to itself.
 
     use std::{
         sync::{Arc, Weak},
@@ -667,13 +713,16 @@ pub(crate) mod agent {
     };
     use tokio::{
         sync::{mpsc, watch},
+        task::JoinHandle,
         time::Instant,
     };
 
+    #[cfg(feature = "ssh")]
+    use crate::agent::AgentClient;
     use crate::{
         MicrosandboxError, MicrosandboxResult,
-        agent::AgentClient,
-        sandbox::{SandboxConfig, build_exec_request, fs::agent::connect_agent},
+        agent::{AGENT_CONNECT_TIMEOUT, AgentConnection},
+        sandbox::SandboxConfig,
     };
 
     use super::{
@@ -692,6 +741,13 @@ pub(crate) mod agent {
         exec_stream_with_pty_size(backend, name, config, cmd, opts, 24, 80).await
     }
 
+    pub(crate) struct ExecSessionSpec {
+        pub(crate) cmd: String,
+        pub(crate) opts: ExecOptions,
+        pub(crate) size: (u16, u16),
+        pub(crate) explicit_argv: bool,
+    }
+
     pub(crate) async fn exec_stream_with_pty_size(
         backend: &dyn crate::context::Context,
         name: &str,
@@ -701,19 +757,66 @@ pub(crate) mod agent {
         rows: u16,
         cols: u16,
     ) -> MicrosandboxResult<ExecHandle> {
-        let client = Arc::new(connect_agent(backend, name).await?);
-        exec_stream_on_client(client, name, config, cmd, opts, rows, cols).await
+        let client = backend.dial_agent(name, AGENT_CONNECT_TIMEOUT).await?;
+        exec_stream_on_connection(
+            backend,
+            AgentConnection::fresh(client),
+            name,
+            config,
+            ExecSessionSpec {
+                cmd,
+                opts,
+                size: (rows, cols),
+                explicit_argv: true,
+            },
+        )
+        .await
     }
 
+    #[cfg(feature = "ssh")]
     pub(crate) async fn exec_stream_on_client(
+        backend: &dyn crate::context::Context,
         client: Arc<AgentClient>,
         name: &str,
         config: &SandboxConfig,
-        cmd: String,
-        opts: ExecOptions,
-        rows: u16,
-        cols: u16,
+        spec: ExecSessionSpec,
     ) -> MicrosandboxResult<ExecHandle> {
+        exec_stream_on_connection(backend, AgentConnection::shared(client), name, config, spec)
+            .await
+    }
+
+    pub(crate) async fn exec_stream_on_connection(
+        backend: &dyn crate::context::Context,
+        connection: AgentConnection,
+        name: &str,
+        config: &SandboxConfig,
+        spec: ExecSessionSpec,
+    ) -> MicrosandboxResult<ExecHandle> {
+        start_session(
+            super::DefaultEnvPolicy::for_context(backend),
+            connection,
+            name,
+            config,
+            spec,
+        )
+        .await
+    }
+
+    async fn start_session(
+        default_env: super::DefaultEnvPolicy,
+        connection: AgentConnection,
+        name: &str,
+        config: &SandboxConfig,
+        spec: ExecSessionSpec,
+    ) -> MicrosandboxResult<ExecHandle> {
+        let ExecSessionSpec {
+            cmd,
+            opts,
+            size,
+            explicit_argv,
+        } = spec;
+        let client = Arc::new(connection);
+        let (rows, cols) = size;
         let policy = client.ready()?.exec_limits;
 
         if let Some(policy) = policy {
@@ -770,13 +873,23 @@ pub(crate) mod agent {
             "exec_stream"
         );
 
-        let req = build_exec_request(
-            config, cmd, args, cwd, user, &env, &rlimits, tty, rows, cols,
-        );
+        let req = crate::sandbox::build_exec_request_from_spec(crate::sandbox::ExecRequestSpec {
+            default_env,
+            config,
+            cmd,
+            args,
+            cwd,
+            user,
+            env: &env,
+            rlimits: &rlimits,
+            tty,
+            rows,
+            cols,
+        });
         let input_window = policy.filter(|_| controlled).map(|policy| {
             io::InputWindow::new(policy.input_limit, policy.stdin_chunk_size as usize)
         });
-        let (id, rx) = client.stream(MessageType::ExecRequest, &req).await?;
+        let (id, rx) = client.stream_exec(&req, &env, explicit_argv).await?;
 
         let stdin = match &stdin_mode {
             StdinMode::Pipe => Some(ExecSink::new(id, Arc::clone(&client), input_window.clone())),
@@ -790,15 +903,16 @@ pub(crate) mod agent {
             StdinMode::Bytes(data) => Some(data),
             _ => None,
         };
-        if let Some(data) = finite_input {
+        let feeder = finite_input.map(|data| {
             let sink = ExecSink::new(id, Arc::clone(&client), input_window.clone());
+
             tokio::spawn(async move {
                 if !data.is_empty() {
                     let _ = sink.write(data).await;
                 }
                 let _ = sink.close().await;
-            });
-        }
+            })
+        });
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (event_rx, acknowledgements) = EventReceiver::new(event_rx, controlled);
@@ -810,6 +924,7 @@ pub(crate) mod agent {
             id,
             acknowledgements,
             input_window,
+            feeder,
         ));
 
         Ok(ExecHandle::new(id, event_rx, stdin, client, timeout))
@@ -849,14 +964,20 @@ pub(crate) mod agent {
     }
 
     /// Background task that converts raw protocol messages into [`ExecEvent`]s.
+    ///
+    /// `feeder` is the task writing input the caller supplied up front, when there was any. It
+    /// holds the session's connection, so on a connection that goes back to a pool the pump
+    /// stops it once the guest ends the session.
+    #[allow(clippy::too_many_arguments)]
     async fn event_mapper_task(
         mut rx: mpsc::Receiver<Message>,
         tx: mpsc::UnboundedSender<ExecEvent>,
         timeout: Option<(Instant, Arc<StreamTimeout>)>,
-        client: Weak<AgentClient>,
+        client: Weak<AgentConnection>,
         id: u32,
         acknowledgements: Option<io::OutputAcknowledgements>,
         input_window: Option<Arc<io::InputWindow>>,
+        feeder: Option<JoinHandle<()>>,
     ) {
         let policy = client
             .upgrade()
@@ -889,6 +1010,7 @@ pub(crate) mod agent {
         };
 
         let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(acknowledgement));
+        let acknowledging = worker.abort_handle();
         let acknowledgement = async move { worker.await.map_err(|error| error.to_string())? };
         tokio::pin!(acknowledgement);
 
@@ -910,6 +1032,7 @@ pub(crate) mod agent {
         };
         let mut monitor = Some(Box::pin(monitor));
         let mut reader_closed = false;
+        let mut ended = None;
         loop {
             let msg = tokio::select! {
                 // Preserve completion while a retained stdin/control handle owns the connection.
@@ -981,15 +1104,14 @@ pub(crate) mod agent {
                     Err(_) => continue,
                 },
                 MessageType::ExecExited => {
-                    if let Ok(exited) = msg.payload::<ExecExited>() {
-                        let _ = tx.send(ExecEvent::Exited { code: exited.code });
-                    }
+                    ended = msg
+                        .payload::<ExecExited>()
+                        .ok()
+                        .map(|exited| ExecEvent::Exited { code: exited.code });
                     break;
                 }
                 MessageType::ExecFailed => {
-                    if let Ok(failed) = msg.payload::<ExecFailed>() {
-                        let _ = tx.send(ExecEvent::Failed(failed));
-                    }
+                    ended = msg.payload::<ExecFailed>().ok().map(ExecEvent::Failed);
                     break;
                 }
                 MessageType::ExecStdinError => {
@@ -1039,6 +1161,23 @@ pub(crate) mod agent {
             }
         }
 
+        if let Some(event) = ended {
+            // Stop helper tasks and mark the connection finished before notifying the caller, so
+            // dropping the handle immediately after receiving the exit event releases a pooled
+            // connection back to its pool.
+            acknowledging.abort();
+            let _ = acknowledgement.await;
+            if let Some(feeder) = feeder {
+                feeder.abort();
+                let _ = feeder.await;
+            }
+            if let Some(connection) = client.upgrade() {
+                connection.finish();
+            }
+
+            let _ = tx.send(event);
+        }
+
         if let Some(window) = input_window {
             window.close();
         }
@@ -1082,17 +1221,21 @@ pub(crate) mod agent {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use super::*;
+        use crate::{
+            agent::AgentClient,
+            test_support::{expect_closed, expect_silence, pooled_agent_connection},
+        };
         use microsandbox_protocol::{codec, core::Ready, message::PROTOCOL_VERSION};
 
         const TEST_INPUT_LIMIT: u32 = 64 * 1024;
 
-        async fn flow_test_client() -> (Arc<AgentClient>, tokio::io::DuplexStream) {
+        async fn flow_test_client() -> (Arc<AgentConnection>, tokio::io::DuplexStream) {
             flow_test_client_with_version(PROTOCOL_VERSION).await
         }
 
         async fn flow_test_client_with_version(
             version: u8,
-        ) -> (Arc<AgentClient>, tokio::io::DuplexStream) {
+        ) -> (Arc<AgentConnection>, tokio::io::DuplexStream) {
             use tokio::io::AsyncWriteExt;
 
             let (host, mut peer) = tokio::io::duplex(1024);
@@ -1107,7 +1250,7 @@ pub(crate) mod agent {
                 peer
             };
             let (client, peer) = tokio::join!(connect, handshake);
-            (Arc::new(client.unwrap()), peer)
+            (Arc::new(AgentConnection::fresh(client.unwrap())), peer)
         }
 
         async fn completion_handle(
@@ -1591,6 +1734,7 @@ pub(crate) mod agent {
                     id,
                     acknowledgements,
                     None,
+                    None,
                 ));
                 let handle = ExecHandle::new(id, events, None, client, None);
                 let control = handle.control();
@@ -1741,6 +1885,7 @@ pub(crate) mod agent {
                 1,
                 None,
                 None,
+                None,
             )
             .await;
             assert!(matches!(
@@ -1774,6 +1919,7 @@ pub(crate) mod agent {
                 1,
                 None,
                 None,
+                None,
             )
             .await;
             assert!(matches!(
@@ -1790,6 +1936,146 @@ pub(crate) mod agent {
                     .unwrap()
                     .contains("process exit is unconfirmed")
             );
+        }
+
+        /// Start a command with piped stdin, so the request is all the session sends by itself.
+        async fn start_piped(connection: AgentConnection, cmd: &str) -> ExecHandle {
+            let opts = ExecOptions {
+                stdin: StdinMode::Pipe,
+                ..Default::default()
+            };
+            let config = SandboxConfig::default();
+
+            start_session(
+                super::super::DefaultEnvPolicy::Keep,
+                connection,
+                "sandbox",
+                &config,
+                ExecSessionSpec {
+                    cmd: cmd.to_owned(),
+                    opts,
+                    size: (24, 80),
+                    explicit_argv: true,
+                },
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn expect_request(peer: &mut tokio::io::DuplexStream) -> Message {
+            let message = tokio::time::timeout(Duration::from_secs(2), codec::read_message(peer))
+                .await
+                .expect("the request arrives")
+                .unwrap();
+            assert_eq!(message.t, MessageType::ExecRequest);
+
+            message
+        }
+
+        async fn guest_started(peer: &mut tokio::io::DuplexStream, id: u32) {
+            let started =
+                Message::with_payload(MessageType::ExecStarted, id, &ExecStarted { pid: 7 })
+                    .unwrap();
+            codec::write_message(peer, &started).await.unwrap();
+        }
+
+        async fn guest_exited(peer: &mut tokio::io::DuplexStream, id: u32) {
+            let exited =
+                Message::with_payload(MessageType::ExecExited, id, &ExecExited { code: 0 })
+                    .unwrap();
+            codec::write_message(peer, &exited).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn finished_session_hands_its_connection_back_when_every_owner_lets_go() {
+            let (connection, mut peer, pool) = pooled_agent_connection().await;
+            let mut handle = start_piped(connection, "true").await;
+            let request = expect_request(&mut peer).await;
+            guest_started(&mut peer, request.id).await;
+            guest_exited(&mut peer, request.id).await;
+
+            let output = handle.collect().await.unwrap();
+            let control = handle.control();
+            drop(handle);
+            assert_eq!(
+                pool.count(),
+                0,
+                "a control handle still owns the connection"
+            );
+            drop(control);
+
+            assert!(output.status().success);
+            assert_eq!(pool.count(), 1);
+            expect_silence(&mut peer).await;
+        }
+
+        #[tokio::test]
+        async fn abandoned_session_closes_its_connection() {
+            let (connection, mut peer, pool) = pooled_agent_connection().await;
+            let handle = start_piped(connection, "sleep").await;
+            let request = expect_request(&mut peer).await;
+            guest_started(&mut peer, request.id).await;
+
+            drop(handle);
+            let next = tokio::time::timeout(Duration::from_secs(2), codec::read_message(&mut peer))
+                .await
+                .expect("the far end sees the connection close");
+
+            // Closing is the whole signal: no kill is sent in-band first.
+            assert!(next.is_err());
+            assert_eq!(pool.count(), 0);
+        }
+
+        #[tokio::test]
+        async fn session_that_never_started_hands_its_connection_back() {
+            let (connection, mut peer, pool) = pooled_agent_connection().await;
+            let mut handle = start_piped(connection, "missing").await;
+            let request = expect_request(&mut peer).await;
+            let refusal = ExecFailed {
+                kind: ExecFailureKind::Other,
+                errno: None,
+                errno_name: None,
+                message: "no such file".into(),
+                stage: None,
+            };
+            let failed =
+                Message::with_payload(MessageType::ExecFailed, request.id, &refusal).unwrap();
+            codec::write_message(&mut peer, &failed).await.unwrap();
+
+            let event = handle.recv().await;
+            drop(handle);
+
+            assert!(matches!(event, Some(ExecEvent::Failed(_))));
+            assert_eq!(pool.count(), 1);
+        }
+
+        #[tokio::test]
+        async fn cancelled_start_closes_its_connection() {
+            let (connection, mut peer, pool) = pooled_agent_connection().await;
+            let config = SandboxConfig::default();
+            let opts = ExecOptions {
+                stdin: StdinMode::Pipe,
+                ..Default::default()
+            };
+            let mut starting = Box::pin(start_session(
+                super::super::DefaultEnvPolicy::Keep,
+                connection,
+                "sandbox",
+                &config,
+                ExecSessionSpec {
+                    cmd: "sleep".to_owned(),
+                    opts,
+                    size: (24, 80),
+                    explicit_argv: true,
+                },
+            ));
+
+            // The caller gives up while the request is still on its way out.
+            assert!(futures::poll!(starting.as_mut()).is_pending());
+            drop(starting);
+
+            expect_closed(&mut peer).await;
+            assert_eq!(pool.count(), 0);
         }
     }
 }

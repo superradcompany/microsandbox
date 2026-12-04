@@ -323,16 +323,12 @@ async fn concurrent_clone_preparation_publishes_one_shared_session() {
             200,
             sandbox("original", "running"),
         ),
-        (
-            "GET",
-            "/v1/sandboxes/by-name/task",
-            200,
-            sandbox("original", "running"),
-        ),
     ])
     .await;
     let resource = Sandbox::ctx(context.as_ref()).get("task").await.unwrap();
     let clone = resource.clone();
+    // The second waiter reuses the confirmed-running cloud session published by
+    // the first without issuing a redundant status lookup.
     let (first, second) = tokio::join!(resource.prepare_runtime(), clone.prepare_runtime());
     let first = first.unwrap();
     let second = second.unwrap();
@@ -542,7 +538,7 @@ async fn status_wait_rejects_replacement_and_failed_observation() {
 }
 
 #[tokio::test]
-async fn retained_snapshot_rejects_replaced_source_before_capture() {
+async fn retained_checkpoint_rejects_replaced_source_before_capture() {
     let (context, server) = provider(vec![
         (
             "GET",
@@ -559,7 +555,7 @@ async fn retained_snapshot_rejects_replaced_source_before_capture() {
     ])
     .await;
     let resource = context.sandboxes().get("task").await.unwrap();
-    let result = resource.snapshot("saved").await;
+    let result = resource.checkpoint("saved").await;
     assert!(
         matches!(result, Err(MicrosandboxError::SandboxReplaced { .. })),
         "{result:?}"

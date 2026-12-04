@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{StreamExt, stream};
-use reqwest::Response;
-use reqwest::header::{ACCEPT, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue, USER_AGENT};
+use reqwest::{Body, Method, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -38,6 +38,9 @@ const CLOUD_READY_WAIT_TIMEOUT_SECS: u64 = 90;
 /// before reqwest's ordinary 30-second client timeout applies.
 const CLOUD_READY_HTTP_TIMEOUT: Duration = Duration::from_secs(95);
 
+/// Extra time a restart request waits beyond its shutdown timeout.
+const CLOUD_RESTART_HTTP_ALLOWANCE: Duration = Duration::from_secs(4 * 60);
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -62,6 +65,18 @@ enum CloudSseItem {
     Ignore,
 }
 
+/// How a volume file request bounds its time on the network.
+pub(in crate::context) enum FileTransfer {
+    /// Small request and response, bounded by the request timeout as a total.
+    Request,
+    /// File read: the request timeout bounds the wait for the response and
+    /// each wait for more data, not the whole transfer.
+    Download,
+    /// File write, retaining the ordinary total request timeout (or the custom
+    /// client's timeout). Body polling cannot measure transport write progress.
+    Upload(Body),
+}
+
 #[derive(Serialize)]
 struct CloudSandboxListQuery<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,6 +84,12 @@ struct CloudSandboxListQuery<'a> {
     limit: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     labels: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CloudSandboxRestartQuery {
+    force: bool,
+    timeout: u64,
 }
 
 #[derive(Serialize)]
@@ -89,22 +110,27 @@ struct CloudSandboxWaitQuery {
 impl RemoteContext {
     /// Authentication belongs to the destination, not the shared connection pool. A derived
     /// context can safely reuse a custom client without inheriting its default credentials.
-    pub(super) fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+    pub(super) fn request(&self, method: Method, url: &str) -> RequestBuilder {
         self.authorize_request(self.inner.http.request(method, url))
     }
 
-    pub(super) fn authorize_request(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> reqwest::RequestBuilder {
-        let request = request.header(
-            reqwest::header::AUTHORIZATION,
-            self.inner.authorization.clone(),
-        );
+    fn stream_request(&self, method: Method, url: &str) -> RequestBuilder {
+        self.apply_request_headers(self.inner.http.request(method, url))
+    }
+
+    pub(super) fn authorize_request(&self, request: RequestBuilder) -> RequestBuilder {
+        let request = self.apply_request_headers(request);
+        if self.inner.user_agent_header.is_some() {
+            request.timeout(self.inner.request_timeout)
+        } else {
+            request
+        }
+    }
+
+    fn apply_request_headers(&self, request: RequestBuilder) -> RequestBuilder {
+        let request = request.header(AUTHORIZATION, self.inner.authorization.clone());
         match &self.inner.user_agent_header {
-            Some(agent) => request
-                .header(reqwest::header::USER_AGENT, agent.clone())
-                .timeout(self.inner.request_timeout),
+            Some(agent) => request.header(USER_AGENT, agent.clone()),
             None => request,
         }
     }
@@ -121,7 +147,7 @@ impl RemoteContext {
         start: bool,
     ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
         let url = format!("{}/v1/sandboxes", self.inner.url);
-        let mut request = self.request(reqwest::Method::POST, &url).json(req);
+        let mut request = self.request(Method::POST, &url).json(req);
         if start {
             let query = CloudSandboxWaitQuery {
                 start: Some(true),
@@ -152,7 +178,7 @@ impl RemoteContext {
             labels,
         };
         let resp = self
-            .request(reqwest::Method::GET, &url)
+            .request(Method::GET, &url)
             .query(&params)
             .send()
             .await
@@ -162,17 +188,15 @@ impl RemoteContext {
 
     /// `GET /v1/sandboxes/by-name/:name`.
     pub async fn get_sandbox(&self, name: &str) -> MicrosandboxResult<CloudCreateSandboxResponse> {
-        let url = format!(
-            "{}/v1/sandboxes/by-name/{}",
-            self.inner.url,
-            urlencoding(name)
-        );
+        let path = format!("/v1/sandboxes/by-name/{}", urlencoding(name));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("GET {path}");
         let resp = self
-            .request(reqwest::Method::GET, &url)
+            .request(Method::GET, &url)
             .send()
             .await
-            .map_err(|e| cloud_io_error("GET /v1/sandboxes/by-name/:name", e))?;
-        decode_json(resp, "GET /v1/sandboxes/by-name/:name").await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
     }
 
     /// `GET /v1/sandboxes/:id` for identity-safe receiver operations.
@@ -180,13 +204,15 @@ impl RemoteContext {
         &self,
         id: &str,
     ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
-        let url = format!("{}/v1/sandboxes/{}", self.inner.url, urlencoding(id));
+        let path = format!("/v1/sandboxes/{}", urlencoding(id));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("GET {path}");
         let resp = self
-            .request(reqwest::Method::GET, &url)
+            .request(Method::GET, &url)
             .send()
             .await
-            .map_err(|e| cloud_io_error("GET /v1/sandboxes/:id", e))?;
-        decode_json(resp, "GET /v1/sandboxes/:id").await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
     }
 
     /// `POST /v1/sandboxes/by-name/:name/start`, waiting for readiness.
@@ -194,25 +220,23 @@ impl RemoteContext {
         &self,
         name: &str,
     ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
-        let url = format!(
-            "{}/v1/sandboxes/by-name/{}/start",
-            self.inner.url,
-            urlencoding(name)
-        );
+        let path = format!("/v1/sandboxes/by-name/{}/start", urlencoding(name));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("POST {path}");
         let query = CloudSandboxWaitQuery {
             start: None,
             wait_for: "running",
             wait_timeout: CLOUD_READY_WAIT_TIMEOUT_SECS,
         };
         let resp = self
-            .request(reqwest::Method::POST, &url)
+            .request(Method::POST, &url)
             .json(&serde_json::json!({}))
             .query(&query)
             .timeout(CLOUD_READY_HTTP_TIMEOUT)
             .send()
             .await
-            .map_err(|e| cloud_io_error("POST start", e))?;
-        decode_json(resp, "POST /v1/sandboxes/by-name/:name/start").await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
     }
 
     /// `POST /v1/sandboxes/:id/start`, waiting for readiness.
@@ -220,21 +244,73 @@ impl RemoteContext {
         &self,
         id: &str,
     ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
-        let url = format!("{}/v1/sandboxes/{}/start", self.inner.url, urlencoding(id));
+        let path = format!("/v1/sandboxes/{}/start", urlencoding(id));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("POST {path}");
         let query = CloudSandboxWaitQuery {
             start: None,
             wait_for: "running",
             wait_timeout: CLOUD_READY_WAIT_TIMEOUT_SECS,
         };
         let resp = self
-            .request(reqwest::Method::POST, &url)
+            .request(Method::POST, &url)
             .json(&serde_json::json!({}))
             .query(&query)
             .timeout(CLOUD_READY_HTTP_TIMEOUT)
             .send()
             .await
-            .map_err(|e| cloud_io_error("POST /v1/sandboxes/:id/start", e))?;
-        decode_json(resp, "POST /v1/sandboxes/:id/start").await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
+    }
+
+    /// `POST /v1/sandboxes/:id/restart`.
+    pub(in crate::context) async fn restart_sandbox_by_id(
+        &self,
+        id: &str,
+        force: bool,
+        timeout_secs: u64,
+    ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
+        let url = format!(
+            "{}/v1/sandboxes/{}/restart",
+            self.inner.url,
+            urlencoding(id)
+        );
+        let query = CloudSandboxRestartQuery {
+            force,
+            timeout: timeout_secs,
+        };
+        let http_timeout =
+            Duration::from_secs(timeout_secs).saturating_add(CLOUD_RESTART_HTTP_ALLOWANCE);
+        let resp = self
+            .request(Method::POST, &url)
+            .json(&serde_json::json!({}))
+            .query(&query)
+            .timeout(http_timeout)
+            .send()
+            .await
+            .map_err(|e| cloud_io_error("POST /v1/sandboxes/:id/restart", e))?;
+        if resp.status() != StatusCode::NOT_FOUND {
+            return decode_json(resp, "POST /v1/sandboxes/:id/restart").await;
+        }
+
+        // A missing sandbox carries an error code; a bare 404 is an API
+        // without this route.
+        let body_text = resp.text().await.unwrap_or_default();
+        let typed: Option<CloudErrorBody> = serde_json::from_str(&body_text).ok();
+        if cloud_error_code(typed.as_ref()).is_none() {
+            return Err(MicrosandboxError::unsupported(
+                Operation::SandboxRestart,
+                UnsupportedReason::NotAvailable(
+                    "this Microsandbox Cloud API does not support restart yet".into(),
+                ),
+            ));
+        }
+        Err(cloud_http_error(
+            404,
+            typed.as_ref(),
+            &body_text,
+            "POST /v1/sandboxes/:id/restart",
+        ))
     }
 
     /// `POST /v1/sandboxes/:id/plan`, a dry run whose body carries no secret value.
@@ -245,7 +321,7 @@ impl RemoteContext {
     ) -> MicrosandboxResult<SandboxModificationPlan> {
         let url = format!("{}/v1/sandboxes/{}/plan", self.inner.url, urlencoding(id));
         let resp = self
-            .request(reqwest::Method::POST, &url)
+            .request(Method::POST, &url)
             .json(req)
             .send()
             .await
@@ -264,7 +340,7 @@ impl RemoteContext {
         timeout: Duration,
     ) -> Result<Response, reqwest::Error> {
         let url = format!("{}/v1/sandboxes/{}", self.inner.url, urlencoding(id));
-        self.request(reqwest::Method::PATCH, &url)
+        self.request(Method::PATCH, &url)
             .json(req)
             .timeout(timeout)
             .send()
@@ -273,18 +349,16 @@ impl RemoteContext {
 
     /// `POST /v1/sandboxes/by-name/:name/stop`.
     pub async fn stop_sandbox(&self, name: &str) -> MicrosandboxResult<CloudCreateSandboxResponse> {
-        let url = format!(
-            "{}/v1/sandboxes/by-name/{}/stop",
-            self.inner.url,
-            urlencoding(name)
-        );
+        let path = format!("/v1/sandboxes/by-name/{}/stop", urlencoding(name));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("POST {path}");
         let resp = self
-            .request(reqwest::Method::POST, &url)
+            .request(Method::POST, &url)
             .json(&serde_json::json!({}))
             .send()
             .await
-            .map_err(|e| cloud_io_error("POST stop", e))?;
-        decode_json(resp, "POST /v1/sandboxes/by-name/:name/stop").await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
     }
 
     /// `POST /v1/sandboxes/:id/stop` for identity-safe receiver operations.
@@ -292,30 +366,30 @@ impl RemoteContext {
         &self,
         id: &str,
     ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
-        let url = format!("{}/v1/sandboxes/{}/stop", self.inner.url, urlencoding(id));
+        let path = format!("/v1/sandboxes/{}/stop", urlencoding(id));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("POST {path}");
         let resp = self
-            .request(reqwest::Method::POST, &url)
+            .request(Method::POST, &url)
             .json(&serde_json::json!({}))
             .send()
             .await
-            .map_err(|e| cloud_io_error("POST /v1/sandboxes/:id/stop", e))?;
-        decode_json(resp, "POST /v1/sandboxes/:id/stop").await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
     }
 
     /// `DELETE /v1/sandboxes/by-name/:name`. Returns the typed `MessageResponse`
     /// returned by the API.
     pub async fn destroy_sandbox(&self, name: &str) -> MicrosandboxResult<CloudMessageResponse> {
-        let url = format!(
-            "{}/v1/sandboxes/by-name/{}",
-            self.inner.url,
-            urlencoding(name)
-        );
+        let path = format!("/v1/sandboxes/by-name/{}", urlencoding(name));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("DELETE {path}");
         let resp = self
-            .request(reqwest::Method::DELETE, &url)
+            .request(Method::DELETE, &url)
             .send()
             .await
-            .map_err(|e| cloud_io_error("DELETE /v1/sandboxes/by-name/:name", e))?;
-        decode_json(resp, "DELETE /v1/sandboxes/by-name/:name").await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
     }
 
     /// `DELETE /v1/sandboxes/:id` for identity-safe receiver operations.
@@ -323,13 +397,15 @@ impl RemoteContext {
         &self,
         id: &str,
     ) -> MicrosandboxResult<CloudMessageResponse> {
-        let url = format!("{}/v1/sandboxes/{}", self.inner.url, urlencoding(id));
+        let path = format!("/v1/sandboxes/{}", urlencoding(id));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("DELETE {path}");
         let resp = self
-            .request(reqwest::Method::DELETE, &url)
+            .request(Method::DELETE, &url)
             .send()
             .await
-            .map_err(|e| cloud_io_error("DELETE /v1/sandboxes/:id", e))?;
-        decode_json(resp, "DELETE /v1/sandboxes/:id").await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
     }
 
     /// Stream logs from `GET /v1/sandboxes/:id/logs`.
@@ -384,19 +460,24 @@ impl RemoteContext {
         }
 
         let mut request = self
-            .request(reqwest::Method::GET, &url)
+            .stream_request(Method::GET, &url)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
         if let LogStreamStart::From(cursor) = &opts.start {
             request = request.header(HeaderName::from_static("last-event-id"), cursor.to_string());
         }
 
-        let resp = request
-            .send()
+        let resp = tokio::time::timeout(self.inner.request_timeout, request.send())
             .await
+            .map_err(|_| {
+                MicrosandboxError::Custom(format!(
+                    "log stream: no response within {:?}",
+                    self.inner.request_timeout
+                ))
+            })?
             .map_err(|e| cloud_io_error("GET /v1/sandboxes/:id/logs", e))?;
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = error_body_text(resp, Some(self.inner.request_timeout)).await;
             let typed: Option<CloudErrorBody> = serde_json::from_str(&body_text).ok();
             return Err(cloud_http_error(
                 status.as_u16(),
@@ -425,7 +506,7 @@ impl RemoteContext {
     pub(in crate::context) async fn list_volumes(&self) -> MicrosandboxResult<Vec<CloudVolume>> {
         let url = format!("{}/v1/volumes", self.inner.url);
         let resp = self
-            .request(reqwest::Method::GET, &url)
+            .request(Method::GET, &url)
             .send()
             .await
             .map_err(|e| cloud_io_error("GET /v1/volumes", e))?;
@@ -436,7 +517,7 @@ impl RemoteContext {
     pub(in crate::context) async fn get_default_volume(&self) -> MicrosandboxResult<CloudVolume> {
         let url = format!("{}/v1/volumes/default", self.inner.url);
         let resp = self
-            .request(reqwest::Method::GET, &url)
+            .request(Method::GET, &url)
             .send()
             .await
             .map_err(|e| cloud_io_error("GET /v1/volumes/default", e))?;
@@ -460,7 +541,7 @@ impl RemoteContext {
         }
         let url = format!("{}/v1/volumes", self.inner.url);
         let resp = self
-            .request(reqwest::Method::POST, &url)
+            .request(Method::POST, &url)
             .json(&body)
             .send()
             .await
@@ -475,7 +556,7 @@ impl RemoteContext {
     ) -> MicrosandboxResult<CloudMessageResponse> {
         let url = format!("{}/v1/volumes/{}", self.inner.url, urlencoding(id));
         let resp = self
-            .request(reqwest::Method::DELETE, &url)
+            .request(Method::DELETE, &url)
             .send()
             .await
             .map_err(|e| cloud_io_error("DELETE /v1/volumes/:id", e))?;
@@ -498,12 +579,12 @@ impl RemoteContext {
     /// Send a volume filesystem request and preserve the streaming response.
     pub(in crate::context) async fn volume_file_request(
         &self,
-        method: reqwest::Method,
+        method: Method,
         id: &str,
         suffix: &str,
         headers: &[(&str, String)],
         json: Option<serde_json::Value>,
-        body: Option<reqwest::Body>,
+        transfer: FileTransfer,
     ) -> MicrosandboxResult<Response> {
         let url = format!(
             "{}/v1/volumes/{}/files{}",
@@ -511,27 +592,80 @@ impl RemoteContext {
             urlencoding(id),
             suffix
         );
-        let mut request = self.request(method, &url);
+        let download = matches!(&transfer, FileTransfer::Download);
+        let mut request = if download {
+            self.stream_request(method, &url)
+        } else {
+            self.request(method, &url)
+        };
         for (name, value) in headers {
             request = request.header(*name, value);
         }
         if let Some(json) = json {
             request = request.json(&json);
         }
-        if let Some(body) = body {
+        if let FileTransfer::Upload(body) = transfer {
             request = request.body(body);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| cloud_io_error("volume filesystem request", e))?;
-        ensure_success(response, "volume filesystem request").await
+        let response = if download {
+            tokio::time::timeout(self.inner.request_timeout, request.send())
+                .await
+                .map_err(|_| {
+                    MicrosandboxError::Custom(format!(
+                        "volume read: no response within {:?}",
+                        self.inner.request_timeout
+                    ))
+                })?
+                .map_err(|e| cloud_io_error("volume filesystem request", e))?
+        } else {
+            request
+                .send()
+                .await
+                .map_err(|e| cloud_io_error("volume filesystem request", e))?
+        };
+        ensure_success_with_timeout(
+            response,
+            "volume filesystem request",
+            download.then_some(self.inner.request_timeout),
+        )
+        .await
     }
 }
 
 //--------------------------------------------------------------------------------------------------
 // Functions: HTTP helpers
 //--------------------------------------------------------------------------------------------------
+
+/// Stream a volume file read, failing when no data arrives within `timeout`.
+pub(super) fn volume_download_stream(
+    response: Response,
+    timeout: Duration,
+) -> Pin<Box<dyn futures::Stream<Item = MicrosandboxResult<Bytes>> + Send>> {
+    let chunks = Box::pin(response.bytes_stream());
+    let stream = stream::unfold((chunks, false), move |(mut chunks, finished)| async move {
+        if finished {
+            return None;
+        }
+
+        match tokio::time::timeout(timeout, chunks.next()).await {
+            Ok(Some(Ok(bytes))) => Some((Ok(bytes), (chunks, false))),
+            Ok(Some(Err(error))) => Some((
+                Err(MicrosandboxError::Custom(format!(
+                    "volume read failed: {error}"
+                ))),
+                (chunks, true),
+            )),
+            Ok(None) => None,
+            Err(_) => Some((
+                Err(MicrosandboxError::Custom(format!(
+                    "volume read stalled: no data for {timeout:?}"
+                ))),
+                (chunks, true),
+            )),
+        }
+    });
+    Box::pin(stream)
+}
 
 /// Parse a JSON response into `T`, mapping HTTP errors to typed
 /// `MicrosandboxError` variants. Tries to decode the cloud API's typed error body
@@ -558,11 +692,19 @@ pub(super) async fn decode_json<T: serde::de::DeserializeOwned>(
 }
 
 pub(super) async fn ensure_success(resp: Response, op: &str) -> MicrosandboxResult<Response> {
+    ensure_success_with_timeout(resp, op, None).await
+}
+
+async fn ensure_success_with_timeout(
+    resp: Response,
+    op: &str,
+    timeout: Option<Duration>,
+) -> MicrosandboxResult<Response> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
     }
-    let body_text = resp.text().await.unwrap_or_default();
+    let body_text = error_body_text(resp, timeout).await;
     let typed: Option<CloudErrorBody> = serde_json::from_str(&body_text).ok();
     Err(cloud_http_error(
         status.as_u16(),
@@ -570,6 +712,17 @@ pub(super) async fn ensure_success(resp: Response, op: &str) -> MicrosandboxResu
         &body_text,
         op,
     ))
+}
+
+async fn error_body_text(resp: Response, timeout: Option<Duration>) -> String {
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, resp.text())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => resp.text().await.unwrap_or_default(),
+    }
 }
 
 pub(super) fn cloud_io_error(op: &str, e: reqwest::Error) -> MicrosandboxError {
@@ -620,6 +773,17 @@ pub(super) fn cloud_http_error(
         Some("invalid_request") | Some("invalid_sandbox_config") | Some("invalid_volume_path") => {
             return MicrosandboxError::InvalidConfig(message);
         }
+        Some(
+            "invalid_pagination"
+            | "invalid_snapshot_name"
+            | "invalid_snapshot_path"
+            | "invalid_snapshot_source"
+            | microsandbox_types::CLOUD_MODIFICATION_FAILED,
+        ) if matches!(status, 400 | 422) => {
+            // Preserve known API client-rejection contracts without classifying
+            // an unrecognized proxy response from its HTTP status alone.
+            return MicrosandboxError::InvalidConfig(message);
+        }
         Some("orchestrator_unreachable") | Some("nomad_job_failed") => {
             return MicrosandboxError::Runtime(message);
         }
@@ -632,8 +796,9 @@ pub(super) fn cloud_http_error(
         _ => {}
     }
 
+    // A proxy or a misrouted request can also return 400/422. Only the explicit
+    // validation codes above establish that the caller's configuration is wrong.
     match status {
-        400 | 422 => MicrosandboxError::InvalidConfig(message),
         404 if op.contains("/v1/snapshots") || op.contains("/v1/snapshot-operations") => {
             MicrosandboxError::SnapshotNotFound(message)
         }
@@ -663,7 +828,16 @@ async fn parse_cloud_log_sse(
 ) {
     let mut buffer = Vec::new();
 
-    while let Some(chunk) = chunks.next().await {
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            chunk = chunks.next() => chunk,
+        };
+        let Some(chunk) = chunk else {
+            return;
+        };
+
         match chunk {
             Ok(bytes) => buffer.extend_from_slice(&bytes),
             Err(error) => {
@@ -844,7 +1018,157 @@ pub(super) fn urlencoding(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
     use super::*;
+    use crate::test_support;
+
+    #[test]
+    fn unexpected_http_errors_preserve_status_and_server_message() {
+        let raw = "Connection header did not include upgrade";
+        for status in [400, 405, 422, 500, 503] {
+            for body in [
+                None,
+                Some(
+                    serde_json::from_value::<CloudErrorBody>(
+                        serde_json::json!({"error": {"code": "routing_error", "message": raw}}),
+                    )
+                    .unwrap(),
+                ),
+            ] {
+                let error = cloud_http_error(status, body.as_ref(), raw, "GET /v1/sandboxes");
+                let MicrosandboxError::CloudHttp {
+                    status: actual,
+                    code,
+                    message,
+                } = error
+                else {
+                    panic!("unexpected server error was misclassified: {error:?}");
+                };
+                assert_eq!(actual, status);
+                assert_eq!(code.as_deref(), body.as_ref().map(|_| "routing_error"));
+                assert_eq!(message, format!("GET /v1/sandboxes: {raw}"));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_validation_codes_keep_invalid_config_classification() {
+        for code in [
+            "invalid_request",
+            "invalid_sandbox_config",
+            "invalid_volume_path",
+            "invalid_pagination",
+            "invalid_snapshot_name",
+            "invalid_snapshot_path",
+            "invalid_snapshot_source",
+            microsandbox_types::CLOUD_MODIFICATION_FAILED,
+        ] {
+            for status in [400, 422] {
+                // Both API error envelopes have shipped; keep their existing classification.
+                for value in [
+                    serde_json::json!({"code": code, "message": "invalid field"}),
+                    serde_json::json!({"error": {"code": code, "message": "invalid field"}}),
+                ] {
+                    let body = serde_json::from_value(value).unwrap();
+                    assert!(matches!(
+                        cloud_http_error(status, Some(&body), "", "POST /v1/sandboxes"),
+                        MicrosandboxError::InvalidConfig(message) if message.contains("invalid field")
+                    ));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_errors_identify_the_actual_encoded_request_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = test_support::cloud_backend(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "test-key-not-for-diagnostics",
+        )
+        .unwrap();
+        let operations = [
+            ("GET", "/v1/sandboxes/by-name/team%20agent%2Fone"),
+            ("POST", "/v1/sandboxes/by-name/team%20agent%2Fone/start"),
+            ("POST", "/v1/sandboxes/by-name/team%20agent%2Fone/stop"),
+            ("DELETE", "/v1/sandboxes/by-name/team%20agent%2Fone"),
+            ("GET", "/v1/sandboxes/sandbox-id"),
+            ("POST", "/v1/sandboxes/sandbox-id/start"),
+            ("POST", "/v1/sandboxes/sandbox-id/stop"),
+            ("DELETE", "/v1/sandboxes/sandbox-id"),
+        ];
+        let server = tokio::spawn(async move {
+            for (method, path) in operations {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let query = if path.ends_with("/start") {
+                    "?wait_for=running&wait_timeout=90"
+                } else {
+                    ""
+                };
+                assert_eq!(line.trim(), format!("{method} {path}{query} HTTP/1.1"));
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).await.unwrap();
+                let body = "Connection header did not include upgrade";
+                reader.get_mut().write_all(format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        for (index, (method, path)) in operations.into_iter().enumerate() {
+            let error = tokio::time::timeout(Duration::from_secs(5), async {
+                match index {
+                    0 => backend.get_sandbox("team agent/one").await.unwrap_err(),
+                    1 => backend.start_sandbox("team agent/one").await.unwrap_err(),
+                    2 => backend.stop_sandbox("team agent/one").await.unwrap_err(),
+                    3 => backend.destroy_sandbox("team agent/one").await.unwrap_err(),
+                    4 => backend.get_sandbox_by_id("sandbox-id").await.unwrap_err(),
+                    5 => backend.start_sandbox_by_id("sandbox-id").await.unwrap_err(),
+                    6 => backend.stop_sandbox_by_id("sandbox-id").await.unwrap_err(),
+                    _ => backend
+                        .destroy_sandbox_by_id("sandbox-id")
+                        .await
+                        .unwrap_err(),
+                }
+            })
+            .await
+            .unwrap();
+            let MicrosandboxError::CloudHttp {
+                status,
+                code,
+                message,
+            } = error
+            else {
+                panic!("unexpected server error was misclassified: {error:?}");
+            };
+            assert_eq!(status, 400);
+            assert_eq!(code, None);
+            assert_eq!(
+                message,
+                format!("{method} {path}: Connection header did not include upgrade")
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn unauthorized_errors_keep_their_type_and_explain_credential_recovery() {

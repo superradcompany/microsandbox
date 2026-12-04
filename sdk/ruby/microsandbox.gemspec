@@ -22,6 +22,7 @@ Gem::Specification.new do |spec|
   spec.files = Dir.chdir(__dir__) do
     Dir["lib/**/*.rb", "ext/**/*", "Rakefile", "microsandbox.gemspec", "README.md", "LICENSE"]
       .reject { |path| path == "ext/microsandbox/target" || path.start_with?("ext/microsandbox/target/") }
+      .select { |path| File.file?(path) }
   end
   spec.require_paths = ["lib"]
   spec.extensions = ["ext/microsandbox/extconf.rb"]

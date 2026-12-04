@@ -9,7 +9,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use console::style;
 use microsandbox_cli::{
     commands::{
-        completion, context, image, install, pull, registry,
+        check, completion, context, image, install, pull, registry,
         sandbox::{self, SandboxCommands},
         self_cmd, service,
         snapshot::{self, SnapshotCommands},
@@ -27,9 +27,9 @@ const TOP_LEVEL_COMMAND_GROUPS: &[CommandGroup] = &[
     CommandGroup {
         heading: "Sandboxes",
         commands: &[
-            "run", "create", "restore", "modify", "start", "stop", "pause", "resume", "fork",
-            "restart", "wait", "ping", "touch", "list", "status", "metrics", "remove", "exec",
-            "copy", "logs", "ssh", "inspect", "sandbox",
+            "run", "create", "check", "restore", "modify", "start", "stop", "pause", "resume",
+            "fork", "restart", "wait", "ping", "touch", "list", "status", "metrics", "remove",
+            "exec", "copy", "logs", "ssh", "inspect", "sandbox",
         ],
     },
     CommandGroup {
@@ -96,9 +96,24 @@ enum Commands {
     #[command(hide = true)]
     Machine(Box<MachineArgs>),
 
+    /// Apply ordered edits to a private staged disk in an isolated VM (internal).
+    #[command(name = "__snapshot-editor", hide = true)]
+    SnapshotEditor {
+        firmware: std::path::PathBuf,
+        scratch: std::path::PathBuf,
+        chain: std::path::PathBuf,
+        lower: Option<std::path::PathBuf>,
+    },
+
     /// Report launch wire capabilities without initializing a backend.
     #[command(name = "__launch-protocol", hide = true)]
     LaunchProtocol,
+
+    /// Validate inputs without starting a sandbox.
+    Check {
+        #[command(subcommand)]
+        command: check::CheckCommands,
+    },
 
     /// Manage sandboxes (also available as top-level commands).
     #[command(visible_alias = "sbx")]
@@ -358,6 +373,11 @@ fn main() {
         unsafe { std::env::set_var("MSB_PATH", &exe) };
     }
 
+    // Launch checks of this executable read its advertisement in-process.
+    // Registered first, which keeps the window for a replacement of this file
+    // short. If registration fails, they probe this executable as before.
+    let _ = microsandbox::runtime::register_own_runtime(own_launch_capabilities);
+
     // Handle --tree before Cli::parse() so it works even when
     // required arguments (e.g. `msb run --tree`) are missing.
     if std::env::args_os().any(|arg| arg == "--tree")
@@ -385,29 +405,27 @@ fn main() {
             "--local/--remote apply only to sandbox, volume, snapshot and context inspection commands").exit();
     }
     let exit_code = match command {
+        Commands::SnapshotEditor {
+            firmware,
+            scratch,
+            chain,
+            lower,
+        } => {
+            if let Err(error) = microsandbox_runtime::vm::enter_snapshot_editor(
+                &firmware,
+                &scratch,
+                &chain,
+                lower.as_deref(),
+            ) {
+                eprintln!("snapshot editor: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Commands::LaunchProtocol => {
-            println!(
-                "{}",
-                serde_json::to_string(&microsandbox_runtime::launch::LaunchCapabilities {
-                    storage_reader: microsandbox_filesystem::agentd::EMBEDDED_STORAGE_READER,
-                    protected_guest_state: true,
-                    protocols: vec![2, 1],
-                    required_restore_backing: true,
-                    tcp_accept_queue_size: true,
-                    max_inbound_tcp_connections: cfg!(feature = "net"),
-                    http_deny_message: cfg!(feature = "net"),
-                    http_deny_json: cfg!(feature = "net"),
-                    http_connect_proxy: cfg!(feature = "net"),
-                    http_connect_proxy_auth: cfg!(feature = "net"),
-                    guest_clock: true,
-                    fs_state_limit: true,
-                    nested_virt: Some(
-                        microsandbox_runtime::nested_virt_supported().unwrap_or(false)
-                    ),
-                    exec_limits: true,
-                })
-                .expect("serialize capabilities")
-            );
+            let capabilities =
+                serde_json::to_value(own_launch_capabilities()).expect("serialize capabilities");
+            println!("{capabilities}");
             return;
         }
         // Sandbox process entry — never returns (VMM takes over).
@@ -623,6 +641,15 @@ fn render_anyhow_error(err: &anyhow::Error) -> i32 {
     }) {
         return 1;
     }
+    // A nested boot error may explain why the candidate failed, but the original
+    // sandbox's recovery outcome determines the action to show the CLI caller.
+    if let Some(hint) = replacement_restart_hint(err) {
+        microsandbox_cli::ui::error_with_lines(
+            &err.to_string(),
+            &[microsandbox_cli::ui::ErrorLine::Hint(&hint)],
+        );
+        return 1;
+    }
     if let Some((name, boot_err)) = find_boot_start_in_chain(err) {
         microsandbox_cli::boot_error_render::render(&name, &boot_err);
         return 1;
@@ -666,6 +693,21 @@ fn render_anyhow_error(err: &anyhow::Error) -> i32 {
     }
     microsandbox_cli::ui::error(&err.to_string());
     1
+}
+
+/// Translate an SDK replacement outcome into a CLI restart instruction.
+fn replacement_restart_hint(error: &anyhow::Error) -> Option<String> {
+    error.chain().find_map(|cause| {
+        match cause.downcast_ref::<microsandbox::MicrosandboxError>()? {
+            microsandbox::MicrosandboxError::ReplacementStopped { name, .. } => {
+                Some(format!("Restart with: msb start {name}"))
+            }
+            microsandbox::MicrosandboxError::ReplacementRecoveryPending { name, .. } => Some(
+                format!("After resolving the recovery error, retry: msb start {name}"),
+            ),
+            _ => None,
+        }
+    })
 }
 
 /// Walk the chain looking for a Windows host setup failure.
@@ -747,15 +789,41 @@ fn extract_quoted_token_str(s: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+/// What this executable advertises to `__launch-protocol` probes and, without
+/// a probe, to its own launch checks.
+fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities {
+    microsandbox_runtime::launch::LaunchCapabilities {
+        storage_reader: microsandbox_filesystem::agentd::EMBEDDED_STORAGE_READER,
+        protected_guest_state: true,
+        header_fields: Some(cfg!(feature = "net")),
+        protocols: vec![2, 1],
+        required_restore_backing: true,
+        tcp_accept_queue_size: true,
+        max_inbound_tcp_connections: cfg!(feature = "net"),
+        http_deny_message: cfg!(feature = "net"),
+        http_deny_json: cfg!(feature = "net"),
+        http_connect_proxy: cfg!(feature = "net"),
+        http_connect_proxy_auth: cfg!(feature = "net"),
+        guest_clock: true,
+        fs_state_limit: true,
+        configuration_retention: true,
+        nested_virt: Some(microsandbox_runtime::nested_virt_supported().unwrap_or(false)),
+        exec_limits: true,
+        multi_tenant: cfg!(feature = "net"),
+        deferred_command_bindings: true,
+        restored_exec_limits: true,
+    }
+}
+
 fn run_async_command_anyhow(
     command: Commands,
     log_level: Option<microsandbox::LogLevel>,
     selected: Option<microsandbox::ContextKind>,
 ) -> anyhow::Result<()> {
-    // Internal maintenance commands do not execute sandbox operations and
-    // must remain usable while diagnosing an invalid backend configuration.
+    // Checks and maintenance commands that do not need an async runtime.
     let command = match command {
         Commands::SchemaBaseline(args) => return self_cmd::run_schema_baseline(args),
+        Commands::Check { command } => return check::run(command),
         command => command,
     };
 
@@ -796,11 +864,13 @@ fn run_async_command_anyhow(
         }
 
         let result = match command {
-            Commands::Machine(_) | Commands::LaunchProtocol => {
+            Commands::Machine(_) | Commands::LaunchProtocol | Commands::SnapshotEditor { .. } => {
                 unreachable!("handled before Tokio starts")
             }
             Commands::SandboxShortcut(_) => unreachable!("normalized before dispatch"),
-            Commands::SchemaBaseline(_) => unreachable!("handled before backend resolution"),
+            Commands::SchemaBaseline(_) | Commands::Check { .. } => {
+                unreachable!("handled before Tokio starts")
+            }
             Commands::Context(args) => context::run(args),
             #[cfg(windows)]
             Commands::WindowsSelfSwap(args) => self_cmd::run_windows_self_swap(args).await,
@@ -898,6 +968,7 @@ fn is_backend_independent_command(command: &Commands) -> bool {
     match command {
         Commands::Context(args) => args.command.is_some(),
         Commands::SchemaBaseline(_)
+        | Commands::Check { .. }
         | Commands::Doctor(_)
         | Commands::Update(_)
         | Commands::Downgrade(_)
@@ -912,6 +983,39 @@ fn is_backend_independent_command(command: &Commands) -> bool {
 #[cfg(test)]
 mod command_tests {
     use super::*;
+
+    #[test]
+    fn replacement_errors_preserve_sdk_context_and_offer_cli_recovery() {
+        use microsandbox::MicrosandboxError;
+
+        let launch_error = || Box::new(MicrosandboxError::Runtime("candidate boot failed".into()));
+        let stopped = MicrosandboxError::ReplacementStopped {
+            name: "original".into(),
+            original_id: 37,
+            source: launch_error(),
+        };
+        let pending = MicrosandboxError::ReplacementRecoveryPending {
+            name: "original".into(),
+            original_id: 37,
+            source: launch_error(),
+            recovery: Box::new(MicrosandboxError::Runtime("catalog busy".into())),
+        };
+        assert!(pending.to_string().contains("catalog busy"));
+        for (failure, hint) in [
+            (stopped, "Restart with: msb start original"),
+            (
+                pending,
+                "After resolving the recovery error, retry: msb start original",
+            ),
+        ] {
+            let message = failure.to_string();
+            assert!(message.contains("original") && message.contains("ID 37"));
+            assert!(message.contains("candidate boot failed") && !message.contains("msb start"));
+            let wrapped = anyhow::Error::new(failure).context("creating sandbox");
+            assert_eq!(replacement_restart_hint(&wrapped).as_deref(), Some(hint));
+        }
+        assert!(replacement_restart_hint(&anyhow::anyhow!("unrelated failure")).is_none());
+    }
 
     fn parse_sandbox(args: &[&str]) -> SandboxCommands {
         let argv = std::iter::once("msb")
@@ -1098,6 +1202,7 @@ mod command_tests {
                     path: "/saved/snapshot.tar".into(),
                     snapshot_id: "snap_test".into(),
                     digest: "digest".into(),
+                    head_update: None,
                 }),
                 detail: "thaw acknowledgement timed out".into(),
                 publication_error: None,
@@ -1337,8 +1442,7 @@ mod command_tests {
             vec!["snaps"],
         ] {
             let cli =
-                Cli::try_parse_from(["msb"].into_iter().chain(prefix).chain(["--group", "app"]))
-                    .unwrap();
+                Cli::try_parse_from(["msb"].into_iter().chain(prefix).chain(["app"])).unwrap();
             let args = match cli.command {
                 Commands::Snapshots(args) => args,
                 Commands::Snapshot(snapshot::SnapshotArgs {
@@ -1492,7 +1596,8 @@ mod sandbox_command_tests {
             let short = parse_sandbox(
                 prefix,
                 &[
-                    "modify", "demo", "-c", "2", "-m", "1G", "-e", "A=B", "-w", "/work",
+                    "modify", "demo", "-c", "2", "-m", "1G", "-e", "A=B", "-w", "/work", "--wait",
+                    "-t", "30",
                 ],
             );
             let long = parse_sandbox(
@@ -1508,6 +1613,9 @@ mod sandbox_command_tests {
                     "A=B",
                     "--workdir",
                     "/work",
+                    "--wait",
+                    "--timeout",
+                    "30",
                 ],
             );
             assert_eq!(format!("{short:?}"), format!("{long:?}"));
@@ -1808,7 +1916,7 @@ mod sandbox_command_tests {
                     "accepted {prefix:?} restore {extra:?}"
                 );
             }
-            // The old create/run route must fail, not parse as an ordinary fresh boot.
+            // Canonical create/run accepts a source without extending deprecated restore.
             for verb in ["create", "run"] {
                 let argv = ["msb"].into_iter().chain(prefix.iter().copied()).chain([
                     verb,
@@ -1817,7 +1925,7 @@ mod sandbox_command_tests {
                     "--name",
                     "child",
                 ]);
-                assert!(Cli::try_parse_from(argv).is_err());
+                assert!(Cli::try_parse_from(argv).is_ok());
             }
         }
     }

@@ -91,13 +91,14 @@ pub unsafe extern "C" fn msb_context_create(
                 microsandbox::ContextKind::Local => "local",
                 microsandbox::ContextKind::Remote => "remote",
             };
+            let info = context.info()?;
             let handle = NEXT.fetch_add(1, Ordering::Relaxed);
             registry()
                 .write()
                 .map_err(|_| FfiError::internal("context registry lock poisoned"))?
                 .insert(handle, context);
             publication.store(handle, Ordering::Release);
-            Ok(serde_json::json!({"handle":handle,"kind":kind}).to_string())
+            Ok(serde_json::json!({"handle":handle,"kind":kind,"info":info}).to_string())
         }))
     });
     if !result.is_null() {
@@ -234,13 +235,13 @@ async fn persistent_operation(
             vec![Resource::Volume(builder.create().await?)]
         }
         "snapshot_get" => vec![Resource::snapshot(
-            context.snapshots().get(&request.name).await?,
+            context.checkpoints().get(&request.name).await?,
         )],
         "snapshot_open" => vec![Resource::snapshot(
-            context.snapshots().open(&request.name).await?,
+            context.checkpoints().open(&request.name).await?,
         )],
         "snapshot_list" => context
-            .snapshots()
+            .checkpoints()
             .list()
             .await?
             .into_iter()
@@ -248,7 +249,7 @@ async fn persistent_operation(
             .collect(),
         "snapshot_remove" => {
             context
-                .snapshots()
+                .checkpoints()
                 .remove(
                     &request.name,
                     request.args["force"].as_bool().unwrap_or(false),
@@ -280,6 +281,7 @@ async fn persistent_operation(
                         base: opts.base,
                         group: opts.group,
                         set_head: opts.set_head,
+                        maximum_disk_bytes: opts.maximum_disk_bytes,
                     },
                 )
                 .await?
@@ -299,7 +301,7 @@ async fn persistent_operation(
             );
         }
         "snapshot_read_group_head" => {
-            let head = context.snapshots().group_head(&request.name).await?;
+            let head = context.checkpoints().group_head(&request.name).await?;
             return Ok(serde_json::json!(head.map(|id| id.to_string())).to_string());
         }
         "snapshot_set_group_head" => {
@@ -309,7 +311,7 @@ async fn persistent_operation(
             let id = microsandbox::snapshot::SnapshotId::new(id)
                 .map_err(|e| FfiError::invalid_argument(e.to_string()))?;
             let update = context
-                .snapshots()
+                .checkpoints()
                 .set_group_head(&request.name, &id)
                 .await?;
             return serde_json::to_string(&update).map_err(|e| FfiError::internal(e.to_string()));

@@ -168,6 +168,11 @@ const SECRET_SUBSTITUTION_KEYS: readonly string[] = [
 
 /** Reject options that an older native library would accept but not apply. */
 export function requireModifyCapabilities(opts?: ModifyOptions, native: NativeBindings = napi): void {
+  if ((opts?.mounts?.length || opts?.mountsRemove?.length) && !native.supportsModifyMounts?.()) {
+    throw new UnsupportedOperationError(
+      "Native SDK does not support modifying mounts; update the native SDK",
+    );
+  }
   if ((opts?.ports?.length || opts?.portsRemove?.length) && !native.supportsPortModification?.()) {
     throw new Error("published-port modification requires an updated native library");
   }
@@ -259,6 +264,18 @@ export interface ResourceResizeStatus {
   state: ResourceConvergenceState;
 }
 
+/** Parse the resize status JSON array emitted by the native layer. */
+export function resizeStatusFromJson(raw: string): ResourceResizeStatus[] {
+  return JSON.parse(raw) as ResourceResizeStatus[];
+}
+
+/** Reject budgets N-API cannot represent; omitted waits without a deadline, `0` checks once. */
+export function validateResizeTimeout(timeoutMs?: number): void {
+  if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 0)) {
+    throw new RangeError("resize wait timeout must be a non-negative finite number of milliseconds");
+  }
+}
+
 /** Dry-run or apply plan returned by `modify()`. */
 export interface SandboxModificationPlan {
   sandbox: string;
@@ -269,25 +286,6 @@ export interface SandboxModificationPlan {
   conflicts: ModificationConflict[];
   warnings: ModificationWarning[];
   resizeStatus: ResourceResizeStatus[];
-}
-
-/**
- * Refuse mount changes before dispatch when the loaded native addon predates
- * them, so an older addon cannot silently drop `mounts` / `mountsRemove` from
- * a mixed request.
- */
-export function assertModifyMountsSupported(
-  opts?: ModifyOptions,
-  native: NativeBindings = napi,
-): void {
-  if (
-    (opts?.mounts?.length || opts?.mountsRemove?.length) &&
-    native.supportsModifyMounts?.() !== true
-  ) {
-    throw new UnsupportedOperationError(
-      "Native SDK does not support modifying mounts; update the native SDK",
-    );
-  }
 }
 
 /** Map TS modify options onto the native option object. */

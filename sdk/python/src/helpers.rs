@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use microsandbox::sandbox::{
     CpuPlacement, DeploymentProfile, MountBuilder, NetworkPolicy, Patch, PullPolicy,
@@ -6,6 +6,7 @@ use microsandbox::sandbox::{
 };
 use microsandbox::{LogLevel, MicrosandboxError, RegistryAuth, SnapshotReference};
 use microsandbox_network::dns::Nameserver;
+use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDelta, PyDict, PyInt, PyList, PyModule};
 
@@ -83,6 +84,14 @@ pub(crate) trait ResourceBuilder: VolumeBuilder {
     fn vsock_dgram(self, path: impl AsRef<std::path::Path>, port: u32) -> Self;
 }
 
+/// Keep proxy authentication parsing identical for ordinary creation and snapshot spawning.
+trait ProxyDestination: Sized {
+    fn proxy<P: OutboundProxyConfig>(
+        self,
+        configure: impl FnOnce(OutboundProxyBuilder) -> P,
+    ) -> Self;
+}
+
 /// Tuple returned by [`parse_init_kwarg`]: `(cmd, args, env)`.
 type ParsedInit = (String, Vec<String>, Vec<(String, String)>);
 
@@ -154,6 +163,24 @@ impl RootDiskSpec {
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl ProxyDestination for SandboxBuilder {
+    fn proxy<P: OutboundProxyConfig>(
+        self,
+        configure: impl FnOnce(OutboundProxyBuilder) -> P,
+    ) -> Self {
+        SandboxBuilder::proxy(self, configure)
+    }
+}
+
+impl ProxyDestination for microsandbox::sandbox::RestoreBuilder {
+    fn proxy<P: OutboundProxyConfig>(
+        self,
+        configure: impl FnOnce(OutboundProxyBuilder) -> P,
+    ) -> Self {
+        microsandbox::sandbox::RestoreBuilder::proxy(self, configure)
+    }
+}
 
 impl VolumeBuilder for MountPatchBuilder {
     fn volume(
@@ -241,6 +268,78 @@ pub(crate) fn restore_builder_with_context(
             })?;
         SnapshotReference::path(path)
     };
+    restore_builder_from_reference(context, snapshot, name, kwargs)
+}
+
+fn parse_pull_policy(value: &Bound<'_, PyAny>) -> PyResult<PullPolicy> {
+    let pp = extract_str_enum(value, "PullPolicy")?;
+    let policy = match pp.as_str() {
+        "always" => PullPolicy::Always,
+        "if-missing" => PullPolicy::IfMissing,
+        "never" => PullPolicy::Never,
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "invalid pull_policy: {pp}. Expected: always, if-missing, never"
+            )));
+        }
+    };
+    Ok(policy)
+}
+
+fn apply_outbound_proxy<B: ProxyDestination>(
+    mut builder: B,
+    proxy: &Bound<'_, PyAny>,
+) -> PyResult<B> {
+    let proxy = config_dict(proxy, "OutboundProxy")?;
+    let protocol = extract_required::<String>(&proxy, "protocol")?;
+    let address = extract_required::<String>(&proxy, "address")?;
+    let credentials = parse_proxy_credentials(&proxy)?;
+    builder = match protocol.as_str() {
+        "http_connect" => builder.proxy(move |p| {
+            let proxy = p.http_connect(address);
+            match credentials {
+                Some((username, password)) => proxy.credentials(username, password),
+                None => proxy,
+            }
+        }),
+        "socks4" => {
+            if credentials.is_some() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "credentials are only supported for SOCKS5 and HTTP CONNECT proxies",
+                ));
+            }
+            let user_id = extract_opt::<String>(&proxy, "user_id")?;
+            builder.proxy(move |p| {
+                let proxy = p.socks4(address);
+                match user_id {
+                    Some(user_id) => proxy.user_id(user_id),
+                    None => proxy,
+                }
+            })
+        }
+        "socks5" => builder.proxy(move |p| {
+            let proxy = p.socks5(address);
+            match credentials {
+                Some((username, password)) => proxy.credentials(username, password),
+                None => proxy,
+            }
+        }),
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported outbound proxy protocol {protocol:?}"
+            )));
+        }
+    };
+    Ok(builder)
+}
+
+/// Apply destination options without allowing them to replace a receiver-selected source.
+pub(crate) fn restore_builder_from_reference(
+    context: std::sync::Arc<dyn microsandbox::Context>,
+    snapshot: SnapshotReference,
+    name: String,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<microsandbox::sandbox::RestoreBuilder> {
     let mut builder = context.sandboxes().restore_ref(snapshot).name(name);
     let Some(kwargs) = kwargs else {
         return Ok(builder);
@@ -250,7 +349,17 @@ pub(crate) fn restore_builder_with_context(
         if ![
             "cpus",
             "memory",
+            "max_cpus",
+            "max_memory",
+            "labels",
+            "workdir",
+            "shell",
+            "entrypoint",
+            "cmd",
+            "env",
             "network_policy",
+            "pull_policy",
+            "proxy",
             "max_connections",
             "max_tcp_connections",
             "max_udp_connections",
@@ -258,10 +367,13 @@ pub(crate) fn restore_builder_with_context(
             "security",
             "max_duration",
             "idle_timeout",
+            "guest_clock",
             "cow_memory",
             "forked",
             "disk_only",
             "snapshot_base",
+            "init",
+            "hostname",
             "log_level",
             "user",
             "volumes",
@@ -287,6 +399,37 @@ pub(crate) fn restore_builder_with_context(
     if let Some(memory) = extract_memory_mib(kwargs, "memory")? {
         builder = builder.memory(memory);
     }
+    if let Some(max_cpus) = extract_opt::<u8>(kwargs, "max_cpus")? {
+        builder = builder.max_cpus(max_cpus);
+    }
+    if let Some(max_memory) = extract_opt::<u32>(kwargs, "max_memory")? {
+        builder = builder.max_memory(max_memory);
+    }
+    if let Some(value) = extract_opt::<HashMap<String, String>>(kwargs, "labels")? {
+        builder = builder.labels(value);
+    }
+    if let Some(value) = extract_opt::<String>(kwargs, "workdir")? {
+        builder = builder.workdir(value);
+    }
+    if let Some(value) = extract_opt::<String>(kwargs, "shell")? {
+        builder = builder.shell(value);
+    }
+    if let Some(value) = extract_opt::<Vec<String>>(kwargs, "entrypoint")? {
+        builder = builder.entrypoint(value);
+    }
+    if let Some(value) = extract_opt::<Vec<String>>(kwargs, "cmd")? {
+        builder = builder.cmd(value);
+    }
+    if let Some(value) = extract_opt::<HashMap<String, String>>(kwargs, "env")? {
+        builder = builder.envs(value);
+    }
+    if let Some(value) = kwargs.get_item("init")?.filter(|v| !v.is_none()) {
+        let (cmd, args, env) = parse_init_kwarg(&value)?;
+        builder = builder.init_with(cmd, |init| init.args(args).envs(env));
+    }
+    if let Some(hostname) = extract_opt::<String>(kwargs, "hostname")? {
+        builder = builder.hostname(hostname);
+    }
     if let Some(value) = kwargs.get_item("network_policy")?.filter(|v| !v.is_none()) {
         // Accept only the existing policy value, not a Network config that could alter bootstrap.
         let policy = config_dict(&value, "NetworkPolicy")?;
@@ -295,6 +438,12 @@ pub(crate) fn restore_builder_with_context(
         if let Some(policy) = parse_network_policy(&net)? {
             builder = builder.network_policy(policy);
         }
+    }
+    if let Some(proxy) = kwargs.get_item("proxy")?.filter(|v| !v.is_none()) {
+        builder = apply_outbound_proxy(builder, &proxy)?;
+    }
+    if let Some(value) = kwargs.get_item("pull_policy")?.filter(|v| !v.is_none()) {
+        builder = builder.pull_policy(parse_pull_policy(&value)?);
     }
     let legacy = extract_opt::<usize>(kwargs, "max_connections")?;
     let tcp = extract_opt::<usize>(kwargs, "max_tcp_connections")?;
@@ -342,6 +491,17 @@ pub(crate) fn restore_builder_with_context(
     }
     if let Some(duration) = lifetime_duration(kwargs, "idle_timeout")? {
         builder = builder.idle_timeout(duration);
+    }
+    if let Some(policy) = extract_opt::<String>(kwargs, "guest_clock")? {
+        builder = builder.guest_clock(match policy.as_str() {
+            "sync" => microsandbox::sandbox::GuestClockPolicy::Sync,
+            "off" => microsandbox::sandbox::GuestClockPolicy::Off,
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "guest_clock must be sync or off",
+                ));
+            }
+        });
     }
     let legacy_cow = extract_opt::<bool>(kwargs, "forked")?;
     if legacy_cow.is_some() {
@@ -722,20 +882,8 @@ pub(crate) fn sandbox_builder_with_context(
         }
     }
 
-    // Pull policy.
-    if let Some(pp_obj) = kwargs.get_item("pull_policy")?.filter(|v| !v.is_none()) {
-        let pp = extract_str_enum(&pp_obj, "PullPolicy")?;
-        let policy = match pp.as_str() {
-            "always" => PullPolicy::Always,
-            "if-missing" => PullPolicy::IfMissing,
-            "never" => PullPolicy::Never,
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "invalid pull_policy: {pp}. Expected: always, if-missing, never"
-                )));
-            }
-        };
-        builder = builder.pull_policy(policy);
+    if let Some(value) = kwargs.get_item("pull_policy")?.filter(|v| !v.is_none()) {
+        builder = builder.pull_policy(parse_pull_policy(&value)?);
     }
 
     // Log level.
@@ -830,50 +978,8 @@ pub(crate) fn sandbox_builder_with_context(
         builder = builder.intercept_tls();
     }
 
-    // Outbound proxy.
-    if let Some(proxy) = kwargs.get_item("proxy")?
-        && !proxy.is_none()
-    {
-        let proxy = config_dict(&proxy, "OutboundProxy")?;
-        let protocol = extract_required::<String>(&proxy, "protocol")?;
-        let address = extract_required::<String>(&proxy, "address")?;
-        let credentials = parse_proxy_credentials(&proxy)?;
-        builder = match protocol.as_str() {
-            "http_connect" => builder.proxy(move |p| {
-                let proxy = p.http_connect(address);
-                match credentials {
-                    Some((username, password)) => proxy.credentials(username, password),
-                    None => proxy,
-                }
-            }),
-            "socks4" => {
-                if credentials.is_some() {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "credentials are only supported for SOCKS5 and HTTP CONNECT proxies",
-                    ));
-                }
-                let user_id = extract_opt::<String>(&proxy, "user_id")?;
-                builder.proxy(move |p| {
-                    let proxy = p.socks4(address);
-                    match user_id {
-                        Some(user_id) => proxy.user_id(user_id),
-                        None => proxy,
-                    }
-                })
-            }
-            "socks5" => builder.proxy(move |p| {
-                let proxy = p.socks5(address);
-                match credentials {
-                    Some((username, password)) => proxy.credentials(username, password),
-                    None => proxy,
-                }
-            }),
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "unsupported outbound proxy protocol {protocol:?}"
-                )));
-            }
-        };
+    if let Some(proxy) = kwargs.get_item("proxy")?.filter(|v| !v.is_none()) {
+        builder = apply_outbound_proxy(builder, &proxy)?;
     }
 
     // Secrets.
@@ -2392,7 +2498,7 @@ fn parse_registry_ca_certs(kwargs: &Bound<'_, PyDict>) -> PyResult<Vec<Vec<u8>>>
             certs.push(data.as_bytes().to_vec());
         } else if let Ok(data) = entry.cast::<PyByteArray>() {
             certs.push(data.to_vec());
-        } else if let Ok(path) = entry.extract::<std::path::PathBuf>() {
+        } else if let Ok(path) = entry.extract::<PathBuf>() {
             let data = std::fs::read(&path).map_err(|e| {
                 pyo3::exceptions::PyOSError::new_err(format!(
                     "failed to read registry_ca_certs entry `{}`: {e}",
@@ -2720,6 +2826,15 @@ pub(crate) mod tests {
 
     /// Load `microsandbox.types` without importing the native extension.
     fn volumes(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+        mount_configs(
+            py,
+            "{'/data': MountConfig(kind=MountKind.DISK, disk='./seed.img')}",
+        )
+    }
+
+    /// Evaluate `mounts`, a Python mapping of guest paths to mount configs, with
+    /// `microsandbox.types` loaded without importing the native extension.
+    fn mount_configs<'py>(py: Python<'py>, mounts: &str) -> PyResult<Bound<'py, PyDict>> {
         let package = concat!(env!("CARGO_MANIFEST_DIR"), "/microsandbox");
         let code = format!(
             "import sys, types\n\
@@ -2727,11 +2842,21 @@ pub(crate) mod tests {
              package.__path__ = [{package:?}]\n\
              sys.modules['microsandbox'] = package\n\
              from microsandbox.types import MountConfig, MountKind\n\
-             volumes = {{'/data': MountConfig(kind=MountKind.DISK, disk='./seed.img')}}\n"
+             volumes = {mounts}\n"
         );
         let globals = PyDict::new(py);
         py.run(&CString::new(code)?, Some(&globals), None)?;
         Ok(globals.get_item("volumes")?.unwrap().cast_into()?)
+    }
+
+    /// Parse `mounts`, written as for [`mount_configs`], as the `mounts=` kwarg of `modify()`.
+    fn modify_mounts(mounts: &str, local: bool) -> PyResult<Vec<VolumeMount>> {
+        let _guard = PYTHON_TYPES_LOCK.lock().unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            let mounts = mount_configs(py, mounts)?;
+            parse_mount_patches(Some(mounts.as_any()), local)
+        })
     }
 
     #[test]
@@ -2788,6 +2913,95 @@ pub(crate) mod tests {
             assert_eq!(disk_of(py, &local), anchored.to_string_lossy());
             assert_eq!(disk_of(py, &remote), "./seed.img");
         });
+    }
+
+    #[test]
+    fn mount_configs_parse_into_modify_mounts() {
+        let mounts = modify_mounts(
+            "{\n\
+             '/scratch': MountConfig(kind=MountKind.TMPFS, size_mib=64, noexec=True),\n\
+             '/code': MountConfig(kind=MountKind.BIND, bind='/srv/code', readonly=True,\n\
+             override_uid=1000, override_gid=1000),\n\
+             '/data': MountConfig(kind=MountKind.NAMED, named='shared'),\n\
+             '/disk': MountConfig(kind=MountKind.DISK, disk='/srv/data.qcow2', fstype='ext4'),\n\
+             }",
+            true,
+        )
+        .unwrap();
+
+        let json = serde_json::to_value(&mounts).unwrap();
+        let guests: Vec<_> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| &m["guest"])
+            .collect();
+
+        assert_eq!(guests, ["/code", "/data", "/disk", "/scratch"]);
+        assert_eq!(json[0]["type"], "Bind");
+        assert_eq!(json[0]["host"], "/srv/code");
+        assert_eq!(json[0]["options"]["readonly"], true);
+        assert_eq!(json[0]["options"]["override_uid"], 1000);
+        assert_eq!(json[1]["type"], "Named");
+        assert_eq!(json[1]["name"], "shared");
+        assert_eq!(json[2]["type"], "DiskImage");
+        assert_eq!(json[2]["format"], "Qcow2");
+        assert_eq!(json[2]["fstype"], "ext4");
+        assert_eq!(json[3]["type"], "Tmpfs");
+        assert_eq!(json[3]["size_mib"], 64);
+        assert_eq!(json[3]["options"]["noexec"], true);
+    }
+
+    #[test]
+    fn local_modify_mounts_anchor_relative_host_paths_when_parsed() {
+        let hosts = |local| -> Vec<PathBuf> {
+            let mounts = modify_mounts(
+                "{'/code': MountConfig(kind=MountKind.BIND, bind='code'),\n\
+                 '/disk': MountConfig(kind=MountKind.DISK, disk='data.raw')}",
+                local,
+            )
+            .unwrap();
+
+            mounts
+                .into_iter()
+                .map(|mount| match mount {
+                    VolumeMount::Bind { host, .. } | VolumeMount::DiskImage { host, .. } => host,
+                    _ => panic!("expected a bind or disk mount"),
+                })
+                .collect()
+        };
+        let cwd = std::env::current_dir().unwrap();
+
+        // The modification runs later on a background task; the paths must not depend
+        // on the working directory at that point.
+        assert_eq!(hosts(true), [cwd.join("code"), cwd.join("data.raw")]);
+        // Remote backends resolve host paths on their own side.
+        assert_eq!(
+            hosts(false),
+            [PathBuf::from("code"), PathBuf::from("data.raw")]
+        );
+    }
+
+    #[test]
+    fn modify_mounts_refuse_named_volume_settings() {
+        for setting in ["size_mib=64", "quota_mib=64"] {
+            let mounts =
+                format!("{{'/data': MountConfig(kind=MountKind.NAMED, named='data', {setting})}}");
+
+            let error = modify_mounts(&mounts, true).unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("modify does not create or configure named volumes"),
+                "{setting}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_dicts_are_not_accepted_as_modify_mounts() {
+        assert!(modify_mounts("{'/scratch': {}}", true).is_err());
     }
 
     #[test]

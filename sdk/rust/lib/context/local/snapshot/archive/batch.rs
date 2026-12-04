@@ -1,17 +1,33 @@
 //! Local backend: One-pass archive staging and dependency resolution for a local group import.
 
-use super::*;
+use std::collections::btree_map::Entry;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
+
 use microsandbox_image::snapshot::{Manifest, SnapshotId};
+use microsandbox_image::storage_lease::StorageLease;
+
+use super::super::cache_binding;
+use super::*;
+use crate::{SnapshotImportError, SnapshotImportOutcome};
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
-struct StagedArchive {
-    source: PathBuf,
-    snapshots: tempfile::TempDir,
-    cache: tempfile::TempDir,
-    unpacked: UnpackedArchive,
+pub(super) struct StagedArchive {
+    pub(super) source: PathBuf,
+    pub(super) snapshots: tempfile::TempDir,
+    pub(super) cache: tempfile::TempDir,
+    pub(super) unpacked: UnpackedArchive,
+}
+
+struct ImportProgress {
+    operation_id: String,
+    group_path: Option<PathBuf>,
+    outcome: Arc<AtomicU8>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -22,14 +38,64 @@ pub(super) async fn load(
     local: &LocalContext,
     archives: &[PathBuf],
     opts: LoadOpts,
-) -> MicrosandboxResult<Vec<SnapshotHandle>> {
+) -> MicrosandboxResult<ImportedBatch> {
+    load_with_identities(local, archives, opts, None).await
+}
+
+pub(super) async fn load_with_identities(
+    local: &LocalContext,
+    archives: &[PathBuf],
+    opts: LoadOpts,
+    keys: Option<Arc<Vec<age::x25519::Identity>>>,
+) -> MicrosandboxResult<ImportedBatch> {
+    let mut progress = ImportProgress {
+        operation_id: format!("{:032x}", rand::random::<u128>()),
+        group_path: None,
+        outcome: Arc::new(AtomicU8::new(SnapshotImportOutcome::NotCommitted as u8)),
+    };
+    load_inner(local, archives, opts, keys, &mut progress)
+        .await
+        .map_err(|source| {
+            let phase = progress.outcome.load(Ordering::Acquire);
+            let outcome = if phase == SnapshotImportOutcome::NotCommitted as u8 {
+                SnapshotImportOutcome::NotCommitted
+            } else if phase == SnapshotImportOutcome::Committed as u8 {
+                SnapshotImportOutcome::Committed
+            } else {
+                SnapshotImportOutcome::Unknown
+            };
+            MicrosandboxError::SnapshotImport(Box::new(SnapshotImportError {
+                operation_id: progress.operation_id,
+                archives: archives.to_vec(),
+                group_path: progress.group_path,
+                outcome,
+                detail: source.to_string(),
+                source: Box::new(source),
+            }))
+        })
+}
+
+async fn load_inner(
+    local: &LocalContext,
+    archives: &[PathBuf],
+    opts: LoadOpts,
+    keys: Option<Arc<Vec<age::x25519::Identity>>>,
+    progress: &mut ImportProgress,
+) -> MicrosandboxResult<ImportedBatch> {
     if archives.is_empty() {
         return Err(MicrosandboxError::InvalidConfig(
             "snapshot load requires at least one archive".into(),
         ));
     }
+    let mut budget = ImportBudget::new(opts.maximum_disk_bytes)?;
     let started = Instant::now();
     let snapshots_dir = opts.dest.clone().unwrap_or_else(|| local.snapshots_dir());
+    {
+        let destination = snapshots_dir.clone();
+        tokio::task::spawn_blocking(move || super::super::group::check_atomic_import(&destination))
+            .await
+            .map_err(|error| MicrosandboxError::Io(std::io::Error::other(error)))??;
+    }
     // Validate the requested namespace before doing expensive I/O. This read does not create a
     // group; a bad or incomplete batch must not publish any of its snapshot members.
     let existing = match opts.group.as_deref() {
@@ -43,7 +109,16 @@ pub(super) async fn load(
 
     let mut staged = Vec::with_capacity(archives.len());
     for archive in archives {
-        staged.push(unpack(archive, &snapshots_dir, &cache_tmp).await?);
+        staged.push(
+            unpack(
+                archive,
+                &snapshots_dir,
+                &cache_tmp,
+                keys.clone(),
+                &mut budget,
+            )
+            .await?,
+        );
     }
     let unpack_us = started.elapsed().as_micros();
     let has_dependencies = staged.iter().try_fold(false, |found, item| {
@@ -66,10 +141,15 @@ pub(super) async fn load(
                 &item.unpacked.manifest_dirs,
             )
             .await?;
-            for snapshot in verify_imported_snapshots(local, &item.unpacked.manifest_dirs).await? {
+            for snapshot in
+                verify_imported_snapshots(local, &item.unpacked.manifest_dirs, &budget).await?
+            {
                 super::super::metadata::write(snapshot.path(), snapshot.labels()).await?;
                 normalize_imported_descriptor(&snapshot).await?;
             }
+        }
+        if item.unpacked.inventory.is_some() {
+            validate_staged_manifests(&item.unpacked.manifest_dirs, &budget).await?;
         }
         if has_dependencies {
             for directory in &item.unpacked.manifest_dirs {
@@ -117,7 +197,7 @@ pub(super) async fn load(
         }
         match opts.base.as_deref().filter(|_| !complete(&sources)) {
             Some(base) => {
-                let opened = Box::pin(delta::open_base(local, base)).await?;
+                let opened = Box::pin(delta::open_base(local, base, &mut budget)).await?;
                 sources
                     .add(opened.snapshot.manifest(), opened.snapshot.path(), None)
                     .await?;
@@ -146,6 +226,7 @@ pub(super) async fn load(
                 item.snapshots.path(),
                 item.cache.path(),
                 &sources,
+                &mut budget,
             )
             .await
             .map_err(|error| archive_error(&item.source, error))?;
@@ -153,21 +234,31 @@ pub(super) async fn load(
     }
     // Keep all original source paths intact until every borrowing read is done. Materializing
     // file snapshots below consumes their archive-shared layer directories.
+    let mut verified_signers = std::collections::BTreeSet::new();
     let mut imported = Vec::new();
     let mut candidates = Vec::with_capacity(archives.len());
     let mut aliases = BTreeMap::new();
     let mut identities = BTreeMap::new();
     for item in &staged {
         if let Some(inventory) = &item.unpacked.inventory {
-            materialize_inventory_layers(inventory, item.snapshots.path()).await?;
+            materialize_inventory_layers(inventory, item.snapshots.path(), &mut budget).await?;
         }
-        let snapshots = verify_imported_snapshots(local, &item.unpacked.manifest_dirs).await?;
+        let snapshots =
+            verify_imported_snapshots(local, &item.unpacked.manifest_dirs, &budget).await?;
         if let Some(inventory) = &item.unpacked.inventory {
             validate_inventory_snapshot_bindings(
                 inventory,
                 &snapshots,
                 local.config().fs_state_limit(),
             )?;
+        }
+        if let Some(inventory) = &item.unpacked.inventory {
+            verified_signers.extend(encryption::import_credentials(
+                local,
+                inventory,
+                &snapshots,
+                keys.as_deref().map(Vec::as_slice),
+            )?);
         }
         let head_index = match item.unpacked.head.as_deref() {
             Some(head) => snapshots
@@ -215,20 +306,73 @@ pub(super) async fn load(
     let publication = tempfile::Builder::new()
         .prefix(".msb-snapshot-batch-")
         .tempdir_in(&snapshots_dir)?;
-    let mut image_operations = Vec::new();
+    let cache = microsandbox_image::GlobalCache::new_async(&cache_dir)
+        .await?
+        .operation();
+    let mut staged_installs = Vec::new();
+    let mut metadata = BTreeMap::<_, (_, Vec<u8>)>::new();
+    let mut bundled_snapshots = BTreeSet::new();
     for ((item, snapshots), candidate) in staged.iter().zip(&imported).zip(&candidates) {
         let head = snapshots
             .iter()
             .find(|snapshot| snapshot.id() == candidate)
             .expect("validated archive head");
-        image_operations.push(
-            Box::pin(install_staged_cache(
-                item.cache.path(),
-                &cache_dir,
-                head.manifest(),
-            ))
-            .await?,
+        let Some(mut install) = Box::pin(prepare_staged_cache_install(
+            item.cache.path(),
+            &cache_dir,
+            &cache,
+            head.manifest(),
+        ))
+        .await?
+        else {
+            continue;
+        };
+        let path = cache.image_metadata_path(&install.reference);
+        match metadata.entry(path) {
+            Entry::Vacant(entry) => {
+                entry.insert((
+                    install.reference.clone(),
+                    std::mem::take(&mut install.metadata),
+                ));
+            }
+            Entry::Occupied(entry) => {
+                if !microsandbox_image::image_metadata_json_equivalent(
+                    &entry.get().1,
+                    &install.metadata,
+                ) {
+                    return Err(MicrosandboxError::SnapshotIntegrity(format!(
+                        "conflicting image cache metadata in this batch: {}",
+                        entry.key().display()
+                    )));
+                }
+            }
+        }
+        staged_installs.push(install);
+        for snapshot in snapshots {
+            if snapshot.manifest().image == head.manifest().image {
+                bundled_snapshots.insert(snapshot.digest().to_owned());
+            }
+        }
+    }
+
+    // Acquire one metadata publication gate per key in path order, so a conflict
+    // cannot publish a metadata prefix and concurrent batches agree on lock order.
+    let mut metadata_installs = Vec::with_capacity(metadata.len());
+    for (_, (reference, bytes)) in metadata {
+        metadata_installs.push(
+            cache
+                .prepare_image_metadata_install(&reference, bytes)
+                .await?,
         );
+    }
+    let mut vmdk_repairs = Vec::new();
+    for install in staged_installs {
+        if let Some(repair) = Box::pin(install.install_backing(&cache_dir)).await? {
+            vmdk_repairs.push(repair);
+        }
+    }
+    for install in metadata_installs {
+        install.commit().await?;
     }
     // Resolve all cross-archive reads before moving any source directory. Same-ID/same-descriptor
     // duplicates were independently validated above and are published only once.
@@ -237,48 +381,112 @@ pub(super) async fn load(
             let target = publication.path().join(snapshot.id().as_str());
             if !target.exists() {
                 tokio::fs::rename(snapshot.path(), target).await?;
+            } else {
+                // Identical descriptors can arrive from a plain and an encrypted
+                // archive in either order. Preserve the validated signer in this
+                // unpublished batch without touching an installed member.
+                #[cfg(feature = "net")]
+                {
+                    let name = microsandbox_runtime::checkpoint::tls_receipt::SIDECAR;
+                    let source = snapshot.path().join(name);
+                    let destination = target.join(name);
+                    if source.try_exists()? && !destination.try_exists()? {
+                        tokio::fs::rename(source, destination).await?;
+                    }
+                }
             }
         }
     }
-    let group_dir = super::super::group::ensure(&snapshots_dir, opts.group.as_deref()).await?;
+    let destination_group =
+        super::super::group::ensure_import(&snapshots_dir, opts.group.as_deref()).await?;
+    let group_dir = destination_group.directory.clone();
     // The member does not exist yet. Resolve its existing parent once so reservation,
     // publication, and completion retain the same catalog address across path aliases.
     let destination = group_dir.canonicalize()?;
+    progress.group_path = Some(destination.clone());
+    let db = local.db().await?.write().clone();
+    let writer = super::super::writer::WriterLease::acquire(&destination).await?;
+    super::super::publication::complete_batch(&db, &destination).await?;
     let mut publication_leases = Vec::new();
     for id in identities.keys() {
-        publication_leases.push(
-            microsandbox_image::storage_lease::StorageLease::shared_async(
-                destination.join(id.as_str()),
-            )
-            .await?,
-        );
+        publication_leases.push(StorageLease::shared_async(destination.join(id.as_str())).await?);
     }
-    let db = local.db().await?.write().clone();
     let publish_candidates = candidates.clone();
     let set_head = opts.set_head;
-    let update = tokio::spawn(async move {
+    let outcome = progress.outcome.clone();
+    let operation = progress.operation_id.clone();
+    let (mut publication, _writer) = tokio::spawn(async move {
         // Cancellation must not drop staging, image pins, or namespace pins while the
         // blocking group publisher is still moving members into their final names.
-        let _protection = (image_operations, publication_leases);
+        let _protection = (cache, publication_leases, destination_group);
         for snapshot in imported.iter().flatten() {
             let path = destination.join(snapshot.id().as_str());
-            super::super::publication::prepare(&db, &path, snapshot.digest(), snapshot.manifest())
-                .await?;
+            super::super::publication::prepare(
+                &db,
+                &path,
+                snapshot.digest(),
+                snapshot.manifest(),
+                Some(&publication.path().join(snapshot.id().as_str())),
+            )
+            .await?;
         }
-        let update = super::super::group::publish_batch(
-            &destination,
-            publication.path(),
-            &aliases,
-            &publish_candidates,
-            set_head,
-        )
-        .await?;
-        for snapshot in imported.iter().flatten() {
-            let path = destination.join(snapshot.id().as_str());
-            super::super::publication::complete(&db, &path, snapshot.digest(), snapshot.manifest())
-                .await?;
+        let mut created_receipts = Vec::new();
+        let result = {
+            // Another group may import the same descriptor. Keep receipt writers
+            // serialized until we know whether this attempt can remove its receipts.
+            let _receipt_gate = if bundled_snapshots.is_empty() {
+                None
+            } else {
+                Some(StorageLease::exclusive_async(cache_dir.join("snapshot-bundles")).await?)
+            };
+            let result = async {
+                // Flush receipts before the snapshot commit so a committed snapshot can
+                // be restored offline even if this process exits during publication.
+                for digest in bundled_snapshots {
+                    cache_binding::record_bundle(&cache_dir, &digest, &mut created_receipts)?;
+                }
+                super::super::group::publish_batch_indexed_admitted(
+                    &destination,
+                    publication.path(),
+                    &aliases,
+                    &publish_candidates,
+                    set_head,
+                    super::super::group::IndexedPublication {
+                        operation,
+                        outcome: outcome.clone(),
+                        verified_signers,
+                    },
+                    writer.clone(),
+                )
+                .await
+            }
+            .await;
+            if result.is_err()
+                && outcome.load(Ordering::Acquire) == SnapshotImportOutcome::NotCommitted as u8
+            {
+                for path in created_receipts {
+                    if let Err(error) = std::fs::remove_file(&path) {
+                        tracing::warn!(path = %path.display(), %error, "could not remove uncommitted snapshot bundle receipt");
+                    }
+                }
+            }
+            result
+        };
+        let mut publication = result?;
+        if let Some(warnings) =
+            super::super::publication::complete_batch_report(&db, &destination).await?
+        {
+            publication.warnings.extend(warnings);
         }
-        Ok::<_, MicrosandboxError>(update)
+        for repair in vmdk_repairs {
+            if let Err(error) = repair.finish().await {
+                publication
+                    .warnings
+                    .push(format!("could not repair imported image backing: {error}"));
+            }
+        }
+        // Keep the group writer until the caller has projected every returned member.
+        Ok::<_, MicrosandboxError>((publication, writer))
     })
     .await
     .map_err(|error| {
@@ -288,12 +496,36 @@ pub(super) async fn load(
         .file_name()
         .and_then(|name| name.to_str())
         .expect("validated group name");
-    let mut handles = Vec::with_capacity(candidates.len());
-    for id in &candidates {
+    let legacy_update = publication.head_update.clone();
+    let head_update = publication
+        .head_update
+        .take()
+        .unwrap_or_else(|| crate::HeadUpdate {
+            group: group.into(),
+            previous: None,
+            head: None,
+            reason: crate::HeadUpdateReason::AmbiguousCandidates,
+            changed: false,
+        });
+    let mut members = BTreeMap::new();
+    for id in identities.keys() {
         let path = group_dir.join(id.as_str());
         let snapshot = store::open_snapshot(local, path.to_string_lossy().as_ref()).await?;
-        handles.push(handle(&snapshot, group, update.clone())?);
+        members.insert(
+            id.to_string(),
+            handle(&snapshot, group, Some(head_update.clone()))?,
+        );
     }
+    // The legacy result is per input archive (including duplicates). The new report
+    // contains every unique supplied member, including bundled dependencies.
+    let heads = candidates
+        .iter()
+        .map(|id| {
+            let mut handle = members[id.as_str()].clone();
+            handle.head_update = legacy_update.clone();
+            handle
+        })
+        .collect();
     tracing::info!(
         target: "microsandbox_checkpoint_timing",
         operation = "snapshot_load_batch",
@@ -303,13 +535,24 @@ pub(super) async fn load(
         validate_us,
         "snapshot batch load timing"
     );
-    Ok(handles)
+    Ok(ImportedBatch {
+        operation_id: progress.operation_id.clone(),
+        group_path: group_dir,
+        heads,
+        members: members.into_values().collect(),
+        added: publication.added,
+        reused: publication.reused,
+        head_update,
+        warnings: publication.warnings,
+    })
 }
 
-async fn unpack(
+pub(super) async fn unpack(
     archive: &Path,
     root: &Path,
     cache_tmp: &Path,
+    keys: Option<std::sync::Arc<Vec<age::x25519::Identity>>>,
+    budget: &mut ImportBudget,
 ) -> MicrosandboxResult<StagedArchive> {
     let snapshots = tempfile::Builder::new()
         .prefix(".msb-snapshot-import-")
@@ -317,7 +560,16 @@ async fn unpack(
     let cache = tempfile::Builder::new()
         .prefix("snapshot-import-")
         .tempdir_in(cache_tmp)?;
-    let file = tokio::fs::File::open(archive).await?;
+    let file = if let Some(keys) = keys {
+        let path = archive.to_path_buf();
+        let tmp = cache_tmp.to_path_buf();
+        let plain = tokio::task::spawn_blocking(move || encryption::decrypt(&path, &keys, &tmp))
+            .await
+            .map_err(|e| MicrosandboxError::Custom(format!("archive decryption worker: {e}")))??;
+        tokio::fs::File::from_std(plain)
+    } else {
+        tokio::fs::File::open(archive).await?
+    };
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let compressed = reader
         .fill_buf()
@@ -328,10 +580,17 @@ async fn unpack(
             ZstdDecoder::new(reader),
             snapshots.path(),
             cache.path(),
+            budget,
         ))
         .await?
     } else {
-        Box::pin(unpack_archive(reader, snapshots.path(), cache.path())).await?
+        Box::pin(unpack_archive(
+            reader,
+            snapshots.path(),
+            cache.path(),
+            budget,
+        ))
+        .await?
     };
     Ok(StagedArchive {
         source: archive.to_path_buf(),
@@ -341,7 +600,7 @@ async fn unpack(
     })
 }
 
-async fn read_manifest(directory: &Path) -> MicrosandboxResult<Manifest> {
+pub(super) async fn read_manifest(directory: &Path) -> MicrosandboxResult<Manifest> {
     let bytes = tokio::fs::read(directory.join(DESCRIPTOR_FILENAME)).await?;
     Manifest::from_bytes(&bytes)
         .map_err(|error| MicrosandboxError::SnapshotIntegrity(error.to_string()))
@@ -356,9 +615,8 @@ fn merge_aliases(
     inventory: &ArchiveInventory,
     head: &SnapshotId,
 ) -> MicrosandboxResult<()> {
-    let mut incoming: BTreeMap<String, String> = inventory
-        .extensions
-        .get("msb-snapshot-member-names")
+    let mut incoming: BTreeMap<String, String> = extensions::Extension::MemberNames
+        .resolve(&inventory.extensions, &inventory.requires)?
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()?
         .unwrap_or_default();
@@ -485,5 +743,32 @@ mod tests {
             "{error}"
         );
         assert_eq!(aliases, original);
+
+        let mut canonical = inventory.clone();
+        let capability = extensions::Extension::MemberNames;
+        let payload = canonical
+            .extensions
+            .remove(capability.historical())
+            .unwrap();
+        canonical
+            .extensions
+            .insert(capability.canonical().into(), payload);
+        assert!(merge_aliases(&mut aliases, &canonical, &incoming).is_err());
+        assert_eq!(aliases, original);
+
+        canonical.extensions.insert(
+            capability.canonical().into(),
+            serde_json::json!({incoming.to_string(): "imported-name"}),
+        );
+        canonical.requires.push(capability.canonical().into());
+        merge_aliases(&mut aliases, &canonical, &incoming).unwrap();
+        assert_eq!(aliases.get(incoming.as_str()).unwrap(), "imported-name");
+        let before_conflict = aliases.clone();
+        canonical.extensions.insert(
+            capability.historical().into(),
+            serde_json::json!({incoming.to_string(): "conflicting-name"}),
+        );
+        assert!(merge_aliases(&mut aliases, &canonical, &incoming).is_err());
+        assert_eq!(aliases, before_conflict);
     }
 }

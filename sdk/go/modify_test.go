@@ -2,10 +2,14 @@ package microsandbox
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
 )
 
 func marshalModifyRequest(t *testing.T, opts ModifyOptions) map[string]any {
@@ -300,6 +304,44 @@ func TestParseModificationPlan(t *testing.T) {
 	}
 }
 
+func TestParseResizeStatus(t *testing.T) {
+	raw := `[{"resource":"cpus","requested":"4","actual":"2","enforced":"4","state":"converging"},` +
+		`{"resource":"memory","requested":"8 GiB","actual":"8 GiB","enforced":"8 GiB","state":"applied"}]`
+	status, err := parseResizeStatus(raw)
+	if err != nil {
+		t.Fatalf("parseResizeStatus: %v", err)
+	}
+	if len(status) != 2 || status[0].Resource != "cpus" || status[0].State != "converging" ||
+		status[1].Resource != "memory" || status[1].State != "applied" {
+		t.Fatalf("unexpected status: %+v", status)
+	}
+	empty, err := parseResizeStatus("[]")
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("expected empty status, got %+v, %v", empty, err)
+	}
+	if _, err := parseResizeStatus(""); err == nil {
+		t.Fatal("expected parse error for an empty response")
+	}
+}
+
+func TestResizeTimeoutMillis(t *testing.T) {
+	if got := resizeTimeoutMillis(0); got != 0 {
+		t.Fatalf("zero timeout must check once, got %d", got)
+	}
+	if got := resizeTimeoutMillis(-time.Second); got != 0 {
+		t.Fatalf("negative timeout must check once, got %d", got)
+	}
+	if got := resizeTimeoutMillis(500 * time.Microsecond); got != 1 {
+		t.Fatalf("sub-millisecond timeout must round up to 1, got %d", got)
+	}
+	if got := resizeTimeoutMillis(1500 * time.Millisecond); got != 1500 {
+		t.Fatalf("got %d", got)
+	}
+	if got := resizeTimeoutMillis(time.Duration(math.MaxInt64)); got == ffi.ResizeWaitUnbounded {
+		t.Fatal("a finite timeout must not become unbounded")
+	}
+}
+
 func TestModifyRequestJSONMounts(t *testing.T) {
 	out := marshalModifyRequest(t, ModifyOptions{
 		Mounts: map[string]MountConfig{
@@ -311,7 +353,7 @@ func TestModifyRequestJSONMounts(t *testing.T) {
 				Owner:              &MountOwner{UID: 1000, GID: 1000},
 				QuotaMiB:           512,
 			}),
-			"/disk": Mount.Disk("/srv/data.qcow2", DiskOptions{Fstype: "ext4"}),
+			"/disk": {Disk: "/srv/data.qcow2", Fstype: "ext4"},
 		},
 		MountsRemove: []string{"/old"},
 	})
@@ -365,18 +407,42 @@ func TestModifyRequestJSONOmitsEmptyMounts(t *testing.T) {
 	}
 }
 
-func TestModifyRequestRejectsOwnedMount(t *testing.T) {
-	_, err := buildModifyRequestJSON(ModifyOptions{
-		Mounts: map[string]MountConfig{"/scratch": Mount.Owned(OwnedVolumeOptions{})},
-	})
-	if err == nil || !strings.Contains(err.Error(), "/scratch") {
-		t.Fatalf("expected owned mount rejection naming /scratch; got %v", err)
+func TestModifyRequestRejectsEmptyOrAmbiguousSources(t *testing.T) {
+	for _, tc := range []struct {
+		mount MountConfig
+		want  string
+	}{
+		{Mount.Bind("", MountOptions{}), "bind host path is empty"},
+		{Mount.Named("", MountOptions{}), "named volume name is empty"},
+		{Mount.Disk("", DiskOptions{}), "disk image path is empty"},
+		{MountConfig{Bind: "/host", Named: "volume"}, "exactly one source"},
+	} {
+		_, err := buildModifyRequestJSON(ModifyOptions{Mounts: map[string]MountConfig{"/data": tc.mount}})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("expected %q for %+v; got %v", tc.want, tc.mount, err)
+		}
 	}
 }
 
-func TestCheckModifyMountsSkipsNativeLibraryWithoutMounts(t *testing.T) {
-	if err := checkModifyMounts(ModifyOptions{Env: map[string]string{"A": "1"}}); err != nil {
-		t.Fatalf("checkModifyMounts: %v", err)
+func TestModifyRequestRejectsOwnedMount(t *testing.T) {
+	for _, options := range []OwnedVolumeOptions{
+		{},
+		{QuotaMiB: 64},
+		{Kind: VolumeKindDisk, SizeMiB: 64},
+	} {
+		_, err := buildModifyRequestJSON(ModifyOptions{
+			Mounts: map[string]MountConfig{"/scratch": Mount.Owned(options)},
+		})
+		if err == nil || !strings.Contains(err.Error(), `"/scratch": owned volumes are created with the sandbox`) {
+			t.Fatalf("expected owned mount rejection for %+v; got %v", options, err)
+		}
+	}
+}
+
+func TestCheckModifyMountsSkipsTheProbeWithoutMounts(t *testing.T) {
+	// A nil probe panics if called, so this also shows it is never consulted.
+	if err := checkModifyMounts(ModifyOptions{Env: map[string]string{"A": "1"}}, nil); err != nil {
+		t.Fatalf("ordinary modify refused: %v", err)
 	}
 }
 
@@ -431,7 +497,6 @@ func TestModifyRequestRejectsOptionsThatDoNotFitTheMountKind(t *testing.T) {
 			t.Errorf("%s: expected a rejection naming /m; got %v", name, err)
 		}
 	}
-
 }
 
 func TestModifyRequestAcceptsOnlyPlainNamedMounts(t *testing.T) {
@@ -460,12 +525,23 @@ func TestModifyRequestAcceptsOnlyPlainNamedMounts(t *testing.T) {
 			t.Errorf("%s: expected a refusal; got %v", name, err)
 		}
 	}
+	for _, test := range []struct {
+		options NamedVolumeOptions
+		message string
+	}{
+		{NamedVolumeOptions{Mode: "unknown"}, "invalid named volume mode"},
+		{NamedVolumeOptions{Kind: "raw"}, "invalid named volume kind"},
+	} {
+		mount := Mount.NamedWith("v", MountOptions{}, test.options)
+		_, err := buildModifyRequestJSON(ModifyOptions{Mounts: map[string]MountConfig{"/m": mount}})
+		if err == nil || !strings.Contains(err.Error(), test.message) {
+			t.Errorf("expected %q for %+v; got %v", test.message, test.options, err)
+		}
+	}
 }
 
 func TestCheckModifyMountsRefusesAnOlderNativeLibrary(t *testing.T) {
-	original := modifyMountsSupported
-	t.Cleanup(func() { modifyMountsSupported = original })
-	modifyMountsSupported = func() (bool, error) { return false, nil }
+	modifyMountsSupported := func() (bool, error) { return false, nil }
 
 	mount := map[string]MountConfig{"/scratch": Mount.Tmpfs(TmpfsOptions{SizeMiB: 64})}
 	for _, opts := range []ModifyOptions{
@@ -473,17 +549,14 @@ func TestCheckModifyMountsRefusesAnOlderNativeLibrary(t *testing.T) {
 		{MountsRemove: []string{"/old"}},
 		{Env: map[string]string{"A": "1"}, Mounts: mount},
 	} {
-		err := checkModifyMounts(opts)
+		err := checkModifyMounts(opts, modifyMountsSupported)
 		if err == nil || !strings.Contains(err.Error(), "does not support modifying mounts") {
 			t.Fatalf("expected an older-library refusal for %+v; got %v", opts, err)
 		}
 	}
-	if err := checkModifyMounts(ModifyOptions{Env: map[string]string{"A": "1"}}); err != nil {
-		t.Fatalf("ordinary modify refused: %v", err)
-	}
 
 	modifyMountsSupported = func() (bool, error) { return true, nil }
-	if err := checkModifyMounts(ModifyOptions{Mounts: mount}); err != nil {
+	if err := checkModifyMounts(ModifyOptions{Mounts: mount}, modifyMountsSupported); err != nil {
 		t.Fatalf("supported library refused: %v", err)
 	}
 }

@@ -3,6 +3,17 @@
 require "json"
 
 module Microsandbox
+  # Values describe captured configuration and never contain credentials.
+  ContextInfo = Data.define(:kind, :source, :profile, :api_url)
+
+  class Context
+    def info
+      value = JSON.parse(__info_json)
+      ContextInfo.new(kind: value.fetch("kind").to_sym, source: value.fetch("source").freeze,
+                     profile: value["profile"]&.freeze, api_url: value["api_url"]&.freeze)
+    end
+  end
+
   class LocalContext < Context
     def self.new(home: nil, config_path: nil)
       # Normalize Pathname-like inputs, without resolving or canonicalizing them here.
@@ -48,7 +59,7 @@ module Microsandbox
 end
 
 module Microsandbox
-  class Snapshot
+  class Checkpoint
     def self.group_head(group)
       local.group_head(group)
     end
@@ -59,7 +70,7 @@ module Microsandbox
   end
 
   # Select before creation/lookup; returned collections retain their context.
-  { Sandbox => :sandboxes, Volume => :volumes, Snapshot => :snapshots }.each do |resource, collection|
+  { Sandbox => :sandboxes, Volume => :volumes, Snapshot => :snapshots, Checkpoint => :checkpoints }.each do |resource, collection|
     resource.define_singleton_method(:local) { LocalContext.new.public_send(collection) }
     resource.define_singleton_method(:remote) { RemoteContext.from_env.public_send(collection) }
   end

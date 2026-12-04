@@ -79,7 +79,7 @@ impl PyVolume {
     /// Get a lightweight handle to an existing volume.
     #[staticmethod]
     fn get<'py>(py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let handle = microsandbox::Volume::get(&name).await.map_err(to_py_err)?;
             Ok(PyVolume { inner: handle })
         })
@@ -88,7 +88,7 @@ impl PyVolume {
     /// Get the cloud account's always-present default volume.
     #[staticmethod]
     fn get_default<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let handle = microsandbox::Volume::get_default()
                 .await
                 .map_err(to_py_err)?;
@@ -99,7 +99,7 @@ impl PyVolume {
     /// List all volumes.
     #[staticmethod]
     fn list<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let handles = microsandbox::Volume::list().await.map_err(to_py_err)?;
             let py_handles: Vec<PyVolume> =
                 handles.into_iter().map(|h| PyVolume { inner: h }).collect();
@@ -110,7 +110,7 @@ impl PyVolume {
     /// Remove a volume.
     #[staticmethod]
     fn remove<'py>(py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             microsandbox::Volume::remove(&name)
                 .await
                 .map_err(to_py_err)?;
@@ -349,7 +349,7 @@ impl PyVolume {
     /// One fresh backend observation; no captured metadata fallback on failure.
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let volume = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let info = volume.info().await.map_err(to_py_err)?;
             let mut value = serde_json::to_value(&info).map_err(|error| to_py_err(error.into()))?;
             value["labels"] =
@@ -369,7 +369,7 @@ impl PyVolume {
     /// Remove this volume.
     fn destroy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             handle.destroy().await.map_err(to_py_err)?;
             Ok(())
         })
@@ -399,7 +399,7 @@ pub struct PyVolumeFs {
 impl PyVolumeFs {
     fn read<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let fs = handle.fs();
             let data = fs.read(&path).await.map_err(to_py_err)?;
             Ok(data.to_vec())
@@ -408,7 +408,7 @@ impl PyVolumeFs {
 
     fn read_text<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let fs = handle.fs();
             let text = fs.read_to_string(&path).await.map_err(to_py_err)?;
             Ok(text)
@@ -422,7 +422,7 @@ impl PyVolumeFs {
         data: Vec<u8>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let fs = handle.fs();
             fs.write(&path, &data).await.map_err(to_py_err)?;
             Ok(())
@@ -431,7 +431,7 @@ impl PyVolumeFs {
 
     fn list<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let fs = handle.fs();
             let entries = fs.list(&path).await.map_err(to_py_err)?;
             let py_entries: Vec<crate::fs::PyFsEntry> = entries
@@ -444,7 +444,7 @@ impl PyVolumeFs {
 
     fn mkdir<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let fs = handle.fs();
             fs.mkdir(&path).await.map_err(to_py_err)?;
             Ok(())
@@ -453,7 +453,7 @@ impl PyVolumeFs {
 
     fn remove_file<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let fs = handle.fs();
             fs.remove(&path).await.map_err(to_py_err)?;
             Ok(())
@@ -462,7 +462,7 @@ impl PyVolumeFs {
 
     fn remove_dir<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             handle.fs().remove_dir(&path).await.map_err(to_py_err)?;
             Ok(())
         })
@@ -470,7 +470,7 @@ impl PyVolumeFs {
 
     fn copy<'py>(&self, py: Python<'py>, from_: String, to: String) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             handle.fs().copy(&from_, &to).await.map_err(to_py_err)?;
             Ok(())
         })
@@ -483,7 +483,7 @@ impl PyVolumeFs {
         to: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             handle.fs().rename(&from_, &to).await.map_err(to_py_err)?;
             Ok(())
         })
@@ -491,7 +491,7 @@ impl PyVolumeFs {
 
     fn stat<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let metadata = handle.fs().stat(&path).await.map_err(to_py_err)?;
             Ok(crate::fs::convert_fs_metadata(&metadata))
         })
@@ -499,7 +499,7 @@ impl PyVolumeFs {
 
     fn exists<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::runtime::future_into_py(py, async move {
             let fs = handle.fs();
             let exists = fs.exists(&path).await.map_err(to_py_err)?;
             Ok(exists)
@@ -565,7 +565,7 @@ pub(crate) fn create_in<'py>(
         .map(|value| extract_str_enum(value.bind(py), "VolumeKind"))
         .transpose()?
         .unwrap_or_else(|| "dir".to_string());
-    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+    crate::runtime::future_into_py(py, async move {
         let mut builder = microsandbox::Volume::ctx(context.as_ref()).builder(&name);
         match kind.as_str() {
             "dir" => {
@@ -616,14 +616,8 @@ impl PyVolume {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Once;
-
-    use microsandbox::sandbox::VolumeMount;
-    use microsandbox::{Context, LocalContext};
-    use pyo3::types::PyDict;
-
     use super::*;
-    use crate::helpers::parse_mount_patches;
+    use microsandbox::{Context, LocalContext};
 
     #[tokio::test]
     async fn unified_volume_keeps_identity_and_filesystem_after_context_drop() {
@@ -664,202 +658,5 @@ mod tests {
             .unwrap();
         created.destroy().await.unwrap();
         assert!(filesystem.inner.fs().read("marker").await.is_err());
-    }
-
-    /// Make the pure-Python SDK types importable without the native extension that
-    /// `microsandbox/__init__.py` would require.
-    fn with_sdk_types<R>(f: impl FnOnce(Python<'_>) -> PyResult<R>) -> R {
-        static INIT: Once = Once::new();
-        Python::initialize();
-        Python::attach(|py| {
-            INIT.call_once(|| {
-                let package = PyModule::new(py, "microsandbox").unwrap();
-                let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/microsandbox");
-                package.setattr("__path__", vec![dir]).unwrap();
-                py.import("sys")
-                    .unwrap()
-                    .getattr("modules")
-                    .unwrap()
-                    .set_item("microsandbox", package)
-                    .unwrap();
-            });
-            f(py).unwrap()
-        })
-    }
-
-    #[test]
-    fn volume_mount_configs_parse_into_modify_mounts() {
-        let mounts = with_sdk_types(|py| {
-            let owner = |id: u32| id.into_pyobject(py).map(|id| id.into_any().unbind());
-            let mounts = PyDict::new(py);
-            mounts.set_item(
-                "/scratch",
-                PyVolume::tmpfs(py, Some(64), false, true, false, false)?,
-            )?;
-            mounts.set_item(
-                "/code",
-                PyVolume::bind(
-                    py,
-                    "/srv/code".into(),
-                    true,
-                    false,
-                    false,
-                    false,
-                    None,
-                    None,
-                    Some(owner(1000)?),
-                    Some(owner(1000)?),
-                )?,
-            )?;
-            mounts.set_item(
-                "/data",
-                PyVolume::named(
-                    py,
-                    "shared".into(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    false,
-                    false,
-                    None,
-                    None,
-                    None,
-                    None,
-                )?,
-            )?;
-            mounts.set_item(
-                "/disk",
-                PyVolume::disk(
-                    "/srv/data.qcow2".into(),
-                    None,
-                    Some("ext4".into()),
-                    false,
-                    false,
-                    false,
-                    false,
-                )?,
-            )?;
-            parse_mount_patches(Some(mounts.as_any()), true)
-        });
-
-        let json = serde_json::to_value(&mounts).unwrap();
-        let guests: Vec<_> = json
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| &m["guest"])
-            .collect();
-
-        assert_eq!(guests, ["/code", "/data", "/disk", "/scratch"]);
-        assert_eq!(json[0]["type"], "Bind");
-        assert_eq!(json[0]["host"], "/srv/code");
-        assert_eq!(json[0]["options"]["readonly"], true);
-        assert_eq!(json[0]["options"]["override_uid"], 1000);
-        assert_eq!(json[1]["type"], "Named");
-        assert_eq!(json[1]["name"], "shared");
-        assert_eq!(json[2]["type"], "DiskImage");
-        assert_eq!(json[2]["format"], "Qcow2");
-        assert_eq!(json[2]["fstype"], "ext4");
-        assert_eq!(json[3]["type"], "Tmpfs");
-        assert_eq!(json[3]["size_mib"], 64);
-        assert_eq!(json[3]["options"]["noexec"], true);
-    }
-
-    #[test]
-    fn local_modify_mounts_anchor_relative_host_paths_when_parsed() {
-        let parse = |local| {
-            with_sdk_types(|py| {
-                let mounts = PyDict::new(py);
-                mounts.set_item(
-                    "/code",
-                    PyVolume::bind(
-                        py,
-                        "code".into(),
-                        false,
-                        false,
-                        false,
-                        false,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )?,
-                )?;
-                mounts.set_item(
-                    "/disk",
-                    PyVolume::disk("data.raw".into(), None, None, false, false, false, false)?,
-                )?;
-                parse_mount_patches(Some(mounts.as_any()), local)
-            })
-        };
-        let hosts = |mounts: Vec<VolumeMount>| -> Vec<std::path::PathBuf> {
-            mounts
-                .into_iter()
-                .map(|mount| match mount {
-                    VolumeMount::Bind { host, .. } | VolumeMount::DiskImage { host, .. } => host,
-                    _ => panic!("expected a bind or disk mount"),
-                })
-                .collect()
-        };
-        let cwd = std::env::current_dir().unwrap();
-
-        // The modification runs later on a background task; the paths must not depend
-        // on the working directory at that point.
-        assert_eq!(hosts(parse(true)), [cwd.join("code"), cwd.join("data.raw")]);
-        // Remote backends resolve host paths on their own side.
-        assert_eq!(
-            hosts(parse(false)),
-            [std::path::PathBuf::from("code"), "data.raw".into()]
-        );
-    }
-
-    #[test]
-    fn modify_mounts_refuse_named_volume_settings() {
-        for (size_mib, quota_mib) in [(Some(64), None), (None, Some(64))] {
-            let error = with_sdk_types(|py| {
-                let mounts = PyDict::new(py);
-                mounts.set_item(
-                    "/data",
-                    PyVolume::named(
-                        py,
-                        "data".into(),
-                        None,
-                        None,
-                        size_mib,
-                        quota_mib,
-                        false,
-                        false,
-                        false,
-                        false,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )?,
-                )?;
-                Ok(parse_mount_patches(Some(mounts.as_any()), true).unwrap_err())
-            });
-
-            assert!(
-                error
-                    .to_string()
-                    .contains("modify does not create or configure named volumes"),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn plain_dicts_are_not_accepted_as_modify_mounts() {
-        with_sdk_types(|py| {
-            let mounts = PyDict::new(py);
-            mounts.set_item("/scratch", PyDict::new(py))?;
-
-            assert!(parse_mount_patches(Some(mounts.as_any()), true).is_err());
-            Ok(())
-        });
     }
 }

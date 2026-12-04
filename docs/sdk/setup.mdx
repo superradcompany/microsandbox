@@ -7,7 +7,7 @@ icon: "download"
 
 Local sandboxes need `msb` and `libkrunfw`. Call the setup helper once at application startup: it reuses an existing runtime or installs one when missing. Sandbox creation does not download it automatically. To use [our managed cloud](/cloud/overview), skip local runtime setup and connect with an API key.
 
-The setup helpers below describe full SDK distributions. Lean local providers exclude the runtime downloader: provision a compatible `msb`/`libkrunfw` pair separately and use runtime discovery. Lean remote providers need neither host runtime file. See [distribution migration](/migrations/sdk-distributions) for package selection and Go’s separate FFI setup.
+The setup helpers below describe full SDK distributions. Lean local providers exclude the runtime downloader: provision a compatible `msb`/`libkrunfw` pair separately and use runtime discovery. Lean remote providers need neither host runtime file. See [distribution migration](/migrations/v0.8#sdk-distribution-migration) for package selection and Go’s separate FFI setup.
 
 ## Set up the runtime
 
@@ -153,7 +153,7 @@ Storage diagnostics require an explicit list of sandbox names or an explicit who
 - **Go:** `DiagnoseStorage(ctx, config, selection)`; `RecoverStorage(ctx, name, options)`.
 - **Ruby:** `Microsandbox.diagnose_storage(names:, all_sandboxes:, home:)`; `Microsandbox::Sandbox.recover_storage(name, ...)`.
 
-Recovery never starts or stops a VM. macOS legacy recovery requires the explicit `legacy_writers_stopped` confirmation (`legacyWritersStopped` in TypeScript, `LegacyWritersStopped` in Go) under the maintenance conditions in the repair guide. Empty selections import or resume the validated current view; explicit candidate selection requires acknowledgement that it may omit later writes. See [sandbox storage repair](/repairs/sandbox-storage) for the CLI workflow and recovery limits.
+Recovery never starts or stops a VM. macOS legacy recovery requires the explicit `legacy_writers_stopped` confirmation (`legacyWritersStopped` in TypeScript, `LegacyWritersStopped` in Go) under the maintenance conditions in the repair guide. Empty selections import or resume the validated current view; explicit candidate selection requires acknowledgement that it may omit later writes. See [sandbox storage repair](/migrations/v0.7#sandbox-storage-migration) for the CLI workflow and recovery limits.
 
 ### Bring your own runtime
 
@@ -177,6 +177,13 @@ $env:MSB_PATH = "C:\microsandbox\bin\msb.exe"
 $env:MSB_LIBKRUNFW_PATH = "C:\microsandbox\lib\libkrunfw.dll"
 ```
 </CodeGroup>
+
+The SDK does not look for `msb` on your `PATH`. Homebrew keeps the pair in the formula's `libexec` directory and puts a wrapper script on `PATH`, so point the SDK at `libexec` instead. The `opt` prefix keeps these paths valid after `brew upgrade`:
+
+```bash Homebrew (macOS)
+export MSB_PATH="$(brew --prefix microsandbox)/libexec/msb"
+export MSB_LIBKRUNFW_PATH="$(brew --prefix microsandbox)/libexec/libkrunfw.dylib"
+```
 
 Use the [resolve helper](#resolve-check-install-and-ensure) to check that the pair is available without installing anything. These environment variables also select the runtime for subsequent sandbox operations; see [path overrides](#override-runtime-paths) for precedence.
 
@@ -260,6 +267,7 @@ Ensure reuses an existing runtime before extracting the archive. Resolve only fi
 | --- | --- |
 | Incomplete installation | Restore a matching executable and library. Setup does not repair a partial pair or fall back to bundled binaries. |
 | Invalid explicit path | Correct the override. Invalid paths do not fall through to another installation. |
+| `msb doctor` passes but the SDK finds no runtime | `msb doctor` checks the executable it runs from. For a Homebrew install, set the [Homebrew paths](#bring-your-own-runtime). |
 | Unexpected runtime version | Check explicit paths and the runtime home; both take precedence over bundled binaries. |
 | Feature unsupported by an older runtime | Upgrade the selected runtime. Updating the SDK alone may leave it unchanged. |
 | Embedded archive unavailable | Use a native SDK built with embedding, or choose a directory, archive, or download source. |

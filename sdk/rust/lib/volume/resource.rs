@@ -722,33 +722,40 @@ fn lock_disk_volume_for_remove(handle: &Volume) -> MicrosandboxResult<Option<Fil
         return Ok(None);
     }
 
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(|err| {
-            MicrosandboxError::InvalidConfig(format!(
-                "open disk named volume {} for removal: {err}",
-                handle.name()
-            ))
-        })?;
+    #[cfg(windows)]
+    {
+        crate::runtime::spawn::lock_disk_image_for_removal(&path, handle.name()).map(Some)
+    }
 
     #[cfg(unix)]
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if matches!(err.kind(), std::io::ErrorKind::WouldBlock) {
+    {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|err| {
+                MicrosandboxError::InvalidConfig(format!(
+                    "open disk named volume {} for removal: {err}",
+                    handle.name()
+                ))
+            })?;
+
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.kind(), std::io::ErrorKind::WouldBlock) {
+                return Err(MicrosandboxError::InvalidConfig(format!(
+                    "volume {:?} is currently attached by a running sandbox",
+                    handle.name()
+                )));
+            }
             return Err(MicrosandboxError::InvalidConfig(format!(
-                "volume {:?} is currently attached by a running sandbox",
+                "lock disk named volume {} for removal: {err}",
                 handle.name()
             )));
         }
-        return Err(MicrosandboxError::InvalidConfig(format!(
-            "lock disk named volume {} for removal: {err}",
-            handle.name()
-        )));
-    }
 
-    Ok(Some(file))
+        Ok(Some(file))
+    }
 }
 
 #[cfg(feature = "local")]

@@ -306,7 +306,7 @@ Fetch the latest persisted configuration, including other clients' changes. This
   </div>
 </div>
 
-The result distinguishes local persisted specifications from remote inspection projections. Remote source details may be unavailable and secret material is redacted; these are explicit paths in `unavailable` and `redacted`, not fabricated defaults. See [inspection migration](/migrations/sdk-contexts#configuration-result-shape).
+The result distinguishes local persisted specifications from remote inspection projections. Remote source details may be unavailable and secret material is redacted; these are explicit paths in `unavailable` and `redacted`, not fabricated defaults. See [inspection migration](/migrations/v0.8#configuration-result-shape).
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">id()</span>
 
@@ -472,7 +472,7 @@ while let Some(snapshot) = stream.next().await {
 
 </Accordion>
 
-Stream resource metrics at a regular interval. Returns an async stream that yields a new snapshot every `interval` duration.
+Stream resource metrics at a regular interval. Returns an async stream that yields a new snapshot every `interval` duration. The stream ends once the sandbox stops, after yielding any snapshots already produced; a restarted sandbox needs a new `metrics_stream` call.
 
 <p className="msb-label">Parameters</p>
 
@@ -634,7 +634,7 @@ fn modify(&self) -> SandboxModificationBuilder
 let plan = sb.modify()
     .cpus(4)             // live when 4 <= max_cpus
     .memory(4096)        // live when 4096 MiB <= max_memory
-    .env("MODE", "prod") // future execs only; the plan warns about this
+    .env("MODE", "prod") // new commands only; the plan warns about this
     .apply()
     .await?;
 
@@ -647,9 +647,11 @@ for r in &plan.resize_status {
 
 Plan or apply a configuration change. Set what to change (CPUs, memory, env vars, labels, workdir, secrets), then call [`dry_run()`](#modification-dry_run) to preview or [`apply()`](#modification-apply) to commit. Both return a [`SandboxModificationPlan`](#sandboxmodificationplan) labeling each change `live`, `next start`, `requires restart`, or `unsupported`. Apply is all-or-nothing.
 
+After a successful apply, this sandbox object uses the config the running VM now uses for later execs, the same config a new connect loads. A change saved for the next start is not included until a restart. A change made elsewhere, such as `msb modify` in another process, reaches it only after you connect again.
+
 CPU and memory resize live within the [`max_cpus`](#modification-max_cpus) / [`max_memory`](#modification-max_memory) ceilings; raising a ceiling requires a restart.
 
-Env and workdir changes affect future execs only. On a stopped sandbox, changes are saved for the next boot.
+Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. On a stopped sandbox, changes are saved for the next boot.
 
 Changing a secret's substitution rules, violation action, TLS identity requirement, or placeholder passthrough hosts requires a restart if the sandbox is running. Use `.restart()` to apply now, or `.next_start()` to save for the next start. Omitted options keep their current settings.
 
@@ -850,6 +852,8 @@ async fn restart_with(&self, options: RestartOptions) -> MicrosandboxResult<Sand
 ```
 
 Restart with explicit lifecycle controls. `RestartOptions` defaults to graceful shutdown, a ten-second timeout, and attached local start. Set `force` to kill instead of draining, `timeout` to control how long shutdown can take, and `detached` to start a local background sandbox.
+
+For a running Cloud sandbox, positive restart timeouts are rounded up to whole seconds and cannot exceed 60 seconds. Larger values fail before the restart request is sent.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">destroy()</span>
 
@@ -1881,6 +1885,8 @@ fn workdir(self, path: impl Into<String>) -> Self
 
 Set the default working directory for all commands.
 
+A local create checks the path in the guest. When the guest rejects it, create returns `MicrosandboxError::InvalidWorkdir` with a `WorkdirProblem`: `NotADirectory`, or `StatFailed` with the guest's reason. When the check gets no answer, create returns `InvalidConfig`.
+
 <p className="msb-label">Parameters</p>
 
 <div className="msb-params">
@@ -2128,7 +2134,7 @@ async fn apply(self) -> MicrosandboxResult<SandboxModificationPlan>
 
 Apply the changes. Live changes are made to the running sandbox first, and the new config is saved only after they succeed, so a failed apply leaves the old config in place. Changes for a stopped sandbox, or requested with [`next_start()`](#modification-next_start), are saved and take effect on the next start. With [`restart()`](#modification-restart), `apply()` stops and starts the sandbox so that restart-required changes take effect; if the sandbox cannot start with them, the previous config is restored, the sandbox is started again, and `apply()` returns an error.
 
-A live CPU or memory resize can take a moment to settle. The returned plan's `resize_status` reports progress per resource; see [`ResourceResizeStatus`](#resourceresizestatus).
+A live CPU or memory resize can take a moment to settle. The immediate result's `resize_status` is `Accepted` after the runtime accepts each target; it does not confirm guest completion. `plan.applied` means the modification request was applied, not that the guest has usable capacity. See [`ResourceResizeStatus`](#resourceresizestatus).
 
 <p className="msb-label">Returns</p>
 
@@ -2138,6 +2144,31 @@ A live CPU or memory resize can take a moment to settle. The returned plan's `re
     <div className="msb-param-desc">The applied plan, with <code>applied: true</code> and live resize outcomes in <code>resize_status</code>.</div>
   </div>
 </div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">apply_with_resize_tracking()</span>
+
+```rust
+async fn apply_with_resize_tracking(self) -> MicrosandboxResult<SandboxModificationResult>
+```
+
+Apply with the same policy as `apply()`, returning `plan` plus `resize_operations: Option<Vec<ResizeOperation>>`. Missing tracking means no tracked live request was made, including supported modifications through older runtimes. Existing `apply()` retains its plan return value. Never replace absent identities with a later current operation.
+
+Both `Sandbox` and `SandboxHandle` provide:
+
+```rust
+async fn resize_operations(&self) -> MicrosandboxResult<Vec<ResizeOperation>>
+async fn wait_for_resize_operations(
+    &self,
+    operations: &[ResizeOperation],
+    timeout: Option<Duration>,
+) -> MicrosandboxResult<Vec<ResourceResizeStatus>>
+```
+
+Reading returns the latest operation per resource, or an empty list when none is recorded. Reads return retained evidence and request a background refresh; they do not wait for a new guest sample. Use an operation-specific wait to await confirmed completion. Waiting revalidates supplied records against their runtime and operation identities. A later same-target request, expired history or runtime replacement cannot become successful completion. `None` waits indefinitely; zero performs one bounded check. `ResizeTimeout` carries the latest completed status per resource and does not undo the request. Observation unsupported by an older runtime or guest is an explicit error.
+
+The runtime retains at most 256 operation records, protecting the latest CPU and memory records from eviction. Older records can expire; restarting the runtime clears its history. Resident pause preserves the history. An expired identity cannot establish completion.
+
+`MicrosandboxError::ResizeWait` carries `ResizeWaitError`: a machine-readable `reason`, optional sandbox/operation identity, verified `status` observations and the original error in its source chain. Reasons distinguish superseded, interrupted, unavailable history, invalid responses and unavailable transport observations. Supplied caller status is never accepted as evidence. Unknown future peer codes retain the original control-client error; timeout and unsupported-feature errors keep their established variants.
 
 #### <span className="msb-recv">modification.</span><span className="msb-hn">cpus()</span>
 
@@ -2212,7 +2243,7 @@ Compute the modification plan without applying anything. Use it to preview how e
 fn env(self, key: impl Into<String>, value: impl Into<String>) -> Self
 ```
 
-Set an environment variable for future execs. Can be called multiple times. On a running sandbox this applies to future execs only; running processes keep their current environment.
+Set an environment variable for new commands. Can be called multiple times. On a running sandbox this applies live to commands started afterwards; running processes keep their current environment.
 
 <p className="msb-label">Parameters</p>
 
@@ -2233,7 +2264,7 @@ Set an environment variable for future execs. Can be called multiple times. On a
 fn remove_env(self, key: impl Into<String>) -> Self
 ```
 
-Remove an environment variable. Same future-execs-only semantics as [`env()`](#modification-env).
+Remove an environment variable. Same new-commands-only semantics as [`env()`](#modification-env). On a running sandbox started by an older runtime, whose guest agent cannot drop the variable, removal needs [`restart()`](#modification-restart) or [`next_start()`](#modification-next_start).
 
 <p className="msb-label">Parameters</p>
 
@@ -2473,7 +2504,7 @@ on a running sandbox. See [published port changes](/sandboxes/tuning#change-publ
 fn workdir(self, path: impl Into<String>) -> Self
 ```
 
-Set the working directory for future execs. On a running sandbox this applies to future execs only.
+Set the working directory for new commands. It must be an absolute path. On a running sandbox this applies live to commands started afterwards, once modify has checked that the directory exists in the guest.
 
 <p className="msb-label">Parameters</p>
 
@@ -2952,7 +2983,7 @@ When or whether a planned change can take effect. Serializes as the quoted strin
 
 <p className="msb-backref">Used by <a href="#sandboxmodificationplan">SandboxModificationPlan.resize_status</a></p>
 
-Runtime convergence status for a live resource resize. Enforcement applies immediately; the guest converges asynchronously (onlining CPUs, plugging memory blocks).
+Resource status for a live resize. The immediate modification result reports `Accepted`; its existing requested, actual and enforced quantities do not establish operation-bound guest completion. In particular, plugged memory can still be offline, and memory above a shrink target does not mean the shrink finished.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -2966,7 +2997,7 @@ Runtime convergence status for a live resource resize. Enforcement applies immed
 |-------|-------------|
 | `Accepted` | The runtime accepted the request |
 | `Converging` | The guest and VMM are still converging on the requested state |
-| `Applied` | Desired, actual, and enforced state match |
+| `Applied` | Guest completion has been confirmed for the operation; not produced by the immediate target acknowledgement |
 | `GuestRefused` | The guest would not cooperate; the host enforces the new limit anyway |
 | `Failed` | The resize failed |
 
@@ -3082,7 +3113,7 @@ async fn recover_storage(
 ) -> MicrosandboxResult<StorageRecovery>
 ```
 
-Import or resume storage for a stopped local sandbox. Inspect it first with [storage diagnostics](/sdk/setup#inspect-legacy-storage). See [sandbox storage repair](/repairs/sandbox-storage) for maintenance requirements and recovery limits.
+Import or resume storage for a stopped local sandbox. Inspect it first with [storage diagnostics](/sdk/setup#inspect-legacy-storage). See [sandbox storage repair](/migrations/v0.7#sandbox-storage-migration) for maintenance requirements and recovery limits.
 
 <p className="msb-label">Options</p>
 

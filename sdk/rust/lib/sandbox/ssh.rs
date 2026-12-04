@@ -490,7 +490,7 @@ impl SandboxSshOps {
             ..Default::default()
         });
         // A prepared endpoint is active and run-bound; an idle ssh() facade is not.
-        let runtime = sandbox.prepare_runtime().await?;
+        let runtime = sandbox.refresh_runtime().await?;
         let settings = SshSettings {
             sandbox: sandbox.observer(),
             runtime,
@@ -1284,13 +1284,16 @@ impl SshSession {
         let cols = pty.as_ref().map(|p| p.cols).unwrap_or(80);
         let client = self.agent_client().await?;
         let mut handle = crate::sandbox::exec::agent::exec_stream_on_client(
+            self.settings.sandbox.backend().as_ref(),
             client,
             self.settings.sandbox.name(),
             &runtime.config,
-            cmd,
-            opts,
-            rows,
-            cols,
+            crate::sandbox::exec::agent::ExecSessionSpec {
+                cmd,
+                opts,
+                size: (rows, cols),
+                explicit_argv: true,
+            },
         )
         .await?;
         handle.retain_runtime(runtime);

@@ -10,6 +10,7 @@ edition.workspace = true
 [lib]
 name = "microsandbox_metrics"
 path = "lib/lib.rs"
+doctest = false
 
 [dependencies]
 chrono.workspace = true
@@ -17,7 +18,7 @@ libc.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
 tempfile.workspace = true

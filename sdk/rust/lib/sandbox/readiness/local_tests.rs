@@ -541,7 +541,7 @@ async fn creation_workdir_validation_uses_ready_session_before_running_publicati
     })
     .await
     .expect("startup validation must not wait for Running publication");
-    assert!(result.unwrap_err().to_string().contains("missing workdir"));
+    assert!(result.unwrap().unwrap_err().contains("missing workdir"));
     assert_eq!(
         sandbox::Entity::find_by_id(1)
             .one(db.read())
@@ -598,10 +598,10 @@ async fn live_config_does_not_erase_launch_outcomes() {
     config.resumed_from_full_snapshot = true;
     owner
         .binding
-        .publish(Arc::new(crate::sandbox::state::RuntimeSession {
-            inner: crate::context::SandboxInner::Local(owner.local_state().unwrap()),
+        .publish(Arc::new(crate::sandbox::state::RuntimeSession::new(
+            crate::context::SandboxInner::Local(owner.local_state().unwrap()),
             config,
-        }));
+        )));
     let clone = owner.clone();
     let persisted = owner.config().await.unwrap();
     let json = serde_json::to_value(&persisted).unwrap();

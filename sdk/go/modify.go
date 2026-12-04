@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
 )
@@ -250,14 +251,11 @@ type ResourceResizeStatus struct {
 // Modify plans or applies a sandbox modification on this live sandbox.
 // With DryRun the plan is computed without applying anything.
 func (s *Sandbox) Modify(ctx context.Context, opts ModifyOptions) (*SandboxModificationPlan, error) {
-	if err := checkModifyMounts(opts); err != nil {
+	opts, err := s.prepareModifyMounts(opts)
+	if err != nil {
 		return nil, err
 	}
 	if err := requireModifyCapabilities(opts); err != nil {
-		return nil, err
-	}
-	opts, err := anchorModifyMounts(opts, s.ContextKind())
-	if err != nil {
 		return nil, err
 	}
 	payload, err := buildModifyRequestJSON(opts)
@@ -269,6 +267,41 @@ func (s *Sandbox) Modify(ctx context.Context, opts ModifyOptions) (*SandboxModif
 		return nil, wrapFFI(err)
 	}
 	return parseModificationPlan(out)
+}
+
+// ResizeStatus reads the current live CPU and memory resize status. It returns
+// an error when the sandbox is not running.
+func (s *Sandbox) ResizeStatus(ctx context.Context) ([]ResourceResizeStatus, error) {
+	out, err := s.inner.ResizeStatus(ctx)
+	if err != nil {
+		return nil, wrapFFI(err)
+	}
+	return parseResizeStatus(out)
+}
+
+// WaitUntilResized waits for the initially selected resize operations to be confirmed.
+// It returns an error when the sandbox is not running. There is no
+// built-in deadline and it keeps polling while a guest never converges;
+// cancel ctx or use WaitUntilResizedWithTimeout to bound it.
+func (s *Sandbox) WaitUntilResized(ctx context.Context) ([]ResourceResizeStatus, error) {
+	out, err := s.inner.WaitUntilResized(ctx, ffi.ResizeWaitUnbounded)
+	if err != nil {
+		return nil, wrapFFI(err)
+	}
+	return parseResizeStatus(out)
+}
+
+// WaitUntilResizedWithTimeout waits for live resizes to settle within
+// timeout. A zero or negative timeout checks once. It returns an error
+// when the sandbox is not running. Expiry returns a nil list and a
+// *ResizeTimeoutError of kind ErrResizeTimeout whose Status holds the last
+// observed status, empty when no read completed before the deadline.
+func (s *Sandbox) WaitUntilResizedWithTimeout(ctx context.Context, timeout time.Duration) ([]ResourceResizeStatus, error) {
+	out, err := s.inner.WaitUntilResized(ctx, resizeTimeoutMillis(timeout))
+	if err != nil {
+		return nil, wrapFFI(err)
+	}
+	return parseResizeStatus(out)
 }
 
 // requireModifyCapabilities rejects options that an older native library
@@ -530,6 +563,11 @@ func buildModifySecret(name string, spec SecretModifySpec) (modifySecret, error)
 // Modify never provisions volumes, so a named mount that carries creation
 // settings is refused rather than silently losing them.
 func buildModifyMount(guest string, mount MountConfig) (modifyMount, error) {
+	kind, err := modifyMountKind(mount)
+	if err != nil {
+		return modifyMount{}, fmt.Errorf("mount %q: %w", guest, err)
+	}
+
 	entry := modifyMount{
 		Guest: guest,
 		Options: modifyMountOptions{
@@ -543,18 +581,16 @@ func buildModifyMount(guest string, mount MountConfig) (modifyMount, error) {
 		uid, gid := mount.Owner.UID, mount.Owner.GID
 		entry.Options.OverrideUID, entry.Options.OverrideGID = &uid, &gid
 	}
-	if bad := inapplicableMountOptions(mount); len(bad) > 0 {
-		return modifyMount{}, fmt.Errorf("mount %q: %s not valid for this kind of mount", guest, strings.Join(bad, ", "))
-	}
-	if configuresNamedVolume(mount) {
-		return modifyMount{}, fmt.Errorf("mount %q: modify does not create or configure named volumes; create the volume first", guest)
-	}
-	switch mount.Kind() {
+
+	switch kind {
 	case MountKindBind:
 		entry.Type, entry.Host, entry.QuotaMiB = "Bind", mount.Bind, mount.QuotaMiB
 		entry.StatVirtualization = string(mount.StatVirtualization)
 		entry.HostPermissions = string(mount.HostPermissions)
 	case MountKindNamed:
+		if err := validateNamedModifyMount(guest, mount); err != nil {
+			return modifyMount{}, err
+		}
 		entry.Type, entry.Name = "Named", mount.Named
 		entry.StatVirtualization = string(mount.StatVirtualization)
 		entry.HostPermissions = string(mount.HostPermissions)
@@ -567,26 +603,82 @@ func buildModifyMount(guest string, mount MountConfig) (modifyMount, error) {
 			return modifyMount{}, fmt.Errorf("mount %q: %w", guest, err)
 		}
 		entry.Format = format
+	case MountKindOwned:
+		return modifyMount{}, fmt.Errorf("mount %q: owned volumes are created with the sandbox", guest)
 	default:
 		return modifyMount{}, fmt.Errorf("mount %q: modify supports bind, named, tmpfs, and disk mounts", guest)
+	}
+
+	if bad := inapplicableMountOptions(mount, kind); len(bad) > 0 {
+		return modifyMount{}, fmt.Errorf("mount %q: %s not valid for this kind of mount", guest, strings.Join(bad, ", "))
 	}
 	return entry, nil
 }
 
-// configuresNamedVolume reports whether a named mount asks for more than an
-// existing volume: a create mode, disk storage, a size, or a quota.
-func configuresNamedVolume(mount MountConfig) bool {
-	if mount.Kind() != MountKindNamed {
-		return false
+// modifyMountKind accepts the same mount source fields used by create.
+func modifyMountKind(mount MountConfig) (MountKind, error) {
+	sources := []struct {
+		kind MountKind
+		set  bool
+	}{
+		{MountKindBind, mount.Bind != ""},
+		{MountKindNamed, mount.Named != ""},
+		{MountKindTmpfs, mount.Tmpfs},
+		{MountKindDisk, mount.Disk != ""},
+		{MountKindOwned, mount.Owned != ""},
 	}
-	return mount.NamedMode == "create" || mount.NamedKind == "disk" || mount.SizeMiB != 0 || mount.QuotaMiB != 0
+
+	var kind MountKind
+	for _, source := range sources {
+		if !source.set {
+			continue
+		}
+		if kind != 0 || (mount.Kind() != 0 && mount.Kind() != source.kind) {
+			return 0, fmt.Errorf("mount must specify exactly one source")
+		}
+		kind = source.kind
+	}
+	if kind == 0 {
+		switch mount.Kind() {
+		case MountKindBind:
+			return 0, fmt.Errorf("bind host path is empty")
+		case MountKindNamed:
+			return 0, fmt.Errorf("named volume name is empty")
+		case MountKindDisk:
+			return 0, fmt.Errorf("disk image path is empty")
+		case MountKindOwned:
+			return MountKindOwned, nil
+		default:
+			return 0, fmt.Errorf("mount must specify exactly one source")
+		}
+	}
+	return kind, nil
 }
 
-// inapplicableMountOptions lists options unsupported by the mount kind.
-// Named-volume provisioning settings (NamedMode, NamedKind, SizeMiB,
-// QuotaMiB) are checked by configuresNamedVolume instead.
-func inapplicableMountOptions(mount MountConfig) []string {
-	kind := mount.Kind()
+// validateNamedModifyMount accepts the mode and kind spellings the native
+// library accepts, then refuses any that would create or configure the volume.
+func validateNamedModifyMount(guest string, mount MountConfig) error {
+	switch mount.NamedMode {
+	case "", NamedVolumeExisting, NamedVolumeEnsureExists, "ensure_exists", NamedVolumeCreate:
+	default:
+		return fmt.Errorf("mount %q: invalid named volume mode %q", guest, mount.NamedMode)
+	}
+	switch mount.NamedKind {
+	case "", VolumeKindDir, "directory", VolumeKindDisk:
+	default:
+		return fmt.Errorf("mount %q: invalid named volume kind %q", guest, mount.NamedKind)
+	}
+
+	configures := mount.NamedMode == NamedVolumeCreate || mount.NamedKind == VolumeKindDisk ||
+		mount.SizeMiB != 0 || mount.QuotaMiB != 0
+	if configures {
+		return fmt.Errorf("mount %q: modify does not create or configure named volumes; create the volume first", guest)
+	}
+	return nil
+}
+
+// inapplicableMountOptions lists settings unsupported by the mount kind.
+func inapplicableMountOptions(mount MountConfig, kind MountKind) []string {
 	virtiofs := kind == MountKindBind || kind == MountKindNamed
 	var bad []string
 	add := func(set bool, name string) {
@@ -631,12 +723,17 @@ func diskImageFormat(format, host string) (string, error) {
 	}
 }
 
-// modifyMountsSupported probes the loaded native library; tests replace it to
-// simulate an older library.
-var modifyMountsSupported = ffi.ModifyMountsSupported
+// prepareModifyMounts is the mount step shared by Modify and
+// ModifyWithResizeTracking: it refuses mount changes this sandbox's native
+// library would ignore, then anchors their host paths. Options without mount
+// changes are returned unchanged.
+func (s *Sandbox) prepareModifyMounts(opts ModifyOptions) (ModifyOptions, error) {
+	if err := checkModifyMounts(opts, s.inner.Library().ModifyMountsSupported); err != nil {
+		return opts, err
+	}
+	return anchorModifyMounts(opts, s.ContextKind())
+}
 
-// checkModifyMounts rejects mount changes when the loaded native library
-// predates them, since it would silently drop the unknown patch fields.
 // anchorModifyMounts makes relative bind and disk paths absolute before the
 // native call runs on another goroutine, so a later working-directory change
 // cannot select another host path. Only local backends read them on this host.
@@ -660,11 +757,13 @@ func anchorModifyMounts(opts ModifyOptions, kind ContextKind) (ModifyOptions, er
 	return opts, nil
 }
 
-func checkModifyMounts(opts ModifyOptions) error {
+// checkModifyMounts rejects mount changes when the sandbox's native library
+// predates the patch fields and would silently ignore them.
+func checkModifyMounts(opts ModifyOptions, supports func() (bool, error)) error {
 	if len(opts.Mounts) == 0 && len(opts.MountsRemove) == 0 {
 		return nil
 	}
-	supported, err := modifyMountsSupported()
+	supported, err := supports()
 	if err != nil {
 		return wrapFFI(err)
 	}
@@ -683,6 +782,26 @@ func parseModificationPlan(raw string) (*SandboxModificationPlan, error) {
 		return nil, fmt.Errorf("parse modification plan: %w", err)
 	}
 	return &plan, nil
+}
+
+func parseResizeStatus(raw string) ([]ResourceResizeStatus, error) {
+	var status []ResourceResizeStatus
+	if err := json.Unmarshal([]byte(raw), &status); err != nil {
+		return nil, fmt.Errorf("parse resize status: %w", err)
+	}
+	return status, nil
+}
+
+// resizeTimeoutMillis maps zero or negative budgets to one check and rounds
+// positive sub-millisecond budgets up.
+func resizeTimeoutMillis(timeout time.Duration) uint64 {
+	if timeout <= 0 {
+		return 0
+	}
+	if timeout < time.Millisecond {
+		return 1
+	}
+	return uint64(timeout / time.Millisecond)
 }
 
 func sortedKeys[V any](m map[string]V) []string {

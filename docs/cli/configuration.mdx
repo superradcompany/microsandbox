@@ -85,7 +85,7 @@ Scoped files contain one group of settings without its wrapper key. Unrelated fi
 | Flag | Accepted fields |
 | --- | --- |
 | `--file PATH`, `--conf PATH` | Any sandbox configuration field |
-| `--net-conf PATH` | `policy`, `allow`, `deny`, `ports`, `dns`, `tls`, `strict`, `trust_host_cas`, `max_tcp_connections`, `max_udp_connections`, `max_inbound_tcp_connections`, `tcp_accept_queue_size` |
+| `--net-conf PATH` | `policy`, `allow`, `deny`, `ports`, `dns`, `tls`, `strict`, `proxy`, `trust_host_cas`, `max_tcp_connections`, `max_udp_connections`, `max_inbound_tcp_connections`, `tcp_accept_queue_size` |
 | `--resource-conf PATH` | `cpus`, `memory`, `max_duration`, `idle_timeout`, `rlimits` |
 | `--runtime-conf PATH` | `workdir`, `shell`, `user`, `hostname`, `security`, `entrypoint`, `cmd`, `env`, `labels`, `init` |
 | `--fs-conf PATH` | `mounts`, `patch_files`, `patches` |
@@ -283,6 +283,22 @@ network:
 
 A non-empty `allow` list implies deny-by-default egress. `strict` defaults to `true` and requires hostname-based allow rules to use an inspectable request authority. Plain HTTP exposes that authority in `Host`; HTTPS only exposes it when TLS interception is enabled and not bypassed. Without that visibility, strict mode denies HTTPS that would otherwise be allowed only by a hostname rule. Set `strict: false` to opt out. Top-level `ports` is shorthand for `network.ports`; when both are present, the lists are combined and duplicate host ports are rejected.
 
+Set `proxy` to an `http://IP:PORT`, `socks4://IP:PORT`, or `socks5://IP:PORT` URL. Authenticated proxies use an object:
+
+<CodeGroup>
+```yaml YAML
+network:
+  proxy:
+    url: socks5://127.0.0.1:1080
+    username: sandbox
+    password_env: SANDBOX_PROXY_PASSWORD
+```
+</CodeGroup>
+
+SOCKS4 accepts `user_id` instead of SOCKS5's `username` and `password_env`. SOCKS5 requires both authentication fields together. Literal password fields are rejected; `password_env` remains a destination environment reference until the existing credential resolver reads it. The same protocol and authentication checks apply to CLI flags and config files.
+
+A higher-priority file replaces the complete `proxy` value, including authentication; it cannot change the endpoint while inheriting credentials for the previous endpoint. The object therefore always requires `url`. A plain URL selects an unauthenticated proxy. An omitted or null `proxy` leaves lower-priority settings in place. Explicit `--proxy` and its authentication flags replace the file's complete proxy setting. These settings work for image-backed and snapshot-backed create/run. Older CLIs without this additive file field reject the configuration; existing files that omit it retain their behavior.
+
 Both `ports` lists accept inclusive, equal-length host and guest ranges, including bind addresses and `/tcp` or `/udp`:
 
 <CodeGroup>
@@ -341,6 +357,30 @@ Run a script like any other guest command:
 msb run --file Sandboxfile -- migrate
 ```
 </CodeGroup>
+
+## Check a Sandboxfile
+
+Validate a complete Sandboxfile without creating a sandbox:
+
+<CodeGroup>
+```bash Shell
+msb check sandboxfile Sandboxfile
+```
+</CodeGroup>
+
+The command takes one path. Success is silent and exits with code **0**. Validation errors go to stderr and exit with code **1**. Invalid command-line arguments exit with code **2**. The check uses the same YAML, interpolation, size, duration, image syntax, mount, runtime field, and secret policy rules as creation.
+
+The check also rejects duplicate resource limits, empty or NUL-containing `user` and disk `fstype` values, and invalid snapshot patch destinations or symlink targets. These checks reuse guest validation rules without booting a guest.
+
+The check uses built-in defaults. It does not select a backend, load global or managed settings, contact a registry, pull an image, create a sandbox, or write runtime state. An offline pass does not guarantee that the effective configuration can be created on a particular destination.
+
+<Accordion title="External checks and environment references">
+
+Image and snapshot availability, inherited image/snapshot settings, backend policy, runtime capabilities, host mount availability and disk identity, copy-source existence/type, and guest filesystem checks are skipped. Snapshot selector syntax is checked without opening the snapshot. Explicit `patch_files` are read and validated; patch copy sources are not read or inspected.
+
+Ordinary `${NAME}` references must be set in the checking process, as for `create`. Exact secret `value: "${NAME}"` references and omitted secret values remain unresolved; the secret policy is checked, but secret availability is not. Embedded references such as `prefix-${NAME}` interpolate immediately. `registry.password_env` must be set because creation reads it while loading configuration. Proxy password references remain deferred. No credential values are printed on success.
+
+</Accordion>
 
 ## Validation
 

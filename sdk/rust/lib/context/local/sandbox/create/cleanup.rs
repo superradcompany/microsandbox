@@ -78,8 +78,17 @@ impl CreationCleanup {
         &mut self,
         error: crate::MicrosandboxError,
     ) -> crate::MicrosandboxError {
+        self.finish_failure_with_timeout(error, LIFECYCLE_GUARD_TIMEOUT)
+            .await
+    }
+
+    async fn finish_failure_with_timeout(
+        &mut self,
+        error: crate::MicrosandboxError,
+        lifecycle_timeout: Duration,
+    ) -> crate::MicrosandboxError {
         if let Some(state) = &self.state {
-            if let Err(cleanup) = state.cleanup().await {
+            if let Err(cleanup) = state.cleanup_with_timeout(lifecycle_timeout).await {
                 return crate::MicrosandboxError::Runtime(format!("{error}; {cleanup}"));
             }
             self.disarm();
@@ -88,8 +97,17 @@ impl CreationCleanup {
     }
 }
 
+const LIFECYCLE_GUARD_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl CleanupState {
     async fn cleanup(&self) -> crate::MicrosandboxResult<()> {
+        self.cleanup_with_timeout(LIFECYCLE_GUARD_TIMEOUT).await
+    }
+
+    async fn cleanup_with_timeout(
+        &self,
+        lifecycle_timeout: Duration,
+    ) -> crate::MicrosandboxResult<()> {
         let local = self.backend.as_local().ok_or_else(|| {
             crate::MicrosandboxError::Runtime("local creation cleanup lost its backend".into())
         })?;
@@ -116,7 +134,7 @@ impl CleanupState {
         let guard = crate::runtime::acquire_sandbox_lifecycle_guard(
             &local.config().run_dir(),
             &self.name,
-            Duration::from_secs(10),
+            lifecycle_timeout,
         )
         .await?;
         let model = sandbox_entity::Entity::find()
@@ -268,6 +286,8 @@ mod tests {
                 &self.config,
                 &self.sandbox_dir,
                 &self.backend.config().run_dir(),
+                None,
+                &mut None,
             )
             .await
             .unwrap();
@@ -380,6 +400,8 @@ mod tests {
             &fixture.config,
             &fixture.sandbox_dir,
             &fixture.backend.config().run_dir(),
+            None,
+            &mut None,
         )
         .await
         .unwrap();
@@ -459,6 +481,8 @@ mod tests {
                 &fixture.config,
                 &fixture.sandbox_dir,
                 &fixture.backend.config().run_dir(),
+                None,
+                &mut None,
             )
             .await
             .unwrap();
@@ -537,6 +561,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cleanup_deadline_preserves_live_catalog_and_storage_until_owner_releases() {
+        let fixture = OwnedFixture::new("owned-cleanup-deadline").await;
+        let mut cleanup = fixture.arm().await;
+        let pools = fixture.backend.db().await.unwrap();
+        let id = LocalContext::insert_starting_sandbox_record(pools.write(), &fixture.config, None)
+            .await
+            .unwrap();
+        let before = sandbox_entity::Entity::find_by_id(id)
+            .one(pools.write())
+            .await
+            .unwrap()
+            .unwrap();
+        let owner = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &fixture.backend.config().run_dir(),
+            &fixture.config.spec.name,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(LIFECYCLE_GUARD_TIMEOUT, Duration::from_secs(10));
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            cleanup.finish_failure_with_timeout(
+                crate::MicrosandboxError::Runtime(
+                    "configuration confirmation failed; termination was not confirmed".into(),
+                ),
+                Duration::from_millis(80),
+            ),
+        )
+        .await
+        .expect("cleanup exceeded its own bounded ownership wait");
+        let message = error.to_string();
+        assert!(
+            message.contains("configuration confirmation failed"),
+            "{message}"
+        );
+        assert!(
+            cleanup.state.is_some(),
+            "a timed-out cleanup must remain armed"
+        );
+        assert_eq!(
+            sandbox_entity::Entity::find_by_id(id)
+                .one(pools.write())
+                .await
+                .unwrap(),
+            Some(before)
+        );
+        assert_eq!(
+            std::fs::read(fixture.sandbox_dir.join("upper.ext4")).unwrap(),
+            b"private root disk"
+        );
+        crate::runtime::owned_volumes::validate(&fixture.sandbox_dir, &fixture.config.spec.mounts)
+            .unwrap();
+        fixture.assert_preserved();
+        assert!(
+            microsandbox_runtime::ipc::try_acquire_transition_guard(
+                &fixture.backend.config().run_dir(),
+                &fixture.config.spec.name,
+            )
+            .unwrap()
+            .is_none(),
+            "cleanup still excludes a replacement"
+        );
+
+        drop(owner);
+        let error = finish_test_failure(&mut cleanup).await;
+        assert_eq!(error.to_string(), "startup failed");
+        assert!(cleanup.state.is_none());
+        let retained = sandbox_entity::Entity::find_by_id(id)
+            .one(pools.write())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.status, SandboxStatus::Stopped);
+        assert!(
+            fixture.sandbox_dir.exists(),
+            "recoverable stopped backing remains"
+        );
+        fixture.assert_preserved();
+    }
+
+    #[tokio::test]
     async fn unpublished_cleanup_removes_storage_without_owned_volumes() {
         let mut fixture = OwnedFixture::new("legacy-unpublished").await;
         fixture
@@ -599,6 +705,8 @@ mod tests {
                     &config,
                     &replacement_dir,
                     &backend.config().run_dir(),
+                    None,
+                    &mut None,
                 )
                 .await
                 .unwrap();

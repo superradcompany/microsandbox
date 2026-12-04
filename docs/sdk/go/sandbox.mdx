@@ -405,7 +405,7 @@ Fetch the latest failure message, or `nil` when none is available.
 func (s *Sandbox) Config(ctx context.Context) (*SandboxConfigInspection, error)
 ```
 
-Fetch a fresh `SandboxConfigInspection` without starting the sandbox. Read `Kind`, `Name`, `Spec.Runtime`, `Unavailable` and `Redacted`; `Spec.Image` retains the backend-specific JSON source shape. This is not a creation `SandboxConfig`. Some persisted settings require restart to apply. See [inspection result shapes](/migrations/sdk-contexts#configuration-result-shape).
+Fetch a fresh `SandboxConfigInspection` without starting the sandbox. Read `Kind`, `Name`, `Spec.Runtime`, `Unavailable` and `Redacted`; `Spec.Image` retains the backend-specific JSON source shape. This is not a creation `SandboxConfig`. Some persisted settings require restart to apply. See [inspection result shapes](/migrations/v0.8#configuration-result-shape).
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">Name()</span>
 
@@ -692,17 +692,19 @@ _, err = sb.Modify(ctx, m.ModifyOptions{
 
 Plan or apply a configuration change. The returned plan labels each change `"live"`, `"next start"`, `"requires restart"`, or `"unsupported"`.
 
+After a successful apply, this sandbox object uses the config the running VM now uses for later execs, the same config a new connect loads. A change saved for the next start is not included until a restart. A change made elsewhere, such as `msb modify` in another process, reaches it only after you connect again.
+
 `CPUs` and `MemoryMiB` resize live within the [`WithMaxCPUs`](#withmaxcpus) / [`WithMaxMemory`](#withmaxmemory) ceilings; raising a ceiling requires a restart.
 
 `RootDiskSizeMiB` grows owned managed and flat ext4 roots live, including checkpoint-backed roots, tmpfs root disks can change in either direction on the next boot, and user-supplied disk images are rejected.
 
-Env and workdir changes affect future execs only. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
+Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
 Secret specs are keyed by stable secret name. Each `SecretModifySpec` selects at most one source (`Env`, `Value`, or `Store`) and may also set `Placeholder`, `AllowedHosts`, and the settings listed under [`SecretModifySpec`](#secretmodifyspec); omitting a source updates only the other supplied fields. Plans expose only safe references and metadata; raw secret values never appear in a plan. Removal is explicit through `SecretsRemove`.
 
 Changing a secret's substitution rules, violation action, TLS identity requirement, or placeholder passthrough hosts requires a restart if the sandbox is running. Use `ModificationPolicyRestart` to apply now, or `ModificationPolicyNextStart` to save for the next start.
 
-A live CPU or memory resize can take a moment to settle. The new limits are enforced immediately, and the returned plan's `ResizeStatus` reports when the sandbox has finished adjusting. See [`SandboxModificationPlan`](#sandboxmodificationplan).
+A live CPU or memory resize can take a moment to settle. The immediate result's `ResizeStatus` reports `"accepted"` after the runtime accepts each target; it does not confirm guest completion. The plan's `Applied` field describes applying the modification request, not usable guest capacity. See [`SandboxModificationPlan`](#sandboxmodificationplan).
 
 <p className="msb-label">Parameters</p>
 
@@ -721,6 +723,66 @@ A live CPU or memory resize can take a moment to settle. The new limits are enfo
     <div className="msb-param-desc">The modification plan, applied unless <code>DryRun</code> is set.</div>
   </div>
 </div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ModifyWithResizeTracking()</span>
+
+```go
+func (s *Sandbox) ModifyWithResizeTracking(ctx context.Context, opts ModifyOptions) (*SandboxModificationResult, error)
+```
+
+Accepts the same options as `Modify()` and returns `Plan` plus `ResizeOperations`, the exact live requests accepted by this call. Nil tracking means a dry run, a non-live change or a supported change through an older runtime. It must not be replaced with a later current operation. Existing `Modify()` output is unchanged. An older native library refuses the new method before mutation; dispatched mutations are never replayed through a legacy method.
+
+<Accordion title="Example">
+
+```go
+result, err := sb.ModifyWithResizeTracking(ctx, microsandbox.ModifyOptions{CPUs: 4})
+if err != nil {
+    return err
+}
+if result.ResizeOperations != nil {
+    _, err = sb.WaitForResizeOperationsWithTimeout(ctx, result.ResizeOperations, 30*time.Second)
+}
+```
+
+</Accordion>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ResizeOperations()</span>
+
+```go
+func (s *Sandbox) ResizeOperations(ctx context.Context) ([]ResizeOperation, error)
+```
+
+Read the latest operation per resource without changing targets. Reads return retained evidence and request a background refresh; they do not wait for a new guest sample. Use an operation-specific wait to await confirmed completion. Empty means no recorded request. Each record contains `ID`, `RuntimeBootID`, `Generation`, `RequestedTarget`, `AcceptedTarget`, `Status`, `Outcome` and `Observation`. Generation is uint64. Targets contain `Resource` with either `Online` (CPU count) or `TotalMiB` (uint64 memory allocation). Status preserves requested, actual, enforced and convergence quantities. Outcome is `ResizePending`, `ResizeApplied` or `ResizeSuperseded`; observation is available, unsupported, paused or unavailable. JSON round trips through these typed structs preserve integer precision.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">WaitForResizeOperations()</span>
+
+```go
+func (s *Sandbox) WaitForResizeOperations(ctx context.Context, operations []ResizeOperation) ([]ResourceResizeStatus, error)
+func (s *Sandbox) WaitForResizeOperationsWithTimeout(ctx context.Context, operations []ResizeOperation, timeout time.Duration) ([]ResourceResizeStatus, error)
+```
+
+Wait on the supplied one or two records, rechecking identities and immutable request fields. Reconnection to the same runtime is supported. Runtime replacement, expired history and supersession fail instead of following a newer request; supplied applied status is not proof. The first method has no built-in deadline; cancel its context to stop waiting. The timed method treats zero or negative duration as one bounded check. `ResizeTimeoutError.Status` retains completed resource reads. Cancellation and timeout do not undo the resize. Unsupported observation is an error, never successful completion.
+
+The runtime retains at most 256 operation records, protecting the latest CPU and memory records from eviction. Older records can expire; restarting the runtime clears its history. Resident pause preserves the history. An expired identity cannot establish completion.
+
+Use `errors.As` with `*ResizeWaitError` to inspect `Reason`, optional `Sandbox`/`OperationID` and verified `Status`; `IsKind` recognizes `ErrResizeWait`. Reasons distinguish supersession, interrupted continuity, unavailable history, invalid responses and unavailable observations. Timeout and unsupported-feature errors remain separate. An observation failure does not undo the resize or prove that it failed.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ResizeStatus()</span>
+
+```go
+func (s *Sandbox) ResizeStatus(ctx context.Context) ([]ResourceResizeStatus, error)
+```
+
+Read current status without identities. Use `ResizeOperations()` when a later wait must remain tied to those records.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">WaitUntilResized()</span>
+
+```go
+func (s *Sandbox) WaitUntilResized(ctx context.Context) ([]ResourceResizeStatus, error)
+func (s *Sandbox) WaitUntilResizedWithTimeout(ctx context.Context, timeout time.Duration) ([]ResourceResizeStatus, error)
+```
+
+Select the operations present at the first read and wait for those identities. This does not establish which caller submitted them; use the result of `ModifyWithResizeTracking()` to wait on your modification.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">Metrics()</span>
 
@@ -778,7 +840,7 @@ for {
 
 </Accordion>
 
-Start a streaming metrics subscription that delivers a [`Metrics`](#metrics) snapshot every `interval`. Sub-millisecond precision is rounded up; a zero or negative value uses the runtime minimum (~1 ms). Close the returned [`*MetricsStreamHandle`](#metricsstreamhandle) when done.
+Start a streaming metrics subscription that delivers a [`Metrics`](#metrics) snapshot every `interval`. Sub-millisecond precision is rounded up; a zero or negative value uses the runtime minimum (~1 ms). The stream ends once the sandbox stops, after any snapshots buffered while it was running; a restarted sandbox needs a fresh subscription. Close the returned [`*MetricsStreamHandle`](#metricsstreamhandle) when done.
 
 <p className="msb-label">Parameters</p>
 
@@ -1029,6 +1091,8 @@ func (s *Sandbox) Restart(ctx context.Context, opts ...RestartOption) (*Sandbox,
 ```
 
 Restart this exact sandbox. Defaults to graceful shutdown, a ten-second timeout, and attached local start. A created, stopped, or crashed sandbox starts directly; a starting sandbox is observed until it settles. Use `WithRestartForce`, `WithRestartTimeout`, and `WithRestartDetached` for explicit controls.
+
+For a running Cloud sandbox, positive restart timeouts are rounded up to whole seconds and cannot exceed 60 seconds. Larger values fail before the restart request is sent.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">Destroy()</span>
 
@@ -2392,7 +2456,7 @@ Live metrics subscription. Call `Close` to release Rust-side resources.
 Recv(ctx)
 ```
 
-Block until the next snapshot arrives. Returns `(nil, nil)` when the stream ends (sandbox exited)
+Block until the next snapshot arrives. Stopping the sandbox ends the stream: `Recv` returns `(nil, nil)` once the sandbox stops, after any snapshots buffered while it was running. A restarted sandbox needs a fresh stream from [`MetricsStream()`](#sb-metricsstream). After `Close` the handle is invalid.
 
 <p className="msb-label">Returns</p>
 
@@ -2555,7 +2619,7 @@ Desired root disk size in MiB. Managed and flat OCI disks are grow-only; applies
 
 `map[string]string`
 
-Environment variables to set for future execs
+Environment variables to set for new commands
 
 #### <span className="msb-hn">EnvRemove</span>
 
@@ -2579,7 +2643,7 @@ Label keys to remove
 
 `string`
 
-Working directory for future execs
+Working directory for new commands; must be an absolute path
 
 #### <span className="msb-hn">Secrets</span>
 
@@ -2707,7 +2771,7 @@ Dry-run or apply plan for a sandbox modification. Values never appear in a plan:
 | AllowHosts | `[]string` | Allowed hosts after the requested change (secret entries) |
 | Reason | `*string` | Human-readable reason for the classification, when useful |
 
-`ResourceResizeStatus` reports runtime convergence for a live resize; enforcement applies immediately, the guest converges asynchronously:
+`ResourceResizeStatus` describes a live resize. The immediate modification result reports `"accepted"`; equal reported quantities do not establish operation-bound guest completion, and plugged memory may still be offline:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -2715,7 +2779,7 @@ Dry-run or apply plan for a sandbox modification. Values never appear in a plan:
 | Requested | `string` | Requested value |
 | Actual | `string` | Actual value observed in the guest/runtime |
 | Enforced | `string` | Host/VMM-enforced value |
-| State | `string` | `"applied"` when requested, actual, and enforced match; `"converging"` while the guest is still onlining CPUs or plugging memory; `"guest-refused"` when the guest would not cooperate (the host enforces the new limit anyway); `"accepted"` or `"failed"` otherwise |
+| State | `string` | The immediate modification result reports `"accepted"`. `"applied"` requires confirmed guest completion for the operation; equal quantities alone are insufficient |
 
 ### SandboxPage
 
@@ -3135,7 +3199,7 @@ func RecoverStorage(
 ) (StorageRecovery, error)
 ```
 
-Import or resume storage for a stopped local sandbox. Inspect it first with [storage diagnostics](/sdk/setup#inspect-legacy-storage). See [sandbox storage repair](/repairs/sandbox-storage) for maintenance requirements and recovery limits.
+Import or resume storage for a stopped local sandbox. Inspect it first with [storage diagnostics](/sdk/setup#inspect-legacy-storage). See [sandbox storage repair](/migrations/v0.7#sandbox-storage-migration) for maintenance requirements and recovery limits.
 
 <p className="msb-label">Options</p>
 

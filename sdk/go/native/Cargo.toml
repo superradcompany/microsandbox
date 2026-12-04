@@ -35,3 +35,7 @@ chrono.workspace = true
 
 [build-dependencies]
 cbindgen = "0.29"
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

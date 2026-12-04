@@ -345,17 +345,39 @@ fn build_upstream_connector(
         };
         #[cfg(not(windows))]
         let verified = {
+            // Tests build many fresh `TlsState` instances in one process; cache
+            // native OS roots only under `cfg(test)` so production networks
+            // always pick up trust-store removals without a process restart.
+            #[cfg(test)]
+            let native_certs: &[CertificateDer<'static>] = {
+                static NATIVE_ROOT_CERTS: std::sync::OnceLock<Vec<CertificateDer<'static>>> =
+                    std::sync::OnceLock::new();
+                NATIVE_ROOT_CERTS.get_or_init(|| {
+                    let certs = rustls_native_certs::load_native_certs();
+                    if !certs.errors.is_empty() {
+                        tracing::warn!(
+                            count = certs.errors.len(),
+                            "errors loading native certificates"
+                        );
+                    }
+                    certs.certs
+                })
+            };
+            #[cfg(not(test))]
+            let native_certs = {
+                let certs = rustls_native_certs::load_native_certs();
+                if !certs.errors.is_empty() {
+                    tracing::warn!(
+                        count = certs.errors.len(),
+                        "errors loading native certificates"
+                    );
+                }
+                certs.certs
+            };
             let mut root_store = rustls::RootCertStore::empty();
-            let certs = rustls_native_certs::load_native_certs();
-            if !certs.errors.is_empty() {
-                tracing::warn!(
-                    count = certs.errors.len(),
-                    "errors loading native certificates"
-                );
-            }
             let mut added = 0usize;
-            for cert in certs.certs {
-                if root_store.add(cert).is_ok() {
+            for cert in native_certs {
+                if root_store.add(cert.clone()).is_ok() {
                     added += 1;
                 }
             }
@@ -484,13 +506,16 @@ fn load_or_generate_ca(config: &TlsConfig) -> Result<CertAuthority, TlsStateErro
                     path: key_path.clone(),
                     source,
                 })?;
-            let ca = CertAuthority::load(&cert_pem, &key_pem).map_err(|err| {
-                TlsStateError::InvalidInterceptCa {
+            let ca = CertAuthority::load(&cert_pem, &key_pem)
+                .and_then(|ca| {
+                    ca.verify_signing_key()?;
+                    Ok(ca)
+                })
+                .map_err(|err| TlsStateError::InvalidInterceptCa {
                     cert_path: cert_path.clone(),
                     key_path: key_path.clone(),
                     reason: err.to_string(),
-                }
-            })?;
+                })?;
             tracing::info!("loaded user-provided CA from {:?}", cert_path);
             return Ok(ca);
         }

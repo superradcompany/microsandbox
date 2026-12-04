@@ -29,17 +29,23 @@ use microsandbox_protocol::core::{
     WORKLOAD_TRANSPORT_BARRIER_VERSION, WORKLOAD_TRANSPORT_BULK_BYTES,
     WORKLOAD_TRANSPORT_BULK_FRAMES, WORKLOAD_TRANSPORT_CONTROL_BYTES,
     WORKLOAD_TRANSPORT_CONTROL_FRAMES, WorkloadFailure, WorkloadFailureDisposition, WorkloadFreeze,
-    WorkloadFrozen, WorkloadThaw, WorkloadThawMode, WorkloadThawed, WorkloadTransportCredit,
-    WorkloadTransportPosition,
+    WorkloadFrozen, WorkloadThawed, WorkloadTransportCredit, WorkloadTransportPosition,
 };
 use microsandbox_protocol::exec::{
     ExecExited, ExecFailed, ExecFailureKind, ExecOutputAck, ExecRequest, ExecResize, ExecSignal,
     ExecStarted, ExecStderr, ExecStdin, ExecStdinAck, ExecStdinError, ExecStdout,
     MAX_EXEC_CONTROL_BYTES,
 };
-use microsandbox_protocol::fs::{FS_CHUNK_SIZE, FsData, FsRequest, FsResponse};
+use microsandbox_protocol::fs::{
+    FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsReadFileRequest, FsRequest, FsResponse,
+    FsWriteFileRequest,
+};
 use microsandbox_protocol::heartbeat::{ActivityCounters, Heartbeat};
+use microsandbox_protocol::init_observation::InitObservation;
 use microsandbox_protocol::message::{FRAME_HEADER_SIZE, Message, MessageType};
+use microsandbox_protocol::restore_transport::{
+    GuestReady, GuestThaw as WorkloadThaw, GuestThawMode as WorkloadThawMode,
+};
 use microsandbox_protocol::tcp::{TcpClose, TcpConnect, TcpData, TcpEof, TcpFailed};
 use microsandbox_protocol::transport::{
     BULK_BINDING_SIZE, BulkTransportReady, CLIENT_INCARNATION_SIZE, ClientIncarnation,
@@ -62,7 +68,7 @@ use crate::session::{
 };
 use crate::tcp::TcpSession;
 use crate::workload::{WorkloadLatch, WorkloadLatchError};
-use crate::{clock, fs, handoff, heartbeat, serial};
+use crate::{clock, fs, handoff, heartbeat, serial, tls};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -155,7 +161,7 @@ struct AgentState {
     // Retain stdin/PTY and process registrations until inherited output readers finish.
     detached_sessions: HashMap<(u64, u32), ExecSession>,
     stdin_poll_offset: usize,
-    restored_attempt: Option<String>,
+    restored_attempt: Option<(String, WorkloadThawMode)>,
     client_incarnations: HashMap<u32, ClientIncarnation>,
     bulk_input_budget: Arc<Semaphore>,
     sessions: HashMap<u32, ExecSession>,
@@ -209,6 +215,7 @@ struct ActivityTracker {
 pub struct BootConsoleState {
     input: Vec<u8>,
     init_failure_ack: bool,
+    init_observation: Option<InitObservation>,
 }
 
 #[derive(Clone)]
@@ -300,6 +307,13 @@ impl Default for AgentState {
             pending_bulk_finishes: HashMap::new(),
             fs: FsState::default(),
         }
+    }
+}
+
+impl BootConsoleState {
+    /// Retain boot selection without adding init arguments or environment to Ready.
+    pub fn set_init_observation(&mut self, observation: Option<InitObservation>) {
+        self.init_observation = observation;
     }
 }
 
@@ -548,20 +562,35 @@ pub async fn run(
     let ready_msg = Message::with_payload(
         MessageType::Ready,
         0,
-        &Ready {
-            boot_time_ns,
-            init_time_ns,
-            ready_time_ns,
-            agent_version: env!("CARGO_PKG_VERSION").to_string(),
-            bulk_transport: bulk_port
-                .as_ref()
-                .map(|port| BulkTransportReady::dual_port_v1(port.connection_id)),
-            relay_lease: Some(RelayLeaseReady::range_lease_v1()),
-            // Shared arenas are negotiated only on the local SDK-to-runtime hop. Agentd speaks to
-            // the runtime over the guest consoles, so the runtime injects this capability later.
-            local_transport: None,
-            workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
-            exec_limits: config.exec_limits,
+        &GuestReady {
+            public: Ready {
+                boot_time_ns,
+                init_time_ns,
+                ready_time_ns,
+                agent_version: env!("CARGO_PKG_VERSION").to_string(),
+                bulk_transport: bulk_port
+                    .as_ref()
+                    .map(|port| BulkTransportReady::dual_port_v1(port.connection_id)),
+                relay_lease: Some(RelayLeaseReady::range_lease_v1()),
+                // Shared arenas are negotiated only on the local SDK-to-runtime hop. Agentd speaks to
+                // the runtime over the guest consoles, so the runtime injects this capability later.
+                local_transport: None,
+                workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
+                replace_default_env_version: config.replace_default_env_version(),
+                exec_limits: config.exec_limits,
+                fs_inline_max_bytes: Some(FS_INLINE_MAX_BYTES as u32),
+            },
+            applied_security_profile: Some(match config.security_profile {
+                crate::config::SecurityProfile::Default => {
+                    microsandbox_protocol::bootstrap::BootstrapSecurityProfile::Default
+                }
+                crate::config::SecurityProfile::Restricted => {
+                    microsandbox_protocol::bootstrap::BootstrapSecurityProfile::Restricted
+                }
+            }),
+            init_observation: boot_console.init_observation,
+            restore_tcp_reset_version: crate::network_reset::supported().then_some(1),
+            freeze_resources_version: Some(1),
         },
     )
     .map_err(|e| AgentdError::ExecSession(format!("encode ready: {e}")))?;
@@ -1812,6 +1841,8 @@ pub fn report_init_context(
     wait_for_init_ack(fd, boot_console, deadline)
 }
 
+const LEGACY_INIT_FAILURE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Reports a fatal startup error before exiting the guest.
 ///
 /// The host acknowledges only after saving the diagnostic for CLI and SDK
@@ -1823,10 +1854,26 @@ pub fn report_init_failure(
     message: &str,
     error: &AgentdError,
 ) -> AgentdResult<()> {
+    report_init_failure_with_wait(
+        port_file,
+        boot_console,
+        message,
+        error,
+        LEGACY_INIT_FAILURE_WAIT,
+    )
+}
+
+fn report_init_failure_with_wait(
+    port_file: &File,
+    boot_console: &mut BootConsoleState,
+    message: &str,
+    error: &AgentdError,
+    legacy_wait: std::time::Duration,
+) -> AgentdResult<()> {
     let deadline = if boot_console.init_failure_ack {
         None
     } else {
-        Some(Instant::now() + std::time::Duration::from_secs(2))
+        Some(Instant::now() + legacy_wait)
     };
     let fd = port_file.as_raw_fd();
     set_nonblocking(fd)?;
@@ -2542,6 +2589,42 @@ async fn handle_message_with_charge(
     // queued output after a disconnect instead of relabelling it with a recycled correlation ID.
     let session_tx = root_session_tx.with_incarnation(client_incarnation_for_id(state, msg.id));
     match msg.t {
+        MessageType::ObserveResources => {
+            if !MessageType::ObservedResources.is_available_at(msg.v) {
+                return encode_core_error_if_supported(
+                    &msg,
+                    msg.id,
+                    CoreErrorKind::UnsupportedProtocolGeneration,
+                    "resource observations require protocol generation 11".into(),
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            let Some(request) = decode_payload_or_core_error::<
+                microsandbox_protocol::resources::ResourceObservationRequest,
+            >(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            // Kernel readiness reads are bounded and non-mutating. Keep filesystem work off
+            // the async executor and entirely separate from the independent liveness pulse.
+            let observation =
+                tokio::task::spawn_blocking(move || crate::resources::observe(request))
+                    .await
+                    .map_err(|e| {
+                        AgentdError::ExecSession(format!("resource observation worker: {e}"))
+                    })?;
+            let mut reply =
+                Message::with_payload(MessageType::ObservedResources, msg.id, &observation)
+                    .map_err(|e| {
+                        AgentdError::ExecSession(format!("encode resource observation: {e}"))
+                    })?;
+            reply.v = msg.v;
+            codec::encode_to_buf(&reply, out_buf).map_err(|e| {
+                AgentdError::ExecSession(format!("encode resource observation frame: {e}"))
+            })?;
+        }
+
         MessageType::RootDiskPrepare | MessageType::RootDiskGrow => {
             let Some(request) = decode_payload_or_core_error::<
                 microsandbox_protocol::core::RootDiskGrow,
@@ -2603,10 +2686,14 @@ async fn handle_message_with_charge(
         }
 
         MessageType::WorkloadFreeze => {
-            let Some(request) = decode_payload_or_core_error::<WorkloadFreeze>(&msg, out_buf)?
+            let Some(request) = decode_payload_or_core_error::<
+                microsandbox_protocol::restore_transport::GuestFreeze,
+            >(&msg, out_buf)?
             else {
                 return Ok(());
             };
+            let query = request.observe_resources;
+            let request = request.freeze;
             let position = state.input_window.position();
             if state.pending_freeze.as_ref().is_some_and(|pending| {
                 pending
@@ -2696,7 +2783,9 @@ async fn handle_message_with_charge(
                         let external_mount_tags = request.external_mount_tags.clone();
                         let external_mounts_synced = if external_mount_tags.is_empty() {
                             true
-                        } else if state.bulk_write_workers.is_empty() {
+                        } else if state.bulk_write_workers.is_empty()
+                            && !state.fs.has_active_inline_writes()
+                        {
                             let permit = crate::mount_checkpoint::try_start_sync();
                             if let Some(permit) = permit {
                                 matches!(
@@ -2720,16 +2809,27 @@ async fn handle_message_with_charge(
                         } else {
                             false
                         };
-                        let reply = Message::with_payload(
-                            MessageType::WorkloadFrozen,
-                            msg.id,
-                            &WorkloadFrozen {
-                                attempt_id: request.attempt_id,
-                                guest_bulk_bytes_target: state.frozen_guest_bulk_bytes,
-                                input_credit: state.input_window.credit()?,
-                                external_mounts_synced,
-                            },
-                        )
+                        // The workload is parked and guest writeback has reached this cut.
+                        // Missing or slow optional evidence must not fail the checkpoint.
+                        let frozen = WorkloadFrozen {
+                            attempt_id: request.attempt_id,
+                            guest_bulk_bytes_target: state.frozen_guest_bulk_bytes,
+                            input_credit: state.input_window.credit()?,
+                            external_mounts_synced,
+                        };
+                        let reply = if let Some(query) = query {
+                            let frozen_resources = crate::resources::observe_frozen(query).await;
+                            Message::with_payload(
+                                MessageType::WorkloadFrozen,
+                                msg.id,
+                                &microsandbox_protocol::restore_transport::GuestFrozen {
+                                    frozen,
+                                    frozen_resources,
+                                },
+                            )
+                        } else {
+                            Message::with_payload(MessageType::WorkloadFrozen, msg.id, &frozen)
+                        }
                         .map_err(|error| {
                             AgentdError::ExecSession(format!(
                                 "encode workload-frozen response: {error}"
@@ -2806,16 +2906,59 @@ async fn handle_message_with_charge(
                 codec::encode_to_buf(&reply, out_buf)?;
                 return Ok(());
             }
-            if request.mode == WorkloadThawMode::Restore
-                && state.restored_attempt.as_deref() != Some(&request.attempt_id)
+            // A duplicate restore may arrive after workloads have already resumed.
+            // It may acknowledge only the cleanup mode actually performed for this cut.
+            if let Some((attempt, mode)) = &state.restored_attempt
+                && attempt == &request.attempt_id
+                && *mode != request.mode
+            {
+                encode_workload_error(
+                    &msg,
+                    &request.attempt_id,
+                    WorkloadLatchError::Conflict(
+                        "restore attempt already used a different thaw mode".into(),
+                    ),
+                    out_buf,
+                )?;
+                return Ok(());
+            }
+            if request.mode != WorkloadThawMode::Continue
+                && !state
+                    .restored_attempt
+                    .as_ref()
+                    .is_some_and(|(attempt, _)| attempt == &request.attempt_id)
             {
                 if let Err(error) = workload.require_frozen_attempt(&request.attempt_id) {
                     encode_workload_error(&msg, &request.attempt_id, error, out_buf)?;
                     return Ok(());
                 }
-                // Never call ordinary disconnect here: it kills the very processes we captured.
+                if request.mode == WorkloadThawMode::RestoreResetTcp {
+                    // Workloads remain frozen on failure. Never acknowledge connection
+                    // reset based only on the boot capability or a partially completed dump.
+                    let result =
+                        tokio::task::spawn_blocking(crate::network_reset::reset_external_tcp)
+                            .await
+                            .map_err(|error| {
+                                AgentdError::ExecSession(format!(
+                                    "restore TCP reset worker: {error}"
+                                ))
+                            })?;
+                    if let Err(error) = result {
+                        encode_workload_error(
+                            &msg,
+                            &request.attempt_id,
+                            WorkloadLatchError::Conflict(format!(
+                                "restore TCP reset failed; workloads remain frozen: {error}"
+                            )),
+                            out_buf,
+                        )?;
+                        return Ok(());
+                    }
+                }
+                // Delay client detachment until socket cleanup succeeds: a failed
+                // reset may be retried while the same transport cut is still frozen.
                 restore_client_state(state, root_session_tx).await?;
-                state.restored_attempt = Some(request.attempt_id.clone());
+                state.restored_attempt = Some((request.attempt_id.clone(), request.mode));
             }
             match workload.thaw(&request.attempt_id) {
                 Ok(()) => {
@@ -2871,6 +3014,7 @@ async fn handle_message_with_charge(
             if req.cwd.is_none() {
                 req.cwd = config.default_cwd().map(str::to_string);
             }
+            let removed_env = take_removed_default_env(config, &mut req);
             prepend_scripts_to_path(&mut req);
             if workload.is_frozen() {
                 encode_exec_failed(
@@ -2906,6 +3050,7 @@ async fn handle_message_with_charge(
             match ExecSession::spawn(
                 msg.id,
                 &req,
+                &removed_env,
                 session_tx.clone(),
                 config.user.as_deref(),
                 config.security_profile,
@@ -3019,6 +3164,38 @@ async fn handle_message_with_charge(
                 Ok(None) => {}
                 Err(e) => {
                     eprintln!("fs request error for {}: {e}", msg.id);
+                }
+            }
+        }
+
+        MessageType::FsReadFile => {
+            let Some(req) = decode_payload_or_core_error::<FsReadFileRequest>(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            let rs = fs::handle_read_file(msg.id, req, &session_tx);
+            state.read_sessions.insert(msg.id, rs);
+        }
+
+        MessageType::FsWriteFile => {
+            let Some(req) = decode_payload_or_core_error::<FsWriteFileRequest>(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            match fs::handle_write_file(
+                msg.id,
+                req,
+                &state.fs,
+                out_buf,
+                &session_tx,
+                input_charge.take(),
+            ) {
+                Ok(Some(rs)) => {
+                    state.read_sessions.insert(msg.id, rs);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("fs write_file error for {}: {e}", msg.id);
                 }
             }
         }
@@ -3314,6 +3491,7 @@ fn message_refreshes_idle_timer(t: &MessageType) -> bool {
     !matches!(
         t,
         MessageType::ClockSync
+            | MessageType::ObserveResources
             | MessageType::Ping
             | MessageType::Touch
             | MessageType::WorkloadFreeze
@@ -3332,6 +3510,7 @@ fn guest_message_refreshes_idle_timer(t: &MessageType) -> bool {
     !matches!(
         t,
         MessageType::Pong
+            | MessageType::ObservedResources
             | MessageType::Touched
             | MessageType::WorkloadFrozen
             | MessageType::WorkloadThawed
@@ -3908,11 +4087,27 @@ fn errno_name(code: i32) -> Option<String> {
     Some(name.to_string())
 }
 
+/// Boot defaults the child of `req` must not inherit. An agentd that does not
+/// advertise the capability clears the flag, since the host sets it unchecked.
+fn take_removed_default_env(config: &AgentdConfig, req: &mut ExecRequest) -> Vec<String> {
+    if config.replace_default_env_version().is_none() {
+        req.replace_default_env = false;
+    }
+    if !req.replace_default_env {
+        return Vec::new();
+    }
+    config.omitted_default_env(&req.env, tls::installed_env_keys(), |key| env::var_os(key))
+}
+
 fn prepend_scripts_to_path(req: &mut microsandbox_protocol::exec::ExecRequest) {
     // Entries apply in order, so the child sees the request's last PATH.
     if let Some(entry) = req.env.iter_mut().rfind(|e| e.starts_with("PATH=")) {
         let existing = &entry["PATH=".len()..];
         *entry = format!("PATH={}", scripts_path(Some(existing)));
+    } else if req.replace_default_env {
+        // The request's defaults have no PATH, so the boot one is not inherited
+        // either: start from the default guest PATH, as boot does without one.
+        req.env.push(format!("PATH={}", scripts_path(None)));
     } else {
         let inherited = env::var("PATH").ok();
         req.env
@@ -4309,6 +4504,7 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
+                secret_env_keys: None,
             };
             let mut workload = WorkloadLatch::unavailable("test process has no workload cgroup");
             let heartbeat = heartbeat::HeartbeatControl::default();
@@ -4607,6 +4803,7 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
+            secret_env_keys: None,
         };
         let heartbeat = heartbeat::HeartbeatControl::default();
         let mut workload = crate::workload::tests::fake_latch();
@@ -4733,6 +4930,7 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
+            secret_env_keys: None,
         };
         let heartbeat = heartbeat::HeartbeatControl::default();
         let mut workload = crate::workload::tests::fake_latch();
@@ -4972,6 +5170,7 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
+                secret_env_keys: None,
             };
             let mut workload = crate::workload::tests::fake_latch();
             let heartbeat = heartbeat::HeartbeatControl::default();
@@ -5282,6 +5481,8 @@ mod tests {
         use std::os::unix::net::UnixStream;
         use std::sync::mpsc;
 
+        assert_eq!(LEGACY_INIT_FAILURE_WAIT, std::time::Duration::from_secs(2));
+        let legacy_wait = std::time::Duration::from_millis(80);
         for supported in [false, true] {
             let (guest, mut host) = UnixStream::pair().unwrap();
             let guest = File::from(OwnedFd::from(guest));
@@ -5303,11 +5504,12 @@ mod tests {
             let (done_tx, done_rx) = mpsc::channel();
             let worker = std::thread::spawn(move || {
                 let (_, mut state) = receive_bootstrap(&guest).unwrap();
-                let result = report_init_failure(
+                let result = report_init_failure_with_wait(
                     &guest,
                     &mut state,
                     "missing user",
                     &AgentdError::UserNotFound("iggy".into()),
+                    legacy_wait,
                 );
                 done_tx.send(result).unwrap();
             });
@@ -5320,7 +5522,7 @@ mod tests {
             .unwrap();
             assert_eq!(report.t, MessageType::CoreError);
 
-            let result = done_rx.recv_timeout(std::time::Duration::from_secs(3));
+            let result = done_rx.recv_timeout(std::time::Duration::from_millis(200));
             if supported {
                 assert!(
                     matches!(result, Err(mpsc::RecvTimeoutError::Timeout)),
@@ -6373,6 +6575,9 @@ mod tests {
     fn maintenance_messages_do_not_implicitly_refresh_idle_timer() {
         assert!(!message_refreshes_idle_timer(&MessageType::ClockSync));
         assert!(!message_refreshes_idle_timer(&MessageType::Ping));
+        assert!(!message_refreshes_idle_timer(
+            &MessageType::ObserveResources
+        ));
         assert!(!message_refreshes_idle_timer(&MessageType::Touch));
         assert!(message_refreshes_idle_timer(&MessageType::ExecRequest));
     }
@@ -6380,6 +6585,9 @@ mod tests {
     #[test]
     fn maintenance_replies_do_not_refresh_idle_timer() {
         assert!(!guest_message_refreshes_idle_timer(&MessageType::Pong));
+        assert!(!guest_message_refreshes_idle_timer(
+            &MessageType::ObservedResources
+        ));
         assert!(!guest_message_refreshes_idle_timer(&MessageType::Touched));
         assert!(!guest_message_refreshes_idle_timer(&MessageType::CoreError));
         assert!(guest_message_refreshes_idle_timer(&MessageType::ExecStdout));
@@ -6435,6 +6643,7 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
+            secret_env_keys: None,
         };
         let mut workload = crate::workload::tests::fake_latch();
         let owner = [0x51; CLIENT_INCARNATION_SIZE];
@@ -6587,6 +6796,7 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
+                secret_env_keys: None,
             };
             let mut workload = crate::workload::tests::fake_latch();
             workload.freeze("stdin-cut").unwrap();
@@ -6608,10 +6818,12 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
+                replace_default_env: false,
             };
             let session = ExecSession::spawn(
                 1,
                 &request,
+                &[],
                 sender.clone(),
                 None,
                 crate::config::SecurityProfile::Default,
@@ -6796,6 +7008,7 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
+                secret_env_keys: None,
             };
             let request = ExecRequest {
                 cmd: "/bin/sh".into(),
@@ -6807,6 +7020,7 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
+                replace_default_env: false,
             };
             let mut encoded = Vec::new();
             handle_message(
@@ -6889,10 +7103,12 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
+                replace_default_env: false,
             };
             let session = ExecSession::spawn(
                 id,
                 &request("echo before; sleep 0.3; echo inherited; exit 23"),
+                &[],
                 sender.with_incarnation(Some(old_owner)),
                 None,
                 crate::config::SecurityProfile::Default,
@@ -6930,6 +7146,7 @@ mod tests {
             let fresh = ExecSession::spawn(
                 id,
                 &request("echo fresh; sleep 0.8; exit 24"),
+                &[],
                 sender.with_incarnation(Some(new_owner)),
                 None,
                 crate::config::SecurityProfile::Default,
@@ -7205,6 +7422,49 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_secret_placeholders_make_agentd_ignore_default_env_replacement() {
+        let request = || ExecRequest {
+            cmd: "/bin/true".into(),
+            args: vec![],
+            env: vec![],
+            cwd: None,
+            user: None,
+            tty: false,
+            rows: 24,
+            cols: 80,
+            rlimits: vec![],
+            replace_default_env: true,
+        };
+        let config = |secret_env_keys| AgentdConfig {
+            exec_limits: None,
+            user: None,
+            security_profile: Default::default(),
+            default_cwd: None,
+            default_env: vec![microsandbox_protocol::bootstrap::BootstrapEnvVar {
+                key: "API_KEY".into(),
+                value: "$MSB_API_KEY".into(),
+            }],
+            secret_env_keys,
+        };
+
+        // An older runtime appended the placeholder without naming it.
+        let older = config(None);
+        assert_eq!(older.replace_default_env_version(), None);
+        let mut req = request();
+        assert!(take_removed_default_env(&older, &mut req).is_empty());
+        assert!(!req.replace_default_env);
+
+        let current = config(Some(vec!["API_KEY".into()]));
+        assert_eq!(
+            current.replace_default_env_version(),
+            Some(microsandbox_protocol::core::REPLACE_DEFAULT_ENV_VERSION)
+        );
+        let mut req = request();
+        take_removed_default_env(&current, &mut req);
+        assert!(req.replace_default_env);
+    }
+
+    #[test]
     fn scripts_dir_goes_on_the_last_path_entry() {
         let mut req = ExecRequest {
             cmd: "/bin/true".into(),
@@ -7216,6 +7476,7 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: vec![],
+            replace_default_env: false,
         };
         prepend_scripts_to_path(&mut req);
         assert_eq!(
@@ -7225,5 +7486,270 @@ mod tests {
                 format!("PATH={}:/last", microsandbox_protocol::SCRIPTS_PATH),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn inline_write_retains_bulk_input_charge_and_blocks_external_mount_sync_on_freeze() {
+        use microsandbox_protocol::fs::{FS_INLINE_MAX_BYTES, FsResponse, FsWriteFileRequest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("queued.bin");
+        let file_str = file_path.to_string_lossy().into_owned();
+        let payload = vec![0x3C; FS_INLINE_MAX_BYTES];
+
+        let mut state = AgentState::default();
+        let (mut sender, mut output) = SessionOutputSender::channel();
+        let mut activity = ActivityTracker::new();
+        let config = AgentdConfig {
+            exec_limits: None,
+            user: None,
+            security_profile: Default::default(),
+            default_cwd: None,
+            default_env: Vec::new(),
+            secret_env_keys: None,
+        };
+        let heartbeat = heartbeat::HeartbeatControl::default();
+        let mut workload = crate::workload::tests::fake_latch();
+
+        // Saturate the outbound control budget so the FsWriteFile task stays queued.
+        let saturated_budget = sender.reserve(32 * 1024 * 1024).await.unwrap();
+        let ledger = state.input_window.clone();
+        let initial_credit = ledger.credit().unwrap();
+        let initial_position = ledger.position();
+        let req = Message::with_payload(
+            MessageType::FsWriteFile,
+            1,
+            &FsWriteFileRequest {
+                path: file_str,
+                data: payload.clone(),
+            },
+        )
+        .unwrap();
+        assert!(req.t.uses_workload_data_credit());
+        let lane = if req.t.uses_workload_data_credit() {
+            InputLane::Bulk
+        } else {
+            InputLane::Control
+        };
+        assert!(matches!(lane, InputLane::Bulk));
+        let charge_bytes = payload.len() + 64;
+        let charge = ledger.admit(lane, charge_bytes).unwrap();
+
+        let mut out = Vec::new();
+        handle_message_with_charge(
+            req,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+            Some(charge),
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        assert!(state.fs.has_active_inline_writes());
+        // Bulk input credit is cumulative and held until completion; control lane is untouched.
+        assert_eq!(
+            ledger.position().control_bytes,
+            initial_position.control_bytes
+        );
+        assert_eq!(
+            ledger.position().bulk_bytes,
+            initial_position.bulk_bytes + charge_bytes as u64
+        );
+        assert_eq!(
+            ledger.credit().unwrap().bulk_bytes,
+            initial_credit.bulk_bytes
+        );
+        assert_eq!(
+            ledger.credit().unwrap().control_bytes,
+            initial_credit.control_bytes
+        );
+
+        let freeze_msg = Message::with_payload(
+            MessageType::WorkloadFreeze,
+            u32::MAX,
+            &WorkloadFreeze {
+                external_mount_tags: vec!["ext0".into()],
+                attempt_id: "inline-write-gate".into(),
+                host_input: state.input_window.position(),
+            },
+        )
+        .unwrap();
+        let mut freeze_out = Vec::new();
+        handle_message(
+            freeze_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut freeze_out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let mut freeze_bytes = BytesMut::from(freeze_out.as_slice());
+        let frozen: WorkloadFrozen = decode_reply_skipping_credit(&mut freeze_bytes)
+            .payload()
+            .unwrap();
+        assert!(!frozen.external_mounts_synced);
+
+        // Release the output budget so the queued inline write finishes and refunds bulk credit.
+        drop(saturated_budget);
+        let envelope = test_timeout(output.recv()).await.unwrap();
+        let SessionOutput::Raw(mut raw) = envelope.output else {
+            panic!("expected raw response for inline write");
+        };
+        let reply = codec::try_decode_from_buf(&mut raw.frame).unwrap().unwrap();
+        let resp: FsResponse = reply.payload().unwrap();
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(std::fs::read(&file_path).unwrap(), payload);
+        assert!(!state.fs.has_active_inline_writes());
+        assert_eq!(
+            ledger.credit().unwrap().bulk_bytes,
+            initial_credit.bulk_bytes + charge_bytes as u64
+        );
+        assert_eq!(
+            ledger.credit().unwrap().control_bytes,
+            initial_credit.control_bytes
+        );
+    }
+
+    #[test]
+    fn aborting_in_flight_inline_write_keeps_guard_and_bulk_charge_until_blocking_write_finishes() {
+        use std::sync::{Arc, Barrier};
+
+        use microsandbox_protocol::fs::{FS_INLINE_MAX_BYTES, FsWriteFileRequest};
+
+        // Single blocking thread lets us deterministically hold `write_file_inline`'s
+        // `spawn_blocking` closure in flight across outer `FsReadSession` abort.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let file_path = dir.path().join("aborted.bin");
+            let file_str = file_path.to_string_lossy().into_owned();
+            let payload = vec![0x9A; FS_INLINE_MAX_BYTES];
+
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let blocker = tokio::task::spawn_blocking({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move || {
+                    entered.wait();
+                    release.wait();
+                }
+            });
+            // Wait on an OS thread so the single-threaded runtime stays responsive.
+            let wait_entered = std::thread::spawn(move || entered.wait());
+            while !wait_entered.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            wait_entered.join().unwrap();
+
+            let mut state = AgentState::default();
+            let (mut sender, _output) = SessionOutputSender::channel();
+            let mut activity = ActivityTracker::new();
+            let config = AgentdConfig {
+                exec_limits: None,
+                user: None,
+                security_profile: Default::default(),
+                default_cwd: None,
+                default_env: Vec::new(),
+                secret_env_keys: None,
+            };
+            let heartbeat = heartbeat::HeartbeatControl::default();
+            let mut workload = crate::workload::tests::fake_latch();
+
+            let ledger = state.input_window.clone();
+            let initial_credit = ledger.credit().unwrap();
+            let req = Message::with_payload(
+                MessageType::FsWriteFile,
+                10,
+                &FsWriteFileRequest {
+                    path: file_str,
+                    data: payload.clone(),
+                },
+            )
+            .unwrap();
+            let charge_bytes = payload.len() + 64;
+            let charge = ledger.admit(InputLane::Bulk, charge_bytes).unwrap();
+
+            let mut out = Vec::new();
+            handle_message_with_charge(
+                req,
+                &mut state,
+                &mut activity,
+                &mut sender,
+                &mut out,
+                &config,
+                &mut workload,
+                &heartbeat,
+                Some(charge),
+            )
+            .await
+            .unwrap();
+            assert!(out.is_empty());
+            assert!(state.read_sessions.contains_key(&10));
+            assert!(state.fs.has_active_inline_writes());
+
+            // Let the spawned task reserve output capacity and enqueue `spawn_blocking`.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            // Abort the session as if the owning relay client disconnected.
+            abort_read_sessions_in_owner_range(&mut state.read_sessions, 10, 20);
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            // No leaked read_sessions, yet both the freeze guard and bulk InputCharge
+            // stay held while the detached blocking write is still pending/running.
+            assert!(state.read_sessions.is_empty());
+            assert!(state.fs.has_active_inline_writes());
+            assert_eq!(
+                ledger.credit().unwrap().bulk_bytes,
+                initial_credit.bulk_bytes
+            );
+
+            // Release the blocking pool so the detached blocking write completes.
+            let release_thread = std::thread::spawn(move || release.wait());
+            while !release_thread.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            release_thread.join().unwrap();
+            blocker.await.unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while state.fs.has_active_inline_writes() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "active_inline_writes did not release after blocking write finished"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            assert!(!state.fs.has_active_inline_writes());
+            assert!(state.read_sessions.is_empty());
+            assert_eq!(std::fs::read(&file_path).unwrap(), payload);
+            assert_eq!(
+                ledger.credit().unwrap().bulk_bytes,
+                initial_credit.bulk_bytes + charge_bytes as u64
+            );
+            assert_eq!(
+                ledger.credit().unwrap().control_bytes,
+                initial_credit.control_bytes
+            );
+        });
     }
 }

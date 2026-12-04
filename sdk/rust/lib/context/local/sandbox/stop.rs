@@ -14,7 +14,8 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use serde::Deserialize;
 use tokio::sync::watch;
 
-use crate::db::entity::run;
+use crate::context::local::snapshot::deletion::{StoreCleanup, release_store_objects};
+use crate::db::entity::{run, sandbox};
 use crate::sandbox::SandboxStatus;
 use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig};
 
@@ -25,6 +26,9 @@ use super::LocalContext;
 //--------------------------------------------------------------------------------------------------
 
 const BRANCH_STATE_LIMIT: u64 = 16 * 1024 * 1024;
+const DISPATCH_EXIT_GRACE: Duration = Duration::from_secs(1);
+const DISPATCH_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const STORE_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 static STOP_MEMORY_SWEEPS: LazyLock<Mutex<HashMap<PathBuf, StopMemorySweep>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -37,8 +41,15 @@ struct StopMemorySweep {
     // The token distinguishes this worker from one registered after it has exited.
     token: Arc<()>,
     pending: bool,
-    targets: Vec<PathBuf>,
+    targets: Vec<StoppedMemoryTarget>,
     finished: watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+struct StoppedMemoryTarget {
+    directory: PathBuf,
+    // The source is selected by completed stop; cleanup rechecks current ownership.
+    context: Option<LocalContext>,
 }
 
 struct StopMemorySweepRegistration {
@@ -57,8 +68,14 @@ struct BranchMemoryReference {
 //--------------------------------------------------------------------------------------------------
 
 impl LocalContext {
-    /// Wait for branch cache cleanup requested by this backend's completed stops.
-    /// CLI callers use this after their stop result, outside the graceful-stop deadline.
+    /// Reuse the per-root stop worker when snapshot removal finds a busy stopped source.
+    /// Sharing its queue preserves coalescing and the CLI's existing cleanup drain.
+    pub(crate) fn schedule_stopped_storage_cleanup(&self, name: &str) {
+        schedule_stopped_memory_sweep(self.clone(), name);
+    }
+
+    /// Wait for cleanup requested by completed stops or deferred snapshot removals.
+    /// CLI callers drain before exit, outside the graceful-stop deadline.
     pub async fn finish_stopped_memory_cleanup(&self) {
         let root = self.cache_dir().join("memory");
         loop {
@@ -81,9 +98,8 @@ impl LocalContext {
         name: &str,
         id: i32,
         ephemeral: bool,
-        transition_timeout: Option<Duration>,
     ) -> MicrosandboxResult<()> {
-        self.stop_selected_generation(name, id, ephemeral, None, false, transition_timeout)
+        self.stop_selected_generation(name, id, ephemeral, None, false, None)
             .await
     }
 
@@ -96,7 +112,20 @@ impl LocalContext {
         ephemeral: bool,
         expected_run: Option<i32>,
     ) -> MicrosandboxResult<()> {
-        self.stop_selected_generation(name, id, ephemeral, expected_run, false, None)
+        self.stop_complete_generation_with_timeout(name, id, ephemeral, expected_run, None)
+            .await
+    }
+
+    /// Stop the selected generation, bounding only acquisition of the transition guard.
+    pub(crate) async fn stop_complete_generation_with_timeout(
+        &self,
+        name: &str,
+        id: i32,
+        ephemeral: bool,
+        expected_run: Option<i32>,
+        transition_timeout: Option<Duration>,
+    ) -> MicrosandboxResult<()> {
+        self.stop_selected_generation(name, id, ephemeral, expected_run, false, transition_timeout)
             .await
     }
 
@@ -160,7 +189,7 @@ impl LocalContext {
                 && (run_id != Some(expected) || !model.status.has_active_runtime_state())
             {
                 return Err(MicrosandboxError::InvalidConfig(
-                    "the selected runtime generation changed; inspect its storage blockers again"
+                    "the selected runtime generation changed; inspect the sandbox before retrying"
                         .into(),
                 ));
             }
@@ -180,7 +209,8 @@ impl LocalContext {
             })
             .transpose()?
             .flatten();
-        let lock_owned = try_acquire_lifecycle_guard(&run_dir, name)?.is_none();
+        #[allow(unused_mut)]
+        let mut lock_owned = try_acquire_lifecycle_guard(&run_dir, name)?.is_none();
         #[cfg(windows)]
         let legacy_alive = match &owner {
             Some(owner) if !owner.lifecycle_lock => owner
@@ -202,29 +232,48 @@ impl LocalContext {
         #[cfg(not(windows))]
         let legacy_alive = false;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let departing = super::process_exit::RuntimeExit::capture(
-            run.as_ref().and_then(|run| run.pid),
+        let departing = match super::signals::capture_run_exit(
+            run.as_ref(),
             &microsandbox_runtime::ipc::lifecycle_lock_path(&run_dir, name),
-        )?;
+        ) {
+            // A foreign PID after reboot, or an exiting runtime that released its
+            // locks between the probe above and procfs inspection, can deny
+            // descriptor access. Re-check lifecycle ownership before failing.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                if lock_owned {
+                    lock_owned = try_acquire_lifecycle_guard(&run_dir, name)?.is_none();
+                }
+                if lock_owned
+                    || microsandbox_runtime::ipc::SandboxSocketPaths::in_sandboxes_dir(
+                        &run_dir,
+                        &self.sandboxes_dir(),
+                        name,
+                    )
+                    .may_be_live()
+                    .await?
+                {
+                    return Err(error.into());
+                }
+                None
+            }
+            result => result?,
+        };
         // Ownership, not a potentially recycled PID, decides whether there is a
         // runtime to signal. A stale Running row must still converge successfully.
         if (lock_owned || legacy_alive)
             && let Err(error) = self.request_stop_owned(name, &model).await
+            && !self
+                .wait_for_exiting_owner_after_dispatch_error(
+                    name,
+                    &model,
+                    run_id,
+                    &error,
+                    #[cfg(windows)]
+                    owner.as_ref(),
+                )
+                .await?
         {
-            // The runtime can finish between the ownership probe and dispatch.
-            // Preserve a real unreachable-owner failure; reconcile only after
-            // proving that this run has released its runtime resources.
-            #[cfg(windows)]
-            let legacy_alive = owner
-                .as_ref()
-                .filter(|owner| !owner.lifecycle_lock)
-                .and_then(|owner| owner.process.as_ref())
-                .map(|process| process.alive())
-                .transpose()?
-                .unwrap_or(false);
-            if try_acquire_lifecycle_guard(&run_dir, name)?.is_none() || legacy_alive {
-                return Err(error);
-            }
+            return Err(error);
         }
         // Exit cleanup also needs transition ownership. Never retain this guard while waiting.
         drop(transition);
@@ -246,6 +295,72 @@ impl LocalContext {
             owner,
         )
         .await
+    }
+
+    /// Distinguish a genuinely unreachable live runtime from one already in its
+    /// exit observer (which unlinks its agent socket before updating SQLite and
+    /// releasing its lifecycle lock at `_exit`).
+    async fn wait_for_exiting_owner_after_dispatch_error(
+        &self,
+        name: &str,
+        model: &sandbox::Model,
+        run_id: Option<i32>,
+        error: &MicrosandboxError,
+        #[cfg(windows)] owner: Option<&crate::runtime::ownership::RecordedOwner>,
+    ) -> MicrosandboxResult<bool> {
+        if matches!(error, MicrosandboxError::SandboxReplaced { .. }) {
+            return Ok(false);
+        }
+        if crate::sandbox::pause::projected_status(self, name, model.status).await
+            == SandboxStatus::Paused
+        {
+            return Ok(false);
+        }
+
+        let run_dir = self.config().run_dir();
+        let deadline = tokio::time::Instant::now() + DISPATCH_EXIT_GRACE;
+        loop {
+            #[cfg(windows)]
+            let legacy_alive = owner
+                .filter(|owner| !owner.lifecycle_lock)
+                .and_then(|owner| owner.process.as_ref())
+                .map(|process| process.alive())
+                .transpose()?
+                .unwrap_or(false);
+            #[cfg(not(windows))]
+            let legacy_alive = false;
+            if try_acquire_lifecycle_guard(&run_dir, name)?.is_some() && !legacy_alive {
+                return Ok(true);
+            }
+
+            let pools = self.db().await?;
+            let current = microsandbox_db::catalog::sandbox_query(pools.read())
+                .await?
+                .filter(sandbox::Column::Id.eq(model.id))
+                .one(pools.read())
+                .await?;
+            let latest = self.latest_stop_run(model.id).await?;
+            let terminal_sandbox = match current {
+                None => model.ephemeral,
+                Some(current) => matches!(
+                    current.status,
+                    SandboxStatus::Created | SandboxStatus::Stopped | SandboxStatus::Crashed
+                ),
+            };
+            let terminal_run = run_id.is_some()
+                && latest.as_ref().map(|run| run.id) == run_id
+                && latest
+                    .as_ref()
+                    .is_some_and(|run| run.status == run::RunStatus::Terminated);
+            if terminal_sandbox || terminal_run {
+                return Ok(true);
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(DISPATCH_EXIT_POLL_INTERVAL).await;
+        }
     }
 
     async fn latest_stop_run(&self, id: i32) -> MicrosandboxResult<Option<run::Model>> {
@@ -291,8 +406,15 @@ impl LocalContext {
             #[cfg(windows)]
             let process_released = !owner
                 .as_ref()
-                .filter(|owner| !owner.lifecycle_lock)
-                .and_then(|owner| owner.process.as_ref())
+                .and_then(|owner| {
+                    let process = owner.process.as_ref()?;
+                    // Modern runtimes hold the lifecycle lock, but `_exit()` closes the
+                    // Windows handle table incrementally: the lock handle can close before
+                    // branch RAM or disk handles are released. Still wait for the recorded
+                    // child process object to signal exit (never self in unit-test fixtures).
+                    (!owner.lifecycle_lock || process.pid() != std::process::id() as i32)
+                        .then_some(process)
+                })
                 .map(|process| process.alive())
                 .transpose()?
                 .unwrap_or(false);
@@ -301,8 +423,9 @@ impl LocalContext {
             if process_released
                 && let Some(_ownership) = try_acquire_lifecycle_guard(&run_dir, name)?
             {
-                // Both guards fence cooperative restart/removal. Legacy Windows additionally
-                // requires the retained process object to exit; its unused lock proves nothing.
+                // Both guards fence cooperative restart/removal. Windows additionally
+                // requires the retained process object to exit so kernel handle teardown
+                // finishes releasing branch memory and disk locks before stop returns.
                 let _disk_guards = if let Some(model) = model.as_ref() {
                     let config: crate::sandbox::SandboxConfig =
                         serde_json::from_str::<SandboxConfig>(&model.config)?;
@@ -350,8 +473,7 @@ impl LocalContext {
                 drop(_disk_guards);
                 drop(_ownership);
                 drop(transition);
-                let memory_root = self.cache_dir().join("memory");
-                schedule_stopped_memory_sweep(memory_root, Some(self.sandboxes_dir().join(name)));
+                schedule_stopped_memory_sweep(self.clone(), name);
                 return Ok(());
             }
             drop(transition);
@@ -435,9 +557,14 @@ fn branch_memory_for_stop(sandbox: &Path, root: &Path) -> Option<LocalMemory> {
     Some(reference.memory)
 }
 
-fn schedule_stopped_memory_sweep(root: PathBuf, target: Option<PathBuf>) {
+fn schedule_stopped_memory_sweep(local: LocalContext, name: &str) {
+    let root = local.cache_dir().join("memory");
+    let target = Some(StoppedMemoryTarget {
+        directory: local.sandboxes_dir().join(name),
+        context: Some(local),
+    });
     let session = Mutex::new(microsandbox_runtime::checkpoint::MemoryPruneSession::default());
-    schedule_stopped_memory_sweep_with(root, target, move |root| {
+    schedule_memory_cleanup(root, target, move |root| {
         let options = microsandbox_runtime::checkpoint::MemoryPruneOptions {
             branches_only: true,
             max_entries: Some(256),
@@ -454,9 +581,25 @@ fn schedule_stopped_memory_sweep(root: PathBuf, target: Option<PathBuf>) {
     });
 }
 
+#[cfg(test)]
 fn schedule_stopped_memory_sweep_with(
     root: PathBuf,
     target: Option<PathBuf>,
+    sweep: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) {
+    schedule_memory_cleanup(
+        root,
+        target.map(|directory| StoppedMemoryTarget {
+            directory,
+            context: None,
+        }),
+        sweep,
+    );
+}
+
+fn schedule_memory_cleanup(
+    root: PathBuf,
+    target: Option<StoppedMemoryTarget>,
     sweep: impl Fn(&Path) -> bool + Send + Sync + 'static,
 ) {
     let token = {
@@ -492,6 +635,8 @@ fn schedule_stopped_memory_sweep_with(
     tokio::spawn(async move {
         // Own the guard before the first poll so runtime shutdown cannot strand this root.
         let _registration = registration;
+        let mut deferred = Vec::<StoppedMemoryTarget>::new();
+        let mut scan_memory = true;
         loop {
             let targets = {
                 let mut sweeps = STOP_MEMORY_SWEEPS
@@ -502,50 +647,90 @@ fn schedule_stopped_memory_sweep_with(
                     .map(|active| std::mem::take(&mut active.targets))
                     .unwrap_or_default()
             };
-            let scan_root = root.clone();
-            let scan = Arc::clone(&sweep);
-            let truncated = match tokio::task::spawn_blocking(move || {
-                for sandbox in targets {
-                    if let Some(memory) = branch_memory_for_stop(&sandbox, &scan_root)
-                        && let Err(error) = memory.evict()
-                    {
-                        tracing::debug!(%error, "targeted stopped sandbox memory cleanup");
+            scan_memory |= !targets.is_empty();
+            for target in &targets {
+                if !deferred
+                    .iter()
+                    .any(|queued| queued.directory == target.directory)
+                {
+                    deferred.push(target.clone());
+                }
+            }
+            let mut retry = Vec::new();
+            for target in deferred {
+                if let Some(local) = &target.context
+                    && let Some(source) =
+                        target.directory.file_name().and_then(|name| name.to_str())
+                {
+                    match release_store_objects(local, source).await {
+                        Ok(StoreCleanup::Deferred) => retry.push(target),
+                        Ok(StoreCleanup::Finished) => {}
+                        Err(error) => {
+                            // Filesystem/catalog errors need operator attention, not an
+                            // endless retry loop that prevents CLI stop from returning.
+                            tracing::warn!(%error, source, "stopped sandbox checkpoint cleanup failed");
+                        }
                     }
                 }
-                scan(&scan_root)
-            })
-            .await
-            {
-                Ok(truncated) => truncated,
-                Err(error) => {
-                    tracing::debug!(%error, "stopped sandbox memory cleanup worker failed");
-                    false
+            }
+            deferred = retry;
+            let scan_root = root.clone();
+            let scan = Arc::clone(&sweep);
+            let truncated = if scan_memory {
+                match tokio::task::spawn_blocking(move || {
+                    for sandbox in targets {
+                        if let Some(memory) = branch_memory_for_stop(&sandbox.directory, &scan_root)
+                            && let Err(error) = memory.evict()
+                        {
+                            tracing::debug!(%error, "targeted stopped sandbox memory cleanup");
+                        }
+                    }
+                    scan(&scan_root)
+                })
+                .await
+                {
+                    Ok(truncated) => truncated,
+                    Err(error) => {
+                        tracing::debug!(%error, "stopped sandbox memory cleanup worker failed");
+                        false
+                    }
                 }
+            } else {
+                false
             };
             // Each filesystem pass remains bounded, but draining the cursor has no
             // 30-second gaps. Keep a stop's pending bit until a full pass ends.
-            let again = {
+            let (again, next_scan) = {
                 let mut sweeps = STOP_MEMORY_SWEEPS
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 if truncated {
-                    true
+                    (true, true)
                 } else if let Some(active) = sweeps.get_mut(&root)
                     && active.pending
                 {
                     active.pending = false;
-                    true
+                    (true, true)
+                } else if !deferred.is_empty() {
+                    // Keep capture/transition contention queued without repeatedly
+                    // scanning the RAM cache or spinning while an archive is written.
+                    (true, false)
                 } else {
                     // Remove under the same lock used by new stops. Otherwise a
                     // stop arriving between this check and Drop could be lost.
                     if let Some(active) = sweeps.remove(&root) {
                         active.finished.send_replace(true);
                     }
-                    false
+                    (false, false)
                 }
             };
             if again {
-                tokio::task::yield_now().await;
+                scan_memory = next_scan;
+                if scan_memory {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(STORE_CLEANUP_RETRY_INTERVAL).await;
+                }
                 continue;
             }
             // Registration drop is the cancellation fallback.
@@ -569,8 +754,207 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::db::entity::sandbox;
     use crate::sandbox::SandboxConfig;
+
+    #[tokio::test]
+    async fn completed_stop_retries_checkpoint_store_cleanup_and_preserves_recovery_links() {
+        use microsandbox_image::checkpoint::LocalObjectStore;
+        let (_home, local, id, run_id) = fixture("checkpoint-stop").await;
+        let sandbox = local.sandboxes_dir().join("checkpoint-stop");
+        let store = LocalObjectStore::open(sandbox.join("checkpoint-store")).unwrap();
+        let orphan = store.object_path(&store.put_bytes(b"removed snapshot").unwrap());
+        let recovery = store.object_path(&store.put_bytes(b"recovery").unwrap());
+        let capture = sandbox.join("checkpoints/checkpoint_recovery");
+        std::fs::create_dir_all(&capture).unwrap();
+        std::fs::hard_link(&recovery, capture.join("object")).unwrap();
+        let runtime = try_acquire_lifecycle_guard(&local.config().run_dir(), "checkpoint-stop")
+            .unwrap()
+            .unwrap();
+        crate::context::local::snapshot::deletion::release_store_objects(&local, "checkpoint-stop")
+            .await
+            .unwrap();
+        assert!(orphan.exists());
+        drop(runtime);
+
+        local
+            .wait_stop_complete(
+                "checkpoint-stop",
+                id,
+                Some(run_id),
+                false,
+                None,
+                #[cfg(windows)]
+                None,
+            )
+            .await
+            .unwrap();
+        local.finish_stopped_memory_cleanup().await;
+
+        assert!(!orphan.exists());
+        assert!(recovery.exists());
+        assert_eq!(std::fs::read(capture.join("object")).unwrap(), b"recovery");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_store_cleanup_retries_contended_locks_without_another_stop() {
+        use microsandbox_image::checkpoint::LocalObjectStore;
+        use microsandbox_runtime::ipc::{
+            try_acquire_snapshot_lineage_guard, try_acquire_transition_guard,
+        };
+
+        for capture in [false, true] {
+            let (_home, local, _, _) = fixture("checkpoint-retry").await;
+            let directory = local.sandboxes_dir().join("checkpoint-retry");
+            let store = LocalObjectStore::open(directory.join("checkpoint-store")).unwrap();
+            let orphan = store.object_path(&store.put_bytes(b"removed snapshot").unwrap());
+            let recovery = store.object_path(&store.put_bytes(b"recovery").unwrap());
+            let retained = directory.join("recovery-object");
+            std::fs::hard_link(&recovery, &retained).unwrap();
+            let run_dir = local.config().run_dir();
+            let owner = if capture {
+                try_acquire_snapshot_lineage_guard(&run_dir, "checkpoint-retry")
+            } else {
+                try_acquire_transition_guard(&run_dir, "checkpoint-retry")
+            }
+            .unwrap()
+            .unwrap();
+            let attempted = Arc::new(Notify::new());
+            let scans = Arc::new(AtomicUsize::new(0));
+            schedule_memory_cleanup(
+                local.cache_dir().join("memory"),
+                Some(StoppedMemoryTarget {
+                    directory,
+                    context: Some(local.clone()),
+                }),
+                {
+                    let attempted = Arc::clone(&attempted);
+                    let scans = Arc::clone(&scans);
+                    move |_| {
+                        scans.fetch_add(1, Ordering::SeqCst);
+                        attempted.notify_one();
+                        false
+                    }
+                },
+            );
+            // The memory scan follows the store attempt, proving that cleanup encountered
+            // the held lock before publication/transition ownership is released.
+            tokio::time::timeout(Duration::from_secs(5), attempted.notified())
+                .await
+                .unwrap();
+            assert!(orphan.exists());
+            tokio::time::sleep(STORE_CLEANUP_RETRY_INTERVAL * 2).await;
+            assert_eq!(scans.load(Ordering::SeqCst), 1, "retry rescanned RAM cache");
+            drop(owner);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                local.finish_stopped_memory_cleanup(),
+            )
+            .await
+            .unwrap();
+            assert!(!orphan.exists(), "contended cleanup request was discarded");
+            assert!(recovery.exists());
+            assert_eq!(std::fs::read(retained).unwrap(), b"recovery");
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_store_retry_stops_when_runtime_restarts_during_publication() {
+        use microsandbox_image::checkpoint::LocalObjectStore;
+        use microsandbox_runtime::ipc::try_acquire_snapshot_lineage_guard;
+
+        // Exercise each independent owner signal, including a live legacy process
+        // with no lifecycle lock and a current runtime before its status is published.
+        for owner_kind in 0..3 {
+            let (_home, local, id, _) = fixture("checkpoint-retry-restart").await;
+            let directory = local.sandboxes_dir().join("checkpoint-retry-restart");
+            let store = LocalObjectStore::open(directory.join("checkpoint-store")).unwrap();
+            let object = store.object_path(&store.put_bytes(b"runtime baseline").unwrap());
+            let run_dir = local.config().run_dir();
+            let capture = try_acquire_snapshot_lineage_guard(&run_dir, "checkpoint-retry-restart")
+                .unwrap()
+                .unwrap();
+            let attempted = Arc::new(Notify::new());
+            schedule_memory_cleanup(
+                local.cache_dir().join("memory"),
+                Some(StoppedMemoryTarget {
+                    directory,
+                    context: Some(local.clone()),
+                }),
+                {
+                    let attempted = Arc::clone(&attempted);
+                    move |_| {
+                        attempted.notify_one();
+                        false
+                    }
+                },
+            );
+            tokio::time::timeout(Duration::from_secs(5), attempted.notified())
+                .await
+                .unwrap();
+            let runtime = if owner_kind == 0 {
+                Some(
+                    try_acquire_lifecycle_guard(&run_dir, "checkpoint-retry-restart")
+                        .unwrap()
+                        .unwrap(),
+                )
+            } else {
+                if owner_kind == 1 {
+                    LocalContext::update_sandbox_status(
+                        local.db().await.unwrap().write(),
+                        id,
+                        SandboxStatus::Running,
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    run::Entity::insert(run::ActiveModel {
+                        sandbox_id: Set(id),
+                        pid: Set(Some(std::process::id() as i32)),
+                        status: Set(run::RunStatus::Running),
+                        ..Default::default()
+                    })
+                    .exec(local.db().await.unwrap().write())
+                    .await
+                    .unwrap();
+                }
+                None
+            };
+            // Keep capture ownership held: cleanup must notice the restart before
+            // waiting for publication, and the CLI drain must complete promptly.
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                local.finish_stopped_memory_cleanup(),
+            )
+            .await
+            .unwrap();
+            assert!(object.exists());
+            drop(runtime);
+            drop(capture);
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_checkpoint_store_cleanup_rechecks_a_restarted_runtime() {
+        use microsandbox_image::checkpoint::LocalObjectStore;
+        let (_home, local, _, _) = fixture("checkpoint-restart").await;
+        let store = LocalObjectStore::open(
+            local
+                .sandboxes_dir()
+                .join("checkpoint-restart/checkpoint-store"),
+        )
+        .unwrap();
+        let object = store.object_path(&store.put_bytes(b"new runtime baseline").unwrap());
+        let runtime = try_acquire_lifecycle_guard(&local.config().run_dir(), "checkpoint-restart")
+            .unwrap()
+            .unwrap();
+        schedule_stopped_memory_sweep(local.clone(), "checkpoint-restart");
+        local.finish_stopped_memory_cleanup().await;
+        assert!(object.exists());
+        drop(runtime);
+        schedule_stopped_memory_sweep(local.clone(), "checkpoint-restart");
+        local.finish_stopped_memory_cleanup().await;
+        assert!(!object.exists());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stopped_memory_sweeps_coalesce_without_blocking_other_roots() {
@@ -1058,7 +1442,7 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(80),
-                backend.stop_complete("delayed-teardown", id, false, None)
+                backend.stop_complete("delayed-teardown", id, false)
             )
             .await
             .is_err()
@@ -1070,7 +1454,7 @@ mod tests {
         );
         drop(ownership);
         backend
-            .stop_complete("delayed-teardown", id, false, None)
+            .stop_complete("delayed-teardown", id, false)
             .await
             .unwrap();
         crate::sandbox::remove_local_persisted_sandbox(&backend, "delayed-teardown", id)
@@ -1221,14 +1605,14 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(80),
-                backend.stop_complete("ephemeral-stop", id, true, None)
+                backend.stop_complete("ephemeral-stop", id, true)
             )
             .await
             .is_err()
         );
         drop(owner);
         backend
-            .stop_complete("ephemeral-stop", id, true, None)
+            .stop_complete("ephemeral-stop", id, true)
             .await
             .unwrap();
     }
@@ -1287,5 +1671,198 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn modern_lifecycle_lock_release_still_waits_for_recorded_process_exit() {
+        use std::process::{Command, Stdio};
+        let (_home, backend, id, run_id) = fixture("modern-exit").await;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::ownership::tests::ownership_child",
+                "--ignored",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = crate::runtime::ownership::RuntimeProcess::capture(child.id() as i32)
+            .unwrap()
+            .unwrap();
+        let directory = backend.sandboxes_dir().join("modern-exit").join("runtime");
+        run::Entity::update_many()
+            .col_expr(
+                run::Column::Pid,
+                sea_orm::sea_query::Expr::value(child.id() as i32),
+            )
+            .filter(run::Column::Id.eq(run_id))
+            .exec(backend.db().await.unwrap().write())
+            .await
+            .unwrap();
+        let run = backend.latest_stop_run(id).await.unwrap().unwrap();
+        process.publish(&directory, &run, true).unwrap();
+        let owner = crate::runtime::ownership::recorded_owner(&directory, &run).unwrap();
+        let mut wait = Box::pin(backend.wait_stop_complete(
+            "modern-exit",
+            id,
+            Some(run_id),
+            false,
+            None,
+            owner,
+        ));
+        let pending = tokio::time::timeout(Duration::from_millis(80), &mut wait)
+            .await
+            .is_err();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            pending,
+            "releasing the lifecycle lock before process exit must not complete Windows stop"
+        );
+        tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_converges_when_exiting_runtime_releases_ownership_after_missing_endpoint() {
+        let (_home, backend, id, run_id) = fixture("exiting-no-socket").await;
+        run::Entity::update_many()
+            .col_expr(
+                run::Column::Status,
+                sea_orm::sea_query::Expr::value(run::RunStatus::Running),
+            )
+            .filter(run::Column::Id.eq(run_id))
+            .exec(backend.db().await.unwrap().write())
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(
+            backend.db().await.unwrap().write(),
+            id,
+            SandboxStatus::Running,
+        )
+        .await
+        .unwrap();
+        let owner = try_acquire_lifecycle_guard(&backend.config().run_dir(), "exiting-no-socket")
+            .unwrap()
+            .unwrap();
+        let release = tokio::spawn(async move {
+            // Model the VM exit observer unlinking agent.sock before releasing
+            // its lifecycle guard at _exit().
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            drop(owner);
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.stop_complete("exiting-no-socket", id, false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        release.await.unwrap();
+        assert_eq!(
+            backend.latest_stop_run(id).await.unwrap().unwrap().status,
+            run::RunStatus::Terminated
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_converges_when_exiting_runtime_marks_terminal_after_missing_endpoint() {
+        let (_home, backend, id, run_id) = fixture("exiting-terminal-row").await;
+        run::Entity::update_many()
+            .col_expr(
+                run::Column::Status,
+                sea_orm::sea_query::Expr::value(run::RunStatus::Running),
+            )
+            .filter(run::Column::Id.eq(run_id))
+            .exec(backend.db().await.unwrap().write())
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(
+            backend.db().await.unwrap().write(),
+            id,
+            SandboxStatus::Running,
+        )
+        .await
+        .unwrap();
+        let owner =
+            try_acquire_lifecycle_guard(&backend.config().run_dir(), "exiting-terminal-row")
+                .unwrap()
+                .unwrap();
+        let finish = {
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                // Exit observer marks the run/sandbox terminal before _exit()
+                // finally drops the lifecycle lock.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                run::Entity::update_many()
+                    .col_expr(
+                        run::Column::Status,
+                        sea_orm::sea_query::Expr::value(run::RunStatus::Terminated),
+                    )
+                    .filter(run::Column::Id.eq(run_id))
+                    .exec(backend.db().await.unwrap().write())
+                    .await
+                    .unwrap();
+                LocalContext::update_sandbox_status(
+                    backend.db().await.unwrap().write(),
+                    id,
+                    SandboxStatus::Stopped,
+                )
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                drop(owner);
+            })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.stop_complete("exiting-terminal-row", id, false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        finish.await.unwrap();
+        assert!(
+            try_acquire_lifecycle_guard(&backend.config().run_dir(), "exiting-terminal-row")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_reports_missing_endpoint_when_runtime_stays_live() {
+        let (_home, backend, id, run_id) = fixture("wedged-no-socket").await;
+        run::Entity::update_many()
+            .col_expr(
+                run::Column::Status,
+                sea_orm::sea_query::Expr::value(run::RunStatus::Running),
+            )
+            .filter(run::Column::Id.eq(run_id))
+            .exec(backend.db().await.unwrap().write())
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(
+            backend.db().await.unwrap().write(),
+            id,
+            SandboxStatus::Running,
+        )
+        .await
+        .unwrap();
+        let _owner = try_acquire_lifecycle_guard(&backend.config().run_dir(), "wedged-no-socket")
+            .unwrap()
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.stop_complete("wedged-no-socket", id, false),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(error, MicrosandboxError::SandboxNotRunning(_)));
     }
 }

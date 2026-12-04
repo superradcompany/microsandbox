@@ -30,7 +30,10 @@
 //! a stale record retaining unused files until normal sandbox cleanup removes the dependency.
 
 mod cleanup;
+mod disk_editor;
+mod replacement;
 mod restore;
+mod root_growth;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -69,10 +72,10 @@ use crate::runtime::protected_state::StoragePreparation;
 use crate::runtime::spawn::DiskReservations;
 use crate::runtime::{ProcessHandle, SpawnMode};
 use crate::sandbox::{
-    FsEntryKind, PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig,
-    SandboxStatus, apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
-    remove_dir_if_exists, validate_env, validate_hostname, validate_labels, validate_sandbox_name,
-    validate_volume_mounts,
+    PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxStatus,
+    apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
+    remove_dir_if_exists, validate_env, validate_guest_workdir, validate_hostname, validate_labels,
+    validate_sandbox_name, validate_volume_mounts, validate_workdir,
 };
 use crate::timing::{self, TARGET};
 use crate::{MicrosandboxError, MicrosandboxResult};
@@ -91,14 +94,18 @@ const AGENT_RELAY_READY_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 /// OCI materialization selected for a create request.
 ///
-/// Snapshot restores carry both their digest-pinned persistence reference and,
-/// when found directly by digest, the cache metadata that may not be indexed by
-/// that immutable reference yet.
+/// Carry the admitted metadata through catalog publication even if the tag moves.
 struct ResolvedOciImage {
     cache_operation: GlobalCache,
     pull_result: PullResult,
     metadata_reference: String,
-    cached_metadata: Option<CachedImageMetadata>,
+    metadata: CachedImageMetadata,
+}
+
+/// Only the OCI architecture is needed to check historical disk launches.
+#[derive(serde::Deserialize)]
+struct ImagePlatform<'a> {
+    architecture: Option<&'a str>,
 }
 
 /// Short-lived ownership of one sandbox name while persisted state or host resources change.
@@ -129,7 +136,49 @@ impl LocalContext {
         mode: SpawnMode,
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<Sandbox> {
-        let mut builder = input.into();
+        let mut attempt = None;
+        let result = Box::pin(self.create_with_replacement(
+            backend,
+            input.into(),
+            mode,
+            progress,
+            &mut attempt,
+        ))
+        .await;
+        let Some(attempt) = attempt else {
+            return result;
+        };
+        let recovered = Box::pin(self.finish_replacement(&attempt)).await;
+        match (result, recovered) {
+            (Err(error), Ok(true)) => Err(MicrosandboxError::ReplacementStopped {
+                name: attempt.name,
+                original_id: attempt.original,
+                source: Box::new(error),
+            }),
+            (Err(error), Err(recovery)) => Err(MicrosandboxError::ReplacementRecoveryPending {
+                name: attempt.name,
+                original_id: attempt.original,
+                source: Box::new(error),
+                recovery: Box::new(recovery),
+            }),
+            (Ok(sandbox), Err(error)) => {
+                // The replacement has published. Reporting a launch failure here
+                // would invite callers to repeat an already successful mutation.
+                tracing::warn!(sandbox = %attempt.name, %error, "replacement published with original cleanup pending");
+                Ok(sandbox)
+            }
+            (result, Ok(_)) => result,
+        }
+    }
+
+    async fn create_with_replacement(
+        &self,
+        backend: Arc<dyn Context>,
+        mut builder: SandboxBuilder,
+        mode: SpawnMode,
+        progress: Option<PullProgressSender>,
+        attempt: &mut Option<replacement::Attempt>,
+    ) -> MicrosandboxResult<Sandbox> {
         let options = builder.prepare(backend.clone()).await?;
         tracing::Span::current().record(
             "sandbox_name",
@@ -188,7 +237,9 @@ impl LocalContext {
                     &oci.reference,
                     options.spec.pull_policy.unwrap_or_default(),
                     registry,
+                    options.image_cache_dir.as_ref().and_then(Option::as_deref),
                     None,
+                    false,
                     materialization,
                     progress.clone(),
                 )
@@ -223,6 +274,7 @@ impl LocalContext {
         Self::validate_rootfs_source(&config.spec.image)?;
         validate_env(&config.spec.env)?;
         validate_labels(&config.spec.labels)?;
+        validate_workdir(config.spec.runtime.workdir.as_deref())?;
         validate_volume_mounts(&mut config.spec.mounts)?;
         if let Some(init) = &config.spec.init {
             crate::sandbox::init::validate(init)?;
@@ -236,11 +288,17 @@ impl LocalContext {
         launch_contract::validate_runtime_config(&config, self.config()).await?;
         let sandbox_dir = self.sandboxes_dir().join(&config.spec.name);
         // Installed sources and archives have separate materialization paths.
-        let installed_checkpoint_restore = config.checkpoint_restore.take();
-        let installed_file_sources = std::mem::take(&mut config.snapshot_root_layer_sources);
+        let mut installed_checkpoint_restore = config.checkpoint_restore.take();
+        let mut installed_file_sources = std::mem::take(&mut config.snapshot_root_layer_sources);
         let installed_file_virtual_size = config.snapshot_root_virtual_size.take();
 
-        let archive_stage = if let Some(archive) = config.snapshot_archive_source.clone() {
+        let branch_image = config.branch_source.is_some();
+        let mut archive_bundled_image = config.snapshot_has_bundled_image
+            || config
+                .snapshot_prepared_sources
+                .as_ref()
+                .is_some_and(|prepared| prepared.bundled_image());
+        let mut archive_stage = if let Some(archive) = config.snapshot_archive_source.clone() {
             let stage = RestoreStaging::reserve(backend.clone(), self, &config).await?;
 
             let admitted = async {
@@ -251,8 +309,10 @@ impl LocalContext {
                     config.snapshot_base.as_deref(),
                     &config.restore_resources,
                     config.caller_config_overrides.as_deref(),
+                    config.image_cache_dir.as_deref(),
                 ))
                 .await?;
+                archive_bundled_image |= materialized.bundled_image;
 
                 let admitted = config
                     .restore_resources
@@ -299,6 +359,121 @@ impl LocalContext {
             None
         };
 
+        let direct_flat = matches!(
+            config.spec.image.oci_root_disk(),
+            Some(RootDisk::Flat { .. })
+        ) && config.branch_source.is_none()
+            && config.checkpoint_restore.is_none()
+            && (config.snapshot_upper_source.is_some()
+                || !config.snapshot_upper_layers.is_empty()
+                || !installed_file_sources.is_empty());
+        let edit_child =
+            (config.snapshot_disk_edits || direct_flat) && !config.spec.patches.is_empty();
+        if config.snapshot_root_growth_mib.is_some() || edit_child {
+            // The complete disk/filesystem rewrite must succeed before replacement can
+            // stop the old sandbox. The worker owns staging and source leases through
+            // caller cancellation; publication later moves the directory without copying.
+            let stage = match archive_stage.take() {
+                Some(stage) => stage,
+                None => RestoreStaging::reserve(backend.clone(), self, &config).await?,
+            };
+            let storage = stage.storage.clone();
+            let prepared = root_growth::prepare_owned(
+                config,
+                std::mem::take(&mut installed_file_sources),
+                installed_file_virtual_size,
+                installed_checkpoint_restore.take(),
+                stage,
+                storage,
+                self.config().fs_state_limit(),
+            )
+            .await?;
+            config = prepared.0;
+            archive_stage = Some(prepared.1);
+        }
+
+        let _prepared_snapshot_sources = config.snapshot_prepared_sources.take();
+
+        // Resolve the captured base while the old destination is still intact. In particular,
+        // an offline cache miss must not stop/delete a sandbox before returning an error.
+        // Keep the image's cache lease through the existing materialization/publication path.
+        // Branch capture resolves its source later, so leave that path's ordering unchanged.
+        let has_snapshot_image = config.snapshot_upper_source.is_some()
+            || config.checkpoint_restore.is_some()
+            || !config.snapshot_upper_layers.is_empty()
+            || installed_checkpoint_restore.is_some()
+            || !installed_file_sources.is_empty();
+        if resolved_image.is_none()
+            && has_snapshot_image
+            && config.branch_source.is_none()
+            && let RootfsSource::Oci(oci) = &config.spec.image
+        {
+            // Preserve option admission ahead of image/cache effects. Direct resolved
+            // snapshot inputs can bypass the public builder's reference-based check.
+            if !edit_child && !config.spec.patches.is_empty() {
+                let source = if config.snapshot_upper_source.is_some() {
+                    "from_snapshot"
+                } else {
+                    "full snapshot restore"
+                };
+                return Err(crate::MicrosandboxError::InvalidConfig(format!(
+                    "patches cannot be combined with {source}"
+                )));
+            }
+            let materialization = if matches!(oci.root_disk, Some(RootDisk::Flat { .. })) {
+                RootfsMaterialization::Flat
+            } else {
+                RootfsMaterialization::Layered
+            };
+            let registry = RegistryOptions {
+                auth: config.registry_auth.clone(),
+                insecure: config.insecure,
+                ca_certs: config.ca_certs.clone(),
+                ..Default::default()
+            };
+            let image = timing::measure(
+                &timing_name,
+                "image_resolution",
+                self.resolve_oci_image_for_create(
+                    &oci.reference,
+                    config.spec.pull_policy,
+                    registry,
+                    config.image_cache_dir.as_deref(),
+                    config.manifest_digest.as_deref(),
+                    archive_bundled_image,
+                    materialization,
+                    progress.clone(),
+                ),
+            )
+            .await?;
+            validate_snapshot_image_architecture(&image.metadata.raw_config_json)?;
+            resolved_image = Some(image);
+        }
+
+        if edit_child {
+            let runtime = crate::setup::resolve_runtime(self.config())?;
+            let image = resolved_image.take().ok_or_else(|| {
+                MicrosandboxError::InvalidConfig(
+                    "snapshot edits require the captured OCI root".into(),
+                )
+            })?;
+            let stage = archive_stage
+                .take()
+                .expect("child preparation reserved staging");
+            let (prepared, edited_stage, image) = disk_editor::apply(
+                config,
+                stage,
+                runtime.msb_path,
+                runtime.libkrunfw_path,
+                image,
+                self.patch_staging().clone(),
+            )
+            .await?;
+            config = prepared;
+            archive_stage = Some(edited_stage);
+            resolved_image = Some(image);
+        }
+
         // Transition ownership is deliberately separate from the runtime lifecycle lock: this
         // guard serializes database/storage mutation and launcher-to-runtime handoff, while the
         // lifecycle lock remains owned by the VM for its entire runtime generation.
@@ -308,13 +483,22 @@ impl LocalContext {
             Self::acquire_sandbox_transition_guard(&self.config().run_dir(), &config.spec.name),
         )
         .await?;
+        Box::pin(self.recover_replacement(&config.spec.name, None)).await?;
         if config.replace_existing {
             self.remove_interrupted_create_for_replacement(db, &config)
                 .await?;
         }
 
         let preparation = CreationStorage::acquire(self, &config.spec.name)?;
-        Self::prepare_create_target(db, &config, &sandbox_dir, &self.config().run_dir()).await?;
+        Self::prepare_create_target(
+            db,
+            &config,
+            &sandbox_dir,
+            &self.config().run_dir(),
+            Some(self),
+            attempt,
+        )
+        .await?;
         // Hold the existing lifecycle lock across reservation, capture and spawn. Recheck
         // under the lock so two creates cannot both own the same child staging directory.
         let lifecycle_guard = crate::runtime::acquire_sandbox_lifecycle_guard(
@@ -327,13 +511,17 @@ impl LocalContext {
 
         // Persist ownership before any deterministic sandbox path is created. An interrupted
         // insert can leave a row, but never untracked storage.
-        let reserved_config = config.clone_for_persistence();
+        let mut reserved_config = config.clone_for_persistence();
+        // Persistence strips the captured agent advertisement. Carry its selected policy
+        // to the reservation transaction separately from the legacy configuration JSON.
+        reserved_config.restored_exec_limits = config.retained_exec_limits();
         let reserved_config_json = serde_json::to_string(&reserved_config)?;
-        let sandbox_id = Self::insert_sandbox_record_impl(
+        let sandbox_id = Self::insert_with_replacement(
             db.write(),
             &reserved_config,
             SandboxStatus::Starting,
             true,
+            attempt.as_ref().and_then(|a| a.token.as_deref()),
         )
         .await?;
 
@@ -369,6 +557,7 @@ impl LocalContext {
                         &mut config,
                         &source,
                         preparation,
+                        sandbox_id,
                     )
                     .await?;
 
@@ -398,6 +587,29 @@ impl LocalContext {
                                 self.config().fs_state_limit(),
                             )
                             .await?;
+                            #[cfg(feature = "net")]
+                            {
+                                let tls = config.spec.network.tls.as_ref();
+                                // An explicit destination signer takes precedence and the
+                                // runtime checks it against the captured proxy fingerprint.
+                                if tls.is_none_or(|t| t.enabled && t.intercept_ca.cert_path.is_none()
+                                    && t.intercept_ca.key_path.is_none())
+                                {
+                                    let expected = microsandbox_image::checkpoint::ObjectId::new(&source.checkpoint_root)
+                                        .map_err(|e| MicrosandboxError::SnapshotIntegrity(e.to_string()))?;
+                                    let checkpoint = microsandbox_image::checkpoint::CheckpointClosure::inspect_manifest(
+                                        &source.closure, Some(&expected),
+                                    ).map_err(|e| MicrosandboxError::SnapshotIntegrity(e.to_string()))?;
+                                    let artifact = source.closure.parent().ok_or_else(|| MicrosandboxError::SnapshotIntegrity("checkpoint has no artifact directory".into()))?;
+                                    if let Some(ca) = microsandbox_runtime::checkpoint::tls_receipt::restore(
+                                        &self.config().home(), sandbox_id, artifact, &checkpoint.resources, &source.checkpoint_root,
+                                    ).map_err(MicrosandboxError::Runtime)? {
+                                        let tls = config.spec.network.tls.get_or_insert_with(Default::default);
+                                        tls.enabled = true;
+                                        tls.intercept_ca = ca;
+                                    }
+                                }
+                            }
                             config.checkpoint_restore = Some(materialized.restore);
                             crate::snapshot::apply_additional_disks(
                                 &mut config,
@@ -472,7 +684,8 @@ impl LocalContext {
                 if let RootfsSource::Oci(oci) = config.spec.image.clone() {
                     let reference = oci.reference;
                     let expected_snapshot_manifest_digest =
-                        (config.snapshot_upper_source.is_some()
+                        (branch_image
+                            || config.snapshot_upper_source.is_some()
                             || config.checkpoint_restore.is_some()
                             || !config.snapshot_upper_layers.is_empty())
                         .then(|| config.manifest_digest.clone())
@@ -514,7 +727,7 @@ impl LocalContext {
                         cache_operation,
                         pull_result,
                         metadata_reference,
-                        cached_metadata,
+                        metadata,
                     } = if let Some(image) = resolved_image.take() {
                         image
                     } else {
@@ -523,9 +736,15 @@ impl LocalContext {
                             "image_resolution",
                             self.resolve_oci_image_for_create(
                                 &reference,
-                                config.spec.pull_policy,
+                                if branch_image && config.spec.pull_policy == PullPolicy::Always {
+                                    PullPolicy::IfMissing
+                                } else {
+                                    config.spec.pull_policy
+                                },
                                 overrides,
+                                config.image_cache_dir.as_deref(),
                                 expected_snapshot_manifest_digest.as_deref(),
+                                archive_bundled_image || branch_image,
                                 image_materialization,
                                 progress,
                             ),
@@ -534,7 +753,10 @@ impl LocalContext {
                     };
 
                     // Retain file ownership through insertion of the sandbox/rootfs catalog rows.
+                    let cache = cache_operation.clone();
                     image_operations.push(cache_operation);
+                    let using_default_cache =
+                        self.is_default_image_cache_dir(config.image_cache_dir.as_deref());
                     tracing::trace!(
                         target: timing::TARGET,
                         sandbox_name = %timing_name,
@@ -563,15 +785,15 @@ impl LocalContext {
                         crate::sandbox::init::validate(init)?;
                     }
 
-                    pinned_manifest_digest = Some(pull_result.manifest_digest.to_string());
-                    pinned_reference = Some(metadata_reference.clone());
+                    if using_default_cache {
+                        pinned_manifest_digest = Some(pull_result.manifest_digest.to_string());
+                        pinned_reference = Some(metadata_reference.clone());
+                    }
 
                     // Layered roots boot through the stitched VMDK descriptor. Flat
                     // roots intentionally skip both fsmeta and VMDK materialization,
                     // so requiring the descriptor here would make a cold SDK create
                     // fail after successfully publishing its flat ext4 artifact.
-                    let cache_dir = self.cache_dir();
-                    let cache = GlobalCache::new_async(&cache_dir).await?;
                     if image_materialization.includes_layered() {
                         let vmdk_path = cache.vmdk_path(&pull_result.manifest_digest);
                         if tokio::fs::metadata(&vmdk_path).await.is_err() {
@@ -660,6 +882,7 @@ impl LocalContext {
                                 &config.spec.patches,
                                 &layer_erofs_paths,
                                 &preparation.at(&flat_patch_spool),
+                                self.patch_staging(),
                             ),
                         )
                         .await
@@ -686,7 +909,11 @@ impl LocalContext {
                             timing::measure(
                                 &timing_name,
                                 "patch_tree",
-                                build_upper_tree(&config.spec.patches, &layer_erofs_paths),
+                                build_upper_tree(
+                                    &config.spec.patches,
+                                    &layer_erofs_paths,
+                                    self.patch_staging(),
+                                ),
                             )
                             .await?,
                         )
@@ -810,32 +1037,28 @@ impl LocalContext {
                     // Store manifest digest for spawn to derive paths.
                     config.manifest_digest = Some(pull_result.manifest_digest.to_string());
 
-                    // Persist snapshot restores under their immutable digest-pinned
-                    // reference, even when the cache match came from an older tag.
-                    let metadata = match cached_metadata {
-                        Some(metadata) => metadata,
-                        None => {
-                            let image_ref =
-                                metadata_reference.parse::<Reference>().map_err(|error| {
-                                    MicrosandboxError::InvalidConfig(error.to_string())
-                                })?;
-                            cache
-                                .read_image_metadata_async(&image_ref)
-                                .await?
-                                .ok_or_else(|| {
-                                    MicrosandboxError::ImageNotFound(metadata_reference.clone())
-                                })?
-                        }
-                    };
-                    // Releasing operation leases is safe only after durable ownership is recorded.
-                    // A catalog failure must not produce a live sandbox with untracked image backing.
-                    crate::image::Image::persist(self, &metadata_reference, metadata).await?;
-                    Self::persist_oci_manifest_pin(
-                        db.write(),
-                        sandbox_id,
-                        &pull_result.manifest_digest.to_string(),
-                    )
-                    .await?;
+                    if !using_default_cache {
+                        // Retain the admitted digest across later retags for offline snapshots and forks.
+                        let pinned = Self::digest_pinned_reference(&reference, &metadata.manifest_digest)?;
+                        let pinned: Reference = pinned.parse().map_err(|error| {
+                            MicrosandboxError::InvalidConfig(format!("invalid pinned reference: {error}"))
+                        })?;
+                        cache.install_image_metadata_if_compatible_async(
+                            &pinned, serde_json::to_vec(&metadata)?,
+                        ).await?;
+                    } else {
+                        // Persist snapshot restores under their immutable digest-pinned
+                        // reference, even when the cache match came from an older tag.
+                        // Releasing operation leases is safe only after durable ownership is recorded.
+                        // A catalog failure must not produce a live sandbox with untracked image backing.
+                        crate::image::Image::persist(self, &metadata_reference, metadata).await?;
+                        Self::persist_oci_manifest_pin(
+                            db.write(),
+                            sandbox_id,
+                            &pull_result.manifest_digest.to_string(),
+                        )
+                        .await?;
+                    }
                 }
 
                 // Apply rootfs patches before VM start. OCI patches were baked into their managed upper or
@@ -843,7 +1066,12 @@ impl LocalContext {
                 if !config.spec.patches.is_empty()
                     && !matches!(config.spec.image, RootfsSource::Oci(_))
                 {
-                    apply_patches(&config.spec.image, &config.spec.patches).await?;
+                    apply_patches(
+                        &config.spec.image,
+                        &config.spec.patches,
+                        self.patch_staging(),
+                    )
+                    .await?;
                 }
 
                 crate::runtime::owned_volumes::prepare(
@@ -870,6 +1098,22 @@ impl LocalContext {
                     },
                 )
                 .await?;
+                #[cfg(feature = "net")]
+                if !restoring
+                    && config.spec.network.enabled
+                    && let Some(tls) = config.spec.network.tls.as_mut()
+                    && tls.enabled
+                    && tls.intercept_ca.cert_path.is_none()
+                    && tls.intercept_ca.key_path.is_none()
+                {
+                    // Persist ordinary explicit CA paths so restarts (including
+                    // previous compatible runtimes) reopen exactly this identity.
+                    tls.intercept_ca = microsandbox_runtime::checkpoint::tls_identity::provision(
+                        &self.config().home(),
+                        sandbox_id,
+                    )
+                    .map_err(MicrosandboxError::Runtime)?;
+                }
                 Ok::<_, MicrosandboxError>((volumes, _branch_pin))
             })
             .await
@@ -933,6 +1177,9 @@ impl LocalContext {
             .checkpoint_restore
             .as_ref()
             .map(|restore| restore.closure.clone());
+        // Keep the large launch future out of this outer future's inline storage.
+        // Nested group restores can otherwise exhaust a default-sized thread stack
+        // in debug builds. Poll it here so ownership and cancellation stay unchanged.
         let created = Box::pin(self.create_sandbox_inner(
             config,
             sandbox_id,
@@ -972,7 +1219,7 @@ impl LocalContext {
         )
         .await
         {
-            sandbox.terminate_creation_owner().await;
+            let err = sandbox.creation_failure(err).await;
             return Err(creation_cleanup.finish_failure(err).await);
         }
 
@@ -986,25 +1233,13 @@ impl LocalContext {
 
             // Accept a workdir only after proving it is a directory in the ready guest.
             if let Some(workdir) = &sandbox.prepared_runtime()?.config.spec.runtime.workdir {
-                let metadata = crate::sandbox::SandboxFsOps::stat_prepared(&sandbox, workdir)
-                    .await
-                    .map_err(|cause| {
-                        // A fast-exiting startup command can close the transport during stat.
-                        MicrosandboxError::InvalidConfig(format!(
-                            "could not validate workdir in guest {workdir:?}: {cause}"
-                        ))
-                    })?;
-                if metadata.kind != FsEntryKind::Directory {
-                    return Err(MicrosandboxError::InvalidConfig(format!(
-                        "workdir is not a directory in guest: {workdir}"
-                    )));
-                }
+                validate_guest_workdir(&sandbox, workdir).await?;
             }
             Ok::<_, MicrosandboxError>(())
         }
         .await;
         if let Err(error) = validated {
-            sandbox.terminate_creation_owner().await;
+            let error = sandbox.creation_failure(error).await;
             // A bounded termination attempt can expire before runtime ownership ends.
             // Keep the original failure, but never remove storage without the lifecycle lock.
             self.rollback_failed_startup(
@@ -1029,7 +1264,7 @@ impl LocalContext {
             )
             .await
             {
-                sandbox.terminate_creation_owner().await;
+                let error = sandbox.creation_failure(error).await;
                 return Err(creation_cleanup.finish_failure(error).await);
             }
             if let Err(error) = remove_dir_if_exists(&closure) {
@@ -1132,6 +1367,11 @@ impl LocalContext {
         } else {
             self.rollback_created_named_volumes(created_named_volumes)
                 .await?;
+            microsandbox_runtime::checkpoint::remove_sandbox_identity(
+                &self.config().home(),
+                sandbox_id,
+            )
+            .map_err(MicrosandboxError::Runtime)?;
             Self::delete_sandbox_record(write_db, sandbox_id).await?;
         }
         Ok(())
@@ -1147,7 +1387,7 @@ impl LocalContext {
         // Construction needs the original boot geometry, but future starts/modifications need
         // the captured requested sizes. Replace only values that still match construction:
         // a concurrent explicit desired edit must survive this readiness publication.
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             let before = microsandbox_db::catalog::sandbox_query(&txn)
                 .await?
                 .filter(sandbox_entity::Column::Id.eq(sandbox_id))
@@ -1268,6 +1508,7 @@ impl LocalContext {
                 startup_process.handle_mut(),
                 &config.spec.name,
                 startup_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                self.config().in_band_agent_transport(),
             ),
         )
         .await
@@ -1360,6 +1601,7 @@ impl LocalContext {
         handle: &mut ProcessHandle,
         sandbox_name: &str,
         timeout: std::time::Duration,
+        in_band_transport: bool,
     ) -> MicrosandboxResult<AgentClient> {
         tracing::debug!(
             sock = %sock_path.display(),
@@ -1373,9 +1615,16 @@ impl LocalContext {
 
         loop {
             attempts += 1;
+            let connect = async {
+                if in_band_transport {
+                    AgentClient::connect_in_band_with_deadline(sock_path, deadline).await
+                } else {
+                    AgentClient::connect(sock_path).await
+                }
+            };
             match tokio::time::timeout(
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
-                AgentClient::connect(sock_path),
+                connect,
             )
             .await
             {
@@ -1493,18 +1742,22 @@ impl LocalContext {
 
     /// Resolve a fresh create by tag, but restore a snapshot by its captured
     /// manifest digest so a moved tag cannot change the snapshot's base.
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_oci_image_for_create(
         &self,
         reference: &str,
         pull_policy: PullPolicy,
         registry_overrides: RegistryOptions,
+        image_cache_dir: Option<&Path>,
         expected_snapshot_manifest_digest: Option<&str>,
+        owns_cached_image: bool,
         materialization: RootfsMaterialization,
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<ResolvedOciImage> {
         let Some(pinned_digest) = expected_snapshot_manifest_digest else {
-            let cache = GlobalCache::new(&self.cache_dir())?.operation();
-            let pull_result = self
+            let cache_dir = self.resolve_image_cache_dir(image_cache_dir)?;
+            let cache = GlobalCache::new_async(&cache_dir).await?.operation();
+            let (pull_result, metadata) = self
                 .pull_oci_image(
                     &cache,
                     reference,
@@ -1518,7 +1771,7 @@ impl LocalContext {
                 cache_operation: cache,
                 pull_result,
                 metadata_reference: reference.to_string(),
-                cached_metadata: None,
+                metadata,
             });
         };
 
@@ -1527,6 +1780,8 @@ impl LocalContext {
             pinned_digest,
             pull_policy,
             registry_overrides,
+            image_cache_dir,
+            owns_cached_image,
             materialization,
             progress,
         )
@@ -1534,12 +1789,15 @@ impl LocalContext {
     }
 
     /// Resolve the immutable image backing a snapshot from cache or registry.
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_snapshot_oci_image(
         &self,
         reference: &str,
         pinned_digest: &str,
         pull_policy: PullPolicy,
         registry_overrides: RegistryOptions,
+        image_cache_dir: Option<&Path>,
+        owns_cached_image: bool,
         materialization: microsandbox_image::RootfsMaterialization,
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<ResolvedOciImage> {
@@ -1549,7 +1807,9 @@ impl LocalContext {
             ))
         })?;
         let pinned_reference = Self::digest_pinned_reference(reference, pinned_digest)?;
-        let cache = GlobalCache::new_async(&self.cache_dir()).await?.operation();
+        let using_default_cache = self.is_default_image_cache_dir(image_cache_dir);
+        let cache_dir = self.resolve_image_cache_dir(image_cache_dir)?;
+        let cache = GlobalCache::new_async(&cache_dir).await?.operation();
         cache
             .lease_paths_async(vec![cache.fsmeta_erofs_path(&manifest_digest)])
             .await?;
@@ -1560,20 +1820,50 @@ impl LocalContext {
         let original_ref: Reference = reference.parse().map_err(|e| {
             MicrosandboxError::InvalidConfig(format!("invalid image reference: {e}"))
         })?;
-        if let Some((pull_result, metadata)) = Registry::pull_snapshot_cached(
-            &cache,
-            &[pinned_ref.clone(), original_ref],
-            &manifest_digest,
-            materialization,
-        )
-        .await?
+        let explicit_auth = registry_overrides
+            .auth
+            .as_ref()
+            .is_some_and(|auth| !matches!(auth, microsandbox_image::RegistryAuth::Anonymous));
+        let allow_restricted_cache = owns_cached_image || (!using_default_cache && !explicit_auth);
+        // Explicit Always revalidates the immutable registry reference even when
+        // metadata is cached. On a shared cache, digest lookup only accepts entries
+        // whose provenance allows unauthenticated hits; restricted entries are
+        // permitted for a verified archive, an authorized branch, or an explicitly
+        // selected isolated cache without competing registry credentials.
+        if pull_policy != PullPolicy::Always
+            && (!explicit_auth || allow_restricted_cache)
+            && let Some((pull_result, metadata)) = if allow_restricted_cache {
+                Registry::pull_snapshot_cached_allow_restricted(
+                    &cache,
+                    &[pinned_ref.clone(), original_ref],
+                    &manifest_digest,
+                    materialization,
+                )
+                .await?
+            } else {
+                Registry::pull_snapshot_cached(
+                    &cache,
+                    &[pinned_ref.clone(), original_ref],
+                    &manifest_digest,
+                    materialization,
+                )
+                .await?
+            }
         {
+            if owns_cached_image
+                && materialization == RootfsMaterialization::Layered
+                && !cache.is_vmdk_complete_for_layers(&manifest_digest, &pull_result.layer_diff_ids)
+            {
+                cache
+                    .rewrite_vmdk_async(&manifest_digest, &pull_result.layer_diff_ids)
+                    .await?;
+            }
             Self::emit_cached_pull_progress(progress.as_ref(), reference, &metadata);
             return Ok(ResolvedOciImage {
                 cache_operation: cache,
                 pull_result,
                 metadata_reference: pinned_reference,
-                cached_metadata: Some(metadata),
+                metadata,
             });
         }
 
@@ -1587,35 +1877,29 @@ impl LocalContext {
         if materialization == microsandbox_image::RootfsMaterialization::Flat {
             // The snapshot supplies the complete disk. Fetch its pinned image
             // defaults, not a second root filesystem that will never be used.
-            let global = self.config();
-            let auth = match registry_overrides.auth {
-                Some(auth) => auth,
-                None => global.resolve_registry_auth(pinned_ref.registry())?,
-            };
-            let mut ca_certs = global.resolve_ca_certs().await?;
-            ca_certs.extend(registry_overrides.ca_certs);
-            let mut insecure = global.insecure_registries();
-            if registry_overrides.insecure {
-                insecure.push(pinned_ref.registry().to_string());
-            }
+            let config = self
+                .registry_config(pinned_ref.registry(), registry_overrides)
+                .await?;
             let registry =
                 Registry::builder(microsandbox_image::Platform::host_linux(), cache.clone())
-                    .auth(auth)
-                    .extra_ca_certs(ca_certs)
-                    .add_insecure_registries(insecure)
+                    .auth(config.auth)
+                    .extra_ca_certs(config.ca_certs)
+                    .add_insecure_registries(config.insecure_registries)
                     .build()?;
-            let pull_result = registry.pull_snapshot_metadata(&pinned_ref).await?;
+            let (pull_result, metadata) = registry
+                .pull_snapshot_metadata_with_metadata(&pinned_ref)
+                .await?;
             return Ok(ResolvedOciImage {
                 cache_operation: cache,
                 pull_result,
                 metadata_reference: pinned_reference,
-                cached_metadata: None,
+                metadata,
             });
         }
 
         // Pull by digest, never by the mutable source tag, when the exact
         // snapshot base is absent from the local cache.
-        let pull_result = match self
+        let (pull_result, metadata) = match self
             .pull_oci_image(
                 &cache,
                 &pinned_reference,
@@ -1640,7 +1924,7 @@ impl LocalContext {
             cache_operation: cache,
             pull_result,
             metadata_reference: pinned_reference,
-            cached_metadata: None,
+            metadata,
         })
     }
 
@@ -1697,8 +1981,7 @@ impl LocalContext {
     /// 4. Docker credential store/config fallback
     /// 5. Anonymous fallback
     ///
-    /// When `progress` is `Some`, uses `pull_with_sender()` to emit per-layer
-    /// progress events. The caller must consume the corresponding `PullProgressHandle`.
+    /// The caller must consume the matching progress handle when a sender is supplied.
     async fn pull_oci_image(
         &self,
         cache: &GlobalCache,
@@ -1707,25 +1990,30 @@ impl LocalContext {
         registry_overrides: RegistryOptions,
         materialization: RootfsMaterialization,
         progress: Option<PullProgressSender>,
-    ) -> MicrosandboxResult<PullResult> {
+    ) -> MicrosandboxResult<(PullResult, CachedImageMetadata)> {
         let platform = microsandbox_image::Platform::host_linux();
-        let image_ref: Reference = reference.parse().map_err(|e| {
-            MicrosandboxError::InvalidConfig(format!("invalid image reference: {e}"))
-        })?;
+        let image_ref = crate::sandbox::validation::parse_image_reference(reference)?;
         let options = PullOptions {
             pull_policy: Self::image_pull_policy(pull_policy),
             materialization,
             ..Default::default()
         };
 
-        // Warm runs spend most of their time outside the guest, so avoid
-        // constructing the registry client when the image is already complete
-        // in the local cache.
-        if let Some((result, metadata)) =
-            Registry::pull_cached_async(cache, &image_ref, &options).await?
+        // Warm public/anonymous runs spend most of their time outside the guest,
+        // so avoid constructing the registry client when an unauthenticated image
+        // is already complete in the selected cache. Skip this fast path whenever
+        // explicit credentials are supplied; `pull_cached_async` also refuses any
+        // cached entry that was pulled with authentication.
+        let explicit_auth = registry_overrides
+            .auth
+            .as_ref()
+            .is_some_and(|auth| !matches!(auth, microsandbox_image::RegistryAuth::Anonymous));
+        if !explicit_auth
+            && let Some((result, metadata)) =
+                Registry::pull_cached_async(cache, &image_ref, &options).await?
         {
             Self::emit_cached_pull_progress(progress.as_ref(), reference, &metadata);
-            return Ok(result);
+            return Ok((result, metadata));
         }
 
         let config = self
@@ -1737,16 +2025,9 @@ impl LocalContext {
             .add_insecure_registries(config.insecure_registries)
             .build()?;
 
-        if let Some(sender) = progress {
-            let task = registry.pull_with_sender(&image_ref, &options, sender);
-            let result = task
-                .await
-                .map_err(|e| MicrosandboxError::Custom(format!("pull task panicked: {e}")))??;
-            Ok(result)
-        } else {
-            let result = registry.pull(&image_ref, &options).await?;
-            Ok(result)
-        }
+        Ok(registry
+            .pull_with_metadata(&image_ref, &options, progress)
+            .await?)
     }
 
     /// Map the SDK pull policy onto the image crate's pull policy.
@@ -1833,6 +2114,8 @@ impl LocalContext {
         config: &SandboxConfig,
         sandbox_dir: &Path,
         run_dir: &Path,
+        local: Option<&Self>,
+        attempt: &mut Option<replacement::Attempt>,
     ) -> MicrosandboxResult<()> {
         if !config.replace_existing {
             return Self::check_create_target(pools, &config.spec.name, sandbox_dir).await;
@@ -1851,6 +2134,16 @@ impl LocalContext {
                     sandbox_dir.display()
                 ))
             })?;
+            let _lineage =
+                crate::snapshot::lineage::lock_source(run_dir, &config.spec.name).await?;
+            *attempt = Some(replacement::Attempt {
+                name: config.spec.name.clone(),
+                original: model.id,
+                token: None,
+            });
+            if model.ephemeral {
+                replacement::retain_ephemeral(pools.write(), model.id).await?;
+            }
             let model = Self::reconcile_sandbox_runtime_state_owned(
                 pools,
                 model,
@@ -1863,12 +2156,15 @@ impl LocalContext {
                 SandboxStatus::Running | SandboxStatus::Draining | SandboxStatus::Paused
             );
             if active {
-                Self::stop_sandbox_for_replacement(pools, &model, config.replace_with_timeout)
-                    .await?;
+                Self::stop_sandbox_for_replacement(
+                    pools,
+                    &model,
+                    config.replace_with_timeout,
+                    local,
+                )
+                .await?;
             }
 
-            let _lineage =
-                crate::snapshot::lineage::lock_source(run_dir, &config.spec.name).await?;
             let _guard = crate::runtime::acquire_sandbox_lifecycle_guard(
                 run_dir,
                 &config.spec.name,
@@ -1897,11 +2193,14 @@ impl LocalContext {
             }
 
             socket_paths.runtime.remove_artifacts()?;
-            remove_dir_if_exists(sandbox_dir)?;
-
-            sandbox_entity::Entity::delete_by_id(model.id)
-                .exec(pools.write())
-                .await?;
+            replacement::park(
+                pools.write(),
+                &config.spec.name,
+                model.id,
+                sandbox_dir,
+                attempt,
+            )
+            .await?;
             return Ok(());
         }
 
@@ -1929,40 +2228,7 @@ impl LocalContext {
         run_dir: &Path,
         name: &str,
     ) -> MicrosandboxResult<SandboxTransitionGuard> {
-        Self::acquire_sandbox_transition_guard_with_timeout(run_dir, name, None).await
-    }
-
-    /// Like [`Self::acquire_sandbox_transition_guard`], but `Some(timeout)` gives up with a
-    /// runtime error instead of waiting indefinitely behind another lifecycle operation.
-    pub(crate) async fn acquire_sandbox_transition_guard_with_timeout(
-        run_dir: &Path,
-        name: &str,
-        timeout: Option<Duration>,
-    ) -> MicrosandboxResult<SandboxTransitionGuard> {
-        let acquire = Self::acquire_sandbox_transition_guard_unbounded(run_dir, name);
-        match timeout {
-            None => acquire.await,
-            Some(timeout) => tokio::time::timeout(timeout, acquire).await.map_err(|_| {
-                MicrosandboxError::Runtime(format!(
-                    "sandbox {name:?}: timed out waiting for a concurrent lifecycle operation"
-                ))
-            })?,
-        }
-    }
-
-    async fn acquire_sandbox_transition_guard_unbounded(
-        run_dir: &Path,
-        name: &str,
-    ) -> MicrosandboxResult<SandboxTransitionGuard> {
-        let path = sandbox_transition_lock_path(run_dir, name);
-        let parent = path.parent().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("transition lock has no parent: {}", path.display()),
-            )
-        })?;
-        tokio::fs::create_dir_all(parent).await?;
-        let file = microsandbox_utils::process_lock::open_lock_file(&path)?;
+        let file = open_transition_lock(run_dir, name).await?;
 
         // LockFileEx/flock is process-wide coordination, but the nonblocking form is a short
         // syscall. Polling it asynchronously avoids pinning one blocking-pool thread per waiter
@@ -1973,6 +2239,25 @@ impl LocalContext {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    /// Like [`Self::acquire_sandbox_transition_guard`], but `Some(timeout)` gives up with a
+    /// runtime error instead of waiting indefinitely behind another lifecycle operation.
+    pub(crate) async fn acquire_sandbox_transition_guard_with_timeout(
+        run_dir: &Path,
+        name: &str,
+        timeout: Option<Duration>,
+    ) -> MicrosandboxResult<SandboxTransitionGuard> {
+        let acquire = Self::acquire_sandbox_transition_guard(run_dir, name);
+        let Some(timeout) = timeout else {
+            return acquire.await;
+        };
+
+        tokio::time::timeout(timeout, acquire).await.map_err(|_| {
+            MicrosandboxError::Runtime(format!(
+                "sandbox {name:?}: timed out waiting for a concurrent lifecycle operation"
+            ))
+        })?
     }
 
     /// Stop the prior sandbox before recreating it.
@@ -1990,6 +2275,7 @@ impl LocalContext {
         pools: &DbPools,
         sandbox: &sandbox_entity::Model,
         grace: std::time::Duration,
+        local: Option<&Self>,
     ) -> MicrosandboxResult<()> {
         let run = Self::load_active_run(pools.read(), sandbox.id).await?;
         let pids: Vec<i32> = run
@@ -2002,10 +2288,33 @@ impl LocalContext {
         if !pids.is_empty() {
             // Polite phase: SIGTERM and wait up to `grace` for graceful exit.
             if !grace.is_zero() {
-                for pid in &pids {
-                    let _ = Self::terminate_pid_gracefully(*pid);
+                let deadline = tokio::time::Instant::now() + grace;
+                // The guest shutdown handler flushes dirty disks. Sending the host
+                // process SIGTERM first can discard an already returned guest write.
+                let requested = if let Some(local) = local
+                    && sandbox.status == SandboxStatus::Running
+                {
+                    matches!(
+                        tokio::time::timeout_at(
+                            deadline,
+                            local.request_agent_shutdown(&sandbox.name, sandbox.id)
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    )
+                } else {
+                    false
+                };
+                if !requested {
+                    for pid in &pids {
+                        let _ = Self::terminate_pid_gracefully(*pid);
+                    }
                 }
-                Self::wait_for_pids_to_exit(&pids, grace).await;
+                Self::wait_for_pids_to_exit(
+                    &pids,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                )
+                .await;
             }
 
             // SIGKILL anything still alive, then prove every recorded owner
@@ -2152,7 +2461,9 @@ impl LocalContext {
                     .await?;
                 }
 
-                if let Some(digest) = &config.manifest_digest {
+                if self.is_default_image_cache_dir(config.image_cache_dir.as_deref())
+                    && let Some(digest) = &config.manifest_digest
+                {
                     Self::replace_oci_manifest_pin(&txn, id, digest).await?;
                 }
                 txn.execute_raw(Statement::from_sql_and_values(
@@ -2184,7 +2495,8 @@ impl LocalContext {
         if !creation::pending(pools.write(), model.id).await? {
             return Ok(());
         }
-        Self::stop_sandbox_for_replacement(pools, &model, config.replace_with_timeout).await?;
+        Self::stop_sandbox_for_replacement(pools, &model, config.replace_with_timeout, None)
+            .await?;
         let _lineage =
             crate::snapshot::lineage::lock_source(&self.config().run_dir(), &model.name).await?;
         let _runtime = crate::runtime::acquire_sandbox_lifecycle_guard(
@@ -2229,6 +2541,16 @@ impl LocalContext {
         status: SandboxStatus,
         reserve: bool,
     ) -> MicrosandboxResult<i32> {
+        Self::insert_with_replacement(db, config, status, reserve, None).await
+    }
+
+    async fn insert_with_replacement(
+        db: &DbWriteConnection,
+        config: &SandboxConfig,
+        status: SandboxStatus,
+        reserve: bool,
+        token: Option<&str>,
+    ) -> MicrosandboxResult<i32> {
         let config_json = serde_json::to_string(config)?;
         let caller_config_overrides_json = config.caller_config_overrides_json(&config_json)?;
         let labels = config.spec.labels.clone();
@@ -2249,8 +2571,20 @@ impl LocalContext {
                     updated_at: Set(Some(now)),
                     ..Default::default()
                 };
+                if let Some(token) = token {
+                    let admitted = txn.execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "UPDATE sandbox_replacement SET admitting = 1 WHERE name = ? AND token = ? AND candidate IS NULL",
+                        [config.spec.name.as_str().into(), token.into()],
+                    )).await?;
+                    if admitted.rows_affected() != 1 {
+                        return Err(MicrosandboxError::Runtime("lost replacement admission before reservation".into()));
+                    }
+                }
                 let result = sandbox_entity::Entity::insert(model).exec(&txn).await?;
                 let sandbox_id = result.last_insert_id;
+                microsandbox_runtime::command_bindings::install(&txn, sandbox_id, &config.deferred_command_bindings).await?;
+                microsandbox_runtime::restored_exec_limits::install(&txn, sandbox_id, config.retained_exec_limits()).await?;
                 if reserve {
                     txn.execute_raw(Statement::from_sql_and_values(
                         DatabaseBackend::Sqlite,
@@ -2262,6 +2596,7 @@ impl LocalContext {
                 // Starting already owns backing: cancellation or a crash during VM launch
                 // must not release operation leases before a durable root protects it.
                 if status == SandboxStatus::Starting
+                    && config.image_cache_dir.is_none()
                     && matches!(config.spec.image, RootfsSource::Oci(_))
                     && let Some(digest) = &config.manifest_digest
                 {
@@ -2301,7 +2636,7 @@ impl LocalContext {
         sandbox_id: i32,
         manifest_digest: &str,
     ) -> MicrosandboxResult<()> {
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             Self::replace_oci_manifest_pin(&txn, sandbox_id, manifest_digest).await?;
             Ok((txn, ()))
         })
@@ -2401,6 +2736,37 @@ impl LocalContext {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Historical file checkpoints can carry architecture only in the pinned OCI config.
+/// Without recognizable source evidence, preserve their existing launch behavior.
+fn validate_snapshot_image_architecture(raw_config: &str) -> MicrosandboxResult<()> {
+    let Ok(ImagePlatform {
+        architecture: Some(arch),
+    }) = serde_json::from_str(raw_config)
+    else {
+        return Ok(());
+    };
+    let source = match arch {
+        "amd64" | "x86_64" => "x86_64",
+        "arm64" | "aarch64" => "aarch64",
+        other
+            if matches!(
+                microsandbox_image::Arch::from(other),
+                microsandbox_image::Arch::Other(_)
+            ) =>
+        {
+            return Ok(());
+        }
+        other => other,
+    };
+    let host = std::env::consts::ARCH;
+    if source != host {
+        return Err(MicrosandboxError::SnapshotIntegrity(format!(
+            "checkpoint architecture {source} cannot restore on {host}"
+        )));
+    }
+    Ok(())
+}
+
 /// Repoint only extracted child-owned paths after same-filesystem publication.
 /// Disk headers use relative basenames, so moving the whole directory preserves
 /// root and owned-volume chains without rewriting or copying their contents.
@@ -2462,6 +2828,18 @@ fn relay_readiness_timeout(
 }
 
 /// Derive a stable, filesystem-safe transition-lock path for one sandbox name.
+async fn open_transition_lock(run_dir: &Path, name: &str) -> MicrosandboxResult<File> {
+    let path = sandbox_transition_lock_path(run_dir, name);
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("transition lock has no parent: {}", path.display()),
+        )
+    })?;
+    tokio::fs::create_dir_all(parent).await?;
+    Ok(microsandbox_utils::process_lock::open_lock_file(&path)?)
+}
+
 fn sandbox_transition_lock_path(run_dir: &Path, name: &str) -> PathBuf {
     microsandbox_runtime::ipc::sandbox_transition_lock_path(run_dir, name)
 }
@@ -2484,6 +2862,7 @@ mod tests {
 
     use microsandbox_db::entity::{run as run_entity, sandbox_rootfs as sandbox_rootfs_entity};
     use microsandbox_db::pool::DbPools;
+    use microsandbox_image::{GlobalCache, RegistryAuth, RootfsMaterialization};
     use microsandbox_migration::{Migrator, MigratorTrait};
     #[cfg(unix)]
     use microsandbox_runtime::ipc::RuntimeSocketPaths;
@@ -2491,17 +2870,20 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{sandbox_entity, sandbox_label_entity};
+    use crate::AgentClientError;
+    use crate::config::RegistryOptions;
     use crate::context::local::creation::{self, CreationStorage};
     use crate::context::{Context, LocalContext};
     use crate::db::entity::{sandbox, volume};
     use crate::runtime::SpawnMode;
-    use crate::runtime::spawn::DiskReservations;
+    use crate::sandbox::check_workdir;
     use crate::sandbox::{
-        HostPermissions, MAX_HOSTNAME_BYTES, MountOptions, OciRootfsSource, PullPolicy,
-        RootfsSource, SandboxBuilder, SandboxConfig, SandboxListBuilder, SandboxStatus,
-        StatVirtualization, VolumeMount,
+        FsEntryKind, FsMetadata, HostPermissions, MAX_HOSTNAME_BYTES, MountOptions,
+        OciRootfsSource, PullPolicy, RootfsSource, SandboxBuilder, SandboxConfig,
+        SandboxListBuilder, SandboxStatus, StatVirtualization, VolumeMount,
     };
     use crate::snapshot::SnapshotReference;
+    use crate::{MicrosandboxError, WorkdirProblem};
 
     //--------------------------------------------------------------------------------------------------
     // Types
@@ -2564,6 +2946,68 @@ mod tests {
     //--------------------------------------------------------------------------------------------------
     // Tests
     //--------------------------------------------------------------------------------------------------
+
+    #[test]
+    fn check_workdir_classifies_guest_answers() {
+        let metadata = |kind| FsMetadata {
+            kind,
+            size: 0,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            readonly: false,
+            accessed: None,
+            modified: None,
+            created: None,
+        };
+        let path = "/work";
+
+        let missing = check_workdir(
+            path,
+            Ok(Err("stat: No such file or directory (os error 2)".into())),
+        );
+        assert!(matches!(
+            &missing,
+            Err(MicrosandboxError::InvalidWorkdir {
+                path: error_path,
+                problem: WorkdirProblem::StatFailed { message },
+            }) if error_path == path && message == "stat: No such file or directory (os error 2)"
+        ));
+        assert_eq!(
+            missing.unwrap_err().to_string(),
+            "invalid config: could not validate workdir in guest \"/work\": sandbox fs error: stat: No such file or directory (os error 2)"
+        );
+
+        let file = check_workdir(path, Ok(Ok(metadata(FsEntryKind::File))));
+        assert!(matches!(
+            &file,
+            Err(MicrosandboxError::InvalidWorkdir {
+                path: error_path,
+                problem: WorkdirProblem::NotADirectory,
+            }) if error_path == path
+        ));
+        assert_eq!(
+            file.unwrap_err().to_string(),
+            "invalid config: workdir is not a directory in guest: /work"
+        );
+
+        let closed = check_workdir(
+            path,
+            Err(MicrosandboxError::AgentClient(AgentClientError::Closed)),
+        );
+        assert!(matches!(
+            &closed,
+            Err(MicrosandboxError::InvalidConfig(message))
+                if message == "could not validate workdir in guest \"/work\": agent client error: client closed"
+        ));
+        assert_eq!(
+            closed.unwrap_err().to_string(),
+            "invalid config: could not validate workdir in guest \"/work\": agent client error: client closed"
+        );
+
+        let directory = check_workdir(path, Ok(Ok(metadata(FsEntryKind::Directory))));
+        assert!(directory.is_ok());
+    }
 
     #[tokio::test]
     async fn starting_sandbox_owns_image_before_runtime_launch() {
@@ -2687,6 +3131,35 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_architecture_uses_only_known_oci_evidence() {
+        for config in [
+            "{}",
+            r#"{"architecture":null}"#,
+            r#"{"architecture":"unknown"}"#,
+        ] {
+            super::validate_snapshot_image_architecture(config).unwrap();
+        }
+        let host = std::env::consts::ARCH;
+        let native = microsandbox_image::Platform::host_linux().arch.to_string();
+        let foreign = if host == "x86_64" { "arm64" } else { "amd64" };
+        for name in [native.as_str(), host] {
+            super::validate_snapshot_image_architecture(
+                &serde_json::json!({"architecture": name}).to_string(),
+            )
+            .unwrap();
+        }
+        let error = super::validate_snapshot_image_architecture(
+            &serde_json::json!({"architecture": foreign}).to_string(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("cannot restore on {host}"))
+        );
     }
 
     #[test]
@@ -2926,6 +3399,7 @@ esac
             owner.handle_mut(),
             "slow-restore",
             std::time::Duration::from_millis(50),
+            false,
         )
         .await;
         let still_alive = owner.handle_mut().try_wait().unwrap().is_none();
@@ -3188,6 +3662,158 @@ esac
         exercise_failed_startup_rollback(true, SandboxStatus::Running).await;
     }
 
+    #[tokio::test]
+    async fn deferred_command_reservation_installs_guard_atomically_and_deletes_it_with_destination()
+     {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        let temp = tempdir().unwrap();
+        let pools = open_test_pools(&temp.path().join("test.db")).await;
+        let db = pools.write();
+        let mut config = test_config("bound");
+        config
+            .deferred_command_bindings
+            .env
+            .insert("TOKEN".into(), "token".into());
+        let sandbox_id = LocalContext::insert_sandbox_record(db, &config)
+            .await
+            .unwrap();
+        let try_legacy_run = |id| {
+            run_entity::Entity::insert(run_entity::ActiveModel {
+                sandbox_id: Set(id),
+                status: Set(run_entity::RunStatus::Running),
+                ..Default::default()
+            })
+            .exec(db)
+        };
+        assert!(
+            try_legacy_run(sandbox_id)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("outstanding command bindings")
+        );
+        let ordinary = LocalContext::insert_sandbox_record(db, &test_config("ordinary"))
+            .await
+            .unwrap();
+        assert!(try_legacy_run(ordinary).await.is_ok());
+        let persisted = sandbox_entity::Entity::find_by_id(sandbox_id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!persisted.config.contains("token"));
+        let guard_count = || {
+            db.query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT count(*) AS n FROM sandbox_command_bindings",
+            ))
+        };
+        assert_eq!(
+            guard_count()
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get::<i64>("", "n")
+                .unwrap(),
+            1
+        );
+        LocalContext::delete_sandbox_record(db, sandbox_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            guard_count()
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get::<i64>("", "n")
+                .unwrap(),
+            0
+        );
+
+        config
+            .deferred_command_bindings
+            .env
+            .insert("BAD=KEY".into(), "token".into());
+        assert!(
+            LocalContext::insert_sandbox_record(db, &config)
+                .await
+                .is_err()
+        );
+        assert!(
+            sandbox_entity::Entity::find()
+                .filter(sandbox_entity::Column::Name.eq("bound"))
+                .one(db)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_execution_limits_guard_only_the_restored_sandbox() {
+        use microsandbox_types::ExecLimits;
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        let temp = tempdir().unwrap();
+        let pools = open_test_pools(&temp.path().join("limits.db")).await;
+        let db = pools.write();
+        let mut config = test_config("limited");
+        config.restored_exec_limits = Some(ExecLimits {
+            max_executions: 2,
+            ..Default::default()
+        });
+        let limited = LocalContext::insert_sandbox_record(db, &config)
+            .await
+            .unwrap();
+        let try_legacy_start = |id| {
+            run_entity::Entity::insert(run_entity::ActiveModel {
+                sandbox_id: Set(id),
+                status: Set(run_entity::RunStatus::Running),
+                ..Default::default()
+            })
+            .exec(db)
+        };
+        assert!(
+            try_legacy_start(limited)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("saved execution limits")
+        );
+
+        let mut ordinary = test_config("ordinary");
+        ordinary.restored_exec_limits = Some(ExecLimits::default());
+        let id = LocalContext::insert_sandbox_record(db, &ordinary)
+            .await
+            .unwrap();
+        try_legacy_start(id).await.unwrap();
+        LocalContext::delete_sandbox_record(db, limited)
+            .await
+            .unwrap();
+        let any_policy = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT 1 FROM sandbox_restored_exec_limits LIMIT 1",
+            ))
+            .await
+            .unwrap();
+        assert!(any_policy.is_none());
+
+        config.restored_exec_limits.as_mut().unwrap().max_executions = 0;
+        assert!(
+            LocalContext::insert_sandbox_record(db, &config)
+                .await
+                .is_err()
+        );
+        assert!(
+            sandbox_entity::Entity::find()
+                .filter(sandbox_entity::Column::Name.eq("limited"))
+                .one(db)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn test_config(name: impl Into<String>) -> SandboxConfig {
         SandboxConfig {
             spec: microsandbox_types::SandboxSpec {
@@ -3249,6 +3875,113 @@ esac
         backend
             .validate_sandbox_name_for_runtime("sdk-socket-test")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_root_growth_policy_refuses_before_staging_or_replacement() {
+        // Keep policy admission ahead of the unrelated Unix socket path-length guard.
+        #[cfg(unix)]
+        let temp = tempfile::Builder::new()
+            .prefix("msb-growth-policy-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        #[cfg(not(unix))]
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        fs::write(
+            home.join("managed.json"),
+            r#"{"overrides":{"sandbox_defaults":{"oci":{"root_disk":{"kind":"managed","size_mib":512}}}}}"#,
+        )
+        .unwrap();
+        // Managed policy is security-sensitive; do not depend on the host's umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(home.join("managed.json"), fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let backend = Arc::new(
+            crate::test_support::local_backend_builder(&home)
+                .build()
+                .unwrap(),
+        );
+        assert_eq!(
+            serde_json::to_value(&backend.config().sandbox_defaults.oci.root_disk).unwrap()["size_mib"],
+            512
+        );
+        let pools = backend.db().await.unwrap();
+        let mut config = test_config_with_rootfs(
+            "protected",
+            RootfsSource::oci("example.invalid/saved:latest"),
+        );
+        let RootfsSource::Oci(image) = &mut config.spec.image else {
+            unreachable!()
+        };
+        image.root_disk = Some(crate::sandbox::RootDisk::managed(256));
+        config.spec.pull_policy = PullPolicy::Never;
+        let id = LocalContext::insert_sandbox_record_with_status(
+            pools.write(),
+            &config,
+            SandboxStatus::Stopped,
+        )
+        .await
+        .unwrap();
+        let original = sandbox_entity::Entity::find_by_id(id)
+            .one(pools.read())
+            .await
+            .unwrap()
+            .unwrap();
+        let directory = backend.sandboxes_dir().join("protected");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("keep"), b"existing destination").unwrap();
+
+        // The policy check must win before even opening a snapshot disk. An invalid
+        // sentinel makes accidental filesystem preparation fail with a different error.
+        let source = temp.path().join("sealed.raw");
+        fs::write(&source, b"sealed source must not be opened for growth").unwrap();
+        config.snapshot_parent = Some("captured".into());
+        config.snapshot_upper_layers = vec![microsandbox_runtime::launch::RootfsUpperLayerConfig {
+            path: source.clone(),
+            format: "raw".into(),
+        }];
+        config.snapshot_root_growth_mib = Some(1024);
+        config.replace_existing = true;
+        let error = match backend
+            .create_sandbox(backend.clone(), config, SpawnMode::Attached, None)
+            .await
+        {
+            Ok(_) => panic!("managed disk policy must reject conflicting growth"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("1024 MiB conflicts with managed root capacity 512 MiB"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(&source).unwrap(),
+            b"sealed source must not be opened for growth"
+        );
+        assert_eq!(
+            fs::read(directory.join("keep")).unwrap(),
+            b"existing destination"
+        );
+        assert_eq!(
+            sandbox_entity::Entity::find_by_id(id)
+                .one(pools.read())
+                .await
+                .unwrap()
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            fs::read_dir(backend.sandboxes_dir()).unwrap().count(),
+            1,
+            "policy refusal must not create a private staging directory"
+        );
     }
 
     #[tokio::test]
@@ -3887,9 +4620,16 @@ esac
         let config = test_config("existing");
 
         let run_dir = temp.path().join("run");
-        let err = LocalContext::prepare_create_target(&pools, &config, &sandbox_dir, &run_dir)
-            .await
-            .unwrap_err();
+        let err = LocalContext::prepare_create_target(
+            &pools,
+            &config,
+            &sandbox_dir,
+            &run_dir,
+            None,
+            &mut None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("already exists"));
     }
 
@@ -3905,9 +4645,16 @@ esac
         let winner = LocalContext::acquire_sandbox_transition_guard(&run_dir, "contended")
             .await
             .unwrap();
-        LocalContext::prepare_create_target(&pools, &config, &sandbox_dir, &run_dir)
-            .await
-            .unwrap();
+        LocalContext::prepare_create_target(
+            &pools,
+            &config,
+            &sandbox_dir,
+            &run_dir,
+            None,
+            &mut None,
+        )
+        .await
+        .unwrap();
         LocalContext::insert_sandbox_record(pools.write(), &config)
             .await
             .unwrap();
@@ -3939,6 +4686,8 @@ esac
                 &test_config("contended"),
                 &contender_sandbox_dir,
                 &contender_run_dir,
+                None,
+                &mut None,
             )
             .await
         });
@@ -3991,10 +4740,16 @@ esac
                 .await
                 .unwrap();
 
-            let error =
-                LocalContext::prepare_create_target(&pools, &config, &sandbox_dir, &run_dir)
-                    .await
-                    .expect_err("replacement must preserve a live legacy runtime");
+            let error = LocalContext::prepare_create_target(
+                &pools,
+                &config,
+                &sandbox_dir,
+                &run_dir,
+                None,
+                &mut None,
+            )
+            .await
+            .expect_err("replacement must preserve a live legacy runtime");
             assert!(matches!(
                 error,
                 crate::MicrosandboxError::SandboxStillRunning(_)
@@ -4012,9 +4767,16 @@ esac
 
             drop(listener);
             fs::remove_file(&socket).unwrap();
-            LocalContext::prepare_create_target(&pools, &config, &sandbox_dir, &run_dir)
-                .await
-                .unwrap();
+            LocalContext::prepare_create_target(
+                &pools,
+                &config,
+                &sandbox_dir,
+                &run_dir,
+                None,
+                &mut None,
+            )
+            .await
+            .unwrap();
             assert!(!sandbox_dir.exists());
             if let Some(id) = sandbox_id {
                 assert!(
@@ -4022,7 +4784,7 @@ esac
                         .one(pools.read())
                         .await
                         .unwrap()
-                        .is_none()
+                        .is_some_and(|row| row.name.starts_with(".msb-retained-"))
                 );
             }
         }
@@ -4064,9 +4826,16 @@ esac
             paths.publish_legacy_control_link(&paths.control).unwrap();
             paths
         };
-        LocalContext::prepare_create_target(&pools, &forced, &sandbox_dir, &run_dir)
-            .await
-            .unwrap();
+        LocalContext::prepare_create_target(
+            &pools,
+            &forced,
+            &sandbox_dir,
+            &run_dir,
+            None,
+            &mut None,
+        )
+        .await
+        .unwrap();
 
         assert!(!sandbox_dir.exists());
         #[cfg(unix)]
@@ -4084,7 +4853,7 @@ esac
                 .one(pools.write())
                 .await
                 .unwrap()
-                .is_none()
+                .is_some_and(|row| row.name.starts_with(".msb-retained-"))
         );
     }
 
@@ -4116,9 +4885,16 @@ esac
         forced.replace_existing = true;
 
         let run_dir = temp.path().join("run");
-        LocalContext::prepare_create_target(&pools, &forced, &sandbox_dir, &run_dir)
-            .await
-            .unwrap();
+        LocalContext::prepare_create_target(
+            &pools,
+            &forced,
+            &sandbox_dir,
+            &run_dir,
+            None,
+            &mut None,
+        )
+        .await
+        .unwrap();
 
         assert!(!sandbox_dir.exists());
         assert!(
@@ -4126,7 +4902,7 @@ esac
                 .one(pools.write())
                 .await
                 .unwrap()
-                .is_none()
+                .is_some_and(|row| row.name.starts_with(".msb-retained-"))
         );
     }
 
@@ -4165,9 +4941,16 @@ esac
         forced.replace_existing = true;
 
         let run_dir = temp.path().join("run");
-        LocalContext::prepare_create_target(&pools, &forced, &sandbox_dir, &run_dir)
-            .await
-            .unwrap();
+        LocalContext::prepare_create_target(
+            &pools,
+            &forced,
+            &sandbox_dir,
+            &run_dir,
+            None,
+            &mut None,
+        )
+        .await
+        .unwrap();
 
         waiter.join().unwrap();
 
@@ -4178,7 +4961,7 @@ esac
                 .one(pools.write())
                 .await
                 .unwrap()
-                .is_none()
+                .is_some_and(|row| row.name.starts_with(".msb-retained-"))
         );
     }
 
@@ -4339,14 +5122,7 @@ esac
                 if phase == "before-storage" { 1 } else { 2 }
             );
             let error = local
-                .start_sandbox(
-                    local.clone(),
-                    "interrupted",
-                    None,
-                    SpawnMode::Detached,
-                    None,
-                    DiskReservations::default(),
-                )
+                .start_sandbox(local.clone(), "interrupted", None, SpawnMode::Detached)
                 .await
                 .err()
                 .unwrap();
@@ -4661,5 +5437,562 @@ esac
                 .await
                 .is_ok()
         );
+    }
+
+    async fn start_mock_oci_registry(
+        required_auth_header: Option<&'static str>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use sha2::{Digest as Sha2Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let data = b"sdk test layer\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "etc/test.txt", &data[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(&tar_bytes)));
+        let config_bytes = serde_json::to_vec(&serde_json::json!({
+            "architecture": microsandbox_image::Platform::host_linux().arch.to_string(),
+            "os": "linux",
+            "config": { "Env": ["PATH=/usr/bin"] },
+            "rootfs": { "type": "layers", "diff_ids": [layer_digest] }
+        }))
+        .unwrap();
+        let config_digest = format!("sha256:{}", hex::encode(Sha256::digest(&config_bytes)));
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_bytes.len()
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": layer_digest,
+                "size": tar_bytes.len()
+            }]
+        }))
+        .unwrap();
+        let manifest_digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_bytes)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&requests);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < 32 * 1024 {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let req_text = String::from_utf8_lossy(&request);
+                let mut lines = req_text.lines();
+                let path = lines
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or_default();
+                let auth_header = lines.find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_owned())
+                });
+
+                if let Some(expected) = required_auth_header
+                    && auth_header.as_deref() != Some(expected)
+                {
+                    let body = br#"{"errors":[{"code":"UNAUTHORIZED","message":"auth required"}]}"#;
+                    let header = format!(
+                        "HTTP/1.1 401 Unauthorized\r\n\
+                         WWW-Authenticate: Basic realm=\"sdk-test\"\r\n\
+                         Content-Type: application/json\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                    continue;
+                }
+
+                if path == "/v2/" {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\n\
+                              Docker-Distribution-Api-Version: registry/2.0\r\n\
+                              Content-Length: 2\r\n\
+                              Connection: close\r\n\r\n{}",
+                        )
+                        .await;
+                } else if path.contains("/manifests/") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Type: application/vnd.oci.image.manifest.v1+json\r\n\
+                         Docker-Content-Digest: {manifest_digest}\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        manifest_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&manifest_bytes).await;
+                } else if path.ends_with(&format!("/blobs/{config_digest}")) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Type: application/vnd.oci.image.config.v1+json\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        config_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&config_bytes).await;
+                } else if path.ends_with(&format!("/blobs/{layer_digest}")) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Type: application/vnd.oci.image.layer.v1.tar\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        tar_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&tar_bytes).await;
+                } else {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        (addr, requests, handle)
+    }
+
+    #[tokio::test]
+    async fn pull_oci_image_blocks_anonymous_reuse_and_isolates_org_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(temp.path())
+            .build()
+            .unwrap();
+
+        // Private registry requiring Basic "tenant-a:secret-a".
+        let (private_addr, _private_requests, private_server) =
+            start_mock_oci_registry(Some("Basic dGVuYW50LWE6c2VjcmV0LWE=")).await;
+        let private_ref = format!("{private_addr}/acme/secret:v1");
+
+        // 1. Even on the shared cache, Tenant A's authenticated pull cannot be served to an
+        //    anonymous Tenant B pull under PullPolicy::IfMissing.
+        let tenant_a_shared = local
+            .resolve_oci_image_for_create(
+                &private_ref,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(microsandbox_image::RegistryAuth::Basic {
+                        username: "tenant-a".into(),
+                        password: "secret-a".into(),
+                    }),
+                    insecure: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!tenant_a_shared.pull_result.cached);
+
+        let tenant_b_anon = local
+            .resolve_oci_image_for_create(
+                &private_ref,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(microsandbox_image::RegistryAuth::Anonymous),
+                    insecure: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await;
+        assert!(
+            tenant_b_anon.is_err(),
+            "anonymous pull must not receive cached authenticated image from shared cache"
+        );
+
+        // 2. Per-org cache_dir isolates artifacts under cache/orgs/<org_id>.
+        let org_a_dir = local.cache_dir().join("orgs/org-a");
+        let org_b_dir = local.cache_dir().join("orgs/org-b");
+        let org_a_image = local
+            .resolve_oci_image_for_create(
+                &private_ref,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(microsandbox_image::RegistryAuth::Basic {
+                        username: "tenant-a".into(),
+                        password: "secret-a".into(),
+                    }),
+                    insecure: true,
+                    ..Default::default()
+                },
+                Some(&org_a_dir),
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+        let org_a_cache = GlobalCache::new(&org_a_dir).unwrap();
+        let org_b_cache = GlobalCache::new(&org_b_dir).unwrap();
+        assert!(
+            org_a_cache
+                .vmdk_path(&org_a_image.pull_result.manifest_digest)
+                .exists()
+        );
+        assert!(
+            !org_b_cache
+                .vmdk_path(&org_a_image.pull_result.manifest_digest)
+                .exists()
+        );
+
+        // Org B querying its own isolated cache cannot see org A's artifacts.
+        let org_b_err = local
+            .resolve_oci_image_for_create(
+                &private_ref,
+                PullPolicy::Never,
+                RegistryOptions {
+                    auth: Some(microsandbox_image::RegistryAuth::Anonymous),
+                    insecure: true,
+                    ..Default::default()
+                },
+                Some(&org_b_dir),
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await;
+        assert!(org_b_err.is_err());
+        private_server.abort();
+
+        // 3. Anonymous/public warm cache hits stay fast and never construct a Registry client.
+        let (public_addr, public_requests, public_server) = start_mock_oci_registry(None).await;
+        let public_ref = format!("{public_addr}/library/public:v1");
+
+        let cold_public = local
+            .resolve_oci_image_for_create(
+                &public_ref,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(microsandbox_image::RegistryAuth::Anonymous),
+                    insecure: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!cold_public.pull_result.cached);
+        let requests_after_cold = public_requests.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(requests_after_cold > 0);
+        public_server.abort();
+
+        // Pass an invalid CA PEM: if pull_oci_image constructed a Registry client,
+        // RegistryBuilder::build() would fail with InvalidCertificate.
+        let warm_public = local
+            .resolve_oci_image_for_create(
+                &public_ref,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    insecure: true,
+                    ca_certs: vec![b"not a valid pem".to_vec()],
+                    ..Default::default()
+                },
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(warm_public.pull_result.cached);
+        assert_eq!(
+            warm_public.pull_result.manifest_digest,
+            cold_public.pull_result.manifest_digest
+        );
+        assert_eq!(
+            public_requests.load(std::sync::atomic::Ordering::SeqCst),
+            requests_after_cold
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_builder_image_cache_dir_persists_and_resolves_for_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = Arc::new(
+            crate::test_support::local_backend_builder(temp.path())
+                .build()
+                .unwrap(),
+        );
+        let org_cache_dir = local.cache_dir().join("orgs/org-42");
+
+        // 1. RegistryConfigBuilder::cache_dir populates image_cache_dir.
+        let config = SandboxBuilder::for_context(local.clone(), "org-sandbox")
+            .image("ghcr.io/acme/app:v1")
+            .registry(|r| {
+                r.auth(RegistryAuth::Basic {
+                    username: "org".into(),
+                    password: "secret".into(),
+                })
+                .cache_dir(&org_cache_dir)
+            })
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            config.image_cache_dir.as_deref(),
+            Some(org_cache_dir.as_path())
+        );
+
+        // Persisted JSON retains image_cache_dir while redacting registry_auth.
+        let persisted = config.clone_for_persistence();
+        let json = serde_json::to_string(&persisted).unwrap();
+        assert!(json.contains("image_cache_dir"));
+        assert!(!json.contains("registry_auth"));
+        let mut decoded: SandboxConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            decoded.image_cache_dir.as_deref(),
+            Some(org_cache_dir.as_path())
+        );
+
+        // 2. Restart state validation looks up the VMDK in the isolated image_cache_dir,
+        //    not the shared global cache.
+        let digest = format!("sha256:{}", "c".repeat(64));
+        decoded.manifest_digest = Some(digest.clone());
+        let sandbox_dir = local.sandboxes_dir().join("org-sandbox");
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        assert!(
+            local.validate_start_state(&decoded, &sandbox_dir).is_err(),
+            "missing VMDK in isolated cache must fail start validation"
+        );
+        let org_cache = GlobalCache::new(&org_cache_dir).unwrap();
+        let vmdk_path = org_cache.vmdk_path(&digest.parse().unwrap());
+        std::fs::write(&vmdk_path, b"vmdk").unwrap();
+        local.validate_start_state(&decoded, &sandbox_dir).unwrap();
+
+        // 3. Direct SandboxBuilder::image_cache_dir works and preserves through .registry().
+        let direct = SandboxBuilder::for_context(local.clone(), "direct-cache")
+            .image("ghcr.io/acme/app:v1")
+            .image_cache_dir(&org_cache_dir)
+            .registry(|r| r.insecure())
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            direct.image_cache_dir.as_deref(),
+            Some(org_cache_dir.as_path())
+        );
+
+        // 4. Default sandboxes omit image_cache_dir from serialized JSON.
+        let default_cfg = SandboxBuilder::for_context(local.clone(), "public-sandbox")
+            .image("alpine:latest")
+            .build()
+            .await
+            .unwrap();
+        let default_json = serde_json::to_string(&default_cfg.clone_for_persistence()).unwrap();
+        assert!(!default_json.contains("image_cache_dir"));
+
+        // 5. Empty image_cache_dir is rejected.
+        let empty_err = SandboxBuilder::for_context(local.clone(), "bad-cache")
+            .image("alpine:latest")
+            .image_cache_dir("")
+            .build()
+            .await
+            .unwrap_err();
+        assert!(
+            empty_err.to_string().contains("image cache directory"),
+            "unexpected error: {empty_err}"
+        );
+
+        // 6. Unavailable image_cache_dir (regular file blocking cache init) returns an error
+        //    from validate_start_state instead of silently succeeding or panicking.
+        let blocking_file = temp.path().join("not-a-dir");
+        std::fs::write(&blocking_file, b"file").unwrap();
+        let mut broken = decoded.clone();
+        broken.image_cache_dir = Some(blocking_file);
+        let cache_err = local
+            .validate_start_state(&broken, &sandbox_dir)
+            .unwrap_err();
+        assert!(
+            cache_err.to_string().contains("image cache unavailable"),
+            "unexpected error: {cache_err}"
+        );
+
+        // 7. prepare_reserved_sandbox does not attach a shared sandbox_rootfs pin for isolated caches.
+        let pools = local.db().await.unwrap();
+        let reserved_id = LocalContext::insert_sandbox_record_impl(
+            pools.write(),
+            &decoded,
+            SandboxStatus::Starting,
+            true,
+        )
+        .await
+        .unwrap();
+        local
+            .prepare_reserved_sandbox(pools.write(), reserved_id, &decoded)
+            .await
+            .unwrap();
+        let pins = sandbox_rootfs_entity::Entity::find()
+            .filter(sandbox_rootfs_entity::Column::SandboxId.eq(reserved_id))
+            .all(pools.read())
+            .await
+            .unwrap();
+        assert!(
+            pins.is_empty(),
+            "isolated image_cache_dir must not pin shared sandbox_rootfs rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_restore_rejects_authenticated_shared_cache_and_strict_host_files_blocks_symlink_alias()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(temp.path())
+            .build()
+            .unwrap();
+        let (private_addr, _requests, private_server) =
+            start_mock_oci_registry(Some("Basic dGVuYW50LWE6c2VjcmV0LWE=")).await;
+        let private_ref = format!("{private_addr}/acme/secret:v1");
+
+        // Pull authenticated image into shared cache.
+        let pulled = local
+            .resolve_oci_image_for_create(
+                &private_ref,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(RegistryAuth::Basic {
+                        username: "tenant-a".into(),
+                        password: "secret-a".into(),
+                    }),
+                    insecure: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+        let digest = pulled.pull_result.manifest_digest.to_string();
+
+        // Unauthenticated snapshot restore by digest on shared cache must NOT reuse the
+        // authenticated entry under either Never or IfMissing.
+        for policy in [PullPolicy::Never, PullPolicy::IfMissing] {
+            let err = local
+                .resolve_snapshot_oci_image(
+                    &private_ref,
+                    &digest,
+                    policy,
+                    RegistryOptions {
+                        auth: Some(RegistryAuth::Anonymous),
+                        insecure: true,
+                        ..Default::default()
+                    },
+                    None,
+                    false,
+                    RootfsMaterialization::Layered,
+                    None,
+                )
+                .await;
+            assert!(
+                err.is_err(),
+                "unauthenticated snapshot restore ({policy:?}) must not read authenticated shared cache"
+            );
+        }
+
+        // When the caller's own `--with-image` archive supplied the image, offline restore succeeds.
+        let from_archive = local
+            .resolve_snapshot_oci_image(
+                &private_ref,
+                &digest,
+                PullPolicy::Never,
+                RegistryOptions {
+                    auth: Some(RegistryAuth::Anonymous),
+                    insecure: true,
+                    ..Default::default()
+                },
+                None,
+                true,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(from_archive.pull_result.manifest_digest.to_string(), digest);
+        private_server.abort();
+
+        // Symlink alias to the shared cache is recognized as the default cache, and rejected
+        // under runtime.strict_host_files (multi-tenant profile on Unix).
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(local.cache_dir()).unwrap();
+            let alias = temp.path().join("org-alias");
+            std::os::unix::fs::symlink(local.cache_dir(), &alias).unwrap();
+            assert!(local.is_default_image_cache_dir(Some(&alias)));
+
+            let strict_cfg = temp.path().join("strict-config.json");
+            std::fs::write(&strict_cfg, r#"{"runtime":{"strict_host_files":true}}"#).unwrap();
+            let strict_local = crate::test_support::local_backend_builder(temp.path())
+                .config_path(&strict_cfg)
+                .build()
+                .unwrap();
+            let err = strict_local
+                .resolve_image_cache_dir(Some(&alias))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("strict_host_files"),
+                "expected strict_host_files rejection, got: {err}"
+            );
+        }
     }
 }

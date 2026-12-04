@@ -290,7 +290,7 @@ Microsandbox::Sandbox.recover_storage(
 ) # => StorageRecovery
 ```
 
-Import or resume storage for a stopped local sandbox. Inspect it first with [storage diagnostics](/sdk/setup#inspect-legacy-storage). See [sandbox storage repair](/repairs/sandbox-storage) for maintenance requirements and recovery limits.
+Import or resume storage for a stopped local sandbox. Inspect it first with [storage diagnostics](/sdk/setup#inspect-legacy-storage). See [sandbox storage repair](/migrations/v0.7#sandbox-storage-migration) for maintenance requirements and recovery limits.
 
 <p className="msb-label">Parameters</p>
 
@@ -802,14 +802,12 @@ sandbox.restart(force: false, timeout: nil, detached: false) # => Sandbox
 
 Restart this exact sandbox. Defaults to graceful shutdown, the SDK's ten-second timeout, and attached local start. A created, stopped, or crashed sandbox starts directly; a starting sandbox is observed until it settles. Set `force: true` to kill, `timeout:` in seconds to change how long shutdown can take, or `detached: true` for a local background start.
 
-On microsandbox cloud, graceful restart is supported, but timeout expiry cannot escalate to force kill. `force: true` is local-only, and `detached:` affects only local process ownership.
-
 <p className="msb-label">Parameters</p>
 
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>force</code><span className="msb-type">Boolean</span></div>
-    <div className="msb-param-desc">Use forced termination; defaults to false and is local-only.</div>
+    <div className="msb-param-desc">Use forced termination; defaults to false.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>timeout</code><span className="msb-type">Numeric | nil</span></div>
@@ -829,6 +827,8 @@ On microsandbox cloud, graceful restart is supported, but timeout expiry cannot 
     <div className="msb-param-desc">Live connection to the restarted sandbox.</div>
   </div>
 </div>
+
+For a running Cloud sandbox, positive restart timeouts are rounded up to whole seconds and cannot exceed 60 seconds. Larger values fail before the restart request is sent.
 
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">destroy()</span>
 
@@ -866,7 +866,7 @@ Stop and remove this exact sandbox. Defaults to graceful shutdown with the SDK's
 config # => Hash
 ```
 
-Return a fresh observation with string keys `kind`, `name`, `spec`, `unavailable` and `redacted`. `kind` distinguishes local specifications from remote inspection projections. Remote mount sources and secret material are deliberately absent; the metadata identifies those paths without inventing defaults. The hash is not creation input. See [inspection result shapes](/migrations/sdk-contexts#configuration-result-shape).
+Return a fresh observation with string keys `kind`, `name`, `spec`, `unavailable` and `redacted`. `kind` distinguishes local specifications from remote inspection projections. Remote mount sources and secret material are deliberately absent; the metadata identifies those paths without inventing defaults. The hash is not creation input. See [inspection result shapes](/migrations/v0.8#configuration-result-shape).
 
 ## SandboxBuilder
 

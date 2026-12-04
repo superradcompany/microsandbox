@@ -356,6 +356,7 @@ pub struct SandboxOpts {
 
     /// Root disk for OCI images (e.g. 8G, tmpfs:2G, flat:8G,
     /// ./scratch.img, ./scratch.qcow2:format=qcow2,fstype=ext4).
+    /// Snapshot launches accept a size only, growing the child disk and filesystem.
     #[arg(long = "root-disk", value_name = "SPEC")]
     pub root_disk: Option<String>,
 
@@ -787,9 +788,9 @@ enum CopyKind {
 //--------------------------------------------------------------------------------------------------
 
 impl SandboxOpts {
-    /// Builds the protocol-specific proxy selected by the CLI flags.
+    /// Builds the protocol-specific proxy selected by flags or an atomic file input.
     #[cfg(feature = "net")]
-    fn build_outbound_proxy(&self) -> anyhow::Result<Option<OutboundProxy>> {
+    pub(crate) fn build_outbound_proxy(&self) -> anyhow::Result<Option<OutboundProxy>> {
         let Some(raw) = self.proxy.as_deref() else {
             if self.socks4_user_id.is_some()
                 || self.socks5_username.is_some()
@@ -1254,8 +1255,7 @@ impl SandboxConfigSources {
         self.sources.iter()
     }
 
-    #[cfg(test)]
-    /// Append a source while constructing resolver fixtures.
+    /// Append an explicit configuration source.
     pub(crate) fn source(mut self, kind: SandboxConfigKind, path: impl Into<PathBuf>) -> Self {
         self.sources.push(SandboxConfigSource {
             kind,
@@ -1472,7 +1472,11 @@ fn apply_sandbox_opts_inner(
     // --- Environment ---
     for env_str in &opts.env {
         let (k, v) = ui::parse_env(env_str).map_err(anyhow::Error::msg)?;
-        builder = builder.env(k, v);
+        builder = if env_str.contains('=') {
+            builder.env(k, v)
+        } else {
+            builder.host_env(k, v)
+        };
     }
 
     // --- Labels ---
@@ -1574,10 +1578,20 @@ fn apply_sandbox_opts_inner(
             let mut init_envs = Vec::with_capacity(opts.init_env.len());
             for entry in &opts.init_env {
                 let (k, v) = ui::parse_env(entry).map_err(anyhow::Error::msg)?;
-                init_envs.push((k, v));
+                init_envs.push((k, v, !entry.contains('=')));
             }
             let init_args = opts.init_arg.clone();
-            builder = builder.init_with(init_path, |i| i.args(init_args).envs(init_envs));
+            builder = builder.init_with(init_path, |i| {
+                init_envs
+                    .into_iter()
+                    .fold(i.args(init_args), |i, (key, value, host)| {
+                        if host {
+                            i.host_env(key, value)
+                        } else {
+                            i.env(key, value)
+                        }
+                    })
+            });
         }
     }
 
@@ -1977,6 +1991,10 @@ fn validate_guest_path(context: &str, path: &str) -> anyhow::Result<()> {
 ///
 /// Accepts: `SRC:DST[:ro|rw][,noexec][,nosuid][,nodev][,follow-root-symlinks][,stat-virt=...][,host-perms=...][,uid=...,gid=...]`.
 pub fn apply_volume(builder: SandboxBuilder, spec: &str) -> anyhow::Result<SandboxBuilder> {
+    if builder.is_snapshot_launch() {
+        let (guest, mount) = parse_restore_volume(spec)?;
+        return Ok(builder.snapshot_volume(guest, |_| mount));
+    }
     let (guest, mount) = volume_mount(spec)?;
 
     // Keep SDK validation at the existing SandboxBuilder boundary. YAML uses
@@ -3776,8 +3794,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use microsandbox::sandbox::{
-        HostPermissions, MountOptions, Patch, RootfsSource, SandboxConfig, StatVirtualization,
-        VolumeMount,
+        HostPermissions, MountOptions, NamedVolumeMode, Patch, RootfsSource, SandboxConfig,
+        StatVirtualization, VolumeMount,
     };
 
     use super::*;
@@ -5493,6 +5511,24 @@ mod tests {
             }
             other => panic!("expected named mount, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn volume_mount_named_source_carries_only_the_default_creation_intent() {
+        let (_, plain) = volume_mount("data:/vol").unwrap();
+        let (_, with_quota) = volume_mount("data:/vol:quota=64").unwrap();
+
+        let plain = plain.build().unwrap();
+        let with_quota = with_quota.build().unwrap();
+        let plain_create = plain.named_create().unwrap();
+        let quota_create = with_quota.named_create().unwrap();
+
+        assert_eq!(plain_create.mode, NamedVolumeMode::EnsureExists);
+        assert_eq!(plain_create.kind, VolumeKind::Directory);
+        assert_eq!(plain_create.quota_mib, None);
+        assert_eq!(plain_create.capacity_mib, None);
+        assert!(plain_create.labels.is_empty());
+        assert_eq!(quota_create.quota_mib, Some(64));
     }
 
     #[tokio::test]

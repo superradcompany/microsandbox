@@ -1,9 +1,27 @@
-import { binding } from "./internal/provider.js";
+import { UnsupportedError } from "./errors.js";
+import { binding, defaultBinding, nativeOwner } from "./internal/provider.js";
 import { type NapiSnapshotSeed, type NapiContext } from "./internal/napi.js";
-import { withMappedErrors } from "./internal/error-mapping.js";
+import { mapNapiError, withMappedErrors } from "./internal/error-mapping.js";
 import { Sandbox, SandboxListBuilder, sandboxPageFromNapi, type RestoreBuilder, type SandboxBuilder, type SandboxPage } from "./sandbox.js";
 import { Volume, type VolumeBuilder } from "./volume.js";
+import { Snapshot as Group, SnapshotLoadOptions, wrapImportResult, type SnapshotImportResult } from "./snapshot-group.js";
 import { Snapshot, wrapBuilder, type SnapshotBuilder, type HeadUpdate } from "./snapshot.js";
+
+/** Secret-safe metadata captured with a destination. */
+export interface ContextInfo {
+  readonly kind: "local" | "remote";
+  readonly source: string;
+  readonly profile?: string;
+  readonly apiUrl?: string;
+}
+
+/** Resolve once; later configuration changes do not redirect this context. */
+export function configuredContext(): Context {
+  try {
+    const native = defaultBinding().configuredContext();
+    return native.kind === "remote" ? RemoteContext.fromNative(native) : Context.fromNative(native);
+  } catch (error) { throw mapNapiError(error); }
+}
 
 export interface LocalContextOptions {
   readonly home?: string;
@@ -25,16 +43,24 @@ export class Context {
   readonly sandboxes: Sandboxes;
   readonly volumes: Volumes;
   readonly snapshots: Snapshots;
+  readonly checkpoints: Checkpoints;
 
   protected constructor(readonly native: NapiContext) {
     this.sandboxes = new Sandboxes(this);
     this.volumes = new Volumes(this);
     this.snapshots = new Snapshots(this);
+    this.checkpoints = new Checkpoints(this);
   }
 
   /** @internal Rewrap already-retained native state without resolving configuration. */
   static fromNative(native: NapiContext): Context { return new Context(native); }
   get kind(): "local" | "remote" { return this.native.kind; }
+  get info(): ContextInfo {
+    try {
+      const info = JSON.parse(this.native.infoJson) as { kind: "local" | "remote"; source: string; profile?: string; api_url?: string };
+      return Object.freeze({ kind: info.kind, source: info.source, profile: info.profile, apiUrl: info.api_url });
+    } catch (error) { throw mapNapiError(error); }
+  }
 }
 
 export class LocalContext extends Context {
@@ -162,6 +188,28 @@ export class Volumes {
 }
 
 export class Snapshots {
+  constructor(readonly context: Context) {}
+
+  async open(path: string): Promise<Group> {
+    return new Group(await withMappedErrors(() => this.context.native.snapshotGroupOpen(path)));
+  }
+
+  async load(name: string, files: string[], configure: (options: SnapshotLoadOptions) => SnapshotLoadOptions = options => options): Promise<SnapshotImportResult> {
+    const options = configure(new SnapshotLoadOptions()).toNative();
+    if (options.maximumDiskBytes != null && !nativeOwner(this.context.native)?.Snapshot.supportsImportBudget?.()) throw new UnsupportedError("Snapshot import size limits require an updated native SDK");
+    return wrapImportResult(await withMappedErrors(() => this.context.native.snapshotGroupLoad(name, [...files], options)));
+  }
+
+  async get(name: string): Promise<Group> {
+    return new Group(await withMappedErrors(() => this.context.native.snapshotGroupGet(name)));
+  }
+
+  async list(): Promise<Group[]> {
+    return (await withMappedErrors(() => this.context.native.snapshotGroupList())).map(group => new Group(group));
+  }
+}
+
+export class Checkpoints {
   async groupHead(group: string): Promise<string | null> {
     return (await withMappedErrors(() => this.context.native.snapshotGroupHead(group))) ?? null;
   }
