@@ -1425,6 +1425,37 @@ func WithAllowMissingResources() RestoreOption
 
 Allow unavailable external filesystems or additional disks. Full restore records warnings; root and owned storage remain required. Disabled by default. This does not relax validation of supplied mappings.
 
+#### <span className="msb-hn">WithRestoreNetwork()</span>
+
+```go
+func WithRestoreNetwork(network RestoreNetworkOptions) RestoreOption
+
+type RestoreNetworkOptions struct {
+    Policy              *NetworkConfig
+    MaxTCPConnections   *uint
+    MaxUDPConnections   *uint
+    DNSRebindProtection *bool
+}
+```
+
+Set destination network overrides in one scope. `RestoreNetworkOptions` holds only the settings a restore can change. Nil fields leave the matching setting unchanged. `WithRestoreNetworkPolicy`, `WithRestoreMaxTCPConnections`, `WithRestoreMaxUDPConnections` and the matching `RestoreConfig` fields set the same values.
+
+The DNS rebind protection override is available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot. An explicit override requires a native Go library that supports it.
+
+<Accordion title="Example">
+
+```go
+disabled := false
+child, err := m.RestoreSandbox(ctx, "api:baseline", "api-restored",
+    m.WithRestoreNetwork(m.RestoreNetworkOptions{
+        Policy:              m.NetworkPolicy.FromProfiles(m.NetworkProfilePublic, m.NetworkProfilePrivate),
+        DNSRebindProtection: &disabled,
+    }),
+)
+```
+
+</Accordion>
+
 
 <span id="disk-maintenance-and-incremental-export" />
 
