@@ -1913,8 +1913,8 @@ Results include aggregate counts and per-disk entries keyed by `guest_path`. `ma
     <div className="msb-param-desc">Selected group&#x27;s name.</div>
   </div>
   <div className="msb-param">
-    <div className="msb-param-key"><code>path</code><span className="msb-type">PathBuf</span></div>
-    <div className="msb-param-desc">Group location in the backend&#x27;s filesystem, not a client-relative path.</div>
+    <div className="msb-param-key"><code>path</code><span className="msb-type">Option&lt;PathBuf&gt;</span></div>
+    <div className="msb-param-desc">Group location in a local backend&#x27;s filesystem, or <code>None</code> for remote backends.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>head</code><span className="msb-type">Option&lt;SnapshotId&gt;</span></div>
@@ -1926,7 +1926,7 @@ Results include aggregate counts and per-disk entries keyed by `guest_path`. `ma
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>source</code><span className="msb-type">Option&lt;SnapshotSourceBinding&gt;</span></div>
-    <div className="msb-param-desc">Local capture association; absent for unbound/imported histories.</div>
+    <div className="msb-param-desc">Capture association; absent for unbound/imported histories.</div>
   </div>
 </div>
 
@@ -1934,12 +1934,12 @@ Results include aggregate counts and per-disk entries keyed by `guest_path`. `ma
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><code>database_uuid</code><span className="msb-type">String</span></div>
-    <div className="msb-param-desc">Catalog instance that owns the recorded sandbox row.</div>
+    <div className="msb-param-key"><code>database_uuid</code><span className="msb-type">Option&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Local catalog instance UUID that owns the recorded sandbox row, or <code>None</code> on remote backends.</div>
   </div>
   <div className="msb-param">
-    <div className="msb-param-key"><code>sandbox_id</code><span className="msb-type">i32</span></div>
-    <div className="msb-param-desc">Stable row identity within that catalog, never resolved by its display name.</div>
+    <div className="msb-param-key"><code>sandbox_id</code><span className="msb-type">Option&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Stable sandbox identity within the owning backend, or <code>None</code> when a remote source sandbox was deleted.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>recorded_name</code><span className="msb-type">String</span></div>

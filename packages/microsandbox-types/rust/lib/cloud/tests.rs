@@ -44,7 +44,7 @@ fn restore_request(name: &str) -> CloudCreateSandboxRequest {
         disk_snapshot_ref: CloudSnapshotLocation::Managed {
             id: "00000000-0000-0000-0000-000000000003".into(),
         },
-        resources: CloudSandboxComputeResources::default(),
+        resources: CloudSandboxResources::default(),
         pull_policy: CloudPullPolicy::default(),
     }
 }
@@ -679,7 +679,7 @@ fn create_request_wire_body_with_image_and_snapshot_fails_validation() {
 }
 
 #[test]
-fn create_request_rejects_disk_size_for_snapshot_restore() {
+fn create_request_accepts_disk_size_for_snapshot_restore() {
     let restore = serde_json::from_value::<CloudCreateSandboxRequest>(serde_json::json!({
         "name": "agent-1",
         "disk_snapshot_ref": {
@@ -691,9 +691,12 @@ fn create_request_rejects_disk_size_for_snapshot_restore() {
             "memory_mib": 1024,
             "disk_size_mib": 8192,
         },
-    }));
+    }))
+    .unwrap();
 
-    assert!(restore.is_err());
+    assert_eq!(restore.snapshot_disk_size_mib(), Some(Some(8192)));
+    let serialized = serde_json::to_value(&restore).unwrap();
+    assert_eq!(serialized["resources"]["disk_size_mib"], 8192);
 }
 
 #[test]
@@ -765,6 +768,8 @@ fn cloud_snapshot_serializes_approved_shape_and_round_trips() {
                 id: "snap-00000000-0000-0000-0000-000000000003".into(),
             },
             sandbox_id: Some("00000000-0000-0000-0000-000000000002".into()),
+            group: None,
+            parent_digest: None,
             digest: digest.clone(),
             size_bytes: 4_294_967_296,
             manifest,
@@ -833,6 +838,7 @@ fn snapshot_operation_serializes_approved_shape() {
         kind: CloudSnapshotKind::Disk,
         status: CloudSnapshotOperationStatus::Failed,
         result: None,
+        head_update: None,
         error: Some(CloudErrorDetails {
             code: Some("snapshot_failed".into()),
             message: Some("sandbox stopped during capture".into()),
@@ -1231,4 +1237,75 @@ fn typed_cloud_create_ignores_fields_from_inactive_sources_without_falling_back(
             serde_json::json!({"source": source, "image": {"type":"oci","reference":"alpine"}});
         assert!(serde_json::from_value::<CloudCreateSandboxRequest>(raw).is_err());
     }
+}
+
+#[test]
+fn cloud_snapshot_group_wire_types_round_trip() {
+    let create = CloudCreateSnapshotGroupRequest {
+        name: "app-history".into(),
+        sandbox_id: "00000000-0000-0000-0000-000000000010".into(),
+        checkpoint_name: Some("v1".into()),
+        labels: BTreeMap::from([("env".into(), "staging".into())]),
+        record_integrity: false,
+    };
+    let round_tripped: CloudCreateSnapshotGroupRequest =
+        serde_json::from_value(serde_json::to_value(&create).unwrap()).unwrap();
+    assert_eq!(round_tripped.name, "app-history");
+    assert_eq!(round_tripped.checkpoint_name.as_deref(), Some("v1"));
+
+    let head = CloudHeadUpdate {
+        group: "app-history".into(),
+        previous: None,
+        head: Some("snap_0123456789abcdef0123456789abcdef".into()),
+        reason: CloudHeadUpdateReason::Initialized,
+        changed: true,
+    };
+    let head_rt: CloudHeadUpdate =
+        serde_json::from_value(serde_json::to_value(&head).unwrap()).unwrap();
+    assert_eq!(head_rt, head);
+
+    let info = CloudSnapshotGroupInfo {
+        id: "00000000-0000-0000-0000-000000000020".into(),
+        name: "app-history".into(),
+        head: head.head,
+        head_name: Some("initial".into()),
+        head_snapshot_id: Some("00000000-0000-0000-0000-000000000030".into()),
+        checkpoint_count: 1,
+        source: Some(CloudSnapshotSourceBinding {
+            sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
+            recorded_name: "web-1".into(),
+            current_name: Some("web-1".into()),
+            status: CloudSnapshotSourceStatus::Available,
+        }),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let info_rt: CloudSnapshotGroupInfo =
+        serde_json::from_value(serde_json::to_value(&info).unwrap()).unwrap();
+    assert_eq!(info_rt.name, "app-history");
+    assert_eq!(info_rt.head_name.as_deref(), Some("initial"));
+    assert_eq!(info_rt.source, info.source);
+
+    let missing_source = CloudSnapshotSourceBinding {
+        sandbox_id: None,
+        recorded_name: "web-1".into(),
+        current_name: None,
+        status: CloudSnapshotSourceStatus::MissingSandbox,
+    };
+    let missing_json = serde_json::to_value(&missing_source).unwrap();
+    assert!(missing_json["sandbox_id"].is_null());
+    assert_eq!(
+        serde_json::from_value::<CloudSnapshotSourceBinding>(missing_json).unwrap(),
+        missing_source
+    );
+
+    let append = CloudAppendGroupCheckpointRequest {
+        sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
+        checkpoint_name: Some("after-migrate".into()),
+        labels: Default::default(),
+        record_integrity: false,
+    };
+    let append_json = serde_json::to_value(&append).unwrap();
+    assert_eq!(append_json["checkpoint_name"], "after-migrate");
+    assert!(append_json.get("name").is_none());
 }

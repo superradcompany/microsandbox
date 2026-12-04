@@ -743,7 +743,7 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
             Some(reference) => {
                 let CloudCreateSandboxRequest::Oci {
                     sandbox,
-                    resources,
+                    mut resources,
                     pull_policy,
                     ..
                 } = CloudCreateSandboxRequest::from(config.spec)
@@ -754,10 +754,14 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
                     ));
                 };
 
+                if let Some(growth_mib) = config.snapshot_root_growth_mib {
+                    resources.disk_size_mib = Some(growth_mib);
+                }
+
                 CloudCreateSandboxRequest::DiskSnapshot {
                     sandbox,
                     disk_snapshot_ref: cloud_reference(reference)?,
-                    resources: resources.into(),
+                    resources,
                     pull_policy,
                 }
             }
@@ -1031,7 +1035,9 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
     }
     if config.snapshot_reference.is_some() {
         match &config.spec.image {
-            RootfsSource::Oci(oci) if oci.reference.is_empty() && oci.root_disk.is_none() => {}
+            RootfsSource::Oci(oci)
+                if oci.reference.is_empty()
+                    && matches!(oci.root_disk, None | Some(RootDisk::Managed { .. })) => {}
             _ => return Err(unsupported("rootfs with from_snapshot")),
         }
     }
@@ -2317,19 +2323,43 @@ mod tests {
     }
 
     #[test]
-    fn cloud_snapshot_restore_rejects_rootfs_overrides_in_manual_configs() {
+    fn cloud_snapshot_restore_allows_managed_disk_grow_and_rejects_other_rootfs_overrides() {
         let mut image_config = base_cloud_config();
         image_config.snapshot_reference = Some(SnapshotReference::id("snapshot-id"));
         assert_unsupported_config_field(image_config, "rootfs with from_snapshot");
 
-        let mut disk_config = base_cloud_config();
-        disk_config.snapshot_reference = Some(SnapshotReference::id("snapshot-id"));
-        let RootfsSource::Oci(oci) = &mut disk_config.spec.image else {
+        let mut grow_config = base_cloud_config();
+        grow_config.snapshot_reference = Some(SnapshotReference::id("snapshot-id"));
+        let RootfsSource::Oci(oci) = &mut grow_config.spec.image else {
             panic!("fixture must use an OCI image");
         };
         oci.reference.clear();
         oci.root_disk = Some(RootDisk::managed(8192));
-        assert_unsupported_config_field(disk_config, "rootfs with from_snapshot");
+        let req = CloudCreateBody::try_from(grow_config).unwrap();
+        assert_eq!(req.spec.snapshot_disk_size_mib(), Some(Some(8192)));
+        let json = serde_json::to_value(req).unwrap();
+        assert_eq!(json["resources"]["disk_size_mib"], 8192);
+
+        let mut root_growth_config =
+            base_snapshot_cloud_config(SnapshotReference::id("snapshot-id"));
+        root_growth_config.snapshot_root_growth_mib = Some(4096);
+        let req = CloudCreateBody::try_from(root_growth_config).unwrap();
+        assert_eq!(req.spec.snapshot_disk_size_mib(), Some(Some(4096)));
+        let json = serde_json::to_value(req).unwrap();
+        assert_eq!(json["resources"]["disk_size_mib"], 4096);
+
+        let mut flat_config = base_cloud_config();
+        flat_config.snapshot_reference = Some(SnapshotReference::id("snapshot-id"));
+        let RootfsSource::Oci(oci) = &mut flat_config.spec.image else {
+            panic!("fixture must use an OCI image");
+        };
+        oci.reference.clear();
+        oci.root_disk = Some(RootDisk::Flat {
+            fstype: None,
+            size_mib: Some(8192),
+            clone: microsandbox_types::FlatClone::default(),
+        });
+        assert_unsupported_config_field(flat_config, "rootfs with from_snapshot");
     }
 
     #[test]

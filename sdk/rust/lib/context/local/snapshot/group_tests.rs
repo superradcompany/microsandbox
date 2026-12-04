@@ -1606,8 +1606,8 @@ async fn explicit_group_open_never_selects_same_named_default_history() {
         assert_eq!(group.head().await.unwrap().unwrap().id(), id(2).as_str());
         assert_eq!(group.checkpoints().await.unwrap().len(), 1);
         assert_eq!(
-            group.inspect().await.unwrap().path,
-            directory.canonicalize().unwrap()
+            group.inspect().await.unwrap().path.as_deref(),
+            Some(directory.canonicalize().unwrap().as_path())
         );
         group.clear_head().await.unwrap();
         assert!(
@@ -1686,8 +1686,8 @@ fn explicit_group_open_anchors_before_poll_in_subprocess() {
             let group = pending.await.unwrap();
             assert_eq!(group.head().await.unwrap().unwrap().id(), id(2).as_str());
             assert_eq!(
-                group.inspect().await.unwrap().path,
-                directory.canonicalize().unwrap()
+                group.inspect().await.unwrap().path.as_deref(),
+                Some(directory.canonicalize().unwrap().as_path())
             );
             assert!(!first.join("history").exists());
             assert!(!second.join("history").exists());

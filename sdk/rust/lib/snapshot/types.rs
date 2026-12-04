@@ -12,28 +12,28 @@ use std::path::PathBuf;
 pub struct SnapshotGroupInfo {
     /// Selected group's name.
     pub name: String,
-    /// Group location in the backend's filesystem, not a client-relative path.
-    pub path: PathBuf,
+    /// Group location in a local backend's filesystem, or `None` for remote backends.
+    pub path: Option<PathBuf>,
     /// Selected checkpoint, including an explicitly headless history.
     pub head: Option<super::SnapshotId>,
     /// Number of installed members observed with this head.
     pub checkpoint_count: u64,
-    /// Local capture association; absent for unbound/imported histories.
+    /// Capture association; absent for unbound/imported histories.
     pub source: Option<SnapshotSourceBinding>,
 }
 
-/// A saved local association and the status of that exact sandbox instance.
+/// A saved capture association and the status of that exact sandbox instance.
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotSourceBinding {
-    /// Catalog instance that owns the recorded sandbox row.
-    pub database_uuid: String,
-    /// Stable row identity within that catalog, never resolved by its display name.
-    pub sandbox_id: i32,
+    /// Local catalog instance UUID that owns the recorded sandbox row, or `None` on remote backends.
+    pub database_uuid: Option<String>,
+    /// Stable sandbox identity within the owning backend, or `None` when a remote source sandbox was deleted.
+    pub sandbox_id: Option<String>,
     /// Sandbox name when this association was recorded.
     pub recorded_name: String,
     /// Current name of the same sandbox instance, when available.
     pub current_name: Option<String>,
-    /// Whether the recorded source still belongs to this catalog and exists.
+    /// Whether the recorded source still belongs to this backend and exists.
     pub status: SnapshotSourceStatus,
 }
 

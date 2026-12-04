@@ -85,8 +85,8 @@ const (
 
 // SnapshotSourceBinding identifies the original instance independently of its name.
 type SnapshotSourceBinding struct {
-	DatabaseUUID string               `json:"database_uuid"`
-	SandboxID    int32                `json:"sandbox_id"`
+	DatabaseUUID *string              `json:"database_uuid"`
+	SandboxID    *string              `json:"sandbox_id"`
 	RecordedName string               `json:"recorded_name"`
 	CurrentName  *string              `json:"current_name"`
 	Status       SnapshotSourceStatus `json:"status"`
@@ -95,7 +95,7 @@ type SnapshotSourceBinding struct {
 // SnapshotGroupInfo is one protected metadata observation. Source is nil when unbound.
 type SnapshotGroupInfo struct {
 	Name            string                 `json:"name"`
-	Path            string                 `json:"path"`
+	Path            *string                `json:"path"`
 	Head            *string                `json:"head"`
 	CheckpointCount uint64                 `json:"checkpoint_count"`
 	Source          *SnapshotSourceBinding `json:"source"`
