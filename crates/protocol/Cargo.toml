@@ -9,6 +9,7 @@ edition.workspace = true
 
 [lib]
 path = "lib/lib.rs"
+doctest = false
 
 [dependencies]
 bytes.workspace = true

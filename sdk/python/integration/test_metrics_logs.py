@@ -101,3 +101,20 @@ async def test_logs_snapshot_filters_and_stream_resume(sandbox_factory):
     handle = await Sandbox.get(name)
     stopped_entries = await handle.logs(tail=20, sources=[LogReadSource.STDOUT])
     assert "recent-log-line" in "".join(entry.text() for entry in stopped_entries)
+
+
+@pytest.mark.asyncio
+async def test_metrics_stream_ends_when_sandbox_stops(sandbox_factory):
+    sandbox = await sandbox_factory("py-sdk-metrics-stop")
+    await sandbox.shell("true")
+    await wait_for_metrics(sandbox)
+
+    stream = await sandbox.metrics_stream(0.1)
+    first = await stream.__anext__()
+    assert first.memory_limit_bytes > 0
+
+    await sandbox.stop()
+
+    # Iteration ends cleanly after the stop; no error is raised.
+    trailing = [metrics async for metrics in stream]
+    assert trailing == []

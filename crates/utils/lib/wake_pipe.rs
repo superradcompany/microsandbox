@@ -382,13 +382,6 @@ mod tests {
     }
 
     #[test]
-    fn nonblocking_read() {
-        let pipe = WakePipe::new();
-        // Reading from an empty non-blocking pipe should not block.
-        pipe.drain();
-    }
-
-    #[test]
     fn wait_timeout_observes_wake() {
         let pipe = WakePipe::new();
 

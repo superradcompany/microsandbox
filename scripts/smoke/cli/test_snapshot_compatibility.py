@@ -57,6 +57,23 @@ class SnapshotCompatibilityTests(unittest.TestCase):
                     HARNESS.execute(args)
             self.assertEqual(run.call_count, 1)
 
+    def test_pre_extracted_archive_skips_extraction_and_keeps_caller_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            extracted = Path(directory) / "pre-extracted"
+            extracted.mkdir()
+            args = SimpleNamespace(output=Path(directory) / "results", legacy_binary=Path("/legacy"),
+                                   test_binary=None, archive=None, extracted_archive=extracted,
+                                   workspace=Path("/repo"))
+            with unittest.mock.patch.object(HARNESS.subprocess, "check_output", return_value="msb 0.7.8"), \
+                    unittest.mock.patch.object(HARNESS, "run_test", return_value=0) as run:
+                HARNESS.execute(args)
+            self.assertEqual(run.call_count, len(HARNESS.TESTS))
+            for call in run.call_args_list:
+                command = call.args[0]
+                self.assertNotIn("--archive-file", command)
+                self.assertEqual(command[command.index("--target-dir-remap") + 1], str(extracted / "target"))
+            self.assertTrue(extracted.exists())
+
     def test_checksum_refusal_never_marks_unverified_bytes_executable(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "msb"

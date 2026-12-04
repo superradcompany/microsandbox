@@ -1109,7 +1109,7 @@ pub(super) fn validate_alias(name: &str) -> MicrosandboxResult<()> {
     Ok(())
 }
 
-pub(super) fn validate_group_name(name: &str) -> MicrosandboxResult<()> {
+pub(crate) fn validate_group_name(name: &str) -> MicrosandboxResult<()> {
     validate_name(name, "group")?;
     if matches!(name, "sha256" | "sha512") || SnapshotId::new(name).is_ok() {
         return Err(MicrosandboxError::InvalidConfig(format!(

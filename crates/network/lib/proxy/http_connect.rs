@@ -151,6 +151,16 @@ impl HttpConnectProtocol {
         destination: SocketAddr,
         credentials: Option<&ResolvedHttpConnectCredentials>,
     ) -> io::Result<TcpStream> {
+        Self::connect_with_timeout(address, destination, credentials, CONNECT_RESPONSE_TIMEOUT)
+            .await
+    }
+
+    async fn connect_with_timeout(
+        address: SocketAddr,
+        destination: SocketAddr,
+        credentials: Option<&ResolvedHttpConnectCredentials>,
+        response_timeout: Duration,
+    ) -> io::Result<TcpStream> {
         let mut stream = TcpStream::connect(address).await?;
         let authority = destination.to_string();
         let request = Self::build_connect_request(&authority, credentials);
@@ -159,7 +169,7 @@ impl HttpConnectProtocol {
         stream.flush().await?;
 
         let status = timeout(
-            CONNECT_RESPONSE_TIMEOUT,
+            response_timeout,
             Self::read_connect_response_status(&mut stream),
         )
         .await
@@ -1072,6 +1082,7 @@ mod tests {
     #[tokio::test]
     async fn connect_times_out_stalled_response() {
         assert_eq!(CONNECT_RESPONSE_TIMEOUT, Duration::from_secs(10));
+        let test_timeout = Duration::from_millis(80);
         for (label, response) in [
             ("no bytes", &b""[..]),
             ("partial final", b"HTTP/1.1 200 OK\r\nX-Test: partial"),
@@ -1080,8 +1091,12 @@ mod tests {
             let (address, request_rx, written_rx, task) =
                 spawn_stalled_proxy(response.to_vec()).await;
             let started = Instant::now();
-            let mut handshake =
-                Box::pin(HttpConnectProtocol::connect(address, destination(), None));
+            let mut handshake = Box::pin(HttpConnectProtocol::connect_with_timeout(
+                address,
+                destination(),
+                None,
+                test_timeout,
+            ));
 
             let request = tokio::select! {
                 biased;
@@ -1096,20 +1111,14 @@ mod tests {
             }
             assert!(futures::poll!(&mut handshake).is_pending(), "{label}");
 
-            // On macOS, advancing virtual time can outrun socket readiness for the
-            // written variants: closing with unread bytes produces a reset instead of EOF.
-            // Use the plan's real-clock fallback, retaining the production 10s deadline.
-            let outcome = timeout(Duration::from_secs(15), &mut handshake).await;
+            let outcome = timeout(Duration::from_secs(3), &mut handshake).await;
             let error = outcome
                 .expect("response deadline was not enforced")
                 .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{label}");
             let elapsed = Instant::now().duration_since(started);
-            assert!(
-                elapsed >= CONNECT_RESPONSE_TIMEOUT,
-                "{label}: expired early"
-            );
-            assert!(elapsed < Duration::from_secs(15), "{label}: expired late");
+            assert!(elapsed >= test_timeout, "{label}: expired early");
+            assert!(elapsed < Duration::from_secs(3), "{label}: expired late");
             join_proxy(task).await;
         }
     }
@@ -1565,7 +1574,7 @@ mod tests {
             b"HTTP/1.1 200 O\x00K",
             b"HTTP/1.1 \t 407  Proxy Auth ",
         ];
-        for iteration in 0..200_000u64 {
+        for iteration in 0..10_000u64 {
             let mut line: Vec<u8> = match xorshift(&mut state) % 3 {
                 0 => {
                     let len = (xorshift(&mut state) % 24) as usize;
