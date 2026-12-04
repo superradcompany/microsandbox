@@ -311,6 +311,7 @@ mod unix {
                                             runtime_boot_id: "labels-boot".into(),
                                             config_delta: mode >= 5,
                                             caller_overrides_delta: false,
+                                            exec_defaults: mode == 9,
                                         },
                                     )
                                     .unwrap(),
@@ -323,13 +324,22 @@ mod unix {
                                             matches!(decoded, LabelsRequest::UpdateDelta { .. }),
                                             mode >= 5
                                         );
+                                        if mode == 9 {
+                                            assert!(matches!(
+                                                decoded,
+                                                LabelsRequest::UpdateDelta {
+                                                    exec_defaults: Some(_),
+                                                    ..
+                                                }
+                                            ));
+                                        }
                                         label_updates.fetch_add(1, Ordering::SeqCst);
                                         // Losing the reply after dispatch must not replay through
                                         // the catalog path or open a fresh mutation connection.
                                         if mode == 4 || mode == 8 {
                                             break;
                                         }
-                                        if mode == 1 || mode == 5 {
+                                        if mode == 1 || mode == 5 || mode == 9 {
                                             Envelope::new(
                                                 2,
                                                 LABELS_RESPONSE,
@@ -496,6 +506,74 @@ mod unix {
             assert_eq!(fixture.label_updates.load(Ordering::SeqCst), 1);
             assert_eq!(fixture.probes.load(Ordering::SeqCst), 1);
         }
+    }
+
+    const LABEL_MODE_DELTA_ONLY: usize = 5;
+    const LABEL_MODE_DELTA_WITH_EXEC_DEFAULTS: usize = 9;
+
+    #[tokio::test]
+    async fn live_env_and_mixed_updates_route_through_runtime_when_exec_defaults_supported() {
+        let fixture = fixture(false, false).await;
+        fixture
+            .label_mode
+            .store(LABEL_MODE_DELTA_WITH_EXEC_DEFAULTS, Ordering::SeqCst);
+        let before = sandbox::Entity::find_by_id(fixture.sandbox_id)
+            .one(fixture.backend.db().await.unwrap().read())
+            .await
+            .unwrap()
+            .unwrap();
+        crate::sandbox::SandboxModificationBuilder::new(fixture.backend.clone(), "control-fixture")
+            .env("MODE", "live")
+            .apply()
+            .await
+            .unwrap();
+        crate::sandbox::SandboxModificationBuilder::new(fixture.backend.clone(), "control-fixture")
+            .label("team", "core")
+            .env("MIXED", "ok")
+            .apply()
+            .await
+            .unwrap();
+        assert_eq!(fixture.label_updates.load(Ordering::SeqCst), 2);
+        let after = sandbox::Entity::find_by_id(fixture.sandbox_id)
+            .one(fixture.backend.db().await.unwrap().read())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.active_config, after.active_config);
+
+        let legacy = fixture_without_exec_defaults().await;
+        crate::sandbox::SandboxModificationBuilder::new(legacy.backend.clone(), "control-fixture")
+            .label("team", "core")
+            .env("MIXED", "ok")
+            .apply()
+            .await
+            .unwrap();
+        assert_eq!(legacy.label_updates.load(Ordering::SeqCst), 0);
+        let after = sandbox::Entity::find_by_id(legacy.sandbox_id)
+            .one(legacy.backend.db().await.unwrap().read())
+            .await
+            .unwrap()
+            .unwrap();
+        let active: crate::SandboxConfig =
+            serde_json::from_str(after.active_config.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            active.spec.labels.get("team").map(String::as_str),
+            Some("core")
+        );
+        assert!(
+            active
+                .spec
+                .env
+                .contains(&microsandbox_types::EnvVar::new("MIXED", "ok"))
+        );
+    }
+
+    async fn fixture_without_exec_defaults() -> Fixture {
+        let fixture = fixture(false, false).await;
+        fixture
+            .label_mode
+            .store(LABEL_MODE_DELTA_ONLY, Ordering::SeqCst);
+        fixture
     }
 
     #[tokio::test]

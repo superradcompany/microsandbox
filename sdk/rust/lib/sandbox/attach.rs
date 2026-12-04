@@ -548,10 +548,11 @@ pub(crate) mod agent {
         opts_builder: AttachOptionsBuilder,
     ) -> MicrosandboxResult<i32> {
         let client = Arc::new(super::super::fs::agent::connect_agent(backend, name).await?);
-        attach_on_client(client, config, cmd, opts_builder).await
+        attach_on_client(backend, client, config, cmd, opts_builder).await
     }
 
     pub(crate) async fn attach_on_client(
+        backend: &dyn crate::context::Context,
         client: Arc<crate::agent::AgentClient>,
         config: &SandboxConfig,
         cmd: String,
@@ -567,6 +568,7 @@ pub(crate) mod agent {
         let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
 
         let req = build_exec_request(
+            backend,
             config,
             cmd,
             opts.args,
@@ -746,10 +748,11 @@ pub(crate) mod agent {
         opts_builder: AttachOptionsBuilder,
     ) -> MicrosandboxResult<i32> {
         let client = Arc::new(super::super::fs::agent::connect_agent(backend, name).await?);
-        attach_on_client(client, config, cmd, opts_builder).await
+        attach_on_client(backend, client, config, cmd, opts_builder).await
     }
 
     pub(crate) async fn attach_on_client(
+        backend: &dyn Context,
         client: Arc<crate::agent::AgentClient>,
         config: &SandboxConfig,
         cmd: String,
@@ -765,6 +768,7 @@ pub(crate) mod agent {
         let (cols, rows) = current_terminal_size().unwrap_or((80, 24));
 
         let req = build_exec_request(
+            backend,
             config,
             cmd,
             opts.args,

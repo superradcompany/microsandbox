@@ -71,7 +71,7 @@ async def test_cow_resident_capture_and_child_isolation():
 async def test_cancel_batch_releases_staging_and_preserves_completed_children():
     name = f"batch-cancel-{os.getpid()}"
     source = await Sandbox.create(
-        name, image=Image.oci("mirror.gcr.io/library/alpine:3.20", root_disk=512), memory=256
+        name, image=Image.oci("ghcr.io/superradcompany/ci/alpine:3.20", root_disk=512), memory=256
     )
     names = [f"{name}-{i}" for i in range(40)]
     task = asyncio.ensure_future(source.fork_many(names))
@@ -123,7 +123,7 @@ async def test_cancel_batch_releases_staging_and_preserves_completed_children():
 async def test_batch_capture_and_handle_api():
     name = f"batch-python-{os.getpid()}"
     source = await Sandbox.create(
-        name, image=Image.oci("mirror.gcr.io/library/alpine:3.20", root_disk=512), memory=256
+        name, image=Image.oci("ghcr.io/superradcompany/ci/alpine:3.20", root_disk=512), memory=256
     )
     children = []
     try:

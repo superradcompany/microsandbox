@@ -103,6 +103,23 @@ fn lifecycle_signal_child() {
         // Model a process whose descriptors an unprivileged SDK cannot inspect.
         assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) }, 0);
     }
+    #[cfg(target_os = "linux")]
+    let _owner = std::env::var_os("MSB_TEST_OWNER_LIFECYCLE").map(|path| {
+        use std::os::fd::AsRawFd;
+        // Keep a real descriptor at the runtime's reserved slot: a missing
+        // descriptor can report ENOENT before procfs checks link access.
+        let lifecycle = std::fs::File::open(&path).unwrap();
+        let fd = microsandbox_runtime::vm::LIFECYCLE_LOCK_FD;
+        assert_eq!(unsafe { libc::dup2(lifecycle.as_raw_fd(), fd) }, fd);
+        let id = std::env::var("MSB_TEST_OWNER_RUN")
+            .unwrap()
+            .parse()
+            .unwrap();
+        (
+            lifecycle,
+            microsandbox_runtime::ipc::lock_run_owner(std::path::Path::new(&path), id).unwrap(),
+        )
+    });
     // A stray SIGUSR1 must terminate this child.
     unsafe {
         libc::signal(libc::SIGUSR1, libc::SIG_DFL);
@@ -580,4 +597,90 @@ async fn denied_inspection_kill_reconciles_only_released_generation() {
 async fn denied_inspection_drain_reconciles_only_released_generation() {
     denied_inspection_case(libc::SIGUSR1, false).await;
     denied_inspection_case(libc::SIGUSR1, true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn denied_procfs_requires_the_selected_run_and_process_before_signaling() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+
+    let home = test_home();
+    let (backend, id) =
+        backend_with_stale_running_pid(home.path(), "private-owner", std::process::id() as i32)
+            .await;
+    let lifecycle = microsandbox_runtime::ipc::lifecycle_lock_path(
+        &backend.config().run_dir(),
+        "private-owner",
+    );
+    let mut run = LocalContext::load_active_run(backend.db().await.unwrap().read(), id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let spawn = |run_id: i32| {
+        let mut child = scopeguard::guard(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "context::local::sandbox::signal_tests::lifecycle_signal_child",
+                    "--nocapture",
+                    "--format",
+                    "terse",
+                ])
+                .env("MSB_LIFECYCLE_SIGNAL_CHILD", "1")
+                .env("MSB_TEST_PRIVATE_CHILD", "1")
+                .env("MSB_TEST_OWNER_LIFECYCLE", &lifecycle)
+                .env("MSB_TEST_OWNER_RUN", run_id.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+            |mut c| cleanup_child(&mut c),
+        );
+        expect_line(&child_lines(child.stdout.take().unwrap()), "ready");
+        child
+    };
+
+    let mut owner = spawn(run.id);
+    let mut other = spawn(run.id + 1);
+    run.pid = Some(owner.id() as i32);
+    let other_pid = other.id() as i32;
+    std::thread::spawn(move || {
+        let descriptor = format!("/proc/{}/fd/99", run.pid.unwrap());
+        if !matches!(std::fs::metadata(&descriptor), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+            // A privileged runner can bypass dumpability. Drop capabilities on
+            // this disposable verifier thread only (v3 Linux capability ABI).
+            let header = [0x2008_0522_u32, 0];
+            let empty_sets = [0_u32; 6];
+            assert_eq!(
+                unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), empty_sets.as_ptr()) },
+                0
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(descriptor).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let capture =
+            |record: &run_entity::Model| super::signals::capture_run_exit(Some(record), &lifecycle);
+        let mut wrong = run.clone();
+        wrong.id += 1;
+        assert!(
+            matches!(capture(&wrong), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+        wrong.id = run.id;
+        wrong.pid = Some(other_pid);
+        assert!(
+            matches!(capture(&wrong), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+        let pinned = capture(&run)
+            .unwrap()
+            .expect("kernel verified selected run owner");
+        assert!(pinned.send_signal(libc::SIGKILL).unwrap());
+    })
+    .join()
+    .unwrap();
+    assert_eq!(wait_child(&mut owner).signal(), Some(libc::SIGKILL));
+    assert!(other.try_wait().unwrap().is_none());
 }

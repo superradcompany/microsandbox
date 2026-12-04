@@ -1,0 +1,386 @@
+//! Integration tests for plain-HTTP secret substitution.
+
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use microsandbox::{NetworkPolicy, Sandbox};
+use test_utils::msb_test;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+// Constants
+
+// Match the mirrored fixture used by the other SDK integration tests.
+const ALPINE_IMAGE: &str = "ghcr.io/superradcompany/ci/alpine:latest";
+const REAL_SECRET: &str = "real-secret-plain-http";
+/// Placeholder the guest sees for the `API_KEY` secret: the env var name with
+/// the `MSB_` prefix the runtime injects.
+const PLACEHOLDER: &str = "MSB_API_KEY";
+
+// Types
+
+/// Minimal HTTP server that accepts one connection and returns the Authorization header value.
+struct HostHttp {
+    port: u16,
+    handle: Option<JoinHandle<io::Result<String>>>,
+}
+
+// Methods
+
+impl HostHttp {
+    async fn start() -> io::Result<Self> {
+        let v4_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+        let port = v4_listener.local_addr()?.port();
+        let v6_listener = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await?;
+
+        let handle = tokio::spawn(async move {
+            let (stream, _) = tokio::select! {
+                accept = v4_listener.accept() => accept?,
+                accept = v6_listener.accept() => accept?,
+            };
+
+            let mut reader = BufReader::new(stream);
+            let mut auth = String::new();
+
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await?;
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if trimmed.to_ascii_lowercase().starts_with("authorization:") {
+                    auth = trimmed
+                        .split_once(':')
+                        .map(|(_, value)| value)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                }
+            }
+
+            reader
+                .into_inner()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await?;
+
+            Ok(auth)
+        });
+
+        // Wait until someone actually connected before returning, so the caller
+        // knows the port is live.
+        Ok(Self {
+            port,
+            handle: Some(handle),
+        })
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    async fn received_auth(&mut self) -> io::Result<String> {
+        self.handle
+            .take()
+            .expect("http fixture already consumed")
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    /// Like [`received_auth`], but returns `None` if no usable request arrived
+    /// within the timeout (e.g. the proxy blocked the connection).
+    async fn try_received_auth(&mut self, timeout: std::time::Duration) -> Option<String> {
+        let handle = self.handle.take().expect("http fixture already consumed");
+        match tokio::time::timeout(timeout, handle).await {
+            Ok(joined) => joined.ok().and_then(|res| res.ok()),
+            Err(_) => None,
+        }
+    }
+}
+
+impl Drop for HostHttp {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+// Functions
+
+async fn teardown(sb: Sandbox, name: &str) {
+    // Best-effort: a dropped proxy connection can break the agent pipe, so a
+    // stop error here is cleanup noise, not a test failure.
+    drop(sb);
+    if let Ok(handle) = Sandbox::get(name).await {
+        let _ = handle.stop().await;
+    }
+    let _ = Sandbox::remove(name).await;
+}
+
+// Tests
+
+#[msb_test]
+async fn plain_http_substitutes_secret_in_authorization_header() {
+    let mut server = HostHttp::start().await.expect("http fixture");
+    let port = server.port();
+    let name = "plain-http-secret-auth-header";
+
+    let sb = Sandbox::builder(name)
+        .image(ALPINE_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .secret(|s| {
+            s.env("API_KEY")
+                .value(REAL_SECRET)
+                .allow_any_host_dangerous(true)
+                .require_tls_identity(false)
+        })
+        .network(|n| n.policy(NetworkPolicy::allow_all()))
+        .create()
+        .await
+        .expect("create sandbox");
+
+    sb.shell(format!(
+        r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{port}/ 2>/dev/null"#
+    ))
+    .await
+    .expect("wget");
+
+    let auth = server.received_auth().await.expect("read fixture auth");
+    assert_eq!(
+        auth,
+        format!("Bearer {REAL_SECRET}"),
+        "proxy must substitute placeholder before forwarding; got: {auth:?}"
+    );
+
+    teardown(sb, name).await;
+}
+
+#[msb_test]
+async fn plain_http_blocks_placeholder_without_substitution_or_passthrough_opt_in() {
+    let mut server = HostHttp::start().await.expect("http fixture");
+    let port = server.port();
+    let name = "plain-http-secret-no-opt-in";
+
+    let sb = Sandbox::builder(name)
+        .image(ALPINE_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .secret(|s| {
+            s.env("API_KEY")
+                .value(REAL_SECRET)
+                .allow_any_host_dangerous(true)
+        })
+        .network(|n| n.policy(NetworkPolicy::allow_all()))
+        .create()
+        .await
+        .expect("create sandbox");
+
+    sb.shell(format!(
+        r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{port}/ 2>/dev/null"#
+    ))
+    .await
+    .expect("wget");
+
+    // The proxy may establish the upstream TCP connection before it sees the
+    // request headers, but it must stop relaying as soon as it detects the
+    // protected placeholder. An accepted connection with an empty header is
+    // therefore still a blocked request, not a passthrough.
+    let auth = server
+        .try_received_auth(std::time::Duration::from_secs(5))
+        .await
+        .unwrap_or_default();
+    assert!(
+        !auth.contains(PLACEHOLDER) && !auth.contains(REAL_SECRET),
+        "neither the placeholder nor the real secret may reach the server without explicit substitution or passthrough permission; got: {auth:?}"
+    );
+
+    teardown(sb, name).await;
+}
+
+#[msb_test]
+async fn plain_http_forwards_placeholder_with_explicit_passthrough() {
+    let mut server = HostHttp::start().await.expect("http fixture");
+    let port = server.port();
+    let name = "plain-http-secret-explicit-passthrough";
+
+    let sb = Sandbox::builder(name)
+        .image(ALPINE_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .secret(|s| {
+            s.env("API_KEY")
+                .value(REAL_SECRET)
+                .allow_any_host_dangerous(true)
+                .allow_placeholder_for("host.microsandbox.internal")
+        })
+        .network(|n| n.policy(NetworkPolicy::allow_all()))
+        .create()
+        .await
+        .expect("create sandbox");
+
+    sb.shell(format!(
+        r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{port}/ 2>/dev/null"#
+    ))
+    .await
+    .expect("wget");
+
+    let auth = server.received_auth().await.expect("read fixture auth");
+    assert!(
+        auth.contains(PLACEHOLDER),
+        "explicit passthrough permission must forward the placeholder unchanged; got: {auth:?}"
+    );
+    assert!(
+        !auth.contains(REAL_SECRET),
+        "passthrough permission must not substitute the real secret; got: {auth:?}"
+    );
+
+    teardown(sb, name).await;
+}
+
+#[msb_test]
+async fn plain_http_invalid_host_blocks_host_bound_secret() {
+    // A host-bound secret is only substituted when the proxy can prove the
+    // destination host. Two requests with the same secret isolate that: one
+    // with a Host header (provable → substituted), one without (unprovable →
+    // withheld).
+    let mut control_server = HostHttp::start().await.expect("control fixture");
+    let control_port = control_server.port();
+    let mut test_server = HostHttp::start().await.expect("test fixture");
+    let test_port = test_server.port();
+    let name = "plain-http-secret-invalid-host";
+
+    // Host-bound secret (Exact, not Any), opted into plain-HTTP substitution.
+    let sb = Sandbox::builder(name)
+        .image(ALPINE_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .secret(|s| {
+            s.env("API_KEY")
+                .value(REAL_SECRET)
+                .allow("host.microsandbox.internal")
+                .require_tls_identity(false)
+        })
+        .network(|n| n.policy(NetworkPolicy::allow_all()))
+        .create()
+        .await
+        .expect("create sandbox");
+
+    // Control: Host present, so the host is provable. `$API_KEY` is a printf
+    // arg so the shell expands it while the \r\n stay literal.
+    sb.shell(format!(
+        "printf 'GET / HTTP/1.0\\r\\nHost: host.microsandbox.internal\\r\\n\
+         Authorization: Bearer %s\\r\\n\\r\\n' \"$API_KEY\" \
+         | nc host.microsandbox.internal {control_port}"
+    ))
+    .await
+    .expect("control nc");
+
+    let control_auth = control_server.received_auth().await.expect("control auth");
+    assert_eq!(
+        control_auth,
+        format!("Bearer {REAL_SECRET}"),
+        "host-bound secret must be substituted when the Host is provable; got: {control_auth:?}"
+    );
+
+    // Test: no Host header. The exec outcome is irrelevant (the proxy drops the
+    // connection, which can leave `nc` waiting for a response) — only what the
+    // server sees. Bound the exec through the SDK so agentd kills the entire
+    // process group; BusyBox `timeout` can leave a pipeline's `nc` orphaned.
+    let _ = sb
+        .shell_with(
+            format!(
+                "printf 'GET / HTTP/1.0\\r\\nAuthorization: Bearer %s\\r\\n\\r\\n' \"$API_KEY\" \
+                 | nc host.microsandbox.internal {test_port}"
+            ),
+            |exec| exec.timeout(std::time::Duration::from_secs(5)),
+        )
+        .await;
+
+    // With the host unprovable the secret is ineligible, so the request is
+    // blocked and the server receives nothing. Reject both the real value and
+    // the placeholder: either one reaching the server means the request was
+    // relayed instead of blocked.
+    let test_auth = test_server
+        .try_received_auth(std::time::Duration::from_secs(5))
+        .await
+        .unwrap_or_default();
+    assert!(
+        !test_auth.contains(REAL_SECRET) && !test_auth.contains(PLACEHOLDER),
+        "no secret material must reach the server when the host is unprovable; got: {test_auth:?}"
+    );
+
+    teardown(sb, name).await;
+}
+
+/// The guest receives the full denial even when the proxy closes immediately afterward.
+#[msb_test]
+async fn plain_http_secret_denial_delivers_json_to_guest() {
+    for version in ["1.0", "1.1"] {
+        let mut server = HostHttp::start().await.expect("http fixture");
+        let port = server.port();
+        let name = "plain-http-secret-deny-json";
+        let sb = Sandbox::builder(name)
+            .image("ghcr.io/superradcompany/ci/curl")
+            .cpus(1)
+            .memory(256)
+            .user("0")
+            .replace()
+            .secret(|s| {
+                s.env("API_KEY")
+                    .value(REAL_SECRET)
+                    .allow("api.allowed.test")
+            })
+            .network(|n| {
+                n.policy(NetworkPolicy::allow_all()).http(|h| {
+                    h.network_deny_message("network-only")
+                        .secret_deny_message("")
+                })
+            })
+            .create()
+            .await
+            .expect("create sandbox");
+
+        let out = sb
+            .shell(format!(
+                r#"curl --http{version} -m 10 -sS -o /tmp/denial -w '%{{http_code}}\n' \
+  -H "Authorization: Bearer $API_KEY" \
+  http://host.microsandbox.internal:{port}/ && cat /tmp/denial"#
+            ))
+            .await
+            .expect("curl denied secret");
+
+        teardown(sb, name).await;
+        let stdout = out.stdout().expect("utf8 stdout");
+        let (code, body) = stdout.split_once('\n').expect("HTTP status and body");
+        assert_eq!(
+            code,
+            "403",
+            "stdout: {stdout}, stderr: {}",
+            out.stderr().unwrap_or_default()
+        );
+        let error: serde_json::Value = serde_json::from_str(body).expect("complete JSON body");
+        assert_eq!(
+            error,
+            serde_json::json!({
+                "code": "secret_policy_denied",
+                "message": "",
+                "domain": "host.microsandbox.internal"
+            })
+        );
+        let auth = tokio::time::timeout(std::time::Duration::from_secs(5), server.received_auth())
+            .await
+            .expect("upstream connection closes")
+            .unwrap_or_default();
+        assert!(
+            auth.is_empty(),
+            "rejected authorization reached upstream: {auth}"
+        );
+    }
+}

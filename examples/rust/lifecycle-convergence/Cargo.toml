@@ -7,6 +7,7 @@ publish = false
 [[bin]]
 name = "lifecycle-convergence"
 path = "bin/main.rs"
+test = false
 
 [dependencies]
 microsandbox = { path = "../../../sdk/rust" }
