@@ -2460,6 +2460,34 @@ impl SandboxBuilder {
             return Err(err);
         }
 
+        Self::validate_contents(sandbox)?;
+
+        // Reject any two DiskImage mounts pointing at the same host file.
+        // Each virtio-blk device caches independently on the host, so any
+        // mix of writable+writable, writable+read-only, or even two
+        // read-only mounts of the same image will diverge from the
+        // kernel's view (RW invalidates the RO cache; RO+RO doubles the
+        // page-cache footprint with no benefit). Compare against the
+        // canonical path so symlinks and `./` prefixes don't bypass the
+        // check.
+        let mut seen: Vec<PathBuf> = Vec::new();
+        for mount in &sandbox.spec.mounts {
+            if let VolumeMount::DiskImage { host, .. } = mount {
+                let canonical = std::fs::canonicalize(host).map_err(|e| {
+                    crate::MicrosandboxError::InvalidConfig(format!(
+                        "disk image host path does not exist: {} ({e})",
+                        host.display()
+                    ))
+                })?;
+                super::validation::reject_duplicate_disk_path(&mut seen, &canonical)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Validate configuration values without inspecting host resources.
+    pub(super) fn validate_contents(sandbox: &mut SandboxConfig) -> MicrosandboxResult<()> {
         if sandbox.resumed_from_full_snapshot {
             let mut boot = sandbox.restore_boot_overrides;
             boot.new_command |= !matches!(sandbox.launch_intent, super::config::LaunchIntent::None);
@@ -2612,33 +2640,6 @@ impl SandboxBuilder {
             .map_err(|err| {
                 crate::MicrosandboxError::InvalidConfig(format!("invalid network secrets: {err}"))
             })?;
-
-        // Reject any two DiskImage mounts pointing at the same host file.
-        // Each virtio-blk device caches independently on the host, so any
-        // mix of writable+writable, writable+read-only, or even two
-        // read-only mounts of the same image will diverge from the
-        // kernel's view (RW invalidates the RO cache; RO+RO doubles the
-        // page-cache footprint with no benefit). Compare against the
-        // canonical path so symlinks and `./` prefixes don't bypass the
-        // check.
-        let mut seen: Vec<PathBuf> = Vec::new();
-        for mount in &sandbox.spec.mounts {
-            if let VolumeMount::DiskImage { host, .. } = mount {
-                let canonical = std::fs::canonicalize(host).map_err(|e| {
-                    crate::MicrosandboxError::InvalidConfig(format!(
-                        "disk image host path does not exist: {} ({e})",
-                        host.display()
-                    ))
-                })?;
-                if seen.contains(&canonical) {
-                    return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                        "disk-image volumes cannot share the same host path: {}",
-                        canonical.display()
-                    )));
-                }
-                seen.push(canonical);
-            }
-        }
 
         Ok(())
     }

@@ -89,6 +89,7 @@ pub(crate) mod terminal;
 mod types;
 #[cfg(feature = "local")]
 pub(crate) mod upper;
+pub(crate) mod validation;
 mod workdir;
 
 use std::{collections::BTreeMap, process::ExitStatus, sync::Arc};
