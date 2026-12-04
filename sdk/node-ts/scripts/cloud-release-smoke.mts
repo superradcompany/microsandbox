@@ -10,7 +10,7 @@ export const MARKER = "microsandbox-release-smoke-ok";
 
 export async function exercise(sdk: SmokeSdk, name: string): Promise<void> {
   const sandbox = await sdk.Sandbox.builder(name)
-    .image("mirror.gcr.io/library/alpine:3.20")
+    .image("ghcr.io/superradcompany/ci/alpine:3.20")
     .cpus(1)
     .memory(512)
     .ephemeral(true)

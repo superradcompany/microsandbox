@@ -20,7 +20,7 @@ func TestBranchMany(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	name := fmt.Sprintf("batch-go-%d", os.Getpid())
-	source, err := CreateSandbox(ctx, name, WithImage("mirror.gcr.io/library/alpine:3.20"), WithRootDisk(RootDisk.Managed(512)), WithMemory(256))
+	source, err := CreateSandbox(ctx, name, WithImage("ghcr.io/superradcompany/ci/alpine:3.20"), WithRootDisk(RootDisk.Managed(512)), WithMemory(256))
 	if err != nil {
 		t.Fatal(err)
 	}

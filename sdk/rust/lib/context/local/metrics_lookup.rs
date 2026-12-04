@@ -3,8 +3,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use microsandbox_control_client::ControlClientError;
+#[cfg(any(unix, windows))]
+use microsandbox_control_client::ErrorKind;
 use microsandbox_db::entity::{run, sandbox};
 use microsandbox_metrics::{IdentifiedMetric, LiveMetric, LiveMetricState, MetricsRegistry};
+#[cfg(unix)]
+use microsandbox_runtime::ipc::SandboxSocketPaths;
+#[cfg(any(unix, windows))]
+use microsandbox_runtime::ipc::{try_acquire_lifecycle_guard, try_acquire_transition_guard};
+use microsandbox_utils::process::pid_is_alive;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use super::LocalContext;
@@ -57,6 +65,76 @@ impl MetricsLookup {
 }
 
 impl LocalContext {
+    /// Check the runtime recorded for a run when its live metrics slot is missing.
+    pub(crate) async fn metrics_runtime_has_exited(
+        &self,
+        name: &str,
+        run: &run::Model,
+    ) -> MicrosandboxResult<bool> {
+        #[cfg(not(any(unix, windows)))]
+        let _ = name;
+
+        let Some(pid) = run.pid.filter(|pid| pid_is_alive(*pid)) else {
+            return Ok(true);
+        };
+
+        match ProcessIdentity::capture(pid) {
+            Ok(process) => {
+                let started_later = run
+                    .started_at
+                    .and_then(|started| process.compare_start_to(started))
+                    .is_some_and(|order| order.is_gt());
+                #[cfg(target_os = "linux")]
+                if started_later {
+                    // Linux projects a monotonic birth time onto wall time. Clock
+                    // adjustments and scheduling delays can skew the comparison.
+                    return self.metrics_runtime_released(name, run).await;
+                }
+                Ok(started_later)
+            }
+            Err(ControlClientError::RuntimeChanged) => Ok(true),
+            #[cfg(any(unix, windows))]
+            Err(ControlClientError::Client(error))
+                if error.kind == ErrorKind::Io(std::io::ErrorKind::PermissionDenied) =>
+            {
+                self.metrics_runtime_released(name, run).await
+            }
+            // A failed identity query alone cannot establish that the run exited.
+            Err(_) => Ok(!pid_is_alive(pid)),
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn metrics_runtime_released(
+        &self,
+        name: &str,
+        run: &run::Model,
+    ) -> MicrosandboxResult<bool> {
+        let run_dir = self.config().run_dir();
+        let Some(_transition) = try_acquire_transition_guard(&run_dir, name)? else {
+            return Ok(false);
+        };
+        let Some(_ownership) = try_acquire_lifecycle_guard(&run_dir, name)? else {
+            return Ok(false);
+        };
+
+        #[cfg(unix)]
+        {
+            let _ = run;
+            // Older Unix runtimes can own an endpoint without a lifecycle lock.
+            let paths = SandboxSocketPaths::in_sandboxes_dir(&run_dir, &self.sandboxes_dir(), name);
+            Ok(!paths.may_be_live().await?)
+        }
+        #[cfg(windows)]
+        {
+            // A free lock is useful only when this run was recorded as holding it.
+            crate::runtime::ownership::recorded_lifecycle_lock(
+                &self.sandboxes_dir().join(name).join("runtime"),
+                run,
+            )
+        }
+    }
+
     /// Every metrics API passes through this catalog- and process-verified lookup.
     pub(crate) async fn verified_metrics(
         &self,
@@ -95,6 +173,40 @@ impl LocalContext {
         }
         let mut found = HashMap::new();
         let mut output: Vec<LiveMetric> = Vec::new();
+        let mut sources: Vec<(String, Vec<IdentifiedMetric>)> = Vec::new();
+        #[cfg(target_os = "linux")]
+        if self.config().runtime.private_metrics {
+            let target_names: Vec<&str> = if let Some(id) = requested_run {
+                runs.get(&id)
+                    .and_then(|run| models.get(&run.sandbox_id))
+                    .map(|model| vec![model.name.as_str()])
+                    .unwrap_or_default()
+            } else {
+                models.values().map(|model| model.name.as_str()).collect()
+            };
+            let home = self.config().home();
+            let run_dir = self.config().run_dir();
+            for sandbox_name in target_names {
+                let Some(samples) = crate::runtime::private_metrics::read(
+                    &home,
+                    &run_dir,
+                    sandbox_name,
+                    include_exited,
+                )
+                .map_err(metrics_error)?
+                else {
+                    continue;
+                };
+                sources.push((
+                    crate::runtime::private_metrics::shm_name(sandbox_name),
+                    samples,
+                ));
+            }
+        }
+
+        // Always inspect the shared registries as well so sandboxes started
+        // before `runtime.private_metrics` was enabled remain observable until
+        // they restart.
         for name in &self.inner.metrics_registry_names {
             // Reopen by name even for a cached match: retaining a mapping alone
             // would keep reading an unlinked/replaced registry indefinitely.
@@ -122,6 +234,10 @@ impl LocalContext {
                 // identity no longer verifies. A hint cannot suppress fallback.
                 samples.swap(0, index);
             }
+            sources.push((name.clone(), samples));
+        }
+
+        for (name, samples) in sources {
             for sample in samples {
                 let live = &sample.metric;
                 if requested_run.is_some_and(|id| live.run_id != id)
@@ -141,7 +257,7 @@ impl LocalContext {
                         .matches
                         .get(&live.run_id)
                         .filter(|entry| {
-                            entry.registry == *name
+                            entry.registry == name
                                 && entry.slot == sample.slot
                                 && entry.generation == sample.generation
                                 && entry.created_at_ms == sample.registry_created_at_ms

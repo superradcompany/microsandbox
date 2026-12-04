@@ -21,7 +21,7 @@ SPEC.loader.exec_module(HARNESS)
 class ManagedJobIntegrationTests(unittest.TestCase):
     def test_every_rust_vm_test_has_a_provisioned_ci_case(self):
         root = Path(__file__).resolve().parents[3]
-        source = (root / "sdk/rust/tests/jobs.rs").read_text()
+        source = (root / "sdk/rust/tests/integration/jobs.rs").read_text()
         tests = re.findall(r"#\[tokio::test\]\s*(?:#\[[^\]]*\]\s*)*async fn (\w+)", source)
         self.assertTrue(tests)
         self.assertCountEqual(HARNESS.CASES, tests)
@@ -29,7 +29,7 @@ class ManagedJobIntegrationTests(unittest.TestCase):
             command = HARNESS.test_command(Path("/extracted"), Path("/workspace"), test)
             self.assertIn("--run-ignored=only", command)
             self.assertEqual(command[command.index("--no-tests") + 1], "fail")
-            self.assertEqual(command[-1], f"binary(=jobs) & test(={test})")
+            self.assertEqual(command[-1], f"binary(=integration) & test(=jobs::{test})")
 
     def test_candidate_artifacts_and_home_replace_ambient_settings(self):
         with unittest.mock.patch.dict(os.environ, {
@@ -121,6 +121,20 @@ class ManagedJobIntegrationTests(unittest.TestCase):
         self.assertEqual(test.kwargs["env"]["MSB_JOB_TEST_SANDBOX"], "ci-jobs-0")
         self.assertEqual(test.kwargs["env"]["MSB_HOME"], "/private-fixture")
         self.assertEqual(suite.cleanup.call_count, 2)
+
+    def test_pre_extracted_archive_skips_extraction_and_keeps_caller_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            extracted = Path(directory)
+            suite = self.suite()
+            suite.args.archive = None
+            suite.args.extracted_archive = extracted
+            suite.run = unittest.mock.Mock()
+            suite.execute()
+            labels = [call.args[0] for call in suite.run.call_args_list]
+            self.assertNotIn("extract-tests", labels)
+            first_case = suite.run.call_args_list[1].args[1]
+            self.assertEqual(first_case[first_case.index("--target-dir-remap") + 1], str(extracted / "target"))
+            self.assertTrue(extracted.exists())
 
     def test_timeout_reaps_runner_and_records_failure_for_ci_artifact(self):
         with tempfile.TemporaryDirectory() as directory:

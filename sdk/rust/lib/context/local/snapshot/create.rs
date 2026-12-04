@@ -50,6 +50,8 @@ struct CapturedFullSnapshot {
     labels: BTreeMap<String, String>,
     fs_state_limit: usize,
     source_recovery: Option<SnapshotSourceRecoveryError>,
+    /// Release the operation-owned capture only after its contents have been consumed.
+    _capture_cleanup: Option<ConsumedCapture>,
 }
 
 /// Admission mode is local control flow, not part of the portable capture configuration.
@@ -63,6 +65,7 @@ enum CaptureGroupMode {
 #[derive(Debug)]
 struct StagedSnapshot {
     snapshot: Snapshot,
+    image_cache_dir: Option<PathBuf>,
     source_recovery: Option<SnapshotSourceRecoveryError>,
 }
 
@@ -105,6 +108,9 @@ struct SnapshotDiskSource {
     /// mutable source gets a fresh identity even when its filename has not changed.
     sealed_layer_id: Option<DiskLayerId>,
 }
+
+/// Recovery failures retain their capture locator and never create this guard.
+struct ConsumedCapture(PathBuf);
 
 struct SnapshotDiskClosure {
     // Stopped root layers stay at their original paths. Keep the VM from starting while a
@@ -156,6 +162,16 @@ impl SnapshotDiskSource {
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl Drop for ConsumedCapture {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "failed to remove consumed full capture directory");
+        }
+    }
+}
 
 impl Drop for SnapshotDiskClosure {
     fn drop(&mut self) {
@@ -313,6 +329,7 @@ async fn publish_snapshot_group(
 ) -> MicrosandboxResult<Snapshot> {
     let StagedSnapshot {
         snapshot: mut captured,
+        image_cache_dir,
         source_recovery,
     } = captured;
     let published = async {
@@ -328,6 +345,9 @@ async fn publish_snapshot_group(
         .to_canonical_bytes()
         .map_err(|error| MicrosandboxError::SnapshotIntegrity(error.to_string()))?;
     write_descriptor(captured.path(), &descriptor).await?;
+    if let Some(cache_dir) = image_cache_dir {
+        super::cache_binding::write(captured.path(), captured.digest(), &cache_dir)?;
+    }
     // Publication owns its staging and ancestry sequencer. Dropping an SDK future must not
     // release the source lock while a blocking group commit is still running in the background.
     let publication_db = local.db().await?.write().clone();
@@ -344,7 +364,13 @@ async fn publish_snapshot_group(
         }
         let destination = group_dir.join(captured.id().as_str());
         let _publication = microsandbox_image::storage_lease::StorageLease::shared_async(destination.clone()).await?;
-        super::publication::prepare(&publication_db, &destination, captured.digest(), captured.manifest()).await?;
+        super::publication::prepare(
+            &publication_db,
+            &destination,
+            captured.digest(),
+            captured.manifest(),
+            Some(captured.path()),
+        ).await?;
         let update = publish_with_name_retry_admitted(
             &group_dir,
             staging.path(),
@@ -465,7 +491,8 @@ async fn capture_installed(
         ));
     }
     if full {
-        return create_full_snapshot(
+        let source_config: SandboxConfig = serde_json::from_str(&model.config)?;
+        let mut captured = create_full_snapshot(
             local,
             group,
             SnapshotDestination {
@@ -479,7 +506,10 @@ async fn capture_installed(
             record_integrity,
             guest_flush,
         )
-        .await;
+        .await?;
+        captured.image_cache_dir = snapshot_cache_dir(local, &source_config)
+            .map_err(|error| capture_publication_failure(error, captured.source_recovery.take()))?;
+        return Ok(captured);
     }
 
     if model.status == SandboxStatus::Draining {
@@ -617,6 +647,7 @@ async fn capture_installed(
             return Err(e);
         }
     };
+    let image_cache_dir = snapshot_cache_dir(local, source_configuration)?;
     let artifact_build_us = artifact_started.elapsed().as_micros();
 
     let promote_started = Instant::now();
@@ -635,8 +666,20 @@ async fn capture_installed(
 
     Ok(StagedSnapshot {
         snapshot: Snapshot::from_parts(dest_dir, digest, manifest, labels),
+        image_cache_dir,
         source_recovery: None,
     })
+}
+
+fn snapshot_cache_dir(
+    local: &LocalContext,
+    config: &SandboxConfig,
+) -> MicrosandboxResult<Option<PathBuf>> {
+    let override_dir = config.image_cache_dir.as_deref();
+    if local.is_default_image_cache_dir(override_dir) {
+        return Ok(None);
+    }
+    local.resolve_image_cache_dir(override_dir).map(Some)
 }
 
 /// Capture one running sandbox into an installed composite-checkpoint snapshot.
@@ -717,23 +760,20 @@ async fn stage_full_snapshot(
         let staging_dir = staging.path().to_path_buf();
         let checkpoint_source = captured.checkpoint_path.clone();
         let checkpoint_destination = staging_dir.join(CHECKPOINT_DIRECTORY);
-        let checkpoint_destination_for_copy = checkpoint_destination.clone();
         let materialize_started = Instant::now();
-        let worker_staging = staging.clone();
-        let materialized = tokio::task::spawn_blocking(move || {
-            let _staging = worker_staging;
-            materialize_checkpoint_closure(
-                &checkpoint_source,
-                &checkpoint_destination_for_copy,
-                copy_files,
-            )
-        })
-        .await
-        .map_err(|error| MicrosandboxError::Custom(format!("checkpoint copy task: {error}")))?;
-        if let Err(error) = materialized {
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-            return Err(error.into());
-        }
+        let staging = copy_capture_into_staging(
+            staging,
+            captured._capture_cleanup.take(),
+            move |destination| {
+                materialize_checkpoint_closure(
+                    &checkpoint_source,
+                    &destination.join(CHECKPOINT_DIRECTORY),
+                    copy_files,
+                )
+                .map_err(Into::into)
+            },
+        )
+        .await?;
         let materialize_us = materialize_started.elapsed().as_micros();
         let closure_verify_started = Instant::now();
         CheckpointClosure::open(
@@ -790,10 +830,27 @@ async fn stage_full_snapshot(
     match published {
         Ok(snapshot) => Ok(StagedSnapshot {
             snapshot,
+            image_cache_dir: None,
             source_recovery,
         }),
         Err(error) => Err(capture_publication_failure(error, source_recovery)),
     }
+}
+
+/// A cancelled waiter cannot revoke the source, staging, or enclosing capture while copying.
+/// The staging owner also pins source lineage until the detached blocking worker finishes.
+async fn copy_capture_into_staging(
+    staging: Arc<SnapshotStaging>,
+    cleanup: Option<ConsumedCapture>,
+    copy: impl FnOnce(&Path) -> MicrosandboxResult<()> + Send + 'static,
+) -> MicrosandboxResult<Arc<SnapshotStaging>> {
+    tokio::task::spawn_blocking(move || {
+        let _cleanup = cleanup;
+        copy(staging.path())?;
+        Ok(staging)
+    })
+    .await
+    .map_err(|error| MicrosandboxError::Custom(format!("checkpoint copy task: {error}")))?
 }
 
 /// Capture a disk or full snapshot directly into an archive without creating
@@ -1106,6 +1163,15 @@ async fn publish_full_archive(
     })
 }
 
+/// The expected path is derived from the selected local source, never an arbitrary runtime path.
+fn consumed_capture(
+    expected: PathBuf,
+    returned: &Path,
+    recovery_failed: bool,
+) -> Option<ConsumedCapture> {
+    (!recovery_failed && returned == expected).then(|| ConsumedCapture(expected))
+}
+
 /// Capture and validate runtime-owned checkpoint state without choosing its final representation.
 ///
 /// Installed snapshots and direct archives share this boundary so both publish byte-for-byte the
@@ -1148,6 +1214,15 @@ async fn capture_full_snapshot(
         )
         .await?;
     let checkpoint = outcome.checkpoint;
+    let capture_cleanup = consumed_capture(
+        local
+            .sandboxes_dir()
+            .join(source_sandbox)
+            .join("checkpoints")
+            .join(&checkpoint_id),
+        &checkpoint.path,
+        outcome.recovery_error.is_some(),
+    );
     let fs_state_limit = local.config().fs_state_limit();
     let validated = (|| {
         if checkpoint.checkpoint_id != checkpoint_id {
@@ -1290,6 +1365,7 @@ async fn capture_full_snapshot(
                     publication_error: None,
                 }
             }),
+            _capture_cleanup: capture_cleanup,
             checkpoint_path: checkpoint.path,
             checkpoint_root,
             manifest,
@@ -2897,6 +2973,7 @@ mod tests {
             manifest,
             labels: BTreeMap::new(),
             fs_state_limit: crate::test_support::DEFAULT_FS_STATE_LIMIT,
+            _capture_cleanup: None,
         }
     }
 
@@ -3286,6 +3363,163 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(archive.path(), out);
+    }
+
+    #[tokio::test]
+    async fn consumed_capture_survives_cancellation_until_the_blocking_copy_finishes() {
+        let home = tempfile::tempdir().unwrap();
+        let capture = home.path().join("capture");
+        std::fs::create_dir(&capture).unwrap();
+        std::fs::write(capture.join("object"), b"complete capture").unwrap();
+        let local = crate::test_support::local_backend_builder(home.path().join("home"))
+            .build()
+            .unwrap();
+        fixture_source(&local).await;
+        let lineage = super::super::lineage::begin(&local, "box").await.unwrap();
+        let group = CaptureStaging::new(home.path(), lineage).unwrap();
+        let group_path = group.path().to_path_buf();
+        let staging = Arc::new(SnapshotStaging {
+            directory: tempfile::tempdir_in(group.path()).unwrap(),
+            _capture: Some(group),
+        });
+        let staging_path = staging.path().to_path_buf();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let (finished, copied) = tokio::sync::oneshot::channel();
+        let source = capture.clone();
+        let waiter = tokio::spawn(copy_capture_into_staging(
+            staging,
+            Some(ConsumedCapture(capture.clone())),
+            move |destination| {
+                started.send(()).unwrap();
+                proceed.recv().unwrap();
+                let bytes = std::fs::read(source.join("object"))?;
+                std::fs::write(destination.join("object"), &bytes)?;
+                finished.send(bytes).unwrap();
+                Ok(())
+            },
+        ));
+        ready.await.unwrap();
+        waiter.abort();
+        assert!(matches!(waiter.await, Err(error) if error.is_cancelled()));
+        assert!(capture.is_dir() && staging_path.is_dir() && group_path.is_dir());
+        // The enclosing capture must retain its source sequencer after the caller cancels.
+        assert!(
+            microsandbox_runtime::ipc::try_acquire_snapshot_lineage_guard(
+                &local.config().run_dir(),
+                "box",
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        release.send(()).unwrap();
+        assert_eq!(copied.await.unwrap(), b"complete capture");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while capture.exists() || staging_path.exists() || group_path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn consumed_capture_requires_resumed_source_and_expected_path() {
+        let expected = PathBuf::from("/sandbox/checkpoints/checkpoint_1");
+        let owned = consumed_capture(expected.clone(), &expected, false).unwrap();
+        assert_eq!(owned.0, expected);
+        std::mem::forget(owned);
+        assert!(consumed_capture(expected.clone(), &expected, true).is_none());
+        assert!(consumed_capture(expected, Path::new("/elsewhere/checkpoint_1"), false).is_none());
+    }
+
+    #[tokio::test]
+    async fn full_snapshot_publication_removes_its_capture_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(temp.path().join("home"))
+            .build()
+            .unwrap();
+        fixture_source(&local).await;
+        for (archive, copy_files) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = temp
+                .path()
+                .join(format!("archive-{archive}-copy-{copy_files}"));
+            std::fs::create_dir(&case).unwrap();
+            let capture = case.join("capture");
+            let mut captured = captured_fixture(&capture, None);
+            captured.copy_files = copy_files;
+            captured._capture_cleanup = Some(ConsumedCapture(capture.clone()));
+            let root = captured.checkpoint_root.clone();
+            #[cfg(unix)]
+            let source_inode = {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(capture.join("checkpoint.json"))
+                    .unwrap()
+                    .ino()
+            };
+            let out = case.join(if archive { "out.tar" } else { "out" });
+            let target = SnapshotDestination {
+                name: "snapshot",
+                path: &out,
+                force: false,
+            };
+            if archive {
+                let lineage = super::super::lineage::begin(&local, "box").await.unwrap();
+                publish_full_archive(target, "box", captured, lineage, true, Instant::now(), 0)
+                    .await
+                    .unwrap();
+                assert!(out.is_file());
+            } else {
+                stage_full_snapshot(
+                    target,
+                    None,
+                    "box",
+                    captured,
+                    case.clone(),
+                    Instant::now(),
+                    0,
+                )
+                .await
+                .unwrap();
+                CheckpointClosure::open(
+                    out.join(CHECKPOINT_DIRECTORY),
+                    Some(&root),
+                    crate::test_support::DEFAULT_FS_STATE_LIMIT,
+                )
+                .unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let published_inode =
+                        std::fs::metadata(out.join(CHECKPOINT_DIRECTORY).join("checkpoint.json"))
+                            .unwrap()
+                            .ino();
+                    // Cleanup must preserve main's opt-in copy behavior, not silently link.
+                    assert_eq!(published_inode == source_inode, !copy_files);
+                }
+            }
+            assert!(!capture.exists());
+        }
+
+        let capture = temp.path().join("failed");
+        let mut captured = captured_fixture(&capture, None);
+        captured._capture_cleanup = Some(ConsumedCapture(capture.clone()));
+        assert!(capture.exists());
+        let out = temp.path().join("out.tar");
+        std::fs::write(&out, b"existing archive").unwrap();
+        let target = SnapshotDestination {
+            name: "snapshot",
+            path: &out,
+            force: false,
+        };
+        let lineage = super::super::lineage::begin(&local, "box").await.unwrap();
+
+        publish_full_archive(target, "box", captured, lineage, true, Instant::now(), 0)
+            .await
+            .unwrap_err();
+
+        assert!(!capture.exists());
     }
 
     #[test]

@@ -106,6 +106,10 @@ impl RuntimeProcess {
         }))
     }
 
+    pub(crate) fn pid(&self) -> i32 {
+        self.pid
+    }
+
     pub(crate) fn alive(&self) -> io::Result<bool> {
         // WAIT_FAILED is an observation error, never evidence of process exit.
         match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) } {
@@ -180,6 +184,11 @@ impl RuntimeProcess {
 }
 
 impl RecordedOwner {
+    /// The PID the run recorded for its runtime.
+    pub(crate) fn pid(&self) -> i32 {
+        self.pid
+    }
+
     /// Whether the recorded runtime still holds its run. An exited or recycled process
     /// is not alive; one this token may not open is (see [`Self::inaccessible`]). There is
     /// no handle to an inaccessible PID, so it is captured again on every call and stops
@@ -217,18 +226,9 @@ pub(crate) fn recorded_owner(
     run: &run::Model,
 ) -> MicrosandboxResult<Option<RecordedOwner>> {
     let path = directory.join("sdk-process.json");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(record_error(&path, None, error).into()),
-    };
-    let record: Record = serde_json::from_slice(&bytes)?;
-    // An old file must never bind an unrelated run, including after removal/recreation.
-    if record.sandbox_id != run.sandbox_id || record.run_id != run.id || Some(record.pid) != run.pid
-    {
+    let Some(record) = matching_record(&path, run)? else {
         return Ok(None);
-    }
-
+    };
     let owner = owner_from_capture(
         RuntimeProcess::capture(record.pid),
         record.pid,
@@ -238,6 +238,30 @@ pub(crate) fn recorded_owner(
     .map_err(|error| record_error(&path, Some(record.pid), error))?;
 
     Ok(Some(owner))
+}
+
+/// Whether the matching run recorded that its runtime holds a lifecycle lock.
+pub(crate) fn recorded_lifecycle_lock(
+    directory: &Path,
+    run: &run::Model,
+) -> MicrosandboxResult<bool> {
+    Ok(matching_record(&directory.join("sdk-process.json"), run)?
+        .is_some_and(|record| record.lifecycle_lock))
+}
+
+fn matching_record(path: &Path, run: &run::Model) -> MicrosandboxResult<Option<Record>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(record_error(path, None, error).into()),
+    };
+    let record: Record = serde_json::from_slice(&bytes)?;
+    // An old file must never bind an unrelated run, including after removal/recreation.
+    if record.sandbox_id != run.sandbox_id || record.run_id != run.id || Some(record.pid) != run.pid
+    {
+        return Ok(None);
+    }
+    Ok(Some(record))
 }
 
 fn changed() -> MicrosandboxError {
@@ -368,8 +392,11 @@ mod tests {
             .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let mut run = run(process.pid);
-        process.publish(directory.path(), &run, false).unwrap();
+        assert!(!recorded_lifecycle_lock(directory.path(), &run).unwrap());
+        process.publish(directory.path(), &run, true).unwrap();
+        assert!(recorded_lifecycle_lock(directory.path(), &run).unwrap());
         run.id += 1;
+        assert!(!recorded_lifecycle_lock(directory.path(), &run).unwrap());
         assert!(recorded_owner(directory.path(), &run).unwrap().is_none());
         run.id -= 1;
         let path = directory.path().join("sdk-process.json");

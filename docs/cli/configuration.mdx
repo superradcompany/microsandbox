@@ -358,6 +358,30 @@ msb run --file Sandboxfile -- migrate
 ```
 </CodeGroup>
 
+## Check a Sandboxfile
+
+Validate a complete Sandboxfile without creating a sandbox:
+
+<CodeGroup>
+```bash Shell
+msb check sandboxfile Sandboxfile
+```
+</CodeGroup>
+
+The command takes one path. Success is silent and exits with code **0**. Validation errors go to stderr and exit with code **1**. Invalid command-line arguments exit with code **2**. The check uses the same YAML, interpolation, size, duration, image syntax, mount, runtime field, and secret policy rules as creation.
+
+The check also rejects duplicate resource limits, empty or NUL-containing `user` and disk `fstype` values, and invalid snapshot patch destinations or symlink targets. These checks reuse guest validation rules without booting a guest.
+
+The check uses built-in defaults. It does not select a backend, load global or managed settings, contact a registry, pull an image, create a sandbox, or write runtime state. An offline pass does not guarantee that the effective configuration can be created on a particular destination.
+
+<Accordion title="External checks and environment references">
+
+Image and snapshot availability, inherited image/snapshot settings, backend policy, runtime capabilities, host mount availability and disk identity, copy-source existence/type, and guest filesystem checks are skipped. Snapshot selector syntax is checked without opening the snapshot. Explicit `patch_files` are read and validated; patch copy sources are not read or inspected.
+
+Ordinary `${NAME}` references must be set in the checking process, as for `create`. Exact secret `value: "${NAME}"` references and omitted secret values remain unresolved; the secret policy is checked, but secret availability is not. Embedded references such as `prefix-${NAME}` interpolate immediately. `registry.password_env` must be set because creation reads it while loading configuration. Proxy password references remain deferred. No credential values are printed on success.
+
+</Accordion>
+
 ## Validation
 
 Sandbox configuration is data, not a templating language. The loader rejects unknown fields, duplicate keys, multiple YAML documents, anchors, aliases, merge keys, and custom tags. Bare YAML 1.1 booleans such as `yes`, `no`, `on`, and `off` are rejected. Quote modes, sizes, durations, ports, domains, image references, and other typed strings.

@@ -36,7 +36,8 @@ use tokio::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
-    GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    ERROR_ACCESS_DENIED, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    SetHandleInformation,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::{
@@ -115,6 +116,9 @@ static WINDOWS_SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(windows)]
 const STARTUP_PIPE_HASH_HEX_LEN: usize = 32;
+/// Creation flags of a detached runtime, apart from leaving the launcher's job.
+#[cfg(windows)]
+const DETACHED_SPAWN_FLAGS: u32 = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
 #[cfg(target_os = "linux")]
 const AUTO_BLOCK_WRITEBACK_LIMIT_BYTES: u64 = 1536 * 1024 * 1024;
 #[cfg(target_os = "linux")]
@@ -139,7 +143,7 @@ struct MetricsReservation {
     shm_name: String,
     slot: u32,
     generation: u64,
-    registry: MetricsRegistry,
+    registry: Option<MetricsRegistry>,
 }
 
 #[cfg(unix)]
@@ -581,7 +585,7 @@ impl LocalContext {
             None,
             #[cfg(windows)]
             startup_pipe_name,
-        );
+        )?;
         tracing::debug!(
             per_disk_limit_bytes = ?writeback_limit_bytes,
             pool_bytes = ?writeback_pool_bytes,
@@ -671,12 +675,8 @@ impl LocalContext {
         };
 
         // Build the command.
+        // A detached runtime's Windows creation flags are set by `spawn_runtime_command`.
         let mut cmd = Command::new(&msb_path);
-        #[cfg(windows)]
-        if matches!(mode, SpawnMode::Detached) {
-            let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
-            cmd.creation_flags(flags);
-        }
         cmd.args(visible);
         if config.storage_reader.is_some() {
             // An old executable rejects this argument during CLI parsing, before opening a disk,
@@ -849,13 +849,15 @@ impl LocalContext {
             parent_watchdog.map(|pipe| pipe.write_fd),
             #[cfg(windows)]
             child_job,
-            metrics_reservation.as_ref().map(|reservation| {
-                MetricsReservationCleanup::new(
-                    reservation.shm_name.clone(),
-                    reservation.slot,
-                    reservation.generation,
-                    Some(reservation.registry.clone()),
-                )
+            metrics_reservation.as_ref().and_then(|reservation| {
+                reservation.registry.as_ref().map(|registry| {
+                    MetricsReservationCleanup::new(
+                        reservation.shm_name.clone(),
+                        reservation.slot,
+                        reservation.generation,
+                        Some(registry.clone()),
+                    )
+                })
             }),
         ));
 
@@ -1082,6 +1084,32 @@ fn spawn_runtime_command(
     } else {
         None
     };
+
+    #[cfg(windows)]
+    if matches!(_mode, SpawnMode::Detached) {
+        // A detached runtime leaves the launcher's job so it outlives the launcher.
+        cmd.creation_flags(DETACHED_SPAWN_FLAGS | CREATE_BREAKAWAY_FROM_JOB);
+
+        return match cmd.spawn() {
+            // A launcher job without JOB_OBJECT_LIMIT_BREAKAWAY_OK (Task Scheduler, some
+            // terminals and CI agents) makes CreateProcess with CREATE_BREAKAWAY_FROM_JOB fail
+            // with ERROR_ACCESS_DENIED. Jobs nest since Windows 8, so start the runtime inside
+            // the launcher's job instead.
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                cmd.creation_flags(DETACHED_SPAWN_FLAGS);
+                let child = cmd.spawn()?;
+
+                tracing::warn!(
+                    "detached spawn: the launcher's job object forbids breakaway, so the sandbox \
+                     runtime started inside it; it inherits the job's limits and may be \
+                     terminated with that job"
+                );
+                Ok(child)
+            }
+            result => result,
+        };
+    }
+
     cmd.spawn()
 }
 
@@ -1354,6 +1382,27 @@ fn reserve_metrics_slot(
     config: &SandboxConfig,
     sandbox_id: i32,
 ) -> Option<MetricsReservation> {
+    let memory_limit_bytes = u64::from(config.spec.resources.memory_mib) * 1024 * 1024;
+    #[cfg(target_os = "linux")]
+    if local.config().runtime.private_metrics {
+        return match super::private_metrics::install(
+            &local.config().run_dir(),
+            sandbox_id,
+            &config.spec.name,
+            memory_limit_bytes,
+        ) {
+            Ok((shm_name, slot, generation)) => Some(MetricsReservation {
+                shm_name,
+                slot,
+                generation,
+                registry: None,
+            }),
+            Err(err) => {
+                tracing::warn!(error = %err, sandbox = %config.spec.name, "failed to install private metrics file");
+                None
+            }
+        };
+    }
     let shm_name = local.config().metrics_registry_shm_name();
     let capacity = local.config().metrics_registry_capacity();
     let registry = match MetricsRegistry::open_or_create(&shm_name, capacity) {
@@ -1363,7 +1412,6 @@ fn reserve_metrics_slot(
             return None;
         }
     };
-    let memory_limit_bytes = u64::from(config.spec.resources.memory_mib) * 1024 * 1024;
     match registry.reserve(ReserveSlot {
         sandbox_id,
         name: &config.spec.name,
@@ -1373,7 +1421,7 @@ fn reserve_metrics_slot(
             shm_name,
             slot,
             generation,
-            registry,
+            registry: Some(registry),
         }),
         Err(err) => {
             tracing::warn!(error = %err, sandbox = %config.spec.name, "failed to reserve metrics slot");
@@ -1665,10 +1713,10 @@ fn release_metrics_reservation(config: &SandboxConfig, reservation: Option<&Metr
     let Some(reservation) = reservation else {
         return;
     };
-    if let Err(err) = reservation
-        .registry
-        .release_reserved(reservation.slot, reservation.generation)
-    {
+    let Some(registry) = &reservation.registry else {
+        return;
+    };
+    if let Err(err) = registry.release_reserved(reservation.slot, reservation.generation) {
         tracing::debug!(error = %err, sandbox = %config.spec.name, "release: metrics slot release failed");
     }
 }
@@ -2285,7 +2333,7 @@ fn machine_cli_args(
     parent_watch_fd: Option<i32>,
     startup_fd: Option<i32>,
     startup_pipe: Option<&OsStr>,
-) -> (Vec<OsString>, LaunchConfig) {
+) -> MicrosandboxResult<(Vec<OsString>, LaunchConfig)> {
     // `visible` stays on the process argv: a small set of operator-readable
     // labels (name, id, sizing, fds) so the sandbox is identifiable in `ps`
     // and logs. Everything bulky, structured, or secret-bearing goes into the
@@ -2349,7 +2397,17 @@ fn machine_cli_args(
         sandboxes_dir: local.sandboxes_dir(),
         run_dir: local.config().run_dir(),
         cpu_lease_dir: local.config().run_dir().join("cpu-leases"),
-        writeback_lease_dir: local.config().run_dir().join("writeback-leases"),
+        writeback_lease_dir: {
+            #[cfg(target_os = "linux")]
+            let dir = if local.config().runtime.private_writeback_leases {
+                local.private_writeback_lease_dir(&config.spec.name)
+            } else {
+                local.config().run_dir().join("writeback-leases")
+            };
+            #[cfg(not(target_os = "linux"))]
+            let dir = local.config().run_dir().join("writeback-leases");
+            dir
+        },
         cpu_placement: config.spec.resources.cpu_placement,
         placement_profile_name: config.spec.resources.placement_profile.clone(),
         placement_profile: config
@@ -2434,9 +2492,18 @@ fn machine_cli_args(
                 });
             // Derive VMDK + upper paths from the stored manifest digest.
             } else if let Some(ref digest_str) = config.manifest_digest {
-                let cache_dir = local.cache_dir();
-                let cache = GlobalCache::new(&cache_dir).expect("cache init");
-                let digest: Digest = digest_str.parse().expect("invalid manifest digest");
+                let cache_dir = local.resolve_image_cache_dir(config.image_cache_dir.as_deref())?;
+                let cache = GlobalCache::new(&cache_dir).map_err(|error| {
+                    MicrosandboxError::Custom(format!(
+                        "image cache unavailable at {}: {error}",
+                        cache_dir.display()
+                    ))
+                })?;
+                let digest: Digest = digest_str.parse().map_err(|error| {
+                    MicrosandboxError::InvalidConfig(format!(
+                        "invalid manifest digest '{digest_str}': {error}"
+                    ))
+                })?;
                 let vmdk_path = cache.vmdk_path(&digest);
 
                 // VMDK (fsmeta + layers) read-only.
@@ -2729,7 +2796,7 @@ fn machine_cli_args(
         launch.sandbox_slot = network_slot.get();
     }
 
-    (visible, launch)
+    Ok((visible, launch))
 }
 
 /// Build guest settings shared by launch preflight and the final payload.
@@ -2843,6 +2910,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::num::NonZero;
     use std::path::{Path, PathBuf};
+    #[cfg(windows)]
+    use std::{env, io, process::Stdio, ptr, time::Duration};
 
     use microsandbox_protocol::{
         bootstrap::{BootstrapBlockRoot, BootstrapEnvVar, BootstrapMountFlags},
@@ -2851,6 +2920,14 @@ mod tests {
     use microsandbox_types::HandoffInit;
     use sea_orm::{ActiveModelTrait, Set};
     use tempfile::tempdir;
+    #[cfg(windows)]
+    use tokio::{process::Command, time::timeout};
+    #[cfg(windows)]
+    use windows_sys::Win32::Foundation::CloseHandle;
+    #[cfg(windows)]
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    #[cfg(windows)]
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     use microsandbox_runtime::launch::{
         CheckpointRestoreConfig, LaunchConfig, RootfsUpperLayerConfig,
@@ -2863,6 +2940,8 @@ mod tests {
         AUTO_BLOCK_WRITEBACK_LIMIT_BYTES, MIN_BLOCK_WRITEBACK_LIMIT_BYTES,
         auto_block_writeback_pool_bytes, resolve_linux_block_writeback_policy,
     };
+    #[cfg(windows)]
+    use super::{SpawnMode, spawn_runtime_command};
     use super::{block_writeback_policy, is_owned_restored_disk, machine_cli_args};
     use crate::db::entity::volume as volume_entity;
     use crate::{
@@ -3144,6 +3223,66 @@ mod tests {
         };
         assert_eq!(error.raw_os_error(), Some(5));
         assert_eq!(handles.map(windows_handle_flags), original);
+    }
+
+    /// Child half of `windows_detached_spawn_inside_job_without_breakaway`. It runs only in
+    /// the child process that test starts, because it moves its whole process into a job.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_detached_spawn_job_child() {
+        if env::var_os("MSB_TEST_JOB_WITHOUT_BREAKAWAY").is_none() {
+            return;
+        }
+
+        // A job without JOB_OBJECT_LIMIT_BREAKAWAY_OK, as Task Scheduler, some terminals and
+        // CI agents give their children. Jobs nest, so this works inside the runner's own job.
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        assert!(!job.is_null(), "{}", io::Error::last_os_error());
+        let assigned = unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) };
+        assert_ne!(assigned, 0, "{}", io::Error::last_os_error());
+        // The job lives while this process is in it.
+        unsafe { CloseHandle(job) };
+
+        let comspec = env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+        let mut command = Command::new(comspec);
+        command.args(["/d", "/c", "exit 7"]);
+        let mut child = spawn_runtime_command(&mut command, SpawnMode::Detached, None)
+            .expect("detached spawn inside a job without breakaway");
+        let status = child.wait().await.unwrap();
+
+        assert_eq!(status.code(), Some(7));
+        println!("detached-spawn-inside-job-ok");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_detached_spawn_inside_job_without_breakaway() {
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::spawn::tests::windows_detached_spawn_job_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("MSB_TEST_JOB_WITHOUT_BREAKAWAY", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let output = timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .expect("the child that spawns inside a job did not finish")
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("detached-spawn-inside-job-ok"),
+            "child failed: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
     }
 
     #[test]
@@ -3613,7 +3752,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .unwrap();
         launch
     }
 
@@ -3863,7 +4003,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .unwrap();
         visible
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -3929,7 +4070,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .unwrap();
         visible
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -3961,7 +4103,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .unwrap();
         visible
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -4047,7 +4190,8 @@ mod tests {
             None,
             Some(microsandbox_runtime::vm::STARTUP_FD),
             None,
-        );
+        )
+        .unwrap();
 
         // The startup fd is an operator-visible label, so it stays on argv.
         assert!(visible.windows(2).any(|pair| pair
@@ -4128,7 +4272,8 @@ mod tests {
             None,
             None,
             Some(OsStr::new(r"\\.\pipe\msb-startup-test")),
-        );
+        )
+        .unwrap();
 
         assert!(visible.windows(2).any(|pair| pair
             == [

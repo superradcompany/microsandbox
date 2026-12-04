@@ -959,11 +959,11 @@ mod tests {
             (FS, 4, virtio_fs_state(4 * MIB), true),
             (FS, 4, virtio_fs_state(4 * MIB + 1), false),
             (FS, 4, vec![7; 5 * MIB + 23], false),
-            (FS, 64, virtio_fs_state(4 * MIB + 1), true),
-            (FS, 64, virtio_fs_state(64 * MIB), true),
-            (FS, 64, virtio_fs_state(64 * MIB + 1), false),
-            (4, 64, vec![7; MIB], true),
-            (4, 64, vec![7; MIB + 1], false),
+            (FS, 6, virtio_fs_state(4 * MIB + 1), true),
+            (FS, 6, virtio_fs_state(6 * MIB), true),
+            (FS, 6, virtio_fs_state(6 * MIB + 1), false),
+            (4, 6, vec![7; MIB], true),
+            (4, 6, vec![7; MIB + 1], false),
         ];
         for (device_type, budget, state, admitted) in cases {
             let len = state.len();
@@ -1052,11 +1052,11 @@ mod tests {
             CheckpointManifest::from_bytes(&std::fs::read(&root_path).unwrap()).unwrap();
         std::fs::create_dir_all(directory.path().join("layers")).unwrap();
         let mut paths = Vec::new();
-        // Each volume stays inside the existing 256-layer manifest limit. Disk header codecs
-        // are runtime concerns: this resolver fixture exercises byte admission and membership.
+        // Two volumes x 64 layers = 128 files (> 2x the 64-FD limit) proves
+        // bounded FD admission without 512 APFS fsyncs.
         for volume in 0..2 {
             let mut layers = Vec::new();
-            for index in 0..256 {
+            for index in 0..64 {
                 let layer_id = format!("volume_{volume}_layer_{index}");
                 let format = if index == 0 { "raw" } else { "qcow2" };
                 let path = directory
@@ -1098,7 +1098,7 @@ mod tests {
         let closure =
             CheckpointClosure::open(directory.path(), Some(&root), DEFAULT_FS_STATE_LIMIT).unwrap();
         assert_eq!(closure.disks().len(), 2);
-        assert!(closure.disks().iter().all(|disk| disk.layers.len() == 256));
+        assert!(closure.disks().iter().all(|disk| disk.layers.len() == 64));
         let reusable = paths
             .iter()
             .filter(|path| closure.reused_disk_integrity(path).unwrap().is_some())

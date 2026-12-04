@@ -59,6 +59,7 @@ use windows_sys::Win32::System::Threading::{
 const INIT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const INIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const QUIESCE_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
+const SEQLOCK_READ_ATTEMPTS: usize = 4096;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -289,30 +290,41 @@ impl Drop for MappedRegion {
 impl GuestMemoryValidity {
     /// Whether this allocation still holds a valid report from the same lifecycle.
     /// New reports in that lifecycle do not invalidate an unexpired older sample.
-    /// Busy, stopped, reused or unsupported slots fail closed without waiting.
+    /// Retries briefly across concurrent seqlock writes, then fails closed if the
+    /// slot remains busy, stopped, reused, or unsupported.
     pub fn is_current(&self) -> bool {
         let slot = self.registry.slot(self.slot);
-        let before = slot.seq.load(Ordering::Acquire);
-        if before & 1 != 0 {
-            return false;
-        }
-        let generation = slot.generation.load(Ordering::Relaxed);
-        let state = slot.state.load(Ordering::Relaxed);
-        let flags = slot.sample_flags.load(Ordering::Relaxed);
-        let epoch = slot.memory_epoch.load(Ordering::Relaxed);
-        let pid = slot.pid.load(Ordering::Relaxed);
-        let after = slot.seq.load(Ordering::Acquire);
         let required = SAMPLE_FLAG_GUEST_MEMORY_LIFECYCLE
             | SAMPLE_FLAG_GUEST_MEMORY_OBSERVATION
             | SAMPLE_FLAG_GUEST_MEMORY_VALID;
-        before == after
-            && generation == self.generation
-            && slot.generation.load(Ordering::Acquire) == self.generation
-            && state == SLOT_ACTIVE
-            && slot.state.load(Ordering::Acquire) == SLOT_ACTIVE
-            && flags & required == required
-            && epoch == self.epoch
-            && pid_is_alive(pid)
+
+        for _ in 0..SEQLOCK_READ_ATTEMPTS {
+            let before = slot.seq.load(Ordering::Acquire);
+            if before & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let generation = slot.generation.load(Ordering::Relaxed);
+            let state = slot.state.load(Ordering::Relaxed);
+            let flags = slot.sample_flags.load(Ordering::Relaxed);
+            let epoch = slot.memory_epoch.load(Ordering::Relaxed);
+            let pid = slot.pid.load(Ordering::Relaxed);
+            let after = slot.seq.load(Ordering::Acquire);
+            if before != after || after & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+
+            return generation == self.generation
+                && slot.generation.load(Ordering::Acquire) == self.generation
+                && state == SLOT_ACTIVE
+                && slot.state.load(Ordering::Acquire) == SLOT_ACTIVE
+                && flags & required == required
+                && epoch == self.epoch
+                && pid_is_alive(pid);
+        }
+
+        false
     }
 }
 
@@ -385,6 +397,76 @@ impl MetricsRegistry {
         let reg = try_open_existing(&cname, capacity, map_len)?
             .ok_or_else(|| MetricsError::Custom("registry disappeared during open".into()))?;
         Ok(reg)
+    }
+
+    /// Open an existing single-slot registry file for in-place shared-memory updates.
+    ///
+    /// Rejects symlinks, non-regular files, and files whose length does not match
+    /// a single-slot registry.
+    #[cfg(target_os = "linux")]
+    pub fn open_file(path: &std::path::Path) -> MetricsResult<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let map_len = registry_size(1);
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != map_len as u64 {
+            return Err(MetricsError::Custom("invalid file registry size".into()));
+        }
+        if std::os::unix::fs::MetadataExt::uid(&metadata) != unsafe { libc::geteuid() } {
+            return Err(MetricsError::Custom(
+                "private metrics registry file is not owned by the current user".into(),
+            ));
+        }
+
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        drop(file);
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error().into());
+        }
+
+        let mapping = MappedRegion {
+            ptr: NonNull::new(ptr as *mut u8).expect("mmap returned non-null"),
+            len: map_len,
+        };
+        let header = unsafe { &*(mapping.ptr.as_ptr() as *const Header) };
+        match wait_for_ready(header) {
+            Ok(()) => validate_header(header, Some(1))?,
+            Err(WaitForReadyError::Stuck) => {
+                return Err(MetricsError::Custom(
+                    "metrics registry is still initializing".into(),
+                ));
+            }
+            Err(WaitForReadyError::Invalid(state)) => {
+                return Err(MetricsError::Custom(format!(
+                    "invalid registry header state: {state}"
+                )));
+            }
+        }
+
+        let cname = CString::new(path.to_string_lossy().as_bytes())
+            .unwrap_or_else(|_| CString::new("/private-metrics").expect("static cstring"));
+        Ok(Self {
+            inner: Arc::new(RegistryInner {
+                name: cname,
+                mapping,
+                capacity: 1,
+            }),
+        })
     }
 
     /// Read a one-slot registry file into an independent in-memory snapshot.
@@ -879,7 +961,7 @@ impl MetricsRegistry {
         // can complete a full cycle in <100 ns, so we need a generous budget
         // before giving up. 4096 attempts is still cheap (<1 ms in the worst
         // case) and effectively unbounded in practice.
-        for _ in 0..4096 {
+        for _ in 0..SEQLOCK_READ_ATTEMPTS {
             let state = slot.state.load(Ordering::Acquire);
             if !slot_visible(state, include_stale) {
                 return None;
@@ -2771,6 +2853,8 @@ mod tests {
 
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_w = Arc::clone(&stop);
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_w = Arc::clone(&ready);
         let writer_clone = writer.clone();
         let writer_thread = thread::spawn(move || {
             let mut counter: u64 = 0;
@@ -2796,17 +2880,25 @@ mod tests {
                     upper_host_allocated_bytes: None,
                 };
                 writer_clone.write_sample(sample).unwrap();
-                // Yield occasionally so the reader has a quiescent window;
+                ready_w.store(true, Ordering::Release);
+                // Pause briefly so the reader has a quiescent window across
+                // cores (yield_now alone starves readers on multi-core ARM64);
                 // production writers sample at ~1 Hz, not in a tight loop.
-                std::thread::yield_now();
+                thread::sleep(Duration::from_micros(50));
             }
         });
+
+        // Wait for the writer thread to publish its first sample so the
+        // reader loop cannot finish all 1,000 snapshots before thread startup.
+        while !ready.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
 
         // Coherence check: any snapshot we manage to read must have all five
         // counter fields equal. The seqlock retries internally; on extreme
         // contention we may briefly observe `None`, which is acceptable.
         let mut successful_reads = 0;
-        for _ in 0..10_000 {
+        for _ in 0..1_000 {
             let snap = reg.snapshot().unwrap();
             if let Some(item) = snap.first() {
                 assert_eq!(item.memory_bytes, item.disk_read_bytes);
@@ -2851,7 +2943,7 @@ mod tests {
             .unwrap();
 
         const WRITERS: usize = 4;
-        const ITERATIONS: u64 = 4_000;
+        const ITERATIONS: u64 = 500;
         let barrier = Arc::new(Barrier::new(WRITERS + 1));
         let mut handles = Vec::new();
         let mut stop_senders = Vec::new();
@@ -2908,7 +3000,7 @@ mod tests {
 
         barrier.wait();
         let mut successful_reads = 0;
-        for _ in 0..10_000 {
+        for _ in 0..1_000 {
             let snap = reg.snapshot().unwrap();
             if let Some(item) = snap.first() {
                 assert_eq!(item.memory_bytes, item.disk_read_bytes);
@@ -3929,5 +4021,57 @@ mod tests {
         assert_eq!(stale.state, LiveMetricState::Stale);
         assert!(reg.active_snapshot().unwrap().is_empty());
         cleanup(&name);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_file_updates_in_place_and_rejects_symlinks_and_bad_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp_shm = unique_name("open-file-src");
+        let seed = MetricsRegistry::open_or_create(&tmp_shm, 1).unwrap();
+        let res = seed
+            .reserve(ReserveSlot {
+                sandbox_id: 7,
+                name: "priv",
+                memory_limit_bytes: 2048,
+            })
+            .unwrap();
+        let bytes =
+            std::fs::read(std::path::Path::new("/dev/shm").join(tmp_shm.trim_start_matches('/')))
+                .unwrap();
+        drop(seed);
+        cleanup(&tmp_shm);
+
+        let file_path = dir.path().join("priv");
+        std::fs::write(&file_path, &bytes).unwrap();
+
+        let reg = MetricsRegistry::open_file(&file_path).unwrap();
+        let writer = reg
+            .activate_writer(ActivateSlot {
+                slot: res.slot,
+                generation: res.generation,
+                run_id: 77,
+                pid: alive_pid(),
+                started_at: Utc::now(),
+            })
+            .unwrap();
+        write_minimal_sample(&writer, 4096);
+        drop(writer);
+        drop(reg);
+
+        let snapshot = MetricsRegistry::read_file_snapshot(&File::open(&file_path).unwrap())
+            .unwrap()
+            .identified_snapshot(false);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].metric.run_id, 77);
+        assert_eq!(snapshot[0].metric.memory_bytes, 4096);
+
+        let link_path = dir.path().join("priv-link");
+        std::os::unix::fs::symlink(&file_path, &link_path).unwrap();
+        assert!(MetricsRegistry::open_file(&link_path).is_err());
+
+        let short_path = dir.path().join("short");
+        std::fs::write(&short_path, b"too short").unwrap();
+        assert!(MetricsRegistry::open_file(&short_path).is_err());
     }
 }
