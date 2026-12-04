@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -35,80 +36,26 @@ func TestRuntimeVersion(t *testing.T) {
 	t.Logf("runtime version: %s, sdk version: %s", v, microsandbox.SDKVersion())
 }
 
-// TestWithShellSetsDefaultShell uses an image where /bin/bash is present
-// (alpine ships /bin/sh by default; busybox provides a symlink). We confirm
-// that AttachShell would dispatch to the configured shell. Smoke-only:
-// AttachShell needs a TTY which we can't supply in tests, so we verify the
-// option round-trips through ConfigJSON.
-func TestWithShellRoundTripsThroughConfig(t *testing.T) {
+// TestConfigOptionsRoundTrip verifies non-conflicting configuration options
+// (shell, entrypoint, init=auto, log_level, lifecycle timeouts, scripts, and
+// pull policy) round-trip through ConfigJSON and parsed Config on one VM boot.
+func TestConfigOptionsRoundTrip(t *testing.T) {
 	ctx := integrationCtx(t)
-	name := "go-sdk-shell-" + t.Name()
+	name := "go-sdk-config-" + t.Name()
 
 	sb, err := createSandbox(t, ctx, name,
 		microsandbox.WithImage(goIntegrationImage),
 		microsandbox.WithShell("/bin/sh"),
-	)
-	if err != nil {
-		t.Fatalf("CreateSandbox: %v", err)
-	}
-	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = sb.Stop(stopCtx)
-		_ = sb.Close()
-	})
-
-	h, err := microsandbox.GetSandbox(ctx, name)
-	if err != nil {
-		t.Fatalf("GetSandbox: %v", err)
-	}
-	if !strings.Contains(h.ConfigJSON(), `"shell"`) ||
-		!strings.Contains(h.ConfigJSON(), "/bin/sh") {
-		t.Errorf("Shell not visible in ConfigJSON: %s", h.ConfigJSON())
-	}
-}
-
-// TestWithEntrypointVisibleInConfig verifies that the user-workload
-// entrypoint round-trips into SandboxConfig. We don't trigger the
-// entrypoint here (it's the agent's per-request workload, not init).
-func TestWithEntrypointVisibleInConfig(t *testing.T) {
-	ctx := integrationCtx(t)
-	name := "go-sdk-entrypoint-" + t.Name()
-
-	sb, err := createSandbox(t, ctx, name,
-		microsandbox.WithImage(goIntegrationImage),
 		microsandbox.WithEntrypoint("/bin/sh", "-c", "echo hi"),
-	)
-	if err != nil {
-		t.Fatalf("CreateSandbox: %v", err)
-	}
-	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = sb.Stop(stopCtx)
-		_ = sb.Close()
-	})
-
-	h, err := microsandbox.GetSandbox(ctx, name)
-	if err != nil {
-		t.Fatalf("GetSandbox: %v", err)
-	}
-	cfg := h.ConfigJSON()
-	if !strings.Contains(cfg, "echo hi") || !strings.Contains(cfg, "entrypoint") {
-		t.Errorf("Entrypoint not visible in ConfigJSON: %s", cfg)
-	}
-}
-
-// TestWithInitAuto verifies that the `auto` init sentinel round-trips
-// through the FFI as a HandoffInit on the config. We don't assert on the
-// resolved init binary because that depends on the image.
-func TestWithInitAuto(t *testing.T) {
-	ctx := integrationCtx(t)
-	name := "go-sdk-init-auto-" + t.Name()
-
-	sb, err := createSandbox(t, ctx, name,
-		microsandbox.WithImage(goIntegrationImage),
 		microsandbox.WithInit(microsandbox.Init.Auto()),
+		microsandbox.WithLogLevel(microsandbox.LogLevelInfo),
+		microsandbox.WithMaxDuration(2*time.Hour),
+		microsandbox.WithIdleTimeout(30*time.Minute),
+		microsandbox.WithScripts(map[string]string{
+			"hello": "echo hello-from-script",
+			"date":  "date +%Y",
+		}),
+		microsandbox.WithPullPolicy(microsandbox.PullPolicyIfMissing),
 	)
 	if err != nil {
 		t.Fatalf("CreateSandbox: %v", err)
@@ -118,68 +65,67 @@ func TestWithInitAuto(t *testing.T) {
 		defer cancel()
 		_ = sb.Stop(stopCtx)
 		_ = sb.Close()
+		_ = microsandbox.RemoveSandbox(stopCtx, name)
 	})
 
 	h, err := microsandbox.GetSandbox(ctx, name)
 	if err != nil {
 		t.Fatalf("GetSandbox: %v", err)
 	}
-	if !strings.Contains(h.ConfigJSON(), `"auto"`) {
-		t.Errorf("Init.Auto not visible in ConfigJSON: %s", h.ConfigJSON())
+	defer h.Close()
+
+	cfgJSON := liveConfigJSON(t, ctx, h)
+	if !strings.Contains(cfgJSON, `"shell"`) || !strings.Contains(cfgJSON, "/bin/sh") {
+		t.Errorf("Shell not visible in ConfigJSON: %s", cfgJSON)
 	}
-	parsed, err := h.Config()
+	if !strings.Contains(cfgJSON, "echo hi") || !strings.Contains(cfgJSON, "entrypoint") {
+		t.Errorf("Entrypoint not visible in ConfigJSON: %s", cfgJSON)
+	}
+	if !strings.Contains(cfgJSON, `"auto"`) {
+		t.Errorf("Init.Auto not visible in ConfigJSON: %s", cfgJSON)
+	}
+	if !strings.Contains(cfgJSON, `"info"`) {
+		t.Errorf("LogLevel not in ConfigJSON: %s", cfgJSON)
+	}
+	if !strings.Contains(cfgJSON, "hello-from-script") {
+		t.Errorf("scripts not visible in ConfigJSON: %s", cfgJSON)
+	}
+
+	parsed, err := h.Config(ctx)
 	if err != nil {
 		t.Fatalf("Config: %v", err)
 	}
-	if parsed.Init == nil || parsed.Init.Cmd != "auto" {
-		t.Errorf("Init.Auto not visible in parsed Config: %+v", parsed.Init)
+	var init struct {
+		Cmd string `json:"cmd"`
 	}
-}
-
-// TestWithLogLevelRoundTrip verifies that WithLogLevel surfaces in the
-// persisted ConfigJSON.
-//
-// WithLogLevel and WithQuietLogs are mutually exclusive in the underlying
-// SDK: `quiet_logs()` sets log_level to None, so calling both with quiet
-// last clears the level. They're tested separately for that reason.
-func TestWithLogLevelRoundTrip(t *testing.T) {
-	ctx := integrationCtx(t)
-	name := "go-sdk-log-" + t.Name()
-
-	sb, err := createSandbox(t, ctx, name,
-		microsandbox.WithImage(goIntegrationImage),
-		microsandbox.WithLogLevel(microsandbox.LogLevelInfo),
-	)
-	if err != nil {
-		t.Fatalf("CreateSandbox: %v", err)
+	if err := json.Unmarshal(parsed.Spec.Init, &init); err != nil {
+		t.Fatalf("decode inspected init: %v", err)
 	}
-	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = sb.Stop(stopCtx)
-		_ = sb.Close()
-	})
-
-	h, err := microsandbox.GetSandbox(ctx, name)
-	if err != nil {
-		t.Fatalf("GetSandbox: %v", err)
+	if init.Cmd != "auto" {
+		t.Errorf("Init.Auto not visible in parsed Config: %+v", parsed.Spec.Init)
 	}
-	cfg := h.ConfigJSON()
-	if !strings.Contains(cfg, `"info"`) {
-		t.Errorf("LogLevel not in ConfigJSON: %s", cfg)
+	for field, want := range map[string]float64{"max_duration_secs": 7200, "idle_timeout_secs": 1800} {
+		if got := parsed.Spec.Lifecycle[field]; got != want {
+			t.Errorf("%s = %v, want %v", field, got, want)
+		}
 	}
 }
 
 // TestWithQuietLogsClearsLogLevel verifies that WithQuietLogs results in
 // a null log_level in the persisted ConfigJSON (quiet is a "clear the
-// level" intent, not its own field).
+// level" intent, not its own field). Also checks PullPolicyNever once the
+// image is cached.
 func TestWithQuietLogsClearsLogLevel(t *testing.T) {
+	// Ensure goIntegrationImage is cached before exercising PullPolicyNever
+	// even if this test is run standalone via -run.
+	_ = sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	name := "go-sdk-quiet-" + t.Name()
 
 	sb, err := createSandbox(t, ctx, name,
 		microsandbox.WithImage(goIntegrationImage),
 		microsandbox.WithQuietLogs(),
+		microsandbox.WithPullPolicy(microsandbox.PullPolicyNever),
 	)
 	if err != nil {
 		t.Fatalf("CreateSandbox: %v", err)
@@ -195,105 +141,35 @@ func TestWithQuietLogsClearsLogLevel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSandbox: %v", err)
 	}
-	cfg := h.ConfigJSON()
+	cfg := liveConfigJSON(t, ctx, h)
 	if !strings.Contains(cfg, `"log_level":null`) {
 		t.Errorf("expected log_level:null in ConfigJSON, got: %s", cfg)
 	}
 }
 
-// TestWithMaxDurationAndIdleTimeoutCreates is a creation smoke test:
-// timeouts are wall-clock-driven and not deterministic in CI, so we only
-// confirm the runtime accepts the configuration without erroring.
-func TestWithMaxDurationAndIdleTimeoutCreates(t *testing.T) {
+func TestContextRejectsFractionalLifecycleLimits(t *testing.T) {
+	sandboxes, err := microsandbox.SandboxLocal()
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx := integrationCtx(t)
-	name := "go-sdk-timeouts-" + t.Name()
+	check := func(method string, err error) {
+		t.Helper()
+		if !microsandbox.IsKind(err, microsandbox.ErrInvalidConfig) || !strings.Contains(err.Error(), "whole number of seconds") {
+			t.Errorf("%s returned %v, want a whole-second validation error", method, err)
+		}
+	}
 
-	sb, err := createSandbox(t, ctx, name,
-		microsandbox.WithImage(goIntegrationImage),
-		microsandbox.WithMaxDuration(2*time.Hour),
-		microsandbox.WithIdleTimeout(30*time.Minute),
-	)
-	if err != nil {
-		t.Fatalf("CreateSandbox: %v", err)
-	}
-	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = sb.Stop(stopCtx)
-		_ = sb.Close()
-	})
-
-	h, err := microsandbox.GetSandbox(ctx, name)
-	if err != nil {
-		t.Fatalf("GetSandbox: %v", err)
-	}
-	cfg := h.ConfigJSON()
-	// Sub-second durations are rounded up to whole seconds; here they're
-	// already whole, so the seconds count must appear.
-	if !strings.Contains(cfg, "max_duration") || !strings.Contains(cfg, "7200") {
-		t.Errorf("MaxDuration not in ConfigJSON: %s", cfg)
-	}
-	if !strings.Contains(cfg, "idle_timeout") || !strings.Contains(cfg, "1800") {
-		t.Errorf("IdleTimeout not in ConfigJSON: %s", cfg)
-	}
-}
-
-// TestWithScriptsRoundTrip verifies scripts pass through to the runtime.
-func TestWithScriptsRoundTrip(t *testing.T) {
-	ctx := integrationCtx(t)
-	name := "go-sdk-scripts-" + t.Name()
-
-	sb, err := createSandbox(t, ctx, name,
-		microsandbox.WithImage(goIntegrationImage),
-		microsandbox.WithScripts(map[string]string{
-			"hello": "echo hello-from-script",
-			"date":  "date +%Y",
-		}),
-	)
-	if err != nil {
-		t.Fatalf("CreateSandbox: %v", err)
-	}
-	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = sb.Stop(stopCtx)
-		_ = sb.Close()
-	})
-
-	h, err := microsandbox.GetSandbox(ctx, name)
-	if err != nil {
-		t.Fatalf("GetSandbox: %v", err)
-	}
-	cfg := h.ConfigJSON()
-	if !strings.Contains(cfg, "hello-from-script") {
-		t.Errorf("scripts not visible in ConfigJSON: %s", cfg)
-	}
-}
-
-// TestWithPullPolicyRoundTrip verifies each PullPolicy preset round-trips.
-// We don't assert on actual pull behaviour because the cache state varies.
-func TestWithPullPolicyRoundTrip(t *testing.T) {
-	for _, p := range []microsandbox.PullPolicy{
-		microsandbox.PullPolicyAlways,
-		microsandbox.PullPolicyIfMissing,
-		microsandbox.PullPolicyNever,
-	} {
-		t.Run(string(p), func(t *testing.T) {
-			ctx := integrationCtx(t)
-			name := "go-sdk-pull-" + strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))
-			sb, err := createSandbox(t, ctx, name,
-				microsandbox.WithImage(goIntegrationImage),
-				microsandbox.WithPullPolicy(p),
-			)
-			if err != nil {
-				t.Fatalf("CreateSandbox: %v", err)
-			}
-			t.Cleanup(func() {
-				stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				_ = sb.Stop(stopCtx)
-				_ = sb.Close()
-			})
-		})
-	}
+	create := microsandbox.WithIdleTimeout(1500 * time.Millisecond)
+	restore := microsandbox.WithRestoreMaxDuration(time.Nanosecond)
+	_, err = sandboxes.Create(ctx, "invalid-duration", create)
+	check("create", err)
+	_, err = sandboxes.ConnectOrCreate(ctx, "invalid-duration", create)
+	check("connect or create", err)
+	_, created := sandboxes.CreateWithProgress(ctx, "invalid-duration", create)
+	check("create with progress", (<-created).Err)
+	_, err = sandboxes.Restore(ctx, "missing-snapshot", "invalid-duration", restore)
+	check("restore", err)
+	_, restored := sandboxes.RestoreWithProgress(ctx, "missing-snapshot", "invalid-duration", restore)
+	check("restore with progress", (<-restored).Err)
 }

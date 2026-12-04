@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -47,7 +48,7 @@ def test_command(extracted, workspace, test):
             "--target-dir-remap", str(target),
             "--workspace-remap", str(workspace), "--run-ignored=only",
             "--test-threads", "1", "--no-tests", "fail",
-            "-E", f"binary(=jobs) & test(={test})"]
+            "-E", f"binary(=integration) & test(=jobs::{test})"]
 
 
 class Suite:
@@ -120,6 +121,10 @@ class Suite:
             raise RuntimeError(f"managed-job fixture cleanup failed: {errors}; remaining={remaining}")
 
     def execute(self):
+        extracted_archive = getattr(self.args, "extracted_archive", None)
+        if not self.args.python_only and extracted_archive is not None:
+            self.execute_cases(extracted_archive)
+            return
         # Nextest otherwise extracts the entire archive for every case. Own one
         # extraction for this suite, including cleanup after failure or cancellation.
         with tempfile.TemporaryDirectory(prefix="msb-managed-tests-") as directory:
@@ -167,22 +172,26 @@ class Suite:
                 raise RuntimeError("managed-job fixture cases failed: " + "; ".join(failures))
         finally:
             self.cleanup("final")
+        if not failures and hasattr(self, "root") and self.root.exists():
+            shutil.rmtree(self.root, ignore_errors=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "agent", "firmware", "workspace", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--archive", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--archive", type=Path)
+    source.add_argument("--extracted-archive", type=Path)
     parser.add_argument("--python", type=Path)
     parser.add_argument("--python-only", action="store_true")
-    parser.add_argument("--image", default="mirror.gcr.io/library/alpine:3.20")
+    parser.add_argument("--image", default="ghcr.io/superradcompany/ci/alpine:3.20")
     args = parser.parse_args()
     if args.python_only and not args.python:
         parser.error("--python-only requires --python")
-    if not args.python_only and not args.archive:
-        parser.error("--archive is required unless --python-only is selected")
-    for name in ("binary", "agent", "firmware", "archive", "workspace", "python"):
+    if not args.python_only and not args.archive and not args.extracted_archive:
+        parser.error("--archive or --extracted-archive is required unless --python-only is selected")
+    for name in ("binary", "agent", "firmware", "archive", "extracted_archive", "workspace", "python"):
         if getattr(args, name) is None:
             continue
         setattr(args, name, getattr(args, name).absolute())

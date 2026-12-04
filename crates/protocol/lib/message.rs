@@ -9,7 +9,7 @@ use crate::error::ProtocolResult;
 //--------------------------------------------------------------------------------------------------
 
 /// Current protocol version.
-pub const PROTOCOL_VERSION: u8 = 10;
+pub const PROTOCOL_VERSION: u8 = 12;
 
 /// Frame flag: this is the last message for the given correlation ID.
 ///
@@ -158,6 +158,14 @@ pub enum MessageType {
     #[strum(serialize = "core.workload.transport.credit")]
     WorkloadTransportCredit,
 
+    /// Host requests fresh guest CPU/memory driver observations.
+    #[strum(serialize = "core.resources.observe")]
+    ObserveResources,
+
+    /// Guest returns independent observations bound to this query.
+    #[strum(serialize = "core.resources.observed")]
+    ObservedResources,
+
     /// Host checks mounted root-filesystem growth before changing block capacity.
     #[strum(serialize = "core.root_disk.prepare")]
     RootDiskPrepare,
@@ -255,6 +263,14 @@ pub enum MessageType {
     #[strum(serialize = "core.fs.data")]
     FsData,
 
+    /// Host requests a single-RPC inline file read.
+    #[strum(serialize = "core.fs.read_file")]
+    FsReadFile,
+
+    /// Host requests a single-RPC inline file write.
+    #[strum(serialize = "core.fs.write_file")]
+    FsWriteFile,
+
     /// Host requests a TCP connection from inside the guest.
     #[strum(serialize = "core.tcp.connect")]
     TcpConnect,
@@ -341,12 +357,13 @@ impl MessageType {
     /// Whether host-to-guest delivery can retain payload credit behind a workload consumer.
     ///
     /// The bundled workload barrier uses logical classes, not physical console ports. Payload
-    /// messages (including ordered EOF) share data credit with raw bulk records, leaving control
-    /// capacity available for fresh commands when restored stdin has not yet been consumed.
+    /// messages (including ordered EOF and inline file writes) share data credit with raw bulk
+    /// records, leaving control capacity available for fresh commands when retained data or
+    /// slow writes have not yet drained.
     pub fn uses_workload_data_credit(self) -> bool {
         matches!(
             self,
-            Self::ExecStdin | Self::FsData | Self::TcpData | Self::TcpEof
+            Self::ExecStdin | Self::FsData | Self::FsWriteFile | Self::TcpData | Self::TcpEof
         )
     }
 
@@ -358,13 +375,18 @@ impl MessageType {
             | Self::WorkloadFrozen
             | Self::WorkloadThawed
             | Self::RootDiskState
+            | Self::ObservedResources
             | Self::CoreError
             | Self::ExecExited
             | Self::ExecFailed
             | Self::FsResponse
             | Self::TcpClosed
             | Self::TcpFailed => FLAG_TERMINAL,
-            Self::ExecRequest | Self::FsRequest | Self::TcpConnect => FLAG_SESSION_START,
+            Self::ExecRequest
+            | Self::FsRequest
+            | Self::FsReadFile
+            | Self::FsWriteFile
+            | Self::TcpConnect => FLAG_SESSION_START,
             Self::Shutdown => FLAG_SHUTDOWN,
             _ => 0,
         }
@@ -410,6 +432,7 @@ impl MessageType {
             | Self::ExecSignal => 1,
             Self::ExecOutputAck | Self::ExecStdinAck => 10,
             Self::FsRequest | Self::FsResponse | Self::FsData => 2,
+            Self::FsReadFile | Self::FsWriteFile => 12,
             Self::CoreError => 5,
             Self::Ping | Self::Pong | Self::Touch | Self::Touched => 6,
             Self::Bootstrap => 7,
@@ -419,6 +442,7 @@ impl MessageType {
             | Self::WorkloadThawed
             | Self::WorkloadTransportCredit => 9,
             Self::RootDiskPrepare | Self::RootDiskGrow | Self::RootDiskState => 9,
+            Self::ObserveResources | Self::ObservedResources => 11,
             Self::BulkAccepted | Self::BulkCredit | Self::BulkFinish | Self::BulkCancel => 8,
             Self::TcpConnect
             | Self::TcpConnected
@@ -504,10 +528,15 @@ mod tests {
                 "logical admission must not change the wire header"
             );
         }
+        assert!(MessageType::FsWriteFile.uses_workload_data_credit());
+        assert_eq!(MessageType::FsWriteFile.flags(), FLAG_SESSION_START);
+        assert!(!MessageType::FsReadFile.uses_workload_data_credit());
+        assert_eq!(MessageType::FsReadFile.flags(), FLAG_SESSION_START);
         for message in [
             MessageType::ExecRequest,
             MessageType::Ping,
             MessageType::FsRequest,
+            MessageType::FsReadFile,
             MessageType::TcpConnect,
             MessageType::ExecSignal,
             MessageType::BulkFinish,
@@ -561,6 +590,8 @@ mod tests {
             (MessageType::FsRequest, "core.fs.request"),
             (MessageType::FsResponse, "core.fs.response"),
             (MessageType::FsData, "core.fs.data"),
+            (MessageType::FsReadFile, "core.fs.read_file"),
+            (MessageType::FsWriteFile, "core.fs.write_file"),
             (MessageType::TcpConnect, "core.tcp.connect"),
             (MessageType::TcpConnected, "core.tcp.connected"),
             (MessageType::TcpData, "core.tcp.data"),
@@ -613,6 +644,8 @@ mod tests {
             MessageType::FsRequest,
             MessageType::FsResponse,
             MessageType::FsData,
+            MessageType::FsReadFile,
+            MessageType::FsWriteFile,
             MessageType::TcpConnect,
             MessageType::TcpConnected,
             MessageType::TcpData,
@@ -663,6 +696,8 @@ mod tests {
         assert_eq!(MessageType::WorkloadThawed.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::ExecRequest.flags(), FLAG_SESSION_START);
         assert_eq!(MessageType::FsRequest.flags(), FLAG_SESSION_START);
+        assert_eq!(MessageType::FsReadFile.flags(), FLAG_SESSION_START);
+        assert_eq!(MessageType::FsWriteFile.flags(), FLAG_SESSION_START);
         assert_eq!(MessageType::TcpConnect.flags(), FLAG_SESSION_START);
         assert_eq!(MessageType::Ready.flags(), 0);
         assert_eq!(MessageType::Bootstrap.flags(), 0);
@@ -750,6 +785,11 @@ mod tests {
         // generation-7 peer must remain on the framed compatibility path.
         assert!(!MessageType::BulkAccepted.is_available_at(7));
         assert!(MessageType::BulkAccepted.is_available_at(8));
+        // Inline filesystem RPCs are generation-12 only.
+        assert!(!MessageType::FsReadFile.is_available_at(11));
+        assert!(MessageType::FsReadFile.is_available_at(12));
+        assert!(!MessageType::FsWriteFile.is_available_at(11));
+        assert!(MessageType::FsWriteFile.is_available_at(12));
     }
 
     #[test]
@@ -817,8 +857,18 @@ mod tests {
             assert_eq!(mt.min_protocol_version(), 9, "{mt:?} should require gen 9");
         }
 
+        for mt in [MessageType::FsReadFile, MessageType::FsWriteFile] {
+            assert_eq!(
+                mt.min_protocol_version(),
+                12,
+                "{mt:?} should require gen 12"
+            );
+        }
+
         // Every current type must be sendable to a current peer.
         assert!(MessageType::FsRequest.min_protocol_version() <= PROTOCOL_VERSION);
+        assert!(MessageType::FsReadFile.min_protocol_version() <= PROTOCOL_VERSION);
+        assert!(MessageType::FsWriteFile.min_protocol_version() <= PROTOCOL_VERSION);
     }
 
     #[test]

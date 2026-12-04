@@ -23,8 +23,8 @@ use crate::MicrosandboxResult;
 #[cfg(feature = "local")]
 use crate::{
     MicrosandboxError,
-    backend::{Backend, LocalBackend, sandbox::MetricsStream},
-    db::entity::sandbox as sandbox_entity,
+    context::{Context, LocalContext, sandbox::MetricsStream},
+    db::entity::{run as run_entity, sandbox as sandbox_entity},
     error::Operation,
 };
 
@@ -121,8 +121,12 @@ impl Sandbox {
     /// cloud routes return [`MicrosandboxError::Unsupported`].
     pub async fn metrics(&self) -> MicrosandboxResult<SandboxMetrics> {
         self.backend()
-            .sandboxes()
-            .metrics(self.backend().clone(), self.name(), self.config())
+            .sandbox_ops()
+            .metrics(
+                self.backend().clone(),
+                self.name(),
+                &self.refresh_handle().await?.config()?,
+            )
             .await
     }
 
@@ -132,12 +136,18 @@ impl Sandbox {
         &self,
         interval: Duration,
     ) -> impl futures::Stream<Item = MicrosandboxResult<SandboxMetrics>> + Send + 'static {
-        self.backend().sandboxes().metrics_stream(
-            self.backend().clone(),
-            self.name().to_string(),
-            self.config().clone(),
-            interval,
-        )
+        let sandbox = self.observer();
+        use futures::TryStreamExt;
+        futures::stream::once(async move {
+            let config = sandbox.refresh_handle().await?.config()?;
+            Ok::<_, crate::MicrosandboxError>(sandbox.backend().sandbox_ops().metrics_stream(
+                sandbox.backend().clone(),
+                sandbox.name().to_owned(),
+                config,
+                interval,
+            ))
+        })
+        .try_flatten()
     }
 }
 
@@ -146,11 +156,11 @@ impl Sandbox {
 //--------------------------------------------------------------------------------------------------
 
 /// Local-backend metrics fetch keyed by sandbox name. Called from the
-/// [`SandboxBackend::metrics`](crate::backend::SandboxBackend::metrics) impl on
-/// [`LocalBackend`](crate::backend::LocalBackend).
+/// [`SandboxOps::metrics`](crate::context::SandboxOps::metrics) impl on
+/// [`LocalContext`](crate::context::LocalContext).
 #[cfg(feature = "local")]
 pub(crate) async fn local_metrics(
-    local: &LocalBackend,
+    local: &LocalContext,
     name: &str,
     config: &SandboxConfig,
 ) -> MicrosandboxResult<SandboxMetrics> {
@@ -171,11 +181,20 @@ pub(crate) async fn local_metrics(
 }
 
 /// Local-backend streaming metrics. Called from the
-/// [`SandboxBackend::metrics_stream`](crate::backend::SandboxBackend::metrics_stream)
-/// impl on [`LocalBackend`](crate::backend::LocalBackend).
+/// [`SandboxOps::metrics_stream`](crate::context::SandboxOps::metrics_stream)
+/// impl on [`LocalContext`](crate::context::LocalContext).
+///
+/// The stream is pinned to the run it first observes and ends once that run is
+/// no longer the active `Running` run: when the sandbox stops or exits, when a
+/// restart supersedes it with a new run, when the owning runtime process is
+/// gone (a crash or external kill that skipped the exit callback), or when the
+/// name is removed from the catalog. A caller that restarts the sandbox opens a
+/// fresh stream, which observes the new run. Transient conditions — a missing
+/// metrics slot or a catalog read error while the owning runtime is alive —
+/// still surface as per-tick error items rather than ending the stream.
 #[cfg(feature = "local")]
 pub(crate) fn local_metrics_stream(
-    backend: Arc<dyn Backend>,
+    backend: Arc<dyn Context>,
     name: String,
     config: SandboxConfig,
     interval: Duration,
@@ -193,35 +212,67 @@ pub(crate) fn local_metrics_stream(
     };
 
     Box::pin(stream::unfold(
-        (tokio::time::interval(interval), backend, name, config),
-        move |(mut ticker, backend, name, config)| async move {
+        (
+            tokio::time::interval(interval),
+            backend,
+            name,
+            config,
+            None::<i32>,
+        ),
+        move |(mut ticker, backend, name, config, observed_run)| async move {
             ticker.tick().await;
-            let item = match backend.as_local() {
-                Some(local) => match local.db().await {
-                    Ok(pools) => match async {
-                        microsandbox_db::catalog::sandbox_query(pools.read())
-                            .await?
-                            .filter(sandbox_entity::Column::Name.eq(&name))
-                            .one(pools.read())
-                            .await
-                    }
-                    .await
-                    {
-                        Ok(Some(model)) => {
-                            let effective =
-                                model_effective_config(&model).unwrap_or_else(|| config.clone());
-                            metrics_for_sandbox(pools.read(), local, model.id, &effective).await
-                        }
-                        Ok(None) => Err(MicrosandboxError::SandboxNotFound(name.clone())),
-                        Err(e) => Err(e.into()),
-                    },
-                    Err(err) => Err(err),
-                },
-                None => Err(MicrosandboxError::local_only(
-                    Operation::SandboxMetricsStream,
-                )),
+            let Some(local) = backend.as_local() else {
+                return Some((
+                    Err(MicrosandboxError::local_only(
+                        Operation::SandboxMetricsStream,
+                    )),
+                    (ticker, backend, name, config, observed_run),
+                ));
             };
-            Some((item, (ticker, backend, name, config)))
+            let pools = match local.db().await {
+                Ok(pools) => pools,
+                Err(err) => {
+                    return Some((Err(err), (ticker, backend, name, config, observed_run)));
+                }
+            };
+            let model = match async {
+                microsandbox_db::catalog::sandbox_query(pools.read())
+                    .await?
+                    .filter(sandbox_entity::Column::Name.eq(&name))
+                    .one(pools.read())
+                    .await
+            }
+            .await
+            {
+                Ok(Some(model)) => model,
+                // The name is gone from the catalog: the stream can never
+                // produce another sample, so end it.
+                Ok(None) => return None,
+                Err(e) => {
+                    return Some((Err(e.into()), (ticker, backend, name, config, observed_run)));
+                }
+            };
+            let active_run = match LocalContext::load_active_run(pools.read(), model.id).await {
+                Ok(Some(active_run)) => active_run,
+                // No `Running` run for this name: the sandbox stopped, exited,
+                // or was never running. End rather than error every tick.
+                Ok(None) => return None,
+                Err(e) => {
+                    return Some((Err(e), (ticker, backend, name, config, observed_run)));
+                }
+            };
+            // A different run is now active — a restart or a reused name
+            // superseded the observed run. End the pinned stream.
+            if observed_run.is_some_and(|observed| observed != active_run.id) {
+                return None;
+            }
+            let effective = model_effective_config(&model).unwrap_or_else(|| config.clone());
+            let item = match stream_metrics_for_run(local, &name, &active_run, &effective).await {
+                Ok(Some(sample)) => Ok(sample),
+                Ok(None) => return None,
+                Err(error) => Err(error),
+            };
+            Some((item, (ticker, backend, name, config, Some(active_run.id))))
         },
     ))
 }
@@ -233,7 +284,7 @@ pub(crate) fn local_metrics_stream(
 /// Get the latest metrics snapshot for every running sandbox from the active local backend.
 #[cfg(feature = "local")]
 pub async fn all_sandbox_metrics() -> MicrosandboxResult<HashMap<String, SandboxMetrics>> {
-    let backend = crate::backend::default_backend();
+    let backend = crate::context::configured_context();
     let local = backend
         .as_local()
         .ok_or_else(|| MicrosandboxError::local_only(Operation::AllSandboxMetrics))?;
@@ -243,7 +294,7 @@ pub async fn all_sandbox_metrics() -> MicrosandboxResult<HashMap<String, Sandbox
 /// Get the latest metrics snapshot for every running sandbox from an explicit local backend.
 #[cfg(feature = "local")]
 pub async fn all_sandbox_metrics_local(
-    local: &LocalBackend,
+    local: &LocalContext,
 ) -> MicrosandboxResult<HashMap<String, SandboxMetrics>> {
     let mut snapshot = local.verified_metrics(None, false).await?;
     // If a restart briefly leaves two active samples, the latest wins by name.
@@ -265,7 +316,7 @@ pub async fn all_sandbox_metrics_local(
 /// that were removed from the catalog are always dropped.
 #[cfg(feature = "local")]
 pub async fn all_sandbox_metrics_reports_local(
-    local: &LocalBackend,
+    local: &LocalContext,
     include_exited: bool,
 ) -> MicrosandboxResult<Vec<SandboxMetricsReport>> {
     let snapshot = local.verified_metrics(None, include_exited).await?;
@@ -329,7 +380,7 @@ pub async fn all_sandbox_metrics_reports_local(
 /// has no slot in the registry — never sampled, or the slot was reused.
 #[cfg(feature = "local")]
 pub async fn sandbox_metrics_report_local(
-    local: &LocalBackend,
+    local: &LocalContext,
     name: &str,
 ) -> MicrosandboxResult<Option<SandboxMetricsReport>> {
     let pools = local.db().await?;
@@ -356,11 +407,11 @@ pub async fn sandbox_metrics_report_local(
 #[cfg(feature = "local")]
 pub(super) async fn metrics_for_sandbox(
     db: &DbReadConnection,
-    local: &LocalBackend,
+    local: &LocalContext,
     sandbox_id: i32,
     config: &SandboxConfig,
 ) -> MicrosandboxResult<SandboxMetrics> {
-    let run = LocalBackend::load_active_run(db, sandbox_id)
+    let run = LocalContext::load_active_run(db, sandbox_id)
         .await?
         .ok_or_else(|| {
             MicrosandboxError::Custom(format!(
@@ -368,18 +419,54 @@ pub(super) async fn metrics_for_sandbox(
             ))
         })?;
 
-    let live = local
-        .verified_metrics(Some(run.id), true)
+    read_metrics_for_run(local, run.id, config, true)
         .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            MicrosandboxError::Custom(format!(
-                "sandbox {sandbox_id} has no verified live metrics slot"
-            ))
-        })?;
+        .ok_or_else(|| missing_metrics_slot(sandbox_id))
+}
 
-    Ok(to_sandbox_metrics(&live, Some(config)))
+/// Read one streaming tick for the run selected before the metrics lookup.
+#[cfg(feature = "local")]
+pub(crate) async fn stream_metrics_for_run(
+    local: &LocalContext,
+    name: &str,
+    run: &run_entity::Model,
+    config: &SandboxConfig,
+) -> MicrosandboxResult<Option<SandboxMetrics>> {
+    if let Some(sample) = read_metrics_for_run(local, run.id, config, false).await? {
+        return Ok(Some(sample));
+    }
+
+    // Stop or restart can race the lookup. Check the same run again before
+    // reporting a missing slot as a transient error.
+    let pools = local.db().await?;
+    if let Some(active) = LocalContext::load_active_run(pools.read(), run.sandbox_id).await?
+        && active.id == run.id
+        && !local.metrics_runtime_has_exited(name, &active).await?
+    {
+        return Err(missing_metrics_slot(run.sandbox_id));
+    }
+
+    Ok(None)
+}
+
+#[cfg(feature = "local")]
+async fn read_metrics_for_run(
+    local: &LocalContext,
+    run_id: i32,
+    config: &SandboxConfig,
+    include_exited: bool,
+) -> MicrosandboxResult<Option<SandboxMetrics>> {
+    let live = local.verified_metrics(Some(run_id), include_exited).await?;
+    Ok(live
+        .first()
+        .map(|live| to_sandbox_metrics(live, Some(config))))
+}
+
+#[cfg(feature = "local")]
+fn missing_metrics_slot(sandbox_id: i32) -> MicrosandboxError {
+    MicrosandboxError::Custom(format!(
+        "sandbox {sandbox_id} has no verified live metrics slot"
+    ))
 }
 
 #[cfg(feature = "local")]
@@ -508,6 +595,9 @@ mod tests {
             vcpu_time_ns: 0,
             memory_bytes: 128 * MIB,
             memory_bytes_reported: true,
+            memory_total_bytes: None,
+            guest_memory_observation: None,
+            guest_memory_validity: None,
             memory_available_bytes: None,
             memory_host_resident_bytes: None,
             memory_limit_bytes,
