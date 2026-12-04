@@ -1214,12 +1214,14 @@ pub(crate) fn parse_mount_patches(
     };
 
     let mut entries = Vec::new();
-    for (guest, mount) in require_mapping_dict(mounts, "mounts")?.iter() {
-        let mount = config_dict(&mount, "MountConfig")?;
+    for (guest, config) in require_mapping_dict(mounts, "mounts")?.iter() {
+        let mount = config_dict(&config, "MountConfig")?;
+        let guest = guest.extract::<String>()?;
+        reject_omitted_mount_settings(&guest, &config, &mount)?;
         if local {
             anchor_local_host_paths(&mount)?;
         }
-        entries.push((guest.extract::<String>()?, mount));
+        entries.push((guest, mount));
     }
     entries.sort_by(|(a, _), (b, _)| a.cmp(b));
 
@@ -1233,6 +1235,33 @@ pub(crate) fn parse_mount_patches(
         Some(error) => Err(crate::error::to_py_err(error)),
         None => Ok(builder.mounts),
     }
+}
+
+/// Refuse source and backing settings the serializer skips for the selected mount kind.
+fn reject_omitted_mount_settings(
+    guest: &str,
+    config: &Bound<'_, PyAny>,
+    mount: &Bound<'_, PyDict>,
+) -> PyResult<()> {
+    for field in [
+        "bind",
+        "named",
+        "named_mode",
+        "named_kind",
+        "quota_mib",
+        "size_mib",
+        "disk",
+        "format",
+        "fstype",
+    ] {
+        if !mount.contains(field)? && !config.getattr(field)?.is_none() {
+            let kind = config.getattr("kind")?.extract::<String>()?;
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "mount {guest:?}: {field} is not valid for {kind} mounts"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse named-volume creation settings in `modify()`. Modify never provisions volumes,
@@ -2995,6 +3024,29 @@ pub(crate) mod tests {
                     .to_string()
                     .contains("modify does not create or configure named volumes"),
                 "{setting}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn modify_mounts_refuse_options_omitted_by_the_selected_mount_kind() {
+        for (mount, field) in [
+            ("kind=MountKind.TMPFS, quota_mib=64", "quota_mib"),
+            ("kind=MountKind.BIND, bind='/host', size_mib=64", "size_mib"),
+            (
+                "kind=MountKind.DISK, disk='image.raw', bind='/host'",
+                "bind",
+            ),
+        ] {
+            let mounts = format!("{{'/data': MountConfig({mount})}}");
+
+            let error = modify_mounts(&mounts, true).unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("mount \"/data\": {field} is not valid")),
+                "{mount}: {error}"
             );
         }
     }
