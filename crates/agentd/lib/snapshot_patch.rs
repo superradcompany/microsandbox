@@ -6,9 +6,11 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
-use std::path::{Component, Path};
+use std::path::Path;
 
-use microsandbox_protocol::snapshot_patch::{Action, Edit, RECEIPT};
+use microsandbox_protocol::snapshot_patch::{
+    Action, Edit, RECEIPT, validate_destination, validate_symlink_target,
+};
 use nix::mount::{MsFlags, mount, umount};
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{ForkResult, chroot, fork};
@@ -127,12 +129,7 @@ fn edit_disk() -> io::Result<()> {
 }
 
 fn apply(path: &Path, action: Action, data: &mut File) -> io::Result<()> {
-    if !path.is_absolute()
-        || path.file_name().is_none()
-        || path.components().any(|c| c == Component::ParentDir)
-    {
-        return Err(io::Error::other("expected an absolute non-root guest path"));
-    }
+    validate_destination(path.as_os_str().as_bytes())?;
     let entry = match fs::symlink_metadata(path) {
         Ok(meta) => Some(meta),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -173,6 +170,7 @@ fn apply(path: &Path, action: Action, data: &mut File) -> io::Result<()> {
             copy_exact(data, &mut file, len)
         }
         Action::Symlink { target, replace } => {
+            validate_symlink_target(&target)?;
             create(replace)?;
             symlink(OsStr::from_bytes(&target), path)
         }

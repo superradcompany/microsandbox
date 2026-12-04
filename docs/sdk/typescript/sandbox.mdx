@@ -744,7 +744,7 @@ for await (const snapshot of stream) {
 
 </Accordion>
 
-Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports both `recv()` and `for await...of`.
+Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports both `recv()` and `for await...of`. The stream ends once the sandbox stops, after yielding any snapshots already produced; a restarted sandbox needs a new `metricsStream` call.
 
 <p className="msb-label">Parameters</p>
 
@@ -2353,7 +2353,7 @@ Async stream for receiving periodic metrics snapshots. Implements `AsyncDisposab
 recv()
 ```
 
-Receive the next snapshot. Returns `null` when the stream ends.
+Receive the next snapshot. Returns `null` once the sandbox stops, after any snapshots already produced.
 
 <p className="msb-label">Returns</p>
 

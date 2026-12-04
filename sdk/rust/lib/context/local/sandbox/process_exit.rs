@@ -49,6 +49,12 @@ impl RuntimeExit {
         let actual = match std::fs::metadata(inherited) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Linux marks exiting and zombie tasks non-dumpable once exit_mm()
+                // clears task->mm, so /proc/<pid>/fd returns EACCES until reaped.
+                // A pidfd that already reports exit cannot be a live foreign owner.
+                if process.has_exited()? {
+                    return Ok(None);
+                }
                 // Pin first, then ask the kernel who owns the selected run. PID
                 // recycling during the lookup leaves the original pidfd dead.
                 if let Some(id) = run_id
@@ -56,6 +62,9 @@ impl RuntimeExit {
                     && !process.has_exited()?
                 {
                     return Ok(Some(process));
+                }
+                if process.has_exited()? {
+                    return Ok(None);
                 }
                 return Err(error);
             }
@@ -349,5 +358,67 @@ mod tests {
         child.stdin.take().unwrap().write_all(b"x").unwrap();
         assert!(wait_child(&mut child).success());
         assert!(!barrier.send_signal(libc::SIGKILL).unwrap());
+    }
+
+    #[test]
+    fn capture_treats_zombie_with_denied_procfs_as_exited() {
+        let home = tempfile::tempdir().unwrap();
+        let lifecycle = microsandbox_runtime::ipc::lifecycle_lock_path(home.path(), "zombie");
+        drop(microsandbox_runtime::ipc::acquire_lifecycle_guard(home.path(), "zombie").unwrap());
+        let mut child = scopeguard::guard(
+            Command::new("sh")
+                .args(["-c", "exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+            |mut child| cleanup_child(&mut child),
+        );
+        let pid = child.id() as i32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while microsandbox_utils::process::pid_is_zombie(pid) != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child {pid} did not become a zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        std::thread::spawn(move || {
+            let descriptor = format!(
+                "/proc/{pid}/fd/{}",
+                microsandbox_runtime::vm::LIFECYCLE_LOCK_FD
+            );
+            if unsafe { libc::geteuid() } != 0 {
+                if !matches!(
+                    std::fs::metadata(&descriptor),
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+                ) {
+                    // Privileged CI runners bypass dumpability; drop capabilities on this
+                    // disposable thread so /proc/<pid>/fd reports the unprivileged EACCES.
+                    let header = [0x2008_0522_u32, 0];
+                    let empty_sets = [0_u32; 6];
+                    assert_eq!(
+                        unsafe {
+                            libc::syscall(libc::SYS_capset, header.as_ptr(), empty_sets.as_ptr())
+                        },
+                        0
+                    );
+                }
+                assert_eq!(
+                    std::fs::metadata(&descriptor).unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+            }
+            assert!(
+                RuntimeExit::capture_for_run(Some(pid), &lifecycle, Some(1))
+                    .unwrap()
+                    .is_none()
+            );
+        })
+        .join()
+        .unwrap();
+        assert!(wait_child(&mut child).success());
     }
 }

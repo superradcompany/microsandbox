@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -18,7 +19,8 @@ INSTALLER = Path(__file__).resolve().parents[1] / "install.sh"
 @unittest.skipUnless(platform.system() in ("Linux", "Darwin"), "Unix installer only")
 class InstallTests(unittest.TestCase):
     def run_case(self, case, *, args=(), releases=None, expected_version="v0.7.8",
-                 expected_error=None, broken_bundle=False, missing_bundle=False, overrides=None):
+                 expected_error=None, broken_bundle=False, missing_bundle=False, overrides=None,
+                 umask=0o022, existing_mode=None, inherited_acl=None):
         system = platform.system()
         machine = platform.machine()
         if system == "Darwin" and machine != "arm64":
@@ -82,27 +84,38 @@ else:
                        MISSING_BUNDLE="1" if missing_bundle else "0")
             env.update(overrides or {})
             target = home / ".microsandbox"
+            acl_root = home
+            created_parents = []
             cwd = work
             if case == "absolute":
                 target = root / "absolute"
+                acl_root = root
                 env["MSB_HOME"] = str(target)
             elif case in ("relative", "relative-spaces", "symlink-cwd"):
                 name = "custom home" if case == "relative-spaces" else "custom-home"
                 env["MSB_HOME"] = "./" + name
                 target = work / name
+                acl_root = work
                 if case == "symlink-cwd":
                     cwd = root / "work-alias"
                     cwd.symlink_to(work, target_is_directory=True)
                     env["PWD"] = str(cwd)
+            elif case == "nested-spaces":
+                env["MSB_HOME"] = "./nested parent/custom home"
+                created_parents = [work / "nested parent"]
+                target = work / "nested parent" / "custom home"
+                acl_root = work
             elif case == "parent":
                 env["MSB_HOME"] = "../custom-home"
                 target = root / "custom-home"
+                acl_root = root
             elif case == "symlink-parent":
                 (root / "physical" / "nested").mkdir(parents=True)
                 (work / "alias").symlink_to(root / "physical" / "nested",
                                            target_is_directory=True)
                 env["MSB_HOME"] = "alias/../custom-home"
                 target = root / "physical" / "custom-home"
+                acl_root = root / "physical"
             if case == "command-symlink-directory":
                 directory_target = root / "other-bin"
                 directory_target.mkdir()
@@ -110,14 +123,40 @@ else:
                 local_bin.mkdir(parents=True)
                 for command in ("msb", "microsandbox"):
                     (local_bin / command).symlink_to(directory_target, target_is_directory=True)
-
+            if inherited_acl is not None:
+                subprocess.run(["setfacl", "-d", "-m", inherited_acl, str(acl_root)],
+                               check=True, capture_output=True, text=True)
+                parent_acl = os.getxattr(acl_root, "system.posix_acl_default")
+                # Prove this filesystem reproduces both the umask-only bug and
+                # mkdir -p -m 700 leaving missing intermediate parents writable.
+                if created_parents:
+                    probe_parent = acl_root / "acl-nested-control"
+                    subprocess.run(["/bin/sh", "-c", 'umask 077; mkdir -p -m 700 "$1"',
+                                    "sh", str(probe_parent / "leaf")], check=True)
+                    self.assertEqual(probe_parent.stat().st_mode & 0o777, 0o775)
+                else:
+                    probe = acl_root / "acl-control"
+                    subprocess.run(["/bin/sh", "-c", 'umask 077; mkdir -p "$1"',
+                                    "sh", str(probe)], check=True)
+                    self.assertEqual(probe.stat().st_mode & 0o777, 0o775)
+            if case == "existing-symlink":
+                physical = root / "shared home"
+                physical.mkdir()
+                target.symlink_to(physical, target_is_directory=True)
+            if existing_mode is not None:
+                target.mkdir(parents=True, exist_ok=True)
+                target.chmod(existing_mode)
+                # Upgrades must keep existing user data and its permissions intact.
+                sentinel = target / "existing-data"
+                sentinel.write_text("keep me")
+                sentinel.chmod(0o640)
             if expected_error:
-                (target / "bin").mkdir(parents=True)
+                (target / "bin").mkdir(parents=True, exist_ok=True)
                 (target / "bin/msb").write_bytes(b"existing binary")
-                (target / "lib").mkdir()
+                (target / "lib").mkdir(exist_ok=True)
                 (target / "lib" / library).write_bytes(b"existing library")
             process = subprocess.run(["/bin/sh", str(INSTALLER), *args], cwd=cwd, env=env,
-                                     text=True, capture_output=True, timeout=10)
+                                     text=True, capture_output=True, timeout=10, umask=umask)
             if expected_error:
                 self.assertNotEqual(process.returncode, 0, process.stdout + process.stderr)
                 self.assertIn(expected_error, process.stdout + process.stderr)
@@ -127,6 +166,27 @@ else:
                 self.assertEqual(list(temp.iterdir()), [])
                 return
             self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+            expected_mode = 0o700 if existing_mode is None else existing_mode
+            self.assertEqual(target.stat().st_mode & 0o777, expected_mode)
+            for parent in created_parents:
+                self.assertEqual(parent.stat().st_mode & 0o777, 0o700, str(parent))
+            for subdir in (target / "bin", target / "lib"):
+                self.assertEqual(subdir.stat().st_mode & 0o022, 0, str(subdir))
+            if inherited_acl is not None:
+                self.assertEqual(os.getxattr(acl_root, "system.posix_acl_default"),
+                                 parent_acl, "installer changed the parent's default ACL")
+            if existing_mode is not None:
+                self.assertEqual(sentinel.read_text(), "keep me")
+                self.assertEqual(sentinel.stat().st_mode & 0o777, 0o640)
+            if existing_mode is not None and existing_mode & 0o022:
+                self.assertIn("group or world writable", process.stdout)
+                warning = next(line for line in process.stdout.splitlines()
+                               if " is group or world writable" in line)
+                warned_path = warning.removeprefix("warn ").split(" is group or world writable", 1)[0]
+                self.assertTrue(Path(warned_path).samefile(target))
+                self.assertIn("chmod 700", process.stdout)
+            else:
+                self.assertNotIn("group or world writable", process.stdout)
             self.assertEqual(list(temp.iterdir()), [], "installer temporary directory leaked")
             self.assertEqual(INSTALLER.read_bytes(), source, "installer source changed")
             if case == "command-symlink-directory":
@@ -150,6 +210,30 @@ else:
                 self.assertTrue(Path(os.readlink(link)).is_absolute(), str(link))
                 self.assertEqual(link.resolve(strict=True), (target / "bin/msb").resolve())
                 self.assertEqual(link.read_bytes(), binary_bytes)
+
+    def test_fresh_home_is_private_under_each_umask(self):
+        for case in ("default", "absolute", "relative-spaces", "nested-spaces"):
+            for mask in (0o000, 0o002, 0o022, 0o077):
+                with self.subTest(case=case, umask=oct(mask)):
+                    self.run_case(case, umask=mask)
+
+    def test_existing_home_permissions_and_data_are_preserved(self):
+        for case in ("default", "absolute", "relative-spaces"):
+            for mode in (0o700, 0o755, 0o775, 0o777):
+                with self.subTest(case=case, mode=oct(mode)):
+                    self.run_case(case, umask=0o002, existing_mode=mode)
+
+    def test_existing_symlink_target_is_not_chmodded(self):
+        self.run_case("existing-symlink", umask=0o002, existing_mode=0o775)
+
+    @unittest.skipUnless(platform.system() == "Linux", "Linux default ACL semantics")
+    def test_fresh_home_is_private_with_inherited_acl(self):
+        self.assertIsNotNone(shutil.which("setfacl"), "install the acl package to run this test")
+        for acl in ("u::rwx,g::rwx,o::rx", "u::rwx,u:65534:rwx,g::rwx,m::rwx,o::rx"):
+            for case in ("default", "relative-spaces", "nested-spaces"):
+                for mask in (0o002, 0o077):
+                    with self.subTest(acl=acl, case=case, umask=oct(mask)):
+                        self.run_case(case, umask=mask, inherited_acl=acl)
 
     def test_default_home(self):
         self.run_case("default")

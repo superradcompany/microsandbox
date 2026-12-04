@@ -184,11 +184,12 @@ Each launch receives its own writable layer. Changes made by one worker do not m
   This worker uses microsandbox's default public-internet profile so OpenCode can reach a configured provider. For sensitive projects, replace it with a deny-by-default allowlist for the provider and source hosts you need, and use [host-held secrets](/sandboxes/secrets) instead of copying credentials into the worker.
 </Note>
 
-Create more workers by changing the sandbox name:
+Create another worker with a new sandbox name and the same CPU and memory settings:
 
 <CodeGroup>
 ```sh macOS & Linux
 msb create --from-snapshot agent-base --checkpoint coding-agent-base --name coding-worker-2 \
+  --cpus 2 --memory 2G \
   --user node --security restricted --max-duration 1m
 msb exec --user node --timeout 1m \
   --rlimit nproc=256 --rlimit nofile=1024 --rlimit fsize=268435456 \
@@ -198,6 +199,7 @@ msb stop coding-worker-2
 
 ```powershell Windows
 msb create --from-snapshot agent-base --checkpoint coding-agent-base --name coding-worker-2 `
+  --cpus 2 --memory 2G `
   --user node --security restricted --max-duration 1m
 msb exec --user node --timeout 1m `
   --rlimit nproc=256 --rlimit nofile=1024 --rlimit fsize=268435456 `

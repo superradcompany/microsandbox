@@ -14,7 +14,7 @@ import time
 
 binary = os.environ["MSB_PATH"]
 # Match CI's public mirror; callers may select an explicit local fixture instead.
-image = os.environ.get("MSB_TEST_IMAGE", "mirror.gcr.io/library/alpine:latest")
+image = os.environ.get("MSB_TEST_IMAGE", "ghcr.io/superradcompany/ci/alpine:latest")
 root = Path(os.environ["GROUP_TEST_OUT"]).resolve()
 root.mkdir(parents=True, exist_ok=False)
 home = root / "home"

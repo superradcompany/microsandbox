@@ -46,7 +46,7 @@ you are trying to remove.
 | Layout | Shared read-only image layers with a writable layer per sandbox | One ext4 disk cloned per sandbox |
 | Best for | Sharing images and maximum portability | Faster creation and filesystem-heavy work |
 | Disk use | Image layers are shared | Each sandbox gets a private clone |
-| Patches and snapshots | Supported | Not supported |
+| Patches and snapshots | Supported | Supported locally |
 | Host needs | None | Copy-on-write support for the fastest cloning |
 
 Keep the layered layout unless creation time or filesystem throughput is a

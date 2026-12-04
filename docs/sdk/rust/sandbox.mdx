@@ -472,7 +472,7 @@ while let Some(snapshot) = stream.next().await {
 
 </Accordion>
 
-Stream resource metrics at a regular interval. Returns an async stream that yields a new snapshot every `interval` duration.
+Stream resource metrics at a regular interval. Returns an async stream that yields a new snapshot every `interval` duration. The stream ends once the sandbox stops, after yielding any snapshots already produced; a restarted sandbox needs a new `metrics_stream` call.
 
 <p className="msb-label">Parameters</p>
 
