@@ -803,12 +803,13 @@ jobs:
           # targets in one pass without running a separate `cargo check`.
           cargo +stable clippy --no-default-features --features net,ssh,keyring -p microsandbox-cli --target ${{ matrix.rust_target }} --all-targets -- -D warnings
 
-      - name: Test runtime bind rootfs, checkpoint, and branch publication
+      - name: Test runtime bind rootfs, directory mounts, checkpoint, and branch publication
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           cargo +stable test --no-default-features --features net,runner -p microsandbox-runtime --lib --target ${{ matrix.rust_target }} -- `
             test_bind_rootfs_backend_exposes_host_file_and_init `
+            test_host_directory_mount_replies_expire_at_once `
             checkpoint::coordinator::tests `
             checkpoint::local_memory::tests
 
