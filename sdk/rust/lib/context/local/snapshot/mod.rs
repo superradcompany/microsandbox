@@ -2,6 +2,7 @@
 
 pub(super) mod archive;
 mod artifact;
+pub(crate) mod cache_binding;
 pub(crate) mod configuration_capture;
 mod copy;
 mod create;
@@ -38,6 +39,7 @@ pub(crate) use create::{
     CHECKPOINT_DIRECTORY, stage_local_branch_closure, validate_checkpoint_owned_inventory,
     validate_owned_inventory,
 };
+pub(crate) use group::validate_group_name;
 pub(crate) use restore::{
     adopt_local_branch_for_child, append_private_writable_head, apply_additional_disks,
     materialize_additional_disks, materialize_checkpoint_child_state,

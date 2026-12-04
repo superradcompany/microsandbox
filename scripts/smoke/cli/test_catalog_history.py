@@ -254,6 +254,23 @@ class CatalogHistoryTests(unittest.TestCase):
         self.assertIn(f"test(={HARNESS.TEST})", command)
         self.assertEqual(command[-2:], ["--test-threads", "1"])
 
+    def test_pre_extracted_archive_uses_remapped_metadata_instead_of_archive_file(self):
+        checksums = self.bundle()
+        fixture = self.root / "fixture"
+        fixture.mkdir()
+        extracted = self.root / "extracted"
+        extracted.mkdir()
+        args = argparse.Namespace(archive=None, extracted_archive=extracted, workspace=self.root,
+                                  output=self.root / "output", cleanup_binary=self.archive)
+        with unittest.mock.patch.object(HARNESS.tempfile, "mkdtemp", return_value=str(fixture)), \
+                unittest.mock.patch.object(HARNESS.urllib.request, "urlopen", side_effect=[io.BytesIO(self.archive.read_bytes()), io.BytesIO(checksums.encode())]), \
+                unittest.mock.patch.object(HARNESS.subprocess, "run") as run, \
+                unittest.mock.patch.object(HARNESS, "cleanup"):
+            HARNESS.execute(args)
+        command = run.call_args.args[0]
+        self.assertNotIn("--archive-file", command)
+        self.assertEqual(command[command.index("--target-dir-remap") + 1], str((extracted / "target").resolve()))
+
     def test_workflow_excludes_exact_fixture_and_runs_dedicated_step(self):
         workflow = (Path(__file__).resolve().parents[3] / ".github/workflows/check.yml").read_text()
         exclusion = f"test(/^{HARNESS.TEST}$/)"

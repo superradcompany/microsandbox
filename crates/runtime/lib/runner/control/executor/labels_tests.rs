@@ -297,6 +297,7 @@ async fn compact_label_update_preserves_large_scripts_and_commits_mixed_desired_
     assert!(delta.len() < 1024);
     let expected_desired = hex::encode(Sha256::digest(before.as_bytes()));
     let digest = f.digest();
+    let labels_set = BTreeMap::from([("added".into(), "PRIVATE_LABEL".into())]);
     update_labels_plan(
         &mut f.journal,
         &f.db,
@@ -306,8 +307,11 @@ async fn compact_label_update_preserves_large_scripts_and_commits_mixed_desired_
             encoded: &delta,
             overrides: None,
         },
-        &BTreeMap::from([("added".into(), "PRIVATE_LABEL".into())]),
-        &["remove".into()],
+        ActiveMetadataUpdate {
+            labels_set: &labels_set,
+            labels_remove: &["remove".into()],
+            exec_defaults: None,
+        },
         |journal, source| journal.confirm(source),
     )
     .await
@@ -343,6 +347,7 @@ async fn compact_label_update_refuses_changed_desired_state_before_journaling() 
         .unwrap();
     let digest = f.digest();
     let expected = hex::encode(Sha256::digest(b"{}"));
+    let labels_set = BTreeMap::from([("added".into(), "PRIVATE_LABEL".into())]);
     let error = update_labels_plan(
         &mut f.journal,
         &f.db,
@@ -352,8 +357,11 @@ async fn compact_label_update_refuses_changed_desired_state_before_journaling() 
             encoded: &delta,
             overrides: None,
         },
-        &BTreeMap::from([("added".into(), "PRIVATE_LABEL".into())]),
-        &[],
+        ActiveMetadataUpdate {
+            labels_set: &labels_set,
+            labels_remove: &[],
+            exec_defaults: None,
+        },
         |journal, source| journal.confirm(source),
     )
     .await
@@ -397,8 +405,11 @@ async fn caller_overrides_and_labels_commit_together_only_for_the_selected_docum
                 encoded: &delta,
                 overrides: Some(&overrides),
             },
-            &set,
-            &[],
+            ActiveMetadataUpdate {
+                labels_set: &set,
+                labels_remove: &[],
+                exec_defaults: None,
+            },
             |journal, source| journal.confirm(source),
         )
         .await;
@@ -424,4 +435,248 @@ async fn caller_overrides_and_labels_commit_together_only_for_the_selected_docum
         serde_json::from_str::<Value>(&stored).unwrap(),
         serde_json::from_str::<Value>(&next).unwrap()
     );
+}
+
+#[tokio::test]
+async fn exec_defaults_update_commits_and_preserves_live_retention_evidence() {
+    let mut f = Fixture::new().await;
+    let keep_digest = Sha256::digest(b"1");
+    let old_digest = Sha256::digest(b"old");
+    let drop_digest = Sha256::digest(b"bye");
+    f.before = serde_json::json!({
+        "env": [
+            {"key": "MODE", "value": "old"},
+            {"key": "DROP_ME", "value": "bye"},
+            {"key": "KEEP", "value": "1"}
+        ],
+        "environment_provenance": {
+            "env": {
+                "MODE": {"digest": old_digest.as_slice(), "origin": "literal"},
+                "DROP_ME": {"digest": drop_digest.as_slice(), "origin": "literal"},
+                "KEEP": {"digest": keep_digest.as_slice(), "origin": "literal"}
+            },
+            "init_env": {}
+        },
+        "runtime": {"workdir": "/old"},
+        "labels": {"existing": "ok"}
+    })
+    .to_string();
+    f.db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "UPDATE sandbox SET config = ?, active_config = ? WHERE id = 1",
+        [f.before.clone().into(), f.before.clone().into()],
+    ))
+    .await
+    .unwrap();
+    f.journal.begin_modify().unwrap();
+    f.journal
+        .confirm(Some(serde_json::from_str(&f.before).unwrap()))
+        .unwrap();
+
+    let desired = serde_json::json!({
+        "env": [
+            {"key": "MODE", "value": "live"},
+            {"key": "KEEP", "value": "1"},
+            {"key": "ADDED", "value": "yes"}
+        ],
+        "runtime": {"workdir": "/app"},
+        "labels": {"existing": "ok"}
+    })
+    .to_string();
+    let delta = microsandbox_protocol::labels_delta::between(&f.before, &desired).unwrap();
+    let digest = f.digest();
+    let generation = f.journal.record().generation;
+    let exec_defaults = ExecDefaultsUpdate {
+        env_set: vec![EnvVar::new("MODE", "live"), EnvVar::new("ADDED", "yes")],
+        env_remove: vec!["DROP_ME".into()],
+        workdir: Some(WorkdirUpdate::Set {
+            path: "/app".into(),
+        }),
+    };
+
+    let empty_labels = BTreeMap::new();
+    update_labels_plan(
+        &mut f.journal,
+        &f.db,
+        &digest,
+        DesiredConfig::Delta {
+            expected: &digest,
+            encoded: &delta,
+            overrides: None,
+        },
+        ActiveMetadataUpdate {
+            labels_set: &empty_labels,
+            labels_remove: &[],
+            exec_defaults: Some(&exec_defaults),
+        },
+        |journal, source| journal.confirm(source),
+    )
+    .await
+    .unwrap();
+
+    let after: Value = serde_json::from_str(&f.active().await).unwrap();
+    assert_eq!(after["runtime"]["workdir"], "/app");
+    assert_eq!(
+        after["env"],
+        serde_json::json!([
+            {"key": "MODE", "value": "live"},
+            {"key": "KEEP", "value": "1"},
+            {"key": "ADDED", "value": "yes"}
+        ])
+    );
+    assert_eq!(
+        after["environment_provenance"]["env"],
+        serde_json::json!({
+            "KEEP": {"digest": keep_digest.as_slice(), "origin": "literal"}
+        })
+    );
+    assert_eq!(f.journal.record().generation, generation + 1);
+    let selected = f
+        .journal
+        .select_live_configuration(&f.db)
+        .await
+        .unwrap()
+        .expect("live retention evidence must remain selectable after env/workdir update");
+    assert_eq!(selected.configuration().source, Some(after));
+}
+
+#[tokio::test]
+async fn mixed_label_and_exec_defaults_update_commits_atomically_with_retention() {
+    let mut f = Fixture::new().await;
+    f.before = serde_json::json!({
+        "env": [{"key": "MODE", "value": "old"}],
+        "runtime": {"workdir": "/old"},
+        "labels": {"remove": "old"}
+    })
+    .to_string();
+    f.db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "UPDATE sandbox SET config = ?, active_config = ? WHERE id = 1",
+        [f.before.clone().into(), f.before.clone().into()],
+    ))
+    .await
+    .unwrap();
+    f.journal.begin_modify().unwrap();
+    f.journal
+        .confirm(Some(serde_json::from_str(&f.before).unwrap()))
+        .unwrap();
+
+    let desired = serde_json::json!({
+        "env": [{"key": "MODE", "value": "live"}],
+        "runtime": {"workdir": "/srv"},
+        "labels": {"team": "core"}
+    })
+    .to_string();
+    let delta = microsandbox_protocol::labels_delta::between(&f.before, &desired).unwrap();
+    let digest = f.digest();
+    let exec_defaults = ExecDefaultsUpdate {
+        env_set: vec![EnvVar::new("MODE", "live")],
+        env_remove: vec![],
+        workdir: Some(WorkdirUpdate::Set {
+            path: "/srv".into(),
+        }),
+    };
+
+    let labels_set = BTreeMap::from([("team".into(), "core".into())]);
+    update_labels_plan(
+        &mut f.journal,
+        &f.db,
+        &digest,
+        DesiredConfig::Delta {
+            expected: &digest,
+            encoded: &delta,
+            overrides: None,
+        },
+        ActiveMetadataUpdate {
+            labels_set: &labels_set,
+            labels_remove: &["remove".into()],
+            exec_defaults: Some(&exec_defaults),
+        },
+        |journal, source| journal.confirm(source),
+    )
+    .await
+    .unwrap();
+
+    let after: Value = serde_json::from_str(&f.active().await).unwrap();
+    assert_eq!(after["labels"], serde_json::json!({"team": "core"}));
+    assert_eq!(
+        after["env"],
+        serde_json::json!([{"key": "MODE", "value": "live"}])
+    );
+    assert_eq!(after["runtime"]["workdir"], "/srv");
+    let selected = f
+        .journal
+        .select_live_configuration(&f.db)
+        .await
+        .unwrap()
+        .expect("mixed live update must keep retention evidence selectable");
+    assert_eq!(selected.configuration().source, Some(after));
+}
+
+#[tokio::test]
+async fn exec_defaults_update_refuses_invalid_or_mismatched_desired_before_journaling() {
+    let cases = [
+        (
+            r#"{"env":[{"key":"A","value":"1"}],"runtime":{"workdir":"/ok"}}"#,
+            ExecDefaultsUpdate {
+                env_set: vec![EnvVar::new("", "1")],
+                ..Default::default()
+            },
+        ),
+        (
+            r#"{"env":[{"key":"A","value":"1"}],"runtime":{"workdir":"/ok"}}"#,
+            ExecDefaultsUpdate {
+                env_set: vec![EnvVar::new("A", "1")],
+                env_remove: vec!["A".into()],
+                workdir: None,
+            },
+        ),
+        (
+            r#"{"env":[],"runtime":{"workdir":"relative"}}"#,
+            ExecDefaultsUpdate {
+                workdir: Some(WorkdirUpdate::Set {
+                    path: "relative".into(),
+                }),
+                ..Default::default()
+            },
+        ),
+        (
+            r#"{"env":[{"key":"A","value":"different"}],"runtime":{"workdir":"/ok"}}"#,
+            ExecDefaultsUpdate {
+                env_set: vec![EnvVar::new("A", "expected")],
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (desired, exec_defaults) in cases {
+        let mut f = Fixture::new().await;
+        let generation = f.journal.record().generation;
+        let digest = f.digest();
+        let expected_desired = hex::encode(Sha256::digest(b"{}"));
+        let delta = microsandbox_protocol::labels_delta::between("{}", desired).unwrap();
+        let empty_labels = BTreeMap::new();
+        let err = update_labels_plan(
+            &mut f.journal,
+            &f.db,
+            &digest,
+            DesiredConfig::Delta {
+                expected: &expected_desired,
+                encoded: &delta,
+                overrides: None,
+            },
+            ActiveMetadataUpdate {
+                labels_set: &empty_labels,
+                labels_remove: &[],
+                exec_defaults: Some(&exec_defaults),
+            },
+            |journal, source| journal.confirm(source),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert_eq!(err.effect, ErrorEffect::None);
+        assert_eq!(f.journal.record().generation, generation);
+        assert_eq!(f.active().await, f.before);
+    }
 }

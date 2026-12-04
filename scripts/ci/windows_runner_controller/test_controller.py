@@ -285,14 +285,26 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(len(discover([reused])), 1)
         for key, value in [('status', 'queued'), ('conclusion', 'skipped'), ('conclusion', 'failure'),
                            ('run_id', 51), ('head_sha', 'b' * 40), ('runner_id', 0),
-                           ('labels', ['self-hosted']), ('name', 'unrelated build')]:
+                           ('labels', ['self-hosted']), ('labels', ['windows-latest-16core']),
+                           ('labels', ['windows-latest', 'extra']), ('name', 'unrelated build')]:
             with self.subTest(key=key, value=value):
                 self.assertFalse(discover([{**build, key: value}]))
+
+        larger_api = GitHub(replace(CFG, build_runners=['windows-latest', 'windows-latest-16core']), lambda: 'synthetic-token')
+        with patch.object(larger_api, 'call', side_effect=lambda method, path, *a, **kw: (
+            {'approval_policy': 'all_external_contributors'} if path.endswith('fork-pr-contributor-approval') else
+            {'workflow_runs': [run] if 'status=queued' in path else []} if '/workflows/' in path else
+            {'jobs': [job, {**build, 'labels': ['windows-latest-16core']}]}
+        )):
+            self.assertEqual(len(list(larger_api.queued())), 1)
 
     def test_approved_fork_is_bound_to_workflow_run_attempt_and_platform(self):
         run, job = job_run()
         self.assertEqual(job['labels'], ['msb-whp-50-2-win10'])
         self.assertIsNotNone(candidate(CFG, run, job, 'all_external_contributors', NOW))
+        merge_group_run = {**run, 'event': 'merge_group', 'head_repository': {'full_name': CFG.repository}}
+        self.assertIsNotNone(candidate(CFG, merge_group_run, job, 'all_external_contributors', NOW))
+        self.assertIsNone(candidate(CFG, {**run, 'event': 'merge_group'}, job, 'all_external_contributors', NOW))
         mutations = [('workflow_id', 43), ('status', 'action_required'), ('path', '.github/workflows/other.yml'), ('run_attempt', 3)]
         for key, value in mutations:
             with self.subTest(key=key):
@@ -303,7 +315,11 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(candidate(CFG, run, {**job, 'name': 'arbitrary command'}, 'all_external_contributors', NOW))
 
     def test_private_configuration_rejects_broad_access_and_unpinned_images(self):
-        for changes in ({'ssh_source': '0.0.0.0/0'}, {'capacity': 3}, {'lifetime': 7200},
+        self.assertEqual(replace(CFG, capacity=6).capacity, 6)
+        self.assertEqual(replace(CFG, build_runners=['windows-latest', 'windows-latest-16core']).build_runners,
+                         ('windows-latest', 'windows-latest-16core'))
+        for changes in ({'ssh_source': '0.0.0.0/0'}, {'capacity': 0}, {'capacity': 7}, {'lifetime': 7200},
+                        {'build_runners': []}, {'build_runners': ['self-hosted']}, {'build_runners': ['bad label']},
                         {'subnet_id': '/subscriptions/another/network'},
                         {'images': {'win10': {**IMAGE, 'version': 'latest'}, 'win11': IMAGE}}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):

@@ -1699,7 +1699,7 @@ mod tests {
                             policy
                                 .evaluate_tcp_egress(dst, &forwarder.shared, source, &handle)
                                 .await,
-                            EgressEvaluation::Allow
+                            (EgressEvaluation::Allow, true)
                         );
                         assert_eq!(
                             hits.load(Ordering::SeqCst),
@@ -1745,7 +1745,7 @@ mod tests {
                     "a missing DNS binding cannot authorize by itself"
                 );
 
-                let result = policy
+                let (result, allowed_by_hostname) = policy
                     .evaluate_tcp_egress(dst, &forwarder.shared, source, &handle)
                     .await;
                 let has_sni = matches!(source, HostnameSource::Sni(_));
@@ -1760,6 +1760,7 @@ mod tests {
                     "source={}, outcome={outcome}",
                     source.label()
                 );
+                assert_eq!(allowed_by_hostname, allowed, "revalidated rule provenance");
                 // No SNI means there is no hostname to revalidate. Explicit
                 // IP denies must also remain final without asking DNS.
                 if !has_sni || matches!(outcome, "explicit-deny" | "wrong-sni") {
@@ -1772,7 +1773,7 @@ mod tests {
                         policy
                             .evaluate_tcp_egress(dst, &forwarder.shared, source, &handle)
                             .await,
-                        EgressEvaluation::Deny
+                        (EgressEvaluation::Deny, false)
                     );
                     assert_eq!(
                         hits.load(Ordering::SeqCst),
@@ -1889,7 +1890,7 @@ mod tests {
         assert!(
             results
                 .into_iter()
-                .all(|result| result == EgressEvaluation::Allow)
+                .all(|result| result == (EgressEvaluation::Allow, true))
         );
         let dns_queries = hits.load(Ordering::SeqCst);
         assert!((1..=8).contains(&dns_queries));
@@ -1944,7 +1945,7 @@ mod tests {
                         &handle
                     )
                     .await,
-                EgressEvaluation::Allow
+                (EgressEvaluation::Allow, true)
             );
             server.await.unwrap();
         }
@@ -2004,7 +2005,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result, EgressEvaluation::Allow);
+        assert_eq!(result, (EgressEvaluation::Allow, true));
         server.await.unwrap();
     }
 
