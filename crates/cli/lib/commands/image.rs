@@ -40,6 +40,9 @@ pub enum ImageCommands {
     /// Show detailed image information.
     Inspect(ImageInspectArgs),
 
+    /// Mark an already-cached image as locally loaded so sandbox create resolves it offline.
+    MarkLocal(ImageMarkLocalArgs),
+
     /// Load an image archive from tar.
     Load(ImageLoadArgs),
 
@@ -75,6 +78,17 @@ pub struct ImageInspectArgs {
     /// Output format (json).
     #[arg(long, value_name = "FORMAT", value_enum)]
     pub format: Option<OutputFormat>,
+}
+
+/// Arguments for `msb image mark-local`.
+#[derive(Debug, Args)]
+pub struct ImageMarkLocalArgs {
+    /// Cached image reference to mark.
+    pub reference: String,
+
+    /// Rootfs representation to validate. Defaults to the configured sandbox default.
+    #[arg(long, value_enum)]
+    pub materialize: Option<pull::PullMaterialization>,
 }
 
 /// Arguments for `msb image load`.
@@ -196,6 +210,7 @@ pub async fn run(args: ImageArgs) -> anyhow::Result<()> {
             .await
         }
         ImageCommands::List(args) => run_list(args).await,
+        ImageCommands::MarkLocal(args) => run_mark_local(args).await,
         ImageCommands::Inspect(args) => run_inspect(args).await,
         ImageCommands::Load(args) => run_load(args).await,
         ImageCommands::Save(args) => run_save(args).await,
@@ -694,6 +709,35 @@ pub async fn run_inspect(args: ImageInspectArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Execute `msb image mark-local`.
+pub async fn run_mark_local(args: ImageMarkLocalArgs) -> anyhow::Result<()> {
+    let backend = crate::commands::common::resolve_local_backend()?;
+    let local = crate::commands::common::local_backend_ref(&backend)?;
+    let materialization =
+        resolve_materialization(args.materialize, &local.config().sandbox_defaults.oci)?;
+    let cache = microsandbox_image::GlobalCache::new(&local.cache_dir())?;
+    let reference: microsandbox_image::Reference = args.reference.parse().map_err(|error| {
+        anyhow::anyhow!("invalid image reference '{}': {error}", args.reference)
+    })?;
+
+    microsandbox_image::mark_local_archive(
+        &cache,
+        &reference,
+        materialization.image_materialization(),
+    )
+    .await?;
+
+    ui::success(
+        "Marked local",
+        &format!(
+            "{} ({})",
+            args.reference,
+            materialization_label(materialization)
+        ),
+    );
+    Ok(())
+}
+
 /// Execute `msb image load` / `msb load`.
 pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
     let backend = crate::commands::common::resolve_local_backend()?;
@@ -943,6 +987,15 @@ fn pull_failure_line(quiet: bool, reference: &str) {
     }
 }
 
+/// Human-readable label for a rootfs materialization.
+fn materialization_label(materialization: pull::PullMaterialization) -> &'static str {
+    match materialization {
+        pull::PullMaterialization::Layered => "layered",
+        pull::PullMaterialization::Flat => "flat",
+        pull::PullMaterialization::All => "all",
+    }
+}
+
 fn resolve_materialization(
     requested: Option<pull::PullMaterialization>,
     defaults: &microsandbox::config::OciSandboxDefaults,
@@ -1025,7 +1078,64 @@ fn truncate_digest(digest: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
+
+    #[test]
+    fn image_mark_local_parses_reference_and_materialization() {
+        #[derive(Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: ImageArgs,
+        }
+
+        let harness =
+            Harness::parse_from(["msb", "mark-local", "myimage:v1", "--materialize", "flat"]);
+
+        match harness.args.command {
+            ImageCommands::MarkLocal(args) => {
+                assert_eq!(args.reference, "myimage:v1");
+                assert!(matches!(
+                    args.materialize,
+                    Some(pull::PullMaterialization::Flat)
+                ));
+            }
+            _ => panic!("expected MarkLocal"),
+        }
+    }
+
+    #[test]
+    fn image_mark_local_defaults_materialization_to_none() {
+        #[derive(Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: ImageArgs,
+        }
+
+        let harness = Harness::parse_from(["msb", "mark-local", "myimage:v1"]);
+
+        match harness.args.command {
+            ImageCommands::MarkLocal(args) => {
+                assert_eq!(args.reference, "myimage:v1");
+                assert_eq!(args.materialize, None);
+            }
+            _ => panic!("expected MarkLocal"),
+        }
+    }
+
+    #[test]
+    fn materialization_label_maps_every_variant() {
+        assert_eq!(
+            materialization_label(pull::PullMaterialization::Layered),
+            "layered"
+        );
+        assert_eq!(
+            materialization_label(pull::PullMaterialization::Flat),
+            "flat"
+        );
+        assert_eq!(materialization_label(pull::PullMaterialization::All), "all");
+    }
 
     #[test]
     fn materialization_inherits_flat_only_when_not_explicit() {

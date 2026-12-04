@@ -30,8 +30,8 @@ use tokio::{
 
 use crate::{
     cache::{
-        self, CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, GlobalCache,
-        VmdkWriteMode, lock::CacheLockGuard,
+        self, CacheAuthProvenance, CachedImageEntry, CachedImageMetadata, CachedLayerMetadata,
+        GlobalCache, VmdkWriteMode, lock::CacheLockGuard,
     },
     config::ImageConfig,
     digest::Digest,
@@ -184,6 +184,30 @@ impl Registry {
         tokio::task::spawn_blocking(move || Self::pull_cached(&cache, &reference, &options))
             .await
             .map_err(|error| ImageError::Io(io::Error::other(error)))?
+    }
+
+    /// Resolve a cached image only when its entry came from a local archive.
+    ///
+    /// Unlike [`Self::pull_cached`], credentialed callers may reuse a
+    /// `local_archive` entry because its provenance does not depend on registry
+    /// authentication. Entries with any other provenance are never returned.
+    /// Returns `None` for `force` and [`PullPolicy::Always`].
+    ///
+    /// Like [`Self::pull_cached`], protection after return requires a retained
+    /// operation scope.
+    pub async fn pull_cached_local_archive_async(
+        cache: &GlobalCache,
+        reference: &oci_client::Reference,
+        options: &PullOptions,
+    ) -> ImageResult<Option<(PullResult, CachedImageMetadata)>> {
+        let cache = cache.clone();
+        let reference = reference.clone();
+        let options = options.clone();
+        tokio::task::spawn_blocking(move || {
+            resolve_cached_local_archive(&cache, &reference, &options)
+        })
+        .await
+        .map_err(|error| ImageError::Io(io::Error::other(error)))?
     }
 
     /// Resolve a pull from any complete cached image metadata matching a manifest digest.
@@ -596,7 +620,6 @@ impl Registry {
             .await?;
         let pull_started_at = Instant::now();
         let ref_str: Arc<str> = reference.to_string().into();
-        let oci_ref = reference;
         let image_lock_path = self.cache.image_lock_path(reference);
         let image_lock_guard = CacheLockGuard::acquire_async(&image_lock_path).await?;
         // Lock files are intentionally never deleted — stable inodes prevent
@@ -648,6 +671,64 @@ impl Registry {
                 reference: reference.to_string(),
             });
         }
+
+        // A legacy `unknown` entry is never served by the unauthenticated fast
+        // path; revalidating it against the registry is what confirms its
+        // provenance. Record whether its backing artifacts are complete so a
+        // failed revalidation can explain what was actually reused. This is a
+        // diagnostic only: a damaged cache artifact must not stop the pull from
+        // reaching the registry and repairing itself, so read failures downgrade
+        // to "completeness unknown" instead of aborting the pull.
+        let unknown_complete = match self.cache.read_image_entry_async(reference).await {
+            Ok(Some(entry)) if entry.pull_auth == CacheAuthProvenance::Unknown => {
+                match crate::provenance::cached_entry_is_complete(
+                    &self.cache,
+                    &entry.metadata,
+                    options.materialization,
+                    &self.platform,
+                )
+                .await
+                {
+                    Ok(complete) => Some(complete),
+                    Err(error) => {
+                        tracing::warn!(
+                            reference = %reference,
+                            %error,
+                            "cannot assess legacy cache completeness; continuing pull"
+                        );
+                        None
+                    }
+                }
+            }
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(
+                    reference = %reference,
+                    %error,
+                    "cannot read legacy cache entry; continuing pull"
+                );
+                None
+            }
+        };
+
+        self.pull_from_registry_scoped(reference, options, progress)
+            .await
+            .map_err(|error| attach_provenance_context(reference, unknown_complete, error))
+    }
+
+    /// Resolve and materialize a pull against the registry.
+    ///
+    /// Runs under the caller's image lock and reference lease; the caller adds
+    /// legacy-provenance context to failures.
+    async fn pull_from_registry_scoped(
+        &self,
+        reference: &oci_client::Reference,
+        options: &PullOptions,
+        progress: Option<PullProgressSender>,
+    ) -> ImageResult<(PullResult, CachedImageMetadata)> {
+        let pull_started_at = Instant::now();
+        let ref_str: Arc<str> = reference.to_string().into();
+        let oci_ref = reference;
 
         // Step 2: Resolve manifest.
         if let Some(ref p) = progress {
@@ -1765,7 +1846,30 @@ fn resolve_cached_pull_result(
     reference: &oci_client::Reference,
     options: &PullOptions,
 ) -> ImageResult<Option<CachedPullInfo>> {
-    resolve_cached_pull_result_for_platform(cache, reference, options, &Platform::host_linux())
+    resolve_cached_pull_result_for_platform(
+        cache,
+        reference,
+        options,
+        &Platform::host_linux(),
+        false,
+    )
+}
+
+/// Resolve a cache entry whose provenance is exactly `local_archive`, for
+/// callers that own the entry regardless of their registry credentials.
+fn resolve_cached_local_archive(
+    cache: &GlobalCache,
+    reference: &oci_client::Reference,
+    options: &PullOptions,
+) -> ImageResult<Option<(PullResult, CachedImageMetadata)>> {
+    Ok(resolve_cached_pull_result_for_platform(
+        cache,
+        reference,
+        options,
+        &Platform::host_linux(),
+        true,
+    )?
+    .map(|cached| (cached.result, cached.metadata)))
 }
 
 fn resolve_cached_pull_result_for_platform(
@@ -1773,18 +1877,17 @@ fn resolve_cached_pull_result_for_platform(
     reference: &oci_client::Reference,
     options: &PullOptions,
     platform: &Platform,
+    credentialed: bool,
 ) -> ImageResult<Option<CachedPullInfo>> {
     if options.force || options.pull_policy == PullPolicy::Always {
         return Ok(None);
     }
 
-    let Some(metadata) = cache.read_image_entry(reference)? else {
+    let Some(entry) = admit_cached_pull_entry(cache.read_image_entry(reference), credentialed)?
+    else {
         return Ok(None);
     };
-    if !metadata.pull_auth.allows_unauthenticated_cache_hit() {
-        return Ok(None);
-    }
-    let metadata = metadata.metadata;
+    let metadata = entry.metadata;
 
     let _leases = match cache.metadata_paths(&metadata) {
         Ok(paths) => cache.lease_paths(paths)?,
@@ -1869,20 +1972,45 @@ async fn resolve_cached_pull_result_async(
     platform: &Platform,
     auth: &oci_client::secrets::RegistryAuth,
 ) -> ImageResult<Option<CachedPullInfo>> {
-    if is_authenticated(auth) || options.force || options.pull_policy == PullPolicy::Always {
+    if options.force || options.pull_policy == PullPolicy::Always {
         return Ok(None);
     }
 
-    let Some(metadata) = cache.read_image_entry_async(reference).await? else {
+    let cached = cache.read_image_entry_async(reference).await;
+    let Some(entry) = admit_cached_pull_entry(cached, is_authenticated(auth))? else {
         return Ok(None);
     };
-    if !metadata.pull_auth.allows_unauthenticated_cache_hit() {
-        return Ok(None);
-    }
-    let metadata = metadata.metadata;
 
-    resolve_cached_metadata_pull_result_async(cache, metadata, options.materialization, platform)
-        .await
+    resolve_cached_metadata_pull_result_async(
+        cache,
+        entry.metadata,
+        options.materialization,
+        platform,
+    )
+    .await
+}
+
+fn admit_cached_pull_entry(
+    cached: ImageResult<Option<CachedImageEntry>>,
+    credentialed: bool,
+) -> ImageResult<Option<CachedImageEntry>> {
+    let entry = match cached {
+        Err(error @ ImageError::Cache { .. }) if credentialed => {
+            // Credentialed pulls used to skip this read. Let the registry
+            // authenticate and repair the entry when its provenance cannot be read.
+            tracing::warn!(%error, "cannot read cached image metadata; continuing pull");
+            return Ok(None);
+        }
+        result => result?,
+    };
+
+    Ok(entry.filter(|entry| {
+        if credentialed {
+            entry.pull_auth == CacheAuthProvenance::LocalArchive
+        } else {
+            entry.pull_auth.allows_unauthenticated_cache_hit()
+        }
+    }))
 }
 
 async fn resolve_cached_pull_result_by_manifest_digest_async(
@@ -2034,6 +2162,23 @@ fn pull_auth_provenance(auth: &oci_client::secrets::RegistryAuth) -> CacheAuthPr
     }
 }
 
+/// Attach legacy-provenance context when revalidating an `unknown` cache entry
+/// failed. Passes the original error through untouched for other entries.
+fn attach_provenance_context(
+    reference: &oci_client::Reference,
+    unknown_complete: Option<bool>,
+    error: ImageError,
+) -> ImageError {
+    match unknown_complete {
+        Some(complete) => ImageError::CacheProvenanceUnverified {
+            reference: reference.to_string(),
+            complete,
+            source: Box::new(error),
+        },
+        None => error,
+    }
+}
+
 fn json_bytes_to_string(bytes: &[u8], context: &str) -> ImageResult<String> {
     std::str::from_utf8(bytes)
         .map(str::to_owned)
@@ -2055,8 +2200,12 @@ mod tests {
         read_erofs_layer_metadata, resolve_cached_metadata_pull_result_async,
         resolve_cached_pull_result, resolve_platform_digest,
     };
+    use crate::provenance::{cached_entry_is_complete, mark_local_archive};
     use crate::{
-        cache::{CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, GlobalCache},
+        cache::{
+            CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, GlobalCache,
+            lock::CacheLockGuard,
+        },
         config::ImageConfig,
         digest::Digest,
         erofs,
@@ -2067,6 +2216,298 @@ mod tests {
             FileData, FileTree, InodeMetadata, RegularFileId, RegularFileNode, TreeNode, Xattr,
         },
     };
+
+    #[tokio::test]
+    async fn mark_local_archive_refuses_missing_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/missing:v1".parse().unwrap();
+        let error = mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ImageError::NotCached { .. }));
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_promotes_complete_unknown_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/complete:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::LocalArchive
+        );
+
+        // The unauthenticated zero-network cache path must serve the marked entry.
+        assert!(
+            super::Registry::pull_cached_async(
+                &cache,
+                &reference,
+                &PullOptions {
+                    pull_policy: PullPolicy::IfMissing,
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_promotes_complete_anonymous_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/anon:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Anonymous,
+            )
+            .await
+            .unwrap();
+
+        mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::LocalArchive
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_refuses_incomplete_unknown_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/partial:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true, false]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        let error = mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ImageError::LocalArchiveIncomplete { .. }));
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_refuses_a_truncated_layered_descriptor() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference = "example.com/local/truncated:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_async(&reference, &metadata)
+            .await
+            .unwrap();
+        let descriptor = cache.vmdk_path(&parse_digest(&metadata.manifest_digest));
+        std::fs::write(descriptor, []).unwrap();
+
+        let error = mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, ImageError::LocalArchiveIncomplete { .. }));
+        let entry = cache.read_image_entry(&reference).unwrap().unwrap();
+        assert_eq!(entry.pull_auth, CacheAuthProvenance::Unknown);
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_refuses_authenticated_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/private:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Authenticated,
+            )
+            .await
+            .unwrap();
+
+        let error = mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ImageError::ProvenanceNotMarkable { .. }));
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::Authenticated
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_serializes_with_concurrent_provenance_change() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/race:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        // Hold the per-reference image lock the way a concurrent credentialed pull
+        // would, then start the mark. The mark must block until the lock is released
+        // so that it cannot read a stale provenance and overwrite a revalidated one.
+        let lock_guard = CacheLockGuard::acquire_async(&cache.image_lock_path(&reference))
+            .await
+            .unwrap();
+
+        let mark_cache = cache.clone();
+        let mark_reference = reference.clone();
+        let mut mark = tokio::spawn(async move {
+            mark_local_archive(&mark_cache, &mark_reference, RootfsMaterialization::Layered).await
+        });
+
+        // While the lock is held, the mark must not be able to complete.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut mark)
+                .await
+                .is_err(),
+            "mark_local_archive must block on the per-reference image lock"
+        );
+
+        // A concurrent credentialed revalidation publishes `Authenticated` before
+        // releasing the lock. The blocked mark must observe it and refuse.
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Authenticated,
+            )
+            .await
+            .unwrap();
+        drop(lock_guard);
+
+        let error = mark.await.unwrap().unwrap_err();
+        assert!(matches!(error, ImageError::ProvenanceNotMarkable { .. }));
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::Authenticated
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_is_idempotent_and_materialization_scoped() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/idem:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::LocalArchive,
+            )
+            .await
+            .unwrap();
+
+        // Already local: succeeds unchanged.
+        mark_local_archive(&cache, &reference, RootfsMaterialization::Layered)
+            .await
+            .unwrap();
+
+        // Layered fixture has no flat ref, so a flat-scoped mark is incomplete.
+        assert!(
+            !cached_entry_is_complete(
+                &cache,
+                &metadata,
+                RootfsMaterialization::Flat,
+                &Platform::host_linux()
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_local_archive_refuses_already_local_incomplete_for_materialization() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference =
+            "example.com/local/local-partial:v1".parse().unwrap();
+        // A layered-only fixture: complete for `Layered`, but it has no flat ref.
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::LocalArchive,
+            )
+            .await
+            .unwrap();
+
+        // The entry is already `local_archive` but cannot serve a flat create, so
+        // marking it flat must fail rather than report false success.
+        let error = mark_local_archive(&cache, &reference, RootfsMaterialization::Flat)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ImageError::LocalArchiveIncomplete { .. }));
+
+        // The failed mark must not alter the recorded provenance.
+        assert_eq!(
+            cache
+                .read_image_entry(&reference)
+                .unwrap()
+                .unwrap()
+                .pull_auth,
+            CacheAuthProvenance::LocalArchive
+        );
+    }
 
     #[test]
     fn test_platform_resolver_prefers_exact_variant() {
@@ -2822,7 +3263,12 @@ mod tests {
             let manifest_digest = parse_digest(&metadata.manifest_digest);
             erofs::write_erofs(&FileTree::new(), &cache.fsmeta_erofs_path(&manifest_digest))
                 .unwrap();
-            std::fs::write(cache.vmdk_path(&manifest_digest), b"# VMDK fixture").unwrap();
+            let diff_ids = metadata
+                .layers
+                .iter()
+                .map(|layer| parse_digest(&layer.diff_id))
+                .collect::<Vec<_>>();
+            cache.rewrite_vmdk(&manifest_digest, &diff_ids).unwrap();
         }
 
         metadata
@@ -3352,8 +3798,7 @@ mod tests {
         let error = registry
             .pull(&reference, &PullOptions::default())
             .await
-            .err()
-            .expect("invalid manifest digest must be rejected");
+            .expect_err("invalid manifest digest must be rejected");
         assert!(
             matches!(
                 error,
@@ -3416,8 +3861,7 @@ mod tests {
             let error = registry
                 .pull(&reference, &PullOptions::default())
                 .await
-                .err()
-                .expect("invalid manifest digest must be rejected");
+                .expect_err("invalid manifest digest must be rejected");
             assert!(
                 matches!(
                     error,
@@ -3491,6 +3935,154 @@ mod tests {
             other_auth_registry.pull(&reference, &never).await,
             Err(ImageError::NotCached { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn authenticated_pull_serves_local_archive_from_cache_without_registry() {
+        let server = MockOciRegistry::start(None);
+        let reference = server.reference("library/local:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::LocalArchive,
+            )
+            .await
+            .unwrap();
+        let requests_before = server.manifest_requests();
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            ..Default::default()
+        };
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .auth(crate::RegistryAuth::Basic {
+                username: "tenant-a".into(),
+                password: "secret-a".into(),
+            })
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let result = registry.pull(&reference, &options).await.unwrap();
+        assert!(result.cached);
+        assert_eq!(server.manifest_requests(), requests_before);
+    }
+
+    #[tokio::test]
+    async fn authenticated_pull_does_not_serve_anonymous_cache() {
+        let server = MockOciRegistry::start(None);
+        let reference = server.reference("library/anon:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        // `write_cached_image_fixture` records `Anonymous`, which a credentialed
+        // caller must not reuse.
+        write_cached_image_fixture(&cache, &reference, &[true]);
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            ..Default::default()
+        };
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .auth(crate::RegistryAuth::Basic {
+                username: "tenant-a".into(),
+                password: "secret-a".into(),
+            })
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        // Authenticated caller must not reuse the anonymous entry: a fresh pull occurs.
+        let requests_before = server.manifest_requests();
+        let _ = registry.pull(&reference, &options).await.unwrap();
+        assert!(server.manifest_requests() > requests_before);
+    }
+
+    #[tokio::test]
+    async fn authenticated_pull_recovers_unreadable_image_metadata() {
+        let server = MockOciRegistry::start(Some("Basic dGVuYW50LWE6c2VjcmV0LWE="));
+        let reference = server.reference("library/damaged-cache:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .auth(crate::RegistryAuth::Basic {
+                username: "tenant-a".into(),
+                password: "secret-a".into(),
+            })
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+        let options = PullOptions::default();
+        let original = registry.pull(&reference, &options).await.unwrap();
+        std::fs::write(cache.image_metadata_path(&reference), [0xff]).unwrap();
+        let requests_before = server.manifest_requests();
+
+        let fast_path =
+            super::Registry::pull_cached_local_archive_async(&cache, &reference, &options).await;
+        let pulled = registry.pull(&reference, &options).await;
+
+        assert!(matches!(fast_path, Ok(None)), "{fast_path:?}");
+        assert_eq!(pulled.unwrap().manifest_digest, original.manifest_digest);
+        assert!(server.manifest_requests() > requests_before);
+        let entry = cache.read_image_entry(&reference).unwrap().unwrap();
+        assert_eq!(entry.pull_auth, CacheAuthProvenance::Authenticated);
+    }
+
+    #[tokio::test]
+    async fn pull_cached_local_archive_only_returns_local_archive_and_honors_force() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "example.com/local/cache:v1".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::LocalArchive,
+            )
+            .await
+            .unwrap();
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            ..Default::default()
+        };
+
+        assert!(
+            super::Registry::pull_cached_local_archive_async(&cache, &reference, &options)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let forced = PullOptions {
+            force: true,
+            ..options.clone()
+        };
+        assert!(
+            super::Registry::pull_cached_local_archive_async(&cache, &reference, &forced)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Anonymous entries are not returned by the local-archive entry point.
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Anonymous,
+            )
+            .await
+            .unwrap();
+        assert!(
+            super::Registry::pull_cached_local_archive_async(&cache, &reference, &options)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -3662,6 +4254,158 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn attach_provenance_context_passes_through_without_unknown_entry() {
+        let reference: oci_client::Reference = "example.com/a/b:v1".parse().unwrap();
+        let error = ImageError::NotCached {
+            reference: reference.to_string(),
+        };
+        assert!(matches!(
+            super::attach_provenance_context(&reference, None, error),
+            ImageError::NotCached { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn unknown_entry_failed_revalidation_reports_provenance_context() {
+        let server = MockOciRegistry::start(Some("Basic dGVuYW50LWE6c2VjcmV0LWE="));
+        let reference = server.reference("library/legacy:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            ..Default::default()
+        };
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let error = registry.pull(&reference, &options).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ImageError::CacheProvenanceUnverified { complete: true, .. }
+            ),
+            "expected complete provenance context, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("marked as locally loaded"),
+            "complete remedy missing from {message:?}"
+        );
+        assert!(
+            message.contains("registry credentials"),
+            "complete remedy missing from {message:?}"
+        );
+        assert!(
+            message.contains("registry error"),
+            "underlying registry cause missing from {message:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_unknown_entry_failed_revalidation_reports_incomplete() {
+        let server = MockOciRegistry::start(Some("Basic dGVuYW50LWE6c2VjcmV0LWE="));
+        let reference = server.reference("library/legacy-partial:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true, false]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            ..Default::default()
+        };
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let error = registry.pull(&reference, &options).await.unwrap_err();
+        assert!(matches!(
+            error,
+            ImageError::CacheProvenanceUnverified {
+                complete: false,
+                ..
+            }
+        ));
+        let message = error.to_string();
+        assert!(
+            message.contains("re-load it from its archive"),
+            "incomplete remedy missing from {message:?}"
+        );
+        assert!(
+            !message.contains("marked as locally loaded"),
+            "incomplete remedy must not suggest the local-archive mark: {message:?}"
+        );
+        assert!(
+            message.contains("registry error"),
+            "underlying registry cause missing from {message:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_flat_ref_does_not_block_legacy_entry_revalidation() {
+        let server = MockOciRegistry::start(Some("Basic dGVuYW50LWE6c2VjcmV0LWE="));
+        let reference = server.reference("library/legacy-corrupt-flat:v1");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Unknown,
+            )
+            .await
+            .unwrap();
+
+        // A flat reference that is not valid UTF-8 cannot be parsed. The
+        // completeness check is diagnostic only, so it must not turn the read
+        // failure into a pull failure; otherwise a pull could never reach the
+        // registry and repair the damaged entry.
+        let manifest_digest = parse_digest(&metadata.manifest_digest);
+        std::fs::write(
+            cache.flat_ref_path(&manifest_digest),
+            [0xff, 0xfe, 0x00, 0x01],
+        )
+        .unwrap();
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::IfMissing,
+            materialization: RootfsMaterialization::Flat,
+            ..Default::default()
+        };
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let error = registry.pull(&reference, &options).await.unwrap_err();
+        assert!(
+            !matches!(error, ImageError::Cache { .. }),
+            "corrupt flat ref must not abort the pull before the registry: {error:?}"
         );
     }
 

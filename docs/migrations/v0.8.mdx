@@ -264,6 +264,18 @@ A package download size differs from its installed size. Include the platform na
 
 Use `remote.NewContext(path, apiKey)` with `MSB_API_URL` or the hosted default; `remote.NewContextWithURL(path, url, apiKey)` selects an explicit endpoint. The path selects the native library, not the remote service.
 
+## Images loaded from local archives
+
+Releases before v0.8 did not record `pull_auth` provenance for an image imported with `msb load`. After upgrading, creating a sandbox from such an image can trigger a registry pull and fail with `Not authorized`, even though its layers are cached locally.
+
+Re-run `msb image load` from the original archive to install the image with recorded provenance. If the archive is no longer available, mark the cached image explicitly:
+
+```bash
+msb image mark-local my-image:latest
+```
+
+`msb image mark-local` records `local_archive` provenance offline. It targets the default cache only; caches isolated per sandbox with `image_cache_dir` are not covered. It validates one rootfs layout, the configured default unless `--materialize` is given; when a sandbox overrides `oci.root_disk`, pass that same layout so the completeness check matches what create will use.
+
 ## Existing local storage
 
 The protected storage layout was introduced in v0.7.12. It is not a new v0.8 migration. If an older sandbox cannot start because its storage needs attention, use [Sandbox storage migration](/migrations/v0.7#sandbox-storage-migration). Do not recreate the sandbox or remove migration records to bypass a refusal.
