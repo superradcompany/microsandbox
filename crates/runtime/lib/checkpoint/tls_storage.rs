@@ -13,6 +13,39 @@ pub(super) const STORE: &str = "sandbox-tls";
 pub(super) const PROFILE_STORE: &str = "microsandbox-credentials";
 
 //--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(any(windows, feature = "net"))]
+pub(super) enum LookupError {
+    Storage(String),
+    #[cfg(windows)]
+    UnverifiedLocal(String),
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(any(windows, feature = "net"))]
+impl From<String> for LookupError {
+    fn from(error: String) -> Self {
+        Self::Storage(error)
+    }
+}
+
+#[cfg(any(windows, feature = "net"))]
+impl From<LookupError> for String {
+    fn from(error: LookupError) -> Self {
+        match error {
+            LookupError::Storage(error) => error,
+            #[cfg(windows)]
+            LookupError::UnverifiedLocal(error) => error,
+        }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
@@ -29,20 +62,22 @@ pub(super) fn key_home(
     home: &Path,
     entry: &Path,
     create: bool,
-) -> Result<Option<namespace::ConfigurationHome>, String> {
+) -> Result<Option<namespace::ConfigurationHome>, LookupError> {
     let local_entry = entry_exists(&home.join(entry))?;
     #[cfg(not(windows))]
     {
         if !local_entry && !create {
             return Ok(None);
         }
-        namespace::configuration_home(home).map(Some)
+        namespace::configuration_home(home)
+            .map(Some)
+            .map_err(Into::into)
     }
     #[cfg(windows)]
     {
         let local = namespace::configuration_home(home);
         if local_entry && local.is_ok() {
-            return local.map(Some);
+            return local.map(Some).map_err(Into::into);
         }
 
         // A private entry may predate an ACL change. Never mint a second
@@ -53,8 +88,10 @@ pub(super) fn key_home(
         {
             return Ok(Some(profile));
         }
-        if local_entry || create {
-            local.map(Some)
+        if local_entry {
+            local.map(Some).map_err(LookupError::UnverifiedLocal)
+        } else if create {
+            local.map(Some).map_err(Into::into)
         } else {
             Ok(None)
         }
@@ -121,8 +158,25 @@ fn profile_key_home(
 
 /// Called while holding catalog ownership of the ID, before releasing its row.
 pub fn remove_sandbox_identity(home: &Path, id: i32) -> Result<(), String> {
+    remove_identity(home, id, false)
+}
+
+/// An explicit removal can leave an unverified legacy directory for the owner.
+/// Background recovery retains its catalog row and retries on cleanup failures.
+pub fn remove_sandbox_identity_explicitly(home: &Path, id: i32) -> Result<(), String> {
+    remove_identity(home, id, true)
+}
+
+fn remove_identity(home: &Path, id: i32, _explicit: bool) -> Result<(), String> {
     #[cfg(windows)]
-    let storage = key_home(home, &Path::new(STORE).join(id.to_string()), false)?;
+    let storage = match key_home(home, &Path::new(STORE).join(id.to_string()), false) {
+        Err(LookupError::UnverifiedLocal(_)) if _explicit => {
+            let path = identity_path(home, id).join("ca.key");
+            tracing::warn!(target: "msb::user_warning", "left the old TLS key at {} because its folder could not be verified", path.display());
+            return Ok(());
+        }
+        result => result?,
+    };
     #[cfg(windows)]
     let Some(home) = storage.as_ref().map(|storage| storage.path.as_path()) else {
         return Ok(());

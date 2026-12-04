@@ -287,6 +287,14 @@ pub fn verify_ancestor(file: &File) -> io::Result<()> {
     windows::verify_policy(file, windows::Policy::Ancestor)
 }
 
+/// Check whether untrusted users could replace an existing owner-private child
+/// in this pinned directory. The caller opens the child relative to the handle
+/// and verifies its own ACL. This check does not authorize creating a child.
+#[cfg(windows)]
+pub fn verify_existing_children(file: &File) -> io::Result<()> {
+    windows::verify_policy(file, windows::Policy::ExistingChildren)
+}
+
 /// Verify a Windows directory before publishing new host-managed children beneath it.
 /// Unlike an existing ancestor, its inherited grants must not authorize another account
 /// to modify the new files, even when the grant does not apply to the directory itself.
@@ -438,6 +446,7 @@ mod windows {
     pub(super) enum Policy {
         Private,
         Ancestor,
+        ExistingChildren,
         Publication,
         ReadSource,
     }
@@ -578,6 +587,7 @@ mod windows {
             let object = DELETE | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
             match self {
                 Self::Private => mask != 0,
+                Self::ExistingChildren => mask & namespace != 0,
                 Self::Ancestor => {
                     // Modify includes DELETE on this object, not DELETE_CHILD. The NTFS
                     // root has no parent entry to rename and contains the selected child.
@@ -716,8 +726,10 @@ mod windows {
             assert!(!Policy::Ancestor.rejects_grant(&root, modify));
             assert!(Policy::Ancestor.rejects_grant(&windows, modify));
             assert!(Policy::Publication.rejects_grant(&root, modify));
+            assert!(!Policy::ExistingChildren.rejects_grant(&windows, modify));
             for right in [FILE_DELETE_CHILD, WRITE_DAC, WRITE_OWNER] {
                 assert!(Policy::Ancestor.rejects_grant(&root, modify | right));
+                assert!(Policy::ExistingChildren.rejects_grant(&windows, modify | right));
             }
         }
     }

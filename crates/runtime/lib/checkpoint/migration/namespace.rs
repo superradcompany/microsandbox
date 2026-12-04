@@ -66,7 +66,7 @@ pub(super) fn acquire(
 #[cfg(any(windows, feature = "net", feature = "client"))]
 pub(in crate::checkpoint) fn configuration_home(home: &Path) -> Result<ConfigurationHome, String> {
     let lexical = acquire_parents(vec![home.to_owned()], true, false)?;
-    let path = fs::canonicalize(home).map_err(|e| failure(home, &e))?;
+    let path = fs::canonicalize(home).map_err(|e| path_error("resolve storage home", home, e))?;
     let target = acquire_parents(vec![path.clone()], true, true)?;
     Ok(ConfigurationHome {
         path,
@@ -80,17 +80,25 @@ pub(in crate::checkpoint) fn configuration_home(home: &Path) -> Result<Configura
 /// other home's credential store. Only the new profile path holds key material.
 #[cfg(windows)]
 pub(in crate::checkpoint) fn windows_catalog_scope(catalog: &Path) -> Result<String, String> {
+    Ok(pin_windows_catalog(catalog)?.1)
+}
+
+/// Keep the lexical chain pinned through the catalog. Credential readers may
+/// use the retained home handle for relative, no-follow reads of existing keys.
+#[cfg(windows)]
+fn pin_windows_catalog(catalog: &Path) -> Result<(Vec<File>, String), String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
 
-    let absolute = std::path::absolute(catalog).map_err(|e| failure(catalog, &e))?;
+    let absolute = std::path::absolute(catalog)
+        .map_err(|e| path_error("resolve catalog directory", catalog, e))?;
     let mut chain = absolute.ancestors().collect::<Vec<_>>();
     chain.reverse();
     let pins = chain
         .into_iter()
         .map(|path| open_directory(path, true))
         .collect::<Result<Vec<_>, _>>()?;
-    let [.., home, directory] = pins.as_slice() else {
+    let ([.., home, directory], Some(home_path)) = (pins.as_slice(), absolute.parent()) else {
         return Err("TLS storage has no owning home directory".into());
     };
     // A network server supplies its own file IDs. Require a local volume
@@ -114,20 +122,41 @@ pub(in crate::checkpoint) fn windows_catalog_scope(catalog: &Path) -> Result<Str
         .map(|(guid, _)| guid)
         .filter(|guid| guid.len() == 36 && guid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
         .ok_or("shared TLS storage requires stable local Windows volume and folder identities")?;
-    let identity = |file| {
+    let identity = |file, path: &Path| {
         let (_, high, low) = super::super::memory_cache::windows_file_identity(file)
-            .map_err(|e| failure(catalog, &e))?;
+            .map_err(|e| path_error("read directory identity", path, e))?;
         if high == 0 && low == 0 {
             return Err("shared TLS storage requires stable folder identities".to_owned());
         }
         Ok(format!("{high:08x}{low:08x}"))
     };
-    Ok(format!(
+    let scope = format!(
         "{}-{}-{}",
         guid.to_ascii_lowercase(),
-        identity(home)?,
-        identity(directory)?
-    ))
+        identity(home, home_path)?,
+        identity(directory, &absolute)?
+    );
+    Ok((pins, scope))
+}
+
+/// 0.8.3 stored the wrapping key per home. A catalog row or filename from the
+/// database confers no authority to read it. Pin the actual home and open its
+/// private store by handle; its parent must protect the existing store entry.
+/// Callers authenticate the signer or checkpoint before using its credential.
+#[cfg(all(windows, feature = "net"))]
+pub(in crate::checkpoint) fn legacy_tls_store(home: &Path, store: &str) -> Result<File, String> {
+    let (pins, _) = pin_windows_catalog(&home.join(microsandbox_utils::DB_SUBDIR))?;
+    let [.., home_handle, _catalog] = pins.as_slice() else {
+        return Err("missing TLS catalog directory".into());
+    };
+    microsandbox_utils::private_file::verify_existing_children(home_handle)
+        .map_err(|e| path_error("verify legacy TLS store parent", home, e))?;
+    let store_path = home.join(store);
+    let directory = io::subdirectory(home_handle, Path::new(store))
+        .map_err(|e| path_error("open legacy TLS store", &store_path, e))?;
+    microsandbox_utils::private_file::verify(&directory)
+        .map_err(|e| path_error("verify legacy TLS store permissions", &store_path, e))?;
+    Ok(directory)
 }
 
 pub(super) fn private_parent(path: &Path) -> Result<Guard, String> {
@@ -177,7 +206,8 @@ pub fn open_preview_cache_file(cache: &Path, relative: &Path) -> Result<File, St
     }
     #[cfg(unix)]
     let private = {
-        let actual = fs::canonicalize(&parent).map_err(|error| failure(&parent, &error))?;
+        let actual = fs::canonicalize(&parent)
+            .map_err(|error| path_error("resolve cache directory", &parent, error))?;
         guard
             .private_boundaries
             .iter()
@@ -198,7 +228,8 @@ pub(in crate::checkpoint) fn acquire_parents(
 ) -> Result<Guard, String> {
     let mut paths = BTreeMap::<PathBuf, bool>::new();
     for parent in parents {
-        let absolute = std::path::absolute(&parent).map_err(|error| failure(&parent, &error))?;
+        let absolute = std::path::absolute(&parent)
+            .map_err(|error| path_error("resolve storage directory", &parent, error))?;
         add_ancestors(&mut paths, &absolute, publication)?;
     }
     // Preserve legacy spellings and normal system aliases (/tmp and /var on Mac). Check
@@ -215,7 +246,8 @@ pub(in crate::checkpoint) fn acquire_parents(
             break;
         }
         for (path, publication) in pending {
-            let canonical = fs::canonicalize(&path).map_err(|error| failure(&path, &error))?;
+            let canonical = fs::canonicalize(&path)
+                .map_err(|error| path_error("resolve storage directory", &path, error))?;
             add_ancestors(&mut paths, &canonical, publication)?;
             expanded.insert(path);
         }
@@ -225,7 +257,8 @@ pub(in crate::checkpoint) fn acquire_parents(
     #[cfg(unix)]
     let mut private_boundaries = Vec::<PathBuf>::new();
     for (path, publication_parent) in paths {
-        let metadata = fs::symlink_metadata(&path).map_err(|error| failure(&path, &error))?;
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| path_error("inspect storage directory", &path, error))?;
         #[cfg(unix)]
         if metadata.file_type().is_symlink() {
             // Parent authority is checked in this same inventory. On Mac a symlink's
@@ -233,15 +266,16 @@ pub(in crate::checkpoint) fn acquire_parents(
             // and the containing directory's permissions alone are insufficient.
             if publication_parent {
                 return Err(format!(
-                    "migration destination namespace {} has an untrusted alias",
+                    "cannot verify storage permissions on '{}': untrusted alias",
                     path.display()
                 ));
             }
             microsandbox_db::private_storage::verify_symbolic_link_authority(&path)
-                .map_err(|error| failure(&path, &error))?;
+                .map_err(|error| permission_error(&path, &error))?;
             continue;
         }
-        io::reject_link(&metadata)?;
+        io::reject_link(&metadata)
+            .map_err(|error| path_error("check storage directory", &path, error))?;
         let file = open_directory(&path, execution && publication_parent)?;
         #[cfg(unix)]
         let closed = private_boundaries
@@ -253,14 +287,14 @@ pub(in crate::checkpoint) fn acquire_parents(
             // Unix traversal through an owner-private ancestor excludes other accounts,
             // including when a safe descendant inherited umask 0002. This exemption must
             // never apply on Windows, whose usual tokens bypass ancestor traversal checks.
-            verify_owner(&file).map_err(|error| failure(&path, &error))?;
+            verify_owner(&file).map_err(|error| permission_error(&path, &error))?;
         } else {
             microsandbox_db::private_storage::verify_directory_authority(&file, publication_parent)
-                .map_err(|error| failure(&path, &error))?;
+                .map_err(|error| permission_error(&path, &error))?;
         }
         #[cfg(unix)]
         if microsandbox_db::private_storage::is_private_directory_boundary(&file)
-            .map_err(|error| failure(&path, &error))?
+            .map_err(|error| permission_error(&path, &error))?
         {
             // The helper checks the actual FD. On Mac, harmless deny/owner-only ACLs
             // remain private, but untrusted ACL grants prevent a mode0700 exemption.
@@ -284,7 +318,7 @@ fn optional_parent(path: &Path, parents: &mut Vec<PathBuf>) -> Result<(), String
     match fs::symlink_metadata(path) {
         Ok(_) => parents.push(path.to_path_buf()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(failure(path, &error)),
+        Err(error) => return Err(path_error("inspect storage directory", path, error)),
     }
     Ok(())
 }
@@ -344,8 +378,12 @@ fn open_directory(path: &Path, deny_delete: bool) -> Result<File, String> {
             )
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
-            .map_err(|error| failure(path, &error))?;
-        io::reject_link(&file.metadata().map_err(|error| failure(path, &error))?)?;
+            .map_err(|error| path_error("open storage directory", path, error))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| path_error("inspect storage directory", path, error))?;
+        io::reject_link(&metadata)
+            .map_err(|error| path_error("check storage directory", path, error))?;
         Ok(file)
     }
     #[cfg(not(windows))]
@@ -356,20 +394,28 @@ fn open_directory(path: &Path, deny_delete: bool) -> Result<File, String> {
         let file = if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
             let parent =
                 cap_primitives::fs::open_ambient_dir(parent, cap_primitives::ambient_authority())
-                    .map_err(|error| failure(path, &error))?;
+                    .map_err(|error| path_error("open storage directory", parent, error))?;
             cap_primitives::fs::open_dir_nofollow(&parent, Path::new(name))
         } else {
             cap_primitives::fs::open_ambient_dir(path, cap_primitives::ambient_authority())
         }
-        .map_err(|error| failure(path, &error))?;
-        io::reject_link(&file.metadata().map_err(|error| failure(path, &error))?)?;
+        .map_err(|error| path_error("open storage directory", path, error))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| path_error("inspect storage directory", path, error))?;
+        io::reject_link(&metadata)
+            .map_err(|error| path_error("check storage directory", path, error))?;
         Ok(file)
     }
 }
 
-fn failure(path: &Path, error: &std::io::Error) -> String {
+fn path_error(operation: &str, path: &Path, error: impl std::fmt::Display) -> String {
+    format!("{operation} '{}': {error}", path.display())
+}
+
+fn permission_error(path: &Path, error: &std::io::Error) -> String {
     format!(
-        "migration destination namespace {} is not protected from other accounts: {error}; preserve the storage and secure its permissions before retrying",
+        "cannot verify storage permissions on '{}': {error}; preserve the storage and secure its permissions before retrying",
         path.display()
     )
 }
@@ -437,7 +483,7 @@ mod tests {
         let before = fs::metadata(&runtime).unwrap();
         for execution in [false, true] {
             let error = acquire(&runtime, &bindings, execution).err().unwrap();
-            assert!(error.contains("destination namespace"), "{error}");
+            assert!(error.contains("verify storage permissions on"), "{error}");
         }
         let after = fs::metadata(&runtime).unwrap();
         assert_eq!(before.mode(), after.mode());
@@ -496,7 +542,7 @@ mod tests {
                 .success()
         );
         let error = acquire(&lexical_runtime, &bindings, false).err().unwrap();
-        assert!(error.contains("destination namespace"), "{error}");
+        assert!(error.contains("verify storage permissions on"), "{error}");
         assert_eq!(fs::read_link(&alias).unwrap(), storage);
         assert_eq!(fs::read_dir(real_runtime).unwrap().count(), 0);
     }
@@ -552,7 +598,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            error.contains(&format!("namespace {} ", home.display())),
+            error.contains(&format!("permissions on '{}'", home.display())),
             "{error}"
         );
         grant(&home, "(RX)");
@@ -564,7 +610,7 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(
-                error.contains(&format!("namespace {} ", tools.display())),
+                error.contains(&format!("permissions on '{}'", tools.display())),
                 "{error}"
             );
         }
@@ -587,7 +633,7 @@ mod tests {
         );
         for execution in [false, true] {
             let error = acquire(&runtime, &bindings, execution).err().unwrap();
-            assert!(error.contains("destination namespace"), "{error}");
+            assert!(error.contains("verify storage permissions on"), "{error}");
         }
     }
 }

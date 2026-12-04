@@ -1,7 +1,7 @@
 //! `msb snapshot` command — capture, restore, and manage snapshots.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use microsandbox::{Checkpoint as Snapshot, Snapshot as SnapshotGroup, SnapshotReference};
@@ -18,6 +18,16 @@ use crate::{
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Keep the SDK cause in the chain for the CLI's typed error renderers.
+#[derive(Debug, thiserror::Error)]
+#[error("{operation} (destination '{}'): {source}", destination.display())]
+struct LocalCaptureError {
+    operation: &'static str,
+    destination: PathBuf,
+    #[source]
+    source: microsandbox::MicrosandboxError,
+}
 
 /// Capture, restore, and manage disk or full snapshots.
 #[derive(Debug, Args)]
@@ -404,6 +414,23 @@ pub async fn run(args: SnapshotArgs) -> anyhow::Result<()> {
     }
 }
 
+fn capture_error(
+    operation: &'static str,
+    destination: Option<&Path>,
+    source: microsandbox::MicrosandboxError,
+) -> anyhow::Error {
+    match destination {
+        Some(path) => LocalCaptureError {
+            operation,
+            // Report the requested destination even if it doesn't exist or cannot be opened.
+            destination: std::path::absolute(path).unwrap_or_else(|_| path.to_owned()),
+            source,
+        }
+        .into(),
+        None => source.into(),
+    }
+}
+
 async fn checkpoint(args: SnapshotCheckpointArgs) -> anyhow::Result<()> {
     let labels = args
         .labels
@@ -448,10 +475,18 @@ async fn checkpoint(args: SnapshotCheckpointArgs) -> anyhow::Result<()> {
             "an explicit group path already selects its destination directory"
         );
         let path = std::path::absolute(path)?;
-        let group = backend.snapshots().open(&path).await?;
+        let group = backend.snapshots().open(&path).await.map_err(|error| {
+            capture_error("open snapshot group for checkpoint", Some(&path), error)
+        })?;
         // Resolve the original, anchored spelling through the filesystem. Group
         // inspection would enumerate every member just to find the store root.
-        let directory = tokio::fs::canonicalize(path).await?;
+        let directory = tokio::fs::canonicalize(&path).await.map_err(|error| {
+            capture_error(
+                "resolve snapshot group for checkpoint",
+                Some(&path),
+                error.into(),
+            )
+        })?;
         anyhow::ensure!(
             directory.file_name() == Some(group.name().as_ref()),
             "capture path no longer resolves to the opened group name"
@@ -466,6 +501,16 @@ async fn checkpoint(args: SnapshotCheckpointArgs) -> anyhow::Result<()> {
     }
     // Keep the optional sandbox selector through bound-source validation, just
     // as for a named group. It must never silently select another source.
+    let destination = backend.as_local().map(|local| {
+        let mut destination = config
+            .dest_dir
+            .clone()
+            .unwrap_or_else(|| local.snapshots_dir());
+        if let Some(group) = &config.group {
+            destination.push(group);
+        }
+        destination
+    });
     let outcome = backend
         .snapshot_ops()
         .checkpoint(backend.clone(), config)
@@ -485,7 +530,11 @@ async fn checkpoint(args: SnapshotCheckpointArgs) -> anyhow::Result<()> {
         }
         Err(error) => {
             spinner.finish_clear();
-            Err(error.into())
+            Err(capture_error(
+                "append snapshot checkpoint",
+                destination.as_deref(),
+                error,
+            ))
         }
     }
 }
@@ -498,7 +547,8 @@ fn report_full_capture_defaults(full: bool, recorded: Option<bool>) {
 
 async fn create(args: SnapshotCreateArgs) -> anyhow::Result<()> {
     let source = args.sandbox.clone();
-    let mut builder = crate::commands::common::selected_context()?
+    let backend = crate::commands::common::selected_context()?;
+    let mut builder = backend
         .checkpoints()
         .builder(args.snapshot_name())
         .from_sandbox(&source)
@@ -549,7 +599,11 @@ async fn create(args: SnapshotCreateArgs) -> anyhow::Result<()> {
             }
             Err(error) => {
                 spinner.finish_clear();
-                Err(error.into())
+                Err(capture_error(
+                    "create snapshot archive",
+                    backend.as_local().map(|_| archive_path.as_path()),
+                    error,
+                ))
             }
         };
     }
@@ -557,10 +611,21 @@ async fn create(args: SnapshotCreateArgs) -> anyhow::Result<()> {
     // Group creation never turns a name collision into append. The receiver also
     // carries the source row identity, protecting against same-name replacement.
     let config = builder.build()?;
-    let source = crate::commands::common::selected_context()?
-        .sandboxes()
-        .get(&source)
-        .await?;
+    let group = args
+        .group
+        .as_deref()
+        .expect("clap requires group or output");
+    let destination = backend.as_local().map(|local| {
+        config
+            .dest_dir
+            .clone()
+            .unwrap_or_else(|| local.snapshots_dir())
+            .join(group)
+    });
+    let source =
+        backend.sandboxes().get(&source).await.map_err(|error| {
+            capture_error("look up snapshot source", destination.as_deref(), error)
+        })?;
     let mut options = microsandbox::SnapshotCaptureOptions::default()
         .initial_checkpoint(config.name)
         .guest_flush(config.guest_flush);
@@ -576,15 +641,7 @@ async fn create(args: SnapshotCreateArgs) -> anyhow::Result<()> {
     for (key, value) in config.labels {
         options = options.label(key, value);
     }
-    match source
-        .snapshot_with(
-            args.group
-                .as_deref()
-                .expect("clap requires group or output"),
-            |_| options,
-        )
-        .await
-    {
+    match source.snapshot_with(group, |_| options).await {
         Ok(created) => {
             let snap = created.checkpoint;
             spinner.finish_success("Snapshotted");
@@ -600,7 +657,12 @@ async fn create(args: SnapshotCreateArgs) -> anyhow::Result<()> {
         }
         Err(e) => {
             spinner.finish_clear();
-            Err(e.into())
+            let operation = if args.full {
+                "create full snapshot"
+            } else {
+                "create disk snapshot"
+            };
+            Err(capture_error(operation, destination.as_deref(), e))
         }
     }
 }
@@ -1284,6 +1346,33 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         args: SnapshotArgs,
+    }
+
+    #[test]
+    fn local_capture_diagnostic_keeps_destination_and_rejected_directory_distinct() {
+        let destination = std::env::temp_dir().join("snapshots").join("group");
+        let rejected = std::env::temp_dir().join("sandbox-tls");
+        let cause = format!(
+            "cannot verify storage permissions on '{}'",
+            rejected.display()
+        );
+        let error = capture_error(
+            "create full snapshot",
+            Some(&destination),
+            microsandbox::MicrosandboxError::Runtime(cause.clone()),
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "create full snapshot (destination '{}'): runtime error: {cause}",
+                destination.display()
+            )
+        );
+        assert!(
+            error
+                .chain()
+                .any(|e| e.is::<microsandbox::MicrosandboxError>())
+        );
     }
 
     fn parse_snapshot_args(args: &[&str]) -> SnapshotArgs {

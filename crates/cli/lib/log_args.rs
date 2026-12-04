@@ -44,20 +44,29 @@ pub struct LogArgs {
 /// `false` for the sandbox subprocess (whose stderr is captured into
 /// `runtime.log`, where escape codes would be junk).
 ///
-/// If no level is selected, logging stays disabled.
+/// With default verbosity, Windows only surfaces actionable credential notices.
 pub fn init_tracing(log_level: Option<LogLevel>, ansi: bool) {
-    if let Some(level) = log_level {
-        // Silence oci_client logs — the crate logs the auth token in debug mode
-        // See: https://github.com/oras-project/rust-oci-client/issues/254
-        let filter = EnvFilter::new(level.as_str())
-            .add_directive("oci_client=info".parse::<Directive>().unwrap());
-
+    let Some(level) = log_level else {
+        #[cfg(windows)]
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
-            .with_env_filter(filter)
+            .with_env_filter(EnvFilter::new("off,msb::user_warning=warn"))
+            .without_time()
+            .with_target(false)
             .with_ansi(ansi)
             .init();
-    }
+        return;
+    };
+
+    // Silence oci_client logs — the crate logs the auth token in debug mode
+    // See: https://github.com/oras-project/rust-oci-client/issues/254
+    let filter = EnvFilter::new(level.as_str())
+        .add_directive("oci_client=info".parse::<Directive>().unwrap());
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .with_ansi(ansi)
+        .init();
 }
 
 //--------------------------------------------------------------------------------------------------

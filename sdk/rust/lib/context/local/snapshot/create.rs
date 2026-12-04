@@ -231,6 +231,22 @@ pub(super) async fn create_checkpoint(
     create_snapshot_inner(local, config, CaptureGroupMode::Existing, None).await
 }
 
+/// Add the phase to filesystem and runtime failures. Structured recovery and publication
+/// outcomes carry their own diagnostics and must reach callers intact.
+pub(super) fn capture_step(
+    operation: &'static str,
+    path: &Path,
+    error: MicrosandboxError,
+) -> MicrosandboxError {
+    match error {
+        MicrosandboxError::Io(source) => super::copy::path_error(operation, path, source).into(),
+        MicrosandboxError::Runtime(detail) => {
+            MicrosandboxError::Runtime(format!("{operation} '{}': {detail}", path.display()))
+        }
+        other => other,
+    }
+}
+
 async fn create_snapshot_inner(
     local: &LocalContext,
     mut config: SnapshotConfig,
@@ -288,7 +304,9 @@ async fn create_snapshot_inner(
             None,
         ),
     };
-    super::publication::complete_batch(local.db().await?.write(), &group_dir).await?;
+    super::publication::complete_batch(local.db().await?.write(), &group_dir)
+        .await
+        .map_err(|e| capture_step("recover pending snapshot publication in", &group_dir, e))?;
     let target = if reservation.is_none() {
         Some(super::group::CaptureTarget::admit(&group_dir, source).await?)
     } else {
@@ -301,7 +319,9 @@ async fn create_snapshot_inner(
     let name = config.name.clone();
     let source_sandbox = config.source_sandbox.clone();
     config.dest_dir = Some(staging.path().to_path_buf());
-    let captured = capture_installed(local, config, staging.lineage.sandbox_id(), &staging).await?;
+    let captured = capture_installed(local, config, staging.lineage.sandbox_id(), &staging)
+        .await
+        .map_err(|e| capture_step("capture snapshot into staging directory", staging.path(), e))?;
     publish_snapshot_group(
         local,
         captured,
@@ -311,6 +331,7 @@ async fn create_snapshot_inner(
         &source_sandbox,
     )
     .await
+    .map_err(|e| capture_step("publish snapshot group at", &root.join(group_name), e))
 }
 
 /// Source failure is reported only after the outer group and ancestry commit. Staging never

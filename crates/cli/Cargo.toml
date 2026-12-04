@@ -38,7 +38,6 @@ net = [
     "microsandbox-runtime/net",
     "microsandbox/net",
     "dep:ipnetwork",
-    "dep:thiserror",
     "dep:zeroize",
 ]
 
@@ -78,7 +77,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
 tempfile.workspace = true
-thiserror = { workspace = true, optional = true }
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 zeroize = { workspace = true, optional = true }
