@@ -146,9 +146,10 @@ const krunfwPattern =
     : process.platform === "win32"
       ? /^libkrunfw\.dll$/
       : /^libkrunfw\.so\..+$/;
-const krunfwEntry = existsSync(buildDir)
-  ? readdirSync(buildDir).find((entry) => krunfwPattern.test(entry))
-  : undefined;
+const entries = existsSync(buildDir) ? readdirSync(buildDir).filter(entry => krunfwPattern.test(entry)) : [];
+// Artifact downloads can turn the Linux SONAME symlink into a regular file.
+// Prefer the fully versioned name that the launcher expects in its package.
+const krunfwEntry = entries.find(entry => /^libkrunfw\.so\.\d+\.\d+\.\d+$/.test(entry)) ?? entries[0];
 if (!krunfwEntry) {
   console.error(
     `missing libkrunfw in ${buildDir}; run \`just build-libkrunfw\` first.`,

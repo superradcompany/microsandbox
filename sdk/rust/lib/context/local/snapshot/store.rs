@@ -244,7 +244,9 @@ pub(super) async fn index_upsert(
             "snapshot changed before indexing".into(),
         ));
     }
-    let cache = microsandbox_image::GlobalCache::new(&local.cache_dir())?;
+    let image_cache_dir = super::cache_binding::read_managed(local, artifact_path, digest)?;
+    let cache_dir = local.resolve_image_cache_dir(image_cache_dir.as_deref())?;
+    let cache = microsandbox_image::GlobalCache::new_async(&cache_dir).await?;
     let digest_id: microsandbox_image::Digest = manifest.image.manifest_digest.parse()?;
     let _image_lease = cache
         .lease_paths_async(vec![cache.fsmeta_erofs_path(&digest_id)])
@@ -256,6 +258,7 @@ pub(super) async fn index_upsert(
         manifest,
         "ready",
         None,
+        image_cache_dir.is_some(),
     )
     .await
 }
@@ -269,6 +272,7 @@ pub(super) async fn index_write(
     manifest: &Manifest,
     availability: &str,
     name: Option<String>,
+    has_bound_cache: bool,
 ) -> MicrosandboxResult<()> {
     write_index_rows(
         db,
@@ -278,6 +282,7 @@ pub(super) async fn index_write(
             manifest,
             availability,
             name,
+            has_bound_cache,
         )?],
         Vec::new(),
     )
@@ -291,7 +296,10 @@ pub(super) async fn index_write_batch(
 ) -> MicrosandboxResult<()> {
     let rows = snapshots
         .iter()
-        .map(|(path, digest, manifest)| index_row(path, digest, manifest, "ready", None))
+        .map(|(path, digest, manifest)| {
+            let has_bound_cache = super::cache_binding::read(path, digest)?.is_some();
+            index_row(path, digest, manifest, "ready", None, has_bound_cache)
+        })
         .collect::<MicrosandboxResult<Vec<_>>>()?;
     write_index_rows(db, rows, Vec::new()).await
 }
@@ -305,7 +313,10 @@ pub(super) async fn index_recover_batch(
 ) -> MicrosandboxResult<()> {
     let rows = snapshots
         .iter()
-        .map(|(path, digest, manifest)| index_row(path, digest, manifest, "ready", None))
+        .map(|(path, digest, manifest)| {
+            let has_bound_cache = super::cache_binding::read(path, digest)?.is_some();
+            index_row(path, digest, manifest, "ready", None, has_bound_cache)
+        })
         .collect::<MicrosandboxResult<Vec<_>>>()?;
     write_index_rows(db, rows, absent).await
 }
@@ -347,6 +358,7 @@ fn index_row(
     manifest: &Manifest,
     availability: &str,
     name: Option<String>,
+    has_bound_cache: bool,
 ) -> MicrosandboxResult<(snapshot_entity::ActiveModel, sea_orm::Condition)> {
     let created_at = chrono::DateTime::parse_from_rfc3339(&manifest.capture.created_at)
         .map(|d| d.naive_utc())
@@ -437,7 +449,9 @@ fn index_row(
         artifact_path: Set(artifact_path_str),
         size_bytes: Set(size_bytes),
         locality: Set("embedded".into()),
-        storage_binding_id: Set(None),
+        storage_binding_id: Set(
+            has_bound_cache.then(|| super::cache_binding::INDEX_BINDING.to_owned())
+        ),
         availability: Set(availability.into()),
         migration_state: Set("canonical".into()),
         migration_error_code: Set(None),
@@ -630,6 +644,7 @@ pub(super) async fn remove_snapshot_report(
     }
     let artifact_path = canonical_path(snapshot.path());
     let artifact_key = artifact_path.display().to_string();
+    let released_source = snapshot.manifest().capture.source_lineage.clone();
 
     // Check children unless --force.
     let row = snapshot_entity::Entity::find_by_id(artifact_key.clone())
@@ -689,6 +704,12 @@ pub(super) async fn remove_snapshot_report(
             result: Box::new(report),
             source: Box::new(source),
         });
+    }
+    if let Some(source) = released_source
+        && let Err(error) =
+            super::deletion::release_store_objects_after_removal(local, &source).await
+    {
+        tracing::warn!(%error, source, "checkpoint objects of removed snapshot were kept");
     }
     Ok(Some(report))
 }
@@ -964,6 +985,7 @@ fn handle_from_model(m: snapshot_entity::Model) -> SnapshotHandle {
 mod tests {
     use std::collections::BTreeMap;
 
+    use microsandbox_image::checkpoint::LocalObjectStore;
     use microsandbox_image::{
         snapshot::{
             CheckpointSnapshotState, ImageRef, SCHEMA, SnapshotCapture, SnapshotConsistency,
@@ -971,6 +993,7 @@ mod tests {
         },
         storage_lease::StorageLease,
     };
+    use microsandbox_runtime::ipc::SandboxLifecycleGuard;
 
     use super::*;
 
@@ -1027,6 +1050,50 @@ mod tests {
         }
     }
 
+    async fn register_source(local: &LocalContext, name: &str) -> PathBuf {
+        let model = crate::db::entity::sandbox::ActiveModel {
+            name: Set(name.into()),
+            config: Set("{}".into()),
+            status: Set(crate::sandbox::SandboxStatus::Stopped),
+            ephemeral: Set(false),
+            ..Default::default()
+        };
+        model
+            .insert(local.db().await.unwrap().write())
+            .await
+            .unwrap();
+
+        local.sandboxes_dir().join(name).join("checkpoint-store")
+    }
+
+    fn link_objects(store: &Path, artifact: &Path, objects: &[&[u8]]) -> Vec<PathBuf> {
+        let store = LocalObjectStore::open(store).unwrap();
+        let mut stored = Vec::new();
+        for bytes in objects {
+            let id = store.put_bytes(bytes).unwrap();
+            let path = store.object_path(&id);
+            let link = artifact
+                .join("checkpoint")
+                .join(path.strip_prefix(store_root(&path)).unwrap());
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::fs::hard_link(&path, link).unwrap();
+            stored.push(path);
+        }
+
+        stored
+    }
+
+    fn store_root(object: &Path) -> &Path {
+        object.ancestors().nth(4).unwrap()
+    }
+
+    fn source_manifest(id: u128, source: &str) -> Manifest {
+        let mut snapshot = manifest(id, None);
+        snapshot.capture.source_lineage = Some(source.into());
+
+        snapshot
+    }
+
     async fn install(
         local: &LocalContext,
         group: &str,
@@ -1054,6 +1121,131 @@ mod tests {
         .await
         .unwrap();
         directory.join(manifest.snapshot_id.as_str())
+    }
+
+    #[tokio::test]
+    async fn removal_releases_store_objects_no_snapshot_uses() {
+        let home = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+        let store = register_source(&local, "box").await;
+        let kept = install(&local, "kept", "base", &source_manifest(1, "box")).await;
+        let removed = install(&local, "removed", "base", &source_manifest(2, "box")).await;
+        let shared = link_objects(&store, &kept, &[b"shared", b"kept-only"]);
+        let own = link_objects(&store, &removed, &[b"shared", b"removed-only"]);
+        let leftover = LocalObjectStore::open(&store).unwrap();
+        let leftover = leftover.object_path(&leftover.put_bytes(b"earlier-leftover").unwrap());
+
+        remove_snapshot(&local, removed.to_str().unwrap(), false)
+            .await
+            .unwrap();
+
+        assert!(!removed.exists());
+        assert!(shared[0].exists());
+        assert!(shared[1].exists());
+        assert!(!own[1].exists());
+        assert!(!leftover.exists());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_store_removals_retry_contended_stopped_sources() {
+        use microsandbox_runtime::ipc::{
+            try_acquire_snapshot_lineage_guard, try_acquire_transition_guard,
+        };
+        use std::time::Duration;
+
+        for whole_group in [false, true] {
+            for capture in [false, true] {
+                let home = tempfile::tempdir().unwrap();
+                let local = crate::test_support::local_backend_builder(home.path())
+                    .build()
+                    .unwrap();
+                let store = register_source(&local, "box").await;
+                let kept = install(&local, "kept", "base", &source_manifest(20, "box")).await;
+                let removed = install(&local, "removed", "base", &source_manifest(21, "box")).await;
+                let shared = link_objects(&store, &kept, &[b"shared"]);
+                let own = link_objects(&store, &removed, &[b"shared", b"removed-only"]);
+                let run_dir = local.config().run_dir();
+                let owner = if capture {
+                    try_acquire_snapshot_lineage_guard(&run_dir, "box")
+                } else {
+                    try_acquire_transition_guard(&run_dir, "box")
+                }
+                .unwrap()
+                .unwrap();
+
+                // No stop has occurred in this backend. Each removal entry point must
+                // queue its own deferred sweep and return while the source remains busy.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    if whole_group {
+                        super::super::group::remove_history(&local, removed.parent().unwrap())
+                            .await
+                            .unwrap();
+                    } else {
+                        remove_snapshot(&local, removed.to_str().unwrap(), false)
+                            .await
+                            .unwrap();
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(!removed.exists());
+                assert!(own[1].exists());
+                drop(owner);
+
+                // Draining must be sufficient; do not issue another stop or deletion.
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    local.finish_stopped_memory_cleanup(),
+                )
+                .await
+                .unwrap();
+                assert!(!own[1].exists(), "removal discarded deferred cleanup");
+                assert!(shared[0].exists());
+                assert_eq!(std::fs::read(&shared[0]).unwrap(), b"shared");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_keeps_store_objects_while_the_source_runtime_is_alive() {
+        let home = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+        let store = register_source(&local, "box").await;
+        let removed = install(&local, "removed", "base", &source_manifest(3, "box")).await;
+        let objects = link_objects(&store, &removed, &[b"latest-capture"]);
+        let runtime = SandboxLifecycleGuard::try_acquire(&local.config().run_dir(), "box").unwrap();
+
+        remove_snapshot(&local, removed.to_str().unwrap(), false)
+            .await
+            .unwrap();
+
+        assert!(runtime.is_some());
+        assert!(!removed.exists());
+        assert!(objects[0].exists());
+    }
+
+    #[tokio::test]
+    async fn group_removal_releases_unreferenced_source_objects() {
+        let home = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+        let store = register_source(&local, "box").await;
+        let kept = install(&local, "kept", "base", &source_manifest(10, "box")).await;
+        let removed = install(&local, "removed", "base", &source_manifest(11, "box")).await;
+        let shared = link_objects(&store, &kept, &[b"shared"]);
+        let own = link_objects(&store, &removed, &[b"shared", b"removed-only"]);
+
+        super::super::group::remove_history(&local, removed.parent().unwrap())
+            .await
+            .unwrap();
+
+        assert!(shared[0].exists());
+        assert!(!own[1].exists());
     }
 
     #[test]
@@ -1514,6 +1706,7 @@ mod tests {
                     &path,
                     &data.digest().unwrap(),
                     &data,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1565,9 +1758,15 @@ mod tests {
         for data in [&base, &child] {
             let path = group.join(data.snapshot_id.as_str());
             publishers.push(StorageLease::shared(&path).unwrap());
-            super::super::publication::prepare(db.write(), &path, &data.digest().unwrap(), data)
-                .await
-                .unwrap();
+            super::super::publication::prepare(
+                db.write(),
+                &path,
+                &data.digest().unwrap(),
+                data,
+                None,
+            )
+            .await
+            .unwrap();
             let incoming = staged.path().join(data.snapshot_id.as_str());
             std::fs::create_dir(&incoming).unwrap();
             std::fs::write(
@@ -1677,9 +1876,15 @@ mod tests {
         for number in 0..3 {
             let data = manifest(950 + number, None);
             let path = group.join(data.snapshot_id.as_str());
-            super::super::publication::prepare(db.write(), &path, &data.digest().unwrap(), &data)
-                .await
-                .unwrap();
+            super::super::publication::prepare(
+                db.write(),
+                &path,
+                &data.digest().unwrap(),
+                &data,
+                None,
+            )
+            .await
+            .unwrap();
             if number < 2 {
                 std::fs::create_dir(&path).unwrap();
                 std::fs::write(

@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -29,7 +30,7 @@ def test_command(extracted, workspace, binary, test):
             "--binaries-metadata", str(target / "nextest/binaries-metadata.json"),
             "--target-dir-remap", str(target),
             "--workspace-remap", str(workspace), "--run-ignored=only", "--test-threads", "1",
-            "--no-tests", "fail", "-E", f"binary(={binary}) & test(={test})"]
+            "--no-tests", "fail", "-E", f"binary(=integration) & test(={binary}::{test})"]
 
 
 def fixture_environment(home, binary, agent, firmware):
@@ -123,6 +124,10 @@ class Suite:
         self.msb("remove-warm", "remove", "ci-warm")
 
     def execute(self):
+        extracted_archive = getattr(self.args, "extracted_archive", None)
+        if extracted_archive is not None:
+            self.execute_cases(extracted_archive)
+            return
         # Each case uses the same binaries. Extract once instead of unpacking
         # the multi-gigabyte workspace six times under the fixture deadline.
         with tempfile.TemporaryDirectory(prefix="msb-checkpoint-tests-") as directory:
@@ -160,16 +165,22 @@ class Suite:
                 raise RuntimeError("checkpoint fixture cases failed: " + "; ".join(failures))
         finally:
             self.cleanup()
+        if not failures and self.home.parent.exists():
+            shutil.rmtree(self.home.parent, ignore_errors=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("binary", "agent", "firmware", "archive", "workspace", "output"):
+    for name in ("binary", "agent", "firmware", "workspace", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--image", default="mirror.gcr.io/library/alpine:3.20")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--archive", type=Path)
+    source.add_argument("--extracted-archive", type=Path)
+    parser.add_argument("--image", default="ghcr.io/superradcompany/ci/alpine:3.20")
     args = parser.parse_args()
-    for name in ("binary", "agent", "firmware", "archive", "workspace"):
-        setattr(args, name, getattr(args, name).resolve(strict=True))
+    for name in ("binary", "agent", "firmware", "archive", "extracted_archive", "workspace"):
+        if value := getattr(args, name):
+            setattr(args, name, value.resolve(strict=True))
 
     def interrupted(_signal, _frame):
         raise KeyboardInterrupt("interrupted; disposing isolated fixture VMs")

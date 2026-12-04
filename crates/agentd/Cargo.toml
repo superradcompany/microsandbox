@@ -10,9 +10,11 @@ edition.workspace = true
 [[bin]]
 name = "agentd"
 path = "bin/main.rs"
+test = false
 
 [lib]
 path = "lib/lib.rs"
+doctest = false
 
 [dependencies]
 base64.workspace = true

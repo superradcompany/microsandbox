@@ -145,6 +145,12 @@ impl ProcessIdentity {
     /// Reject a reused PID whose current process was born after the catalog run.
     /// The cached OS birth token remains the authority for later revalidation.
     pub fn started_by(&self, started: chrono::NaiveDateTime) -> bool {
+        self.compare_start_to(started)
+            .is_some_and(|order| order.is_le())
+    }
+
+    /// Compare the process birth time when the platform can resolve it.
+    pub fn compare_start_to(&self, started: chrono::NaiveDateTime) -> Option<std::cmp::Ordering> {
         #[cfg(target_os = "macos")]
         let born_ms = (self.start.0 as i128) * 1000 + (self.start.1 as i128) / 1000;
         #[cfg(windows)]
@@ -157,7 +163,7 @@ impl ProcessIdentity {
             };
             let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
             if hz <= 0 || unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut uptime) } != 0 {
-                return false;
+                return None;
             }
             let boot_ms = chrono::Utc::now().timestamp_millis() as i128
                 - uptime.tv_sec as i128 * 1000
@@ -165,8 +171,8 @@ impl ProcessIdentity {
             boot_ms + self.start.0 as i128 * 1000 / hz as i128
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        return false;
-        born_ms <= started.and_utc().timestamp_millis() as i128
+        return None;
+        Some(born_ms.cmp(&(started.and_utc().timestamp_millis() as i128)))
     }
 
     pub fn verify_peer(&self, pid: i32) -> ControlClientResult<()> {
