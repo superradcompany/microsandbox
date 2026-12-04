@@ -14,6 +14,64 @@ pub type DiskCompactionResult = microsandbox_types::DiskCompactionResult;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Empty {}
 
+/// Runtime lifecycle projected alongside every fenced control response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeLifecycleState {
+    /// Guest vCPUs and admitted workers may run.
+    Running,
+    /// One executor-owned operation is establishing a quiesced boundary.
+    Quiescing,
+    /// Execution is paused and externally visible writers remain fenced.
+    Quiesced,
+    /// Runtime is permanently fenced from further work.
+    Retiring,
+}
+
+/// Immutable runtime incarnation and its monotonic successful-mutation revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeState {
+    /// Identity generated once for this runtime process boot.
+    pub runtime_boot_id: String,
+    /// Successful-mutation revision within this runtime boot.
+    pub revision: u64,
+    /// Current executor lifecycle.
+    pub lifecycle: RuntimeLifecycleState,
+}
+
+/// Generation-three wrapper for an exact, typed generation-one or generation-two operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FencedRequest {
+    /// Caller-generated idempotency identity scoped to this runtime boot.
+    pub request_id: String,
+    /// Exact runtime incarnation this request is allowed to mutate.
+    pub runtime_boot_id: String,
+    /// Optional compare-and-swap against the runtime mutation revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    /// Stable supervisor operation identity, when the effect belongs to one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    /// Exact encoded nested control envelope. Its name and payload still pass normal typed dispatch.
+    #[serde(with = "serde_bytes")]
+    pub command: Vec<u8>,
+}
+
+/// Generation-three reply preserving the exact typed nested operation response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FencedResult {
+    /// Correlated idempotency identity.
+    pub request_id: String,
+    /// Runtime identity and revision observed after execution.
+    pub runtime: RuntimeState,
+    /// Exact encoded nested response envelope.
+    #[serde(with = "serde_bytes")]
+    pub response: Vec<u8>,
+}
+
 /// Facilities available for this runtime and VM configuration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -67,6 +125,9 @@ pub struct RuntimeCapabilities {
     /// Linux descriptor-backed branching is available through the legacy transport exception.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub branch_memfd: bool,
+    /// Fenced branch capture into authenticated per-operation capabilities is available.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branch_capture_scoped: bool,
     /// Resident pause and resume are available.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pause_resume: bool,
@@ -235,6 +296,51 @@ pub struct BranchCreate {
 pub struct BranchResult {
     /// Runtime-owned handoff closure path.
     pub path: PathBuf,
+}
+
+/// Capture into an authenticated operation grant, never a caller-selected sibling pathname.
+///
+/// Unlike released branch requests this operation is fenced by construction. It has no legacy
+/// JSON representation, and every identity must match the separately authenticated grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchCaptureScoped {
+    /// Unique request identity used by the runtime's durable replay journal.
+    pub request_id: String,
+    /// Exact source runtime incarnation.
+    pub runtime_boot_id: String,
+    /// Revision observed while holding the source transition lease.
+    pub expected_revision: u64,
+    /// Durable host operation identity; mandatory for capability-consuming mutations.
+    pub operation_id: String,
+    /// Random identifier of the one-use authenticated output grant.
+    pub grant_id: String,
+    /// Immutable branch generation identity.
+    pub branch_id: String,
+    /// Optional guest writeback policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_flush: Option<microsandbox_types::GuestFlush>,
+    /// Whether disk content hashes are recorded.
+    pub record_integrity: bool,
+}
+
+/// Completed scoped capture. Output locations remain host-owned and are never returned as paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchCaptureScopedResult {
+    /// Replayed or completed request identity.
+    pub request_id: String,
+    /// Durable host operation identity.
+    pub operation_id: String,
+    /// Grant consumed by the capture.
+    pub grant_id: String,
+    /// Captured immutable generation.
+    pub branch_id: String,
+    /// SHA-256 of the canonical typed request, bound by the authenticated grant.
+    #[serde(with = "serde_bytes")]
+    pub grant_digest: Vec<u8>,
+    /// Exact source boot and revision after completion.
+    pub runtime: RuntimeState,
 }
 
 /// Pause the runtime, optionally requiring guest writeback first.

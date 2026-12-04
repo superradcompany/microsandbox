@@ -157,6 +157,7 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `paths` | [reference](#paths) | Path overrides for binaries and directories |
 | `sandbox_defaults` | [reference](#sandbox_defaults) | Defaults applied to new sandboxes, subject to backend support |
 | `runtime` | [reference](#runtime) | Host runtime performance policy |
+| `supervisor` | `{"enabled":true}` | Availability of local supervised lifecycle ownership |
 | `registries` | [reference](#registries) | Container registry authentication |
 | `ssh` | [reference](#ssh) | Host-side SSH session defaults |
 | `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
@@ -164,6 +165,14 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `active_profile` | `null` | Default [backend profile](#profiles) name |
 | `allowed_backends` | `null` | Permitted backends: `["local"]`, `["remote"]`, or both; `null` allows both and an empty list is invalid |
 | `profiles` | [reference](#profiles) | Named [backend profiles](/cloud/connect#profiles) |
+
+## `supervisor`
+
+Set `"supervisor": {"enabled": false}` to disable local supervision for newly constructed CLI/SDK backends. New local sandboxes already default to direct ownership, and disabling supervision causes explicit supervised requests to fail instead of overriding the host policy. The default is `true`.
+
+`MSB_SUPERVISOR_ENABLED=true|false` overrides the user file and programmatic backend defaults. Administrator-managed `supervisor.enabled` takes precedence over the environment. Invalid environment values fail configuration resolution unless a managed value shadows them. This setting does not affect cloud backends or retroactively stop existing supervisors.
+
+Existing supervised sandbox ownership is preserved, and its lifecycle operations require supervision to be re-enabled. Status and safe supervisor shutdown remain available. See [Disable supervision globally](/operations/supervisor#disable-supervision-globally) for the complete behavior and transition guidance.
 
 ## `deployment_profile`
 

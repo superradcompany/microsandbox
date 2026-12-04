@@ -57,7 +57,17 @@ class ValidateReleaseArtifactModesTests(unittest.TestCase):
     def test_bundle_accepts_executable_msb(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             bundle = Path(directory) / "microsandbox-linux-x86_64.tar.gz"
-            self.write_bundle(bundle, 0o755)
+            self.write_bundle(bundle, 0o755, ("msb", "msb-jailer", "msb-jail-runtime"))
+            errors: list[str] = []
+
+            validate_bundle_executable(bundle, errors)
+
+            self.assertEqual(errors, [])
+
+    def test_darwin_bundle_only_requires_executable_msb(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / "microsandbox-darwin-aarch64.tar.gz"
+            self.write_bundle(bundle, 0o755, ("msb",))
             errors: list[str] = []
 
             validate_bundle_executable(bundle, errors)
@@ -67,7 +77,7 @@ class ValidateReleaseArtifactModesTests(unittest.TestCase):
     def test_bundle_rejects_non_executable_msb(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             bundle = Path(directory) / "microsandbox-linux-x86_64.tar.gz"
-            self.write_bundle(bundle, 0o644)
+            self.write_bundle(bundle, 0o644, ("msb", "msb-jailer", "msb-jail-runtime"))
             errors: list[str] = []
 
             validate_bundle_executable(bundle, errors)
@@ -75,8 +85,9 @@ class ValidateReleaseArtifactModesTests(unittest.TestCase):
             self.assertEqual(
                 errors,
                 [
-                    "non-executable msb in microsandbox-linux-x86_64.tar.gz: "
-                    "mode 0o644"
+                    "non-executable msb in microsandbox-linux-x86_64.tar.gz: mode 0o644",
+                    "non-executable msb-jailer in microsandbox-linux-x86_64.tar.gz: mode 0o644",
+                    "non-executable msb-jail-runtime in microsandbox-linux-x86_64.tar.gz: mode 0o644",
                 ],
             )
 
@@ -88,13 +99,14 @@ class ValidateReleaseArtifactModesTests(unittest.TestCase):
             archive.writestr(member, b"msb")
 
     @staticmethod
-    def write_bundle(path: Path, mode: int) -> None:
-        payload = b"msb"
-        member = tarfile.TarInfo("msb")
-        member.mode = mode
-        member.size = len(payload)
+    def write_bundle(path: Path, mode: int, names: tuple[str, ...] = ("msb",)) -> None:
         with tarfile.open(path, "w:gz") as archive:
-            archive.addfile(member, io.BytesIO(payload))
+            for name in names:
+                payload = name.encode()
+                member = tarfile.TarInfo(name)
+                member.mode = mode
+                member.size = len(payload)
+                archive.addfile(member, io.BytesIO(payload))
 
 
 if __name__ == "__main__":

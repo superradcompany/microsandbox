@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use microsandbox_db::DbWriteConnection;
 use microsandbox_db::entity::run as run_entity;
 #[cfg(unix)]
 use microsandbox_filesystem::{BindIdentityMap, BindIdentityMapHandle};
@@ -26,7 +25,7 @@ use microsandbox_filesystem::{
     DynFileSystem, HostPermissions, PassthroughConfig, PassthroughFs, SingleFileFs,
     StatVirtualization,
 };
-use microsandbox_metrics::{ActivateSlot, MetricsRegistry, ReleaseMode};
+use microsandbox_metrics::ReleaseMode;
 #[cfg(feature = "net")]
 use microsandbox_network::{
     ResolvedNetworkConfig, config::MultiTenantConfig, network::SmoltcpNetwork,
@@ -45,7 +44,6 @@ use microsandbox_vsock::WindowsNamedPipePortBackend;
 #[cfg(unix)]
 use microsandbox_vsock::{UnixDatagramPortBackend, UnixStreamPortBackend};
 use msb_krun::VmBuilder;
-use sea_orm::{ColumnTrait, EntityTrait, Set};
 use serde::Serialize;
 
 #[cfg(windows)]
@@ -54,20 +52,27 @@ use crate::bootstrap_fs::AgentBootstrapFs;
 use crate::console::AgentConsolePipeBridge;
 use crate::console::{AgentConsoleBackend, ConsoleSharedState};
 use crate::heartbeat::{self, HeartbeatDecision, HeartbeatReader};
-use crate::ipc::RuntimeSocketPaths;
 #[cfg(unix)]
 use crate::launch::BOOTSTRAP_ROOTFS_DIR;
-use crate::launch::FileMountConfig;
 #[cfg(unix)]
 pub use crate::launch::LIFECYCLE_LOCK_FD;
 pub use crate::launch::{
     BRANCH_MEMORY_FD, CONFIG_FD, MetricsSlotHandoff, PARENT_WATCH_DETACH, PARENT_WATCH_FD,
     STARTUP_FD, StartupCommand,
 };
+use crate::launch::{FileMountConfig, RuntimeSupervisionConfig};
 use crate::logging::LogLevel;
 use crate::metrics::{ConfirmedMemoryLimit, run_metrics_sampler};
-use crate::relay::{self, AgentRelay};
+use crate::relay;
 use crate::{RuntimeError, RuntimeResult};
+
+pub use super::bootstrap::ExecutionConfig;
+use super::host::release_reserved_metrics_slot;
+#[cfg(all(test, target_os = "linux"))]
+use super::host::{is_private_metrics_handoff, open_metrics_registry};
+#[cfg(target_os = "linux")]
+pub use super::prepared::{PreparedResources, PreparedWriteback};
+use super::services::{RunBootstrap, RunServices};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -86,14 +91,14 @@ const EXIT_REASON_AGENT_UNRESPONSIVE: u8 = 5;
 const EXIT_REASON_SHUTDOWN_REQUESTED: u8 = 6;
 const EXIT_REASON_STARTUP_COMMAND_FAILED: u8 = 7;
 
-/// Bounds how long an existing VMM can retain an obsolete fair share after membership changes.
-const WRITEBACK_PRESSURE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
-
 /// Virtqueue size retained when the primary agent port carries control traffic only.
 const AGENT_CONTROL_QUEUE_SIZE: u16 = 32;
 
 /// Virtqueue size for every physical port that carries generation-8 bulk records.
 const AGENT_BULK_QUEUE_SIZE: u16 = 256;
+// libkrun opens the console during enter(), after build_vm has returned.
+#[cfg(unix)]
+static KERNEL_LOG_PIPE: std::sync::OnceLock<OwnedFd> = std::sync::OnceLock::new();
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -153,6 +158,13 @@ pub struct Config {
 
     /// Runtime directory (scripts, heartbeat).
     pub runtime_dir: PathBuf,
+
+    /// Supervisor-owned identity for this boot, absent for direct mode.
+    pub runtime_supervision: Option<RuntimeSupervisionConfig>,
+
+    /// Pre-opened control journal and projection files for supervised execution.
+    /// Catalog and allocation access have not yet been replaced by capabilities.
+    pub runtime_state_files: Option<RuntimeStateFiles>,
 
     /// Root directory holding every sandbox's persisted state
     /// (`<sandboxes_dir>/<name>`). Passed explicitly so runtime-owned
@@ -219,6 +231,38 @@ pub struct Config {
 
     /// VM hardware and rootfs configuration.
     pub vm: VmConfig,
+}
+
+/// Independent pre-opened files used by one supervised runtime boot.
+#[derive(Debug)]
+pub struct RuntimeStateFiles {
+    /// Append-only decisive control journal.
+    pub journal: std::fs::File,
+    /// Double-buffered projection slot A.
+    pub projection_a: std::fs::File,
+    /// Double-buffered projection slot B.
+    pub projection_b: std::fs::File,
+}
+
+/// Narrow construction view shared by VM builders. Catalog connections/paths, allocation
+/// directories, global metrics names and sibling roots cannot reach the engine through this
+/// type. Resource paths inside VmConfig still require capability projection before jailed use.
+struct VmBuildConfig<'a> {
+    vm: &'a mut VmConfig,
+    #[cfg(target_os = "linux")]
+    prepared_restore_memory: Option<crate::checkpoint::PreparedRestoreMemory>,
+    #[cfg(target_os = "linux")]
+    prepared_branch_memory: Option<crate::checkpoint::PreparedBranchMemory>,
+    #[cfg(feature = "net")]
+    prepared_network: Option<Arc<microsandbox_network::host_resources::PreparedNetworkResources>>,
+    agent_transport: AgentTransportProfile,
+    #[cfg(windows)]
+    sandbox_id: i32,
+    metrics_sample_interval_ms: Option<NonZero<u64>>,
+    runtime_dir: &'a Path,
+    log_dir: &'a Path,
+    #[cfg(unix)]
+    trampoline_sandbox_dir: PathBuf,
 }
 
 #[cfg(unix)]
@@ -489,14 +533,6 @@ type VmBuildOutput = (
     super::storage_observation::MountedFilesystemInventory,
 );
 
-/// Public runtime endpoints held back until a restored guest is activated.
-struct RestoreEndpointPublication {
-    agent_sock_path: PathBuf,
-    socket_paths: RuntimeSocketPaths,
-    sandbox_name: String,
-    control: super::control::ControlContext,
-}
-
 /// Reclaim runtime-owned bootstrap rootfs directories when a sandbox run
 /// ends without the VM having torn them down itself.
 ///
@@ -512,6 +548,53 @@ struct TrampolineRootfsGuard {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl Config {
+    #[cfg(test)]
+    fn vm_build_config(&mut self) -> VmBuildConfig<'_> {
+        VmBuildConfig {
+            vm: &mut self.vm,
+            #[cfg(target_os = "linux")]
+            prepared_restore_memory: None,
+            #[cfg(target_os = "linux")]
+            prepared_branch_memory: None,
+            #[cfg(feature = "net")]
+            prepared_network: None,
+            agent_transport: self.agent_transport,
+            #[cfg(windows)]
+            sandbox_id: self.sandbox_id,
+            metrics_sample_interval_ms: self.metrics_sample_interval_ms,
+            runtime_dir: &self.runtime_dir,
+            log_dir: &self.log_dir,
+            // Resolve the existing direct-mode location in host preparation, not inside the
+            // shared engine. No global sandbox root or sandbox-name lookup crosses this view.
+            #[cfg(unix)]
+            trampoline_sandbox_dir: self.sandboxes_dir.join(&self.sandbox_name),
+        }
+    }
+}
+
+impl ExecutionConfig {
+    fn vm_build_config(&mut self) -> VmBuildConfig<'_> {
+        VmBuildConfig {
+            vm: &mut self.vm,
+            #[cfg(target_os = "linux")]
+            prepared_restore_memory: self.prepared_restore_memory.take(),
+            #[cfg(target_os = "linux")]
+            prepared_branch_memory: self.prepared_branch_memory.take(),
+            #[cfg(feature = "net")]
+            prepared_network: self.prepared_network.clone(),
+            agent_transport: self.agent_transport,
+            #[cfg(windows)]
+            sandbox_id: self.sandbox_id,
+            metrics_sample_interval_ms: self.metrics_sample_interval_ms,
+            runtime_dir: &self.runtime_dir,
+            log_dir: &self.log_dir,
+            #[cfg(unix)]
+            trampoline_sandbox_dir: self.trampoline_sandbox_dir.clone(),
+        }
+    }
+}
 
 impl VmConfig {
     /// Virtio-fs backend state budget in bytes.
@@ -593,32 +676,6 @@ impl BindIdentityMapRegistration {
     }
 }
 
-impl RestoreEndpointPublication {
-    fn publish(self, relay: &mut AgentRelay) -> RuntimeResult<()> {
-        relay.bind_public_endpoint()?;
-
-        #[cfg(unix)]
-        if let Err(error) = self
-            .socket_paths
-            .publish_legacy_agent_link(&self.agent_sock_path)
-        {
-            let _ = self.socket_paths.remove_canonical_artifacts();
-            return Err(error.into());
-        }
-
-        if let Err(error) = publish_control_endpoint(
-            crate::control::control_socket_path_for(&self.agent_sock_path),
-            self.control,
-            &self.socket_paths,
-            &self.sandbox_name,
-        ) {
-            let _ = self.socket_paths.remove_canonical_artifacts();
-            return Err(error);
-        }
-        Ok(())
-    }
-}
-
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
@@ -678,6 +735,23 @@ impl Drop for TrampolineRootfsGuard {
 /// relay, heartbeat, idle timeout), configures the VMM, writes a startup
 /// JSON to stdout, and calls `Vm::enter()` which takes over the process.
 pub fn enter(config: Config) -> ! {
+    enter_inner(
+        config,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+}
+
+/// Enter with validated recovery capabilities, without starting a worker in CLI decoding.
+#[cfg(target_os = "linux")]
+pub fn enter_with_recovery(config: Config, recovery: crate::handle_recovery::RecoveryServer) -> ! {
+    enter_inner(config, Some(recovery))
+}
+
+fn enter_inner(
+    config: Config,
+    #[cfg(target_os = "linux")] recovery: Option<crate::handle_recovery::RecoveryServer>,
+) -> ! {
     // Capture log_dir before moving config into run() — we need it after
     // a failure to write boot-error.json, regardless of how far run() got.
     let log_dir = config.log_dir.clone();
@@ -685,7 +759,12 @@ pub fn enter(config: Config) -> ! {
     let sandbox_name = config.sandbox_name.clone();
     let metrics_slot = config.metrics_slot.clone();
     let failure_channel = super::progress::StartupFailureChannel::default();
-    let result = run(config, &failure_channel);
+    let result = run(
+        config,
+        &failure_channel,
+        #[cfg(target_os = "linux")]
+        recovery,
+    );
     match result {
         Ok(infallible) => match infallible {},
         Err(e) => {
@@ -707,19 +786,100 @@ pub fn enter(config: Config) -> ! {
     }
 }
 
+/// Enter a supervisor-prepared runtime without catalog or allocator authority.
+///
+/// The caller owns confinement and resource admission. This entry point does not enable a jail
+/// profile or replace the launcher's namespace, private-root, identity and seccomp checks.
+#[cfg(target_os = "linux")]
+pub fn enter_prepared(config: ExecutionConfig, resources: PreparedResources) -> ! {
+    let log_dir = config.log_dir.clone();
+    let failure_channel = super::progress::StartupFailureChannel::default();
+    match run_engine(
+        config,
+        RunBootstrap::Prepared(Box::new(resources)),
+        &failure_channel,
+    ) {
+        Ok(infallible) => match infallible {},
+        Err(error) => {
+            super::progress::publish_failure(&log_dir, &error);
+            eprintln!("prepared sandbox error: {error}");
+            failure_channel.release();
+            std::process::exit(1);
+        }
+    }
+}
+
 fn run(
-    mut config: Config,
+    config: Config,
+    failure_channel: &super::progress::StartupFailureChannel,
+    #[cfg(target_os = "linux")] recovery: Option<crate::handle_recovery::RecoveryServer>,
+) -> RuntimeResult<std::convert::Infallible> {
+    #[allow(unused_mut)]
+    let (mut config, host) = config.split();
+    #[cfg(target_os = "linux")]
+    {
+        config.handle_recovery = recovery;
+    }
+    run_engine(
+        config,
+        RunBootstrap::Direct(Box::new(host)),
+        failure_channel,
+    )
+}
+
+fn run_engine(
+    mut config: ExecutionConfig,
+    mut host: RunBootstrap,
     failure_channel: &super::progress::StartupFailureChannel,
 ) -> RuntimeResult<std::convert::Infallible> {
+    let prepared_bootstrap = !host.is_direct();
+    #[cfg(target_os = "linux")]
+    let jailed =
+        matches!(&host, RunBootstrap::Prepared(resources) if resources.jail_identity.is_some());
+    #[cfg(target_os = "linux")]
+    if prepared_bootstrap
+        && config
+            .vm
+            .checkpoint_restore
+            .as_ref()
+            .is_some_and(|restore| restore.local_branch)
+            != config.prepared_branch_memory.is_some()
+    {
+        return Err(RuntimeError::Custom(
+            "prepared branch intent and memory capability disagree".into(),
+        ));
+    }
+    #[cfg(feature = "net")]
+    if prepared_bootstrap && config.vm.network.config().enabled != config.prepared_network.is_some()
+    {
+        return Err(RuntimeError::Custom(
+            "prepared network capability is missing or unexpected".into(),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if prepared_bootstrap
+        && config
+            .vm
+            .checkpoint_restore
+            .as_ref()
+            .is_some_and(|restore| restore.forked && !restore.local_branch)
+            != config.prepared_restore_memory.is_some()
+    {
+        return Err(RuntimeError::Custom(
+            "prepared restore intent and memory capability disagree".into(),
+        ));
+    }
     // Raise the fd limit before anything else: every guest-held open file on a virtiofs share pins one fd in this process, so the shell's default soft limit
     // (1024 on many distros) is nowhere near enough for real workloads. Reference virtiofsd raises its own limit for the same reason. Best-effort: failure is
     // not fatal, just a smaller fd budget.
     #[cfg(unix)]
-    raise_nofile_limit();
+    if host.is_direct() {
+        raise_nofile_limit();
+    }
 
     // Write startup JSON and redirect output FIRST, before any tracing.
     // This ensures all tracing goes to runtime.log, not the terminal.
-    let pid = std::process::id();
+    let pid = host.host_pid()?;
     #[cfg(unix)]
     let startup_events = config.startup_fd.is_some();
     #[cfg(windows)]
@@ -740,6 +900,51 @@ fn run(
     let startup_writer = startup_writer
         .map(|writer| failure_channel.retain(writer))
         .transpose()?;
+    // Close the writable receipt handles before workers, image parsers or device constructors
+    // can run. Linux retains only bounded persistent mappings; the later executor checks the
+    // same boot rather than reopening or remapping any backing pathname.
+    let runtime_state = match (
+        config.runtime_supervision,
+        config.runtime_state_files.take(),
+    ) {
+        (Some(identity), Some(files)) => Some(
+            super::control::RuntimeDurableState::new(
+                files,
+                identity,
+                format!("boot_{}", hex::encode(identity.runtime_boot_id)),
+            )
+            .map_err(RuntimeError::Custom)?,
+        ),
+        (None, None) => None,
+        _ => {
+            return Err(RuntimeError::Custom(
+                "supervised runtime identity and state descriptors must be supplied together"
+                    .into(),
+            ));
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let (branch_grants, _broker_worker) =
+        match (config.broker_grants.take(), config.handle_recovery.as_ref()) {
+            (Some(_), Some(_)) => {
+                return Err(RuntimeError::Custom(
+                    "mixed jailed and runtime-owned recovery".into(),
+                ));
+            }
+            (Some((grants, channel, boot)), None) => {
+                let worker = crate::broker_grants::BrokerGrantReceiver::start(
+                    channel,
+                    boot,
+                    grants.clone(),
+                )?;
+                (Some(grants), Some(worker))
+            }
+            (None, recovery) => (recovery.and_then(|server| server.branch_grants()), None),
+        };
+    #[cfg(target_os = "linux")]
+    if let Some(recovery) = config.handle_recovery.take() {
+        recovery.start()?;
+    }
     setup_log_capture(&config.log_dir, config.forward_output)?;
 
     tracing::info!(sandbox = %config.sandbox_name, "sandbox starting");
@@ -787,92 +992,36 @@ fn run(
     crate::checkpoint::layout::require_ready(&config.runtime_dir).map_err(RuntimeError::Custom)?;
     let guest_dir =
         crate::checkpoint::layout::guest_root(&config.runtime_dir).map_err(RuntimeError::Custom)?;
-    let socket_paths = RuntimeSocketPaths::new(&config.run_dir, &config.sandbox_name);
-    #[cfg(unix)]
-    socket_paths.prepare_canonical_directory(&config.agent_sock_path)?;
+    // Prepared admission charged the active disk heads, not the nominal raw base saved
+    // in the sandbox config. Resolve the protected journals before validating writeback
+    // capabilities, and use this same chain for attachment. This only reads disk state.
+    let prepared_disks = !host.is_direct();
+    if prepared_disks {
+        resolve_boot_disk_layers(&config.runtime_dir, &mut config.vm)?;
+    }
+    let retention_source = host.take_direct_source();
 
-    // Create the relay and persist the run record with a single runtime hop.
-    let boot_id = super::control::RuntimeControlExecutor::new_boot_identity();
-    let (mut relay, db, run_db_id) = tokio_rt.block_on(async {
-        let relay = async {
-            if config.vm.checkpoint_restore.is_some() {
-                Ok(AgentRelay::new_deferred(
-                    &config.agent_sock_path,
-                    Arc::clone(&shared),
-                    bulk_shared.as_ref().map(Arc::clone),
-                ))
-            } else {
-                AgentRelay::new_with_bulk(
-                    &config.agent_sock_path,
-                    Arc::clone(&shared),
-                    bulk_shared.as_ref().map(Arc::clone),
-                )
-                .await
-            }
-        };
-        let db = connect_db(
-            &config.sandbox_db_path,
-            config.sandbox_db_connect_timeout_secs,
-        );
-        let (mut relay, db) = tokio::try_join!(relay, db)?;
-        let (run_db_id, bindings, exec_limits) = insert_run(&db, config.sandbox_id, pid).await?;
-        if let Some(limits) = exec_limits {
-            // Old SDKs may send ordinary bootstrap defaults on restart. The catalog owns
-            // this sandbox's policy; require the same Ready on both cold and full boots.
-            config.vm.bootstrap.exec_limits = Some(limits);
-            relay.required_exec_limits = Some(limits);
-        }
-        relay.install_command_bindings(bindings, &boot_id);
-        Ok::<_, RuntimeError>((relay, db, run_db_id))
-    })?;
-
-    #[cfg(target_os = "linux")]
-    let _run_owner = {
-        let lifecycle = crate::ipc::lifecycle_lock_path(&config.run_dir, &config.sandbox_name);
-        match crate::ipc::lock_run_owner(&lifecycle, run_db_id) {
-            Ok(file) => Some(file),
-            // Local filesystems normally support record locks. Keep the existing
-            // descriptor-based stop contract on mounts that cannot publish one.
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::EOPNOTSUPP | libc::ENOLCK | libc::EROFS | libc::ENOSYS)
-                ) =>
-            {
-                tracing::warn!(%error, "runtime owner record lock unavailable");
-                None
-            }
-            Err(error) => {
-                let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
-                return Err(RuntimeError::Custom(format!(
-                    "cannot lock runtime ownership: {error}"
-                )));
-            }
-        }
-    };
+    // Relays, control fences and any retained evidence must identify the same boot.
+    let boot_id = config
+        .runtime_supervision
+        .map(|identity| format!("boot_{}", hex::encode(identity.runtime_boot_id)))
+        .unwrap_or_else(super::control::RuntimeControlExecutor::new_boot_identity);
+    let (host, mut relay) = tokio_rt.block_on(RunServices::prepare(
+        host,
+        &mut config,
+        &boot_id,
+        pid,
+        Arc::clone(&shared),
+        bulk_shared.as_ref().map(Arc::clone),
+    ))?;
+    let host = Arc::new(host);
 
     // This fence is durable before VM construction/activation or recovery can change guest
     // backing state. It does not change the shared catalog schema or active_config cleanup.
-    let retention = (|| -> RuntimeResult<crate::retention::RetentionJournal> {
-        let owner = tokio_rt.block_on(crate::retention::RetentionOwner::for_run(
-            &db,
-            &config.sandbox_db_path,
-            config.sandbox_id,
-            run_db_id,
-            boot_id,
-        ))?;
-        crate::retention::RetentionJournal::begin_start(
-            config.runtime_dir.parent().ok_or_else(|| {
-                RuntimeError::Custom("runtime directory has no sandbox parent".into())
-            })?,
-            owner,
-        )
-        .map_err(RuntimeError::Io)
-    })();
-    let retention = match retention {
+    let retention = match tokio_rt.block_on(host.begin_retention()) {
         Ok(retention) => retention,
         Err(error) => {
-            let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+            let _ = tokio_rt.block_on(host.mark_failed());
             return Err(RuntimeError::Custom(format!(
                 "start refused before guest activation: cannot record configuration transition: {error}"
             )));
@@ -886,92 +1035,40 @@ fn run(
         if config.vm.checkpoint_restore.is_some() {
             prepare_runtime_restore_namespace(&guest_dir, config.vm.rootfs_vmdk.is_some())?;
         }
-        crate::checkpoint::recover_runtime_owned_root(&config.runtime_dir, &mut config.vm)
-            .map_err(|error| {
-                RuntimeError::Custom(format!("recover runtime-owned root disk: {error}"))
-            })?;
-        recover_owned_disk_layers(&config.runtime_dir, &mut config.vm.disks)
+        if !prepared_disks {
+            resolve_boot_disk_layers(&config.runtime_dir, &mut config.vm)?;
+        }
+        Ok(())
     })();
     if let Err(error) = recovery {
         // Recovery now follows the durable start fence and run insertion. Preserve its
         // uncertain evidence, but do not leave this failed attempt recorded as a live run.
-        let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+        let _ = tokio_rt.block_on(host.mark_failed());
         return Err(error);
     }
 
     let relay_idle = relay.idle_state();
     relay = relay.with_boot_error_log_dir(config.log_dir.clone());
 
-    let writeback_disk_paths = match writeback_limited_disk_paths(&config.vm) {
-        Ok(disk_paths) => disk_paths,
-        Err(error) => {
-            let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
-            return Err(error);
+    // Supervised internal work connects directly to this relay, not back through
+    // a host pathname. The same admission/framing machinery still owns every
+    // client, including restore activation, range retirement and backpressure.
+    let agent = {
+        #[cfg(unix)]
+        if config.runtime_supervision.is_some() {
+            let (connector, connections) = super::agent_connection::AgentConnector::local(
+                Arc::clone(&shared.workload_control),
+            );
+            relay = relay.with_local_connections(connections);
+            connector
+        } else {
+            super::agent_connection::AgentConnector::path(&config.agent_sock_path)
         }
+        #[cfg(not(unix))]
+        super::agent_connection::AgentConnector::path(&config.agent_sock_path)
     };
 
-    let cpu_guard = match tokio_rt.block_on(crate::cpu::acquire(
-        &db,
-        run_db_id,
-        &config.cpu_lease_dir,
-        crate::cpu::PlacementRequest {
-            policy: config.vm.cpu_placement,
-            max_vcpus: config.vm.max_cpus.max(config.vm.vcpus),
-            boot_memory_mib: config.vm.memory_mib,
-            max_memory_mib: config.vm.max_memory_mib.max(config.vm.memory_mib),
-            profile: config.vm.placement_profile,
-        },
-    )) {
-        Ok(guard) => Arc::new(guard),
-        Err(error) => {
-            let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
-            return Err(error);
-        }
-    };
-
-    let writeback_guard = match tokio_rt.block_on(crate::writeback::acquire(
-        &db,
-        run_db_id,
-        &config.writeback_lease_dir,
-        config.block_writeback_pool_bytes,
-        config.vm.block_writeback_limit_bytes,
-        &writeback_disk_paths,
-    )) {
-        Ok(guard) => guard,
-        Err(error) => {
-            if let Err(release_error) = tokio_rt.block_on(cpu_guard.release(&db)) {
-                tracing::warn!(%release_error, "release CPU placement after writeback pressure setup failure");
-            }
-            let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
-            return Err(error);
-        }
-    };
-    let writeback_guard = Arc::new(writeback_guard);
-    let writeback_limit = writeback_guard.limit();
-    if writeback_guard.is_managed() {
-        let pressure_guard = Arc::clone(&writeback_guard);
-        let pressure_db = db.clone();
-        tokio_rt.spawn(async move {
-            monitor_writeback_pressure(pressure_guard, pressure_db).await;
-        });
-    }
-
-    #[cfg(unix)]
-    if config.vm.checkpoint_restore.is_none()
-        && let Err(error) = socket_paths.publish_legacy_agent_link(&config.agent_sock_path)
-    {
-        if let Err(release_error) = tokio_rt.block_on(writeback_guard.release(&db)) {
-            tracing::warn!(%release_error, "release writeback admission after legacy endpoint publication failure");
-        }
-        if let Err(release_error) = tokio_rt.block_on(cpu_guard.release(&db)) {
-            tracing::warn!(%release_error, "release CPU placement after legacy endpoint publication failure");
-        }
-        let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
-        // Publication is no-replace. If it collided with another legacy
-        // endpoint, clean only this runtime's canonical namespace.
-        let _ = socket_paths.remove_canonical_artifacts();
-        return Err(error.into());
-    }
+    let writeback_limit = host.writeback_limit();
 
     relay = relay.with_guest_clock(config.vm.guest_clock);
 
@@ -996,32 +1093,8 @@ fn run(
     let exit_reason: Arc<std::sync::atomic::AtomicU8> =
         Arc::new(std::sync::atomic::AtomicU8::new(EXIT_REASON_COMPLETED));
 
-    // Activate the shared-memory metrics writer if the host reserved a slot.
-    // The host always reserves and passes a handoff when sampling is enabled,
-    // so a missing handoff means sampling is disabled for this sandbox.
-    let metrics_writer = activate_metrics_writer(
-        config.metrics_slot.as_ref(),
-        &config.run_dir,
-        &config.sandbox_name,
-        config.metrics_sample_interval_ms,
-        run_db_id,
-        pid,
-    );
-
-    // If the host reserved a slot but activation failed (registry I/O error,
-    // generation mismatch from a stale reservation, etc.), the slot would
-    // otherwise stay in `Reserved` until the catalog reaper notices. Release
-    // it eagerly so it can be reused by other sandboxes.
-    if metrics_writer.is_none()
-        && config.metrics_slot.is_some()
-        && config.metrics_sample_interval_ms.is_some()
-    {
-        release_reserved_metrics_slot(
-            config.metrics_slot.as_ref(),
-            &config.run_dir,
-            &config.sandbox_name,
-        );
-    }
+    // Global registry access belongs to host services; the engine only sees the active writer.
+    let metrics_writer = host.activate_metrics(config.metrics_sample_interval_ms);
 
     // Build the VM with an exit observer for DB cleanup and socket removal.
     // The on_exit closure runs synchronously on the VMM thread before _exit().
@@ -1030,33 +1103,20 @@ fn run(
     // Populate this cell before entering the VM so a panic is visible even during shutdown.
     let exit_observations = Arc::new(OnceLock::<msb_krun::MetricsHandle>::new());
     let observed_exit = Arc::clone(&exit_observations);
-    let exit_db = db.clone();
-    let exit_sandbox_id = config.sandbox_id;
-    let exit_run_id = run_db_id;
-    let exit_reason_for_observer = Arc::clone(&exit_reason);
-    let exit_sock_path = config.agent_sock_path.clone();
-    let exit_run_dir = config.run_dir.clone();
-    let exit_socket_paths = socket_paths.clone();
     let exit_sandbox_name = config.sandbox_name.clone();
-    let exit_sandboxes_dir = config.sandboxes_dir.clone();
-    let exit_retention_directory = config
-        .runtime_dir
-        .parent()
-        .expect("retention preparation validated the runtime parent")
-        .to_path_buf();
-    let exit_retention_boot = retention.record().owner.runtime_boot_id.clone();
+    let exit_host = Arc::clone(&host);
+    let exit_reason_for_observer = Arc::clone(&exit_reason);
     let exit_log_writer = exec_log_writer.clone();
     // Capture the activated writer so the exit observer can release the slot
     // without re-opening the registry (saving two mmap syscalls and a
     // potential `wait_for_ready` round-trip on the VMM's exit path).
     let exit_metrics_writer = metrics_writer.clone();
-    let exit_cpu_guard = Arc::clone(&cpu_guard);
-    let exit_writeback_guard = Arc::clone(&writeback_guard);
+    let exit_control_executor = Arc::new(std::sync::Mutex::new(
+        None::<Arc<super::control::RuntimeControlExecutor>>,
+    ));
+    let exit_control_executor_for_observer = Arc::clone(&exit_control_executor);
     let placement_rt_handle = tokio_rt.handle().clone();
-    let placement_db = db.clone();
-    let placement_cpu_guard = Arc::clone(&cpu_guard);
-    let resolved_numa_topology = cpu_guard.numa_topology();
-    let placement_required = cpu_guard.placement_required();
+    let placement_host = Arc::clone(&host);
     #[cfg(windows)]
     let _agent_console_pipe_bridge = AgentConsolePipeBridge::spawn(
         agent_console_pipe_name(config.sandbox_id),
@@ -1076,11 +1136,7 @@ fn run(
         ),
         None => None,
     };
-    let host_placement = HostPlacement {
-        vcpu_targets: cpu_guard.vcpu_targets(),
-        required: placement_required,
-        numa_topology: resolved_numa_topology,
-    };
+    let host_placement = host.placement();
     // Reclaims the runtime-owned bootstrap rootfs directories if this run
     // returns before the VM takes over; `enter()` never returns on success,
     // so normal teardown is handled by the exit observer alone.
@@ -1088,13 +1144,10 @@ fn run(
         rootfs_dirs: Vec::new(),
     };
     let build_result = build_vm(
-        &mut config,
+        &mut config.vm_build_config(),
         console_backends,
         move |exit_code: i32| {
-            use microsandbox_db::entity::sandbox as sandbox_entity;
-            use sea_orm::QueryFilter;
-            use sea_orm::sea_query::Expr;
-
+            // Map (exit_code, reason tag) → TerminationReason.
             let reason_tag = exit_reason_for_observer.load(std::sync::atomic::Ordering::SeqCst);
             let panicked = observed_exit
                 .get()
@@ -1104,98 +1157,13 @@ fn run(
             }
             let reason = termination_reason(reason_tag, exit_code, panicked);
 
-            rt_handle.block_on(async {
-                let now = chrono::Utc::now().naive_utc();
+            if let Some(executor) = exit_control_executor_for_observer.lock().unwrap().as_ref()
+                && let Err(error) = executor.record_terminal(&format!("{reason:?}"), exit_code)
+            {
+                tracing::warn!(%error, "synchronize terminal runtime disposition");
+            }
 
-                // Preserve catalog provenance before terminal_sandbox_update clears it. This
-                // reads the durable generation, so exit never waits for the control mutex of
-                // an operation that may itself be waiting for the VM to finish exiting.
-                if let Err(error) = crate::retention::seal_terminal(
-                    &exit_db,
-                    &exit_retention_directory,
-                    exit_sandbox_id,
-                    exit_run_id,
-                    Some(&exit_retention_boot),
-                    crate::retention::RetentionTerminalOrigin::RuntimeExit,
-                )
-                .await
-                {
-                    tracing::warn!(%error, "terminal configuration evidence unavailable");
-                }
-
-                if let Err(error) = exit_writeback_guard.release(&exit_db).await {
-                    tracing::warn!(%error, "release writeback pressure membership at VM exit");
-                }
-                if let Err(error) = exit_cpu_guard.release(&exit_db).await {
-                    tracing::warn!(%error, "release CPU placement at VM exit");
-                }
-
-                // Runtime ownership remains live until this observer returns.
-                // Remove its deterministic endpoints before publishing a
-                // restartable terminal state; on failure, leave the active row
-                // for dead-PID maintenance to retry after the process exits.
-                let bound_result = crate::ipc::remove_socket_pair(&exit_sock_path);
-                let owned_result = exit_socket_paths.remove_artifacts();
-                if let Err(error) = bound_result.and(owned_result) {
-                    tracing::warn!(
-                        sandbox = %exit_sandbox_name,
-                        error = %error,
-                        "runtime exit socket cleanup failed; leaving lifecycle active for reaping"
-                    );
-                    return;
-                }
-
-                // Mark run as terminated with exit code and reason.
-                let _ = run_entity::Entity::update_many()
-                    .col_expr(
-                        run_entity::Column::Status,
-                        Expr::value(run_entity::RunStatus::Terminated),
-                    )
-                    .col_expr(run_entity::Column::TerminationReason, Expr::value(reason))
-                    .col_expr(run_entity::Column::ExitCode, Expr::value(exit_code))
-                    .col_expr(run_entity::Column::TerminatedAt, Expr::value(now))
-                    .filter(run_entity::Column::Id.eq(exit_run_id))
-                    .exec(&exit_db)
-                    .await;
-
-                // Preserve old catalogs while releasing current runtime-owned fields.
-                match crate::maintenance::terminal_sandbox_update(&exit_db).await {
-                    Ok(update) => {
-                        let _ = update
-                            .col_expr(
-                                sandbox_entity::Column::Status,
-                                Expr::value(sandbox_entity::SandboxStatus::Stopped),
-                            )
-                            .col_expr(sandbox_entity::Column::UpdatedAt, Expr::value(now))
-                            .filter(sandbox_entity::Column::Id.eq(exit_sandbox_id))
-                            .exec(&exit_db)
-                            .await;
-                    }
-                    Err(error) => tracing::warn!(%error, "terminal sandbox update failed"),
-                }
-
-                // Self-clean: if this sandbox was created ephemeral, drop its
-                // persisted row + directory now that it is terminal. Reads
-                // `sandbox.ephemeral` from the DB (the runtime is handed
-                // discrete flags, not the full policy) and no-ops for
-                // persistent sandboxes. Best-effort; recovery sweeps from
-                // other runtimes cover any failure here.
-                match crate::maintenance::cleanup_terminal_ephemeral_sandbox_owned(
-                    &exit_db,
-                    &exit_sandboxes_dir,
-                    &exit_run_dir,
-                    exit_sandbox_id,
-                )
-                .await
-                {
-                    Ok(outcome) => {
-                        tracing::debug!(?outcome, "ephemeral exit self-clean")
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "ephemeral exit self-clean failed")
-                    }
-                }
-            });
+            rt_handle.block_on(exit_host.finish(reason, exit_code));
 
             // Inject the exec.log lifecycle-stop marker before _exit().
             // The relay's async run() loop won't get a chance to write
@@ -1223,7 +1191,7 @@ fn run(
                 .filter(|result| matches!(result, msb_krun::VcpuPlacementResult::Pinned { .. }))
                 .count();
             if let Err(error) =
-                placement_rt_handle.block_on(placement_cpu_guard.reconcile(&placement_db, report))
+                placement_rt_handle.block_on(placement_host.reconcile_placement(report))
             {
                 // Placement is already effective at the OS boundary. A catalog failure must not
                 // turn an ordinary best-effort policy into a sandbox-creation failure; the
@@ -1240,6 +1208,8 @@ fn run(
         VmBuildRuntime {
             tokio_handle: tokio_rt.handle().clone(),
             startup_progress: startup_progress.clone(),
+            #[cfg(target_os = "linux")]
+            jailed,
         },
         host_placement,
         writeback_limit.as_ref(),
@@ -1261,13 +1231,8 @@ fn run(
     ) = match build_result {
         Ok(vm) => vm,
         Err(e) => {
-            if let Err(error) = tokio_rt.block_on(writeback_guard.release(&db)) {
-                tracing::warn!(%error, "release writeback pressure membership after VM build failure");
-            }
-            if let Err(error) = tokio_rt.block_on(cpu_guard.release(&db)) {
-                tracing::warn!(%error, "release CPU placement after VM build failure");
-            }
-            let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+            tokio_rt.block_on(host.release_allocations("VM build failure"));
+            let _ = tokio_rt.block_on(host.mark_failed());
             // Free the slot: build_vm never started the sampler, so no live
             // sample is worth preserving. Prefer the writer (already holds
             // the registry handle) when activation succeeded; otherwise
@@ -1275,14 +1240,9 @@ fn run(
             if let Some(writer) = metrics_writer.clone() {
                 let _ = writer.release(ReleaseMode::Free);
             } else {
-                release_reserved_metrics_slot(
-                    config.metrics_slot.as_ref(),
-                    &config.run_dir,
-                    &config.sandbox_name,
-                );
+                host.release_reserved_metrics();
             }
-            let _ = crate::ipc::remove_socket_pair(&config.agent_sock_path);
-            let _ = socket_paths.remove_artifacts();
+            let _ = host.cleanup_endpoints();
             return Err(e);
         }
     };
@@ -1330,16 +1290,18 @@ fn run(
         let secrets = _network_secrets_handle.clone();
         #[cfg(not(feature = "net"))]
         let secrets: Option<()> = None;
-        let control_sock_path = crate::control::control_socket_path_for(&config.agent_sock_path);
         let executor = super::control::RuntimeControlExecutor::new(
             control,
             #[cfg(feature = "net")]
             secrets,
             &config.runtime_dir,
+            config.runtime_supervision,
+            runtime_state,
             &config.vm,
+            prepared_bootstrap,
             &resolved_bootstrap,
             tokio_rt.handle().clone(),
-            &config.agent_sock_path,
+            agent.clone(),
             Arc::clone(&relay_idle),
             Arc::clone(&shared.workload_control),
             Arc::clone(&shared.resident_paused),
@@ -1351,13 +1313,23 @@ fn run(
             runtime_script_root,
             mounted_filesystems,
             retention,
-            db.clone(),
+            boot_id,
+            #[cfg(target_os = "linux")]
+            branch_grants,
         );
         let context = super::control::ControlContext {
+            #[cfg(target_os = "linux")]
+            supervisor_owns_labels: jailed,
+            #[cfg(not(target_os = "linux"))]
+            supervisor_owns_labels: false,
             executor: match executor {
-                Ok(executor) => Arc::new(executor),
+                Ok(executor) => {
+                    let executor = Arc::new(executor);
+                    *exit_control_executor.lock().unwrap() = Some(Arc::clone(&executor));
+                    executor
+                }
                 Err(error) => {
-                    let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+                    let _ = tokio_rt.block_on(host.mark_failed());
                     return Err(RuntimeError::Custom(format!(
                         "publish runtime control identity: {error}"
                     )));
@@ -1369,32 +1341,9 @@ fn run(
         context.executor.start_resize_observer();
         let activation_control = Arc::clone(&context.executor);
         let managed_jobs = context.executor.jobs();
-        if restored_agent.is_some() {
-            (
-                Some(RestoreEndpointPublication {
-                    agent_sock_path: config.agent_sock_path.clone(),
-                    socket_paths: socket_paths.clone(),
-                    sandbox_name: config.sandbox_name.clone(),
-                    control: context,
-                }),
-                activation_control,
-                managed_jobs,
-            )
-        } else {
-            if let Err(error) = publish_control_endpoint(
-                control_sock_path,
-                context,
-                &socket_paths,
-                &config.sandbox_name,
-            ) {
-                let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
-                // Preserve the colliding compatibility entry. It may belong
-                // to a still-live older runtime.
-                let _ = socket_paths.remove_canonical_artifacts();
-                return Err(error);
-            }
-            (None, activation_control, managed_jobs)
-        }
+        let publication =
+            tokio_rt.block_on(host.prepare_control(context, restored_agent.is_some()))?;
+        (publication, activation_control, managed_jobs)
     };
 
     #[cfg(unix)]
@@ -1409,18 +1358,13 @@ fn run(
                 shutdown_flush_timeout,
             )
         {
-            let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+            let _ = tokio_rt.block_on(host.mark_failed());
             if let Some(writer) = metrics_writer.clone() {
                 let _ = writer.release(ReleaseMode::Free);
             } else {
-                release_reserved_metrics_slot(
-                    config.metrics_slot.as_ref(),
-                    &config.run_dir,
-                    &config.sandbox_name,
-                );
+                host.release_reserved_metrics();
             }
-            let _ = crate::ipc::remove_socket_pair(&config.agent_sock_path);
-            let _ = socket_paths.remove_artifacts();
+            let _ = host.cleanup_endpoints();
             return Err(e);
         }
     }
@@ -1448,7 +1392,7 @@ fn run(
             // Distinguish "host did not reserve a slot" from "host reserved
             // but runtime activation failed" so operators reading the warn
             // can tell which path needs investigation.
-            if config.metrics_slot.is_some() {
+            if host.metrics_reserved() {
                 tracing::warn!(
                     sandbox = %config.sandbox_name,
                     "metrics activation failed; slot was released and sampler not spawned"
@@ -1477,24 +1421,8 @@ fn run(
     // least the online count); used to cap physically impossible CPU spikes.
     let metrics_max_cpus = config.vm.max_cpus.max(config.vm.vcpus);
 
-    // Opportunistic host-runtime lifecycle maintenance: reconcile stale active
-    // sandboxes and clean terminal ephemeral leftovers from runtimes that died
-    // before they could self-clean. A read-gated DB lease keeps a burst of
-    // starts to one indexed read each; this runs as a bounded background task
-    // so it never delays boot.
-    {
-        let maintenance_db = db.clone();
-        let maintenance_dir = config.sandboxes_dir.clone();
-        let maintenance_run_dir = config.run_dir.clone();
-        tokio_rt.spawn(async move {
-            crate::maintenance::run_startup_maintenance(
-                &maintenance_db,
-                &maintenance_dir,
-                &maintenance_run_dir,
-            )
-            .await;
-        });
-    }
+    // Only legacy direct runs sweep the catalog; supervised maintenance remains host-owned.
+    host.start_maintenance(&tokio_rt);
 
     // Spawn background tasks.
     let (_relay_shutdown_tx, relay_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1510,7 +1438,7 @@ fn run(
     let restore_runtime_dir = config.runtime_dir.clone();
     let relay_boot_log_dir = config.log_dir.clone();
     let restore_startup_progress = startup_progress.clone();
-    let retention_source = config.retention_source.take();
+
     tokio_rt.spawn(async move {
         let ready_result = tokio::task::spawn_blocking(move || {
             if let (Some(restored), Some(control)) =
@@ -1641,7 +1569,7 @@ fn run(
     // own the command lifecycle. Once the command terminates, stop the VM so
     // named sandboxes become stopped and ephemeral sandboxes can self-clean.
     if let Some(startup_command) = config.startup_command.clone() {
-        let startup_agent_sock_path = config.agent_sock_path.clone();
+        let startup_agent = agent.clone();
         let startup_shared = Arc::clone(&shared);
         let startup_exit_handle = exit_handle.clone();
         let startup_reason = Arc::clone(&exit_reason);
@@ -1653,9 +1581,7 @@ fn run(
                 "starting startup command"
             );
 
-            match crate::startup::run_startup_command(&startup_agent_sock_path, startup_command)
-                .await
-            {
+            match crate::startup::run_startup_command(&startup_agent, startup_command).await {
                 Ok(crate::startup::StartupCommandExit::Exited(0)) => {
                     tracing::info!("startup command exited successfully");
                 }
@@ -1805,12 +1731,7 @@ fn run(
     match vm.enter() {
         Ok(infallible) => match infallible {},
         Err(e) => {
-            if let Err(error) = cleanup_rt_handle.block_on(writeback_guard.release(&db)) {
-                tracing::warn!(%error, "release writeback pressure membership after VM enter failure");
-            }
-            if let Err(error) = cleanup_rt_handle.block_on(cpu_guard.release(&db)) {
-                tracing::warn!(%error, "release CPU placement after VM enter failure");
-            }
+            cleanup_rt_handle.block_on(host.release_allocations("VM enter failure"));
             if let Some(writer) = metrics_writer {
                 let _ = writer.release(ReleaseMode::Free);
             }
@@ -1927,6 +1848,14 @@ fn validate_upper_layers(spec: &UpperSpec) -> RuntimeResult<Vec<UpperLayerSpec>>
     Ok(spec.layers.clone())
 }
 
+/// Resolve only protected sandbox-local journals. Invalid bindings remain boot errors.
+fn resolve_boot_disk_layers(runtime_dir: &Path, vm: &mut VmConfig) -> RuntimeResult<()> {
+    crate::checkpoint::recover_runtime_owned_root(runtime_dir, vm).map_err(|error| {
+        RuntimeError::Custom(format!("recover runtime-owned root disk: {error}"))
+    })?;
+    recover_owned_disk_layers(runtime_dir, &mut vm.disks)
+}
+
 /// Resolve a journal before attachment or capture registration. Its nominal initial raw file
 /// may have been retired by restore or compaction, so it is not a fallback for an invalid chain.
 fn recover_owned_disk_layers(runtime_dir: &Path, disks: &mut [DiskMountSpec]) -> RuntimeResult<()> {
@@ -2005,7 +1934,7 @@ fn validate_disk_mount_layers(disk: &DiskMountSpec) -> RuntimeResult<Option<Vec<
     Ok(Some(layers))
 }
 
-fn writeback_limited_disk_paths(vm: &VmConfig) -> RuntimeResult<Vec<PathBuf>> {
+pub(super) fn writeback_limited_disk_paths(vm: &VmConfig) -> RuntimeResult<Vec<PathBuf>> {
     if vm.block_writeback_limit_bytes.is_none() {
         return Ok(Vec::new());
     }
@@ -2060,33 +1989,39 @@ fn agent_primary_queue_size(has_dedicated_bulk_port: bool) -> u16 {
     }
 }
 
-/// Build the `Vm` from config with an exit observer for cleanup.
-struct HostPlacement<'a> {
-    vcpu_targets: Option<&'a [crate::cpu::LogicalCpuId]>,
-    required: bool,
-    numa_topology: Option<msb_krun::NumaTopology>,
-}
-
 /// Runtime services needed while constructing host devices and restore backing.
 struct VmBuildRuntime {
     tokio_handle: tokio::runtime::Handle,
     startup_progress: crate::startup_progress::StartupProgressCallback,
+    #[cfg(target_os = "linux")]
+    jailed: bool,
 }
 
+/// Build the VM from resource configuration and resolved placement, never an allocator handle.
 #[allow(clippy::too_many_arguments)]
 fn build_vm(
-    config: &mut Config,
+    config: &mut VmBuildConfig<'_>,
     console_backends: AgentConsoleBackends,
     on_exit: impl Fn(i32) + Send + 'static,
     on_placement: impl FnOnce(&msb_krun::PlacementReport) + Send + 'static,
     runtime: VmBuildRuntime,
-    host_placement: HostPlacement<'_>,
+    host_placement: crate::cpu::PreparedCpuPlacement,
     writeback_limit: Option<&msb_krun::WritebackLimit>,
     trampoline_rootfs_dirs: &mut Vec<PathBuf>,
 ) -> RuntimeResult<VmBuildOutput> {
+    #[cfg(target_os = "linux")]
+    let prepared_memory = config.prepared_restore_memory.take();
+    #[cfg(target_os = "linux")]
+    let prepared_branch_memory = config.prepared_branch_memory.take();
+    #[cfg(target_os = "linux")]
+    let host_prepared_memory = prepared_memory.is_some() || prepared_branch_memory.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let host_prepared_memory = false;
     let VmBuildRuntime {
         tokio_handle,
         startup_progress,
+        #[cfg(target_os = "linux")]
+        jailed,
     } = runtime;
     let AgentConsoleBackends {
         control: console_backend,
@@ -2096,6 +2031,18 @@ fn build_vm(
     // as a dedicated bulk port. Once dual-port is selected it returns to the small control queue.
     let agent_queue_size = agent_primary_queue_size(bulk_console_backend.is_some());
     let vm = &config.vm;
+    host_placement
+        .validate(
+            vm.max_cpus.max(vm.vcpus),
+            vm.memory_mib,
+            vm.max_memory_mib.max(vm.memory_mib),
+        )
+        .map_err(RuntimeError::Custom)?;
+    let numa_topology = host_placement.numa_topology();
+    let placement_required = host_placement
+        .numa
+        .as_ref()
+        .is_some_and(|numa| numa.required);
     vm.validate_custom_backends()?;
     let mut device_bindings = crate::checkpoint::CheckpointDeviceBindings::default();
     // Collects the runtime-owned bootstrap rootfs directories created for
@@ -2111,12 +2058,15 @@ fn build_vm(
         .checkpoint_restore
         .as_ref()
         .map(|restore| {
-            let prepared = if restore.local_branch {
+            #[allow(unused_mut)]
+            let mut prepared = if restore.local_branch {
                 crate::checkpoint::PreparedCheckpointRestore::open_local(
                     restore.closure.clone(),
                     &restore.checkpoint_id,
                     restore.memory_descriptor,
                     vm.fs_state_limit(),
+                    #[cfg(target_os = "linux")]
+                    prepared_branch_memory,
                 )
             } else {
                 crate::checkpoint::PreparedCheckpointRestore::open(
@@ -2131,6 +2081,17 @@ fn build_vm(
             prepared
                 .validate_geometry(vm)
                 .map_err(RuntimeError::Custom)?;
+            #[cfg(target_os = "linux")]
+            if let Some(memory) = prepared_memory {
+                if !restore.forked || restore.local_branch {
+                    return Err(RuntimeError::Custom(
+                        "prepared cache backing does not belong to this restore mode".into(),
+                    ));
+                }
+                prepared
+                    .admit_host_memory(memory)
+                    .map_err(RuntimeError::Custom)?;
+            }
             Ok::<_, RuntimeError>(prepared)
         })
         .transpose()?;
@@ -2156,19 +2117,19 @@ fn build_vm(
                 .max_memory_mib((vm.max_memory_mib.max(vm.memory_mib)) as usize)
                 .balloon_stats_interval(balloon_stats_interval)
                 .nested_virt(vm.nested_virt);
-            if let Some(targets) = host_placement.vcpu_targets {
+            if let Some(targets) = &host_placement.targets {
                 let affinity = targets
                     .iter()
                     .copied()
-                    .map(|cpu| msb_krun::HostCpuId::in_group(cpu.group, cpu.index))
+                    .map(|(group, index)| msb_krun::HostCpuId::in_group(group, index))
                     .collect();
-                m = if host_placement.required {
+                m = if placement_required {
                     m.vcpu_affinity(affinity)
                 } else {
                     m.try_vcpu_affinity(affinity)
                 };
             }
-            if let Some(topology) = host_placement.numa_topology {
+            if let Some(topology) = numa_topology {
                 m = m.numa_topology(topology);
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2204,10 +2165,8 @@ fn build_vm(
         // EROFS fsmerge OCI rootfs: VMDK (read-only) + upper.ext4 (writable).
         #[cfg(unix)]
         {
-            let (backend, rootfs_dir) = bootstrap_trampoline_backend(
-                vm.fs_state_limit(),
-                &config.sandboxes_dir.join(&config.sandbox_name),
-            )?;
+            let (backend, rootfs_dir) =
+                bootstrap_trampoline_backend(vm.fs_state_limit(), &config.trampoline_sandbox_dir)?;
             trampoline_rootfs_dirs.push(rootfs_dir);
             builder = builder.fs(move |fs| fs.tag("/dev/root").custom(Box::new(backend)));
         }
@@ -2257,10 +2216,8 @@ fn build_vm(
     } else if vm.rootfs_disk_spec.is_some() || vm.rootfs_disk.is_some() {
         #[cfg(unix)]
         {
-            let (backend, rootfs_dir) = bootstrap_trampoline_backend(
-                vm.fs_state_limit(),
-                &config.sandboxes_dir.join(&config.sandbox_name),
-            )?;
+            let (backend, rootfs_dir) =
+                bootstrap_trampoline_backend(vm.fs_state_limit(), &config.trampoline_sandbox_dir)?;
             trampoline_rootfs_dirs.push(rootfs_dir);
             builder = builder.fs(move |fs| fs.tag("/dev/root").custom(Box::new(backend)));
         }
@@ -2317,7 +2274,7 @@ fn build_vm(
         let cfg = PassthroughConfig {
             max_state_bytes: vm.fs_state_limit(),
             root_dir: canonicalize_owned_mount_root(
-                &crate::checkpoint::layout::guest_root(&config.runtime_dir)
+                &crate::checkpoint::layout::guest_root(config.runtime_dir)
                     .map_err(RuntimeError::Custom)?,
             )?,
             inject_init: false,
@@ -2864,14 +2821,22 @@ fn build_vm(
             .map_err(|err| RuntimeError::Custom(format!("invalid network secrets: {err}")))?;
         let rate_limiters = to_krun_network_rate_limiters(vm.network.config());
 
-        let mut network = SmoltcpNetwork::new(
-            vm.network.clone(),
-            vm.sandbox_slot,
-            vm.deployment_profile,
-            &vm.multi_tenant,
-        )
+        let mut network = match &config.prepared_network {
+            Some(resources) => SmoltcpNetwork::new_prepared(
+                vm.network.clone(),
+                vm.sandbox_slot,
+                vm.deployment_profile,
+                &vm.multi_tenant,
+                resources.clone(),
+            ),
+            None => SmoltcpNetwork::new(
+                vm.network.clone(),
+                vm.sandbox_slot,
+                vm.deployment_profile,
+                &vm.multi_tenant,
+            ),
+        }
         .map_err(|err| RuntimeError::Custom(format!("initialize network: {err}")))?;
-
         if let Some(restore) = &vm.checkpoint_restore {
             let gateway = restore.network_gateway_mac.ok_or_else(|| {
                 RuntimeError::Custom(
@@ -2904,7 +2869,7 @@ fn build_vm(
         let net_backend = network.take_backend();
 
         {
-            let tls_dir = crate::checkpoint::layout::guest_root(&config.runtime_dir)
+            let tls_dir = crate::checkpoint::layout::guest_root(config.runtime_dir)
                 .map_err(RuntimeError::Custom)?
                 .join("tls");
             // A direct runtime start can encounter files left by a previous guest. Validate
@@ -2965,6 +2930,32 @@ fn build_vm(
     // Console — ring-buffer-based custom backend for agent protocol, plus
     // console output routed to kernel.log for kernel/init logs.
     let kernel_log_path = config.log_dir.join("kernel.log");
+    // libkrun currently accepts a console output path, not an owned descriptor.
+    // Keep a local pipe alive through activation and refer only to that exact
+    // descriptor. The consumer writes to the pre-opened spool, never log_dir.
+    #[cfg(unix)]
+    let kernel_log_pipe = if crate::log_spool::is_installed() {
+        let (read, write) = create_pipe()?;
+        spawn_log_thread("log-kernel", read, config.log_dir, "kernel", None)?;
+        Some(write)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let kernel_log_path = if let Some(pipe) = kernel_log_pipe {
+        // The private /dev intentionally contains no general-purpose fd alias. The VMM
+        // can reopen its own pipe in its PID namespace without mounting another host path.
+        let fd_root = "/dev/fd";
+        #[cfg(target_os = "linux")]
+        let fd_root = if jailed { "/proc/self/fd" } else { fd_root };
+        let path = PathBuf::from(fd_root).join(pipe.as_raw_fd().to_string());
+        KERNEL_LOG_PIPE
+            .set(pipe)
+            .map_err(|_| RuntimeError::Custom("kernel log pipe already installed".into()))?;
+        path
+    } else {
+        kernel_log_path
+    };
     #[cfg(unix)]
     {
         builder = builder.console(|c| {
@@ -3041,10 +3032,9 @@ fn build_vm(
         // Local branches and durable restores both retain exact immutable disk bindings.
         // Seed before moving the prepared sources into VM construction.
         prepared
-            .seed_root_disk(&config.runtime_dir, &config.vm)
+            .seed_root_disk(config.runtime_dir, config.vm)
             .map_err(RuntimeError::Custom)?;
-        let cache_root = restore
-            .forked
+        let cache_root = (restore.forked && !host_prepared_memory)
             .then(|| {
                 config.vm.memory_cache_dir.clone().ok_or_else(|| {
                     RuntimeError::Custom(
@@ -3121,39 +3111,6 @@ fn encode_bootstrap_frame(bootstrap: &GuestBootstrap) -> RuntimeResult<Vec<u8>> 
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
 
-fn publish_control_endpoint(
-    control_sock_path: PathBuf,
-    context: super::control::ControlContext,
-    socket_paths: &RuntimeSocketPaths,
-    sandbox_name: &str,
-) -> RuntimeResult<()> {
-    // Windows uses named pipes and has no legacy Unix socket link to publish.
-    #[cfg(not(unix))]
-    let _ = (socket_paths, sandbox_name);
-
-    // Live control has historically been an optional capability. Keep ordinary
-    // launches running when the listener itself is unavailable.
-    if let Err(error) = super::control::spawn_control_listener(control_sock_path.clone(), context) {
-        tracing::warn!(
-            "failed to start runtime control listener at {}: {error}",
-            control_sock_path.display()
-        );
-        return Ok(());
-    }
-
-    #[cfg(unix)]
-    if let Err(error) = socket_paths.publish_legacy_control_link(&control_sock_path) {
-        if error.kind() != std::io::ErrorKind::InvalidInput {
-            return Err(error.into());
-        }
-        tracing::warn!(
-            "legacy runtime control endpoint is unavailable for {sandbox_name}: {error}"
-        );
-    }
-
-    Ok(())
-}
-
 #[cfg(feature = "net")]
 fn to_krun_network_rate_limiters(
     config: &microsandbox_network::config::NetworkConfig,
@@ -3184,37 +3141,6 @@ fn to_krun_rate_limiter(
     msb_krun::RateLimiterConfig {
         bandwidth: config.bandwidth.as_ref().map(bucket),
         ops: config.ops.as_ref().map(bucket),
-    }
-}
-
-async fn monitor_writeback_pressure(
-    guard: Arc<crate::writeback::WritebackPressureGuard>,
-    db: DbWriteConnection,
-) {
-    let mut interval = tokio::time::interval(WRITEBACK_PRESSURE_REFRESH_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Acquisition already installed the initial target, so avoid an unnecessary immediate query.
-    interval.tick().await;
-    let mut coordination_failed = false;
-
-    loop {
-        interval.tick().await;
-        match guard.refresh(&db).await {
-            Ok(()) if coordination_failed => {
-                tracing::info!("writeback pressure coordination recovered");
-                coordination_failed = false;
-            }
-            Ok(()) => {}
-            Err(error) => {
-                // Losing the coordinator must reduce throughput, never silently restore the full
-                // per-disk window while the active host membership is unknown.
-                guard.fail_closed();
-                if !coordination_failed {
-                    tracing::warn!(%error, "writeback pressure coordination failed closed");
-                    coordination_failed = true;
-                }
-            }
-        }
     }
 }
 
@@ -3425,84 +3351,6 @@ fn canonicalize_owned_mount_root(path: &Path) -> RuntimeResult<PathBuf> {
     })
 }
 
-#[cfg(target_os = "linux")]
-fn is_private_metrics_handoff(handoff: &MetricsSlotHandoff, sandbox_name: &str) -> bool {
-    use sha2::{Digest, Sha256};
-
-    if handoff.slot != 0 {
-        return false;
-    }
-    let digest = hex::encode(Sha256::digest(sandbox_name.as_bytes()));
-    handoff.shm_name == format!("/msb-met-{}", &digest[..20])
-}
-
-fn open_metrics_registry(
-    handoff: &MetricsSlotHandoff,
-    run_dir: &Path,
-    sandbox_name: &str,
-) -> microsandbox_metrics::MetricsResult<MetricsRegistry> {
-    #[cfg(target_os = "linux")]
-    if is_private_metrics_handoff(handoff, sandbox_name) {
-        let private_path = run_dir.join("runtime-metrics").join(sandbox_name);
-        match MetricsRegistry::open_file(&private_path) {
-            Ok(reg) => return Ok(reg),
-            Err(microsandbox_metrics::MetricsError::Io(err))
-                if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (run_dir, sandbox_name);
-    MetricsRegistry::open(&handoff.shm_name)
-}
-
-/// Open the shared-memory registry and promote the host-reserved slot to
-/// `Active`, returning a writer handle for the sampler.
-fn activate_metrics_writer(
-    handoff: Option<&MetricsSlotHandoff>,
-    run_dir: &Path,
-    sandbox_name: &str,
-    interval: Option<NonZero<u64>>,
-    run_id: i32,
-    pid: u32,
-) -> Option<microsandbox_metrics::MetricsSlotWriter> {
-    interval?;
-    let handoff = handoff?;
-    let registry = match open_metrics_registry(handoff, run_dir, sandbox_name) {
-        Ok(reg) => reg,
-        Err(err) => {
-            tracing::warn!(error = %err, shm = %handoff.shm_name, "failed to open metrics registry");
-            return None;
-        }
-    };
-    let started_at = chrono::Utc::now();
-    match registry.activate_writer(ActivateSlot {
-        slot: handoff.slot,
-        generation: handoff.generation,
-        run_id,
-        pid: pid as i32,
-        started_at,
-    }) {
-        Ok(writer) => Some(writer),
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to activate metrics slot");
-            None
-        }
-    }
-}
-
-/// Best-effort release of a metrics slot that has not been activated yet.
-fn release_reserved_metrics_slot(
-    handoff: Option<&MetricsSlotHandoff>,
-    run_dir: &Path,
-    sandbox_name: &str,
-) {
-    let Some(handoff) = handoff else { return };
-    if let Ok(reg) = open_metrics_registry(handoff, run_dir, sandbox_name) {
-        let _ = reg.release_reserved(handoff.slot, handoff.generation);
-    }
-}
-
 #[cfg(unix)]
 fn bind_identity_map_for_mount(
     registration: &mut BindIdentityMapRegistration,
@@ -3621,24 +3469,6 @@ fn write_startup_info(
     Ok(None)
 }
 
-/// Connect to the sandbox database.
-///
-/// Busy timeout uses [`microsandbox_db::pool::DEFAULT_BUSY_TIMEOUT_SECS`]:
-/// the in-VM runtime is not user-configurable, so DB tuning policy lives
-/// with the host (which honours `~/.microsandbox/config.json`).
-async fn connect_db(
-    db_path: &std::path::Path,
-    connect_timeout_secs: u64,
-) -> RuntimeResult<DbWriteConnection> {
-    DbWriteConnection::open(
-        db_path,
-        Duration::from_secs(connect_timeout_secs),
-        Duration::from_secs(microsandbox_db::pool::DEFAULT_BUSY_TIMEOUT_SECS),
-    )
-    .await
-    .map_err(|e| RuntimeError::Custom(format!("database connect: {e}")))
-}
-
 fn termination_reason(
     reason_tag: u8,
     exit_code: i32,
@@ -3659,67 +3489,6 @@ fn termination_reason(
         _ => run_entity::TerminationReason::Failed,
     }
 }
-
-/// Insert a run record into the database.
-async fn insert_run(
-    db: &DbWriteConnection,
-    sandbox_id: i32,
-    pid: u32,
-) -> RuntimeResult<(
-    i32,
-    Option<microsandbox_protocol::exec_bindings::DeferredCommandBindings>,
-    Option<microsandbox_types::ExecLimits>,
-)> {
-    let now = chrono::Utc::now().naive_utc();
-    let record = run_entity::ActiveModel {
-        sandbox_id: Set(sandbox_id),
-        pid: Set(Some(pid as i32)),
-        status: Set(run_entity::RunStatus::Running),
-        started_at: Set(Some(now)),
-        ..Default::default()
-    };
-    db.transaction(|txn| {
-        let record = record.clone();
-        async move {
-            let policy = crate::command_bindings::admit(&txn, sandbox_id).await?;
-            let limits = crate::restored_exec_limits::admit(&txn, sandbox_id).await?;
-            let result = run_entity::Entity::insert(record).exec(&txn).await?;
-            if limits.is_some() {
-                crate::restored_exec_limits::set_admitting(&txn, sandbox_id, false).await?;
-            }
-            if policy.is_some() {
-                crate::command_bindings::set_admitting(&txn, sandbox_id, false).await?;
-            }
-            Ok((txn, (result.last_insert_id, policy, limits)))
-        }
-    })
-    .await
-    .map_err(|e: sea_orm::DbErr| RuntimeError::Custom(format!("insert run: {e}")))
-}
-
-/// Mark a run record as failed (Terminated + InternalError) on startup error.
-async fn mark_run_failed(db: &DbWriteConnection, run_id: i32) -> RuntimeResult<()> {
-    use sea_orm::QueryFilter;
-    use sea_orm::sea_query::Expr;
-
-    let now = chrono::Utc::now().naive_utc();
-    run_entity::Entity::update_many()
-        .col_expr(
-            run_entity::Column::Status,
-            Expr::value(run_entity::RunStatus::Terminated),
-        )
-        .col_expr(
-            run_entity::Column::TerminationReason,
-            Expr::value(run_entity::TerminationReason::InternalError),
-        )
-        .col_expr(run_entity::Column::TerminatedAt, Expr::value(now))
-        .filter(run_entity::Column::Id.eq(run_id))
-        .exec(db)
-        .await
-        .map_err(|e| RuntimeError::Custom(format!("mark run failed: {e}")))?;
-    Ok(())
-}
-
 /// Request guest poweroff through agentd without requiring a client connection.
 #[cfg(any(unix, test))]
 fn request_guest_shutdown(shared: &ConsoleSharedState) -> RuntimeResult<()> {
@@ -3874,12 +3643,21 @@ fn spawn_log_thread(
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            let mut log = match RotatingLog::new(&log_dir, &log_prefix, MAX_LOG_BYTES) {
-                Ok(log) => log,
-                Err(e) => {
-                    let _ = writeln!(std::io::stderr(), "failed to create {log_prefix} log: {e}");
-                    return;
-                }
+            let mut log = if crate::log_spool::is_installed() {
+                None
+            } else {
+                Some(
+                    match RotatingLog::new(&log_dir, &log_prefix, MAX_LOG_BYTES) {
+                        Ok(log) => log,
+                        Err(e) => {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "failed to create {log_prefix} log: {e}"
+                            );
+                            return;
+                        }
+                    },
+                )
             };
             let mut reader = unsafe { std::fs::File::from_raw_fd(pipe_read.into_raw_fd()) };
             let mut fwd = forward;
@@ -3888,7 +3666,16 @@ fn spawn_log_thread(
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let _ = log.write(&buf[..n]);
+                        if let Some(log) = &mut log {
+                            let _ = log.write(&buf[..n]);
+                        } else {
+                            let stream = if log_prefix == "kernel" {
+                                crate::log_spool::LogStream::Kernel
+                            } else {
+                                crate::log_spool::LogStream::Runtime
+                            };
+                            let _ = crate::log_spool::write(stream, &buf[..n]);
+                        }
                         if let Some(ref mut f) = fwd {
                             let _ = std::io::Write::write_all(f, &buf[..n]);
                         }
@@ -4255,10 +4042,14 @@ mod tests {
     #[cfg(feature = "net")]
     use super::{add_secret_env, to_krun_network_rate_limiters};
 
+    #[cfg(unix)]
+    use crate::launch::MetricsSlotHandoff;
     use microsandbox_filesystem::{Context, DynFileSystem, FsOptions};
     use microsandbox_protocol::{bootstrap::GuestBootstrap, codec, message::MessageType};
     #[cfg(unix)]
     use std::io::Write;
+    #[cfg(unix)]
+    use std::num::NonZero;
     #[cfg(unix)]
     use std::sync::Arc;
     use std::time::Duration;
@@ -4734,6 +4525,8 @@ mod tests {
         shape_rootfs(&mut vm);
         super::Config {
             retention_source: None,
+            runtime_supervision: None,
+            runtime_state_files: None,
             agent_transport: AgentTransportProfile::default(),
             sandbox_name: "trampoline-test".into(),
             sandbox_id: 1,
@@ -4761,6 +4554,84 @@ mod tests {
             metrics_slot: None,
             vm,
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn vm_construction_view_preserves_scoped_resources_without_opening_global_state() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut host = build_vm_test_config(scratch.path(), |_| {});
+        let expected_sandbox = host.sandboxes_dir.join(&host.sandbox_name);
+        let expected_runtime = host.runtime_dir.clone();
+        let expected_logs = host.log_dir.clone();
+        // None of these global resources exists. Constructing the VM view must not open or
+        // manufacture them; only host bootstrap may connect/admit/reserve global state.
+        assert!(!host.sandbox_db_path.exists());
+        assert!(!host.cpu_lease_dir.exists());
+        assert!(!host.writeback_lease_dir.exists());
+        let view = host.vm_build_config();
+        assert_eq!(view.trampoline_sandbox_dir, expected_sandbox);
+        assert_eq!(view.runtime_dir, expected_runtime);
+        assert_eq!(view.log_dir, expected_logs);
+        view.vm.vcpus = 2;
+        assert_eq!(host.vm.vcpus, 2);
+        assert!(!host.sandbox_db_path.exists());
+        assert!(!host.cpu_lease_dir.exists());
+        assert!(!host.writeback_lease_dir.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bootstrap_split_preserves_configuration_and_host_lifecycle_ownership() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut config = build_vm_test_config(scratch.path(), |_| {});
+        let run_dir = config.run_dir.clone();
+        let name = config.sandbox_name.clone();
+        config.lifecycle_guard = crate::ipc::SandboxLifecycleGuard::try_acquire(&run_dir, &name)
+            .unwrap()
+            .unwrap();
+        config.idle_timeout_secs = Some(31);
+        config.max_duration_secs = Some(97);
+        config.metrics_sample_interval_ms = NonZero::new(23);
+        config.metrics_slot = Some(MetricsSlotHandoff {
+            shm_name: "/host-only-registry".into(),
+            slot: 7,
+            generation: 19,
+        });
+        let expected_trampoline = config.sandboxes_dir.join(&name);
+        let expected_database = config.sandbox_db_path.clone();
+        let expected_agent = config.agent_sock_path.clone();
+        let (mut execution, host) = config.split();
+
+        assert_eq!(execution.agent_sock_path, expected_agent);
+        assert_eq!(execution.idle_timeout_secs, Some(31));
+        assert_eq!(execution.max_duration_secs, Some(97));
+        assert_eq!(execution.metrics_sample_interval_ms, NonZero::new(23));
+        assert_eq!(
+            execution.vm_build_config().trampoline_sandbox_dir,
+            expected_trampoline
+        );
+        assert_eq!(host.sandbox_db_path, expected_database);
+        assert_eq!(
+            host.metrics_slot.as_ref().unwrap().shm_name,
+            "/host-only-registry"
+        );
+        assert!(!expected_database.exists());
+
+        // Dropping run-local inputs must not release the host's lifecycle lock. This catches
+        // accidental ownership transfer when bootstrap authority is split into separate types.
+        drop(execution);
+        assert!(
+            crate::ipc::SandboxLifecycleGuard::try_acquire(&run_dir, &name)
+                .unwrap()
+                .is_none()
+        );
+        drop(host);
+        assert!(
+            crate::ipc::SandboxLifecycleGuard::try_acquire(&run_dir, &name)
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Assert the trampoline `build_vm` registered was created through the
@@ -4806,7 +4677,7 @@ mod tests {
         });
 
         let result = super::build_vm(
-            &mut config,
+            &mut config.vm_build_config(),
             super::AgentConsoleBackends {
                 control: crate::runner::console::AgentConsoleBackend::new(Arc::new(
                     ConsoleSharedState::new(),
@@ -4818,12 +4689,10 @@ mod tests {
             super::VmBuildRuntime {
                 tokio_handle: tokio_rt.handle().clone(),
                 startup_progress: Arc::new(|_| {}),
+                #[cfg(target_os = "linux")]
+                jailed: false,
             },
-            super::HostPlacement {
-                vcpu_targets: None,
-                required: false,
-                numa_topology: None,
-            },
+            crate::cpu::PreparedCpuPlacement::default(),
             None,
             &mut trampoline_rootfs.rootfs_dirs,
         );
@@ -4877,7 +4746,7 @@ mod tests {
         });
 
         let result = super::build_vm(
-            &mut config,
+            &mut config.vm_build_config(),
             super::AgentConsoleBackends {
                 control: crate::runner::console::AgentConsoleBackend::new(Arc::new(
                     ConsoleSharedState::new(),
@@ -4889,12 +4758,10 @@ mod tests {
             super::VmBuildRuntime {
                 tokio_handle: tokio_rt.handle().clone(),
                 startup_progress: Arc::new(|_| {}),
+                #[cfg(target_os = "linux")]
+                jailed: false,
             },
-            super::HostPlacement {
-                vcpu_targets: None,
-                required: false,
-                numa_topology: None,
-            },
+            crate::cpu::PreparedCpuPlacement::default(),
             None,
             &mut trampoline_rootfs.rootfs_dirs,
         );

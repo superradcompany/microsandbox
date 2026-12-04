@@ -224,6 +224,10 @@ impl BackendConfig {
             higher = patch.clone().overlay(higher);
         }
         self.defaults = Self::compose_defaults(builtins, self.defaults, builder, runtime.paths);
+        let supervisor = super::SupervisorConfigPatch::from_env(&self.managed.supervisor)?;
+        self.defaults = self
+            .defaults
+            .overlay(GlobalConfigPatch::new().supervisor(supervisor));
         let mut resolved = self.global_layers().build().into_config();
         super::runtime_paths::resolve(&mut resolved)?;
         resolved.validate_sandbox_defaults()?;
@@ -279,6 +283,13 @@ impl BackendConfig {
     pub(crate) fn resolved_config(&self) -> &Arc<GlobalConfig> {
         self.resolved
             .get_or_init(|| Arc::new(self.global_layers().build().into_config()))
+    }
+
+    #[cfg(feature = "local")]
+    pub(crate) fn supervisor_host_policy(
+        &self,
+    ) -> MicrosandboxResult<microsandbox_protocol::supervisor::SupervisorHostPolicy> {
+        self.resolved_config().supervisor_host_policy(&self.managed)
     }
 
     /// A helper owns a separate home and never inherits user sandbox defaults or credentials.

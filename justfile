@@ -2,6 +2,12 @@
 LIBKRUNFW_ABI := "5"
 LIBKRUNFW_VERSION := "5.6.1"
 
+# Install the resulting executable beside msb-jailer. Only this separate build sees the
+# jail's loader path; the platform-specific development paths for ordinary msb stay intact.
+[linux]
+build-jail-runtime:
+    RUSTFLAGS='-C link-arg=-Wl,-rpath,$ORIGIN' cargo build --release --locked --target-dir target/jail-runtime -p microsandbox-cli --bin msb-jail-runtime --features jail-runtime
+
 # Run Windows recipes through cmd so contributors do not need sh/Git Bash/MSYS in PATH.
 set windows-shell := ["cmd.exe", "/c"]
 

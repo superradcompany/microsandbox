@@ -43,6 +43,9 @@ pub struct SandboxModificationBuilder {
     pub(super) name: String,
     pub(super) patch: SandboxModificationPatch,
     pub(super) policy: ModificationPolicy,
+    /// Retain local identity across supervisor dispatch, including same-name replacement.
+    #[cfg(feature = "local")]
+    local_id: Option<i32>,
     /// The live [`Sandbox`](crate::sandbox::Sandbox) binding whose active config
     /// a successful local apply updates so subsequent execs see live changes.
     #[cfg(feature = "local")]
@@ -86,6 +89,8 @@ impl SandboxModificationBuilder {
             patch: SandboxModificationPatch::default(),
             policy: ModificationPolicy::NoRestart,
             #[cfg(feature = "local")]
+            local_id: None,
+            #[cfg(feature = "local")]
             refresh: None,
             #[cfg(feature = "cloud")]
             cloud_id: None,
@@ -106,6 +111,13 @@ impl SandboxModificationBuilder {
     /// Bind the builder to the sandbox it was taken from, so a Cloud request
     /// addresses that sandbox by id and never a replacement that reused its name.
     pub(crate) fn bound_to(self, identity: SandboxIdentity) -> Self {
+        #[cfg(feature = "local")]
+        if let SandboxIdentity::Local(id) = identity {
+            return Self {
+                local_id: Some(id),
+                ..self
+            };
+        }
         #[cfg(feature = "cloud")]
         if let SandboxIdentity::Cloud(id) = identity {
             return Self {
@@ -351,7 +363,7 @@ impl SandboxModificationBuilder {
                 .await;
         }
         #[cfg(feature = "local")]
-        return Ok(local::apply(self, false).await?.plan);
+        return Ok(self.apply_local(false).await?.plan);
         #[cfg(not(feature = "local"))]
         Err(local_engine_missing())
     }
@@ -363,11 +375,41 @@ impl SandboxModificationBuilder {
         // an untracked cloud modification in place of the requested operation.
         #[cfg(feature = "local")]
         if self.backend.as_local().is_some() {
-            return local::apply(self, true).await;
+            return self.apply_local(true).await;
         }
         Err(crate::MicrosandboxError::local_only(
             crate::error::Operation::SandboxModify,
         ))
+    }
+
+    #[cfg(feature = "local")]
+    async fn apply_local(
+        self,
+        track_resize: bool,
+    ) -> MicrosandboxResult<SandboxModificationResult> {
+        // Serialize applies through this sandbox and its clones before mode lookup so
+        // each reads the config the previous one saved and the last stored is newest.
+        let _modify_guard = match &self.refresh {
+            Some(refresh) => Some(refresh.binding.lock_modify().await),
+            None => None,
+        };
+        if let Some(local) = self.backend.as_local()
+            && let Some(sandbox) =
+                crate::supervisor::supervised_locator(local, &self.name, self.local_id).await?
+        {
+            let result = crate::supervisor::modify(
+                local,
+                &self.name,
+                sandbox,
+                self.patch,
+                self.policy,
+                track_resize,
+            )
+            .await?;
+            local::refresh_binding_after_modify(&self.backend, &self.name, self.refresh).await;
+            return Ok(result);
+        }
+        local::apply(self, track_resize).await
     }
 
     /// The id of the Cloud sandbox this builder was taken from.

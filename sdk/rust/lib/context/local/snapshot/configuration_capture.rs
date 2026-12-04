@@ -345,6 +345,17 @@ impl ExpectedConfigurationCapture {
         name: &str,
         session: &ControlSession,
     ) -> MicrosandboxResult<Option<Self>> {
+        #[cfg(target_os = "linux")]
+        if crate::runtime::protected_state::has_jail_history(local, name).await? {
+            if crate::supervisor::jailed_effect_identity().is_none() {
+                return Err(invalid(
+                    "a jailed configuration capture requires its supervisor",
+                ));
+            }
+            // Never read last-active from execution storage, even if a runtime advertises
+            // configuration capture. The supervisor commits its own binding-only receipt.
+            return Ok(None);
+        }
         if !session.capabilities().configuration_capture {
             return Ok(None);
         }

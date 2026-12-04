@@ -46,6 +46,10 @@ pub(super) struct Entry {
     pub invalidated: CancellationToken,
     pub connector: Arc<dyn VerifiedControlConnector>,
     pub job_requests: Arc<tokio::sync::Semaphore>,
+    #[cfg(target_os = "linux")]
+    pub cache_warmer: Mutex<Option<super::cache_warming::BootMemoryCacheWarmer>>,
+    #[cfg(target_os = "linux")]
+    pub branch_capacity: Mutex<Option<([u8; 16], u64)>>,
 }
 
 enum EntryState {
@@ -157,6 +161,10 @@ impl ControlSessions {
                     invalidated: CancellationToken::new(),
                     connector,
                     job_requests: Arc::new(tokio::sync::Semaphore::new(4)),
+                    #[cfg(target_os = "linux")]
+                    cache_warmer: Mutex::new(None),
+                    #[cfg(target_os = "linux")]
+                    branch_capacity: Mutex::new(None),
                 });
                 entries.insert(key, entry.clone());
                 (entry, true)

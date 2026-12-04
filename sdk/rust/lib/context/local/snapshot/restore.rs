@@ -64,6 +64,8 @@ pub(crate) async fn materialize_checkpoint_for_child(
     let source_path = source.closure.clone();
     let destination_for_copy = closure_destination.clone();
     let pin = super::lease::pin_source(&source_path)?;
+    #[cfg(target_os = "linux")]
+    let independent = super::independent::jailed_destination();
     {
         let worker_storage = child_stage.clone();
         tokio::task::spawn_blocking(move || {
@@ -71,6 +73,15 @@ pub(crate) async fn materialize_checkpoint_for_child(
 
             let _lease = pin;
             std::fs::create_dir_all(destination_for_copy.parent().expect("child staging"))?;
+            #[cfg(target_os = "linux")]
+            if independent {
+                return super::independent::copy_owned_closure(
+                    &source_path,
+                    &destination_for_copy,
+                    &["objects", "layers", "owned", "checkpoint.json"],
+                    false,
+                );
+            }
             stage_checkpoint_closure(
                 &source_path,
                 &destination_for_copy,
@@ -188,6 +199,7 @@ pub(crate) async fn materialize_file_snapshot_for_child(
             .last()
             .map(|layer: &RootfsUpperLayerConfig| layer.path.clone());
         let pin = super::lease::pin_source(&source_path)?;
+        let independent = independent_destination();
         {
             let worker_storage = child_stage.clone();
             tokio::task::spawn_blocking(move || {
@@ -200,6 +212,7 @@ pub(crate) async fn materialize_file_snapshot_for_child(
                     &target_for_copy,
                     predecessor.as_deref(),
                     _storage.copy_snapshot_files,
+                    independent,
                 )
             })
         }
@@ -289,9 +302,10 @@ pub(crate) async fn adopt_local_branch_for_child(
         let source_path = source.path.clone();
         let target_path = target.clone();
         let worker_storage = child_stage.clone();
+        let independent = independent_destination();
         tokio::task::spawn_blocking(move || {
             let storage = worker_storage;
-            if unchanged_header && !storage.copy_snapshot_files {
+            if unchanged_header && !storage.copy_snapshot_files && !independent {
                 std::fs::hard_link(&source_path, &target_path)
             } else {
                 // Relocate conflicting names without mutating a shared captured inode.
@@ -300,6 +314,7 @@ pub(crate) async fn adopt_local_branch_for_child(
                     &target_path,
                     previous.as_deref(),
                     storage.copy_snapshot_files,
+                    independent,
                 )
             }
         })
@@ -454,6 +469,7 @@ async fn materialize_checkpoint_disk_layers(
             .last()
             .map(|layer: &RootfsUpperLayerConfig| layer.path.clone());
         let pin = super::lease::pin_source(&source_for_copy)?;
+        let independent = independent_destination();
 
         {
             let worker_storage = child_stage.clone();
@@ -467,6 +483,7 @@ async fn materialize_checkpoint_disk_layers(
                     &target_for_copy,
                     predecessor.as_deref(),
                     _storage.copy_snapshot_files,
+                    independent,
                 )
             })
         }
@@ -546,7 +563,18 @@ fn copy_child_disk_layer(
     target: &Path,
     predecessor: Option<&Path>,
     copy_files: bool,
+    independent: bool,
 ) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if independent {
+        super::independent::copy_file(source, target)?;
+        if let Some(predecessor) = predecessor {
+            microsandbox_image::checkpoint::relocate_qcow2_backing(target, predecessor)?;
+        }
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = independent;
     if let Some(predecessor) = predecessor {
         // Only qcow2 layers may have a predecessor. Their relocated header must not write into
         // an inode shared with the source artifact or another restored child.
@@ -554,6 +582,17 @@ fn copy_child_disk_layer(
         microsandbox_image::checkpoint::relocate_qcow2_backing(target, predecessor)
     } else {
         copy_checkpoint_file(source, target, copy_files)
+    }
+}
+
+fn independent_destination() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        super::independent::jailed_destination()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
     }
 }
 

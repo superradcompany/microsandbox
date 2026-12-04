@@ -121,6 +121,7 @@ impl PreparedCheckpointRestore {
         expected_id: &str,
         memory_descriptor: bool,
         fs_state_limit: usize,
+        #[cfg(target_os = "linux")] prepared_memory: Option<super::PreparedBranchMemory>,
     ) -> Result<Self, String> {
         let state = super::LocalBranchState::open(&root).map_err(|e| e.to_string())?;
         if state.id != expected_id {
@@ -152,11 +153,11 @@ impl PreparedCheckpointRestore {
             .find(|r| r.id == "guest:agentd")
             .ok_or("branch has no captured agent identity")?;
         let mut agent = parse_restored_agent_resource(resource, &state.id)?;
-        if memory_descriptor != state.memory.memfd_lease.is_some() {
+        if memory_descriptor != state.memory.has_descriptor_backing() {
             return Err("branch memory descriptor differs from handoff".into());
         }
         #[cfg(target_os = "linux")]
-        let transferred = if memory_descriptor {
+        let transferred = if memory_descriptor && prepared_memory.is_none() {
             use std::os::fd::FromRawFd;
             // The strict launcher contract reserves this descriptor; consume it exactly once.
             // Check existence before constructing an owned File, including manual invocations.
@@ -169,6 +170,13 @@ impl PreparedCheckpointRestore {
         };
         #[cfg(not(target_os = "linux"))]
         let transferred = None;
+        #[cfg(target_os = "linux")]
+        let pin = match prepared_memory {
+            Some(memory) => memory.into_pin(&state.memory),
+            None => state.memory.pin_backing(transferred.as_ref()),
+        }
+        .map_err(|e| e.to_string())?;
+        #[cfg(not(target_os = "linux"))]
         let pin = state
             .memory
             .pin_backing(transferred.as_ref())
@@ -293,6 +301,41 @@ impl PreparedCheckpointRestore {
         if requested != self.geometry {
             return Err("restore VM construction geometry differs from captured geometry".into());
         }
+        Ok(())
+    }
+
+    /// Install only the host's exact admitted cache inode; no runtime cache lookup or fallback.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn admit_host_memory(
+        &mut self,
+        memory: super::PreparedRestoreMemory,
+    ) -> Result<(), String> {
+        let durable = self
+            .memory
+            .as_ref()
+            .ok_or("local branch cannot use durable cache backing")?;
+        if self.local_memory.is_some() {
+            return Err("restore memory backing was already installed".into());
+        }
+        memory
+            .validate_manifest(
+                durable.closure.memory(),
+                &durable.closure.checkpoint().memory,
+            )
+            .map_err(|error| error.to_string())?;
+        let (file, regions) = memory.into_parts();
+        let regions = regions
+            .into_iter()
+            .map(|region| msb_krun::PrivateMemoryRegion {
+                guest_address: region.guest_address,
+                length: region.length,
+                file_offset: region.file_offset,
+            })
+            .collect();
+        self.local_memory = Some(
+            msb_krun::PrivateMemoryBacking::new(file, regions)
+                .map_err(|error| error.to_string())?,
+        );
         Ok(())
     }
 

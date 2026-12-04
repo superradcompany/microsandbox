@@ -4,11 +4,23 @@
 //! process and [`spawn_sandbox`] for starting one from a
 //! [`crate::sandbox::SandboxConfig`].
 
+mod child;
 #[cfg(target_os = "linux")]
 mod child_exit;
 #[cfg(target_os = "linux")]
 mod child_reaper;
 pub(crate) mod handle;
+#[cfg(target_os = "linux")]
+mod jail;
+#[cfg(target_os = "linux")]
+mod jail_bundle;
+#[cfg(target_os = "linux")]
+mod jail_input;
+#[cfg(target_os = "linux")]
+mod jail_io;
+mod jail_readiness;
+#[cfg(target_os = "linux")]
+mod jail_storage;
 pub(crate) mod launch_contract;
 mod launch_input;
 mod lifecycle;
@@ -17,6 +29,8 @@ mod network_slot;
 pub(crate) mod owned_volumes;
 #[cfg(windows)]
 pub(crate) mod ownership;
+#[cfg(target_os = "linux")]
+mod prepared;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod private_metrics;
 mod sockets;
@@ -33,6 +47,8 @@ pub(crate) mod storage_aliases;
 //--------------------------------------------------------------------------------------------------
 
 pub use handle::ProcessHandle;
+#[doc(hidden)]
+pub use jail_readiness::SupervisorJailerReadiness;
 pub use launch_contract::register_own_runtime;
 pub(crate) use lifecycle::acquire_sandbox_lifecycle_guard;
 pub(crate) use sockets::{

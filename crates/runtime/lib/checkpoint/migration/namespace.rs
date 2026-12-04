@@ -136,6 +136,12 @@ pub(super) fn private_parent(path: &Path) -> Result<Guard, String> {
     Ok(guard)
 }
 
+/// Retain publication-parent ownership through a host-only spool create or reopen.
+#[cfg(all(windows, feature = "client"))]
+pub(crate) fn pin_spool_parent(path: &Path) -> std::io::Result<impl Sized> {
+    private_parent(path).map_err(std::io::Error::other)
+}
+
 /// Unix sticky system temp directories safely admit exclusive creation of a new owner-only
 /// entry. Windows temp roots must also prevent deletion/replacement of existing children.
 pub(super) fn temporary_parent(path: &Path) -> Result<Guard, String> {
@@ -383,10 +389,14 @@ mod tests {
     use super::*;
 
     fn fixture() -> (tempfile::TempDir, PathBuf, MigrationBindings) {
-        // /tmp has no private user-profile ancestor on Unix. Refusal tests must exercise
-        // an actually reachable publication parent rather than a safe private subtree.
+        // /tmp has no private user-profile ancestor on Unix. An explicit test override
+        // must also be independently reachable (for example /var/tmp), because refusal
+        // tests must not accidentally exercise a safe private subtree instead.
         #[cfg(unix)]
-        let temporary = tempfile::tempdir_in("/tmp").unwrap();
+        let temporary = tempfile::tempdir_in(
+            std::env::var_os("MSB_TEST_TMPDIR").unwrap_or_else(|| "/tmp".into()),
+        )
+        .unwrap();
         #[cfg(not(unix))]
         let temporary = tempfile::tempdir().unwrap();
         let sandbox = temporary.path().canonicalize().unwrap();

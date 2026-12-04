@@ -18,6 +18,15 @@ pub(super) struct ChildExit(Option<AsyncFd<OwnedFd>>);
 //--------------------------------------------------------------------------------------------------
 
 impl ChildExit {
+    /// A jailed child already has an identity handle. Never reopen it by numeric PID.
+    pub(super) fn from_pidfd(pidfd: std::os::fd::BorrowedFd<'_>) -> Option<Self> {
+        let fd = pidfd
+            .try_clone_to_owned()
+            .ok()
+            .and_then(|owned| unsafe { AsyncFd::register(owned).ok() });
+        Some(Self(fd))
+    }
+
     /// Holding the child across registration prevents reuse of its PID before reaping.
     pub(super) fn observe(child: &Child) -> Option<Self> {
         let pid = child.id()?;

@@ -175,6 +175,10 @@ export type NapiSnapshotSeed =
  * the wrapper type through chained calls — `Omit<...> & {...}` would
  * not preserve `this` correctly. */
 export interface NapiSandboxBuilderSetters {
+  /** Select daemonless direct lifecycle ownership. */
+  direct(): this;
+  /** Select supervised ownership; true requires an already-running supervisor. */
+  supervised(requireRunning?: boolean): this;
   image(s: string): this;
   imageWith(configure: (b: NapiImageBuilder) => NapiImageBuilder): this;
   /** Managed root disk of the given size in MiB. Requires an OCI image. */
@@ -266,6 +270,10 @@ export interface NapiRestoreBuilderSetters {
   envs(values: Record<string, string>): this;
   guestClock(mode: string): this;
   name(name: string): this;
+  /** Select daemonless direct lifecycle ownership. */
+  direct(): this;
+  /** Select supervised ownership; true requires an already-running supervisor. */
+  supervised(requireRunning?: boolean): this;
   /** Full execution restore requires captured CPU and memory geometry. */
   cpus(count: number): this;
   memory(mib: number): this;

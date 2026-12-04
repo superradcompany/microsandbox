@@ -75,6 +75,7 @@
             "icon": "gauge",
             "pages": [
               "operations/configuration",
+              "operations/supervisor",
               "observability/msb-metrics",
               "sandboxes/optimization"
             ]

@@ -29,10 +29,14 @@ mod m20260829_000001_split_snapshot_identity;
 mod m20260910_000001_snapshot_groups;
 mod m20260922_000001_migrate_secret_config;
 mod m20261001_000001_guest_clock_config;
+mod m20261002_000001_supervisor_core;
 mod m20261022_000001_sandbox_caller_config_overrides;
 mod m20261024_000001_sandbox_creation;
 mod m20261029_000001_volume_creation;
 mod m20261030_000001_protected_sandbox_state;
+mod m20261116_000001_supervised_reservations;
+mod m20261127_000001_jail_limits;
+mod m20261127_000002_jailed_snapshot_receipts;
 pub mod schema_metadata;
 
 use sea_orm_migration::prelude::*;
@@ -95,6 +99,11 @@ impl MigratorTrait for Migrator {
             Box::new(m20261024_000001_sandbox_creation::Migration),
             Box::new(m20261029_000001_volume_creation::Migration),
             Box::new(m20261030_000001_protected_sandbox_state::Migration),
+            // Append to the shipped schema prefix, even though this private migration has an older ID.
+            Box::new(m20261002_000001_supervisor_core::Migration),
+            Box::new(m20261116_000001_supervised_reservations::Migration),
+            Box::new(m20261127_000001_jail_limits::Migration),
+            Box::new(m20261127_000002_jailed_snapshot_receipts::Migration),
         ]
     }
 }

@@ -33,6 +33,10 @@ RELEASE_FILES = {
     "microsandbox-windows-x86_64.tar.gz",
     "microsandbox-windows-x86_64.zip",
     "msb-darwin-aarch64",
+    "msb-jailer-linux-aarch64",
+    "msb-jailer-linux-x86_64",
+    "msb-jail-runtime-linux-aarch64",
+    "msb-jail-runtime-linux-x86_64",
     "msb-linux-aarch64",
     "msb-linux-x86_64",
     "msb-windows-aarch64.exe",
@@ -102,10 +106,16 @@ def validate_bundle_executable(path: Path, errors: list[str]) -> None:
     if not path.is_file() or path.stat().st_size == 0:
         return
 
+    expected = (
+        ("msb", "msb-jailer", "msb-jail-runtime")
+        if path.name.startswith("microsandbox-linux-")
+        else ("msb",)
+    )
     try:
         with tarfile.open(path, "r:gz") as archive:
-            member = archive.getmember("msb")
-            require_executable(member.mode, f"msb in {path.name}", errors)
+            for name in expected:
+                member = archive.getmember(name)
+                require_executable(member.mode, f"{name} in {path.name}", errors)
     except (KeyError, OSError, tarfile.TarError) as error:
         errors.append(f"invalid Unix release bundle {path}: {error}")
 

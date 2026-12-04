@@ -1,4 +1,5 @@
 //! Shared TLS state: CA, certificate cache, and upstream connectors.
+use crate::domain_pattern::{DomainPattern, normalize_domain};
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -15,6 +16,7 @@ use tokio_rustls::TlsConnector;
 
 use super::ca::CertAuthority;
 use super::certgen::{self, DomainCert, DomainCertError};
+use crate::host_resources::PreparedNetworkResources;
 use crate::secrets::handle::SecretsHandle;
 use microsandbox_types::TlsConfig;
 
@@ -51,6 +53,9 @@ pub enum TlsStateError {
     #[error("failed to initialize upstream TLS verification: {0}")]
     UpstreamVerifier(#[from] rustls::Error),
 
+    /// Prepared resources must be complete; no ambient path fallback is permitted.
+    #[error("invalid prepared TLS resources: {0}")]
+    Prepared(String),
     /// Exactly one of the intercept CA certificate/key paths was configured.
     #[error("intercept CA config is incomplete; set both cert_path and key_path")]
     IncompleteInterceptCaConfig,
@@ -85,15 +90,6 @@ pub enum TlsStateError {
         /// Validation or parsing failure from the CA loader.
         reason: String,
     },
-}
-
-/// A pre-processed domain pattern (avoids per-connection allocations).
-enum DomainPattern {
-    /// Exact domain match (lowercased).
-    Exact(String),
-    /// Wildcard suffix match. `suffix` is the bare suffix, `dotted` is `.suffix`
-    /// (pre-computed to avoid per-connection `format!` allocations).
-    Wildcard { suffix: String, dotted: String },
 }
 
 /// An upstream connector selected only for matching server names.
@@ -141,13 +137,36 @@ impl TlsState {
     /// 3. Auto-generate and persist to the microsandbox home TLS path
     pub fn new(config: TlsConfig, secrets: SecretsHandle) -> Result<Self, TlsStateError> {
         let ca = load_or_generate_ca(&config)?;
+        Self::from_ca(config, secrets, ca, None)
+    }
 
+    /// Construct using only the admitted host snapshot, without filesystem/keychain access.
+    pub fn new_prepared(
+        config: TlsConfig,
+        secrets: SecretsHandle,
+        resources: &PreparedNetworkResources,
+    ) -> Result<Self, TlsStateError> {
+        let identity = resources
+            .intercept_ca
+            .as_ref()
+            .ok_or_else(|| TlsStateError::Prepared("missing interception identity".into()))?;
+        let ca = CertAuthority::load(&identity.certificate, &identity.key)
+            .map_err(TlsStateError::Prepared)?;
+        Self::from_ca(config, secrets, ca, Some(resources))
+    }
+
+    fn from_ca(
+        config: TlsConfig,
+        secrets: SecretsHandle,
+        ca: CertAuthority,
+        prepared: Option<&PreparedNetworkResources>,
+    ) -> Result<Self, TlsStateError> {
         let capacity =
             NonZeroUsize::new(config.cache.capacity).unwrap_or(NonZeroUsize::new(1000).unwrap());
         let cert_cache = Mutex::new(LruCache::new(capacity));
 
-        let connector = build_upstream_connector(&config, config.verify_upstream, &[])?;
-        let scoped_upstream_connectors = build_scoped_upstream_connectors(&config)?;
+        let connector = build_upstream_connector(&config, config.verify_upstream, &[], prepared)?;
+        let scoped_upstream_connectors = build_scoped_upstream_connectors(&config, prepared)?;
 
         // Pre-compute lowercased bypass patterns to avoid per-connection allocations.
         let bypass_patterns = config
@@ -223,37 +242,6 @@ impl TlsState {
     }
 }
 
-impl DomainPattern {
-    fn new(pattern: &str) -> Self {
-        let lower = normalize_domain(pattern);
-        if let Some(suffix) = lower.strip_prefix("*.") {
-            let dotted = format!(".{suffix}");
-            DomainPattern::Wildcard {
-                suffix: suffix.to_string(),
-                dotted,
-            }
-        } else {
-            DomainPattern::Exact(lower)
-        }
-    }
-
-    fn matches_normalized(&self, sni_lower: &str) -> bool {
-        match self {
-            DomainPattern::Exact(exact) => sni_lower == exact,
-            DomainPattern::Wildcard { suffix, dotted } => {
-                sni_lower == suffix || sni_lower.ends_with(dotted.as_str())
-            }
-        }
-    }
-
-    fn specificity(&self) -> usize {
-        match self {
-            DomainPattern::Exact(exact) => exact.len() + 1,
-            DomainPattern::Wildcard { suffix, .. } => suffix.len(),
-        }
-    }
-}
-
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
@@ -313,7 +301,25 @@ fn build_upstream_connector(
     config: &TlsConfig,
     verify_upstream: bool,
     scoped_ca_cert: &[PathBuf],
+    prepared: Option<&PreparedNetworkResources>,
 ) -> Result<TlsConnector, TlsStateError> {
+    let load_extra = |paths: &[PathBuf],
+                      mut add: &mut dyn FnMut(CertificateDer<'static>) -> bool|
+     -> Result<(), TlsStateError> {
+        if let Some(resources) = prepared {
+            for path in paths {
+                let certs = resources.extra_roots.get(path).ok_or_else(|| {
+                    TlsStateError::Prepared("missing prepared upstream CA".into())
+                })?;
+                for cert in certs {
+                    add(CertificateDer::from(cert.0.clone()));
+                }
+            }
+        } else {
+            load_upstream_ca_certificates(paths, &mut add);
+        }
+        Ok(())
+    };
     let client_config = if verify_upstream {
         #[cfg(windows)]
         let verified = {
@@ -327,8 +333,8 @@ fn build_upstream_connector(
                 extra_roots.push(cert);
                 true
             };
-            load_upstream_ca_certificates(&config.upstream_ca_cert, &mut add_root);
-            load_upstream_ca_certificates(scoped_ca_cert, &mut add_root);
+            load_extra(&config.upstream_ca_cert, &mut add_root)?;
+            load_extra(scoped_ca_cert, &mut add_root)?;
             let builder = rustls::ClientConfig::builder();
             let provider = Arc::clone(builder.crypto_provider());
             // Native verification can retrieve a Windows-approved root on first use. Extra
@@ -346,15 +352,24 @@ fn build_upstream_connector(
         #[cfg(not(windows))]
         let verified = {
             let mut root_store = rustls::RootCertStore::empty();
-            let certs = rustls_native_certs::load_native_certs();
-            if !certs.errors.is_empty() {
-                tracing::warn!(
-                    count = certs.errors.len(),
-                    "errors loading native certificates"
-                );
-            }
+            let certs = if let Some(resources) = prepared {
+                resources
+                    .native_roots
+                    .iter()
+                    .map(|cert| CertificateDer::from(cert.0.clone()))
+                    .collect()
+            } else {
+                let certs = rustls_native_certs::load_native_certs();
+                if !certs.errors.is_empty() {
+                    tracing::warn!(
+                        count = certs.errors.len(),
+                        "errors loading native certificates"
+                    );
+                }
+                certs.certs
+            };
             let mut added = 0usize;
-            for cert in certs.certs {
+            for cert in certs {
                 if root_store.add(cert).is_ok() {
                     added += 1;
                 }
@@ -363,10 +378,9 @@ fn build_upstream_connector(
                 tracing::error!("no native root certificates loaded — all upstream TLS will fail");
             }
 
-            load_upstream_ca_certificates(&config.upstream_ca_cert, |cert| {
-                root_store.add(cert).is_ok()
-            });
-            load_upstream_ca_certificates(scoped_ca_cert, |cert| root_store.add(cert).is_ok());
+            let mut add = |cert| root_store.add(cert).is_ok();
+            load_extra(&config.upstream_ca_cert, &mut add)?;
+            load_extra(scoped_ca_cert, &mut add)?;
 
             rustls::ClientConfig::builder()
                 .with_root_certificates(root_store)
@@ -386,6 +400,7 @@ fn build_upstream_connector(
 /// Build host-scoped upstream TLS connectors from grouped scoped settings.
 fn build_scoped_upstream_connectors(
     config: &TlsConfig,
+    prepared: Option<&PreparedNetworkResources>,
 ) -> Result<Vec<ScopedUpstreamConnector>, TlsStateError> {
     let mut connectors = Vec::new();
     for settings in grouped_scoped_upstream_settings(config) {
@@ -395,7 +410,12 @@ fn build_scoped_upstream_connectors(
         }
         connectors.push(ScopedUpstreamConnector {
             pattern: DomainPattern::new(&settings.pattern),
-            connector: build_upstream_connector(config, verify_upstream, &settings.ca_cert)?,
+            connector: build_upstream_connector(
+                config,
+                verify_upstream,
+                &settings.ca_cert,
+                prepared,
+            )?,
         });
     }
     Ok(connectors)
@@ -455,11 +475,6 @@ fn load_upstream_ca_certificates(
             }
         }
     }
-}
-
-/// Normalize host patterns and SNI names for matching.
-fn normalize_domain(domain: &str) -> String {
-    domain.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Load or generate a CA based on the TLS configuration.
@@ -619,11 +634,11 @@ mod tests {
         std::fs::write(&path, ca.cert_pem()).unwrap();
 
         let mut config = TlsConfig::default();
-        let strict = build_upstream_connector(&config, true, &[]).unwrap();
+        let strict = build_upstream_connector(&config, true, &[], None).unwrap();
         assert!(verify_fixture(&strict, &cert, "api.internal").is_err());
 
         config.upstream_ca_cert.push(path.clone());
-        let trusted = build_upstream_connector(&config, true, &[]).unwrap();
+        let trusted = build_upstream_connector(&config, true, &[], None).unwrap();
         assert!(verify_fixture(&trusted, &cert, "api.internal").is_ok());
         assert!(verify_fixture(&trusted, &cert, "wrong.internal").is_err());
 

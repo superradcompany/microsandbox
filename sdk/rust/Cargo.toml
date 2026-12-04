@@ -33,9 +33,11 @@ local = [
     "dep:microsandbox-db",
     "dep:microsandbox-filesystem",
     "dep:microsandbox-image",
+    "dep:microsandbox-jailer",
     "dep:microsandbox-metrics",
     "dep:microsandbox-migration",
     "dep:microsandbox-runtime",
+    "dep:microsandbox-supervisor-client",
     "dep:nix",
     "dep:rayon",
     "dep:reqwest",
@@ -91,6 +93,7 @@ microsandbox-migration = { workspace = true, optional = true }
 microsandbox-network = { workspace = true, default-features = false, optional = true }
 microsandbox-protocol.workspace = true
 microsandbox-runtime = { workspace = true, features = ["client"], optional = true }
+microsandbox-supervisor-client = { workspace = true, optional = true }
 microsandbox-types = { workspace = true, features = ["progress"] }
 microsandbox-utils.workspace = true
 nix = { workspace = true, features = ["process", "signal", "term"], optional = true }
@@ -152,6 +155,7 @@ keyring = { version = "3.6.3", features = ["windows-native"], optional = true }
 windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+microsandbox-jailer = { workspace = true, optional = true }
 # Transitive dep via keyring's Secret Service backend; declared here only to force the `vendored` feature
 # so libdbus is built from source and statically linked (avoids needing libdbus-1-dev at build time).
 dbus = { version = "0.9.11", features = ["vendored"], optional = true }

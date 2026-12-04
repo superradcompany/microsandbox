@@ -32,6 +32,8 @@ pub trait Connector: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct LocalConnector {
     path: PathBuf,
+    #[cfg(all(windows, feature = "named-pipe"))]
+    retry_missing: bool,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -43,6 +45,18 @@ impl LocalConnector {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_owned(),
+            #[cfg(all(windows, feature = "named-pipe"))]
+            retry_missing: true,
+        }
+    }
+
+    /// Probe whether an endpoint exists. An occupied Windows pipe is still retried,
+    /// but an absent one is reported to the owner of the autostart policy.
+    pub fn for_discovery(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_owned(),
+            #[cfg(all(windows, feature = "named-pipe"))]
+            retry_missing: false,
         }
     }
 
@@ -74,7 +88,8 @@ impl Connector for LocalConnector {
                         {
                             Ok(stream) => return Ok(Box::new(stream) as BoxTransport),
                             Err(error)
-                                if error.kind() == std::io::ErrorKind::NotFound
+                                if (self.retry_missing
+                                    && error.kind() == std::io::ErrorKind::NotFound)
                                     || error.raw_os_error() == Some(231) =>
                             {
                                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;

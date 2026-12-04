@@ -642,6 +642,14 @@ main() {
     # group-writable inside an existing 0755 install root.
     (umask 022; mkdir -p -m 755 "$BIN_DIR")
     install -m 755 msb "$BIN_DIR/msb"
+    if [ "$OS" = "linux" ]; then
+        if [ -f msb-jailer ]; then
+            install -m 755 msb-jailer "$BIN_DIR/msb-jailer"
+        fi
+        if [ -f msb-jail-runtime ]; then
+            install -m 755 msb-jail-runtime "$BIN_DIR/msb-jail-runtime"
+        fi
+    fi
 
     # Also expose the binary as `microsandbox` so users can invoke it under
     # either name (matches the entry point shipped by the SDK packages).

@@ -1,10 +1,11 @@
 //! Host-runtime-owned sandbox lifecycle maintenance.
 //!
-//! Each `msb machine` process self-cleans its own ephemeral sandbox when the
-//! VM reaches a terminal status (see [`cleanup_terminal_ephemeral_sandbox`]),
-//! and on startup performs a cheap, bounded, opportunistic sweep of leftovers
-//! from runtimes that died before they could self-clean
-//! ([`run_startup_maintenance`]).
+//! Each direct-mode `msb machine` process self-cleans its own ephemeral sandbox when the VM reaches
+//! a terminal status (see [`cleanup_terminal_ephemeral_sandbox`]), and on startup performs a cheap,
+//! bounded, opportunistic sweep of direct-mode leftovers from runtimes that died before they could
+//! self-clean ([`run_startup_maintenance`]). Supervised runtimes do neither: their rows and
+//! filesystem state remain until the supervisor consumes a durable cleanup obligation.
+//! The supervisor does not run the direct-mode sweep on their behalf.
 //!
 //! Coordination uses a single-row `maintenance_lease` table as a read-gated,
 //! non-blocking lease: a runtime first reads the lease row and skips entirely
@@ -14,9 +15,9 @@
 //! runs the actual scan, never a blocking lock or one contended write per
 //! start.
 //!
-//! Cleanup removes the sandbox directory before conditionally deleting the DB
-//! row. That keeps filesystem failures retryable: if directory removal fails,
-//! the row remains for a later self-clean or maintenance sweep.
+//! Cleanup removes the sandbox directory before conditionally deleting the DB row. That keeps
+//! filesystem failures retryable: if directory removal fails, the row remains for a later
+//! direct-mode sweep or supervisor retry.
 
 use std::path::Path;
 use std::time::Instant;
@@ -28,12 +29,9 @@ use microsandbox_db::entity::{
 };
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter,
-    QueryOrder, QuerySelect, Select, Set, UpdateMany,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, FromQueryResult,
+    QueryFilter, QueryOrder, QuerySelect, Select, Set, Statement, UpdateMany,
 };
-
-#[cfg(test)]
-use sea_orm::{DbBackend, Statement};
 
 use crate::ipc::SandboxSocketPaths;
 #[cfg(unix)]
@@ -84,6 +82,17 @@ struct LifecycleSandbox {
     ephemeral: bool,
 }
 
+/// Exact authority allowed to remove one terminal ephemeral sandbox.
+enum CleanupAuthority {
+    /// Ordinary direct-mode maintenance without a live runtime guard.
+    Direct,
+    /// Direct-mode exit observer that still owns the lifecycle guard.
+    #[allow(dead_code)] // Constructed only when the runner feature is enabled.
+    RuntimeOwner,
+    /// Home supervisor for one exact supervised lineage.
+    Supervisor([u8; 16]),
+}
+
 /// Outcome of attempting to clean a single terminal ephemeral sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CleanupOutcome {
@@ -110,6 +119,12 @@ pub enum CleanupOutcome {
 
     /// The sandbox still has a run with a live PID.
     SkippedLivePid,
+
+    /// A direct runtime encountered a supervisor-owned lifecycle lane.
+    SkippedSupervised,
+
+    /// A supervisor cleanup claim no longer owns the exact sandbox lineage.
+    SkippedNotOwned,
 }
 
 /// Bounds applied to a single maintenance sweep.
@@ -239,7 +254,7 @@ pub async fn run_sandbox_lifecycle_maintenance(
 
     // Phase 1: stale active reconciliation. Mark sandboxes whose owning
     // runtime died (dead PID) as terminal.
-    let active = lifecycle_sandboxes()
+    let active = direct_maintenance_sandboxes()
         .filter(sandbox_entity::Column::Status.is_in([
             SandboxStatus::Starting,
             SandboxStatus::Running,
@@ -269,7 +284,7 @@ pub async fn run_sandbox_lifecycle_maintenance(
     // Phase 2: terminal ephemeral cleanup driven by the (ephemeral, status)
     // index, never a config scan.
     if !report.timed_out {
-        let candidates = lifecycle_sandboxes()
+        let candidates = direct_maintenance_sandboxes()
             .filter(sandbox_entity::Column::Ephemeral.eq(true))
             .filter(
                 sandbox_entity::Column::Status
@@ -345,15 +360,21 @@ pub async fn active_sandboxes_for_schema_rollback<C: ConnectionTrait>(
 /// Idempotent and race-safe: the row is claimed with a conditional delete, so
 /// concurrent callers produce exactly one [`CleanupOutcome::Removed`] and the
 /// rest see [`CleanupOutcome::AlreadyClaimed`] / [`CleanupOutcome::AlreadyGone`].
-/// Usable both from the runtime exit observer (self-clean) and the startup
-/// sweep.
+/// Usable both from a direct runtime exit observer (self-clean) and the direct startup sweep.
 pub async fn cleanup_terminal_ephemeral_sandbox(
     db: &DbWriteConnection,
     sandboxes_dir: &Path,
     run_dir: &Path,
     sandbox_id: i32,
 ) -> RuntimeResult<CleanupOutcome> {
-    cleanup_terminal_ephemeral_sandbox_inner(db, sandboxes_dir, run_dir, sandbox_id, false).await
+    cleanup_terminal_ephemeral_sandbox_inner(
+        db,
+        sandboxes_dir,
+        run_dir,
+        sandbox_id,
+        CleanupAuthority::Direct,
+    )
+    .await
 }
 
 /// Remove a terminal ephemeral sandbox while its runtime still owns the
@@ -365,7 +386,35 @@ pub(crate) async fn cleanup_terminal_ephemeral_sandbox_owned(
     run_dir: &Path,
     sandbox_id: i32,
 ) -> RuntimeResult<CleanupOutcome> {
-    cleanup_terminal_ephemeral_sandbox_inner(db, sandboxes_dir, run_dir, sandbox_id, true).await
+    cleanup_terminal_ephemeral_sandbox_inner(
+        db,
+        sandboxes_dir,
+        run_dir,
+        sandbox_id,
+        CleanupAuthority::RuntimeOwner,
+    )
+    .await
+}
+
+/// Remove one supervisor-owned terminal ephemeral sandbox for an exact lineage.
+///
+/// The lineage check is repeated under the lifecycle guard immediately before filesystem and
+/// catalog deletion, preventing a stale cleanup obligation from crossing a name or row reuse.
+pub async fn cleanup_supervised_terminal_ephemeral_sandbox(
+    db: &DbWriteConnection,
+    sandboxes_dir: &Path,
+    run_dir: &Path,
+    sandbox_id: i32,
+    sandbox_lineage_id: [u8; 16],
+) -> RuntimeResult<CleanupOutcome> {
+    cleanup_terminal_ephemeral_sandbox_inner(
+        db,
+        sandboxes_dir,
+        run_dir,
+        sandbox_id,
+        CleanupAuthority::Supervisor(sandbox_lineage_id),
+    )
+    .await
 }
 
 async fn cleanup_terminal_ephemeral_sandbox_inner(
@@ -373,7 +422,7 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
     sandboxes_dir: &Path,
     run_dir: &Path,
     sandbox_id: i32,
-    owner_holds_guard: bool,
+    authority: CleanupAuthority,
 ) -> RuntimeResult<CleanupOutcome> {
     let Some(sandbox) = lifecycle_sandboxes()
         .filter(sandbox_entity::Column::Id.eq(sandbox_id))
@@ -400,7 +449,7 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
         return Ok(CleanupOutcome::SkippedActive);
     };
 
-    let _guard = if owner_holds_guard {
+    let _guard = if matches!(authority, CleanupAuthority::RuntimeOwner) {
         None
     } else {
         let Some(guard) = crate::ipc::try_acquire_lifecycle_guard(run_dir, &sandbox.name)? else {
@@ -426,11 +475,36 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
         return Ok(CleanupOutcome::SkippedActive);
     }
 
+    // Ownership is checked only after acquiring lifecycle coordination and re-reading the row.
+    // A direct runtime must never consume a supervisor obligation, and a stale supervisor claim
+    // must never delete a row that has since been handed off or rebound to another lineage.
+    match (sandbox_control_owner(db, sandbox.id).await?, &authority) {
+        (Some((mode, _)), CleanupAuthority::Direct | CleanupAuthority::RuntimeOwner)
+            if mode == "supervised" =>
+        {
+            return Ok(CleanupOutcome::SkippedSupervised);
+        }
+        (Some((mode, lineage)), CleanupAuthority::Supervisor(expected))
+            if mode == "supervised" && lineage.as_deref() == Some(expected.as_slice()) => {}
+        (_, CleanupAuthority::Supervisor(_)) => return Ok(CleanupOutcome::SkippedNotOwned),
+        _ => {}
+    }
+
     if has_live_active_run(db, sandbox.id).await? {
         return Ok(CleanupOutcome::SkippedLivePid);
     }
 
     let dir = sandboxes_dir.join(&sandbox.name);
+    #[cfg(target_os = "linux")]
+    if matches!(authority, CleanupAuthority::Supervisor(_)) {
+        super::supervised_storage::preserve_detached_history_before_removal(
+            db,
+            &dir,
+            sandbox.id,
+            &sandbox.name,
+        )
+        .await?;
+    }
     if let Err(err) = SandboxSocketPaths::new(run_dir, &dir, &sandbox.name).remove_artifacts() {
         tracing::warn!(
             sandbox = %sandbox.name,
@@ -471,6 +545,27 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
     }
 
     Ok(CleanupOutcome::Removed)
+}
+
+/// Resolve the local-control authority for one exact sandbox row.
+async fn sandbox_control_owner(
+    db: &DbWriteConnection,
+    sandbox_id: i32,
+) -> RuntimeResult<Option<(String, Option<Vec<u8>>)>> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT preferred_control_mode, sandbox_lineage_id FROM sandbox_local_control WHERE sandbox_id = ?",
+            vec![sandbox_id.into()],
+        ))
+        .await?;
+    row.map(|row| {
+        Ok((
+            row.try_get("", "preferred_control_mode")?,
+            row.try_get("", "sandbox_lineage_id")?,
+        ))
+    })
+    .transpose()
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -756,6 +851,13 @@ fn lifecycle_sandboxes() -> Select<sandbox_entity::Entity> {
     ])
 }
 
+/// Keep opportunistic runtime maintenance out of supervisor-owned lifecycle lanes.
+fn direct_maintenance_sandboxes() -> Select<sandbox_entity::Entity> {
+    lifecycle_sandboxes().filter(Expr::cust(
+        "NOT EXISTS (SELECT 1 FROM sandbox_local_control control WHERE control.sandbox_id = sandbox.id AND control.preferred_control_mode = 'supervised')",
+    ))
+}
+
 /// Build a terminal-state update without upgrading a historical SDK's database.
 /// Clear active_config when the column exists; never retry an arbitrary failed
 /// update under a guessed schema or modify migration history.
@@ -980,7 +1082,9 @@ mod tests {
         #[cfg(unix)]
         let dir = tempfile::Builder::new()
             .prefix("msb-maint")
-            .tempdir_in("/tmp")
+            // Preserve short socket paths unless the test runner explicitly selects
+            // another short filesystem (for example, when /tmp has a user quota).
+            .tempdir_in(std::env::var_os("MSB_TEST_TMPDIR").unwrap_or_else(|| "/tmp".into()))
             .unwrap();
         #[cfg(not(unix))]
         let dir = tempfile::tempdir().unwrap();
@@ -1118,6 +1222,16 @@ mod tests {
         .unwrap();
     }
 
+    async fn mark_supervised(db: &DbWriteConnection, sandbox_id: i32, name: &str, lineage: u8) {
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "UPDATE sandbox_local_control SET sandbox_lineage_id = ?, preferred_control_mode = 'supervised', desired_lifecycle = 'running', observed_lifecycle = 'running' WHERE sandbox_id = ? AND sandbox_name = ?",
+            [vec![lineage; 16].into(), sandbox_id.into(), name.into()],
+        ))
+        .await
+        .unwrap();
+    }
+
     async fn status_of(db: &DbWriteConnection, id: i32) -> Option<SandboxStatus> {
         sandbox_entity::Entity::find_by_id(id)
             .one(db)
@@ -1192,6 +1306,46 @@ mod tests {
         assert!(!sandbox_dir.exists(), "directory should be removed");
         #[cfg(unix)]
         assert_socket_artifacts_absent(dir.path(), &socket_paths, "eph");
+    }
+
+    #[tokio::test]
+    async fn supervised_ephemeral_cleanup_requires_the_exact_lineage_authority() {
+        let (dir, db) = test_db().await;
+        let id = insert_sandbox(
+            &db,
+            "supervised-eph",
+            sandbox_entity::SandboxStatus::Stopped,
+            true,
+        )
+        .await;
+        mark_supervised(&db, id, "supervised-eph", 44).await;
+        let sandbox_dir = dir.path().join("supervised-eph");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+
+        assert_eq!(
+            cleanup_terminal_ephemeral_sandbox(&db, dir.path(), &run_dir, id)
+                .await
+                .unwrap(),
+            CleanupOutcome::SkippedSupervised
+        );
+        assert_eq!(
+            cleanup_supervised_terminal_ephemeral_sandbox(&db, dir.path(), &run_dir, id, [45; 16],)
+                .await
+                .unwrap(),
+            CleanupOutcome::SkippedNotOwned
+        );
+        assert!(status_of(&db, id).await.is_some());
+        assert!(sandbox_dir.exists());
+
+        assert_eq!(
+            cleanup_supervised_terminal_ephemeral_sandbox(&db, dir.path(), &run_dir, id, [44; 16],)
+                .await
+                .unwrap(),
+            CleanupOutcome::Removed
+        );
+        assert!(status_of(&db, id).await.is_none());
+        assert!(!sandbox_dir.exists());
     }
 
     #[tokio::test]
@@ -1474,6 +1628,33 @@ mod tests {
         let eph = insert_sandbox(&db, "eph", SandboxStatus::Stopped, true).await;
         std::fs::create_dir_all(dir.path().join("eph")).unwrap();
 
+        // A runtime may opportunistically repair direct rows, but it must never cross into a
+        // supervisor-owned lane. The supervisor observes and reconciles these exact identities.
+        let supervised_dead = insert_sandbox(
+            &db,
+            "supervised-dead",
+            sandbox_entity::SandboxStatus::Running,
+            false,
+        )
+        .await;
+        insert_run(
+            &db,
+            supervised_dead,
+            Some(DEAD_PID),
+            run_entity::RunStatus::Running,
+        )
+        .await;
+        mark_supervised(&db, supervised_dead, "supervised-dead", 91).await;
+        let supervised_ephemeral = insert_sandbox(
+            &db,
+            "supervised-ephemeral",
+            sandbox_entity::SandboxStatus::Stopped,
+            true,
+        )
+        .await;
+        mark_supervised(&db, supervised_ephemeral, "supervised-ephemeral", 92).await;
+        std::fs::create_dir_all(dir.path().join("supervised-ephemeral")).unwrap();
+
         let report = run_sandbox_lifecycle_maintenance(
             &db,
             dir.path(),
@@ -1485,6 +1666,15 @@ mod tests {
 
         assert_eq!(report.reconciled, 4);
         assert_eq!(report.removed, 1);
+        assert_eq!(
+            status_of(&db, supervised_dead).await,
+            Some(sandbox_entity::SandboxStatus::Running)
+        );
+        assert_eq!(
+            status_of(&db, supervised_ephemeral).await,
+            Some(sandbox_entity::SandboxStatus::Stopped)
+        );
+        assert!(dir.path().join("supervised-ephemeral").exists());
         assert_eq!(report.errors, 0);
         assert_eq!(status_of(&db, dead).await, Some(SandboxStatus::Crashed));
         assert_eq!(status_of(&db, starting).await, Some(SandboxStatus::Crashed));
@@ -1664,7 +1854,11 @@ mod tests {
                     dir.path(),
                     &run_dir,
                     id,
-                    owner_holds_guard,
+                    if owner_holds_guard {
+                        CleanupAuthority::RuntimeOwner
+                    } else {
+                        CleanupAuthority::Direct
+                    },
                 ),
             )
             .await
@@ -1682,7 +1876,11 @@ mod tests {
                 dir.path(),
                 &run_dir,
                 id,
-                owner_holds_guard,
+                if owner_holds_guard {
+                    CleanupAuthority::RuntimeOwner
+                } else {
+                    CleanupAuthority::Direct
+                },
             )
             .await
             .unwrap();

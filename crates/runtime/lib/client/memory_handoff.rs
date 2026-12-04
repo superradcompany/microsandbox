@@ -30,6 +30,48 @@ pub fn create() -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Prepare a fixed-extent host grant before accounting or exporting it to a runtime.
+/// Unlike the released empty handoff, its writable holder cannot grow or truncate it.
+/// This does not reserve RAM: the supervisor must durably charge the extent before transfer.
+pub fn create_bounded(length: u64) -> io::Result<File> {
+    if length == 0 || length > i64::MAX as u64 {
+        return Err(io::Error::other("invalid bounded memory extent"));
+    }
+    let file = create()?;
+    file.set_len(length)?;
+    if unsafe {
+        libc::fcntl(
+            file.as_raw_fd(),
+            libc::F_ADD_SEALS,
+            libc::F_SEAL_GROW | libc::F_SEAL_SHRINK,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    validate_bounded(&file, length)?;
+    Ok(file)
+}
+
+/// Validate a writable fixed-size grant without opening a path or altering its seals.
+/// Identity and operation authorization are checked separately by the authenticated handoff.
+pub fn validate_bounded(file: &File, length: u64) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+    let stat = file.metadata()?;
+    if length == 0
+        || length > i64::MAX as u64
+        || !stat.is_file()
+        || stat.len() != length
+        || flags < 0
+        || flags & libc::O_ACCMODE != libc::O_RDWR
+        || seals != (libc::F_SEAL_GROW | libc::F_SEAL_SHRINK)
+    {
+        return Err(io::Error::other("invalid writable bounded memory grant"));
+    }
+    Ok(())
+}
+
 /// Reject anything other than a fresh writable, sealable memory object before capture.
 pub fn validate_empty(file: &File) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
@@ -165,6 +207,46 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn bounded_grant_cannot_resize_and_does_not_match_legacy_empty_handoff() {
+        use std::os::unix::fs::FileExt;
+
+        assert!(create_bounded(0).is_err());
+        assert!(create_bounded(u64::MAX).is_err());
+        let file = create_bounded(8192).unwrap();
+        let retained_writer = file.try_clone().unwrap();
+        validate_bounded(&file, 8192).unwrap();
+        assert!(validate_empty(&file).is_err());
+        assert!(validate_bounded(&file, 4096).is_err());
+        assert!(validate_bounded(&create().unwrap(), 8192).is_err());
+        assert!(file.set_len(16384).is_err());
+        assert!(file.set_len(4096).is_err());
+        assert!(file.write_at(&[1], 8192).is_err());
+        file.write_all_at(b"captured", 0).unwrap();
+        let sealed = seal(&file).unwrap();
+        assert!(retained_writer.write_at(&[9], 0).is_err());
+        assert!(validate_bounded(&file, 8192).is_err());
+        let mut bytes = [0; 8];
+        sealed.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes, b"captured");
+    }
+
+    #[test]
+    fn bounded_grant_refuses_ordinary_files_and_readonly_handles() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(4096).unwrap();
+        assert!(validate_bounded(&file, 4096).is_err());
+        let memory = create_bounded(4096).unwrap();
+        let readonly = File::open(format!("/proc/self/fd/{}", memory.as_raw_fd())).unwrap();
+        assert!(validate_bounded(&readonly, 4096).is_err());
+        // A completed or permanently-unsealable object cannot be reused as writable capture.
+        assert_eq!(
+            unsafe { libc::fcntl(memory.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SEAL) },
+            0
+        );
+        assert!(validate_bounded(&memory, 4096).is_err());
+    }
 
     #[test]
     fn sealed_memory_keeps_private_child_writes_isolated() {

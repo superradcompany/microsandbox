@@ -21,6 +21,7 @@ async def test_create_with_progress_returns_session_outside_tokio_reactor() -> N
     session = Sandbox.create_with_progress(
         "progress-no-reactor",
         image="/__microsandbox_missing_rootfs__",
+        mode="direct",
     )
 
     assert isinstance(session, PullSession)

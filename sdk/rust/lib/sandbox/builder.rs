@@ -23,6 +23,7 @@ use microsandbox_types::{
 use microsandbox_types::{PortProtocol, PublishedPortSpec};
 
 use super::Sandbox;
+use super::{SandboxMode, SandboxModeBuilder};
 use super::{
     SandboxSpec,
     config::{
@@ -72,6 +73,9 @@ pub struct SandboxBuilder {
     // The empty replacement used to build fresh image environments is implementation
     // state. Only a replacement actually supplied by the caller masks saved keys.
     explicit_env_replacement: bool,
+    /// Local lifecycle owner. Omission follows the backend's supervisor availability policy.
+    // Preserve omission so global policy can choose the default without overriding explicit intent.
+    mode: Option<SandboxMode>,
 }
 
 /// Source of the configuration baseline used during final layering.
@@ -136,7 +140,6 @@ impl RegistryConfigBuilder {
 
 impl SandboxBuilder {
     /// Rebuild a captured configuration on an explicit destination without re-resolving selection.
-    #[cfg(test)]
     pub(crate) fn from_config_for_context(
         context: std::sync::Arc<dyn crate::Context>,
         config: SandboxConfig,
@@ -191,7 +194,20 @@ impl SandboxBuilder {
             config_source: ConfigSource::default(),
             canonical_snapshot_launch: false,
             explicit_env_replacement: false,
+            mode: None,
         }
+    }
+
+    /// Select direct or supervised local lifecycle ownership as one nested configuration.
+    /// Omission selects direct (daemonless) mode by default. Opting into supervised mode
+    /// requires global supervision to remain enabled; an explicit supervised request cannot
+    /// override a disabled host policy.
+    pub fn mode<R>(mut self, configure: impl FnOnce(SandboxModeBuilder) -> R) -> Self
+    where
+        R: Into<SandboxMode>,
+    {
+        self.mode = Some(configure(SandboxModeBuilder).into());
+        self
     }
 
     /// Overlay sparse sandbox configuration on the hardcoded and global defaults.
@@ -736,9 +752,11 @@ impl SandboxBuilder {
         self
     }
 
-    /// Configure whether the sandbox process is created in detached/background mode.
+    /// Configure direct-mode caller ownership of the sandbox process.
     ///
-    /// Detached sandboxes survive the creating process. Defaults to `false`.
+    /// A detached direct-mode sandbox survives the creating process. Supervised mode already
+    /// delegates lifecycle ownership to the home supervisor, so this setting does not make its
+    /// returned handle an owner. Defaults to `false`.
     pub fn detached(mut self, detached: bool) -> Self {
         self.detached = detached;
         self
@@ -1520,12 +1538,10 @@ impl SandboxBuilder {
 
     /// Mark the sandbox as ephemeral (or persistent).
     ///
-    /// Ephemeral sandboxes are one-off: the host runtime that owns the
-    /// process removes the persisted DB row and on-disk state once the VM
-    /// reaches a terminal status, and other host runtimes opportunistically
-    /// clean up leftovers from runtimes that died first. This sets policy
-    /// intent only; enforcement is runtime-owned, never an SDK/CLI reaper.
-    /// Defaults to persistent (`false`).
+    /// Ephemeral sandboxes are one-off: direct-mode runtimes self-clean terminal state, while the
+    /// supervisor durably owns and retries cleanup for supervised sandboxes. This sets policy
+    /// intent only; enforcement remains with the selected lifecycle owner, never an SDK/CLI
+    /// reaper. Defaults to persistent (`false`).
     ///
     /// Note: removing an ephemeral sandbox also drops its logs and captured
     /// output, since those live under the sandbox directory.
@@ -2252,6 +2268,17 @@ impl SandboxBuilder {
     /// used only when this call creates the sandbox. A concurrent creator is
     /// handled by connecting to and converging on the winner.
     pub async fn connect_or_create(self) -> MicrosandboxResult<Sandbox> {
+        // This API may attach to a concurrently created VM by name. That is not proof
+        // of its confinement. Never interpret a security requirement as a creation hint.
+        if matches!(self.mode, Some(SandboxMode::Supervised(mode)) if mode.requires_jail()) {
+            return Err(MicrosandboxError::InvalidConfig(
+                "linux-jail-v1 requires explicit create or restore; connect_or_create cannot attest an existing VM".into(),
+            ));
+        }
+        #[cfg(feature = "local")]
+        if let Some(local) = self.context.as_local() {
+            local.config().supervisor.resolve_mode(self.mode)?;
+        }
         if self.config.replace_existing.unwrap_or(false) {
             return Err(MicrosandboxError::InvalidConfig(
                 "connect_or_create cannot be combined with replace_existing".to_string(),
@@ -2269,7 +2296,7 @@ impl SandboxBuilder {
             .get(sandboxes.context.clone(), &name)
             .await
         {
-            Ok(handle) => return handle.connect_or_start_with_mode(detached).await,
+            Ok(handle) => return handle.connect_or_start_selected(detached).await,
             Err(MicrosandboxError::SandboxNotFound(_)) => {}
             Err(error) => return Err(error),
         }
@@ -2282,7 +2309,7 @@ impl SandboxBuilder {
                     .sandbox_ops()
                     .get(sandboxes.context.clone(), &name)
                     .await?
-                    .connect_or_start_with_mode(detached)
+                    .connect_or_start_selected(detached)
                     .await
             }
             Err(error) => Err(error),
@@ -2350,7 +2377,10 @@ impl SandboxBuilder {
         Ok((handle, task))
     }
 
-    /// Create a detached sandbox with the same creation-progress stream.
+    /// Create a non-owning sandbox with the same creation-progress stream.
+    ///
+    /// This selects detached process behavior in direct mode; supervised mode is already
+    /// non-owning and supervisor-backed.
     pub fn create_detached_with_progress(
         self,
     ) -> crate::MicrosandboxResult<(
@@ -2425,6 +2455,39 @@ impl SandboxBuilder {
         let backend = self.context.clone();
         #[cfg(feature = "local")]
         if let Some(local) = backend.as_local() {
+            if let SandboxMode::Supervised(supervised) =
+                local.config().supervisor.resolve_mode(self.mode)?
+            {
+                // Build a portable, fully validated SDK configuration before admission. Host-side
+                // image preparation and runtime launch remain effects owned by the supervisor.
+                self.capture_host_paths(backend.as_ref())?;
+                // Preparation consumes its source reference. Retain the classified input,
+                // not the caller's prepared files or lease, for supervisor-owned preparation.
+                let source = match &self.config_source {
+                    ConfigSource::Snapshot(reference) => Some(reference.clone()),
+                    _ => self.config.snapshot_reference.clone(),
+                };
+                let config = self.build().await?;
+                if let Some(source) = source {
+                    return crate::supervisor::restore(
+                        backend.clone(),
+                        local,
+                        config,
+                        source,
+                        supervised,
+                        progress,
+                    )
+                    .await;
+                }
+                return crate::supervisor::create(
+                    backend.clone(),
+                    local,
+                    config,
+                    supervised,
+                    progress,
+                )
+                .await;
+            }
             let mode = if detached {
                 SpawnMode::Detached
             } else {
@@ -2434,6 +2497,11 @@ impl SandboxBuilder {
             return Box::pin(local.create_sandbox(backend.clone(), self, mode, progress)).await;
         }
 
+        if matches!(self.mode, Some(SandboxMode::Supervised(mode)) if mode.requires_jail()) {
+            return Err(MicrosandboxError::InvalidConfig(
+                "linux-jail-v1 requires the local supervisor backend".into(),
+            ));
+        }
         // Cloud doesn't transmit progress information yet.
         #[cfg(feature = "local")]
         drop(progress);
@@ -3300,6 +3368,7 @@ impl From<SandboxConfig> for SandboxBuilder {
             config_scripts: BTreeMap::new(),
             config_source: ConfigSource::ExistingConfig(Box::new(patch)),
             canonical_snapshot_launch: false,
+            mode: None,
         }
     }
 }
@@ -7031,6 +7100,28 @@ mod tests {
                 "expected {name:?} to be rejected (non-alphanumeric start)"
             );
         }
+    }
+
+    #[test]
+    fn local_mode_preserves_omission_and_nests_start_policy() {
+        let default = SandboxBuilder::new("default");
+        assert_eq!(default.mode, None);
+
+        let direct = SandboxBuilder::new("direct").mode(|mode| mode.direct());
+        assert_eq!(direct.mode, Some(crate::sandbox::SandboxMode::Direct));
+
+        let required =
+            SandboxBuilder::new("required").mode(|mode| mode.supervised().require_running());
+        assert!(matches!(
+            required.mode,
+            Some(crate::sandbox::SandboxMode::Supervised(
+                crate::sandbox::SupervisedMode {
+                    start_policy: crate::sandbox::SupervisorStartPolicy::RequireRunning,
+                    isolation: microsandbox_protocol::supervisor::HostIsolationProfile::None,
+                    ..
+                }
+            ))
+        ));
     }
 
     #[tokio::test]

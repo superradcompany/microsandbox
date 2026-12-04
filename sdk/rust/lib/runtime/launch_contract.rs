@@ -20,6 +20,7 @@ use microsandbox_protocol::bootstrap::*;
 use microsandbox_runtime::launch::{LaunchCapabilities, LaunchConfig};
 #[cfg(feature = "net")]
 use microsandbox_types::HttpDenyResponseFormat;
+#[cfg(any(feature = "net", test))]
 use microsandbox_types::compat as types_compat;
 use microsandbox_types::{
     CpuPlacement, RootDisk, RootfsSource, TransparentHugePagePolicy, VolumeMount,
@@ -324,6 +325,9 @@ impl LaunchContract {
         {
             return unsupported("nested virtualization policy");
         }
+        if launch.runtime_supervision.is_some() {
+            return unsupported("supervised runtime durability");
+        }
         if launch.execution != microsandbox_runtime::launch::ExecutionIntent::Boot {
             return unsupported("execution restore");
         }
@@ -453,6 +457,7 @@ impl LaunchContract {
         legacy_cwd(workdir)
     }
     /// Whether network settings use a resolved envelope.
+    #[cfg(any(feature = "net", test))]
     pub(crate) fn resolved_network(self) -> bool {
         self.patch >= 17
     }
@@ -1084,6 +1089,23 @@ pub(crate) async fn require_restore_backing(path: &Path) -> MicrosandboxResult<(
     .await
 }
 
+/// Require the descriptor-based durable state contract before a supervisor-owned launch begins.
+pub(crate) async fn require_runtime_supervision(path: &Path) -> MicrosandboxResult<()> {
+    require_capability(
+        path,
+        |capabilities| {
+            capabilities.runtime_supervision
+                && (!cfg!(unix) || capabilities.supervised_logs)
+                && (!cfg!(target_os = "linux")
+                    || (capabilities.sealed_log_recovery
+                        && capabilities.bounded_runtime_state
+                        && capabilities.prepared_host))
+        },
+        "supervisor-owned prepared launch, runtime durability and bounded logs",
+    )
+    .await
+}
+
 /// Probe only when an accept queue size is requested. `machine` runtimes that predate the field decode
 /// network JSON leniently and would drop it, leaving published ports on mio's 128.
 #[cfg(feature = "net")]
@@ -1440,6 +1462,56 @@ mod tests {
             "printf '%s' '{\"protocols\":[2],\"required_restore_backing\":\"true\"}'",
         );
         assert!(require_restore_backing(&malformed).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_supervision_probe_requires_the_advertised_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = script(
+            dir.path(),
+            "old-supervisor-capabilities",
+            "printf '%s' '{\"protocols\":[2,1]}'",
+        );
+        let error = require_runtime_supervision(&old)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("upgrade msb"));
+        assert!(error.contains("supervisor-owned prepared launch"));
+
+        let unbounded = script(
+            dir.path(),
+            "supervisor-without-bounded-logs",
+            "printf '%s' '{\"protocols\":[2,1],\"runtime_supervision\":true}'",
+        );
+        assert!(require_runtime_supervision(&unbounded).await.is_err());
+
+        #[cfg(target_os = "linux")]
+        for (name, body) in [
+            (
+                "missing-mapped-receipts",
+                "printf '%s' '{\"protocols\":[2,1],\"runtime_supervision\":true,\"supervised_logs\":true,\"sealed_log_recovery\":true,\"prepared_host\":true}'",
+            ),
+            (
+                "missing-handle-recovery",
+                "printf '%s' '{\"protocols\":[2,1],\"runtime_supervision\":true,\"supervised_logs\":true,\"bounded_runtime_state\":true,\"prepared_host\":true}'",
+            ),
+            (
+                "missing-prepared-host",
+                "printf '%s' '{\"protocols\":[2,1],\"runtime_supervision\":true,\"supervised_logs\":true,\"sealed_log_recovery\":true,\"bounded_runtime_state\":true}'",
+            ),
+        ] {
+            let path = script(dir.path(), name, body);
+            assert!(require_runtime_supervision(&path).await.is_err());
+        }
+
+        let capable = script(
+            dir.path(),
+            "supervisor-capabilities",
+            "printf '%s' '{\"protocols\":[2,1],\"runtime_supervision\":true,\"supervised_logs\":true,\"sealed_log_recovery\":true,\"bounded_runtime_state\":true,\"prepared_host\":true}'",
+        );
+        require_runtime_supervision(&capable).await.unwrap();
     }
 
     #[cfg(all(unix, feature = "net"))]

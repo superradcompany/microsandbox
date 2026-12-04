@@ -60,6 +60,7 @@ async def test_overrides_survive_config_materialization() -> None:
         image=MISSING_IMAGE,
         registry_insecure=True,
         registry_ca_certs=[PEM],
+        mode="direct",
     )
 
     async with session:

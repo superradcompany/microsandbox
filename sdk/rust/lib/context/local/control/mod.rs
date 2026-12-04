@@ -1,5 +1,7 @@
 //! Context-owned, identity-verified runtime control sessions.
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod cache_warming;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod database_tests;
 #[cfg(all(test, unix))]

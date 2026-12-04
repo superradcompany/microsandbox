@@ -1168,7 +1168,11 @@ mod tests {
     #[cfg(unix)]
     fn reachable_namespace_fixture() -> (tempfile::TempDir, PathBuf, MigrationBindings) {
         use std::os::unix::fs::PermissionsExt;
-        let result = fixture_at(tempfile::tempdir_in("/tmp").unwrap());
+        // The default remains the short, independently reachable Unix namespace.
+        // CI may explicitly supply an equivalent short base outside /tmp quotas;
+        // that base must not have a private ancestor (for example /var/tmp).
+        let base = std::env::var_os("MSB_TEST_TMPDIR").unwrap_or_else(|| "/tmp".into());
+        let result = fixture_at(tempfile::tempdir_in(base).unwrap());
         for path in [result.1.parent().unwrap(), result.1.as_path()] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }

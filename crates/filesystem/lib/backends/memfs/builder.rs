@@ -170,6 +170,11 @@ fn create_staging_file() -> io::Result<File> {
     {
         use std::os::fd::FromRawFd;
 
+        // Stage one provides a finite private tmpfs. Do not grant general memfd creation
+        // just to satisfy this backend's scratch-file interface.
+        if crate::agentd::jailed_init().is_some() {
+            return tempfile::tempfile_in("/tmp");
+        }
         let name = std::ffi::CString::new("memfs-staging").unwrap();
         let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {

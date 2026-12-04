@@ -48,6 +48,8 @@ pub(crate) async fn materialize_owned_volumes(
                 let generation = generation.clone();
                 let mount_id = volume.mount_id.clone();
                 let readonly = volume.mount.options.readonly;
+                // The blocking worker does not inherit the supervisor's task-local isolation.
+                let independent = super::independent_destination();
                 let pin = super::super::lease::pin_source(&source)?;
                 let journal = child.join("owned-disks").join(&volume.mount_id);
                 let staging = {
@@ -64,6 +66,7 @@ pub(crate) async fn materialize_owned_volumes(
                             &generation,
                             readonly,
                             _storage.copy_snapshot_files,
+                            independent,
                         )?;
                         Ok::<_, MicrosandboxError>(stage)
                     })
@@ -140,6 +143,7 @@ fn stage_owned_disk(
     generation: &DiskGenerationManifest,
     readonly: bool,
     copy_files: bool,
+    independent: bool,
 ) -> MicrosandboxResult<tempfile::TempDir> {
     let stage = private_staging(parent, ".owned-disk-restore-", "")?;
     let directory = stage.path().join("owned-volumes").join(mount_id);
@@ -150,11 +154,11 @@ fn stage_owned_disk(
             .join("layers")
             .join(format!("{}.{}", layer.layer_id, layer.format));
         let target = directory.join(format!("sealed-{index:03}.{}", layer.format));
-        // The immutable base can retain its own hard link, exactly like a root restore.
+        // Only non-isolated children may share a hard link to the immutable base.
         // Successors need private inodes because relocating a qcow2 header writes to it.
         // No captured layer is ever opened as the child's writable head.
         if index == 0 {
-            super::copy_child_disk_layer(&source, &target, None, copy_files)?;
+            super::copy_child_disk_layer(&source, &target, None, copy_files, independent)?;
         } else {
             copy_private_payload(&source, &target)?;
         }

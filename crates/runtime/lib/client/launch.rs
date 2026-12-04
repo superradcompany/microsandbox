@@ -33,6 +33,13 @@ pub const CONFIG_FD: i32 = 96;
 /// Fixed descriptor carrying sealed Linux local-branch memory into the child runtime.
 pub const BRANCH_MEMORY_FD: i32 = 95;
 
+/// Fixed descriptor carrying the supervised runtime's append-only control journal.
+pub const RUNTIME_JOURNAL_FD: i32 = 92;
+/// Fixed descriptor carrying supervised projection slot A.
+pub const RUNTIME_PROJECTION_A_FD: i32 = 93;
+/// Fixed descriptor carrying supervised projection slot B.
+pub const RUNTIME_PROJECTION_B_FD: i32 = 94;
+
 /// Fixed fd used to pass the attached-parent watchdog pipe into `msb machine`.
 pub const PARENT_WATCH_FD: i32 = 97;
 
@@ -127,6 +134,23 @@ pub struct LaunchCapabilities {
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub multi_tenant: bool,
+    /// Pre-opened supervised runtime-control state files are supported.
+    #[serde(default)]
+    pub runtime_supervision: bool,
+    /// Bounded per-run logs with host-owned collection and outage gap reporting.
+    #[serde(default)]
+    pub supervised_logs: bool,
+    /// Linux sealed logs with authenticated recovery of retained handles.
+    #[serde(default)]
+    pub sealed_log_recovery: bool,
+    /// Linux supervised receipts use fixed persistent mappings and close their
+    /// backing-file handles before VM entry. This is not a jail attestation.
+    #[serde(default)]
+    pub bounded_runtime_state: bool,
+    /// Linux launch uses supervisor-owned catalog, placement, endpoints and metrics resources.
+    /// This does not advertise or attest kernel confinement.
+    #[serde(default)]
+    pub prepared_host: bool,
 
     /// Deferred command bindings are resolved by the runtime.
     /// Older runtimes omit this capability.
@@ -182,6 +206,18 @@ pub struct LaunchConfig {
     pub protected_guest_state: bool,
     /// Required execution intent. Restore intent must never be inferred from optional hints.
     pub execution: ExecutionIntent,
+
+    /// Durable control-state identity and capability handoff for a supervisor-owned runtime.
+    /// Direct launches omit this field and retain their existing daemonless behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_supervision: Option<RuntimeSupervisionConfig>,
+    /// Opt into the private fixed-descriptor log transport. Omitted for direct launches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supervised_logs: bool,
+    /// Private Linux recovery identity, omitted from every direct launch.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_log_recovery: Option<super::handle_recovery::RecoveryIdentity>,
 
     /// Path to the sandbox database file.
     pub db_path: PathBuf,
@@ -320,6 +356,16 @@ pub struct LaunchConfig {
     /// Construction-only checkpoint restore source, if this launch is a clone/rollback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_restore: Option<CheckpointRestoreConfig>,
+}
+
+/// Identity bound into every record written through the pre-opened runtime-state files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSupervisionConfig {
+    /// Stable identity of the logical sandbox across runtime boots.
+    pub sandbox_lineage_id: [u8; 16],
+    /// Identity allocated for exactly this runtime process boot.
+    pub runtime_boot_id: [u8; 16],
 }
 
 /// Pinned child-owned checkpoint closure delivered to the sandbox process.
@@ -563,6 +609,15 @@ impl LaunchConfig {
             }
             _ => return Err("execution intent and checkpoint restore source disagree".into()),
         }
+        validate_execution(
+            config.fs_state_limit_bytes,
+            config.runtime_supervision,
+            #[cfg(feature = "net")]
+            config.network.as_ref(),
+            config.execution,
+            config.checkpoint_restore.as_ref(),
+            config.startup.is_some(),
+        )?;
         Ok(config)
     }
 
@@ -576,6 +631,72 @@ impl LaunchConfig {
         let config = compat::decode(bytes)?;
         Self::decode(&serde_json::to_vec(&config).map_err(|e| e.to_string())?)
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Shared validation prevents the prepared and released readers from accepting different intent.
+pub(crate) fn validate_execution(
+    fs_state_limit_bytes: Option<u64>,
+    runtime_supervision: Option<RuntimeSupervisionConfig>,
+    #[cfg(feature = "net")] network: Option<&ResolvedNetworkConfig>,
+    execution: ExecutionIntent,
+    checkpoint_restore: Option<&CheckpointRestoreConfig>,
+    has_startup: bool,
+) -> Result<(), String> {
+    if let Some(bytes) = fs_state_limit_bytes {
+        const MIB: u64 = 1024 * 1024;
+        let range =
+            u64::from(FS_STATE_LIMIT_MIN_MIB) * MIB..=u64::from(FS_STATE_LIMIT_MAX_MIB) * MIB;
+        if !range.contains(&bytes) {
+            return Err(format!(
+                "filesystem state budget must be between {FS_STATE_LIMIT_MIN_MIB} MiB and \
+                     {FS_STATE_LIMIT_MAX_MIB} MiB, got {bytes} bytes"
+            ));
+        }
+    }
+    if let Some(supervision) = runtime_supervision {
+        if supervision.sandbox_lineage_id == [0; 16] || supervision.runtime_boot_id == [0; 16] {
+            return Err("runtime supervision identities must be nonzero".into());
+        }
+        if !cfg!(any(unix, windows)) {
+            return Err("runtime supervision descriptors are unavailable on this host".into());
+        }
+    }
+    #[cfg(feature = "net")]
+    if let Some(network) = network {
+        network
+            .config()
+            .secrets
+            .validate()
+            .map_err(|error| format!("invalid secret configuration: {error}"))?;
+    }
+    match (execution, checkpoint_restore) {
+        (ExecutionIntent::Boot, None) => {}
+        (ExecutionIntent::Restore, Some(restore)) => {
+            if restore.closure.as_os_str().is_empty()
+                || (!restore.local_branch && restore.checkpoint_root.is_empty())
+                || restore.checkpoint_id.is_empty()
+            {
+                return Err("restore requires a complete checkpoint source".into());
+            }
+            if restore.local_branch && (!restore.forked || !restore.checkpoint_root.is_empty()) {
+                return Err(
+                    "local branch requires private memory and no durable checkpoint root".into(),
+                );
+            }
+            if has_startup {
+                return Err("restore cannot execute a fresh startup command".into());
+            }
+            if restore.memory_descriptor && (!restore.local_branch || !cfg!(target_os = "linux")) {
+                return Err("memory descriptor requires a Linux local branch".into());
+            }
+        }
+        _ => return Err("execution intent and checkpoint restore source disagree".into()),
+    }
+    Ok(())
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -669,6 +790,23 @@ mod tests {
         assert!(decode(serde_json::to_value(LaunchConfig::default()).unwrap()).is_ok());
         let restored = decode(restore_request()).unwrap();
         assert!(restored.checkpoint_restore.unwrap().forked);
+    }
+
+    #[test]
+    fn supervised_launch_requires_nonzero_bound_identities() {
+        let mut launch = LaunchConfig {
+            runtime_supervision: Some(RuntimeSupervisionConfig {
+                sandbox_lineage_id: [1; 16],
+                runtime_boot_id: [2; 16],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            LaunchConfig::decode(&serde_json::to_vec(&launch).unwrap()).is_ok(),
+            cfg!(any(unix, windows))
+        );
+        launch.runtime_supervision.as_mut().unwrap().runtime_boot_id = [0; 16];
+        assert!(LaunchConfig::decode(&serde_json::to_vec(&launch).unwrap()).is_err());
     }
 
     #[test]

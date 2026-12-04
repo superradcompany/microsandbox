@@ -49,6 +49,24 @@ func TestLifecycleConvergenceOptions(t *testing.T) {
 	}
 }
 
+func TestSandboxModeOptions(t *testing.T) {
+	direct := marshalCreateOptions(t, WithDirectMode())
+	if got := mustField(t, direct, "mode"); got != "direct" {
+		t.Fatalf("direct mode = %v, want direct", got)
+	}
+	if _, ok := direct["supervisor_start_policy"]; ok {
+		t.Fatalf("direct mode must omit supervisor_start_policy: %v", direct)
+	}
+
+	supervised := marshalCreateOptions(t, WithSupervisedMode(SupervisorRequireRunning))
+	if got := mustField(t, supervised, "mode"); got != "supervised" {
+		t.Fatalf("supervised mode = %v, want supervised", got)
+	}
+	if got := mustField(t, supervised, "supervisor_start_policy"); got != "require_running" {
+		t.Fatalf("supervisor start policy = %v, want require_running", got)
+	}
+}
+
 func marshalCreateOptions(t *testing.T, opts ...SandboxOption) map[string]any {
 	t.Helper()
 	cfg := SandboxConfig{}

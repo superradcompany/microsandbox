@@ -1,4 +1,4 @@
-import { encodedMessage, encodeRecord, WireError, type EncodedMessage, type InboundFrame } from "@microsandbox/protocol-client";
+import { decodeEnvelope, encodedMessage, encodeEnvelope, encodeRecord, InboundFrame, WireError, type EncodedMessage, type Request } from "@microsandbox/protocol-client";
 import type { Mebibytes } from "@microsandbox/types/size";
 import { ControlClientError } from "./error.js";
 import {
@@ -11,13 +11,15 @@ import {
   type ExtendedLegacyControlRequest, type LegacyControlRequest,
 } from "./legacy-request.js";
 import {
-  CONTROL_GENERATION, checkedUint, decodeBranchResult, decodeCapabilities, decodeCheckpointResult,
+  CONTROL_GENERATION, checkedUint, decodeBranchResult, decodeBranchCaptureScopedResult, decodeCapabilities, decodeCheckpointResult,
   decodeControlError, decodeCpuState, decodeDiskCheckpointState, decodeDiskCompactionResult,
-  decodeMemoryState, decodePauseState, decodeRootDiskState, decodeRuntimeCapabilities,
-  decodeSecretsResult, type BranchCreate, type BranchResult, type Capabilities,
+  decodeFencedResult, decodeMemoryState, decodePauseState, decodeRootDiskState, decodeRuntimeCapabilities,
+  decodeRuntimeState,
+  decodeSecretsResult, type BranchCaptureScoped, type BranchCaptureScopedResult, type BranchCreate, type BranchResult, type Capabilities,
   type CheckpointCreate, type CheckpointResult, type CpuState, type DiskCheckpointCreate,
   type DiskCheckpointState, type DiskCompact, type DiskCompactionResult, type MemoryState,
   type Pause, type PauseState, type RootDiskGrow, type RootDiskState, type RuntimeCapabilities,
+  type RuntimeState,
   type SecretChange, type SecretsResult,
 } from "./records.js";
 
@@ -39,6 +41,37 @@ export class GetCapabilities implements CheckedControlRequest<Capabilities> {
   decode(frame: InboundFrame): Capabilities { return checked(frame, "control.capabilities.result", decodeCapabilities); }
   jsonRequest(): LegacyControlRequest { return { op: "capabilities" }; }
   decodeJson(reply: JsonReply): Capabilities { return reply.checked(value => jsonCapabilities(value.get("capabilities"))); }
+}
+
+/** Fenced by construction; capability grants are authenticated outside this byte-stream client. */
+export class CaptureBranchScoped implements CompatibleControlRequest<BranchCaptureScopedResult> {
+  readonly minGeneration = 4;
+  readonly value: BranchCaptureScoped;
+  readonly #digest: Uint8Array;
+  constructor(value: BranchCaptureScoped, grantDigest: Uint8Array) {
+    if (grantDigest.length !== 32) throw new WireError("invalid_record");
+    this.#digest = grantDigest.slice();
+    this.value = {
+      request_id: text(value.request_id), runtime_boot_id: text(value.runtime_boot_id),
+      expected_revision: checkedUint(value.expected_revision, 64), operation_id: text(value.operation_id),
+      grant_id: text(value.grant_id), branch_id: text(value.branch_id),
+      ...(value.guest_flush === undefined ? {} : { guest_flush: guestFlush(value.guest_flush) }),
+      record_integrity: bool(value.record_integrity),
+    };
+  }
+  message(): EncodedMessage { return encodedMessage("control.branch.capture-scoped", encodeRecord(compact(this.value))); }
+  decode(frame: InboundFrame): BranchCaptureScopedResult {
+    const result = checked(frame, "control.branch.capture-scoped.result", decodeBranchCaptureScopedResult, 4);
+    if (result.request_id !== this.value.request_id || result.operation_id !== this.value.operation_id
+      || result.grant_id !== this.value.grant_id || result.branch_id !== this.value.branch_id
+      || result.runtime.runtime_boot_id !== this.value.runtime_boot_id
+      || result.grant_digest.some((byte, index) => byte !== this.#digest[index])) {
+      throw new ControlClientError("invalid_response", frame);
+    }
+    return result;
+  }
+  jsonRequest(): LegacyControlRequest { throw new ControlClientError("unsupported_mode"); }
+  decodeJson(): BranchCaptureScopedResult { throw new ControlClientError("unsupported_mode"); }
 }
 export class GetRuntimeCapabilities implements CompatibleControlRequest<RuntimeCapabilities> {
   readonly minGeneration = 2;
@@ -231,6 +264,56 @@ export class GetPauseState extends GenerationTwoRequest<PauseState> {
   decode(frame: InboundFrame): PauseState { return checked(frame, "control.pause.state", decodePauseState, 2); }
   jsonRequest(): ExtendedLegacyControlRequest { return { op: "pause_state" }; }
   decodeJson(reply: JsonReply): PauseState { return reply.checked(value => jsonPause(value.get("pause"))); }
+}
+
+export class GetRuntimeState implements CompatibleControlRequest<RuntimeState> {
+  readonly minGeneration = 3;
+  message(): EncodedMessage { return encodedMessage("control.runtime.state", encodeRecord({})); }
+  decode(frame: InboundFrame): RuntimeState {
+    return checked(frame, "control.runtime.state", decodeRuntimeState, 3);
+  }
+  jsonRequest(): LegacyControlRequest { throw new ControlClientError("unsupported_mode"); }
+  decodeJson(): RuntimeState { throw new ControlClientError("unsupported_mode"); }
+}
+
+/** Wrap one typed operation in generation-three boot, revision, and replay fencing. */
+export class Fenced<T> implements CompatibleControlRequest<readonly [T, RuntimeState]> {
+  readonly minGeneration = 3;
+  constructor(
+    readonly request: Request<T>,
+    readonly requestId: string,
+    readonly runtimeBootId: string,
+    readonly expectedRevision?: bigint,
+    readonly operationId?: string,
+  ) {}
+
+  message(): EncodedMessage {
+    const nested = this.request.message();
+    const command = encodeEnvelope({ v: 2, t: nested.type, p: nested.payload });
+    return encodedMessage("control.execute", encodeRecord({
+      request_id: this.requestId,
+      runtime_boot_id: this.runtimeBootId,
+      ...(this.expectedRevision === undefined ? {} : { expected_revision: checkedUint(this.expectedRevision, 64) }),
+      ...(this.operationId === undefined ? {} : { operation_id: this.operationId }),
+      command,
+    }));
+  }
+
+  decode(frame: InboundFrame): readonly [T, RuntimeState] {
+    const result = checked(frame, "control.execute.result", decodeFencedResult, 3);
+    if (result.request_id !== this.requestId) throw new ControlClientError("invalid_response", frame);
+    let envelope;
+    try { envelope = decodeEnvelope(result.response); }
+    catch { throw new ControlClientError("invalid_response", frame); }
+    if (envelope.v !== 2) throw new ControlClientError("invalid_response", frame);
+    const nested = new InboundFrame(frame.id, 1, envelope.v, envelope.t, envelope.p, {
+      id: frame.id, flags: 1, body: result.response,
+    });
+    return [this.request.decode(nested), result.runtime] as const;
+  }
+
+  jsonRequest(): LegacyControlRequest { throw new ControlClientError("unsupported_mode"); }
+  decodeJson(): readonly [T, RuntimeState] { throw new ControlClientError("unsupported_mode"); }
 }
 
 export class GrowRootDisk extends GenerationTwoRequest<RootDiskState> {

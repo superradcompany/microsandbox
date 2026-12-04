@@ -172,7 +172,8 @@ fn error_type_str(err: &MicrosandboxError) -> &'static str {
         MicrosandboxError::RuntimeIncomplete(_) => "RuntimeIncomplete",
         #[cfg(feature = "local")]
         MicrosandboxError::Database(_) => "Database",
-        MicrosandboxError::InvalidConfig(_)
+        MicrosandboxError::SupervisorDisabled
+        | MicrosandboxError::InvalidConfig(_)
         | MicrosandboxError::InvalidWorkdir { .. }
         | MicrosandboxError::MissingRestoreBindings { .. } => "InvalidConfig",
         MicrosandboxError::NoDefaultCommand => "NoDefaultCommand",
@@ -267,6 +268,17 @@ mod tests {
         assert_eq!(details["operation_id"], "selected");
         assert_eq!(details["status"], serde_json::json!([]));
         assert!(details.get("cause").is_none());
+    }
+
+    #[test]
+    fn supervisor_optout_preserves_configuration_error_category() {
+        let error = MicrosandboxError::SupervisorDisabled;
+        assert_eq!(error_type_str(&error), "InvalidConfig");
+        assert!(
+            to_napi_error(error)
+                .reason
+                .contains("supervisor is disabled by configuration")
+        );
     }
 
     #[test]

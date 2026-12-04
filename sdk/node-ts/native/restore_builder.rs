@@ -142,6 +142,27 @@ impl JsRestoreBuilder {
         Ok(self)
     }
 
+    /// Select daemonless direct lifecycle ownership for the restored sandbox.
+    #[napi]
+    pub fn direct(&mut self) -> Result<&Self> {
+        self.inner = Some(self.take_inner()?.mode(|mode| mode.direct()));
+        Ok(self)
+    }
+
+    /// Select supervised ownership, optionally requiring an existing supervisor.
+    #[napi]
+    pub fn supervised(&mut self, require_running: Option<bool>) -> Result<&Self> {
+        self.inner = Some(self.take_inner()?.mode(|mode| {
+            let supervised = mode.supervised();
+            if require_running.unwrap_or(false) {
+                supervised.require_running()
+            } else {
+                supervised
+            }
+        }));
+        Ok(self)
+    }
+
     /// Set destination CPUs; full execution restore requires the captured count.
     #[napi]
     pub fn cpus(&mut self, count: f64) -> Result<&Self> {

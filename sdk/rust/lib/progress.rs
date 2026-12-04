@@ -9,7 +9,7 @@ pub use microsandbox_types::startup_progress::{StartupPhase, StartupProgress};
 //--------------------------------------------------------------------------------------------------
 
 /// Progress from image preparation through VM activation.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", content = "progress", rename_all = "snake_case")]
 pub enum CreationProgress {
     /// Existing per-layer image preparation progress.
@@ -41,6 +41,20 @@ impl CreationProgressHandle {
 pub(crate) fn channel() -> (CreationProgressHandle, mpsc::Sender<CreationProgress>) {
     let (sender, receiver) = mpsc::channel(256);
     (CreationProgressHandle { receiver }, sender)
+}
+
+/// Attach a process-local startup observer for a supervisor-owned create effect.
+///
+/// The sender is deliberately not serializable. Its strong handle must remain alive until the
+/// direct local create future finishes; the configuration carries only a weak observer.
+#[doc(hidden)]
+#[cfg(feature = "local")]
+pub fn attach_supervised_observer(
+    config: &mut crate::SandboxConfig,
+) -> (CreationProgressHandle, mpsc::Sender<CreationProgress>) {
+    let (handle, sender) = channel();
+    config.creation_progress = Some(sender.downgrade());
+    (handle, sender)
 }
 
 pub(crate) fn report(

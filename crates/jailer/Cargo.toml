@@ -1,0 +1,38 @@
+[package]
+name = "microsandbox-jailer"
+description = "Internal capability admission primitives for the microsandbox jailer."
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib/lib.rs"
+
+[[bin]]
+name = "msb-jailer"
+path = "bin/jailer.rs"
+
+[[bin]]
+name = "msb-jailer-qualification"
+path = "bin/main.rs"
+required-features = ["qualification"]
+
+[features]
+qualification = []
+
+[dependencies]
+ciborium-ll.workspace = true
+libc.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+# Match the UAPI layouts used by the pinned msb_krun VMM; ioctl sizes are part of the policy.
+kvm-bindings = "=0.14.0"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

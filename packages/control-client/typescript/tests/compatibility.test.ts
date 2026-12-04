@@ -73,6 +73,31 @@ function framed(): Transport {
   });
 }
 
+it("refreshes generation-four framed-only capabilities without another connection", async () => {
+  const names: string[] = [];
+  const dialer = new Dialer(index => new Transport((data, transport) => {
+    if (index === 0) { transport.feed(bytes(cborCaps)); return; }
+    const id = new DataView(data.buffer, data.byteOffset).getUint32(4);
+    const envelope = decodeEnvelope(data.subarray(9));
+    names.push(envelope.t);
+    if (envelope.t === "control.hello") {
+      transport.feed(packet(0, "control.welcome", {
+        protocol: "msb.control", generation: 4, max_frame_size: 4096, max_in_flight: 4,
+      }));
+    } else {
+      expect(envelope.v).toBe(4);
+      expect(envelope.t).toBe("control.capabilities");
+      transport.feed(encodeFrame({ id, flags: 1, body: encodeEnvelope({
+        v: 4, t: "control.capabilities.result", p: encodeRecord({ ...caps, branch_capture_scoped: true }),
+      }) }));
+    }
+  }));
+  const connection = await ControlConnection.connectConnector(dialer);
+  expect(connection.runtimeCapabilities.branch_capture_scoped).toBe(true);
+  expect(names).toEqual(["control.hello", "control.capabilities"]);
+  await connection.close();
+});
+
 it("routes generation-two mutations to JSON before writing to a generation-one framed peer", async () => {
   const writes: string[] = [];
   const dialer = new Dialer(index => new Transport((data, transport) => {

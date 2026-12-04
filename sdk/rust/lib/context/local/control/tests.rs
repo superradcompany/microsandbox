@@ -185,6 +185,10 @@ mod unix {
     }
 
     async fn fixture(legacy: bool, stale: bool) -> Fixture {
+        fixture_with_delay(legacy, stale, Duration::ZERO).await
+    }
+
+    async fn fixture_with_delay(legacy: bool, stale: bool, delay: Duration) -> Fixture {
         let root = tempfile::Builder::new()
             .prefix("msb-reg-")
             .tempdir_in("/tmp")
@@ -287,6 +291,27 @@ mod unix {
                         )
                         .await
                         .unwrap();
+                        if welcome.generation >= 4
+                            && let Ok(cap_frame) = codec::read_raw_frame(&mut socket).await
+                        {
+                            let cap_req = Envelope::decode(&cap_frame.body).unwrap();
+                            assert_eq!(cap_req.t, "control.capabilities");
+                            let runtime_caps =
+                                microsandbox_protocol::control::RuntimeCapabilities {
+                                    cpu_resize: true,
+                                    memory_resize: true,
+                                    ..Default::default()
+                                };
+                            codec::write_raw_frame(
+                                socket.get_mut(),
+                                &Envelope::new(2, "control.capabilities.result", &runtime_caps)
+                                    .unwrap()
+                                    .frame(cap_frame.id, 1)
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        }
                         loop {
                             let frame = tokio::select! {
                                 _ = disconnect.cancelled() => break,
@@ -385,6 +410,24 @@ mod unix {
                                 .unwrap();
                                 continue;
                             }
+                            let state = microsandbox_protocol::control::RuntimeState {
+                                runtime_boot_id: "timeout-fixture".into(),
+                                revision: 0,
+                                lifecycle:
+                                    microsandbox_protocol::control::RuntimeLifecycleState::Running,
+                            };
+                            if request.t == "control.runtime.state" {
+                                codec::write_raw_frame(
+                                    socket.get_mut(),
+                                    &Envelope::new(3, "control.runtime.state", &state)
+                                        .unwrap()
+                                        .frame(frame.id, 1)
+                                        .unwrap(),
+                                )
+                                .await
+                                .unwrap();
+                                continue;
+                            }
                             if request.t == "control.pause.state" {
                                 let reply = Envelope::new(
                                     2,
@@ -404,19 +447,45 @@ mod unix {
                                 .unwrap();
                                 continue;
                             }
-                            assert_eq!(request.t, "control.capabilities");
+
                             let caps = microsandbox_protocol::control::Capabilities {
                                 root_disk_grow: false,
                                 cpu_resize: true,
                                 memory_resize: true,
                                 secrets_update: false,
                             };
+                            let response = if request.t == "control.execute" {
+                                let fence: microsandbox_protocol::control::FencedRequest =
+                                    request.payload().unwrap();
+                                assert_eq!(fence.runtime_boot_id, state.runtime_boot_id);
+                                assert_eq!(fence.expected_revision, Some(state.revision));
+                                let command = Envelope::decode(&fence.command).unwrap();
+                                assert_eq!(command.t, "control.capabilities");
+                                Envelope::new(
+                                    3,
+                                    "control.execute.result",
+                                    &microsandbox_protocol::control::FencedResult {
+                                        request_id: fence.request_id,
+                                        runtime: state,
+                                        response: Envelope::new(
+                                            2,
+                                            "control.capabilities.result",
+                                            &caps,
+                                        )
+                                        .unwrap()
+                                        .encode()
+                                        .unwrap(),
+                                    },
+                                )
+                                .unwrap()
+                            } else {
+                                assert_eq!(request.t, "control.capabilities");
+                                Envelope::new(1, "control.capabilities.result", &caps).unwrap()
+                            };
+                            tokio::time::sleep(delay).await;
                             let _ = codec::write_raw_frame(
                                 socket.get_mut(),
-                                &Envelope::new(1, "control.capabilities.result", &caps)
-                                    .unwrap()
-                                    .frame(frame.id, 1)
-                                    .unwrap(),
+                                &response.frame(frame.id, 1).unwrap(),
                             )
                             .await;
                         }
@@ -574,6 +643,45 @@ mod unix {
             .label_mode
             .store(LABEL_MODE_DELTA_ONLY, Ordering::SeqCst);
         fixture
+    }
+
+    #[tokio::test]
+    async fn capture_retains_extended_timeout_with_and_without_supervisor_fencing() {
+        for supervised in [false, true] {
+            let fixture = fixture_with_delay(false, false, Duration::from_secs(45)).await;
+            let session = fixture
+                .backend
+                .control_session("control-fixture")
+                .await
+                .unwrap()
+                .unwrap();
+            // Pause only after filesystem/database setup; advance the in-memory request wait.
+            tokio::time::pause();
+            let operation = tokio::spawn(async move {
+                if supervised {
+                    crate::supervisor::with_effect_scope(
+                        [1; 16],
+                        vec![2; 16],
+                        session.capture(&GetCapabilities),
+                    )
+                    .await
+                } else {
+                    session.capture(&GetCapabilities).await
+                }
+            });
+            let expected_frames = if supervised { 2 } else { 1 };
+            while fixture.frames.load(Ordering::SeqCst) < expected_frames {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(31)).await;
+            assert!(
+                !operation.is_finished(),
+                "capture used the ordinary 30-second timeout"
+            );
+            tokio::time::advance(Duration::from_secs(15)).await;
+            assert!(operation.await.unwrap().unwrap().cpu_resize);
+            tokio::time::resume();
+        }
     }
 
     #[tokio::test]

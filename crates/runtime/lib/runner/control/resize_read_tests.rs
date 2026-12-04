@@ -78,6 +78,7 @@ async fn executor(root: &Path, socket: &Path) -> Arc<RuntimeControlExecutor> {
         run_started_at: "fixture".into(),
         runtime_boot_id: new_runtime_boot_id(),
     };
+    let boot = owner.runtime_boot_id.clone();
     let retention = crate::retention::RetentionJournal::begin_start(root, owner).unwrap();
     Arc::new(
         RuntimeControlExecutor::new(
@@ -85,10 +86,13 @@ async fn executor(root: &Path, socket: &Path) -> Arc<RuntimeControlExecutor> {
             #[cfg(feature = "net")]
             None,
             &root.join("run"),
+            None,
+            None,
             &config,
+            false,
             &GuestBootstrap::default(),
             tokio::runtime::Handle::current(),
-            socket,
+            crate::runner::agent_connection::AgentConnector::path(socket),
             Arc::new(crate::runner::relay::RelayIdleState::default()),
             WorkloadControl::new(),
             Arc::new(AtomicBool::new(false)),
@@ -97,8 +101,10 @@ async fn executor(root: &Path, socket: &Path) -> Arc<RuntimeControlExecutor> {
             ConfirmedMemoryLimit::boot(256 << 20, vm.metrics_handle()),
             None,
             Default::default(),
-            retention,
-            db,
+            Some((retention, db)),
+            boot,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .unwrap(),
     )
@@ -231,4 +237,127 @@ async fn retained_reads_report_paused_without_fabricating_completion() {
         ResizeObservation::Paused
     );
     assert_eq!(response.operations[0].status.actual, "1");
+}
+
+#[tokio::test]
+async fn fenced_labels_and_resize_requests_honor_boot_revision_and_dedup() {
+    use microsandbox_protocol::control::{ControlOperation, FencedRequest};
+    use microsandbox_protocol::labels::{LABELS_REQUEST, LabelsRequest, LabelsResponse};
+    use microsandbox_protocol::resize::RESIZE_REQUEST;
+    use microsandbox_protocol::wire::Envelope;
+
+    use crate::runner::control::handler::{ControlContext, Handler, Reply};
+
+    let root = tempfile::tempdir().unwrap();
+    let executor = executor(root.path(), &root.path().join("missing.sock")).await;
+    let state = executor.state();
+    let context = ControlContext {
+        supervisor_owns_labels: false,
+        executor: Arc::clone(&executor),
+    };
+
+    let labels_cmd = Envelope::new(2, LABELS_REQUEST, &LabelsRequest::Hello)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let fenced_labels = FencedRequest {
+        request_id: "req-labels-1".into(),
+        runtime_boot_id: state.runtime_boot_id.clone(),
+        expected_revision: Some(state.revision),
+        operation_id: Some("op-1".into()),
+        command: labels_cmd.clone(),
+    };
+    let response = context.handle(ControlOperation::Fenced(fenced_labels.clone()), 3);
+    let Reply::Fenced(fenced_result) = response.framed else {
+        panic!("expected fenced labels reply");
+    };
+    let inner = Envelope::decode(&fenced_result.response).unwrap();
+    let decoded: LabelsResponse = inner.payload().unwrap();
+    assert!(matches!(
+        decoded,
+        LabelsResponse::Supported {
+            runtime_boot_id,
+            config_delta: true,
+            caller_overrides_delta: true,
+            exec_defaults: true,
+        } if runtime_boot_id == state.runtime_boot_id
+    ));
+
+    // Exact replay with the same request_id and bytes returns the cached fenced result.
+    let replay = context.handle(ControlOperation::Fenced(fenced_labels), 3);
+    let Reply::Fenced(replayed_result) = replay.framed else {
+        panic!("expected replayed fenced reply");
+    };
+    assert_eq!(replayed_result, fenced_result);
+
+    // Reusing the same request_id with different command bytes must be rejected.
+    let resize_cmd = Envelope::new(2, RESIZE_REQUEST, &ResizeRequest::Hello)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let conflict = context.handle(
+        ControlOperation::Fenced(FencedRequest {
+            request_id: "req-labels-1".into(),
+            runtime_boot_id: state.runtime_boot_id.clone(),
+            expected_revision: Some(state.revision),
+            operation_id: Some("op-1".into()),
+            command: resize_cmd.clone(),
+        }),
+        3,
+    );
+    assert!(matches!(
+        conflict.framed,
+        Reply::Error(err) if err.code == "request_id_conflict"
+    ));
+
+    // Fresh request_id executes fenced resize Hello cleanly.
+    let resize_reply = context.handle(
+        ControlOperation::Fenced(FencedRequest {
+            request_id: "req-resize-1".into(),
+            runtime_boot_id: state.runtime_boot_id.clone(),
+            expected_revision: Some(state.revision),
+            operation_id: Some("op-2".into()),
+            command: resize_cmd.clone(),
+        }),
+        3,
+    );
+    let Reply::Fenced(resize_result) = resize_reply.framed else {
+        panic!("expected fenced resize reply");
+    };
+    let inner_resize: microsandbox_protocol::resize::ResizeResponse =
+        Envelope::decode(&resize_result.response)
+            .unwrap()
+            .payload()
+            .unwrap();
+    assert!(inner_resize.operations.is_empty());
+
+    // Wrong boot id or wrong revision must be rejected before execution.
+    let wrong_boot = context.handle(
+        ControlOperation::Fenced(FencedRequest {
+            request_id: "req-wrong-boot".into(),
+            runtime_boot_id: "boot-other".into(),
+            expected_revision: Some(state.revision),
+            operation_id: None,
+            command: labels_cmd,
+        }),
+        3,
+    );
+    assert!(matches!(
+        wrong_boot.framed,
+        Reply::Error(err) if err.code == "stale_runtime_boot"
+    ));
+    let wrong_rev = context.handle(
+        ControlOperation::Fenced(FencedRequest {
+            request_id: "req-wrong-rev".into(),
+            runtime_boot_id: state.runtime_boot_id,
+            expected_revision: Some(state.revision + 99),
+            operation_id: None,
+            command: resize_cmd,
+        }),
+        3,
+    );
+    assert!(matches!(
+        wrong_rev.framed,
+        Reply::Error(err) if err.code == "revision_conflict"
+    ));
 }

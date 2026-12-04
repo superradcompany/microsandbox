@@ -42,6 +42,29 @@ struct RuntimeOwner {
 //--------------------------------------------------------------------------------------------------
 
 impl LocalContext {
+    /// Read the persisted lifecycle needed to reconcile an issued supervisor effect.
+    #[doc(hidden)]
+    pub async fn supervised_sandbox_status(
+        &self,
+        name: &str,
+    ) -> MicrosandboxResult<Option<String>> {
+        Ok(sandbox::Entity::find()
+            .filter(sandbox::Column::Name.eq(name))
+            .one(self.db().await?.read().inner())
+            .await?
+            .map(|sandbox| {
+                match sandbox.status {
+                    sandbox::SandboxStatus::Created => "created",
+                    sandbox::SandboxStatus::Starting => "starting",
+                    sandbox::SandboxStatus::Running => "running",
+                    sandbox::SandboxStatus::Draining => "draining",
+                    sandbox::SandboxStatus::Paused => "paused",
+                    sandbox::SandboxStatus::Stopped => "stopped",
+                    sandbox::SandboxStatus::Crashed => "crashed",
+                }
+                .into()
+            }))
+    }
     pub(crate) fn invalidate_control_session(&self, sandbox_id: i32) {
         self.inner.control_sessions.invalidate_sandbox(sandbox_id);
     }
@@ -122,6 +145,40 @@ impl LocalContext {
             .await
             .map(Some)
             .map_err(MicrosandboxError::ControlClient)
+    }
+
+    /// Observe an active runtime through the same database, process, peer, and boot fences used by
+    /// mutable control operations. Older runtimes without framed generation three are not eligible
+    /// for supervised ownership and therefore return their normal control negotiation error.
+    #[doc(hidden)]
+    pub async fn runtime_observation(
+        &self,
+        name: &str,
+    ) -> MicrosandboxResult<Option<super::super::LocalRuntimeObservation>> {
+        let Some(session) = self.control_session(name).await? else {
+            return Ok(None);
+        };
+        let state = session
+            .runtime_state()
+            .await
+            .map_err(MicrosandboxError::ControlClient)?;
+        let lifecycle = match state.lifecycle {
+            microsandbox_control_client::RuntimeLifecycleState::Running => "running",
+            microsandbox_control_client::RuntimeLifecycleState::Quiescing => "quiescing",
+            microsandbox_control_client::RuntimeLifecycleState::Quiesced => "paused",
+            microsandbox_control_client::RuntimeLifecycleState::Retiring => "retiring",
+        };
+        Ok(Some(super::super::LocalRuntimeObservation {
+            run_id: session.entry.key.run_id,
+            pid: session.entry.key.pid,
+            runtime_boot_id: state.runtime_boot_id,
+            runtime_revision: state.revision,
+            lifecycle,
+            agent_endpoint: microsandbox_runtime::ipc::canonical_agent_endpoint(
+                &self.config().run_dir(),
+                name,
+            ),
+        }))
     }
 }
 

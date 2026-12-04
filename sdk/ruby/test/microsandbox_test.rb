@@ -49,6 +49,9 @@ class MicrosandboxTest < Test::Unit::TestCase
       .proxy(proxy)
       .vsock("/run/host-api.sock", 5000)
       .vsock_dgram("/run/events.sock", 5001)
+      .direct
+      .supervised
+      .supervised(true)
 
     assert_instance_of Microsandbox::SandboxBuilder, builder
   end

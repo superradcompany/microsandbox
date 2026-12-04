@@ -20,10 +20,7 @@ pub use microsandbox_utils::wake_pipe::WakePipe;
 use parking_lot::RwLock;
 
 use crate::addr::normalize_ip_addr;
-use crate::engine::http_deny::{
-    DEFAULT_HTTP_DENY_MESSAGE, http_forbidden_response, json_http_forbidden_response,
-    render_http_deny_message,
-};
+use crate::http_deny::network_response;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -237,18 +234,7 @@ impl SharedState {
 
     /// Build a network denial using the selected wire contract.
     pub fn network_denial_response(&self, host: &str) -> Vec<u8> {
-        if self.http.get().is_some_and(|http| {
-            http.deny_response_format == microsandbox_types::HttpDenyResponseFormat::Json
-        }) {
-            json_http_forbidden_response(self.network_deny_message(), host)
-        } else {
-            let template = self
-                .http
-                .get()
-                .and_then(|http| http.deny_message.as_deref())
-                .unwrap_or(DEFAULT_HTTP_DENY_MESSAGE);
-            http_forbidden_response(&render_http_deny_message(template, host))
-        }
+        network_response(self.http.get(), host)
     }
 
     /// Return the configured network-denial message without interpolation.

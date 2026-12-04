@@ -31,6 +31,10 @@ type RestoreConfig struct {
 	Env        map[string]string
 	// PullPolicy controls retrieval of the digest-pinned base; empty uses the existing default.
 	PullPolicy PullPolicy
+	// Mode selects local lifecycle ownership. Omission uses the configured default.
+	Mode SandboxMode
+	// SupervisorStartPolicy is meaningful only when Mode is supervised.
+	SupervisorStartPolicy SupervisorStartPolicy
 	// CPU and memory overrides must match captured geometry for full execution restore.
 	CPUs      *uint8
 	MemoryMiB *uint32
@@ -166,6 +170,22 @@ func WithRestoreProxy(proxy *OutboundProxy) RestoreOption {
 	return func(o *RestoreConfig) { o.Proxy = proxy }
 }
 
+// WithRestoreDirectMode opts into daemonless direct lifecycle ownership.
+func WithRestoreDirectMode() RestoreOption {
+	return func(config *RestoreConfig) {
+		config.Mode = SandboxModeDirect
+		config.SupervisorStartPolicy = ""
+	}
+}
+
+// WithRestoreSupervisedMode selects supervisor ownership and its startup policy.
+func WithRestoreSupervisedMode(policy SupervisorStartPolicy) RestoreOption {
+	return func(config *RestoreConfig) {
+		config.Mode = SandboxModeSupervised
+		config.SupervisorStartPolicy = policy
+	}
+}
+
 // WithRestoreCPUs selects CPUs; full execution restore requires the captured count.
 func WithRestoreCPUs(cpus uint8) RestoreOption {
 	return func(o *RestoreConfig) { o.CPUs = &cpus }
@@ -270,6 +290,20 @@ func validateRestoreConfig(config RestoreConfig) error {
 	if config.GuestClock != "" && config.GuestClock != GuestClockSync && config.GuestClock != GuestClockOff {
 		return fmt.Errorf("microsandbox: guest clock must be sync or off")
 	}
+	switch config.Mode {
+	case "", SandboxModeSupervised:
+		if config.SupervisorStartPolicy != "" &&
+			config.SupervisorStartPolicy != SupervisorAutostart &&
+			config.SupervisorStartPolicy != SupervisorRequireRunning {
+			return fmt.Errorf("microsandbox: restore supervisor start policy must be autostart or require_running")
+		}
+	case SandboxModeDirect:
+		if config.SupervisorStartPolicy != "" {
+			return fmt.Errorf("microsandbox: restore supervisor start policy is only valid in supervised mode")
+		}
+	default:
+		return fmt.Errorf("microsandbox: restore mode must be supervised or direct")
+	}
 	if config.MaxConnections != nil && config.MaxTCPConnections != nil {
 		return fmt.Errorf("microsandbox: restore MaxConnections and MaxTCPConnections cannot both be specified")
 	}
@@ -328,6 +362,7 @@ func buildFFIRestoreOptions[T SnapshotSeed](snapshot T, config RestoreConfig) ff
 	}
 	return ffi.RestoreOptions{
 		Snapshot: reference, SnapshotReferenceKind: referenceKind, PullPolicy: string(config.PullPolicy),
+		Mode: string(config.Mode), SupervisorStartPolicy: string(config.SupervisorStartPolicy),
 		CPUs: config.CPUs, MemoryMiB: config.MemoryMiB, NetworkPolicy: policy,
 		Init: resources.Init, Hostname: config.Hostname, Proxy: buildFFIOutboundProxy(config.Proxy),
 		MaxCPUs: config.MaxCPUs, MaxMemoryMiB: config.MaxMemoryMiB,

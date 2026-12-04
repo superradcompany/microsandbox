@@ -10,7 +10,6 @@
 //! client without rewriting frame headers.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-#[cfg(unix)]
 use std::io;
 use std::io::IoSlice;
 #[cfg(unix)]
@@ -521,6 +520,13 @@ pub struct AgentRelay {
     range_lease_active: bool,
     /// Local IPC listener for client connections.
     listener: Option<AgentListener>,
+    #[cfg(unix)]
+    local_connections: Option<super::agent_connection::LocalConnections>,
+    /// Direct mode may bind a path; capability mode may only consume the supplied listener.
+    endpoint_source: AgentEndpointSource,
+    /// Host-hop policy, taken from this launch rather than from guest or snapshot metadata.
+    #[cfg(unix)]
+    framed_only: bool,
     /// Local IPC endpoint address.
     endpoint: PathBuf,
     /// Cached `core.ready` frame bytes (length-prefixed wire format).
@@ -545,10 +551,18 @@ pub struct AgentRelay {
 struct AgentListener {
     #[cfg(unix)]
     inner: UnixListener,
+    #[cfg(unix)]
+    owns_endpoint: bool,
     #[cfg(windows)]
     pipe_name: PathBuf,
     #[cfg(windows)]
     first_pipe_instance: bool,
+}
+
+enum AgentEndpointSource {
+    RuntimePath,
+    #[cfg(unix)]
+    Prebound(Option<AgentListener>),
 }
 
 #[cfg(unix)]
@@ -1215,7 +1229,10 @@ impl AgentListener {
             }
 
             let inner = UnixListener::bind(endpoint)?;
-            Ok(Self { inner })
+            Ok(Self {
+                inner,
+                owns_endpoint: true,
+            })
         }
 
         #[cfg(windows)]
@@ -1225,6 +1242,16 @@ impl AgentListener {
                 first_pipe_instance: true,
             })
         }
+    }
+
+    #[cfg(unix)]
+    fn adopt(listener: std::os::unix::net::UnixListener) -> RuntimeResult<Self> {
+        crate::runtime_capability::validate_unix_stream_listener(listener.as_fd())?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            inner: UnixListener::from_std(listener)?,
+            owns_endpoint: false,
+        })
     }
 
     async fn accept(&mut self) -> std::io::Result<AgentConnection> {
@@ -1255,6 +1282,11 @@ impl AgentListener {
     fn cleanup(&self, endpoint: &Path) {
         #[cfg(unix)]
         {
+            if !self.owns_endpoint {
+                // A host-owned capability grants accept, never deletion of its path or control
+                // sibling. Even if the advertised path was replaced, leave its owner alone.
+                return;
+            }
             // The control endpoint is derived from the relay endpoint and is
             // owned by the same runtime lifetime.
             let _ = crate::ipc::remove_socket_pair(endpoint);
@@ -1299,6 +1331,11 @@ impl AgentRelay {
             dual_port_active: false,
             range_lease_active: false,
             listener: Some(listener),
+            #[cfg(unix)]
+            local_connections: None,
+            endpoint_source: AgentEndpointSource::RuntimePath,
+            #[cfg(unix)]
+            framed_only: false,
             endpoint: agent_sock_path.to_path_buf(),
             ready_frame: None,
             kernel_clock_synchronized: false,
@@ -1333,6 +1370,11 @@ impl AgentRelay {
             dual_port_active: false,
             range_lease_active: false,
             listener: None,
+            #[cfg(unix)]
+            local_connections: None,
+            endpoint_source: AgentEndpointSource::RuntimePath,
+            #[cfg(unix)]
+            framed_only: false,
             endpoint: agent_sock_path.to_path_buf(),
             ready_frame: None,
             kernel_clock_synchronized: false,
@@ -1346,12 +1388,55 @@ impl AgentRelay {
         }
     }
 
+    /// Admit bounded runtime-local clients through the same framing, range,
+    /// backpressure and disconnect machinery as ordinary SDK clients.
+    #[cfg(unix)]
+    pub(crate) fn with_local_connections(
+        mut self,
+        connections: super::agent_connection::LocalConnections,
+    ) -> Self {
+        self.local_connections = Some(connections);
+        self
+    }
+
+    #[cfg(any(target_os = "linux", all(unix, test)))]
+    pub(super) fn with_framed_only_transport(mut self) -> Self {
+        self.framed_only = true;
+        self
+    }
+
+    /// Construct an inactive relay from a host-owned listener, without accessing endpoint paths.
+    ///
+    /// `advertised_endpoint` is client-facing metadata only. The host owns publication and removal
+    /// and must keep the endpoint unpublished until restore activation permits client access.
+    /// Merely delaying accept does not hide an already-published Unix socket from connect().
+    /// Call `bind_public_endpoint` after activation to enable accepting on the exact supplied FD.
+    #[cfg(unix)]
+    pub fn new_prebound_deferred(
+        advertised_endpoint: &Path,
+        listener: std::os::unix::net::UnixListener,
+        shared: Arc<ConsoleSharedState>,
+        bulk_shared: Option<Arc<ConsoleSharedState>>,
+    ) -> RuntimeResult<Self> {
+        let listener = AgentListener::adopt(listener)?;
+        let mut relay = Self::new_deferred(advertised_endpoint, shared, bulk_shared);
+        relay.endpoint_source = AgentEndpointSource::Prebound(Some(listener));
+        Ok(relay)
+    }
+
     /// Publish a relay that was constructed behind an activation barrier.
-    pub(crate) fn bind_public_endpoint(&mut self) -> RuntimeResult<()> {
+    /// For a prebound capability this only enables accepting; it does not publish a host path.
+    pub fn bind_public_endpoint(&mut self) -> RuntimeResult<()> {
         if self.listener.is_some() {
             return Ok(());
         }
-        self.listener = Some(AgentListener::bind(&self.endpoint)?);
+        self.listener = Some(match &mut self.endpoint_source {
+            AgentEndpointSource::RuntimePath => AgentListener::bind(&self.endpoint)?,
+            #[cfg(unix)]
+            AgentEndpointSource::Prebound(pending) => pending.take().ok_or_else(|| {
+                RuntimeError::Custom("prebound agent capability was already consumed".into())
+            })?,
+        });
         tracing::info!(
             "agent relay listening on {} after restore activation",
             self.endpoint.display()
@@ -1519,11 +1604,11 @@ impl AgentRelay {
                         // This capability describes only the already authenticated local SDK
                         // hop. Agentd remains unaware of shared mappings and the guest generation
                         // stays unchanged.
-                        ready.public.local_transport = Some(LocalTransportReady::shared_arena_v1());
+                        ready.public.local_transport =
+                            (!self.framed_only).then(LocalTransportReady::shared_arena_v1);
                         ready
                     };
-                    // Capture the complete client-facing capability set, including the existing
-                    // host-local shared-arena offer, for post-restore handshakes.
+                    // Capture what clients on this host can actually negotiate.
                     self.shared.workload_control.install_ready(
                         msg.v,
                         ready.clone(),
@@ -1989,14 +2074,23 @@ impl AgentRelay {
             .as_ref()
             .map(|ready| ready.connection_id);
         self.select_ready_transport(&restored.ready.public)?;
+        let captured = restored.ready.clone();
+        #[cfg(unix)]
+        let captured = {
+            let mut current = captured;
+            // A direct snapshot's offer is not permission on a jailed destination.
+            if self.framed_only {
+                current.public.local_transport = None;
+            }
+            current
+        };
         self.shared.workload_control.install_ready(
             restored.protocol_generation,
-            restored.ready.clone(),
+            captured.clone(),
             self.dual_port_active,
         );
-        let mut ready =
-            Message::with_payload(MessageType::Ready, 0, &restored.ready.client_ready())
-                .map_err(|error| RuntimeError::Custom(format!("encode restored ready: {error}")))?;
+        let mut ready = Message::with_payload(MessageType::Ready, 0, &captured.client_ready())
+            .map_err(|error| RuntimeError::Custom(format!("encode restored ready: {error}")))?;
         ready.v = restored.protocol_generation;
         let mut frame = Vec::new();
         codec::encode_to_buf(&ready, &mut frame).map_err(|error| {
@@ -2151,7 +2245,11 @@ impl AgentRelay {
             can_observe_failure_terminals,
         } = loop {
             tokio::select! {
-                accept_result = listener.accept() => {
+                accept_result = accept_agent_connection(
+                    &mut listener,
+                    #[cfg(unix)]
+                    &mut self.local_connections,
+                ) => {
                     match accept_result {
                         Ok(stream) => {
                             // Refuse new clients during physical input saturation without
@@ -2404,7 +2502,7 @@ impl AgentRelay {
                                 disconnect_rx,
                                 Arc::clone(&self.shared.resident_paused),
                                 #[cfg(unix)]
-                                local_write_tx,
+                                (!self.framed_only).then_some(local_write_tx),
                             ));
                         }
                         Err(e) => {
@@ -2535,6 +2633,29 @@ impl Drop for WorkloadWriterGuard {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+async fn accept_agent_connection(
+    listener: &mut AgentListener,
+    #[cfg(unix)] local: &mut Option<super::agent_connection::LocalConnections>,
+) -> io::Result<AgentConnection> {
+    #[cfg(unix)]
+    loop {
+        let Some(receiver) = local.as_mut() else {
+            return listener.accept().await;
+        };
+        tokio::select! {
+            result = listener.accept() => return result,
+            stream = receiver.recv() => match stream {
+                Some(stream) => return tokio::net::UnixStream::from_std(stream),
+                // All local owners are gone. Disable the branch rather than
+                // repeatedly polling an immediately-ready closed channel.
+                None => *local = None,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    listener.accept().await
+}
 
 pub(crate) fn push_guest_frame_blocking(
     shared: &ConsoleSharedState,
@@ -4700,7 +4821,7 @@ async fn client_reader_task(
     write_budget: Arc<Semaphore>,
     mut disconnect_rx: watch::Receiver<bool>,
     resident_paused: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(unix)] local_write_tx: mpsc::UnboundedSender<LocalClientWrite>,
+    #[cfg(unix)] local_write_tx: Option<mpsc::UnboundedSender<LocalClientWrite>>,
 ) {
     #[cfg(unix)]
     let (local_release_tx, mut local_release_rx) = mpsc::unbounded_channel();
@@ -4736,7 +4857,8 @@ async fn client_reader_task(
                     }
                     release = local_release_rx.recv() => {
                         let Some(release) = release else { continue; };
-                        if local_write_tx.send(LocalClientWrite::Release(release)).is_err() {
+                        let Some(tx) = &local_write_tx else { break 'read_frames; };
+                        if tx.send(LocalClientWrite::Release(release)).is_err() {
                             break 'read_frames;
                         }
                         continue;
@@ -4791,6 +4913,11 @@ async fn client_reader_task(
             };
             match local {
                 LocalShmFrame::UpgradeRequest => {
+                    // Disconnect before creating an arena or queuing a descriptor-bearing reply.
+                    let Some(local_write_tx) = &local_write_tx else {
+                        tracing::warn!(slot, "agent relay: shared memory disabled for this launch");
+                        break;
+                    };
                     if ordinary_frame_seen || local_server.is_some() {
                         tracing::warn!(
                             "agent relay: repeated or late local transport upgrade slot={slot}"
@@ -5961,6 +6088,86 @@ mod tests {
         assert!(task.await.unwrap().delivered);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_agent_signal_preserves_pause_and_connection_authority_without_host_dial() {
+        use microsandbox_agent_client::ExecController;
+        use microsandbox_protocol::exec_control::{ExecControlAdvertisement, ExecControlReady};
+
+        use crate::runner::agent_connection::AgentConnector;
+
+        let shared = workload_test_shared(4096, false);
+        let workload = Arc::clone(&shared.workload_control);
+        let _lifecycle = workload.start();
+        let (writer, mut incoming) = ControlWriter::new();
+        workload.register_ordinary_writer(writer.clone());
+        let owner = writer.exec_controls.connect(100, 200);
+        owner.register(101);
+        owner.started(101);
+        let capability = ExecControlReady {
+            version: 1,
+            // Deliberately nonexistent: local routing must not dial the advertised host path.
+            endpoint: "/unavailable-msb-control-test/control.sock".into(),
+            connection: owner.token(),
+        };
+        let ready = Ready::default();
+        let body = Envelope::new(
+            9,
+            "core.ready",
+            &ExecControlAdvertisement {
+                ready: &ready,
+                exec_control: &capability,
+            },
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let controller = ExecController::from_ready_body(&body).unwrap().unwrap();
+        let (connector, _connections) = AgentConnector::local(Arc::clone(&workload));
+        let gate = workload.gate();
+        let signal = tokio::spawn({
+            let connector = connector.clone();
+            let controller = controller.clone();
+            let capability = capability.clone();
+            async move { connector.signal(&controller, &capability, 101, 15).await }
+        });
+        let write = tokio::time::timeout(Duration::from_secs(1), incoming.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut pending = VecDeque::from([write]);
+        assert!(
+            next_control_write(&mut pending, &workload)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!signal.is_finished());
+        gate.release();
+        let mut write = next_control_write(&mut pending, &workload)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(write.order, ControlOrder::ExecSignal(101)));
+        write.completion.take().unwrap().send(()).unwrap();
+        signal.await.unwrap().unwrap();
+
+        // Neither another connection's correlation range nor a revoked token can be reused.
+        let error = connector
+            .signal(&controller, &capability, 201, 15)
+            .await
+            .unwrap_err();
+        assert!(error.contains("does not belong"), "{error}");
+        drop(owner);
+        let error = connector
+            .signal(&controller, &capability, 101, 15)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("owning agent connection has ended"),
+            "{error}"
+        );
+        assert!(incoming.try_recv().is_err());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn exec_control_timeout_reports_whether_the_signal_was_queued() {
         use microsandbox_protocol::exec_control::ExecControlRequest;
@@ -6602,7 +6809,7 @@ mod tests {
             write_budget,
             disconnect_rx,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            local_write_tx,
+            Some(local_write_tx),
         ));
 
         codec::write_raw_frame(&mut client_socket, &local_upgrade_request_frame())
@@ -7078,7 +7285,7 @@ mod tests {
                 disconnect_rx,
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 #[cfg(unix)]
-                local_tx,
+                Some(local_tx),
             ));
             let terminal = encoded_message_id(
                 MessageType::TcpFailed,
@@ -7248,7 +7455,7 @@ mod tests {
             disconnect_rx,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(unix)]
-            local_write_tx,
+            Some(local_write_tx),
         ));
         let writer = tokio::spawn(ring_writer_task(
             Arc::clone(&shared),
@@ -7390,7 +7597,7 @@ mod tests {
             disconnect_rx,
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
             #[cfg(unix)]
-            local_write_tx,
+            Some(local_write_tx),
         ));
 
         let initial_budget = write_budget.available_permits();
@@ -7532,7 +7739,7 @@ mod tests {
             disconnect_rx,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(unix)]
-            local_write_tx,
+            Some(local_write_tx),
         ));
 
         // Combined mode has no merger actor. Its ordered disconnect reaches agentd directly and
@@ -7642,7 +7849,7 @@ mod tests {
                 disconnect_rx,
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 #[cfg(unix)]
-                local_write_tx,
+                Some(local_write_tx),
             ));
 
             match stop {
@@ -9456,6 +9663,42 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn framed_only_strips_shared_arenas_from_fresh_and_restored_ready() {
+        for restoring in [false, true] {
+            let shared = Arc::new(ConsoleSharedState::with_capacity(64 * 1024));
+            let endpoint = test_agent_endpoint("framed-only");
+            let mut relay = AgentRelay::new_deferred(&endpoint, Arc::clone(&shared), None)
+                .with_framed_only_transport();
+            let mut state = restored_agent("direct-source");
+            state.ready.public.local_transport = Some(LocalTransportReady::shared_arena_v1());
+            if restoring {
+                relay.install_restored_ready(&state).unwrap();
+            } else {
+                shared
+                    .tx_ring
+                    .push(encoded_message(MessageType::Ready, &state.ready))
+                    .unwrap();
+                shared.tx_wake.wake();
+                relay.wait_ready().unwrap();
+            }
+            let wire = decode_frame(relay.ready_frame.as_ref().unwrap()).unwrap();
+            assert!(wire.payload::<Ready>().unwrap().local_transport.is_none());
+            let _private = shared.workload_control.start();
+            assert!(
+                shared
+                    .workload_control
+                    .ready()
+                    .unwrap()
+                    .1
+                    .public
+                    .local_transport
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn restored_ready_preserves_captured_agent_identity() {
         let shared = Arc::new(ConsoleSharedState::with_capacity(8));
         let sock_path = test_agent_endpoint("restore-ready");
@@ -9486,6 +9729,122 @@ mod tests {
         assert!(sock_path.exists());
 
         relay.listener.as_ref().unwrap().cleanup(&sock_path);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn prebound_relay_retains_exact_listener_and_never_removes_host_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let address = directory.path().join("agent.sock");
+        let original = std::os::unix::net::UnixListener::bind(&address).unwrap();
+        // Connect to the admitted object, then replace its address with another owner's object.
+        let mut client = tokio::net::UnixStream::connect(&address).await.unwrap();
+        std::fs::remove_file(&address).unwrap();
+        let replacement = std::os::unix::net::UnixListener::bind(&address).unwrap();
+        let control_path = crate::control::control_socket_path_for(&address);
+        let control = std::os::unix::net::UnixListener::bind(&control_path).unwrap();
+        let mut relay = AgentRelay::new_prebound_deferred(
+            &address,
+            original,
+            Arc::new(ConsoleSharedState::with_capacity(8)),
+            None,
+        )
+        .unwrap();
+        assert!(
+            relay.listener.is_none(),
+            "must not accept before activation"
+        );
+        relay.bind_public_endpoint().unwrap();
+        relay.bind_public_endpoint().unwrap(); // Idempotent activation must not rebind anything.
+        let mut accepted = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            relay.listener.as_mut().unwrap().accept(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        client.write_all(b"pinned").await.unwrap();
+        let mut bytes = [0; 6];
+        accepted.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"pinned");
+        relay.listener.as_ref().unwrap().cleanup(&address);
+        drop(relay);
+        assert!(address.exists());
+        assert!(control_path.exists());
+        replacement.set_nonblocking(true).unwrap();
+        assert_eq!(
+            replacement.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop((control, replacement));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn prebound_relay_does_not_resolve_advertised_path_or_rebind_after_consumption() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("private.sock");
+        let advertised = directory.path().join("absent-parent").join("agent.sock");
+        let socket = std::os::unix::net::UnixListener::bind(&source).unwrap();
+        let mut relay = AgentRelay::new_prebound_deferred(
+            &advertised,
+            socket,
+            Arc::new(ConsoleSharedState::with_capacity(8)),
+            None,
+        )
+        .unwrap();
+        relay.bind_public_endpoint().unwrap();
+        drop(relay.listener.take());
+        assert!(
+            relay.bind_public_endpoint().is_err(),
+            "must not fall back to a pathname"
+        );
+        drop(relay);
+        assert!(!advertised.parent().unwrap().exists());
+        assert!(
+            source.exists(),
+            "host owns cleanup even when activation is cancelled"
+        );
+
+        let socket =
+            std::os::unix::net::UnixListener::bind(directory.path().join("cancel.sock")).unwrap();
+        let relay = AgentRelay::new_prebound_deferred(
+            &advertised,
+            socket,
+            Arc::new(ConsoleSharedState::with_capacity(8)),
+            None,
+        )
+        .unwrap();
+        drop(relay); // Cancellation before activation only closes the granted descriptor.
+        assert!(directory.path().join("cancel.sock").exists());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn prebound_relay_rejects_non_listening_capability() {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Deliberately model a bad inherited descriptor. Ownership transfers once; no invalid
+        // memory is involved, and admission must refuse before invoking listener operations.
+        let wrong = unsafe { std::os::unix::net::UnixListener::from_raw_fd(stream.into_raw_fd()) };
+        let result = AgentRelay::new_prebound_deferred(
+            Path::new("/not-an-authority/agent.sock"),
+            wrong,
+            Arc::new(ConsoleSharedState::with_capacity(8)),
+            None,
+        );
+        assert!(result.is_err());
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let wrong = unsafe { std::os::unix::net::UnixListener::from_raw_fd(tcp.into_raw_fd()) };
+        assert!(
+            AgentRelay::new_prebound_deferred(
+                Path::new("/not-an-authority/agent.sock"),
+                wrong,
+                Arc::new(ConsoleSharedState::with_capacity(8)),
+                None,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -11894,7 +12253,7 @@ mod tests {
             disconnect_rx,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(unix)]
-            local_write_tx,
+            Some(local_write_tx),
         )
         .await;
     }

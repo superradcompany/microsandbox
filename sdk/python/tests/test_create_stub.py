@@ -48,6 +48,8 @@ EXPECTED_KWARGS = [
     "proxy",
     "secrets",
     "secret_violation_action",
+    "mode",
+    "supervisor_start_policy",
     "detached",
 ]
 
@@ -106,6 +108,10 @@ def test_create_closed_values_are_precisely_typed() -> None:
     assert annotations["volumes"] == "Mapping[str, MountConfig] | None"
     assert annotations["patches"] == "Sequence[PatchConfig] | None"
     assert annotations["network"] == "Network | None"
+    assert annotations["mode"] == "Literal['supervised', 'direct']"
+    assert (
+        annotations["supervisor_start_policy"] == "Literal['autostart', 'require_running'] | None"
+    )
 
 
 def test_default_workload_methods_have_explicit_keyword_only_contracts() -> None:

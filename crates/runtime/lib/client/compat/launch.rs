@@ -160,6 +160,10 @@ impl PreviousLaunch {
         let mut launch = LaunchConfig {
             retention_source: None,
             protected_guest_state: false,
+            runtime_supervision: None,
+            supervised_logs: false,
+            #[cfg(target_os = "linux")]
+            sealed_log_recovery: None,
             execution: ExecutionIntent::Boot,
             bootstrap,
             cpu_lease_dir,

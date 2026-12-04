@@ -3,6 +3,9 @@
 pub mod copy;
 pub mod extent;
 pub mod format;
+pub mod home_identity;
+#[cfg(target_os = "linux")]
+pub mod inode_links;
 pub mod log_text;
 pub mod private_file;
 pub mod process;

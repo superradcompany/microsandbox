@@ -25,6 +25,18 @@ pub struct StartArgs {
     /// Suppress progress output.
     #[arg(short, long)]
     pub quiet: bool,
+
+    /// Transition a stopped sandbox to daemonless direct lifecycle ownership before starting it.
+    #[arg(long, conflicts_with = "supervised")]
+    pub direct: bool,
+
+    /// Transition a stopped sandbox to supervisor lifecycle ownership before starting it.
+    #[arg(long, conflicts_with = "direct")]
+    pub supervised: bool,
+
+    /// Require the home supervisor to already be running.
+    #[arg(long, requires = "supervised")]
+    pub require_running: bool,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -43,11 +55,33 @@ pub async fn run(args: StartArgs) -> anyhow::Result<()> {
             ui::Spinner::start("Starting", name)
         };
 
-        match crate::commands::common::selected_context()?
-            .sandboxes()
-            .start_detached(name)
-            .await
-        {
+        let start = async {
+            if args.direct {
+                return common::sandbox_record(name)
+                    .await?
+                    .start_detached_with_mode(|mode| mode.direct())
+                    .await;
+            }
+            if args.supervised {
+                let handle = common::sandbox_record(name).await?;
+                return if args.require_running {
+                    handle
+                        .start_detached_with_mode(|mode| mode.supervised().require_running())
+                        .await
+                } else {
+                    handle
+                        .start_detached_with_mode(|mode| mode.supervised())
+                        .await
+                };
+            }
+            common::selected_context()?
+                .sandboxes()
+                .start_detached(name)
+                .await
+        }
+        .await;
+
+        match start {
             Ok(sandbox) => {
                 sandbox.detach().await?;
                 spinner.finish_success("Started");

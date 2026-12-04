@@ -94,6 +94,14 @@ async fn native_pipe_preserves_raw_bytes_and_bounds_handshake_setup() {
 async fn native_pipe_missing_and_busy_endpoints_obey_the_dial_deadline() {
     timeout(Duration::from_secs(10), async {
         let missing = LocalConnector::new(pipe_name("missing"));
+        let discovery = LocalConnector::for_discovery(missing.path());
+        let absent = discovery
+            .connect(Instant::now() + Duration::from_secs(2))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(absent.kind, ErrorKind::Io(std::io::ErrorKind::NotFound));
+        assert_eq!(absent.delivery, Delivery::NotSent);
         let error = missing
             .connect(Instant::now() + Duration::from_millis(100))
             .await
@@ -127,6 +135,14 @@ async fn native_pipe_missing_and_busy_endpoints_obey_the_dial_deadline() {
             .unwrap();
         assert_eq!(error.kind, ErrorKind::Timeout);
         assert_eq!(error.delivery, Delivery::NotSent);
+        // A busy instance is not evidence of an absent server, even during discovery.
+        let busy = LocalConnector::for_discovery(&path)
+            .connect(Instant::now() + Duration::from_millis(100))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(busy.kind, ErrorKind::Timeout);
+        assert_eq!(busy.delivery, Delivery::NotSent);
         drop(occupied);
         server.disconnect().unwrap();
         // Reusing the same endpoint after release must succeed; no cached busy state.

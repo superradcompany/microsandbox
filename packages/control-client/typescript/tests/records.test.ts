@@ -4,12 +4,32 @@ import {
   CborEnvelopeCodec, WireError, decodeEnvelope, decodeFrame, encodeEnvelope, encodeRecord,
 } from "@microsandbox/protocol-client";
 import {
-  CompactDisks, ControlClientError, CreateBranch, CreateCheckpoint, CreateDiskCheckpoint,
-  GetCapabilities, GetCpuState, GetMemoryState, GetPauseState, GetRuntimeCapabilities,
+  CaptureBranchScoped, CompactDisks, ControlClientError, CreateBranch, CreateCheckpoint, CreateDiskCheckpoint, Fenced,
+  GetCapabilities, GetCpuState, GetMemoryState, GetPauseState, GetRuntimeCapabilities, GetRuntimeState,
   GrowRootDisk, PauseRuntime, ResumeRuntime, SetCpuTarget, SetMemoryTarget, UpdateSecrets,
   MiB, GiB, KiB, decodeCapabilities, decodeControlError, decodeCpuState, decodeHello,
   decodeMemoryState, decodeSecretsResult, decodeSecretsUpdate, decodeWelcome,
 } from "../src/index.js";
+
+it("matches generation-four Rust bytes and rejects mismatched scoped receipts", () => {
+  const scoped = JSON.parse(readFileSync(new URL("../../../protocol-fixtures/control-v4.json", import.meta.url), "utf8")) as {
+    cases: Array<{ name: string; type: string; frame_hex: string; payload_hex: string }>;
+  };
+  const digest = Uint8Array.from({ length: 32 }, (_, index) => index);
+  const request = new CaptureBranchScoped({
+    request_id: "request-1", runtime_boot_id: "boot_22222222222222222222222222222222",
+    expected_revision: 0xffffffffffffffffn, operation_id: "operation-1",
+    grant_id: "11111111111111111111111111111111", branch_id: "branch_33333333333333333333333333333333",
+    record_integrity: false,
+  }, digest);
+  const message = request.message();
+  expect(Buffer.from(message.payload).toString("hex")).toBe(scoped.cases[0]!.payload_hex);
+  const frame = new CborEnvelopeCodec().decode(decodeFrame(Buffer.from(scoped.cases[1]!.frame_hex, "hex")));
+  expect(request.decode(frame).grant_digest).toEqual(digest);
+  expect(() => request.jsonRequest()).toThrow(ControlClientError);
+  const wrong = new CaptureBranchScoped({ ...request.value, operation_id: "wrong-operation" }, digest);
+  expect(() => wrong.decode(frame)).toThrow(ControlClientError);
+});
 
 const fixtures = JSON.parse(readFileSync(new URL("../../../protocol-fixtures/control-v1.json", import.meta.url), "utf8")) as {
   cases: Array<{ name: string; type: string; frame_hex: string; payload_hex: string }>;
@@ -183,4 +203,28 @@ it("rejects malformed generation-two requests before transport admission", () =>
   expect(() => new CompactDisks({
     target: { kind: "disk", guest_path: "bad\ud800" }, dry_run: false,
   })).toThrow(WireError);
+});
+
+it("preserves typed generation-two operations inside generation-three fences", () => {
+  const state = { runtime_boot_id: "boot-1", revision: 7, lifecycle: "running" as const };
+  expect(new GetRuntimeState().decode(frame("control.runtime.state", state, 1, 3))).toEqual({
+    ...state, revision: 7n,
+  });
+
+  const request = new Fenced(new PauseRuntime(), "request-1", "boot-1", 7n, "operation-1");
+  const outer = request.message();
+  expect(outer.type).toBe("control.execute");
+  const nestedResponse = encodeEnvelope({
+    v: 2,
+    t: "control.pause.state",
+    p: encodeRecord({ paused: true, recovery_required: false }),
+  });
+  expect(request.decode(frame("control.execute.result", {
+    request_id: "request-1",
+    runtime: { ...state, revision: 8 },
+    response: nestedResponse,
+  }, 1, 3))).toEqual([
+    { paused: true, recovery_required: false },
+    { ...state, revision: 8n },
+  ]);
 });

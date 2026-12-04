@@ -31,6 +31,40 @@ pub(crate) enum StoragePreparation<'a> {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Select independent publication for any confined writer in this exact catalog lineage.
+/// This read-only provenance check does not authorize stopped mutation: callers still need
+/// their normal transition/capture guards, and stopped consumers require quiescence below.
+#[cfg(any(target_os = "linux", all(windows, test)))]
+pub(crate) async fn has_jail_history(
+    backend: &LocalContext,
+    name: &str,
+) -> MicrosandboxResult<bool> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (backend, name);
+        Ok(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let db = backend.db().await?;
+        let row = db
+            .write()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT id FROM sandbox WHERE name = ?",
+                [name.into()],
+            ))
+            .await?
+            .ok_or_else(|| MicrosandboxError::SandboxNotFound(name.into()))?;
+        let id: i32 = row.try_get("", "id")?;
+        microsandbox_runtime::supervised_host::supervised_jail_history(db.write(), id, name)
+            .await
+            .map_err(|error| {
+                MicrosandboxError::Runtime(format!("invalid jailed storage provenance: {error}"))
+            })
+    }
+}
+
 /// Derive disk authority only from saved host configuration. Legacy journals are deliberately
 /// absent here: they can select a view within these roles but cannot grant access to another disk.
 pub(crate) fn bindings(
@@ -71,12 +105,51 @@ pub(crate) fn bindings(
 }
 
 /// Caller owns the sandbox lifecycle and creation/storage guards for the entire operation.
-pub(crate) async fn prepare(
+#[cfg(test)]
+async fn prepare(
     backend: &LocalContext,
     config: &SandboxConfig,
     storage: &CreationStorage,
 ) -> MicrosandboxResult<()> {
     prepare_selected(backend, config, storage, &StorageRecoveryOptions::default()).await
+}
+
+/// Verify Linux jail-history quiescence under caller-held lifecycle ownership before acquiring
+/// `CreationStorage`, so ready-layout admission can queue its blocking worker without yielding.
+pub(crate) async fn verify_existing_jail_quiescence(
+    backend: &LocalContext,
+    name: &str,
+) -> MicrosandboxResult<bool> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (backend, name);
+        Ok(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        verify_jail_quiescence_record(backend, name).await
+    }
+}
+
+/// Same as [`prepare_selected`] with default recovery options, reusing a quiescence verdict
+/// already checked under the same lifecycle guard so ready-layout preparation does not yield
+/// after `CreationStorage::acquire`.
+pub(crate) async fn prepare_with_verified_jail_quiescence(
+    backend: &LocalContext,
+    config: &SandboxConfig,
+    storage: &CreationStorage,
+    jailed_history: bool,
+) -> MicrosandboxResult<()> {
+    prepare_storage_inner(
+        backend,
+        config,
+        storage,
+        StoragePreparation::Existing,
+        &StorageRecoveryOptions::default(),
+        None,
+        Some(jailed_history),
+    )
+    .await
 }
 
 /// Explicit recovery uses the same validation, catalog fence and publication path as startup.
@@ -123,7 +196,44 @@ pub(crate) async fn prepare_storage(
     options: &StorageRecoveryOptions,
     preview: Option<&migration::RecoveryPreview>,
 ) -> MicrosandboxResult<()> {
+    prepare_storage_inner(
+        backend,
+        config,
+        storage,
+        preparation,
+        options,
+        preview,
+        None,
+    )
+    .await
+}
+
+async fn prepare_storage_inner(
+    backend: &LocalContext,
+    config: &SandboxConfig,
+    storage: &CreationStorage,
+    preparation: StoragePreparation<'_>,
+    options: &StorageRecoveryOptions,
+    preview: Option<&migration::RecoveryPreview>,
+    verified_jail_quiescence: Option<bool>,
+) -> MicrosandboxResult<()> {
     let runtime = storage.join("runtime");
+    #[cfg(not(target_os = "linux"))]
+    let _ = verified_jail_quiescence;
+    #[cfg(target_os = "linux")]
+    if matches!(preparation, StoragePreparation::Existing) {
+        let jailed = match verified_jail_quiescence {
+            Some(jailed) => jailed,
+            None => verify_jail_quiescence_record(backend, &config.spec.name).await?,
+        };
+        if jailed {
+            // The caller keeps transition/lifecycle and creation-storage ownership through both
+            // this check and the subsequent disk operation; a jailed writer cannot race it.
+            filesystem_work(&config.spec.name, || {
+                microsandbox_runtime::checkpoint::validate_jailed_root_scope(&runtime)
+            })?;
+        }
+    }
     // Unaffected workloads do only the bounded normal layout checks. In particular, do not
     // inventory legacy storage or write a protection row on every protected restart.
     if matches!(preparation, StoragePreparation::Existing)
@@ -243,6 +353,33 @@ pub(crate) async fn prepare_storage(
         .await
         .map_err(|error| MicrosandboxError::Runtime(format!("storage admission: {error}")))?;
     filesystem_work(&config.spec.name, || plan.complete())
+}
+
+/// Ready storage is not evidence that a previously jailed runtime left trustworthy paths.
+/// The trusted catalog selects the historical lineage even if its current mode is direct.
+#[cfg(target_os = "linux")]
+async fn verify_jail_quiescence_record(
+    backend: &LocalContext,
+    name: &str,
+) -> MicrosandboxResult<bool> {
+    let db = backend.db().await?;
+    let row = db
+        .write()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT id FROM sandbox WHERE name = ?",
+            [name.into()],
+        ))
+        .await?
+        .ok_or_else(|| MicrosandboxError::SandboxNotFound(name.into()))?;
+    let id: i32 = row.try_get("", "id")?;
+    microsandbox_runtime::supervised_host::verify_supervised_jail_quiescence(db.write(), id, name)
+        .await
+        .map_err(|error| {
+            MicrosandboxError::Runtime(format!(
+                "jailed storage ownership is not quiescent: {error}"
+            ))
+        })
 }
 
 pub(crate) fn require_maintenance(options: &StorageRecoveryOptions) -> MicrosandboxResult<()> {
@@ -543,6 +680,7 @@ mod tests {
         let original = storage.join("upper.ext4");
         std::fs::write(&original, vec![23u8; 131072]).unwrap();
         prepare(&backend, &config, &storage).await.unwrap();
+        assert!(!has_jail_history(&backend, &config.spec.name).await.unwrap());
         layout::require_ready(&storage.join("runtime")).unwrap();
         assert_eq!(std::fs::read(original).unwrap(), vec![23u8; 131072]);
         assert_eq!(registered(&backend).await, 1);
@@ -611,6 +749,51 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.try_get::<i64>("", "count").unwrap(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ready_layout_cannot_bypass_jail_history_after_direct_opt_out() {
+        let temporary = private_test_home();
+        let backend = crate::test_support::local_backend_builder(temporary.path())
+            .build()
+            .unwrap();
+        let config = saved_sandbox(&backend, "jail-history").await;
+        let storage = CreationStorage::acquire(&backend, &config.spec.name).unwrap();
+        layout::initialize_new(&storage.join("runtime")).unwrap();
+        let journal = storage.join("root-disk.json");
+        let original = b"a Ready marker does not authorize this runtime-written journal";
+        std::fs::write(&journal, original).unwrap();
+
+        // Existing direct storage keeps its released Ready path. No runtime-written marker
+        // can opt it into a new journal format or authorize a confined historical owner.
+        prepare(&backend, &config, &storage).await.unwrap();
+        let db = backend.db().await.unwrap();
+        db.write().execute_unprepared(
+            "INSERT INTO supervisor_run (sandbox_lineage_id, control_mode, runtime_boot_id, observed_lifecycle, process_identity, agent_endpoint, jail_plan_digest, terminal_at)
+             SELECT sandbox_lineage_id, 'supervised', X'01010101010101010101010101010101', 'stopped', X'00', 'unused', X'01', CURRENT_TIMESTAMP
+             FROM sandbox_local_control WHERE sandbox_name='jail-history'",
+        ).await.unwrap();
+
+        for mode in ["supervised", "direct"] {
+            db.write()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "UPDATE sandbox_local_control SET preferred_control_mode=? WHERE sandbox_name='jail-history'",
+                    [mode.into()],
+                ))
+                .await
+                .unwrap();
+            assert!(has_jail_history(&backend, &config.spec.name).await.is_err());
+            let error = prepare(&backend, &config, &storage).await.unwrap_err();
+            assert!(
+                error.to_string().contains("jailed storage ownership"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&journal).unwrap(), original);
+            layout::require_ready(&storage.join("runtime")).unwrap();
+        }
+        assert_eq!(registered(&backend).await, 0);
     }
 
     #[cfg(target_os = "macos")]

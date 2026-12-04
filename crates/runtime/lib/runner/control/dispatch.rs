@@ -463,6 +463,8 @@ pub(crate) fn reply_bytes(frame: &RawFrame, generation: u8) -> io::Result<u32> {
         // Job metadata, list pages, and replay chunks are bounded below this ceiling.
         // Reserving a full frame here would close an 8 MiB session on two overlapping reads.
         "control.jobs" => microsandbox_protocol::jobs::JOB_REPLY_BYTES,
+        // The outer fenced result retains the complete nested typed response.
+        "control.execute" => codec::MAX_FRAME_SIZE + 4,
         _ => EXTENDED_REPLY_BYTES,
     })
 }

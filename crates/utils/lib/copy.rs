@@ -180,6 +180,116 @@ fn sparse_copy_impl(src: &Path, dst: &Path, sync_destination: bool) -> io::Resul
 /// flushed before success. Linux and Windows try handle-based CoW cloning first; other Unix
 /// systems use allocated-extent copying (callers may perform a handle-based clone beforehand).
 pub fn copy_file_handles(src: &File, dst: &File) -> io::Result<(u64, FastCopyStrategy)> {
+    copy_file_handles_impl(src, dst, true)
+}
+
+/// Copy an ephemeral Linux backing through its pinned handles, without a durability flush.
+///
+/// Retains the reflink-first, sparse-copy fallback of [`copy_file_handles`]. Use only for local
+/// reconstructible generations, never durable snapshot publication. No procfs or source-path
+/// reopening is involved, so an unlinked or renamed source remains the exact admitted object.
+#[cfg(target_os = "linux")]
+pub fn copy_file_handles_without_sync(
+    src: &File,
+    dst: &File,
+) -> io::Result<(u64, FastCopyStrategy)> {
+    copy_file_handles_impl(src, dst, false)
+}
+
+/// Copy only the already-admitted prefix through retained handles into a fresh inode.
+///
+/// Unlike whole-file reflinks, `FICLONERANGE` cannot include bytes appended by an untrusted
+/// producer after admission. Unsupported range clones fall back to bounded sparse I/O.
+/// The caller owns metadata/integrity validation and publication durability.
+#[cfg(target_os = "linux")]
+pub fn copy_exact_file_extent(src: &File, dst: &File, length: u64) -> io::Result<FastCopyStrategy> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+
+    let source = src.metadata()?;
+    let target = dst.metadata()?;
+    if !source.is_file()
+        || !target.is_file()
+        || target.len() != 0
+        || source.len() < length
+        || length > i64::MAX as u64
+        || (source.dev(), source.ino()) == (target.dev(), target.ino())
+    {
+        return Err(io::Error::other("invalid bounded independent copy"));
+    }
+    #[repr(C)]
+    struct CloneRange {
+        source_fd: i64,
+        source_offset: u64,
+        length: u64,
+        destination_offset: u64,
+    }
+    let range = CloneRange {
+        source_fd: i64::from(src.as_raw_fd()),
+        source_offset: 0,
+        length,
+        destination_offset: 0,
+    };
+    // A zero range means "through EOF" to FICLONERANGE, not an empty admitted extent.
+    if length > 0 {
+        if unsafe { libc::ioctl(dst.as_raw_fd(), 0x4020_940d_u64 as libc::c_ulong, &range) } == 0 {
+            if dst.metadata()?.len() != length {
+                return Err(io::Error::other(
+                    "cloned extent differs from admitted length",
+                ));
+            }
+            return Ok(FastCopyStrategy::Reflink);
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::ENOTTY)
+        ) {
+            return Err(error);
+        }
+    }
+    dst.set_len(length)?;
+    let mut buffer = vec![0; 128 * 1024];
+    let mut offset = 0;
+    while offset < length {
+        let data = unsafe { libc::lseek(src.as_raw_fd(), offset as i64, libc::SEEK_DATA) };
+        if data < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+            break;
+        }
+        let start = if data < 0 {
+            offset
+        } else {
+            (data as u64).min(length)
+        };
+        if start == length {
+            break;
+        }
+        let hole = unsafe { libc::lseek(src.as_raw_fd(), start as i64, libc::SEEK_HOLE) };
+        let end = if hole < 0 {
+            length
+        } else {
+            (hole as u64).min(length)
+        };
+        if end <= start {
+            return Err(io::Error::other("invalid sparse source extent"));
+        }
+        offset = start;
+        while offset < end {
+            let count = (end - offset).min(buffer.len() as u64) as usize;
+            src.read_exact_at(&mut buffer[..count], offset)?;
+            if buffer[..count].iter().any(|byte| *byte != 0) {
+                dst.write_all_at(&buffer[..count], offset)?;
+            }
+            offset += count as u64;
+        }
+    }
+    Ok(FastCopyStrategy::SparseCopy)
+}
+
+fn copy_file_handles_impl(
+    src: &File,
+    dst: &File,
+    sync_destination: bool,
+) -> io::Result<(u64, FastCopyStrategy)> {
     let source = src.metadata()?;
     let target = dst.metadata()?;
     if !source.is_file() || !target.is_file() || target.len() != 0 {
@@ -207,7 +317,9 @@ pub fn copy_file_handles(src: &File, dst: &File) -> io::Result<(u64, FastCopyStr
             )
         } == 0
         {
-            dst.sync_all()?;
+            if sync_destination {
+                dst.sync_all()?;
+            }
             return Ok((source.len(), FastCopyStrategy::Reflink));
         }
         let error = io::Error::last_os_error();
@@ -222,7 +334,9 @@ pub fn copy_file_handles(src: &File, dst: &File) -> io::Result<(u64, FastCopyStr
         let mut target_file = dst.try_clone()?;
         match reflink_windows_files(&mut source_file, &mut target_file) {
             Ok(()) => {
-                dst.sync_all()?;
+                if sync_destination {
+                    dst.sync_all()?;
+                }
                 return Ok((source.len(), FastCopyStrategy::Reflink));
             }
             Err(error) if is_reflink_unsupported(&error) => {}
@@ -233,12 +347,15 @@ pub fn copy_file_handles(src: &File, dst: &File) -> io::Result<(u64, FastCopyStr
         mark_sparse(dst)?;
         source_file.seek(SeekFrom::Start(0))?;
         copy_windows_sparse_data(&mut source_file, &mut target_file, 1024 * 1024)?;
-        dst.sync_all()?;
+        if sync_destination {
+            dst.sync_all()?;
+        }
         Ok((source.len(), FastCopyStrategy::SparseCopy))
     }
     #[cfg(unix)]
     {
-        sparse_copy_files(src, dst, true).map(|bytes| (bytes, FastCopyStrategy::SparseCopy))
+        sparse_copy_files(src, dst, sync_destination)
+            .map(|bytes| (bytes, FastCopyStrategy::SparseCopy))
     }
     #[cfg(not(any(unix, windows)))]
     {

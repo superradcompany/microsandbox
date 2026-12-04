@@ -25,7 +25,9 @@ class FilesystemTest < Test::Unit::TestCase
   end
 
   def test_idle_helper_does_not_retain_released_receiver
-    helper = FilesystemFixture::Microsandbox::Sandbox.new.fs
+    # Allocate the temporary receiver on a short-lived thread so conservative C
+    # stack scanning cannot pin it via a stale frame slot in this method.
+    helper = Thread.new { FilesystemFixture::Microsandbox::Sandbox.new.fs }.value
     GC.start
     error = assert_raise(FilesystemFixture::Microsandbox::Error) { helper.read("/hello") }
     assert_match(/receiver has been released/, error.message)

@@ -44,6 +44,11 @@ class ExternalProtocol implements Protocol<number> {
   }
 }
 
+class LimitedProtocol extends ExternalProtocol {
+  constructor(private readonly limit: number) { super(); }
+  maxStreams(): number { return this.limit; }
+}
+
 function transports() {
   const client = new MemoryTransport(), server = new MemoryTransport();
   client.peer = server; server.peer = client;
@@ -63,6 +68,33 @@ const body = (type: string, value: Uint8Array) => encodeEnvelope({ v: 1, t: type
 const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 describe("public generic framed engine", () => {
+  it("keeps unary capacity separate from the negotiated stream ceiling", async () => {
+    const io = transports();
+    const limits = { ...defaultLimits(), maxInFlight: 3 };
+    const client = await Client.fromEstablished(new LimitedProtocol(1), {
+      transport: io.client, codec: new CborEnvelopeCodec(), ids: { start: 1, endExclusive: 2 ** 32 }, ready: 1, limits,
+    });
+
+    const first = await client.openStreamRaw(0, new Uint8Array([1]));
+    const firstOpening = await read(io.server);
+    await expect(client.openStreamRaw(0, new Uint8Array([2]))).rejects.toMatchObject({ code: "capacity", delivery: "not_sent" });
+
+    const unary = client.requestRaw(0, new Uint8Array([3]));
+    const unaryOpening = await read(io.server);
+    expect(unaryOpening.body).toEqual(new Uint8Array([3]));
+    await io.server.write(encodeFrame({ id: unaryOpening.id, flags: 1, body: new Uint8Array([4]) }));
+    expect((await unary).body).toEqual(new Uint8Array([4]));
+
+    first.close();
+    await expect(client.openStreamRaw(0, new Uint8Array([5]))).rejects.toMatchObject({ code: "capacity", delivery: "not_sent" });
+    await io.server.write(encodeFrame({ id: firstOpening.id, flags: 1, body: new Uint8Array() }));
+    await tick();
+    const next = await client.openStreamRaw(0, new Uint8Array([6]));
+    expect((await read(io.server)).body).toEqual(new Uint8Array([6]));
+    next.close();
+    await client.close();
+  });
+
   it("establishes an external protocol and preserves native, encoded and unknown bytes", async () => {
     const io = transports();
     await io.server.write(new Uint8Array([1]));

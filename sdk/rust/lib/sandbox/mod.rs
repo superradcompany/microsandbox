@@ -11,6 +11,8 @@ mod agent_pool;
 pub(crate) mod attach;
 pub(crate) mod branch;
 mod branch_batch;
+#[cfg(all(feature = "local", target_os = "linux"))]
+pub(crate) mod branch_scoped;
 mod builder;
 mod config_inspection;
 mod context;
@@ -48,6 +50,7 @@ pub mod jobs;
 #[cfg(all(feature = "local", target_os = "linux"))]
 mod lease_recovery;
 pub(crate) mod metrics;
+mod mode;
 #[cfg(any(feature = "local", feature = "cloud"))]
 mod modify;
 mod mount_presence;
@@ -112,14 +115,15 @@ use microsandbox_image::progress_channel;
 
 #[cfg(feature = "local")]
 use crate::context::local::creation::{CreationStorage, RemovalMode};
-use crate::{MicrosandboxResult, agent::AgentClient, context::sandbox::SandboxIdentity};
 #[cfg(feature = "local")]
 use crate::{
+    MicrosandboxError,
     context::LocalContext,
     db::entity::sandbox as sandbox_entity,
     error::{Operation, UnsupportedReason},
     runtime::SpawnMode,
 };
+use crate::{MicrosandboxResult, agent::AgentClient, context::sandbox::SandboxIdentity};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -244,6 +248,9 @@ pub use microsandbox_types::{
     VsockSpec, VsockSpecPatch,
 };
 pub use microsandbox_types::{ExternalMountRestorePolicy, ExternalMountWarning};
+pub use mode::{
+    LinuxJailV1Builder, SandboxMode, SandboxModeBuilder, SupervisedMode, SupervisorStartPolicy,
+};
 pub use restore_builder::RestoreBuilder;
 #[cfg(feature = "local")]
 #[doc(hidden)]
@@ -397,31 +404,34 @@ impl Sandbox {
     ///
     /// Uses the configured context. To override the destination, use
     /// `Sandbox::remote()?.builder(name)` or `Sandbox::ctx(&context).builder(name)`.
-    pub async fn create(config: SandboxConfig) -> MicrosandboxResult<Self> {
+    pub async fn create(mut config: SandboxConfig) -> MicrosandboxResult<Self> {
+        let context = crate::context::configured_context();
         #[cfg(feature = "local")]
-        if create_spawn_mode(&config, SpawnMode::Attached) == SpawnMode::Detached {
-            // A full restore already owns its captured workload and has no new foreground exec
-            // session for this caller to own. Start it as a service-owned runtime from the outset
-            // so an exiting CLI/SDK process cannot reap the successfully restored VM.
-            return Self::create_detached(config).await;
+        if context.as_local().is_some() {
+            crate::context::local::host_paths::resolve_host_paths(&mut config)?;
         }
-        let backend = crate::context::configured_context();
-        backend
-            .sandbox_ops()
-            .create(backend.clone(), config, true)
+        SandboxBuilder::from_config_for_context(context, config)
+            .create()
             .await
     }
 
     /// Create a sandbox that must survive after the creating process exits.
     ///
+    /// This explicitly selects detached behavior for direct mode. Supervised mode already has
+    /// this lifetime because the home supervisor owns the runtime.
+    ///
     /// This is intended for detached CLI workflows such as `msb create` and
     /// `msb run --detach`, where the sandbox should keep running in the
     /// background after the command returns. Uses the configured context.
-    pub async fn create_detached(config: SandboxConfig) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
-        backend
-            .sandbox_ops()
-            .create_detached(backend.clone(), config)
+    pub async fn create_detached(mut config: SandboxConfig) -> MicrosandboxResult<Self> {
+        let context = crate::context::configured_context();
+        #[cfg(feature = "local")]
+        if context.as_local().is_some() {
+            crate::context::local::host_paths::resolve_host_paths(&mut config)?;
+        }
+        SandboxBuilder::from_config_for_context(context, config)
+            .detached(true)
+            .create()
             .await
     }
 
@@ -441,7 +451,10 @@ impl Sandbox {
         Self::create_with_pull_progress_and_mode(config, SpawnMode::Attached)
     }
 
-    /// Create a detached sandbox with pull progress reporting.
+    /// Create a non-owning sandbox with pull progress reporting.
+    ///
+    /// This explicitly selects detached behavior for direct mode. Supervised mode is already
+    /// non-owning and supervisor-backed.
     ///
     /// Like `create_with_pull_progress` but spawns the sandbox process in detached
     /// mode so the sandbox survives after the creating process exits.
@@ -463,38 +476,25 @@ impl Sandbox {
         PullProgressHandle,
         tokio::task::JoinHandle<MicrosandboxResult<Self>>,
     ) {
-        let backend = crate::context::configured_context();
-        // Resolve before spawning: the task may first run after the caller changes cwd.
-        let paths = if backend.as_local().is_some() {
-            crate::context::local::host_paths::resolve_host_paths(&mut config)
-        } else {
-            Ok(())
-        };
-        let (handle, sender) = progress_channel();
-        let task = tokio::spawn(async move {
-            paths?;
-            let mode = create_spawn_mode(&config, requested_mode);
-            // Pull progress is local-only; ignore the channel on non-local
-            // backends and dispatch through the trait without progress events.
-            match backend.kind() {
-                crate::context::ContextKind::Local => {
-                    let local = backend.as_local().ok_or_else(|| {
-                        crate::MicrosandboxError::local_only(Operation::SandboxCreate)
-                    })?;
-                    local
-                        .create_sandbox(backend.clone(), config, mode, Some(sender))
-                        .await
-                }
-                crate::context::ContextKind::Remote => {
-                    drop(sender); // close the channel — no per-layer events for cloud.
-                    backend
-                        .sandbox_ops()
-                        .create(backend.clone(), config, true)
-                        .await
-                }
+        let context = crate::context::configured_context();
+        let result = (|| {
+            // Capture raw config inputs before converting them into a builder baseline or
+            // spawning a task. Later cwd changes must not select different host resources.
+            if context.as_local().is_some() {
+                crate::context::local::host_paths::resolve_host_paths(&mut config)?;
             }
-        });
-        (handle, task)
+            let builder = SandboxBuilder::from_config_for_context(context, config);
+            if requested_mode == SpawnMode::Detached {
+                builder.create_detached_with_pull_progress()
+            } else {
+                builder.create_with_pull_progress()
+            }
+        })();
+        result.unwrap_or_else(|error| {
+            let (handle, sender) = progress_channel();
+            drop(sender);
+            (handle, tokio::spawn(async move { Err(error) }))
+        })
     }
 
     /// Start an existing stopped sandbox from persisted state.
@@ -503,9 +503,9 @@ impl Sandbox {
     /// re-resolving the original OCI reference. Uses the configured context.
     ///
     /// For an explicitly remote start via `Sandbox::remote()?.start(name)`, the provider returns
-    /// [`MicrosandboxError::CloudHttp`](crate::MicrosandboxError::CloudHttp) (409) while a
+    /// [`MicrosandboxError::CloudHttp`] (409) while a
     /// secret change to it is being saved, or while its result is not yet known after
-    /// [`MicrosandboxError::ModificationNotConfirmed`](crate::MicrosandboxError::ModificationNotConfirmed);
+    /// [`MicrosandboxError::ModificationNotConfirmed`];
     /// this usually clears within seconds. Start again after a short wait.
     pub async fn start(name: &str) -> MicrosandboxResult<Self> {
         let backend = crate::context::configured_context();
@@ -515,9 +515,9 @@ impl Sandbox {
     /// Start an existing sandbox in detached/background mode in the configured context.
     ///
     /// For an explicitly remote start via `Sandbox::remote()?.start_detached(name)`, the provider returns
-    /// [`MicrosandboxError::CloudHttp`](crate::MicrosandboxError::CloudHttp) (409) while a
+    /// [`MicrosandboxError::CloudHttp`] (409) while a
     /// secret change to it is being saved, or while its result is not yet known after
-    /// [`MicrosandboxError::ModificationNotConfirmed`](crate::MicrosandboxError::ModificationNotConfirmed);
+    /// [`MicrosandboxError::ModificationNotConfirmed`];
     /// this usually clears within seconds. Start again after a short wait.
     pub async fn start_detached(name: &str) -> MicrosandboxResult<Self> {
         let backend = crate::context::configured_context();
@@ -721,6 +721,12 @@ impl Sandbox {
                 UnsupportedReason::UseInstead(Operation::SandboxRemove),
             )
         })?;
+        if let Some(sandbox) =
+            crate::supervisor::supervised_locator(local_backend, &self.name, Some(local.db_id))
+                .await?
+        {
+            return crate::supervisor::remove(local_backend, &self.name, sandbox).await;
+        }
         remove_local_persisted_sandbox(local_backend, &self.name, local.db_id).await
     }
 
@@ -774,7 +780,11 @@ impl Sandbox {
 
     /// Explicitly compact sealed backing layers of the root and sandbox-owned data disks.
     pub fn compact(&self) -> DiskCompactionBuilder {
-        DiskCompactionBuilder::new(self.backend.clone(), self.name.clone()).bound_to(self.id())
+        DiskCompactionBuilder::new_identified(
+            self.backend.clone(),
+            self.name.clone(),
+            self.identity(),
+        )
     }
 
     /// Which context this sandbox retains: `Local` or `Remote`.
@@ -928,10 +938,17 @@ impl Sandbox {
     /// sandbox alive intentionally without relying on unrelated agent traffic.
     #[cfg(feature = "local")]
     pub async fn touch(&self) -> MicrosandboxResult<SandboxTouchResult> {
-        if self.backend.as_local().is_none() {
-            return Err(crate::MicrosandboxError::local_only(
-                Operation::SandboxTouch,
-            ));
+        let local = self
+            .backend
+            .as_local()
+            .ok_or_else(|| MicrosandboxError::local_only(Operation::SandboxTouch))?;
+        let SandboxIdentity::Local(expected_id) = self.identity() else {
+            return Err(MicrosandboxError::local_only(Operation::SandboxTouch));
+        };
+        if let Some(sandbox) =
+            crate::supervisor::supervised_locator(local, &self.name, Some(expected_id)).await?
+        {
+            return crate::supervisor::touch(local, &self.name, sandbox).await;
         }
         let session = self.connect_running().await?;
         let crate::context::SandboxInner::Local(local) = &session.inner else {
@@ -1069,14 +1086,19 @@ impl Sandbox {
     }
 
     /// Wait for the sandbox process to exit. **Local backend only.**
+    ///
+    /// Lifecycle-owning direct handles return the child process's real exit status. Detached and
+    /// supervised handles observe the exact persisted sandbox generation to terminal state and
+    /// return a synthetic success status because their process handle belongs elsewhere.
     #[cfg(feature = "local")]
     pub async fn wait(&self) -> MicrosandboxResult<ExitStatus> {
         let local = self.require_local(Operation::SandboxWait)?;
         match &local.handle {
             Some(h) => h.lock().await.wait().await,
-            None => Err(crate::MicrosandboxError::Runtime(
-                "cannot wait: not the lifecycle owner".into(),
-            )),
+            None => {
+                self.refresh_handle().await?.wait_until_stopped().await?;
+                Ok(std::process::ExitStatus::default())
+            }
         }
     }
 
@@ -1506,6 +1528,15 @@ pub(super) async fn remove_local_persisted_sandbox(
     }
 
     let _storage = CreationStorage::acquire(local_backend, name)?;
+    #[cfg(target_os = "linux")]
+    microsandbox_runtime::supervised_storage::preserve_detached_history_before_removal(
+        pools.write(),
+        &local_backend.sandboxes_dir().join(name),
+        expected_id,
+        name,
+    )
+    .await
+    .map_err(|error| crate::MicrosandboxError::Runtime(error.to_string()))?;
     local_backend.remove_socket_artifacts(name)?;
     #[cfg(target_os = "linux")]
     if local_backend.config().runtime.private_writeback_leases

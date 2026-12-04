@@ -1043,6 +1043,8 @@ struct RootDiskOpts {
 struct SandboxCreateOpts {
     context_handle: Option<u64>,
     creation_progress: Option<u64>,
+    mode: Option<String>,
+    supervisor_start_policy: Option<String>,
     image: Option<String>,
     image_fstype: Option<String>,
     /// Host directory used directly as the root filesystem (bind rootfs).
@@ -2659,6 +2661,42 @@ pub unsafe extern "C" fn msb_sandbox_create(
                 builder = apply_volume(builder, guest_path, mount)?;
             }
 
+            // Preserve omission for global policy; a start policy explicitly requests supervision.
+            if opts.mode.is_some() || opts.supervisor_start_policy.is_some() {
+                builder = match opts.mode.as_deref().unwrap_or("supervised") {
+                    "direct" if opts.supervisor_start_policy.is_some() => {
+                        return Err(FfiError::invalid_argument(
+                            "supervisor_start_policy is only valid in supervised mode",
+                        ));
+                    }
+                    "direct" => builder.mode(|mode| mode.direct()),
+                    "supervised" => {
+                        let policy = opts
+                            .supervisor_start_policy
+                            .as_deref()
+                            .unwrap_or("autostart");
+                        if !matches!(policy, "autostart" | "require_running") {
+                            return Err(FfiError::invalid_argument(
+                                "supervisor_start_policy must be autostart or require_running",
+                            ));
+                        }
+                        builder.mode(|mode| {
+                            let supervised = mode.supervised();
+                            if policy == "require_running" {
+                                supervised.require_running()
+                            } else {
+                                supervised
+                            }
+                        })
+                    }
+                    _ => {
+                        return Err(FfiError::invalid_argument(
+                            "mode must be supervised or direct",
+                        ));
+                    }
+                };
+            }
+
             let sandbox = if connect_or_create {
                 builder.detached(opts.detached).connect_or_create().await?
             } else if let Some(progress) = opts.creation_progress {
@@ -3456,6 +3494,7 @@ pub unsafe extern "C" fn msb_sandbox_close(
 //
 // Disarm automatic cleanup without consuming the registered resource. Admitted
 // operations and future calls keep using the same sandbox and ownership group.
+// Supervised and already-detached handles are non-owning no-ops.
 // Output: {"ok":true}
 // ---------------------------------------------------------------------------
 
@@ -8068,6 +8107,15 @@ mod tests {
         assert_eq!(result["kind"], super::error_kind::CANCELLED);
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
         assert!(super::lookup_cancel_token(id).is_err());
+    }
+
+    #[test]
+    fn supervisor_optout_keeps_the_invalid_config_kind() {
+        let error = MicrosandboxError::SupervisorDisabled;
+        let message = error.to_string();
+        let ffi = FfiError::from(error);
+        assert_eq!(ffi.kind, super::error_kind::INVALID_CONFIG);
+        assert_eq!(ffi.message, message);
     }
 
     #[test]

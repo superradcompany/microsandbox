@@ -10,7 +10,7 @@ use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
 use super::config::SnapshotRestoreMode;
 use super::{
     ExternalMountRestorePolicy, InitOptionsBuilder, MountBuilder, PullPolicy, Sandbox,
-    SandboxBuilder, SecurityProfile,
+    SandboxBuilder, SandboxMode, SandboxModeBuilder, SecurityProfile,
 };
 use crate::size::Mebibytes;
 use crate::snapshot::SnapshotReference;
@@ -143,6 +143,15 @@ impl RestoreBuilder {
             .get_or_insert_with(Default::default)
             .require_complete = true;
         Self { inner }
+    }
+
+    /// Select direct or supervised lifecycle ownership for the restored sandbox.
+    pub fn mode<R>(mut self, configure: impl FnOnce(SandboxModeBuilder) -> R) -> Self
+    where
+        R: Into<SandboxMode>,
+    {
+        self.inner = self.inner.mode(configure);
+        self
     }
 
     /// Resume even when captured external resources have no destination backing.

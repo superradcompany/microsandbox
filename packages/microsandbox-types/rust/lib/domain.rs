@@ -895,12 +895,9 @@ pub struct HandoffInit {
 pub struct SandboxPolicy {
     /// Whether the sandbox is ephemeral.
     ///
-    /// Ephemeral sandboxes are one-off: the host runtime that owns the
-    /// process removes the persisted DB row and on-disk state when the VM
-    /// reaches a terminal status, and other host runtimes opportunistically
-    /// clean up ephemeral leftovers from runtimes that died before they
-    /// could self-clean. Defaults to `false` (persistent); named and created
-    /// sandboxes stay inspectable and restartable after they stop.
+    /// Ephemeral sandboxes are one-off: direct-mode runtimes self-clean terminal state, while the
+    /// supervisor durably owns and retries cleanup for supervised sandboxes. Defaults to `false`
+    /// (persistent); named and created sandboxes stay inspectable and restartable after they stop.
     #[serde(default)]
     pub ephemeral: bool,
 

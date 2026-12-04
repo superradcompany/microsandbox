@@ -868,6 +868,10 @@ export declare class RestoreBuilder {
   env(key: string, value: string): this
   /** Add environment defaults; does not start a command. */
   envs(values: Record<string, string>): this
+  /** Select daemonless direct lifecycle ownership for the restored sandbox. */
+  direct(): this
+  /** Select supervised ownership, optionally requiring an existing supervisor. */
+  supervised(requireRunning?: boolean | undefined | null): this
   /** Set destination CPUs; full execution restore requires the captured count. */
   cpus(count: number): this
   /** Set destination memory in MiB; full execution restore requires captured geometry. */
@@ -1190,7 +1194,7 @@ export declare class Sandbox {
   get name(): string
   /** Stable backend-assigned identity for this persisted sandbox. */
   get id(): string
-  /** Whether this handle owns the sandbox lifecycle (attached mode). */
+  /** Whether this handle owns the sandbox lifecycle (attached direct mode only). */
   get ownsLifecycle(): boolean
   /** Prepare this receiver and retain a newly started local run. */
   ensureRunning(): Promise<void>
@@ -1357,6 +1361,10 @@ export declare class Sandbox {
 export declare class SandboxBuilder {
   /** Start building a sandbox. Names are limited to 128 UTF-8 bytes. */
   constructor(name: string)
+  /** Select daemonless direct lifecycle ownership for this sandbox. */
+  direct(): this
+  /** Select supervised lifecycle ownership, optionally requiring an existing supervisor. */
+  supervised(requireRunning?: boolean | undefined | null): this
   /**
    * Set the rootfs image source. Accepts an OCI reference or a host
    * path (paths starting with `/`, `./`, `../` resolve as local; disk

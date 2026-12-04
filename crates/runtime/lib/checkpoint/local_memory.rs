@@ -32,6 +32,11 @@ pub struct LocalMemory {
     /// Accounting lease for anonymous Linux backing; bytes arrive through an owned descriptor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memfd_lease: Option<PathBuf>,
+    /// Host-owned supervised RAM grant. This carries identity, never a global lease pathname.
+    /// Only the private scoped branch protocol may introduce it; direct encodings omit it.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised_reservation: Option<super::MemoryReservationIdentity>,
     /// Native mapping geometry in guest-physical order.
     pub regions: Vec<CachedMemoryRegion>,
     /// Retained memory generation used only for incremental capture continuity.
@@ -84,6 +89,13 @@ pub(super) struct LocalMemoryCapture {
     pub(super) ram_backed: bool,
     #[cfg(target_os = "linux")]
     ram_publication: Option<super::local_memory_budget::Reservation>,
+    #[cfg(target_os = "linux")]
+    supervised_reservation: Option<super::MemoryReservationIdentity>,
+    // Retain the directory behind every procfs staging alias until TempDir has been dropped.
+    #[cfg(target_os = "linux")]
+    _scoped_output: Option<File>,
+    // Scoped disk generations belong to the host operation, not a runtime cache eviction scan.
+    scoped: bool,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -91,6 +103,16 @@ pub(super) struct LocalMemoryCapture {
 //--------------------------------------------------------------------------------------------------
 
 impl LocalMemory {
+    /// Whether the released local-restore flag must select a transferred anonymous backing.
+    /// Prepared named disk handoffs use their separate private descriptor identity.
+    pub fn has_descriptor_backing(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.supervised_reservation.is_some() {
+            return true;
+        }
+        self.memfd_lease.is_some()
+    }
+
     /// Reserve publication-to-pin ownership before asking the source to capture RAM.
     /// Stable lock inodes are never unlinked, so eviction cannot race a replacement lock.
     pub fn reserve(root: &Path, id: &str) -> io::Result<LocalMemoryReservation> {
@@ -120,6 +142,10 @@ impl LocalMemory {
 
     /// Reclaim only after pending handoff, retained-baseline and VM pins have been released.
     pub fn evict(&self) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        if self.supervised_reservation.is_some() {
+            return Ok(false);
+        }
         if self.memfd_lease.is_some() {
             // Anonymous bytes are released by the kernel after the last descriptor/mapping.
             // The next allocation reclaims the tiny unlocked accounting record.
@@ -130,6 +156,12 @@ impl LocalMemory {
 
     /// Acquire independent backing ownership before launching or mapping a child.
     pub fn pin(&self) -> io::Result<File> {
+        #[cfg(target_os = "linux")]
+        if self.supervised_reservation.is_some() {
+            return Err(io::Error::other(
+                "supervised RAM requires its granted descriptor",
+            ));
+        }
         if self.memfd_lease.is_some() {
             return Err(io::Error::other(
                 "anonymous branch memory requires its transferred descriptor",
@@ -140,7 +172,7 @@ impl LocalMemory {
             .ok_or_else(|| io::Error::other("local memory backing is missing"))
     }
 
-    fn length(&self) -> io::Result<u64> {
+    pub(super) fn length(&self) -> io::Result<u64> {
         let mut file_end = 0;
         let mut guest_end = 0;
         for region in &self.regions {
@@ -167,6 +199,24 @@ impl LocalMemory {
 
     /// Admit either named disk backing or an explicitly transferred, sealed anonymous object.
     pub fn pin_backing(&self, transferred: Option<&File>) -> io::Result<LocalMemoryPin> {
+        #[cfg(target_os = "linux")]
+        if let Some(reservation) = self.supervised_reservation {
+            validate_supervised_identity(reservation)?;
+            if self.memfd_lease.is_some() || !self.path.as_os_str().is_empty() {
+                return Err(io::Error::other("ambiguous supervised memory backing"));
+            }
+            let file = transferred
+                .ok_or_else(|| io::Error::other("missing supervised memory descriptor"))?;
+            validate_sealed_memory(file, self.length()?)?;
+            // The host enrolled this exact child before exporting its inherited handle.
+            // The runtime validates immutable bytes/geometry but never opens the host ledger.
+            return Ok(LocalMemoryPin {
+                memory: self.clone(),
+                _file: file.try_clone()?,
+                _lease: None,
+                _reclaim: ReclaimLocalMemory { path: None },
+            });
+        }
         if let Some(lease) = &self.memfd_lease {
             #[cfg(target_os = "linux")]
             {
@@ -200,6 +250,17 @@ impl LocalMemory {
                 path: Some(self.path.clone()),
             },
         })
+    }
+
+    /// Only the exact private prepared-memory validator constructs this no-path runtime pin.
+    #[cfg(all(target_os = "linux", any(feature = "runner", test)))]
+    pub(super) fn pin_prepared(&self, file: File) -> LocalMemoryPin {
+        LocalMemoryPin {
+            memory: self.clone(),
+            _file: file,
+            _lease: None,
+            _reclaim: ReclaimLocalMemory { path: None },
+        }
     }
 }
 
@@ -264,13 +325,7 @@ impl LocalMemoryCapture {
         baseline: Option<&LocalMemoryPin>,
         capacity: Option<u64>,
     ) -> io::Result<Self> {
-        Self::prepare_with_copy(
-            root,
-            id,
-            baseline,
-            capacity,
-            &mut microsandbox_utils::copy::fast_copy_without_sync,
-        )
+        Self::prepare_with_copy(root, id, baseline, capacity, &mut copy_local_baseline)
     }
 
     /// Only a descriptor-aware caller can select anonymous backing. An old request remains
@@ -291,6 +346,89 @@ impl LocalMemoryCapture {
             backing,
             &mut microsandbox_utils::copy::sparse_copy_file_without_sync,
         )
+    }
+
+    /// Capture into the source-local directory admitted for this exact host operation.
+    /// No global memory cache, accounting lease or sibling directory is opened here.
+    #[cfg(target_os = "linux")]
+    pub(super) fn prepare_scoped(
+        output: &File,
+        id: &str,
+        baseline: Option<&LocalMemoryPin>,
+        backing: Option<&File>,
+        reservation: Option<super::MemoryReservationIdentity>,
+    ) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+
+        let started = Instant::now();
+        let directory = output.metadata()?;
+        if !directory.is_dir()
+            || directory.uid() != unsafe { libc::geteuid() }
+            || directory.mode() & 0o022 != 0
+            || id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err(io::Error::other("invalid scoped memory output capability"));
+        }
+        // This alias resolves a retained directory capability in the runtime's private procfs;
+        // it is not a host-supplied pathname or an ambient source of filesystem authority.
+        let output_handle = output.try_clone()?;
+        let output = PathBuf::from(format!("/proc/self/fd/{}", output_handle.as_raw_fd()));
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let capacity = baseline.map(LocalMemoryPin::capacity).transpose()?;
+        let (backing, reservation) = match (backing, reservation) {
+            (None, None) => {
+                let mut capture = Self::prepare_disk_in(
+                    &output,
+                    page as u64,
+                    id,
+                    baseline,
+                    capacity,
+                    true,
+                    &mut copy_local_baseline,
+                )?;
+                capture._scoped_output = Some(output_handle);
+                return Ok(capture);
+            }
+            (Some(backing), Some(reservation)) => (backing, reservation),
+            _ => return Err(io::Error::other("incomplete supervised memory grant")),
+        };
+        validate_supervised_identity(reservation)?;
+        let capacity = capacity.ok_or_else(|| {
+            io::Error::other("supervised RAM grant requires exact retained geometry")
+        })?;
+        crate::memory_handoff::validate_bounded(backing, capacity)?;
+        if backing.metadata()?.blocks() != 0 {
+            return Err(io::Error::other("supervised RAM grant is not fresh"));
+        }
+        let baseline = baseline.expect("capacity came from retained baseline");
+        copy_bounded_baseline(baseline.file(), backing, capacity)?;
+        Ok(Self {
+            staging: private_capture_staging(&output)?,
+            file: backing.try_clone()?,
+            path: PathBuf::new(),
+            regions: baseline.memory.regions.clone(),
+            length: capacity,
+            incremental: true,
+            page_size: page as u64,
+            capacity: Some(capacity),
+            baseline: Some((baseline.memory.generation, baseline.memory.topology)),
+            reflink: false,
+            baseline_bytes: baseline.file().metadata()?.blocks().saturating_mul(512),
+            prepare_us: started.elapsed().as_micros(),
+            ram_backed: true,
+            ram_publication: None,
+            supervised_reservation: Some(reservation),
+            _scoped_output: Some(output_handle),
+            scoped: true,
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -350,11 +488,7 @@ impl LocalMemoryCapture {
                 return Ok(disk);
             }
         }
-        let staging = tempfile::Builder::new()
-            .prefix(".capture-")
-            .tempdir_in(&cache.root)?;
-        #[cfg(unix)]
-        microsandbox_utils::private_file::harden_existing_directory(staging.path())?;
+        let staging = private_capture_staging(&cache.root)?;
 
         Ok(Self {
             staging,
@@ -373,6 +507,9 @@ impl LocalMemoryCapture {
             prepare_us: started.elapsed().as_micros(),
             ram_backed: true,
             ram_publication: Some(reservation),
+            supervised_reservation: None,
+            _scoped_output: None,
+            scoped: false,
         })
     }
 
@@ -382,7 +519,32 @@ impl LocalMemoryCapture {
         baseline: Option<&LocalMemoryPin>,
         capacity: Option<u64>,
         copy: &mut impl FnMut(
+            &LocalMemoryPin,
             &Path,
+        ) -> io::Result<(u64, microsandbox_utils::copy::FastCopyStrategy)>,
+    ) -> io::Result<Self> {
+        let cache = MemoryCache::open_namespace(root.into(), "branches")?;
+        Self::prepare_disk_in(
+            &cache.root,
+            cache.page_size,
+            id,
+            baseline,
+            capacity,
+            false,
+            copy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_disk_in(
+        directory: &Path,
+        page_size: u64,
+        id: &str,
+        baseline: Option<&LocalMemoryPin>,
+        capacity: Option<u64>,
+        scoped: bool,
+        copy: &mut impl FnMut(
+            &LocalMemoryPin,
             &Path,
         ) -> io::Result<(u64, microsandbox_utils::copy::FastCopyStrategy)>,
     ) -> io::Result<Self> {
@@ -395,13 +557,8 @@ impl LocalMemoryCapture {
         {
             return Err(io::Error::other("local baseline exceeds memory capacity"));
         }
-        let cache = MemoryCache::open_namespace(root.into(), "branches")?;
-        let staging = tempfile::Builder::new()
-            .prefix(".capture-")
-            .tempdir_in(&cache.root)?;
-        #[cfg(unix)]
-        microsandbox_utils::private_file::harden_existing_directory(staging.path())?;
-        let path = cache.root.join(format!("{id}-{}.ram", cache.page_size));
+        let staging = private_capture_staging(directory)?;
+        let path = directory.join(format!("{id}-{page_size}.ram"));
         let temporary = staging.path().join("memory");
         let mut reflink = false;
         let mut baseline_bytes = 0;
@@ -419,16 +576,9 @@ impl LocalMemoryCapture {
             // This is a process-local handoff, not durable snapshot publication. On
             // non-reflink filesystems the ordinary copy helper flushes the entire RAM
             // backing, unnecessarily extending the source pause by seconds.
-            #[cfg(target_os = "linux")]
-            let source = if base.memory.memfd_lease.is_some() {
-                use std::os::fd::AsRawFd;
-                PathBuf::from(format!("/proc/self/fd/{}", base._file.as_raw_fd()))
-            } else {
-                base.memory.path.clone()
-            };
-            #[cfg(not(target_os = "linux"))]
-            let source = base.memory.path.clone();
-            let copied = copy(&source, &temporary);
+            // Linux consumes the retained inode, including memfd generations, without procfs.
+            // Reopening the diagnostic pathname could select a replacement after admission.
+            let copied = copy(base, &temporary);
             let (_, strategy) = copied?;
             reflink = strategy == microsandbox_utils::copy::FastCopyStrategy::Reflink;
             #[cfg(unix)]
@@ -462,7 +612,7 @@ impl LocalMemoryCapture {
                 .map(|base| base.memory.regions.clone())
                 .unwrap_or_default(),
             incremental: baseline.is_some(),
-            page_size: cache.page_size,
+            page_size,
             capacity,
             baseline: baseline.map(|base| (base.memory.generation, base.memory.topology)),
             baseline_bytes,
@@ -470,6 +620,11 @@ impl LocalMemoryCapture {
             ram_backed: false,
             #[cfg(target_os = "linux")]
             ram_publication: None,
+            #[cfg(target_os = "linux")]
+            supervised_reservation: None,
+            #[cfg(target_os = "linux")]
+            _scoped_output: None,
+            scoped,
         })
     }
 
@@ -477,10 +632,52 @@ impl LocalMemoryCapture {
         self.baseline
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn is_scoped(&self) -> bool {
+        self.scoped
+    }
+
+    /// Changed geometry may restart a scoped disk sink inside the same admitted directory.
+    /// A RAM aperture is immutable and charged for its original geometry; changing it needs
+    /// a new host admission rather than a silent global-cache or unaccounted-RAM fallback.
+    #[cfg(target_os = "linux")]
+    pub(super) fn reprepare_scoped_full(&self, id: &str) -> io::Result<Self> {
+        if self.supervised_reservation.is_some() {
+            return Err(io::Error::other(
+                "memory topology changed after supervised RAM admission",
+            ));
+        }
+        let output = self
+            ._scoped_output
+            .as_ref()
+            .ok_or_else(|| io::Error::other("capture has no scoped output capability"))?;
+        Self::prepare_scoped(output, id, None, None, None)
+    }
+
     /// A same-topology non-beneficial delta requires a complete image. Discard prepared bytes
     /// without touching the old generation or resuming a paused user VM. For changed/unknown
     /// topology, the caller must replace this sink with unknown-capacity disk preparation.
     pub(super) fn reset_to_full(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.supervised_reservation.is_some() {
+            use std::os::fd::AsRawFd;
+            // A bounded grant cannot truncate; clear all previous extents without changing
+            // its kernel-enforced aperture. Host accounting remains charged at full capacity.
+            if unsafe {
+                libc::fallocate(
+                    self.file.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    0,
+                    self.capacity.expect("bounded grant capacity") as i64,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            self.file.set_len(0)?;
+        }
+        #[cfg(not(target_os = "linux"))]
         self.file.set_len(0)?;
         self.regions.clear();
         self.length = 0;
@@ -550,6 +747,41 @@ impl LocalMemoryCapture {
         }
         self.file.set_len(self.length)?;
         #[cfg(target_os = "linux")]
+        if let Some(reservation) = self.supervised_reservation {
+            use std::os::fd::AsRawFd;
+            if self.capacity != Some(self.length) {
+                return Err(io::Error::other(
+                    "captured geometry differs from supervised RAM grant",
+                ));
+            }
+            if unsafe {
+                libc::fcntl(
+                    self.file.as_raw_fd(),
+                    libc::F_ADD_SEALS,
+                    crate::memory_handoff::MEMORY_SEALS,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            validate_sealed_memory(&self.file, self.length)?;
+            // F_SEAL_WRITE revokes mutation even through this original O_RDWR description.
+            // Keeping it avoids reopening procfs just to acquire a read-only alias in a jail.
+            return Ok(LocalMemoryPin {
+                memory: LocalMemory {
+                    path: PathBuf::new(),
+                    memfd_lease: None,
+                    supervised_reservation: Some(reservation),
+                    regions: self.regions,
+                    generation,
+                    topology,
+                },
+                _file: self.file,
+                _lease: None,
+                _reclaim: ReclaimLocalMemory { path: None },
+            });
+        }
+        #[cfg(target_os = "linux")]
         if let Some(publication) = self.ram_publication {
             use std::os::unix::fs::MetadataExt;
             let file = crate::memory_handoff::seal(&self.file)?;
@@ -559,6 +791,7 @@ impl LocalMemoryCapture {
                 memory: LocalMemory {
                     path: PathBuf::new(),
                     memfd_lease: Some(lease),
+                    supervised_reservation: None,
                     regions: self.regions,
                     generation,
                     topology,
@@ -580,9 +813,22 @@ impl LocalMemoryCapture {
         let file = open_pinned(&self.staging.path().join("memory"), self.length)?
             .ok_or_else(|| io::Error::other("capture staging disappeared"))?;
         drop(self.file);
+        let published_path = self.path;
         let memory = LocalMemory {
-            path: self.path,
+            path: if self.scoped {
+                // A /proc/self/fd alias belongs to this source process only. The host resolves
+                // this declared member under the admitted output directory and copies it into
+                // independently owned child storage before constructing a child launch path.
+                published_path
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("scoped RAM has no member name"))?
+                    .into()
+            } else {
+                published_path.clone()
+            },
             memfd_lease: None,
+            #[cfg(target_os = "linux")]
+            supervised_reservation: None,
             regions: self.regions,
             generation,
             topology,
@@ -590,9 +836,9 @@ impl LocalMemoryCapture {
         #[cfg(not(target_os = "linux"))]
         let file = open_pinned(&self.staging.path().join("memory"), self.length)?
             .ok_or_else(|| io::Error::other("capture staging disappeared"))?;
-        std::fs::hard_link(self.staging.path().join("memory"), &memory.path)?;
+        std::fs::hard_link(self.staging.path().join("memory"), &published_path)?;
         let reclaim = ReclaimLocalMemory {
-            path: Some(memory.path.clone()),
+            path: (!self.scoped).then(|| memory.path.clone()),
         };
         Ok(LocalMemoryPin {
             memory,
@@ -651,6 +897,125 @@ impl MemoryCaptureSink for LocalMemoryCapture {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+// Both disk and RAM captures create filesystem staging, even when the final RAM backing
+// is anonymous. Apply the same private directory policy before exposing either capture.
+#[cfg(feature = "runner")]
+fn private_capture_staging(directory: &Path) -> io::Result<tempfile::TempDir> {
+    let staging = tempfile::Builder::new()
+        .prefix(".capture-")
+        .tempdir_in(directory)?;
+    #[cfg(unix)]
+    microsandbox_utils::private_file::harden_existing_directory(staging.path())?;
+    Ok(staging)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_supervised_identity(identity: super::MemoryReservationIdentity) -> io::Result<()> {
+    if [identity.lineage, identity.boot, identity.grant].contains(&[0; 16]) {
+        return Err(io::Error::other(
+            "invalid supervised memory reservation identity",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_sealed_memory(file: &File, length: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || length == 0
+        || metadata.len() != length
+        || flags < 0
+        || flags & libc::O_ACCMODE == libc::O_WRONLY
+        || flags & libc::O_PATH != 0
+        || seals < 0
+        || seals & crate::memory_handoff::MEMORY_SEALS != crate::memory_handoff::MEMORY_SEALS
+    {
+        return Err(io::Error::other(
+            "invalid immutable supervised memory capability",
+        ));
+    }
+    Ok(())
+}
+
+/// Copy only populated source extents into a fresh fixed-size grant. The ordinary sparse
+/// copier truncates first, which is deliberately impossible after the host installs size seals.
+#[cfg(all(feature = "runner", target_os = "linux"))]
+fn copy_bounded_baseline(source: &File, target: &File, length: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileExt, MetadataExt};
+
+    let source_stat = source.metadata()?;
+    let target_stat = target.metadata()?;
+    if source_stat.len() != length
+        || target_stat.len() != length
+        || (source_stat.dev(), source_stat.ino()) == (target_stat.dev(), target_stat.ino())
+    {
+        return Err(io::Error::other(
+            "bounded memory copy has mismatched backing",
+        ));
+    }
+    let mut offset = 0_u64;
+    let mut buffer = vec![0_u8; 256 * 1024];
+    while offset < length {
+        let start = unsafe { libc::lseek(source.as_raw_fd(), offset as i64, libc::SEEK_DATA) };
+        if start < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            return Err(error);
+        }
+        let end = unsafe { libc::lseek(source.as_raw_fd(), start, libc::SEEK_HOLE) };
+        if end < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut current = start as u64;
+        let end = (end as u64).min(length);
+        if current < offset || current >= end {
+            return Err(io::Error::other("invalid bounded memory source extents"));
+        }
+        while current < end {
+            let count = (end - current).min(buffer.len() as u64) as usize;
+            source.read_exact_at(&mut buffer[..count], current)?;
+            target.write_all_at(&buffer[..count], current)?;
+            current += count as u64;
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "runner")]
+fn copy_local_baseline(
+    baseline: &LocalMemoryPin,
+    destination: &Path,
+) -> io::Result<(u64, microsandbox_utils::copy::FastCopyStrategy)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The destination is new staging owned by this capture. Never truncate a pre-existing
+        // entry or resolve a source path after its inode has already been pinned.
+        let destination = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(destination)?;
+        microsandbox_utils::copy::copy_file_handles_without_sync(&baseline._file, &destination)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Preserve the released platform clone strategy (notably APFS clonefile) outside Linux.
+        microsandbox_utils::copy::fast_copy_without_sync(&baseline.memory.path, destination)
+    }
+}
+
 /// Recheck pending handoff ownership before the shared backing-file eviction checks.
 pub(super) fn evict_local_memory(path: &Path) -> io::Result<bool> {
     // Direct captures can have ownership handles without an SDK handoff reservation.
@@ -681,6 +1046,243 @@ mod tests {
 
     fn range(start: u64, length: u64) -> GuestMemoryRange {
         GuestMemoryRange::new(start, length).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_staging_is_private_and_removed_on_drop() {
+        let parent = tempfile::tempdir().unwrap();
+        let staging = private_capture_staging(parent.path()).unwrap();
+        let path = staging.path().to_owned();
+        assert_eq!(path.parent(), Some(parent.path()));
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        drop(staging);
+        assert!(!path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn scoped_identity() -> super::super::MemoryReservationIdentity {
+        super::super::MemoryReservationIdentity {
+            lineage: [1; 16],
+            boot: [2; 16],
+            grant: [3; 16],
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn scoped_output() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        // The production host explicitly creates private grant directories. tempfile's
+        // default permissions depend on the launching shell and are not that admission.
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        directory
+    }
+
+    #[cfg(target_os = "linux")]
+    fn scoped_baseline(directory: &File, page: u64) -> LocalMemoryPin {
+        let mut capture =
+            LocalMemoryCapture::prepare_scoped(directory, "base", None, None, None).unwrap();
+        capture
+            .write_bytes(range(0, page), &vec![7; page as usize])
+            .unwrap();
+        capture.write_zero(range(page, page)).unwrap();
+        capture
+            .write_bytes(range(2 * page, page), &vec![9; page as usize])
+            .unwrap();
+        capture.finish(1, 1).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_disk_capture_retains_directory_and_publishes_only_relative_member() {
+        let dir = scoped_output();
+        let output = File::open(dir.path()).unwrap();
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let mut capture =
+            LocalMemoryCapture::prepare_scoped(&output, "source-local", None, None, None).unwrap();
+        drop(output);
+        capture
+            .write_bytes(range(0, page), &vec![7; page as usize])
+            .unwrap();
+        let captured = capture.finish(1, 1).unwrap();
+        assert_eq!(
+            captured.memory.path,
+            PathBuf::from(format!("source-local-{page}.ram"))
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(&captured.memory.path)).unwrap(),
+            vec![7; page as usize]
+        );
+        let encoded = serde_json::to_value(&captured.memory).unwrap();
+        assert!(encoded.get("supervised_reservation").is_none());
+        let member = dir.path().join(&captured.memory.path);
+        drop(captured);
+        assert!(member.exists(), "host operation owns scoped output cleanup");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_ram_capture_never_opens_global_lease_and_preserves_baseline() {
+        use std::os::unix::fs::FileExt;
+
+        let dir = scoped_output();
+        let output = File::open(dir.path()).unwrap();
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let baseline = scoped_baseline(&output, page);
+        let backing = crate::memory_handoff::create_bounded(3 * page).unwrap();
+        let identity = scoped_identity();
+        let mut capture = LocalMemoryCapture::prepare_scoped(
+            &output,
+            "delta",
+            Some(&baseline),
+            Some(&backing),
+            Some(identity),
+        )
+        .unwrap();
+        capture.write_zero(range(0, page)).unwrap();
+        capture
+            .write_bytes(range(2 * page, page), &vec![5; page as usize])
+            .unwrap();
+        let captured = capture.finish(2, 1).unwrap();
+        assert!(captured.memory.path.as_os_str().is_empty());
+        assert!(captured.memory.memfd_lease.is_none());
+        assert_eq!(captured.memory.supervised_reservation, Some(identity));
+        assert!(captured.memory.pin().is_err());
+        assert!(!captured.memory.evict().unwrap());
+        assert!(
+            backing.write_all_at(&[1], 0).is_err(),
+            "write seal revokes retained writable aliases"
+        );
+        let child = captured.memory.pin_backing(Some(&backing)).unwrap();
+        let mut bytes = vec![0; (3 * page) as usize];
+        child.file().read_exact_at(&mut bytes, 0).unwrap();
+        assert!(bytes[..(2 * page) as usize].iter().all(|byte| *byte == 0));
+        assert!(bytes[(2 * page) as usize..].iter().all(|byte| *byte == 5));
+        baseline.file().read_exact_at(&mut bytes, 0).unwrap();
+        assert!(bytes[..page as usize].iter().all(|byte| *byte == 7));
+        assert!(bytes[(2 * page) as usize..].iter().all(|byte| *byte == 9));
+        let mut ambiguous = captured.memory.clone();
+        ambiguous.memfd_lease = Some(dir.path().join("must-not-open.lease"));
+        assert!(ambiguous.pin_backing(Some(&backing)).is_err());
+        assert!(!dir.path().join("must-not-open.lease").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_full_reset_keeps_size_bound_and_erases_inherited_data() {
+        use std::os::unix::fs::FileExt;
+
+        let dir = scoped_output();
+        let output = File::open(dir.path()).unwrap();
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let baseline = scoped_baseline(&output, page);
+        let backing = crate::memory_handoff::create_bounded(3 * page).unwrap();
+        let mut capture = LocalMemoryCapture::prepare_scoped(
+            &output,
+            "full",
+            Some(&baseline),
+            Some(&backing),
+            Some(scoped_identity()),
+        )
+        .unwrap();
+        capture.reset_to_full().unwrap();
+        assert_eq!(backing.metadata().unwrap().len(), 3 * page);
+        assert!(backing.set_len(0).is_err());
+        assert!(backing.set_len(4 * page).is_err());
+        assert!(capture.write_zero(range(0, 4 * page)).is_err());
+        capture.write_zero(range(0, 3 * page)).unwrap();
+        let captured = capture.finish(2, 1).unwrap();
+        let mut bytes = vec![1; (3 * page) as usize];
+        captured.file().read_exact_at(&mut bytes, 0).unwrap();
+        assert!(bytes.iter().all(|byte| *byte == 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_ram_rejects_unknown_geometry_incomplete_grants_and_unsealed_adoption() {
+        let dir = scoped_output();
+        let output = File::open(dir.path()).unwrap();
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let backing = crate::memory_handoff::create_bounded(3 * page).unwrap();
+        let identity = scoped_identity();
+        assert!(
+            LocalMemoryCapture::prepare_scoped(
+                &output,
+                "unknown",
+                None,
+                Some(&backing),
+                Some(identity)
+            )
+            .is_err()
+        );
+        let baseline = scoped_baseline(&output, page);
+        assert!(
+            LocalMemoryCapture::prepare_scoped(
+                &output,
+                "missing",
+                Some(&baseline),
+                Some(&backing),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            LocalMemoryCapture::prepare_scoped(
+                &output,
+                "missing",
+                Some(&baseline),
+                None,
+                Some(identity)
+            )
+            .is_err()
+        );
+        let mut metadata = baseline.memory.clone();
+        metadata.path = PathBuf::new();
+        metadata.supervised_reservation = Some(identity);
+        assert!(metadata.pin_backing(Some(&backing)).is_err());
+        assert!(metadata.pin_backing(None).is_err());
+        let wrong = crate::memory_handoff::create_bounded(page).unwrap();
+        assert!(
+            LocalMemoryCapture::prepare_scoped(
+                &output,
+                "wrong",
+                Some(&baseline),
+                Some(&wrong),
+                Some(identity)
+            )
+            .is_err()
+        );
+        let regular = File::create(dir.path().join("regular")).unwrap();
+        assert!(LocalMemoryCapture::prepare_scoped(&regular, "regular", None, None, None).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn baseline_copy_uses_the_pinned_inode_after_path_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = MemoryCache::open(dir.path()).unwrap().page_size;
+        let mut capture = LocalMemoryCapture::new(dir.path(), "pinned-base", None).unwrap();
+        capture
+            .write_bytes(range(0, page), &vec![7; page as usize])
+            .unwrap();
+        let baseline = capture.finish(1, 1).unwrap();
+        std::fs::remove_file(&baseline.memory.path).unwrap();
+        std::fs::write(&baseline.memory.path, vec![9; page as usize]).unwrap();
+
+        let child = LocalMemoryCapture::new(dir.path(), "pinned-child", Some(&baseline))
+            .unwrap()
+            .finish(2, 1)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&child.memory.path).unwrap(),
+            vec![7; page as usize]
+        );
+        assert_eq!(
+            std::fs::read(&baseline.memory.path).unwrap(),
+            vec![9; page as usize]
+        );
     }
 
     #[test]

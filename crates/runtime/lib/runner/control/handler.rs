@@ -12,6 +12,8 @@ use microsandbox_protocol::{
 /// Host-only VM control and secret state; never exposed to the guest agent.
 #[derive(Clone)]
 pub struct ControlContext {
+    /// Set by the trusted launcher, never inferred from a client's requested profile.
+    pub(crate) supervisor_owns_labels: bool,
     /// Shared authority for lifecycle, revision fencing, and host mutations.
     pub executor: std::sync::Arc<super::executor::RuntimeControlExecutor>,
 }
@@ -106,9 +108,12 @@ pub(crate) enum Reply {
     Checkpoint(CheckpointResult),
     DiskCheckpoint(DiskCheckpointState),
     Branch(BranchResult),
+    ScopedBranch(BranchCaptureScopedResult),
     Pause(PauseState),
     RootDisk(RootDiskState),
     DiskCompact(DiskCompactionResult),
+    RuntimeState(RuntimeState),
+    Fenced(FencedResult),
     Error(ControlError),
 }
 
@@ -166,12 +171,164 @@ impl Reply {
                 Envelope::new(generation, "control.disk.checkpoint.result", value)
             }
             Self::Branch(value) => Envelope::new(generation, "control.branch.result", value),
+            Self::ScopedBranch(value) => {
+                Envelope::new(generation, "control.branch.capture-scoped.result", value)
+            }
             Self::Pause(value) => Envelope::new(generation, "control.pause.state", value),
             Self::RootDisk(value) => Envelope::new(generation, "control.root-disk.state", value),
             Self::DiskCompact(value) => {
                 Envelope::new(generation, "control.disk.compact.result", value)
             }
+            Self::RuntimeState(value) => Envelope::new(generation, "control.runtime.state", value),
+            Self::Fenced(value) => Envelope::new(generation, "control.execute.result", value),
             Self::Error(value) => Envelope::new(generation, "control.error", value),
+        }
+    }
+}
+
+impl ControlContext {
+    fn handle_fenced(&self, request: FencedRequest) -> Response {
+        let command_envelope = match Envelope::decode(&request.command) {
+            Ok(envelope) if (1..=2).contains(&envelope.v) => envelope,
+            _ => {
+                return Response::error(
+                    ControlError::rejected("invalid_request", "invalid nested control command"),
+                    "invalid nested control command",
+                );
+            }
+        };
+        let command_generation = command_envelope.v;
+        if command_envelope.t == microsandbox_protocol::labels::LABELS_REQUEST
+            && command_generation >= 2
+        {
+            if self.supervisor_owns_labels {
+                return Response::error(
+                    ControlError::rejected(
+                        "supervisor_required",
+                        "jailed label edits require the owning supervisor",
+                    ),
+                    "jailed label edits require the owning supervisor",
+                );
+            }
+            let Ok(labels_request) =
+                microsandbox_protocol::labels::decode_request(&command_envelope)
+            else {
+                return Response::error(
+                    ControlError::rejected("invalid_request", "invalid label update payload"),
+                    "invalid label update payload",
+                );
+            };
+            return match self.executor.execute_fenced_framed(&request, |state| {
+                let (inner_ok, reply) =
+                    match self.executor.labels_request_locked(state, labels_request) {
+                        Ok(response) => (true, Reply::Labels(response)),
+                        Err(error) => (false, Reply::Error(error)),
+                    };
+                let bytes = reply
+                    .envelope(command_generation)
+                    .and_then(|envelope| envelope.encode())
+                    .map_err(|_| {
+                        ControlError::rejected(
+                            "invalid_response",
+                            "control result could not be encoded",
+                        )
+                    })?;
+                Ok((inner_ok, bytes))
+            }) {
+                Ok(fenced) => Response {
+                    json: JsonControlResponse::default(),
+                    framed: Reply::Fenced(fenced),
+                },
+                Err(error) => {
+                    let message = error.message.clone();
+                    Response::error(error, message)
+                }
+            };
+        }
+        if command_envelope.t == microsandbox_protocol::resize::RESIZE_REQUEST
+            && command_generation >= 2
+        {
+            let Ok(resize_request) =
+                command_envelope.payload::<microsandbox_protocol::resize::ResizeRequest>()
+            else {
+                return Response::error(
+                    ControlError::rejected("invalid_request", "invalid resize payload"),
+                    "invalid resize payload",
+                );
+            };
+            return match self.executor.execute_fenced_framed(&request, |state| {
+                let (inner_ok, reply) =
+                    match self.executor.resize_request_locked(state, resize_request) {
+                        Ok(response) => (true, Reply::Resize(response)),
+                        Err(error) => (false, Reply::Error(error)),
+                    };
+                let bytes = reply
+                    .envelope(command_generation)
+                    .and_then(|envelope| envelope.encode())
+                    .map_err(|_| {
+                        ControlError::rejected(
+                            "invalid_response",
+                            "control result could not be encoded",
+                        )
+                    })?;
+                Ok((inner_ok, bytes))
+            }) {
+                Ok(fenced) => Response {
+                    json: JsonControlResponse::default(),
+                    framed: Reply::Fenced(fenced),
+                },
+                Err(error) => {
+                    let message = error.message.clone();
+                    Response::error(error, message)
+                }
+            };
+        }
+        let operation = match ControlOperation::from_envelope(&command_envelope, command_generation)
+        {
+            Ok(operation) => operation,
+            Err(_) => {
+                return Response::error(
+                    ControlError::rejected("invalid_request", "invalid nested control command"),
+                    "invalid nested control command",
+                );
+            }
+        };
+        let mutation = is_mutation(&operation);
+        let command = match operation_to_legacy(operation) {
+            Ok(command) => command,
+            Err(error) => return Response::error(error, "invalid nested control command"),
+        };
+        let result = self.executor.execute(crate::control::ControlEnvelope {
+            protocol_version: crate::control::CONTROL_PROTOCOL_VERSION,
+            request_id: request.request_id,
+            runtime_boot_id: request.runtime_boot_id,
+            expected_revision: request.expected_revision,
+            operation_id: request.operation_id,
+            command,
+        });
+        let reply = result_to_reply(result.response, mutation, command_generation);
+        let response = match reply
+            .envelope(command_generation)
+            .and_then(|envelope| envelope.encode())
+        {
+            Ok(response) => response,
+            Err(_) => {
+                return Response::error(
+                    ControlError::rejected(
+                        "invalid_response",
+                        "control result could not be encoded",
+                    ),
+                    "control result could not be encoded",
+                );
+            }
+        };
+        Response {
+            json: JsonControlResponse::default(),
+            framed: Reply::Fenced(FencedResult {
+                request_id: result.request_id,
+                runtime: runtime_state(result.runtime),
+                response,
+            }),
         }
     }
 }
@@ -192,6 +349,14 @@ impl Handler for ControlContext {
         &self,
         request: microsandbox_protocol::labels::LabelsRequest,
     ) -> Result<microsandbox_protocol::labels::LabelsResponse, ControlError> {
+        // This includes Hello: "unsupported_operation" invites compatibility clients
+        // to attempt a legacy catalog write. This is an ownership rule, not lack of support.
+        if self.supervisor_owns_labels {
+            return Err(ControlError::rejected(
+                "supervisor_required",
+                "jailed label edits require the owning supervisor",
+            ));
+        }
         self.executor.labels_request(request)
     }
 
@@ -221,133 +386,20 @@ impl Handler for ControlContext {
     }
 
     fn handle(&self, request: ControlOperation, generation: u8) -> Response {
-        // Both transports enter the release's executor. Framed traffic cannot
-        // bypass a checkpoint, resident pause, or revision ownership fence.
-        let mutation = !matches!(
-            request,
-            ControlOperation::GenerationOne(
-                ControlRequest::Capabilities
-                    | ControlRequest::MemoryState
-                    | ControlRequest::CpuState
-            ) | ControlOperation::PauseState
-        );
-        let command = match operation_to_legacy(request) {
-            Ok(command) => command,
-            Err(error) => return Response::error(error, "invalid control request payload"),
-        };
-        let result = self.executor.execute_legacy(command);
-        let error = || ControlError {
-            code: result
-                .error_code
-                .clone()
-                .unwrap_or_else(|| "operation_failed".into()),
-            message: result
-                .error
-                .clone()
-                .unwrap_or_else(|| "control operation failed".into()),
-            effect: if mutation
-                && !matches!(
-                    result.error_code.as_deref(),
-                    Some("configuration_not_applied" | "memory_pressure")
-                ) {
-                ErrorEffect::Unknown
-            } else {
-                ErrorEffect::None
+        match request {
+            ControlOperation::RuntimeState => Response {
+                json: JsonControlResponse::default(),
+                framed: Reply::RuntimeState(runtime_state(self.executor.state())),
             },
-        };
-        let framed = if let Some(secrets) = result.secret_result.clone() {
-            Reply::Secrets(secrets)
-        } else if let Some(checkpoint) = result.checkpoint.clone() {
-            Reply::Checkpoint(CheckpointResult {
-                checkpoint: Some(CheckpointState {
-                    configuration: checkpoint.configuration,
-                    checkpoint_id: checkpoint.checkpoint_id,
-                    checkpoint_root: checkpoint.checkpoint_root,
-                    path: checkpoint.path,
-                    memory_mode: checkpoint.memory_mode,
-                    memory_logical_bytes: checkpoint.memory_logical_bytes,
-                    memory_emitted_bytes: checkpoint.memory_emitted_bytes,
-                }),
-                recovery_error: (!result.ok).then(|| result.error.clone()).flatten(),
-            })
-        } else if !result.ok {
-            Reply::Error(error())
-        } else if let Some(caps) = result.capabilities {
-            let capabilities = RuntimeCapabilities {
-                resize_operations: caps.resize_operations,
-                configuration_capture: caps.configuration_capture,
-                configuration_block_capacity: caps.configuration_block_capacity,
-                configuration_exec_limits: caps.configuration_exec_limits,
-                configuration_freeze_resources: caps.configuration_freeze_resources,
-                configuration_storage: caps.configuration_storage,
-                root_disk_grow: caps.root_disk_grow,
-                guest_flush_policy: caps.guest_flush_policy,
-                optional_disk_integrity: caps.optional_disk_integrity,
-                branch_create: caps.branch_create,
-                branch_memfd: caps.branch_memfd,
-                pause_resume: caps.pause_resume,
-                disk_compact: caps.disk_compact,
-                disk_compact_owned: caps.disk_compact_owned,
-                cpu_resize: caps.cpu_resize,
-                memory_resize: caps.memory_resize,
-                secrets_update: caps.secrets_update,
-                checkpoint_create: caps.checkpoint_create,
-                disk_checkpoint_create: caps.disk_checkpoint_create,
-            };
-            if generation >= 2 {
-                Reply::RuntimeCapabilities(capabilities)
-            } else {
-                Reply::Capabilities(capabilities.generation_one())
+            ControlOperation::Fenced(request) => self.handle_fenced(request),
+            ControlOperation::BranchCaptureScoped(request) => {
+                let result = self.executor.execute_scoped(request);
+                Response {
+                    json: JsonControlResponse::default(),
+                    framed: result_to_reply(result.response, true, generation),
+                }
             }
-        } else if let Some(state) = result.memory {
-            Reply::Memory(MemoryState {
-                boot_mib: state.boot_mib,
-                target_mib: state.target_mib,
-                current_mib: state.current_mib,
-                max_mib: state.max_mib,
-            })
-        } else if let Some(state) = result.cpu {
-            Reply::Cpu(CpuState {
-                possible: state.possible,
-                requested_online: state.requested_online,
-                actual_online: state.actual_online,
-                enforced: state.enforced,
-            })
-        } else if let Some(state) = result.disk_checkpoint {
-            Reply::DiskCheckpoint(DiskCheckpointState {
-                configuration: state.configuration,
-                checkpoint_id: state.checkpoint_id,
-                path: state.path,
-                disk: state.disk,
-                owned_volumes: state.owned_volumes,
-            })
-        } else if let Some(path) = result.branch {
-            Reply::Branch(BranchResult { path })
-        } else if let Some(state) = result.pause {
-            Reply::Pause(PauseState {
-                paused: state.paused,
-                recovery_required: state.recovery_required,
-                capture_unavailable: state.capture_unavailable,
-            })
-        } else if let Some(state) = result.root_disk {
-            Reply::RootDisk(RootDiskState {
-                filesystem_bytes: state.filesystem_bytes,
-                device_bytes: state.device_bytes,
-                total_us: state.total_us,
-                pause_us: state.pause_us,
-                guest_us: state.guest_us,
-            })
-        } else if let Some(result) = result.compaction {
-            Reply::DiskCompact(result)
-        } else {
-            Reply::Error(ControlError::rejected(
-                "invalid_response",
-                "runtime omitted control result",
-            ))
-        };
-        Response {
-            json: JsonControlResponse::default(),
-            framed,
+            request => handle_operation(self, request, generation),
         }
     }
 }
@@ -355,6 +407,180 @@ impl Handler for ControlContext {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+fn handle_operation(
+    context: &ControlContext,
+    request: ControlOperation,
+    generation: u8,
+) -> Response {
+    // Both transports enter the release's executor. Framed traffic cannot
+    // bypass a checkpoint, resident pause, or revision ownership fence.
+    let mutation = is_mutation(&request);
+    let command = match operation_to_legacy(request) {
+        Ok(command) => command,
+        Err(error) => return Response::error(error, "invalid control request payload"),
+    };
+    let result = context.executor.execute_legacy(command);
+    let mut framed = result_to_reply(result, mutation, generation);
+    if let Reply::RuntimeCapabilities(capabilities) = &mut framed {
+        capabilities.branch_capture_scoped =
+            generation >= 4 && context.executor.supports_scoped_branch();
+    }
+    Response {
+        json: JsonControlResponse::default(),
+        framed,
+    }
+}
+
+fn is_mutation(operation: &ControlOperation) -> bool {
+    !matches!(
+        operation,
+        ControlOperation::GenerationOne(
+            ControlRequest::Capabilities | ControlRequest::MemoryState | ControlRequest::CpuState
+        ) | ControlOperation::PauseState
+            | ControlOperation::RuntimeState
+    )
+}
+
+fn runtime_state(state: crate::control::RuntimeControlState) -> RuntimeState {
+    RuntimeState {
+        runtime_boot_id: state.runtime_boot_id,
+        revision: state.revision,
+        lifecycle: match state.lifecycle {
+            crate::control::RuntimeLifecycle::Running => RuntimeLifecycleState::Running,
+            crate::control::RuntimeLifecycle::Quiescing => RuntimeLifecycleState::Quiescing,
+            crate::control::RuntimeLifecycle::Quiesced => RuntimeLifecycleState::Quiesced,
+            crate::control::RuntimeLifecycle::Retiring => RuntimeLifecycleState::Retiring,
+        },
+    }
+}
+
+fn result_to_reply(
+    result: crate::control::ControlResponse,
+    mutation: bool,
+    generation: u8,
+) -> Reply {
+    let rejected_before_effect = result.error_code.as_deref().is_some_and(|code| {
+        matches!(
+            code,
+            "request_id_conflict"
+                | "unsupported_protocol"
+                | "invalid_identifier"
+                | "stale_runtime_boot"
+                | "revision_conflict"
+                | "configuration_not_applied"
+                | "memory_pressure"
+        )
+    });
+    let error = || ControlError {
+        code: result
+            .error_code
+            .clone()
+            .unwrap_or_else(|| "operation_failed".into()),
+        message: result
+            .error
+            .clone()
+            .unwrap_or_else(|| "control operation failed".into()),
+        effect: if mutation && !rejected_before_effect {
+            ErrorEffect::Unknown
+        } else {
+            ErrorEffect::None
+        },
+    };
+    if let Some(secrets) = result.secret_result.clone() {
+        Reply::Secrets(secrets)
+    } else if let Some(checkpoint) = result.checkpoint.clone() {
+        Reply::Checkpoint(CheckpointResult {
+            checkpoint: Some(CheckpointState {
+                configuration: checkpoint.configuration,
+                checkpoint_id: checkpoint.checkpoint_id,
+                checkpoint_root: checkpoint.checkpoint_root,
+                path: checkpoint.path,
+                memory_mode: checkpoint.memory_mode,
+                memory_logical_bytes: checkpoint.memory_logical_bytes,
+                memory_emitted_bytes: checkpoint.memory_emitted_bytes,
+            }),
+            recovery_error: (!result.ok).then(|| result.error.clone()).flatten(),
+        })
+    } else if !result.ok {
+        Reply::Error(error())
+    } else if let Some(scoped) = result.scoped_branch {
+        Reply::ScopedBranch(scoped)
+    } else if let Some(caps) = result.capabilities {
+        let capabilities = RuntimeCapabilities {
+            resize_operations: caps.resize_operations,
+            configuration_capture: caps.configuration_capture,
+            configuration_block_capacity: caps.configuration_block_capacity,
+            configuration_exec_limits: caps.configuration_exec_limits,
+            configuration_freeze_resources: caps.configuration_freeze_resources,
+            configuration_storage: caps.configuration_storage,
+            root_disk_grow: caps.root_disk_grow,
+            guest_flush_policy: caps.guest_flush_policy,
+            optional_disk_integrity: caps.optional_disk_integrity,
+            branch_create: caps.branch_create,
+            branch_memfd: caps.branch_memfd,
+            branch_capture_scoped: false,
+            pause_resume: caps.pause_resume,
+            disk_compact: caps.disk_compact,
+            disk_compact_owned: caps.disk_compact_owned,
+            cpu_resize: caps.cpu_resize,
+            memory_resize: caps.memory_resize,
+            secrets_update: caps.secrets_update,
+            checkpoint_create: caps.checkpoint_create,
+            disk_checkpoint_create: caps.disk_checkpoint_create,
+        };
+        if generation >= 2 {
+            Reply::RuntimeCapabilities(capabilities)
+        } else {
+            Reply::Capabilities(capabilities.generation_one())
+        }
+    } else if let Some(state) = result.memory {
+        Reply::Memory(MemoryState {
+            boot_mib: state.boot_mib,
+            target_mib: state.target_mib,
+            current_mib: state.current_mib,
+            max_mib: state.max_mib,
+        })
+    } else if let Some(state) = result.cpu {
+        Reply::Cpu(CpuState {
+            possible: state.possible,
+            requested_online: state.requested_online,
+            actual_online: state.actual_online,
+            enforced: state.enforced,
+        })
+    } else if let Some(state) = result.disk_checkpoint {
+        Reply::DiskCheckpoint(DiskCheckpointState {
+            configuration: state.configuration,
+            checkpoint_id: state.checkpoint_id,
+            path: state.path,
+            disk: state.disk,
+            owned_volumes: state.owned_volumes,
+        })
+    } else if let Some(path) = result.branch {
+        Reply::Branch(BranchResult { path })
+    } else if let Some(state) = result.pause {
+        Reply::Pause(PauseState {
+            paused: state.paused,
+            recovery_required: state.recovery_required,
+            capture_unavailable: state.capture_unavailable,
+        })
+    } else if let Some(state) = result.root_disk {
+        Reply::RootDisk(RootDiskState {
+            filesystem_bytes: state.filesystem_bytes,
+            device_bytes: state.device_bytes,
+            total_us: state.total_us,
+            pause_us: state.pause_us,
+            guest_us: state.guest_us,
+        })
+    } else if let Some(result) = result.compaction {
+        Reply::DiskCompact(result)
+    } else {
+        Reply::Error(ControlError::rejected(
+            "invalid_response",
+            "runtime omitted control result",
+        ))
+    }
+}
 
 fn operation_to_legacy(
     operation: ControlOperation,
@@ -438,6 +664,14 @@ fn operation_to_legacy(
                 })?,
             dry_run: request.dry_run,
         },
+        ControlOperation::RuntimeState
+        | ControlOperation::Fenced(_)
+        | ControlOperation::BranchCaptureScoped(_) => {
+            return Err(ControlError::rejected(
+                "invalid_request",
+                "control wrapper cannot be nested as an operation",
+            ));
+        }
     })
 }
 

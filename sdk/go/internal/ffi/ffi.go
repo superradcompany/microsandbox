@@ -2182,7 +2182,9 @@ type CreateOptions struct {
 	RegistryAuth         *RegistryAuthOptions `json:"registry_auth,omitempty"`
 	// RegistryAnonymous pulls without credentials. Mutually exclusive with
 	// RegistryAuth; libraries that predate it reject the request.
-	RegistryAnonymous bool `json:"registry_anonymous,omitempty"`
+	RegistryAnonymous     bool   `json:"registry_anonymous,omitempty"`
+	Mode                  string `json:"mode,omitempty"`
+	SupervisorStartPolicy string `json:"supervisor_start_policy,omitempty"`
 	// RegistryInsecure pulls over plain HTTP instead of HTTPS.
 	RegistryInsecure bool `json:"registry_insecure,omitempty"`
 	// RegistryCACerts holds PEM-encoded CA root certificate bundles trusted

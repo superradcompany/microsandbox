@@ -7,7 +7,7 @@ use microsandbox_filesystem::DynFileSystem;
 
 use super::{
     AgentConsoleBackend, AgentConsoleBackends, AgentTransportProfile, Config, ConsoleSharedState,
-    HostPlacement, TrampolineRootfsGuard, VmBuildOutput, VmBuildRuntime, VmConfig, build_vm,
+    TrampolineRootfsGuard, VmBuildOutput, VmBuildRuntime, VmConfig, build_vm,
 };
 use crate::RuntimeResult;
 use crate::ipc::acquire_lifecycle_guard;
@@ -156,7 +156,7 @@ fn build(config: &mut Config) -> RuntimeResult<VmBuildOutput> {
         rootfs_dirs: Vec::new(),
     };
     build_vm(
-        config,
+        &mut config.vm_build_config(),
         AgentConsoleBackends {
             control: AgentConsoleBackend::new(Arc::new(ConsoleSharedState::new())),
             bulk: None,
@@ -166,12 +166,10 @@ fn build(config: &mut Config) -> RuntimeResult<VmBuildOutput> {
         VmBuildRuntime {
             tokio_handle: tokio::runtime::Handle::current(),
             startup_progress: Arc::new(|_| {}),
+            #[cfg(target_os = "linux")]
+            jailed: false,
         },
-        HostPlacement {
-            vcpu_targets: None,
-            required: false,
-            numa_topology: None,
-        },
+        crate::cpu::PreparedCpuPlacement::default(),
         None,
         &mut trampoline_rootfs.rootfs_dirs,
     )
@@ -180,6 +178,8 @@ fn build(config: &mut Config) -> RuntimeResult<VmBuildOutput> {
 fn config(directory: &Path) -> Config {
     crate::checkpoint::layout::initialize_new(&directory.join("runtime")).unwrap();
     Config {
+        runtime_supervision: None,
+        runtime_state_files: None,
         agent_transport: AgentTransportProfile::Combined,
         sandbox_name: "custom-backends".into(),
         retention_source: None,

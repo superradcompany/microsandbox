@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use microsandbox_control_client::{
     CompatibleControlRequest, ControlClientError, ControlConnection, ControlMode, ErrorKind,
-    ManageLabels, RequestOptions,
+    Fenced, GetRuntimeState, ManageLabels, RequestOptions,
 };
 
 use super::registry::{Entry, SharedError};
@@ -285,11 +285,45 @@ impl ControlSession {
         if self.entry.invalidated.is_cancelled() {
             return Err(Arc::new(ControlClientError::RuntimeChanged));
         }
-        match self
-            .connection
-            .request_typed_with(request, |_| options)
+        let response = if let Some(fence) = crate::supervisor::next_effect_control_fence() {
+            async {
+                let client = self.connection.framed()?;
+                // One operation budget covers the fencing observation and mutation. In
+                // particular, captures must retain their extended request timeout.
+                let timeout = options
+                    .request_timeout
+                    .unwrap_or(microsandbox_protocol::control::DEFAULT_REQUEST_TIMEOUT);
+                let started = tokio::time::Instant::now();
+                let state = client
+                    .request_typed_with(&GetRuntimeState, |options| {
+                        options.request_timeout(timeout)
+                    })
+                    .await?;
+                let request = Fenced::new(request, fence.request_id, &state.runtime_boot_id)
+                    .expected_revision(state.revision)
+                    .operation_id(fence.operation_id);
+                client
+                    .request_typed_with(&request, |options| {
+                        options.request_timeout(timeout.saturating_sub(started.elapsed()))
+                    })
+                    .await
+                    .map(|(response, _state)| response)
+            }
             .await
-        {
+        } else {
+            self.connection
+                .request_typed_with(request, |_| options)
+                .await
+        };
+        self.finish_request(response).await
+    }
+
+    /// A malformed or interrupted transport invalidates the shared session for every request kind.
+    async fn finish_request<T>(
+        &self,
+        response: Result<T, ControlClientError>,
+    ) -> Result<T, SharedError> {
+        match response {
             Ok(response) => Ok(response),
             Err(error) => {
                 let invalidate = match &error {
@@ -303,6 +337,7 @@ impl ControlSession {
                             | ErrorKind::InvalidData
                     ),
                     ControlClientError::RuntimeChanged
+                    | ControlClientError::InvalidFencedResponse
                     | ControlClientError::InvalidJsonResponse { .. }
                     | ControlClientError::InvalidResponse { .. } => true,
                     _ => false,
@@ -314,6 +349,59 @@ impl ControlSession {
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Read control-generation-three state without wrapping the observation as an external effect.
+    pub(crate) async fn runtime_state(
+        &self,
+    ) -> Result<microsandbox_control_client::RuntimeState, SharedError> {
+        if self.entry.invalidated.is_cancelled() {
+            return Err(Arc::new(ControlClientError::RuntimeChanged));
+        }
+        let result = async {
+            let client = self.connection.framed()?;
+            client.request_typed(&GetRuntimeState).await
+        }
+        .await;
+        self.finish_request(result).await
+    }
+
+    /// Gen4 already contains its complete fence; never wrap it in gen3 or fall back to JSON.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn capture_scoped(
+        &self,
+        request: &microsandbox_control_client::CaptureBranchScoped,
+    ) -> Result<microsandbox_protocol::control::BranchCaptureScopedResult, SharedError> {
+        if self.entry.invalidated.is_cancelled() || !self.capabilities().branch_capture_scoped {
+            return Err(Arc::new(ControlClientError::RuntimeChanged));
+        }
+        let response = async {
+            let client = self.connection.framed()?;
+            client
+                .request_typed_with(request, |options| {
+                    options.request_timeout(CAPTURE_REQUEST_TIMEOUT)
+                })
+                .await
+        }
+        .await;
+        self.finish_request(response).await
+    }
+
+    /// Last independently adopted geometry of this exact source boot, never a runtime path.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn branch_capacity(&self, boot: [u8; 16]) -> Option<u64> {
+        self.entry.branch_capacity.lock().ok().and_then(|value| {
+            value
+                .filter(|(identity, _)| *identity == boot)
+                .map(|(_, capacity)| capacity)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_branch_capacity(&self, boot: [u8; 16], capacity: u64) {
+        if let Ok(mut value) = self.entry.branch_capacity.lock() {
+            *value = Some((boot, capacity));
         }
     }
 }

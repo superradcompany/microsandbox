@@ -155,7 +155,9 @@ mod tests {
                 let db = database(desired, Some(active)).await;
                 let before = saved_state(&db).await;
 
-                let error = Migrator::down(&db, Some(1)).await.unwrap_err();
+                // Exercise this migration directly so newer migrations appended after it do not
+                // change which downgrade guard this focused test reaches first.
+                let error = Migration.down(&SchemaManager::new(&db)).await.unwrap_err();
 
                 let message = error.to_string();
                 assert!(
@@ -180,15 +182,15 @@ mod tests {
                 let db = database(&raw, active).await;
                 let before = saved_state(&db).await;
 
-                Migrator::down(&db, Some(1)).await.unwrap();
+                // Keep this test independent of migrations appended after the guest-clock marker.
+                Migration.down(&SchemaManager::new(&db)).await.unwrap();
 
                 let after = saved_state(&db).await;
                 assert_eq!(after.0, before.0);
                 assert_eq!(after.1, before.1);
-                assert_eq!(after.2.len() + 1, before.2.len());
-                assert!(!after.2.iter().any(|id| id == Migration.name()));
+                assert_eq!(after.2, before.2);
 
-                Migrator::up(&db, Some(1)).await.unwrap();
+                Migration.up(&SchemaManager::new(&db)).await.unwrap();
                 assert_eq!(saved_state(&db).await, before);
             }
         }

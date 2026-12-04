@@ -13,6 +13,8 @@ mod file_identity;
 mod group;
 #[cfg(test)]
 mod historical_recovery_tests;
+#[cfg(target_os = "linux")]
+pub(crate) mod independent;
 mod lease;
 pub(crate) mod lineage;
 mod metadata;
@@ -48,4 +50,4 @@ pub(crate) use restore::{
 
 pub(crate) use archive::save_snapshot_expected;
 pub(crate) use dispatch::{anchor_archive_selector_in, load_group_admitted, load_many_admitted};
-pub(super) use store::looks_like_path;
+pub(crate) use store::looks_like_path;

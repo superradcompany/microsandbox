@@ -1,10 +1,9 @@
 //! The local modification engine: it plans a patch against the persisted
 //! config and applies it live, to the persisted config, or through a restart.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
+#[cfg(feature = "net")]
+use std::collections::HashMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use microsandbox_control_client::{
     GrowRootDisk, SecretsResult, SetCpuTarget, SetMemoryTarget, UpdateSecrets,
@@ -409,16 +408,11 @@ pub(super) async fn dry_run(
 
 /// Apply `builder`'s patch to a local sandbox: live changes first, then the
 /// persisted config, then a restart when the policy asks for one.
+/// Callers hold `builder.refresh.binding.lock_modify()` across mode lookup and apply.
 pub(super) async fn apply(
     builder: SandboxModificationBuilder,
     track_resize: bool,
 ) -> MicrosandboxResult<SandboxModificationResult> {
-    // Applies through this sandbox and its clones run one at a time, so each reads the
-    // config the previous one saved and the last config stored is the newest one.
-    let _modify_guard = match &builder.refresh {
-        Some(refresh) => Some(refresh.binding.lock_modify().await),
-        None => None,
-    };
     let handle = builder
         .backend
         .sandbox_ops()
@@ -482,8 +476,13 @@ pub(super) async fn apply(
     }
 
     let restart_required = plan_requires_restart(&plan) && running_status(status);
+    // Resolve ownership before the first mutation. A failed dispatched live spec update
+    // may already have applied and must never be retried through the catalog path.
+    let jailed_owner = crate::supervisor::jailed_effect_identity();
     let live_spec_commit = if restart_required || !has_live_spec_change(&plan) {
         LiveSpecCommit::DesiredOnly
+    } else if jailed_owner.is_some() {
+        LiveSpecCommit::Catalog
     } else {
         let include_exec_defaults = has_live_exec_default_change(&plan);
         let owner = match &session {
@@ -850,6 +849,25 @@ pub(super) async fn apply(
     })
 }
 
+pub(super) async fn refresh_binding_after_modify(
+    backend: &Arc<dyn Context>,
+    name: &str,
+    refresh: Option<super::builder::ConfigRefresh>,
+) {
+    let Some(refresh) = refresh else { return };
+    let Ok(handle) = backend.sandbox_ops().get(backend.clone(), name).await else {
+        return;
+    };
+    if handle.identity() == refresh.identity {
+        refresh
+            .binding
+            .refresh_local_config(|session_run_id| {
+                reload_session_config(backend, &handle, session_run_id)
+            })
+            .await;
+    }
+}
+
 async fn reload_session_config(
     backend: &Arc<dyn Context>,
     handle: &SandboxRecord,
@@ -1085,8 +1103,17 @@ async fn grow_root_disk_now(
         ));
     }
     creation::require_complete(local_backend.db().await?.read(), current.id, name).await?;
+    let jailed_history =
+        crate::runtime::protected_state::verify_existing_jail_quiescence(local_backend, name)
+            .await?;
     let sandbox_dir = CreationStorage::acquire(local_backend, name)?;
-    crate::runtime::protected_state::prepare(local_backend, config, &sandbox_dir).await?;
+    crate::runtime::protected_state::prepare_with_verified_jail_quiescence(
+        local_backend,
+        config,
+        &sandbox_dir,
+        jailed_history,
+    )
+    .await?;
     let config = config.clone();
     let runtime_dir = sandbox_dir.join("runtime");
     tokio::task::spawn_blocking(move || {
@@ -1550,6 +1577,8 @@ async fn persist_config(
     let write_db = local_backend.db().await?.write();
     let config_json = serde_json::to_string(config)?;
     let caller_config_overrides_json = config.caller_config_overrides_json(&config_json)?;
+    // The SQLite writer may poll the transaction on a different task.
+    let jailed_owner = crate::supervisor::jailed_effect_identity();
 
     write_db
         .transaction(|txn| {
@@ -1559,6 +1588,16 @@ async fn persist_config(
             let caller_config_overrides_json = caller_config_overrides_json.clone();
 
             async move {
+                if active_update.is_some() && let Some((operation, lineage)) = jailed_owner {
+                    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+                    // Run inside the same write transaction as both label projections. A
+                    // replacement boot can have identical active JSON but is not our target.
+                    let witness = txn.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+                        "SELECT 1 FROM supervisor_operation o JOIN sandbox_local_control c ON c.sandbox_lineage_id=o.sandbox_lineage_id JOIN supervisor_run sr ON sr.sandbox_lineage_id=c.sandbox_lineage_id AND sr.runtime_boot_id=o.target_runtime_boot_id JOIN run r ON r.id=sr.run_id JOIN sandbox s ON s.id=c.sandbox_id WHERE o.operation_id=? AND o.kind='sandbox.modify' AND o.lifecycle='running' AND c.sandbox_lineage_id=? AND c.sandbox_id=? AND c.preferred_control_mode='supervised' AND c.isolation_profile='linux-jail-v1' AND sr.terminal_at IS NULL AND r.sandbox_id=c.sandbox_id AND r.terminated_at IS NULL AND r.id=(SELECT MAX(id) FROM run WHERE sandbox_id=c.sandbox_id) AND s.config=? AND s.caller_config_overrides IS ?",
+                        vec![operation.to_vec().into(), lineage.to_vec().into(), local.db_id.into(), local.config_json.clone().into(), local.caller_config_overrides_json.clone().into()],
+                    )).await?;
+                    if witness.is_none() { return Err(MicrosandboxError::ControlStateChanged); }
+                }
                 sandbox_entity::Entity::update_many()
                     .col_expr(sandbox_entity::Column::Config, Expr::value(config_json))
                     .col_expr(
@@ -1613,6 +1652,12 @@ async fn persist_config(
                     if result.rows_affected != 1 {
                         return Err(MicrosandboxError::ControlStateChanged);
                     }
+                    microsandbox_db::jailed_bindings::record_for_sandbox(
+                        &txn,
+                        local.db_id,
+                        &active_update.active_config_json,
+                    )
+                    .await?;
                 }
 
                 Ok((txn, ()))

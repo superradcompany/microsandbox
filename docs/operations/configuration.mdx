@@ -104,6 +104,8 @@ for CLI-specific constraints and path resolution.
 
 ## Exceptions
 
+Local supervisor availability is a host setting, not a sandbox default. New local sandboxes default to direct mode; `supervisor.enabled=false` additionally rejects explicit supervised mode instead of letting a per-sandbox option override it. `MSB_SUPERVISOR_ENABLED=true|false` overrides the user file; managed configuration remains authoritative. See [Local supervisor](/operations/supervisor#disable-supervision-globally).
+
 Some settings resolve outside the sandbox precedence rules above.
 
 <Warning>

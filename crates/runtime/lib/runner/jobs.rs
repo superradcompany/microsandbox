@@ -4,7 +4,7 @@
 //! command or paused VM cannot hold the host lifecycle dispatcher hostage.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,9 +12,7 @@ use std::time::{Duration, Instant};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use microsandbox_agent_client::AgentProtocol;
 use microsandbox_agent_client::stream::StreamSender;
-use microsandbox_agent_client::{
-    AgentClient, ExecController, OutputAcknowledgements, TypedMessage,
-};
+use microsandbox_agent_client::{ExecController, OutputAcknowledgements, TypedMessage};
 use microsandbox_protocol::exec::{
     ExecExited, ExecFailed, ExecOutputAck, ExecRequest, ExecResize, ExecStarted, ExecStderr,
     ExecStdin, ExecStdinAck, ExecStdinError, ExecStdout,
@@ -28,6 +26,7 @@ use microsandbox_types::ExecLimits;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 
+use super::agent_connection::AgentConnector;
 use crate::jobs::{JobStore, StoredJob};
 use crate::relay::RelayIdleState;
 
@@ -48,7 +47,7 @@ const MAX_ADMISSIONS: usize = 65_536;
 
 pub(crate) struct JobManager {
     boot_id: String,
-    agent_path: PathBuf,
+    agent: AgentConnector,
     relay_idle: Arc<RelayIdleState>,
     runtime: tokio::runtime::Handle,
     store: JobStore,
@@ -178,7 +177,7 @@ impl JobManager {
     pub(crate) fn open(
         boot_id: String,
         sandbox_directory: &Path,
-        agent_path: &Path,
+        agent: AgentConnector,
         runtime: tokio::runtime::Handle,
         relay_idle: Arc<RelayIdleState>,
     ) -> Result<Arc<Self>, String> {
@@ -222,7 +221,7 @@ impl JobManager {
         Ok(Arc::new(Self {
             initialization_error,
             boot_id,
-            agent_path: agent_path.into(),
+            agent,
             relay_idle,
             runtime,
             store,
@@ -809,9 +808,7 @@ impl JobManager {
     ) {
         let outcome: Result<(), String> = async {
             let mut writer = Some(self.store.writer(&id).map_err(|e| e.to_string())?);
-            let client = AgentClient::connect(&self.agent_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let client = self.agent.connect().await.map_err(|e| e.to_string())?;
             let controller = ExecController::from_ready_body(client.ready().ready_bytes())
                 .map_err(|error| error.to_string())?
                 .ok_or("guest lacks managed execution control support")?;
@@ -900,7 +897,10 @@ impl JobManager {
                 while let Some(control) = controls.recv().await {
                     match control {
                         Control::Signal(signal) => {
-                            if let Err(error) = controller.signal(control_sender.id(), signal).await
+                            if let Err(error) = control_manager
+                                .agent
+                                .signal(&controller, &capability, control_sender.id(), signal)
+                                .await
                             {
                                 control_manager.update(&control_id, |info| {
                                     info.error = Some(format!("signal delivery failed: {error}"));
@@ -1186,7 +1186,7 @@ mod tests {
         JobManager::open(
             "boot-one".into(),
             directory,
-            &directory.join("absent-agent.sock"),
+            AgentConnector::path(&directory.join("absent-agent.sock")),
             tokio::runtime::Handle::current(),
             Arc::new(RelayIdleState::default()),
         )
@@ -1591,7 +1591,7 @@ mod tests {
         let restored = JobManager::open(
             "boot-two".into(),
             directory.path(),
-            &directory.path().join("other.sock"),
+            AgentConnector::path(&directory.path().join("other.sock")),
             tokio::runtime::Handle::current(),
             Arc::new(RelayIdleState::default()),
         )

@@ -17,9 +17,11 @@ pub mod compat;
 pub mod connection;
 #[allow(missing_docs)]
 pub mod entity;
+pub mod jailed_bindings;
 pub mod pool;
 pub mod private_storage;
 pub mod protected_state;
+pub mod reservation;
 pub mod retry;
 
 pub use connection::{DbReadConnection, DbWriteConnection};

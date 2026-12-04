@@ -221,6 +221,30 @@ impl ForkManyBuilder {
     /// Validation/capture failures fail the batch; later child failures do not recapture.
     pub async fn fork(mut self) -> MicrosandboxResult<Vec<ForkOutcome>> {
         let child_config = self.config.prepare()?;
+        #[cfg(feature = "local")]
+        if let Some(local) = self.config.backend.as_local() {
+            let SandboxIdentity::Local(expected_id) = self.config.identity else {
+                return Err(MicrosandboxError::InvalidConfig(
+                    "supervised forking requires a local source".into(),
+                ));
+            };
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(local, &self.config.source, Some(expected_id))
+                    .await?
+            {
+                return crate::supervisor::fork_many(
+                    self.config.backend.clone(),
+                    local,
+                    &self.config.source,
+                    sandbox,
+                    child_config,
+                    self.config.record_integrity,
+                    self.names,
+                    self.config.guest_flush,
+                )
+                .await;
+            }
+        }
         super::branch_batch::branch_many(
             self.config.backend,
             &self.config.source,
@@ -229,6 +253,7 @@ impl ForkManyBuilder {
             self.config.record_integrity,
             self.names,
             self.config.guest_flush,
+            None,
         )
         .await
     }
@@ -279,6 +304,32 @@ impl ForkBuilder {
     /// Capture source execution and start an independent child; preserve source running/paused state.
     pub async fn fork(mut self) -> MicrosandboxResult<Sandbox> {
         let child_config = self.config.prepare()?;
+        let child_name = child_config.spec.name.clone();
+        #[cfg(feature = "local")]
+        if let Some(local) = self.config.backend.as_local() {
+            let SandboxIdentity::Local(expected_id) = self.config.identity else {
+                return Err(MicrosandboxError::InvalidConfig(
+                    "supervised forking requires a local source".into(),
+                ));
+            };
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(local, &self.config.source, Some(expected_id))
+                    .await?
+            {
+                let mut outcomes = crate::supervisor::fork_many(
+                    self.config.backend.clone(),
+                    local,
+                    &self.config.source,
+                    sandbox,
+                    child_config,
+                    self.config.record_integrity,
+                    vec![child_name],
+                    self.config.guest_flush,
+                )
+                .await?;
+                return outcomes.remove(0).result;
+            }
+        }
         branch(
             self.config.backend,
             &self.config.source,
@@ -310,6 +361,38 @@ impl ForkBuilder {
         });
         Ok((handle, task))
     }
+}
+
+/// Execute a supervisor-owned capture through the existing direct fork implementation.
+#[doc(hidden)]
+#[cfg(feature = "local")]
+pub async fn execute_supervised_fork_many(
+    backend: Arc<dyn crate::Context>,
+    source: &str,
+    options: SandboxConfig,
+    record_integrity: bool,
+    children: Vec<(String, [u8; 16])>,
+    guest_flush: microsandbox_types::GuestFlush,
+) -> MicrosandboxResult<Vec<ForkOutcome>> {
+    let (names, lineages) = children.into_iter().unzip();
+    let identity = backend
+        .sandbox_ops()
+        .get(backend.clone(), source)
+        .await?
+        .identity();
+    // Keep the capture/startup state machine out of the supervisor worker's enclosing
+    // future. It is much larger than an ordinary control operation in debug builds.
+    Box::pin(super::branch_batch::branch_many(
+        backend,
+        source,
+        identity,
+        options,
+        record_integrity,
+        names,
+        guest_flush,
+        Some(lineages),
+    ))
+    .await
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -450,7 +533,7 @@ pub(super) async fn prepare_branch(
         ));
     }
     #[cfg(target_os = "linux")]
-    if !capabilities.branch_memfd {
+    if !capabilities.branch_memfd && !capabilities.branch_capture_scoped {
         return Err(MicrosandboxError::Runtime("source runtime lacks the memory-descriptor branch handoff; restart with the matching runtime".into()));
     }
     config.spec.name = name;
@@ -512,14 +595,54 @@ pub(crate) async fn capture_child(
     let record_integrity = source.record_integrity;
     // Child reservation precedes capture; source transition ownership now excludes restart or
     // replacement until the exact selected generation has handed off its state.
-    let _transition =
+    let _transition = Arc::new(
         LocalContext::acquire_sandbox_transition_guard(&local.config().run_dir(), &source.name)
-            .await?;
+            .await?,
+    );
     local.validate_control_run(&source.name, source.run).await?;
     // Serialize with durable source captures so a child's ancestry describes its actual cut.
     let lineage = crate::snapshot::lineage::begin(local, &source.name).await?;
     config.snapshot_parent = lineage.parent.as_ref().map(ToString::to_string);
     let id = format!("branch_{:032x}", rand::random::<u128>());
+    #[cfg(target_os = "linux")]
+    {
+        let session = local
+            .control_session_for_run(&source.name, source.run)
+            .await?;
+        if session.capabilities().branch_capture_scoped {
+            let captured = super::branch_scoped::capture(
+                local,
+                source,
+                child,
+                session,
+                id,
+                Arc::clone(&_transition),
+                lineage.clone(),
+            )
+            .await?;
+            local.validate_control_run(&source.name, source.run).await?;
+            lineage.validate_source(local, &source.name).await?;
+            publish_batch_capture(
+                local,
+                config,
+                source,
+                &captured.closure,
+                captured.state.clone(),
+                captured.pin.clone(),
+            )?;
+            drop(lineage);
+            drop(_transition);
+            return adopt_capture(
+                config,
+                child,
+                (&local.config().home(), source.run.sandbox_id, child_id),
+                captured.closure,
+                &captured.state,
+                captured.pin,
+            )
+            .await;
+        }
+    }
     // Acquired before publication: source exit or another capture cannot create an unpinned
     // eviction window before this caller opens the completed memory file.
     let _handoff = microsandbox_runtime::checkpoint::LocalMemory::reserve(
@@ -587,29 +710,56 @@ pub(crate) async fn capture_child(
             "branch returned an unexpected handoff path".into(),
         ));
     }
-    let state = Arc::new(LocalBranchState::open(&closure)?);
+    #[allow(unused_mut)]
+    let mut state = LocalBranchState::open(&closure)?;
     if state.id != id {
         return Err(MicrosandboxError::Runtime("branch identity differs".into()));
     }
     let pin = Arc::new(state.memory.pin_backing(memory.as_ref())?);
-    if let Some(batch) = &source.batch {
-        // Keep independent disk links before the first child can launch or fail. A sibling
-        // never depends on that child's directory, and RAM is pinned rather than copied.
-        let staging = tempfile::Builder::new()
-            .prefix(".branch-batch-")
-            .tempdir_in(local.sandboxes_dir())?;
-        crate::snapshot::stage_local_branch_closure(&closure, staging.path())?;
-        batch
-            .publish(super::branch_batch::BatchCapture {
-                staging,
-                pin: pin.clone(),
-                state: state.clone(),
-                snapshot_parent: config.snapshot_parent.clone(),
-            })
-            .map_err(|_| {
-                MicrosandboxError::Runtime("batch capture was already established".into())
-            })?;
-    }
+    #[cfg(target_os = "linux")]
+    let pin = if crate::supervisor::current_effect_lineage().is_some()
+        && state.memory.memfd_lease.is_some()
+    {
+        // A direct/older source keeps its released RAM accounting. At the supervised child
+        // boundary the host adopts independent named backing before any child launch.
+        let maximum = u64::from(
+            config
+                .spec
+                .resources
+                .max_memory_mib
+                .max(config.spec.resources.memory_mib),
+        )
+        .checked_mul(1024 * 1024)
+        .and_then(|value| value.checked_add(512 * 1024 * 1024))
+        .ok_or_else(|| MicrosandboxError::Runtime("branch memory aperture overflow".into()))?;
+        Arc::new(crate::runtime::protected_state::filesystem_work(
+            &source.name,
+            || {
+                let adopted = microsandbox_runtime::checkpoint::adopt_legacy_branch_memory(
+                    &mut state,
+                    &pin,
+                    &local.cache_dir().join("memory"),
+                    maximum,
+                )
+                .map_err(|error| error.to_string())?;
+                let mut metadata =
+                    tempfile::NamedTempFile::new_in(&closure).map_err(|error| error.to_string())?;
+                std::io::Write::write_all(
+                    &mut metadata,
+                    &serde_json::to_vec(&state).map_err(|error| error.to_string())?,
+                )
+                .map_err(|error| error.to_string())?;
+                metadata
+                    .persist(closure.join("branch.json"))
+                    .map_err(|error| error.to_string())?;
+                Ok(adopted)
+            },
+        )?)
+    } else {
+        pin
+    };
+    let state = Arc::new(state);
+    publish_batch_capture(local, config, source, &closure, state.clone(), pin.clone())?;
     // The captured files and RAM are now independently retained. Child adoption
     // and readiness do not need to exclude later source lifecycle operations.
     drop(lineage);
@@ -635,6 +785,36 @@ pub(crate) async fn capture_child(
         pin,
     )
     .await
+}
+
+#[cfg(feature = "local")]
+fn publish_batch_capture(
+    local: &LocalContext,
+    config: &SandboxConfig,
+    source: &super::identity::BranchSource,
+    closure: &Path,
+    state: Arc<LocalBranchState>,
+    pin: Arc<microsandbox_runtime::checkpoint::LocalMemoryPin>,
+) -> MicrosandboxResult<()> {
+    if let Some(batch) = &source.batch {
+        // Keep independent disk links before the first child can launch or fail. A sibling
+        // never depends on that child's directory, and RAM is pinned rather than copied.
+        let staging = tempfile::Builder::new()
+            .prefix(".branch-batch-")
+            .tempdir_in(local.sandboxes_dir())?;
+        crate::snapshot::stage_local_branch_closure(closure, staging.path())?;
+        batch
+            .publish(super::branch_batch::BatchCapture {
+                staging,
+                pin: pin.clone(),
+                state: state.clone(),
+                snapshot_parent: config.snapshot_parent.clone(),
+            })
+            .map_err(|_| {
+                MicrosandboxError::Runtime("batch capture was already established".into())
+            })?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "local")]
@@ -665,8 +845,11 @@ async fn adopt_capture(
     // Every sibling must retain the captured owned inventory, not just the child
     // that established the batch. External-resource choices cannot replace it.
     crate::snapshot::validate_owned_inventory(&config.spec.mounts, &state.owned_volumes)?;
+    let memory_descriptor = state.memory.has_descriptor_backing();
     #[cfg(target_os = "linux")]
-    if state.memory.memfd_lease.is_some() {
+    {
+        // Prepared launches transfer every branch backing explicitly, including named disk
+        // generations. Direct launch retains its released descriptor-selection semantics.
         config.branch_memory = Some(pin.clone());
     }
     config.spec.resources.cpus = state.vcpus;
@@ -749,7 +932,7 @@ async fn adopt_capture(
     );
     crate::snapshot::apply_additional_disks(config, mounts);
     config.checkpoint_restore = Some(CheckpointRestoreConfig {
-        memory_descriptor: state.memory.memfd_lease.is_some(),
+        memory_descriptor,
         network_gateway_mac: microsandbox_runtime::checkpoint::captured_gateway_mac(
             &state.resources,
         )

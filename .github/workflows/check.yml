@@ -1230,7 +1230,7 @@ jobs:
           name: msb-linux-x86_64
           path: build/
 
-      - name: Check shared protocol, agent, control, and types packages
+      - name: Check shared protocol, agent, control, supervisor, and types packages
         working-directory: packages
         run: npm ci && npm run build && npm run typecheck && npm test
 

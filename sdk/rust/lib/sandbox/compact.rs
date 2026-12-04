@@ -28,10 +28,10 @@ use crate::db::entity::sandbox as sandbox_entity;
 pub struct DiskCompactionBuilder {
     backend: Arc<dyn Context>,
     name: String,
+    identity: Option<crate::context::sandbox::SandboxIdentity>,
     layers: Option<usize>,
     disk: Option<String>,
     root_disk_only: bool,
-    identity: Option<super::SandboxId>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -43,16 +43,21 @@ impl DiskCompactionBuilder {
         Self {
             backend,
             name,
+            identity: None,
             layers: None,
             disk: None,
             root_disk_only: false,
-            identity: None,
         }
     }
 
-    pub(crate) fn bound_to(mut self, identity: super::SandboxId) -> Self {
-        self.identity = Some(identity);
-        self
+    pub(crate) fn new_identified(
+        backend: Arc<dyn Context>,
+        name: String,
+        identity: crate::context::sandbox::SandboxIdentity,
+    ) -> Self {
+        let mut builder = Self::new(backend, name);
+        builder.identity = Some(identity);
+        builder
     }
 
     /// Select up to `layers` oldest sealed physical layers per disk, counting the base but
@@ -104,6 +109,28 @@ impl DiskCompactionBuilder {
                 "disk compaction is only supported by the local backend".into(),
             )
         })?;
+        let expected_id = match self.identity {
+            Some(crate::context::sandbox::SandboxIdentity::Local(id)) => Some(id),
+            Some(crate::context::sandbox::SandboxIdentity::Cloud(_)) => {
+                return Err(MicrosandboxError::InvalidConfig(
+                    "disk compaction is only supported by the local backend".into(),
+                ));
+            }
+            None => None,
+        };
+        if let Some(sandbox) =
+            crate::supervisor::supervised_locator(local, &self.name, expected_id).await?
+        {
+            return crate::supervisor::compact(
+                local,
+                &self.name,
+                sandbox,
+                target,
+                self.layers,
+                dry_run,
+            )
+            .await;
+        }
         let transition = crate::LocalContext::acquire_sandbox_transition_guard(
             &local.config().run_dir(),
             &self.name,
@@ -118,9 +145,10 @@ impl DiskCompactionBuilder {
             .ok_or_else(|| MicrosandboxError::SandboxNotFound(self.name.clone()))?;
         // Resolve identity while holding the same transition/source locks as
         // deletion and replacement; a retained builder must not compact a new VM.
-        if let Some(expected) = &self.identity {
+        if let Some(expected_id) = expected_id {
+            let expected = super::SandboxId::local(expected_id);
             let actual = super::SandboxId::local(model.id);
-            if expected != &actual {
+            if expected != actual {
                 return Err(MicrosandboxError::SandboxReplaced {
                     name: self.name.clone(),
                     expected: expected.to_string(),
@@ -171,12 +199,21 @@ impl DiskCompactionBuilder {
         }
 
         creation::require_complete(local.db().await?.read(), current.id, &self.name).await?;
+        let jailed_history =
+            crate::runtime::protected_state::verify_existing_jail_quiescence(local, &self.name)
+                .await?;
 
         let storage = CreationStorage::acquire(local, &self.name)?;
         let runtime_dir = storage.join("runtime");
         let current_config: SandboxConfig = serde_json::from_str(&current.config)?;
         crate::LocalContext::validate_completed_restore(&current_config)?;
-        crate::runtime::protected_state::prepare(local, &current_config, &storage).await?;
+        crate::runtime::protected_state::prepare_with_verified_jail_quiescence(
+            local,
+            &current_config,
+            &storage,
+            jailed_history,
+        )
+        .await?;
         // The configuration can change before ownership is acquired. Classify the root from
         // this fresh row, not a stale pre-lock view or a journal's incidental presence.
         let root_eligible = validate_root_selection(&current_config, &target)?;

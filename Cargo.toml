@@ -7,10 +7,12 @@ members = [
     "crates/db",
     "crates/filesystem",
     "crates/image",
+    "crates/jailer",
     "crates/metrics",
     "crates/metrics-collector",
     "packages/agent-client/rust",
     "packages/control-client/rust",
+    "packages/supervisor-client/rust",
     "packages/protocol-client/rust",
     "packages/microsandbox-types/macros",
     "packages/microsandbox-types/rust",
@@ -18,6 +20,7 @@ members = [
     "crates/migration",
     "crates/protocol",
     "crates/runtime",
+    "crates/supervisor",
     "crates/testing/init",
     "crates/testing/macros",
     "crates/testing/utils",
@@ -82,6 +85,7 @@ strip = false
 microsandbox = { version = "=0.8.4", path = "sdk/rust", default-features = false }
 microsandbox-agent-client = { version = "=0.8.4", path = "packages/agent-client/rust" }
 microsandbox-control-client = { version = "=0.8.4", path = "packages/control-client/rust" }
+microsandbox-supervisor-client = { version = "=0.8.4", path = "packages/supervisor-client/rust" }
 microsandbox-protocol-client = { version = "=0.8.4", path = "packages/protocol-client/rust" }
 microsandbox-db = { version = "=0.8.4", path = "crates/db" }
 microsandbox-filesystem = { version = "=0.8.4", path = "crates/filesystem", default-features = false }
@@ -93,6 +97,8 @@ microsandbox-migration = { version = "=0.8.4", path = "crates/migration" }
 microsandbox-network = { version = "=0.8.4", path = "crates/network", default-features = false }
 microsandbox-protocol = { version = "=0.8.4", path = "crates/protocol" }
 microsandbox-runtime = { version = "=0.8.4", path = "crates/runtime", default-features = false }
+microsandbox-jailer = { version = "=0.8.4", path = "crates/jailer" }
+microsandbox-supervisor = { version = "=0.8.4", path = "crates/supervisor", default-features = false }
 microsandbox-utils = { version = "=0.8.4", path = "crates/utils" }
 microsandbox-vsock = { version = "=0.8.4", path = "crates/vsock" }
 # Keep runtime APIs and shared metrics types on the same published release.

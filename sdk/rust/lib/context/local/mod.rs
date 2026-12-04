@@ -27,6 +27,7 @@ mod sandbox;
 #[cfg(test)]
 mod sharing;
 pub(crate) mod snapshot;
+mod supervisor_integration;
 pub(crate) mod volume;
 
 #[cfg(feature = "fuzzing")]
@@ -34,6 +35,8 @@ pub(crate) mod volume;
 pub use snapshot::archive::fuzz_unpack_local_snapshot_archive;
 #[doc(hidden)]
 pub use snapshot::downgrade as snapshot_downgrade;
+#[doc(hidden)]
+pub use supervisor_integration::LocalRuntimeObservation;
 
 pub(crate) use control::ControlSession;
 
@@ -1205,9 +1208,23 @@ mod tests {
             "run",
             "sandbox",
             "sandbox_labels",
+            "sandbox_local_control",
             "sandbox_rootfs",
             "snapshot_artifact_migration",
             "snapshot_index",
+            "supervisor_catalog",
+            "supervisor_catalog_event",
+            "supervisor_cleanup_obligation",
+            "supervisor_deletion_tombstone",
+            "supervisor_effect",
+            "supervisor_input_requirement",
+            "supervisor_jailed_snapshot_receipt",
+            "supervisor_operation",
+            "supervisor_operation_attempt",
+            "supervisor_replacement",
+            "supervisor_request_replay",
+            "supervisor_resource_reservation",
+            "supervisor_run",
             "volume",
             "volume_attach",
             "writeback_allocation",

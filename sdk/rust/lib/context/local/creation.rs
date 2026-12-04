@@ -170,6 +170,16 @@ impl LocalContext {
         let sandbox_name = name.to_owned();
         let worker_storage = preparation.clone();
 
+        #[cfg(target_os = "linux")]
+        microsandbox_runtime::supervised_storage::preserve_detached_history_before_removal(
+            pools.write(),
+            &sandboxes_dir.join(name),
+            id,
+            name,
+        )
+        .await
+        .map_err(|error| MicrosandboxError::Runtime(error.to_string()))?;
+
         tokio::task::spawn_blocking(move || -> MicrosandboxResult<()> {
             let _storage = worker_storage;
             let _volume_locks = locks;
@@ -287,36 +297,50 @@ pub(crate) async fn complete(
     status: SandboxStatus,
 ) -> MicrosandboxResult<()> {
     db.transaction(|txn| async move {
-        // Read the current desired configuration in the same transaction as publication.
-        let row = txn.query_one_raw(Statement::from_sql_and_values(
+        complete_in(&txn, id, status).await?;
+        Ok::<_, MicrosandboxError>((txn, ()))
+    })
+    .await?;
+    Ok(())
+}
+
+/// Publish inside a caller-owned transaction so recovery can atomically fence the exact boot.
+pub(crate) async fn complete_in<C: ConnectionTrait>(
+    txn: &C,
+    id: i32,
+    status: SandboxStatus,
+) -> MicrosandboxResult<()> {
+    // Read the current desired configuration in the same transaction as publication.
+    let row = txn
+        .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "SELECT config FROM sandbox WHERE id = ?",
             [id.into()],
-        )).await?.ok_or_else(|| MicrosandboxError::Runtime("creation owner disappeared".into()))?;
-        let config: crate::sandbox::SandboxConfig =
-            serde_json::from_str(&row.try_get::<String>("", "config")?)?;
-        let expected = if status == SandboxStatus::Running {
-            "status = 'Starting'"
-        } else {
-            "status IN ('Starting', 'Running', 'Stopped', 'Crashed')"
-        };
-        let updated = txn.execute_raw(Statement::from_sql_and_values(
+        ))
+        .await?
+        .ok_or_else(|| MicrosandboxError::Runtime("creation owner disappeared".into()))?;
+    let config: crate::sandbox::SandboxConfig =
+        serde_json::from_str(&row.try_get::<String>("", "config")?)?;
+    let expected = if status == SandboxStatus::Running {
+        "status = 'Starting'"
+    } else {
+        "status IN ('Starting', 'Running', 'Stopped', 'Crashed')"
+    };
+    let updated = txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             format!("UPDATE sandbox SET status = ?, ephemeral = ?, creation_state = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND creation_state IS NOT NULL AND {expected}"),
             [status.into(), config.spec.lifecycle.ephemeral.into(), id.into()],
         )).await?;
-        if updated.rows_affected() != 1 {
-            return Err(MicrosandboxError::Runtime(
-                "sandbox lost its creation state before publication".into(),
-            ));
-        }
-        txn.execute_raw(Statement::from_sql_and_values(
+    if updated.rows_affected() != 1 {
+        return Err(MicrosandboxError::Runtime(
+            "sandbox lost its creation state before publication".into(),
+        ));
+    }
+    txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "UPDATE volume SET pending_creation_sandbox_id = NULL WHERE pending_creation_sandbox_id = ?",
             [id.into()],
         )).await?;
-        Ok::<_, MicrosandboxError>((txn, ()))
-    }).await?;
     Ok(())
 }
 

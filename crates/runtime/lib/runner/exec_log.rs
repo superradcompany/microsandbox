@@ -62,7 +62,7 @@ struct ExecLogEntry<'a> {
 /// concurrent calls from the relay's frame-dispatch task and the
 /// lifecycle-marker call sites cannot interleave bytes mid-line.
 pub struct LogWriter {
-    inner: Mutex<RotatingLog>,
+    inner: Option<Mutex<RotatingLog>>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -72,9 +72,12 @@ pub struct LogWriter {
 impl LogWriter {
     /// Create or open `<log_dir>/exec.log` (appending if it exists).
     pub fn open(log_dir: &Path) -> RuntimeResult<Self> {
+        if crate::log_spool::is_installed() {
+            return Ok(Self { inner: None });
+        }
         let inner = RotatingLog::new(log_dir, "exec", EXEC_LOG_MAX_BYTES)?;
         Ok(Self {
-            inner: Mutex::new(inner),
+            inner: Some(Mutex::new(inner)),
         })
     }
 
@@ -110,6 +113,20 @@ impl LogWriter {
     }
 
     fn write_entry(&self, source: LogSource, session_id: Option<u64>, data: &str) {
+        // Keep each supervised JSON record inside one spool slot. Splitting only
+        // on UTF-8 boundaries preserves text and prevents gaps yielding half JSON.
+        if self.inner.is_none() && data.len() > 4096 {
+            let mut rest = data;
+            while !rest.is_empty() {
+                let mut end = rest.len().min(4096);
+                while !rest.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.write_entry(source, session_id, &rest[..end]);
+                rest = &rest[end..];
+            }
+            return;
+        }
         let entry = ExecLogEntry {
             t: &now_rfc3339(),
             s: source,
@@ -129,7 +146,13 @@ impl LogWriter {
         };
         line.push(b'\n');
 
-        if let Ok(mut guard) = self.inner.lock()
+        if self.inner.is_none() {
+            // Do not log spool failures back into the same spool recursively.
+            let _ = crate::log_spool::write(crate::log_spool::LogStream::Exec, &line);
+            return;
+        }
+        if let Some(inner) = &self.inner
+            && let Ok(mut guard) = inner.lock()
             && let Err(err) = guard.write(&line)
         {
             tracing::warn!(error = %err, "exec_log: write failed");

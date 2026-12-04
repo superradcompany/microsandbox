@@ -73,6 +73,29 @@ impl JsSandboxBuilder {
         Self::from_builder(name, builder)
     }
 
+    /// Select daemonless direct lifecycle ownership for this sandbox.
+    #[napi]
+    pub fn direct(&mut self) -> &Self {
+        let prev = self.take_inner();
+        self.inner = Some(prev.mode(|mode| mode.direct()));
+        self
+    }
+
+    /// Select supervised lifecycle ownership, optionally requiring an existing supervisor.
+    #[napi]
+    pub fn supervised(&mut self, require_running: Option<bool>) -> &Self {
+        let prev = self.take_inner();
+        self.inner = Some(prev.mode(|mode| {
+            let supervised = mode.supervised();
+            if require_running.unwrap_or(false) {
+                supervised.require_running()
+            } else {
+                supervised
+            }
+        }));
+        self
+    }
+
     /// Set the rootfs image source. Accepts an OCI reference or a host
     /// path (paths starting with `/`, `./`, `../` resolve as local; disk
     /// image extensions `.qcow2`/`.raw`/`.vmdk` resolve to virtio-blk).

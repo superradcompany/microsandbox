@@ -97,6 +97,9 @@ impl LocalContext {
         id: i32,
         ephemeral: bool,
     ) -> MicrosandboxResult<()> {
+        if let Some(sandbox) = crate::supervisor::supervised_locator(self, name, Some(id)).await? {
+            return crate::supervisor::stop(self, name, sandbox).await;
+        }
         self.stop_complete_generation(name, id, ephemeral, None)
             .await
     }
@@ -211,11 +214,24 @@ impl LocalContext {
         };
         #[cfg(not(windows))]
         let legacy_alive = false;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let departing = match super::signals::capture_run_exit(
-            run.as_ref(),
+        #[cfg(target_os = "macos")]
+        let captured = super::process_exit::RuntimeExit::capture(
+            run.as_ref().and_then(|run| run.pid),
             &microsandbox_runtime::ipc::lifecycle_lock_path(&run_dir, name),
-        ) {
+        );
+
+        #[cfg(target_os = "linux")]
+        let captured = super::process_exit::RuntimeExit::capture_selected(
+            self.db().await?.write(),
+            id,
+            name,
+            run_id,
+            run.as_ref().and_then(|run| run.pid),
+            &microsandbox_runtime::ipc::lifecycle_lock_path(&run_dir, name),
+        )
+        .await;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let departing = match captured {
             // A foreign PID after reboot can deny descriptor inspection. With no
             // runtime owner, stop still waits for the selected generation's disk locks.
             Err(error) if !lock_owned && error.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -274,7 +290,7 @@ impl LocalContext {
         .await
     }
 
-    async fn latest_stop_run(&self, id: i32) -> MicrosandboxResult<Option<run::Model>> {
+    pub(super) async fn latest_stop_run(&self, id: i32) -> MicrosandboxResult<Option<run::Model>> {
         Ok(run::Entity::find()
             .filter(run::Column::SandboxId.eq(id))
             .order_by_desc(run::Column::Id)
@@ -293,6 +309,12 @@ impl LocalContext {
         let run_dir = self.config().run_dir();
         // Retain the pre-dispatch process object even if ephemeral teardown deletes its record.
         loop {
+            #[cfg(target_os = "linux")]
+            if crate::supervisor::current_effect_lineage().is_some() {
+                // This executor owns supervised writes. Reconcile before taking transition
+                // ownership, rather than waiting for the periodic worker behind our own lock.
+                crate::supervisor::reconcile_prepared_runtime_hosts(self).await?;
+            }
             let transition = Self::acquire_sandbox_transition_guard(&run_dir, name).await?;
             // Reconcile a crashed owner using the existing recovery rules before inspecting the
             // selected run. A reused name or restarted run must never redirect this operation.
@@ -348,6 +370,26 @@ impl LocalContext {
                     }
                 } else {
                     Vec::new()
+                };
+                #[cfg(target_os = "linux")]
+                let (model, latest) = if crate::supervisor::current_effect_lineage().is_some() {
+                    microsandbox_runtime::supervised_host::reconcile_host_run_owned(
+                        self.db().await?.write(),
+                        id,
+                        &_ownership,
+                    )
+                    .await
+                    .map_err(|error| MicrosandboxError::Runtime(error.to_string()))?;
+                    // The host's durable terminal receipt is authoritative. Do not overwrite it
+                    // using the Running snapshot read before reconciliation acquired ownership.
+                    let state = match self.sandbox_handle_state_owned(name, Some(id), true).await {
+                        Ok((model, _)) => Some(model),
+                        Err(MicrosandboxError::SandboxNotFound(_)) if ephemeral => None,
+                        Err(error) => return Err(error),
+                    };
+                    (state, self.latest_stop_run(id).await?)
+                } else {
+                    (model, latest)
                 };
                 if let Some(model) = model {
                     let terminal = matches!(
@@ -1062,6 +1104,8 @@ mod tests {
         let memory = LocalMemory {
             path: path.clone(),
             memfd_lease: None,
+            #[cfg(target_os = "linux")]
+            supervised_reservation: None,
             regions: Vec::new(),
             generation: 1,
             topology: 1,

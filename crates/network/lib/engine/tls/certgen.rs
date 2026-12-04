@@ -4,7 +4,7 @@ use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::{Duration, OffsetDateTime};
 
-use super::ca::CertAuthority;
+use crate::certificate_authority::CertAuthority;
 
 //--------------------------------------------------------------------------------------------------
 // Types

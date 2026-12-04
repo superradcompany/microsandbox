@@ -119,6 +119,11 @@ pub struct SnapshotImportError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MicrosandboxError {
+    /// Host configuration prohibits local supervisor use; ownership is not changed.
+    #[error(
+        "supervisor is disabled by configuration; use direct mode for new sandboxes, or re-enable supervision to manage existing supervised sandboxes"
+    )]
+    SupervisorDisabled,
     /// An I/O error occurred.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -626,10 +631,10 @@ pub enum Operation {
     SandboxCreate,
     /// `Sandbox::start`.
     SandboxStart,
-    /// `Sandbox::stop`.
-    SandboxStop,
     /// `Sandbox::restart`.
     SandboxRestart,
+    /// `Sandbox::stop`.
+    SandboxStop,
     /// `Sandbox::pause`.
     SandboxPause,
     /// `Sandbox::resume`.
@@ -835,8 +840,8 @@ impl Operation {
             Operation::RuntimeSetup => "runtime setup",
             Operation::SandboxCreate => "Sandbox::create",
             Operation::SandboxStart => "Sandbox::start",
-            Operation::SandboxStop => "Sandbox::stop",
             Operation::SandboxRestart => "Sandbox::restart",
+            Operation::SandboxStop => "Sandbox::stop",
             Operation::SandboxPause => "Sandbox::pause",
             Operation::SandboxResume => "Sandbox::resume",
             Operation::SandboxRemove => "Sandbox::remove",

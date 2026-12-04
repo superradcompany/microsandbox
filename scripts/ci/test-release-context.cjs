@@ -183,7 +183,7 @@ test('recovery uses package installers from the workflow revision with tagged pr
       }
     }
   }
-  assert.equal(installers, 9);
+  assert.equal(installers, 11);
 });
 
 test('release asset collectors exclude workflow helper artifacts', () => {

@@ -16,12 +16,17 @@ use crate::{
     },
     error::Operation,
 };
+#[cfg(feature = "local")]
+use microsandbox_protocol::supervisor::SandboxLocator;
 
 #[cfg(feature = "local")]
 use super::ResourceResizeStatus;
 #[cfg(any(feature = "local", feature = "cloud"))]
 use super::SandboxModificationBuilder;
-use super::{Sandbox, SandboxConfig, SandboxId, SandboxStatus, SandboxStopResult};
+use super::{
+    Sandbox, SandboxConfig, SandboxId, SandboxMode, SandboxModeBuilder, SandboxStatus,
+    SandboxStopResult, SupervisorStartPolicy,
+};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -95,6 +100,26 @@ pub struct SandboxRecord {
 //--------------------------------------------------------------------------------------------------
 
 impl SandboxRecord {
+    /// Obtain boot-scoped enforcement evidence only for a locally supervised lineage.
+    /// Inspecting a direct or remote sandbox does not open a supervisor connection.
+    #[cfg(feature = "local")]
+    pub async fn supervisor_record(
+        &self,
+    ) -> MicrosandboxResult<Option<microsandbox_protocol::supervisor::SandboxRecord>> {
+        let (Some(local), SandboxIdentity::Local(id)) = (self.backend.as_local(), self.identity())
+        else {
+            return Ok(None);
+        };
+        let Some(locator) =
+            crate::supervisor::supervised_locator(local, &self.name, Some(id)).await?
+        else {
+            return Ok(None);
+        };
+        crate::supervisor::inspect_lineage(local, locator)
+            .await
+            .map(Some)
+    }
+
     /// Build a handle from a local sandbox DB row + active PID.
     #[cfg(feature = "local")]
     pub(crate) fn from_local_model(
@@ -402,7 +427,11 @@ impl SandboxRecord {
 
     /// Compact sealed backing layers of the root and sandbox-owned data disks, running or stopped.
     pub fn compact(&self) -> super::DiskCompactionBuilder {
-        super::DiskCompactionBuilder::new(self.backend.clone(), self.name.clone())
+        super::DiskCompactionBuilder::new_identified(
+            self.backend.clone(),
+            self.name.clone(),
+            self.identity(),
+        )
     }
 
     /// Fail with a typed error when the sandbox is not running.
@@ -565,21 +594,120 @@ impl SandboxRecord {
             .await
     }
 
+    /// Start a stopped local sandbox while explicitly selecting its lifecycle owner.
+    ///
+    /// Ownership changes are admitted only while the sandbox is terminal. A transition away from
+    /// supervised ownership still goes through the current supervisor so the handoff and start are
+    /// one durable operation.
+    #[cfg(feature = "local")]
+    pub async fn start_with_mode<R>(
+        &self,
+        configure: impl FnOnce(SandboxModeBuilder) -> R,
+    ) -> MicrosandboxResult<Sandbox>
+    where
+        R: Into<SandboxMode>,
+    {
+        self.start_with_selected_mode(configure(SandboxModeBuilder).into(), false)
+            .await
+    }
+
+    /// Detached counterpart of [`start_with_mode`](Self::start_with_mode).
+    #[cfg(feature = "local")]
+    pub async fn start_detached_with_mode<R>(
+        &self,
+        configure: impl FnOnce(SandboxModeBuilder) -> R,
+    ) -> MicrosandboxResult<Sandbox>
+    where
+        R: Into<SandboxMode>,
+    {
+        self.start_with_selected_mode(configure(SandboxModeBuilder).into(), true)
+            .await
+    }
+
+    #[cfg(feature = "local")]
+    async fn start_with_selected_mode(
+        &self,
+        mode: SandboxMode,
+        detached: bool,
+    ) -> MicrosandboxResult<Sandbox> {
+        let local = self
+            .backend
+            .as_local()
+            .ok_or_else(|| MicrosandboxError::local_only(Operation::SandboxStart))?;
+        let SandboxIdentity::Local(expected_id) = self.identity() else {
+            return Err(MicrosandboxError::local_only(Operation::SandboxStart));
+        };
+        let mode = local.config().supervisor.resolve_mode(Some(mode))?;
+        let current_supervised =
+            crate::supervisor::supervised_locator(local, &self.name, Some(expected_id)).await?;
+        match mode {
+            SandboxMode::Supervised(supervised) => {
+                if supervised.requires_jail() {
+                    return Err(MicrosandboxError::InvalidConfig(
+                        "select linux-jail-v1 at create or restore; start uses the sandbox's recorded isolation".into(),
+                    ));
+                }
+                let sandbox = current_supervised.unwrap_or_else(|| SandboxLocator::Name {
+                    name: self.name.clone(),
+                });
+                crate::supervisor::start(
+                    self.backend.clone(),
+                    local,
+                    &self.name,
+                    sandbox,
+                    Some(microsandbox_protocol::supervisor::LocalControlMode::Supervised),
+                    detached,
+                    supervised.start_policy,
+                )
+                .await
+            }
+            SandboxMode::Direct => {
+                if let Some(sandbox) = current_supervised {
+                    return crate::supervisor::start(
+                        self.backend.clone(),
+                        local,
+                        &self.name,
+                        sandbox,
+                        Some(microsandbox_protocol::supervisor::LocalControlMode::Direct),
+                        detached,
+                        SupervisorStartPolicy::Autostart,
+                    )
+                    .await;
+                }
+                if detached {
+                    self.backend
+                        .sandbox_ops()
+                        .start_detached_identified(
+                            self.backend.clone(),
+                            &self.name,
+                            self.identity(),
+                        )
+                        .await
+                } else {
+                    self.backend
+                        .sandbox_ops()
+                        .start_identified(self.backend.clone(), &self.name, self.identity())
+                        .await
+                }
+            }
+        }
+    }
+
     /// Connect when running, or start the same persisted sandbox when stopped.
     ///
     /// A `Starting` sandbox is observed until it becomes `Running`. Draining
     /// and paused sandboxes are rejected because neither state is safe to
     /// reinterpret as a start request.
     pub async fn connect_or_start(&self) -> MicrosandboxResult<Sandbox> {
-        self.connect_or_start_with_mode(false).await
+        self.connect_or_start_selected(false).await
     }
 
     /// Connect when running, or start in detached mode when stopped.
     pub async fn connect_or_start_detached(&self) -> MicrosandboxResult<Sandbox> {
-        self.connect_or_start_with_mode(true).await
+        self.connect_or_start_selected(true).await
     }
 
-    pub(crate) async fn connect_or_start_with_mode(
+    pub(crate) async fn connect_or_start_selected(
         &self,
         detached: bool,
     ) -> MicrosandboxResult<Sandbox> {
@@ -782,6 +910,16 @@ impl SandboxRecord {
     #[cfg(feature = "local")]
     pub async fn touch(&self) -> MicrosandboxResult<super::SandboxTouchResult> {
         self.require_running("touch")?;
+        if let Some(local) = self.backend.as_local() {
+            let SandboxIdentity::Local(expected_id) = self.identity() else {
+                return Err(MicrosandboxError::local_only(Operation::SandboxTouch));
+            };
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(local, &self.name, Some(expected_id)).await?
+            {
+                return crate::supervisor::touch(local, &self.name, sandbox).await;
+            }
+        }
         self.connect().await?.touch().await
     }
 
@@ -923,6 +1061,24 @@ impl SandboxRecord {
 
     /// Restart this exact sandbox with explicit lifecycle options.
     pub async fn restart_with(&self, options: RestartOptions) -> MicrosandboxResult<Sandbox> {
+        #[cfg(feature = "local")]
+        if let Some(local) = self.backend.as_local() {
+            let SandboxIdentity::Local(expected_id) = self.identity() else {
+                return Err(MicrosandboxError::local_only(Operation::SandboxRestart));
+            };
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(local, &self.name, Some(expected_id)).await?
+            {
+                return crate::supervisor::restart(
+                    self.backend.clone(),
+                    local,
+                    &self.name,
+                    sandbox,
+                    options,
+                )
+                .await;
+            }
+        }
         self.backend
             .sandbox_ops()
             .restart_identified(self.backend.clone(), &self.name, self.identity(), options)
@@ -1009,12 +1165,10 @@ impl SandboxRecord {
                     )));
                 }
 
-                let local_backend = self
-                    .backend
-                    .as_local()
-                    .ok_or_else(|| MicrosandboxError::local_only(Operation::SandboxDestroy))?;
-
-                super::remove_local_persisted_sandbox(local_backend, &self.name, local.db_id).await
+                self.backend
+                    .sandbox_ops()
+                    .remove_identified(self.backend.clone(), &self.name, self.identity())
+                    .await
             }
             #[cfg(not(feature = "local"))]
             SandboxRecordInner::Local(_) => {

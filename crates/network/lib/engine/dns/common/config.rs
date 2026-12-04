@@ -20,6 +20,9 @@ use crate::dns::nameserver::Nameserver;
 /// filter predicates can read them directly; construction goes through
 /// [`Self::from_config`].
 pub(in crate::engine::dns) struct NormalizedDnsConfig {
+    pub(in crate::engine::dns) prepared_network:
+        Option<std::sync::Arc<crate::host_resources::PreparedNetworkResources>>,
+    pub(in crate::engine::dns) prepared_dot: Option<std::sync::Arc<rustls::ClientConfig>>,
     pub(in crate::engine::dns) rebind_protection: bool,
     /// Explicit nameservers (unresolved specs). Empty means fall back
     /// to the host's configured resolvers. Hostnames are resolved once
@@ -37,6 +40,8 @@ impl NormalizedDnsConfig {
     /// Build a normalized config from a raw [`DnsConfig`].
     pub(in crate::engine::dns) fn from_config(config: DnsConfig) -> Self {
         Self {
+            prepared_network: None,
+            prepared_dot: None,
             rebind_protection: config.rebind_protection,
             nameservers: config.nameservers,
             query_timeout: Duration::from_millis(config.query_timeout_ms),

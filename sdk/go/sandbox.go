@@ -101,8 +101,8 @@ func (s *Sandbox) ContextKind() ContextKind {
 	return ContextKind(s.inner.BackendKind())
 }
 
-// CreateSandbox creates and boots a new sandbox. The returned Sandbox owns the
-// VM process — call Close (or Stop + Close) when done.
+// CreateSandbox creates and boots a new sandbox. Supervised mode is the default,
+// so the home supervisor owns the VM lifecycle unless WithDirectMode is used.
 //
 // Sandbox names are limited to 128 UTF-8 bytes.
 //
@@ -175,39 +175,41 @@ func resolveRegistryCACertPaths(o *SandboxConfig) error {
 // Extracted so tests can assert the JSON envelope without booting the runtime.
 func buildFFICreateOptions(o SandboxConfig) ffi.CreateOptions {
 	ffiOpts := ffi.CreateOptions{
-		Image:             o.Image,
-		ImageFstype:       o.ImageFstype,
-		ImageBind:         o.ImageBind,
-		MemoryMiB:         o.MemoryMiB,
-		CPUs:              o.CPUs,
-		MaxMemoryMiB:      o.MaxMemoryMiB,
-		MaxCPUs:           o.MaxCPUs,
-		CPUPlacement:      string(o.CPUPlacement),
-		PlacementProfile:  o.PlacementProfile,
-		THP:               string(o.THP),
-		NestedVirt:        o.NestedVirt,
-		Workdir:           o.Workdir,
-		Shell:             o.Shell,
-		SecurityProfile:   string(o.SecurityProfile),
-		DeploymentProfile: string(o.DeploymentProfile),
-		Hostname:          o.Hostname,
-		User:              o.User,
-		Replace:           o.Replace,
-		Env:               o.Env,
-		Labels:            o.Labels,
-		Detached:          o.Detached,
-		Ephemeral:         o.Ephemeral,
-		LogLevel:          string(o.LogLevel),
-		QuietLogs:         o.QuietLogs,
-		Scripts:           o.Scripts,
-		PullPolicy:        string(o.PullPolicy),
-		MaxDurationSecs:   uint64(o.MaxDuration / time.Second),
-		IdleTimeoutSecs:   uint64(o.IdleTimeout / time.Second),
-		Ports:             o.Ports,
-		PortsUDP:          o.PortsUDP,
-		PortBindings:      buildFFIPortBindings(o.PortBindings),
-		Vsock:             buildFFIVsockRoutes(o.Vsock),
-		RegistryInsecure:  o.RegistryInsecure,
+		Mode:                  string(o.Mode),
+		SupervisorStartPolicy: string(o.SupervisorStartPolicy),
+		Image:                 o.Image,
+		ImageFstype:           o.ImageFstype,
+		ImageBind:             o.ImageBind,
+		MemoryMiB:             o.MemoryMiB,
+		CPUs:                  o.CPUs,
+		MaxMemoryMiB:          o.MaxMemoryMiB,
+		MaxCPUs:               o.MaxCPUs,
+		CPUPlacement:          string(o.CPUPlacement),
+		PlacementProfile:      o.PlacementProfile,
+		THP:                   string(o.THP),
+		NestedVirt:            o.NestedVirt,
+		Workdir:               o.Workdir,
+		Shell:                 o.Shell,
+		SecurityProfile:       string(o.SecurityProfile),
+		DeploymentProfile:     string(o.DeploymentProfile),
+		Hostname:              o.Hostname,
+		User:                  o.User,
+		Replace:               o.Replace,
+		Env:                   o.Env,
+		Labels:                o.Labels,
+		Detached:              o.Detached,
+		Ephemeral:             o.Ephemeral,
+		LogLevel:              string(o.LogLevel),
+		QuietLogs:             o.QuietLogs,
+		Scripts:               o.Scripts,
+		PullPolicy:            string(o.PullPolicy),
+		MaxDurationSecs:       uint64(o.MaxDuration / time.Second),
+		IdleTimeoutSecs:       uint64(o.IdleTimeout / time.Second),
+		Ports:                 o.Ports,
+		PortsUDP:              o.PortsUDP,
+		PortBindings:          buildFFIPortBindings(o.PortBindings),
+		Vsock:                 buildFFIVsockRoutes(o.Vsock),
+		RegistryInsecure:      o.RegistryInsecure,
 	}
 	if o.Entrypoint != nil {
 		entrypoint := append([]string{}, o.Entrypoint...)
@@ -1036,16 +1038,18 @@ func (s *Sandbox) RequestKill(ctx context.Context) error {
 	return wrapFFI(s.inner.RequestKill(ctx))
 }
 
-// Close releases this native handle. An attached final owner triggers fallback
-// shutdown; completion is not awaited. Detached and remote runs keep running.
-// Use Stop(ctx) first when shutdown completion must be observed.
+// Close releases this native handle. An attached direct-mode final owner
+// triggers fallback shutdown; completion is not awaited. Supervised, detached,
+// and remote runs keep running. Use Stop(ctx) first when shutdown completion
+// must be observed.
 func (s *Sandbox) Close() error {
 	return wrapFFI(s.inner.Close())
 }
 
 // Detach disarms automatic shutdown for the shared local ownership group.
 // It is repeatable and leaves this Sandbox usable, including explicit Stop.
-// Call Close when finished to release the native handle.
+// Supervised handles are already non-owning. Call Close when finished to
+// release the native handle.
 func (s *Sandbox) Detach(ctx context.Context) error {
 	return wrapFFI(s.inner.Detach(ctx))
 }
@@ -1103,7 +1107,8 @@ func (s *Sandbox) Destroy(ctx context.Context, opts ...DestroyOption) error {
 }
 
 // OwnsLifecycle reports whether this handle owns the VM process. When true,
-// closing or stopping the handle terminates the sandbox.
+// releasing the final owning handle terminates the sandbox. Stop is an explicit
+// lifecycle request in either mode.
 //
 // The error return covers stale handles and FFI-layer failures; callers that
 // don't care can use OwnsLifecycleOrFalse.

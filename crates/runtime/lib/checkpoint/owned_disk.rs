@@ -577,6 +577,27 @@ pub fn load_runtime_owned_disk_chain(
     }))
 }
 
+/// Resolve an owned disk's authoritative layers for host launch admission. Like runtime opening,
+/// this checks the persisted launch binding and read-only policy before returning any backing.
+/// The caller retains stopped lifecycle ownership; an absent journal is never created here.
+pub fn resolve_runtime_owned_disk_layers(
+    runtime_dir: &Path,
+    mount_id: &str,
+    launch_base: &Path,
+    read_only: bool,
+) -> Result<Option<Vec<RuntimeOwnedRootLayer>>, String> {
+    if !journal_exists(runtime_dir, mount_id)? {
+        validate_fresh_storage(runtime_dir, mount_id)?;
+        return Ok(None);
+    }
+    let disk = RuntimeOwnedDisk::read(runtime_dir, mount_id)?;
+    let expected = relative_owned_path(runtime_dir, mount_id, launch_base)?;
+    if disk.state.launch_base != expected || disk.state.read_only != read_only {
+        return Err("owned disk journal disagrees with its configured binding".into());
+    }
+    Ok(Some(disk.layers()))
+}
+
 /// Seal stopped owned storage and record a fresh private head. The caller must retain both
 /// sandbox lifecycle and owned-disk leases until completion; future starts follow this journal.
 pub fn capture_stopped_owned_disk(

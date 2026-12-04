@@ -341,7 +341,7 @@ impl Sandbox {
         self.id.clone()
     }
 
-    /// Whether this handle owns the sandbox lifecycle (attached mode).
+    /// Whether this handle owns the sandbox lifecycle (attached direct mode only).
     #[napi(getter)]
     pub fn owns_lifecycle(&self) -> bool {
         self.inner

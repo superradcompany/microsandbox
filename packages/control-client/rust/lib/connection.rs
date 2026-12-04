@@ -126,8 +126,7 @@ impl ControlConnection {
                 options.clone(),
                 Some(ControlMode::Json),
             );
-            let (mode, runtime_capabilities) = json.discover(until).await?;
-            let capabilities = runtime_capabilities.generation_one();
+            let (mode, mut runtime_capabilities) = json.discover(until).await?;
             let selected = match mode {
                 ControlMode::Json => Selected::Json(json),
                 ControlMode::Framed => {
@@ -139,9 +138,18 @@ impl ControlConnection {
                     check_deadline(until)?;
                     let established =
                         ControlProtocol::establish(transport, options.clone()).await?;
-                    Selected::Framed(ControlClient::from_established(established).await?)
+                    let client = ControlClient::from_established(established).await?;
+                    // Generation four adds framed-only capabilities that JSON discovery cannot
+                    // attest. Refresh on this exact negotiated peer, under the same setup deadline.
+                    // Earlier peers retain their released discovery exchange without extra I/O.
+                    if client.ready().welcome.generation >= 4 {
+                        runtime_capabilities =
+                            client.request_typed(&crate::GetRuntimeCapabilities).await?;
+                    }
+                    Selected::Framed(client)
                 }
             };
+            let capabilities = runtime_capabilities.generation_one();
             Ok(Self {
                 inner: Arc::new(Inner {
                     selected,

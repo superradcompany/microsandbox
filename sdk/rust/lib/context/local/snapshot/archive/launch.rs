@@ -96,6 +96,8 @@ pub(crate) async fn prepare(
         MicrosandboxError::Runtime(format!("snapshot source preparation: {error}"))
     })??;
     let local = backend.as_local().expect("local backend checked");
+    crate::supervisor::verify_local_snapshot_bindings(local, config, prepared.snapshot.digest())
+        .await?;
     if config.image_cache_dir.is_none() && !prepared.bundled_image {
         config.image_cache_dir = super::super::cache_binding::read_managed(
             local,

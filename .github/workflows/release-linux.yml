@@ -27,6 +27,10 @@ on:
         description: Matching musl agentd artifact.
         required: true
         type: string
+      jailer_artifact:
+        description: Matching musl msb-jailer artifact.
+        required: true
+        type: string
       firmware_artifact:
         description: Matching generated kernel.c artifact.
         required: true
@@ -105,6 +109,12 @@ jobs:
           name: ${{ inputs.agentd_artifact }}
           path: build/
 
+      - name: Download msb-jailer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.jailer_artifact }}
+          path: build/
+
       - name: Download firmware bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -127,12 +137,25 @@ jobs:
           cargo build --release --no-default-features --features embed-binaries,net,ssh,keyring -p microsandbox-cli
           cp target/release/msb build/msb
 
+      - name: Build msb-jail-runtime
+        run: |
+          RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN" \
+            cargo build --release --target-dir target/jail-runtime \
+              --no-default-features --features embed-binaries,net,ssh,keyring,jail-runtime \
+              -p microsandbox-cli --bin msb-jail-runtime
+          cp target/jail-runtime/release/msb-jail-runtime build/msb-jail-runtime
+
       - name: Verify runtime and glibc baseline
         run: |
+          chmod 755 build/msb build/msb-jailer build/msb-jail-runtime
           build/msb --version
+          build/msb-jailer --bundle-identity > "$RUNNER_TEMP/jailer-identity.cbor"
+          build/msb-jail-runtime machine --jail-runtime-identity > "$RUNNER_TEMP/runtime-identity.cbor"
+          test -s "$RUNNER_TEMP/jailer-identity.cbor"
+          cmp "$RUNNER_TEMP/jailer-identity.cbor" "$RUNNER_TEMP/runtime-identity.cbor"
           python3 scripts/ci/validate_linux_glibc.py \
             --max-version ${{ env.LINUX_GLIBC_BASELINE }} \
-            build/agentd build/msb build/${{ inputs.libkrunfw_file }}
+            build/agentd build/msb build/msb-jailer build/msb-jail-runtime build/${{ inputs.libkrunfw_file }}
 
       - name: Smoke test installed runtime discovery
         run: |
@@ -148,6 +171,8 @@ jobs:
           path: |
             build/agentd
             build/msb
+            build/msb-jailer
+            build/msb-jail-runtime
             build/${{ inputs.libkrunfw_file }}
           compression-level: 0
 
@@ -435,15 +460,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          # Preserve an executable msb entry in the release tarball after the
-          # runtime artifact round trip normalized it to 0644.
-          chmod 755 bundle/runtime/msb
+          # Preserve executable entries in the release tarball after the
+          # runtime artifact round trip normalized them to 0644.
+          chmod 755 bundle/runtime/msb bundle/runtime/msb-jailer bundle/runtime/msb-jail-runtime
           cp bundle/runtime/msb artifacts/msb-${{ inputs.target }}
+          cp bundle/runtime/msb-jailer artifacts/msb-jailer-${{ inputs.target }}
+          cp bundle/runtime/msb-jail-runtime artifacts/msb-jail-runtime-${{ inputs.target }}
           cp bundle/metrics/msb-metrics artifacts/msb-metrics-${{ inputs.target }}
           cp bundle/runtime/${{ inputs.libkrunfw_file }} artifacts/${{ inputs.libkrunfw_asset }}
           cp bundle/runtime/agentd artifacts/agentd-${{ inputs.arch }}
           tar -czf artifacts/microsandbox-${{ inputs.target }}.tar.gz \
-            -C bundle/runtime msb ${{ inputs.libkrunfw_file }}
+            -C bundle/runtime msb msb-jailer msb-jail-runtime ${{ inputs.libkrunfw_file }}
           cp bundle/go/${{ inputs.go_ffi_file }} artifacts/${{ inputs.go_bundle_name }}
 
       - name: Upload platform artifacts

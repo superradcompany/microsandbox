@@ -12,9 +12,12 @@ path = "lib/lib.rs"
 
 [features]
 default = ["engine"]
+jailed-tls-responder = ["host-resources", "dep:httparse", "dep:serde_json", "dep:time", "dep:tokio-rustls"]
+host-resources = ["intercept-identity", "dep:if-addrs", "dep:pem", "dep:resolv-conf", "dep:rustls-native-certs", "dep:rustls-pki-types", "dep:tokio", "dep:core-foundation", "dep:system-configuration", "dep:serde_bytes"]
 intercept-identity = ["dep:rcgen", "dep:rustls", "dep:sha2", "dep:hex", "dep:x509-parser"]
 engine = [
     "intercept-identity",
+    "host-resources",
     "dep:base64",
     "dep:bytes",
     "dep:core-foundation",
@@ -23,7 +26,6 @@ engine = [
     "dep:hickory-net",
     "dep:httlib-hpack",
     "dep:httparse",
-    "dep:if-addrs",
     "dep:libc",
     "dep:lru",
     "dep:msb_krun",
@@ -81,6 +83,7 @@ rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true }
+serde_bytes = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 # Used for the `SO_LINGER(0)` (RST-on-drop) trick on rejected inbound
 # connections in `publisher.rs`. tokio's `TcpStream::set_linger` is
@@ -122,4 +125,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Netwo
 
 [dev-dependencies]
 serde_json = { workspace = true }
+time.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

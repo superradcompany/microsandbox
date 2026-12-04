@@ -7,7 +7,7 @@ import {
   ClientError, decodeEnvelope, encodeEnvelope, encodeFrame, encodeRecord, readRawFrame,
   type ByteTransport, type RawFrame,
 } from "@microsandbox/protocol-client";
-import { ControlClient, GetCapabilities, GetMemoryState, decodeHello, encodedMessage, typedMessage } from "../src/index.js";
+import { CaptureBranchScoped, ControlClient, GetCapabilities, GetMemoryState, decodeHello, encodedMessage, typedMessage } from "../src/index.js";
 import { connectFramedControl } from "../src/node.js";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -54,9 +54,27 @@ async function opening(transport: ByteTransport): Promise<void> {
   const envelope = decodeEnvelope(raw.body);
   expect([envelope.v, envelope.t]).toEqual([1, "control.hello"]);
   expect(decodeHello(envelope.p)).toMatchObject({
-    min_generation: 1, max_generation: 2, max_in_flight: 64, protocol: "msb.control",
+    min_generation: 1, max_generation: 4, max_in_flight: 64, protocol: "msb.control",
   });
 }
+
+it("refuses scoped branch capture locally for every older negotiated generation", async () => {
+  for (const generation of [1, 2, 3]) {
+    const endpoint = await server(async transport => {
+      await opening(transport);
+      await transport.write(packet(0, "control.welcome", { ...welcome, generation }));
+      expect(await transport.read(1)).toBeNull();
+    });
+    const client = await connectFramedControl(endpoint);
+    const request = new CaptureBranchScoped({
+      request_id: "request-1", runtime_boot_id: "boot_22222222222222222222222222222222",
+      expected_revision: 0n, operation_id: "operation-1", grant_id: "11111111111111111111111111111111",
+      branch_id: "branch_33333333333333333333333333333333", record_integrity: false,
+    }, new Uint8Array(32));
+    await expect(client.requestTyped(request)).rejects.toMatchObject({ code: "unsupported_operation", delivery: "not_sent" });
+    await client.close();
+  }
+});
 
 it("sends a direct hello, preserves fragmented welcome bytes, and multiplexes one connection", async () => {
   const endpoint = await server(async transport => {
@@ -81,7 +99,7 @@ it("rejects invalid or over-offer welcomes and never sends application bytes aft
   const cases = [
     packet(1, "control.welcome", welcome), packet(0, "control.welcome", welcome, 0),
     packet(0, "control.welcome", welcome, 1, 2), packet(0, "wrong", welcome),
-    ...[{ protocol: "wrong" }, { generation: 3 }, { max_frame_size: 4095 }, { max_in_flight: 65 }, { max_in_flight: 0 }].map(overrides => packet(0, "control.welcome", { ...welcome, ...overrides })),
+    ...[{ protocol: "wrong" }, { generation: 5 }, { max_frame_size: 4095 }, { max_in_flight: 65 }, { max_in_flight: 0 }].map(overrides => packet(0, "control.welcome", { ...welcome, ...overrides })),
   ];
   for (const bytes of cases) {
     let afterHello = false;

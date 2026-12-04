@@ -11,6 +11,8 @@ mod process_exit;
 #[cfg(target_os = "macos")]
 #[path = "process_exit_macos.rs"]
 mod process_exit;
+#[cfg(target_os = "linux")]
+mod recover_creation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod signals;
 mod stop;
@@ -32,8 +34,8 @@ use microsandbox_image::{Digest, GlobalCache};
 #[cfg(unix)]
 use microsandbox_runtime::ipc::SandboxSocketPaths;
 use sea_orm::{
-    ColumnTrait, Condition, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
-    sea_query::Expr,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, EntityTrait, ExprTrait, QueryFilter,
+    QueryOrder, QuerySelect, Statement, sea_query::Expr,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::CloseHandle;
@@ -370,10 +372,11 @@ impl LocalContext {
         let _transition =
             Self::acquire_sandbox_transition_guard(&self.config().run_dir(), name).await?;
         let (model, run) = self
-            .sandbox_handle_state_owned(name, expected_id, true)
+            .sandbox_handle_run_owned(name, expected_id, true)
             .await?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let pid = run.and_then(|run| run.pid);
+        let pid = Self::pid_from_run(run.as_ref());
+        let run_id = run.as_ref().map(|run| run.id);
         if !matches!(
             model.status,
             SandboxStatus::Starting | SandboxStatus::Running | SandboxStatus::Draining
@@ -457,46 +460,70 @@ impl LocalContext {
             signaled_pid.is_none_or(Self::pid_has_exited)
         };
 
-        if all_dead {
-            // SIGKILL skips the runtime's exit observer. Reconcile under the already-held
-            // transition guard before clearing active_config, so the latest dead run gets
-            // its terminal receipt and cannot lose last-active provenance on force-stop.
-            let pools = self.db().await?;
-            if let Err(error) = Self::reconcile_sandbox_runtime_state_owned(
-                pools,
-                model.clone(),
-                Some((&self.config().run_dir(), &self.sandboxes_dir())),
-                true,
+        if !all_dead {
+            return Err(crate::MicrosandboxError::Runtime(format!(
+                "sandbox {name:?} runtime did not exit after force-stop"
+            )));
+        }
+        #[cfg(unix)]
+        let _ownership = crate::runtime::acquire_sandbox_lifecycle_guard(
+            &self.config().run_dir(),
+            name,
+            Duration::from_secs(5),
+        )
+        .await?;
+        let pools = self.db().await?;
+        if let Some(run_id) = run_id
+            && !Self::supervisor_owns_sandbox(pools, model.id).await?
+        {
+            // SIGKILL skips the runtime's exit observer. Preserve last-active provenance
+            // under both ownership guards before persist_sandbox_status clears active_config.
+            if let Err(error) = microsandbox_runtime::retention::seal_terminal(
+                pools.write(),
+                &self.sandboxes_dir().join(name),
+                model.id,
+                run_id,
+                None,
+                microsandbox_runtime::retention::RetentionTerminalOrigin::ReconciledDeath,
             )
             .await
             {
-                // Preserve the existing kill cleanup policy: unavailable evidence stays
-                // unknown and must not strand an already terminated sandbox.
-                tracing::warn!(sandbox = %name, %error, "post-kill reconciliation incomplete");
+                tracing::warn!(sandbox = %name, %error, "post-kill configuration provenance unavailable");
             }
-            let db = pools.write();
-            #[cfg(unix)]
-            {
-                let _ownership = crate::runtime::acquire_sandbox_lifecycle_guard(
-                    &self.config().run_dir(),
-                    name,
-                    Duration::from_secs(5),
-                )
-                .await?;
-                microsandbox_runtime::maintenance::remove_bootstrap_trampoline(
-                    &self.sandboxes_dir().join(name),
-                )?;
+            if let Err(error) = crate::runtime::remove_socket_artifacts_at(
+                &self.config().run_dir(),
+                &self.sandboxes_dir(),
+                name,
+            ) {
+                tracing::warn!(sandbox = %name, %error, "post-kill socket cleanup incomplete");
             }
-            if let Err(e) = Self::update_sandbox_status(db, model.id, SandboxStatus::Stopped).await
-            {
-                tracing::warn!(sandbox = %name, error = %e, "failed to update sandbox status after kill");
-            }
-            // Release sandbox transition ownership before scheduling memory reclamation
-            // so force-stop and `msb remove --force` reclaim orphaned branch RAM files.
-            drop(_transition);
-            self.schedule_stopped_storage_cleanup(name);
         }
-
+        #[cfg(unix)]
+        {
+            #[cfg(target_os = "linux")]
+            if crate::supervisor::current_effect_lineage().is_some() {
+                // Force-stop must retire the exact host-owned run before its supervisor
+                // effect is completed. Runtime death alone does not release reservations.
+                microsandbox_runtime::supervised_host::reconcile_host_run_owned(
+                    pools.write(),
+                    model.id,
+                    &_ownership,
+                )
+                .await
+                .map_err(|error| crate::MicrosandboxError::Runtime(error.to_string()))?;
+            }
+            microsandbox_runtime::maintenance::remove_bootstrap_trampoline(
+                &self.sandboxes_dir().join(name),
+            )?;
+        }
+        // SIGKILL cannot run the VM's terminal writer. Keep both ownership guards until
+        // the selected run and its sandbox are committed; never reselect a run by name.
+        Self::persist_sandbox_status(pools.write(), model.id, SandboxStatus::Stopped, run_id)
+            .await?;
+        // Release sandbox transition ownership before scheduling memory reclamation
+        // so force-stop and `msb remove --force` reclaim orphaned branch RAM files.
+        drop(_transition);
+        self.schedule_stopped_storage_cleanup(name);
         Ok(())
     }
 
@@ -509,10 +536,10 @@ impl LocalContext {
         let _transition =
             Self::acquire_sandbox_transition_guard(&self.config().run_dir(), name).await?;
         let (model, run) = self
-            .sandbox_handle_state_owned(name, expected_id, true)
+            .sandbox_handle_run_owned(name, expected_id, true)
             .await?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let pid = run.and_then(|run| run.pid);
+        let pid = Self::pid_from_run(run.as_ref());
         if model.status != SandboxStatus::Running && model.status != SandboxStatus::Draining {
             return Ok(());
         }
@@ -563,19 +590,17 @@ impl LocalContext {
 
     /// Local lifecycle: remove a stopped sandbox by name.
     ///
-    /// `backend` must be the `Arc<dyn Context>` wrapping `self`. Removal
-    /// deliberately delegates through [`SandboxRecord::remove`] instead of
-    /// inlining it, so explicit removes and handle-driven removes share one
-    /// implementation.
+    /// The public backend dispatch has already selected direct or supervised ownership. This
+    /// terminal direct path must call the exact-identity deletion primitive rather than route
+    /// through [`SandboxRecord::remove`], which would re-enter backend dispatch recursively.
     async fn remove_sandbox(
         &self,
-        backend: Arc<dyn Context>,
+        _backend: Arc<dyn Context>,
         name: &str,
         expected_id: Option<i32>,
     ) -> MicrosandboxResult<()> {
-        let (model, pid) = self.sandbox_handle_state(name, expected_id).await?;
-        let handle = SandboxRecord::from_local_model(backend, model, pid);
-        handle.remove().await
+        let (model, _) = self.sandbox_handle_state(name, expected_id).await?;
+        crate::sandbox::remove_local_persisted_sandbox(self, name, model.id).await
     }
 
     /// Load the local DB row + active PID for a sandbox handle.
@@ -584,13 +609,23 @@ impl LocalContext {
         name: &str,
         expected_id: Option<i32>,
     ) -> MicrosandboxResult<(sandbox_entity::Model, Option<i32>)> {
-        let (model, run) = self
-            .sandbox_handle_state_owned(name, expected_id, false)
-            .await?;
-        Ok((model, run.and_then(|run| run.pid)))
+        self.sandbox_handle_state_owned(name, expected_id, false)
+            .await
     }
 
     async fn sandbox_handle_state_owned(
+        &self,
+        name: &str,
+        expected_id: Option<i32>,
+        transition_owned: bool,
+    ) -> MicrosandboxResult<(sandbox_entity::Model, Option<i32>)> {
+        let (model, run) = self
+            .sandbox_handle_run_owned(name, expected_id, transition_owned)
+            .await?;
+        Ok((model, Self::pid_from_run(run.as_ref())))
+    }
+
+    async fn sandbox_handle_run_owned(
         &self,
         name: &str,
         expected_id: Option<i32>,
@@ -612,10 +647,7 @@ impl LocalContext {
         )
         .await?;
         let run = Self::load_active_run(pools.read(), model.id).await?;
-        Ok((
-            model,
-            run.filter(|run| run.pid.is_some_and(Self::pid_is_alive)),
-        ))
+        Ok((model, run))
     }
 
     /// Load one filtered page of local DB rows + their active PIDs.
@@ -851,6 +883,12 @@ impl LocalContext {
         ) {
             return Ok(sandbox);
         }
+        if Self::supervisor_owns_sandbox(pools, sandbox.id).await? {
+            // `get` and `list` may read the shared catalog, but their legacy lazy reaper must not
+            // mutate a supervisor-owned lane. The supervisor observes the exact run identity and
+            // performs any stale-runtime reconciliation through its durable projection.
+            return Ok(sandbox);
+        }
 
         // Old Windows runtimes can publish Terminated before the process releases resources.
         #[cfg(windows)]
@@ -1025,6 +1063,19 @@ impl LocalContext {
             .ok_or_else(|| crate::MicrosandboxError::SandboxNotFound(sandbox.name))
     }
 
+    /// Whether one exact sandbox row belongs to the home supervisor.
+    async fn supervisor_owns_sandbox(pools: &DbPools, sandbox_id: i32) -> MicrosandboxResult<bool> {
+        Ok(pools
+            .read()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT 1 AS present FROM sandbox_local_control WHERE sandbox_id = ? AND preferred_control_mode = 'supervised' LIMIT 1",
+                [sandbox_id.into()],
+            ))
+            .await?
+            .is_some())
+    }
+
     /// Load the most recent active run record for a sandbox, if any.
     pub(crate) async fn load_active_run(
         db: &DbReadConnection,
@@ -1175,18 +1226,44 @@ impl LocalContext {
     }
 
     /// Update the sandbox status in the database without requiring a source state.
+    #[cfg(test)]
     async fn update_sandbox_status(
         db: &DbWriteConnection,
         sandbox_id: i32,
         status: SandboxStatus,
     ) -> MicrosandboxResult<()> {
+        Self::persist_sandbox_status(db, sandbox_id, status, None).await
+    }
+
+    async fn persist_sandbox_status(
+        db: &DbWriteConnection,
+        sandbox_id: i32,
+        status: SandboxStatus,
+        killed_run: Option<i32>,
+    ) -> MicrosandboxResult<()> {
         db.transaction(|txn| async move {
+            let now = chrono::Utc::now().naive_utc();
+            if let Some(run_id) = killed_run {
+                // Preserve a more specific receipt if another terminal writer won the race.
+                run_entity::Entity::update_many()
+                    .col_expr(
+                        run_entity::Column::Status,
+                        Expr::value(run_entity::RunStatus::Terminated),
+                    )
+                    .col_expr(run_entity::Column::TerminatedAt, Expr::value(now))
+                    .col_expr(
+                        run_entity::Column::TerminationReason,
+                        Expr::value(run_entity::TerminationReason::ShutdownRequested),
+                    )
+                    .filter(run_entity::Column::Id.eq(run_id))
+                    .filter(run_entity::Column::SandboxId.eq(sandbox_id))
+                    .filter(run_entity::Column::Status.eq(run_entity::RunStatus::Running))
+                    .exec(&txn)
+                    .await?;
+            }
             let mut update = sandbox_entity::Entity::update_many()
                 .col_expr(sandbox_entity::Column::Status, Expr::value(status))
-                .col_expr(
-                    sandbox_entity::Column::UpdatedAt,
-                    Expr::value(chrono::Utc::now().naive_utc()),
-                );
+                .col_expr(sandbox_entity::Column::UpdatedAt, Expr::value(now));
             if !status.has_active_runtime_state() {
                 update = microsandbox_db::catalog::clear_runtime_fields(&txn, update).await?;
             }
@@ -1209,24 +1286,35 @@ impl LocalContext {
             return Ok(());
         }
         let config_json = serde_json::to_string(config)?;
-        let result = sandbox_entity::Entity::update_many()
-            .col_expr(
-                sandbox_entity::Column::ActiveConfig,
-                Expr::value(Some(config_json)),
-            )
-            .col_expr(
-                sandbox_entity::Column::UpdatedAt,
-                Expr::value(chrono::Utc::now().naive_utc()),
-            )
-            .filter(sandbox_entity::Column::Id.eq(sandbox_id))
-            .exec(db)
-            .await?;
+        db.transaction(|tx| {
+            let config_json = config_json.clone();
+            async move {
+                let result = sandbox_entity::Entity::update_many()
+                    .col_expr(
+                        sandbox_entity::Column::ActiveConfig,
+                        Expr::value(Some(config_json.clone())),
+                    )
+                    .col_expr(
+                        sandbox_entity::Column::UpdatedAt,
+                        Expr::value(chrono::Utc::now().naive_utc()),
+                    )
+                    .filter(sandbox_entity::Column::Id.eq(sandbox_id))
+                    .exec(&tx)
+                    .await?;
 
-        if result.rows_affected == 0 {
-            return Err(crate::MicrosandboxError::Runtime(
-                "sandbox disappeared before recording its active configuration".into(),
-            ));
-        }
+                if result.rows_affected == 0 {
+                    return Err(crate::MicrosandboxError::Runtime(
+                        "sandbox disappeared before recording its active configuration".into(),
+                    ));
+                }
+
+                microsandbox_db::jailed_bindings::record_for_sandbox(&tx, sandbox_id, &config_json)
+                    .await?;
+
+                Ok::<_, crate::MicrosandboxError>((tx, ()))
+            }
+        })
+        .await?;
 
         Ok(())
     }
@@ -1368,6 +1456,18 @@ impl SandboxOps for LocalContext {
         name: &'a str,
     ) -> BoxFuture<'a, MicrosandboxResult<Sandbox>> {
         Box::pin(async move {
+            if let Some(sandbox) = crate::supervisor::supervised_locator(self, name, None).await? {
+                return crate::supervisor::start(
+                    backend,
+                    self,
+                    name,
+                    sandbox,
+                    None,
+                    false,
+                    crate::SupervisorStartPolicy::Autostart,
+                )
+                .await;
+            }
             self.start_sandbox(backend, name, None, SpawnMode::Attached)
                 .await
         })
@@ -1379,6 +1479,18 @@ impl SandboxOps for LocalContext {
         name: &'a str,
     ) -> BoxFuture<'a, MicrosandboxResult<Sandbox>> {
         Box::pin(async move {
+            if let Some(sandbox) = crate::supervisor::supervised_locator(self, name, None).await? {
+                return crate::supervisor::start(
+                    backend,
+                    self,
+                    name,
+                    sandbox,
+                    None,
+                    true,
+                    crate::SupervisorStartPolicy::Autostart,
+                )
+                .await;
+            }
             self.start_sandbox(backend, name, None, SpawnMode::Detached)
                 .await
         })
@@ -1392,6 +1504,20 @@ impl SandboxOps for LocalContext {
     ) -> BoxFuture<'a, MicrosandboxResult<Sandbox>> {
         Box::pin(async move {
             let expected_id = local_identity(identity)?;
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(self, name, Some(expected_id)).await?
+            {
+                return crate::supervisor::start(
+                    backend,
+                    self,
+                    name,
+                    sandbox,
+                    None,
+                    false,
+                    crate::SupervisorStartPolicy::Autostart,
+                )
+                .await;
+            }
             self.start_sandbox(backend, name, Some(expected_id), SpawnMode::Attached)
                 .await
         })
@@ -1405,6 +1531,20 @@ impl SandboxOps for LocalContext {
     ) -> BoxFuture<'a, MicrosandboxResult<Sandbox>> {
         Box::pin(async move {
             let expected_id = local_identity(identity)?;
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(self, name, Some(expected_id)).await?
+            {
+                return crate::supervisor::start(
+                    backend,
+                    self,
+                    name,
+                    sandbox,
+                    None,
+                    true,
+                    crate::SupervisorStartPolicy::Autostart,
+                )
+                .await;
+            }
             self.start_sandbox(backend, name, Some(expected_id), SpawnMode::Detached)
                 .await
         })
@@ -1458,7 +1598,12 @@ impl SandboxOps for LocalContext {
         backend: Arc<dyn Context>,
         name: &'a str,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
-        Box::pin(async move { self.remove_sandbox(backend, name, None).await })
+        Box::pin(async move {
+            if let Some(sandbox) = crate::supervisor::supervised_locator(self, name, None).await? {
+                return crate::supervisor::remove(self, name, sandbox).await;
+            }
+            self.remove_sandbox(backend, name, None).await
+        })
     }
 
     fn remove_identified<'a>(
@@ -1468,8 +1613,13 @@ impl SandboxOps for LocalContext {
         identity: SandboxIdentity,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
         Box::pin(async move {
-            self.remove_sandbox(backend, name, Some(local_identity(identity)?))
-                .await
+            let expected_id = local_identity(identity)?;
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(self, name, Some(expected_id)).await?
+            {
+                return crate::supervisor::remove(self, name, sandbox).await;
+            }
+            self.remove_sandbox(backend, name, Some(expected_id)).await
         })
     }
 
@@ -1478,7 +1628,12 @@ impl SandboxOps for LocalContext {
         _backend: Arc<dyn Context>,
         name: &'a str,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
-        Box::pin(async move { self.stop_sandbox(name, None).await })
+        Box::pin(async move {
+            if let Some(sandbox) = crate::supervisor::supervised_locator(self, name, None).await? {
+                return crate::supervisor::stop(self, name, sandbox).await;
+            }
+            self.stop_sandbox(name, None).await
+        })
     }
 
     fn stop_identified<'a>(
@@ -1488,8 +1643,13 @@ impl SandboxOps for LocalContext {
         identity: SandboxIdentity,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
         Box::pin(async move {
-            self.stop_sandbox(name, Some(local_identity(identity)?))
-                .await
+            let expected_id = local_identity(identity)?;
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(self, name, Some(expected_id)).await?
+            {
+                return crate::supervisor::stop(self, name, sandbox).await;
+            }
+            self.stop_sandbox(name, Some(expected_id)).await
         })
     }
 
@@ -1498,7 +1658,12 @@ impl SandboxOps for LocalContext {
         _backend: Arc<dyn Context>,
         name: &'a str,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
-        Box::pin(async move { self.kill_sandbox(name, None).await })
+        Box::pin(async move {
+            if let Some(sandbox) = crate::supervisor::supervised_locator(self, name, None).await? {
+                return crate::supervisor::kill(self, name, sandbox).await;
+            }
+            self.kill_sandbox(name, None).await
+        })
     }
 
     fn kill_identified<'a>(
@@ -1508,8 +1673,13 @@ impl SandboxOps for LocalContext {
         identity: SandboxIdentity,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
         Box::pin(async move {
-            self.kill_sandbox(name, Some(local_identity(identity)?))
-                .await
+            let expected_id = local_identity(identity)?;
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(self, name, Some(expected_id)).await?
+            {
+                return crate::supervisor::kill(self, name, sandbox).await;
+            }
+            self.kill_sandbox(name, Some(expected_id)).await
         })
     }
 
@@ -1518,7 +1688,12 @@ impl SandboxOps for LocalContext {
         _backend: Arc<dyn Context>,
         name: &'a str,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
-        Box::pin(async move { self.drain_sandbox(name, None).await })
+        Box::pin(async move {
+            if let Some(sandbox) = crate::supervisor::supervised_locator(self, name, None).await? {
+                return crate::supervisor::drain(self, name, sandbox).await;
+            }
+            self.drain_sandbox(name, None).await
+        })
     }
 
     fn drain_identified<'a>(
@@ -1528,8 +1703,13 @@ impl SandboxOps for LocalContext {
         identity: SandboxIdentity,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
         Box::pin(async move {
-            self.drain_sandbox(name, Some(local_identity(identity)?))
-                .await
+            let expected_id = local_identity(identity)?;
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(self, name, Some(expected_id)).await?
+            {
+                return crate::supervisor::drain(self, name, sandbox).await;
+            }
+            self.drain_sandbox(name, Some(expected_id)).await
         })
     }
 
@@ -1696,6 +1876,8 @@ mod tests {
     use std::fs;
     use std::io::Write;
     #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
     #[cfg(unix)]
     use std::process::Command;
@@ -1707,7 +1889,7 @@ mod tests {
     use microsandbox_db::entity::run as run_entity;
     use microsandbox_db::pool::DbPools;
     use microsandbox_migration::{Migrator, MigratorTrait};
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+    use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
     use tempfile::tempdir;
 
     use super::{SpawnMode, sandbox_entity};
@@ -2185,7 +2367,10 @@ mod tests {
 
         use super::signal_tests::{child_lines, cleanup_child, expect_line};
 
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let home = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
         let backend = Arc::new(
             crate::test_support::local_backend_builder(home.path())
                 .build()
@@ -2307,6 +2492,16 @@ mod tests {
         let _ = child.kill();
         child.wait().unwrap();
         result.unwrap().unwrap().unwrap();
+        let run = LocalContext::load_latest_run(pools.read(), id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, run_entity::RunStatus::Terminated);
+        assert_eq!(
+            run.termination_reason,
+            Some(run_entity::TerminationReason::ShutdownRequested)
+        );
+        assert!(run.terminated_at.is_some());
         assert_eq!(
             status_before_cleanup
                 .unwrap()
@@ -2438,6 +2633,60 @@ mod tests {
             Some(run_entity::TerminationReason::InternalError)
         );
         assert!(run.terminated_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn lazy_read_reconciliation_does_not_mutate_a_supervisor_owned_lane() {
+        let temp = tempdir().unwrap();
+        let pools = open_test_pools(&temp.path().join("test.db")).await;
+        let sandbox_id =
+            LocalContext::insert_sandbox_record(pools.write(), &test_config("supervised-stale"))
+                .await
+                .unwrap();
+        LocalContext::update_sandbox_status(pools.write(), sandbox_id, SandboxStatus::Running)
+            .await
+            .unwrap();
+        let run_id = run_entity::Entity::insert(run_entity::ActiveModel {
+            sandbox_id: Set(sandbox_id),
+            pid: Set(Some(dead_pid())),
+            status: Set(run_entity::RunStatus::Running),
+            ..Default::default()
+        })
+        .exec(pools.write())
+        .await
+        .unwrap()
+        .last_insert_id;
+        pools
+            .write()
+            .execute_unprepared(
+                "UPDATE sandbox_local_control SET preferred_control_mode = 'supervised', sandbox_lineage_id = X'46464646464646464646464646464646' WHERE sandbox_name = 'supervised-stale'",
+            )
+            .await
+            .unwrap();
+
+        let sandbox = sandbox_entity::Entity::find_by_id(sandbox_id)
+            .one(pools.read())
+            .await
+            .unwrap()
+            .unwrap();
+        let observed = LocalContext::reconcile_sandbox_runtime_state_with_paths(
+            &pools,
+            sandbox,
+            Some((&temp.path().join("run"), &temp.path().join("sandboxes"))),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(observed.status, SandboxStatus::Running);
+        assert_eq!(
+            run_entity::Entity::find_by_id(run_id)
+                .one(pools.read())
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            run_entity::RunStatus::Running
+        );
     }
 
     #[tokio::test]

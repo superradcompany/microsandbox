@@ -4,6 +4,7 @@
 //! exchange. Both formats dispatch through the same serialized host operations.
 
 mod dispatch;
+mod durable;
 mod handler;
 mod resize;
 mod resize_memory;
@@ -21,9 +22,12 @@ mod tests;
 // Re-Exports
 //--------------------------------------------------------------------------------------------------
 
+pub(crate) use durable::RuntimeDurableState;
 pub use executor::RuntimeControlExecutor;
 pub use handler::ControlContext;
 pub use server::spawn_control_listener;
+#[cfg(target_os = "linux")]
+pub use server::spawn_prebound_control_listener;
 
 mod executor;
 mod legacy;

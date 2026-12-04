@@ -142,6 +142,43 @@ pub struct SandboxConfigSources {
     sources: Vec<SandboxConfigSource>,
 }
 
+/// Host isolation requested from the local supervisor. Clap rejects unknown spellings.
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+pub enum HostIsolation {
+    /// Do not add host-process confinement.
+    #[default]
+    None,
+    /// Require the first-generation Linux per-VM jail; no weaker profile is acceptable.
+    #[value(name = "linux-jail-v1")]
+    LinuxJailV1,
+}
+
+/// Explicit host limits, shared by jailed create, run, and restore.
+#[derive(Debug, Default, Args)]
+pub struct JailLimitArgs {
+    /// Size of the host runtime's private /tmp (e.g. 32M).
+    #[arg(long = "jail-scratch", requires = "isolation_profile", value_parser = ui::parse_size_mib)]
+    scratch: Option<u32>,
+    /// Maximum threads and processes in the run cgroup.
+    #[arg(long = "jail-max-tasks", requires = "isolation_profile")]
+    tasks: Option<u32>,
+    /// Open file descriptor limit per host process.
+    #[arg(long = "jail-max-open-files", requires = "isolation_profile")]
+    open_files: Option<u32>,
+    /// Host CPU time in thousandths of a CPU, independent of guest vCPU count.
+    #[arg(long = "jail-cpu-quota-millicores", requires = "isolation_profile")]
+    quota: Option<u32>,
+    /// Host scheduling weight under contention.
+    #[arg(long = "jail-cpu-weight", requires = "isolation_profile")]
+    weight: Option<u32>,
+    /// Maximum disk read bandwidth in bytes per second.
+    #[arg(long = "jail-disk-read-bytes-per-sec", requires = "isolation_profile")]
+    disk_read_bytes_per_sec: Option<u64>,
+    /// Maximum disk read operations per second.
+    #[arg(long = "jail-disk-read-iops", requires = "isolation_profile")]
+    disk_read_iops: Option<u64>,
+}
+
 /// Common sandbox configuration flags shared between `msb run` and `msb create`.
 #[derive(Debug, Default, Args)]
 pub struct SandboxOpts {
@@ -152,6 +189,25 @@ pub struct SandboxOpts {
     /// Name for the sandbox. Auto-generated if omitted. Maximum 128 UTF-8 bytes.
     #[arg(short, long)]
     pub name: Option<String>,
+
+    /// Use daemonless direct lifecycle ownership (the default for new local sandboxes).
+    #[arg(long, conflicts_with = "supervised")]
+    pub direct: bool,
+
+    /// Opt into durable supervisor lifecycle ownership for this new sandbox.
+    #[arg(long, conflicts_with = "direct")]
+    pub supervised: bool,
+
+    /// Required host-process confinement for the new supervised sandbox.
+    #[arg(long, value_enum, conflicts_with = "direct")]
+    pub isolation_profile: Option<HostIsolation>,
+    /// Explicit host resource limits for this jailed boot.
+    #[command(flatten)]
+    pub jail_limits: JailLimitArgs,
+
+    /// Require the home supervisor to already be running.
+    #[arg(long, requires = "supervised")]
+    pub require_running: bool,
 
     /// Number of virtual CPUs to allocate.
     #[arg(short = 'c', long)]
@@ -787,6 +843,82 @@ enum CopyKind {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
+impl HostIsolation {
+    pub(super) fn apply(
+        self,
+        mode: microsandbox::SupervisedMode,
+        require_running: bool,
+    ) -> microsandbox::SupervisedMode {
+        let mode = match self {
+            Self::None => mode,
+            Self::LinuxJailV1 => mode.linux_jail_v1(),
+        };
+        if require_running {
+            mode.require_running()
+        } else {
+            mode
+        }
+    }
+}
+
+impl JailLimitArgs {
+    pub(super) fn validate(&self, profile: Option<HostIsolation>) -> anyhow::Result<()> {
+        if ([
+            self.scratch,
+            self.tasks,
+            self.open_files,
+            self.quota,
+            self.weight,
+        ]
+        .iter()
+        .any(Option::is_some)
+            || [self.disk_read_bytes_per_sec, self.disk_read_iops]
+                .iter()
+                .any(Option::is_some))
+            && !matches!(profile, Some(HostIsolation::LinuxJailV1))
+        {
+            anyhow::bail!("--jail-* limits require --isolation-profile linux-jail-v1");
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(
+        &self,
+        profile: HostIsolation,
+        mode: microsandbox::SupervisedMode,
+        require_running: bool,
+    ) -> microsandbox::SupervisedMode {
+        let mode = profile.apply(mode, require_running);
+        if !matches!(profile, HostIsolation::LinuxJailV1) {
+            return mode;
+        }
+        mode.linux_jail_v1_with(|mut j| {
+            if let Some(n) = self.scratch {
+                j = j.scratch(n);
+            }
+            if let Some(n) = self.tasks {
+                j = j.max_tasks(n);
+            }
+            if let Some(n) = self.open_files {
+                j = j.max_open_files(n);
+            }
+            if let Some(n) = self.quota {
+                j = j.cpu_quota_millicores(n);
+            }
+            if let Some(n) = self.weight {
+                j = j.cpu_weight(n);
+            }
+            if let Some(n) = self.disk_read_bytes_per_sec {
+                j = j.disk_read_bytes_per_sec(n);
+            }
+            if let Some(n) = self.disk_read_iops {
+                j = j.disk_read_iops(n);
+            }
+            j
+        })
+    }
+}
+
 impl SandboxOpts {
     /// Builds the protocol-specific proxy selected by flags or an atomic file input.
     #[cfg(feature = "net")]
@@ -1149,6 +1281,9 @@ impl SandboxOpts {
     /// Returns true if any creation-time configuration flag was set.
     pub fn has_creation_flags(&self) -> bool {
         let base = self.cpus.is_some()
+            || self.direct
+            || self.supervised
+            || self.require_running
             || self.max_cpus.is_some()
             || self.cpu_placement.is_some()
             || self.placement_profile.is_some()
@@ -1424,6 +1559,18 @@ fn apply_sandbox_opts_inner(
     opts: &SandboxOpts,
     _apply_cli_network_policy: bool,
 ) -> anyhow::Result<SandboxBuilder> {
+    opts.jail_limits.validate(opts.isolation_profile)?;
+    if opts.direct {
+        builder = builder.mode(|mode| mode.direct());
+    } else if opts.supervised || opts.isolation_profile.is_some() {
+        builder = builder.mode(|mode| {
+            opts.jail_limits.apply(
+                opts.isolation_profile.unwrap_or_default(),
+                mode.supervised(),
+                opts.require_running,
+            )
+        });
+    }
     // --- Basic resources ---
     if let Some(cpus) = opts.cpus {
         builder = builder.cpus(cpus);
@@ -3801,6 +3948,24 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn require_running_is_scoped_to_explicit_supervised_mode() {
+        let matches = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from(["test", "--supervised", "--require-running"])
+            .unwrap();
+        let opts = SandboxOpts::from_arg_matches(&matches).unwrap();
+        assert!(opts.supervised);
+        assert!(opts.require_running);
+
+        let error = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from(["test", "--require-running"])
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
 
     #[cfg(feature = "net")]
     #[tokio::test]

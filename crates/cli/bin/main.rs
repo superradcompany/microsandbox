@@ -13,7 +13,7 @@ use microsandbox_cli::{
         sandbox::{self, SandboxCommands},
         self_cmd, service,
         snapshot::{self, SnapshotCommands},
-        storage, uninstall, volume,
+        storage, supervisor, uninstall, volume,
     },
     log_args::{self, LogArgs},
     machine_cmd::{self, MachineArgs},
@@ -43,6 +43,10 @@ const TOP_LEVEL_COMMAND_GROUPS: &[CommandGroup] = &[
     CommandGroup {
         heading: "Services",
         commands: &["service"],
+    },
+    CommandGroup {
+        heading: "Runtime",
+        commands: &["supervisor"],
     },
     CommandGroup {
         heading: "Installation",
@@ -206,6 +210,9 @@ enum Commands {
     #[command(name = "self")]
     Self_(self_cmd::SelfArgs),
 
+    /// Manage the home-scoped sandbox supervisor.
+    Supervisor(supervisor::SupervisorArgs),
+
     /// Generate a shell completion script.
     Completion(completion::CompletionArgs),
 }
@@ -354,6 +361,33 @@ fn normalize_sandbox_bools(argv: &mut Vec<OsString>) {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .skip(1)
+        .eq(["machine", "--jailed-recovery-broker"].map(std::ffi::OsString::from))
+    {
+        // This role has no CLI error recovery or dispatch fallback. In particular, never
+        // interpret a rejected broker configuration as a machine bootstrap.
+        let result = unsafe { microsandbox_cli::broker_cmd::serve() };
+        std::process::exit(if result.is_ok() { 0 } else { 126 });
+    }
+    // The private immutable-bundle probe must not initialize tracing, read user configuration,
+    // select agentd, open the catalog or require ordinary machine-launch arguments. Accept only
+    // this exact argv so it cannot become an alternative execution/bootstrap entry point.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .skip(1)
+        .eq(["machine", "--jail-identity"].map(std::ffi::OsString::from))
+    {
+        let result = microsandbox_jailer::JailerBundleIdentity::current()
+            .and_then(|identity| identity.encode())
+            .and_then(|bytes| std::io::stdout().lock().write_all(&bytes));
+        if let Err(error) = result {
+            eprintln!("msb: jail identity unavailable: {error}");
+            std::process::exit(2);
+        }
+        return;
+    }
     // Ensure terminal echo is restored even if a panic aborts the process
     // (release profile sets `panic = "abort"`, so Drop impls don't run).
     microsandbox_cli::ui::install_panic_hook();
@@ -804,6 +838,11 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         nested_virt: Some(microsandbox_runtime::nested_virt_supported().unwrap_or(false)),
         exec_limits: true,
         multi_tenant: cfg!(feature = "net"),
+        runtime_supervision: cfg!(any(unix, windows)),
+        supervised_logs: cfg!(unix),
+        sealed_log_recovery: cfg!(target_os = "linux"),
+        prepared_host: cfg!(target_os = "linux"),
+        bounded_runtime_state: cfg!(target_os = "linux"),
         deferred_command_bindings: true,
         restored_exec_limits: true,
     }
@@ -848,6 +887,13 @@ fn run_async_command_anyhow(
             // Resolve once before dispatch so an invalid selection fails before any
             // command can touch a local catalog or contact a remote provider.
             let backend = microsandbox::context::resolve_cli_context(selected)?;
+            // Reject explicit supervision before catalog migration/preparation can have effects.
+            // The SDK repeats the gate at its own boundary; this preserves CLI ordering too.
+            if explicitly_requires_supervisor(&command)
+                && let Some(local) = backend.as_local()
+            {
+                local.config().supervisor.require_enabled()?;
+            }
             if requires_current_catalog(&command)
                 && let Some(local) = backend.as_local()
             {
@@ -906,6 +952,7 @@ fn run_async_command_anyhow(
             Commands::Update(args) => self_cmd::run_update(args).await,
             Commands::Downgrade(args) => self_cmd::run_downgrade(args).await,
             Commands::Self_(args) => self_cmd::run(args).await,
+            Commands::Supervisor(args) => supervisor::run(args).await,
             Commands::Completion(args) => completion::run(args, Cli::command()),
         };
         // A CLI runtime would cancel the deferred worker when this function returns.
@@ -918,6 +965,29 @@ fn run_async_command_anyhow(
         }
         result
     })
+}
+
+// Inspect only explicit mode intent: persisted ownership is resolved by the SDK, never inferred
+// from this global policy. Omitted create/restore mode can still select the direct path.
+fn explicitly_requires_supervisor(command: &Commands) -> bool {
+    match command {
+        Commands::Sandbox(args) => match &args.command {
+            SandboxCommands::Run(args) => args.sandbox.supervised,
+            SandboxCommands::Create(args) => args.sandbox.supervised,
+            SandboxCommands::Restore(args) => args.supervised,
+            SandboxCommands::Start(args) => args.supervised,
+            _ => false,
+        },
+        Commands::Snapshot(args) => match &args.command {
+            SnapshotCommands::Restore(args) => args.supervised,
+            _ => false,
+        },
+        Commands::Supervisor(args) => matches!(
+            args.command,
+            supervisor::SupervisorCommands::Start | supervisor::SupervisorCommands::Serve { .. }
+        ),
+        _ => false,
+    }
 }
 
 // Control and diagnostic operations must remain available so users can stop
@@ -1278,6 +1348,27 @@ mod command_tests {
     }
 
     #[test]
+    fn jail_selection_is_explicit_and_cannot_be_combined_with_direct() {
+        for command in ["create", "restore"] {
+            let parse = |extra: &[&str]| {
+                let mut argv = vec![
+                    "msb",
+                    command,
+                    "source",
+                    "--name",
+                    "target",
+                    "--isolation-profile",
+                ];
+                argv.extend_from_slice(extra);
+                Cli::try_parse_from(argv)
+            };
+            assert!(parse(&["linux-jail-v1"]).is_ok());
+            assert!(parse(&["linux-jail-v2"]).is_err());
+            assert!(parse(&["linux-jail-v1", "--direct"]).is_err());
+        }
+    }
+
+    #[test]
     fn service_commands_use_the_default_backend_without_the_catalog_gate() {
         for arguments in [
             vec![
@@ -1325,6 +1416,25 @@ mod command_tests {
                 command: sandbox::SandboxCommands::Modify(_)
             })
         ));
+    }
+
+    #[test]
+    fn supervisor_lifecycle_commands_parse() {
+        for arguments in [
+            vec!["msb", "supervisor", "start"],
+            vec!["msb", "supervisor", "status", "--json"],
+            vec!["msb", "supervisor", "stop"],
+            vec![
+                "msb",
+                "supervisor",
+                "serve",
+                "--launch-profile",
+                "service-managed",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(arguments).unwrap();
+            assert!(matches!(cli.command, Commands::Supervisor(_)));
+        }
     }
 
     #[test]

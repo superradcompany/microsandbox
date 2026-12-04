@@ -152,7 +152,9 @@ async fn welcome(peer: &mut DuplexStream) {
     let envelope = Envelope::decode(&raw.body).unwrap();
     assert_eq!(envelope.t, "control.hello");
     let hello: ControlHello = envelope.payload().unwrap();
-    let selected = ControlWelcome::negotiate(&hello, 64).unwrap();
+    let mut selected = ControlWelcome::negotiate(&hello, 64).unwrap();
+    // These fixtures exercise the released pre-generation-four discovery transcript.
+    selected.generation = 3;
     codec::write_raw_frame(
         peer,
         &Envelope::new(1, "control.welcome", &selected)
@@ -168,7 +170,10 @@ async fn generation_one_welcome(peer: &mut DuplexStream) {
     let raw = codec::read_raw_frame(peer).await.unwrap();
     let envelope = Envelope::decode(&raw.body).unwrap();
     let hello: ControlHello = envelope.payload().unwrap();
-    assert_eq!((hello.min_generation, hello.max_generation), (1, 2));
+    assert_eq!(
+        (hello.min_generation, hello.max_generation),
+        (1, CONTROL_GENERATION)
+    );
     let selected = ControlWelcome {
         protocol: CONTROL_PROTOCOL.into(),
         generation: 1,
@@ -328,6 +333,61 @@ async fn explicit_json_is_inert_and_uses_exact_historical_operations() {
     assert_eq!(cpu.actual_online, 1);
     assert!(!client.is_closed());
     assert_eq!(connector.dials.load(Ordering::SeqCst), 2);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn generation_four_discovers_framed_only_facilities_on_the_negotiated_peer() {
+    let (connector, mut peers) = QueueConnector::new(2);
+    let mut framed = peers.pop().unwrap();
+    let discovery = peers.pop().unwrap();
+    let peer = tokio::spawn(async move {
+        json_peer(discovery, "capabilities", FRAMED_CAPS).await;
+        let hello = codec::read_raw_frame(&mut framed).await.unwrap();
+        let hello: ControlHello = Envelope::decode(&hello.body).unwrap().payload().unwrap();
+        let welcome = ControlWelcome::negotiate(&hello, 64).unwrap();
+        assert_eq!(welcome.generation, 4);
+        codec::write_raw_frame(
+            &mut framed,
+            &Envelope::new(1, "control.welcome", &welcome)
+                .unwrap()
+                .frame(0, 1)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let request = codec::read_raw_frame(&mut framed).await.unwrap();
+        let envelope = Envelope::decode(&request.body).unwrap();
+        assert_eq!(
+            (envelope.v, envelope.t.as_str()),
+            (4, "control.capabilities")
+        );
+        codec::write_raw_frame(
+            &mut framed,
+            &Envelope::new(
+                4,
+                "control.capabilities.result",
+                &RuntimeCapabilities {
+                    branch_capture_scoped: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .frame(request.id, 1)
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        // Keep the observed peer alive until the client closes it, as a real runtime would.
+        let mut byte = [0; 1];
+        assert_eq!(framed.read(&mut byte).await.unwrap(), 0);
+    });
+    let connection = ControlConnection::connect_connector(connector.clone())
+        .await
+        .unwrap();
+    assert!(connection.runtime_capabilities().branch_capture_scoped);
+    assert_eq!(connector.dials.load(Ordering::SeqCst), 2);
+    connection.close().await;
     peer.await.unwrap();
 }
 

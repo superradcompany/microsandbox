@@ -71,7 +71,7 @@ fn protected_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn root(_backend: &Path) -> io::Result<PathBuf> {
+pub(super) fn root(_backend: &Path) -> io::Result<PathBuf> {
     #[cfg(test)]
     let path = _backend.join(".test-memfd-budget");
     #[cfg(not(test))]
@@ -99,7 +99,7 @@ pub(super) fn handoff(backend: &Path, id: &str, page: u64) -> io::Result<File> {
     Ok(file)
 }
 
-fn allocation_lock(root: &Path) -> io::Result<File> {
+pub(super) fn allocation_lock(root: &Path) -> io::Result<File> {
     let file = open_lock_file(&root.join("allocation.lock"))?;
     lock_exclusive(&file)?;
     Ok(file)
@@ -186,7 +186,7 @@ pub(super) fn reserve(
     Ok(Some(Reservation { path, pin }))
 }
 
-fn usage_and_reclaim(root: &Path) -> io::Result<(u64, u64)> {
+pub(super) fn usage_and_reclaim(root: &Path) -> io::Result<(u64, u64)> {
     let (mut charged, mut pending) = (0u64, 0u64);
     for entry in std::fs::read_dir(root)? {
         let path = entry?.path();
@@ -194,6 +194,21 @@ fn usage_and_reclaim(root: &Path) -> io::Result<(u64, u64)> {
             continue;
         }
         let file = pin(&path)?;
+        if let Some((capacity, pending_capacity)) =
+            super::supervised_memory_budget::durable_charge(&file)?
+        {
+            // A runtime-held advisory lock is not authority to retire a supervised claim.
+            // Keep the full admitted extent charged across supervisor death and PID reuse.
+            // Only host reconciliation can remove this record. Released allocators reject
+            // its distinct schema before their old unlink path and select disk backing.
+            charged = charged
+                .checked_add(capacity)
+                .ok_or_else(|| io::Error::other("memory reservation accounting overflow"))?;
+            pending = pending
+                .checked_add(pending_capacity)
+                .ok_or_else(|| io::Error::other("memory reservation accounting overflow"))?;
+            continue;
+        }
         let lease = read_lease(&file)?;
         // A new open description tests other owners without releasing their shared locks.
         let exclusive = try_lock_exclusive(&file)?;
@@ -210,7 +225,7 @@ fn usage_and_reclaim(root: &Path) -> io::Result<(u64, u64)> {
     Ok((charged, pending))
 }
 
-fn admits(request: u64, total: u64, available: u64, charged: u64, pending: u64) -> bool {
+pub(super) fn admits(request: u64, total: u64, available: u64, charged: u64, pending: u64) -> bool {
     request != 0
         && charged.checked_add(request).is_some_and(|n| n <= total / 2)
         && pending
@@ -219,7 +234,7 @@ fn admits(request: u64, total: u64, available: u64, charged: u64, pending: u64) 
             .is_some_and(|n| n <= available)
 }
 
-fn memory_capacity() -> io::Result<(u64, u64)> {
+pub(super) fn memory_capacity() -> io::Result<(u64, u64)> {
     let contents = std::fs::read_to_string("/proc/meminfo")?;
     let read = |key| {
         contents.lines().find_map(|line| {

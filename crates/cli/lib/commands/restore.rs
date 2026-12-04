@@ -11,8 +11,8 @@ use microsandbox::{
 #[cfg(feature = "net")]
 use super::common::parse_port_mapping;
 use super::common::{
-    display_restore_warnings, guest_clock_parser, parse_explicit_disk_mount, parse_restore_volume,
-    parse_vsock_route,
+    HostIsolation, JailLimitArgs, display_restore_warnings, guest_clock_parser,
+    parse_explicit_disk_mount, parse_restore_volume, parse_vsock_route,
 };
 use crate::ui::{self, ErrorLine};
 
@@ -28,6 +28,21 @@ pub struct RestoreArgs {
     /// Unique name of the destination sandbox.
     #[arg(short, long)]
     pub name: String,
+    /// Use daemonless direct lifecycle ownership for the restored sandbox (the default).
+    #[arg(long, conflicts_with = "supervised")]
+    pub direct: bool,
+    /// Use supervisor lifecycle ownership for the restored sandbox.
+    #[arg(long, conflicts_with = "direct")]
+    pub supervised: bool,
+    /// Required host-process confinement for the new supervised sandbox.
+    #[arg(long, value_enum, conflicts_with = "direct")]
+    pub isolation_profile: Option<HostIsolation>,
+    /// Explicit host resource limits for this jailed boot.
+    #[command(flatten)]
+    pub jail_limits: JailLimitArgs,
+    /// Require an already-running supervisor instead of starting one on demand.
+    #[arg(long, requires = "supervised")]
+    pub require_running: bool,
     /// Restore captured RAM using private copy-on-write mappings.
     #[arg(long, conflicts_with = "disk_only")]
     pub cow_mem: bool,
@@ -217,10 +232,22 @@ pub async fn run(
     args: RestoreArgs,
     log_level: Option<microsandbox::LogLevel>,
 ) -> anyhow::Result<()> {
+    args.jail_limits.validate(args.isolation_profile)?;
     let mut builder = crate::commands::common::selected_context()?
         .sandboxes()
         .restore(&args.snapshot)
         .name(&args.name);
+    if args.direct {
+        builder = builder.mode(|mode| mode.direct());
+    } else if args.supervised || args.isolation_profile.is_some() {
+        builder = builder.mode(|mode| {
+            args.jail_limits.apply(
+                args.isolation_profile.unwrap_or_default(),
+                mode.supervised(),
+                args.require_running,
+            )
+        });
+    }
     if let Some(level) = log_level {
         builder = builder.log_level(level);
     }
@@ -491,6 +518,45 @@ mod tests {
         assert!(good.apply_restore(Sandbox::restore("group:snap")).is_ok());
         let bad = args("/images/seed.img");
         assert!(bad.apply_restore(Sandbox::restore("group:snap")).is_err());
+    }
+
+    #[test]
+    fn restore_control_mode_flags_are_nested_and_mutually_exclusive() {
+        let defaults = TestCli::try_parse_from(["restore", "saved", "--name", "child"]).unwrap();
+        assert!(!defaults.args.direct);
+        assert!(!defaults.args.supervised);
+        assert!(!defaults.args.require_running);
+
+        let direct =
+            TestCli::try_parse_from(["restore", "saved", "--name", "child", "--direct"]).unwrap();
+        assert!(direct.args.direct);
+        let supervised = TestCli::try_parse_from([
+            "restore",
+            "saved",
+            "--name",
+            "child",
+            "--supervised",
+            "--require-running",
+        ])
+        .unwrap();
+        assert!(supervised.args.supervised);
+        assert!(supervised.args.require_running);
+
+        assert!(
+            TestCli::try_parse_from([
+                "restore",
+                "saved",
+                "--name",
+                "child",
+                "--direct",
+                "--supervised",
+            ])
+            .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from(["restore", "saved", "--name", "child", "--require-running",])
+                .is_err()
+        );
     }
 
     #[test]

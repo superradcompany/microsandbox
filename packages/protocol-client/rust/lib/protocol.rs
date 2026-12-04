@@ -28,6 +28,12 @@ pub trait Protocol: Send + Sync + 'static {
 
     /// Validate availability and select metadata for a named outbound message.
     fn prepare(ready: &Self::Ready, wire_name: &str) -> ClientResult<SendMetadata>;
+
+    /// Optional positive stream ceiling, no greater than the in-flight limit.
+    /// One-shot requests do not consume this independent allowance.
+    fn max_streams(_ready: &Self::Ready) -> Option<usize> {
+        None
+    }
 }
 
 /// Envelope semantics chosen during setup. Raw routing never invokes this.

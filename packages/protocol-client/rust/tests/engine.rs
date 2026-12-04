@@ -22,6 +22,8 @@ mod named_pipe;
 
 struct ExternalProtocol;
 
+struct LimitedProtocol;
+
 struct CheckedRequest;
 
 struct CountingConnector(AtomicUsize);
@@ -70,6 +72,28 @@ impl Protocol for ExternalProtocol {
     }
 }
 
+impl Protocol for LimitedProtocol {
+    type Ready = usize;
+
+    fn establish(
+        _stream: BoxTransport,
+        _options: ConnectOptions,
+    ) -> BoxFuture<'static, ClientResult<Established<usize>>> {
+        Box::pin(async { Err(ClientError::new(ErrorKind::InvalidOptions)) })
+    }
+
+    fn prepare(_ready: &usize, _name: &str) -> ClientResult<SendMetadata> {
+        Ok(SendMetadata {
+            generation: 1,
+            flags: 0,
+        })
+    }
+
+    fn max_streams(ready: &usize) -> Option<usize> {
+        Some(*ready)
+    }
+}
+
 impl Request<ExternalProtocol> for CheckedRequest {
     type Response = u64;
     type Error = ClientError;
@@ -104,6 +128,26 @@ async fn pair(ids: IdRange, limits: ClientLimits) -> (Client<ExternalProtocol>, 
     (client, server)
 }
 
+async fn limited_pair(
+    max_streams: usize,
+    limits: ClientLimits,
+) -> (Client<LimitedProtocol>, DuplexStream) {
+    let (transport, server) = tokio::io::duplex(1024);
+    let client = Client::from_established(Established {
+        transport: Box::new(transport),
+        codec: Arc::new(CborEnvelopeCodec),
+        ids: IdRange {
+            start: 1,
+            end_exclusive: 1u64 << 32,
+        },
+        ready: max_streams,
+        limits,
+    })
+    .await
+    .unwrap();
+    (client, server)
+}
+
 async fn read(server: &mut DuplexStream) -> RawFrame {
     tokio::time::timeout(Duration::from_secs(2), codec::read_raw_frame(server))
         .await
@@ -127,6 +171,52 @@ fn only_id() -> IdRange {
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stream_ceiling_preserves_unary_capacity_and_draining_ownership() {
+    let limits = ClientLimits {
+        max_in_flight: 3,
+        ..Default::default()
+    };
+    let (client, mut server) = limited_pair(1, limits).await;
+
+    let first = client.stream_raw(0, vec![1]).await.unwrap();
+    let first_id = read(&mut server).await.id;
+    let error = client.stream_raw(0, vec![2]).await.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Capacity);
+    assert_eq!(error.delivery, Delivery::NotSent);
+
+    // Filling the independent stream budget must not consume the remaining
+    // live-correlation allowance reserved for ordinary requests.
+    let request_client = client.clone();
+    let request = tokio::spawn(async move { request_client.request_raw(0, vec![3]).await });
+    let opening = read(&mut server).await;
+    assert_eq!(opening.body, [3]);
+    reply(&mut server, opening.id, 1, vec![4]).await;
+    assert_eq!(request.await.unwrap().unwrap().body, [4]);
+
+    // Dropping an admitted stream is not cancellation. Its watch allowance
+    // remains occupied until the peer sends the terminal frame.
+    drop(first);
+    assert_eq!(
+        client.stream_raw(0, vec![5]).await.err().unwrap().kind,
+        ErrorKind::Capacity
+    );
+    reply(&mut server, first_id, 1, Vec::new()).await;
+    let next = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match client.stream_raw(0, vec![6]).await {
+                Ok(stream) => break stream,
+                Err(error) if error.kind == ErrorKind::Capacity => tokio::task::yield_now().await,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(read(&mut server).await.body, [6]);
+    drop(next);
+}
 
 #[tokio::test]
 async fn invalid_or_expired_setup_does_not_dial_or_establish() {

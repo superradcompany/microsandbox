@@ -20,6 +20,7 @@ pub mod labels;
 pub mod labels_delta;
 /// Operation-bound CPU and memory resize tracking over host control.
 pub mod resize;
+pub mod supervisor;
 
 //--------------------------------------------------------------------------------------------------
 // Constants: Host↔Guest Shutdown Timings

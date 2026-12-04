@@ -8,6 +8,8 @@
 //--------------------------------------------------------------------------------------------------
 
 pub mod boot_error_render;
+#[cfg(target_os = "linux")]
+pub mod broker_cmd;
 pub mod commands;
 pub mod exec_error_render;
 pub mod launch_compat;
