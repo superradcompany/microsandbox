@@ -650,6 +650,8 @@ const restored = await Sandbox.restore("saved").name("child")
 
 Omitted restore limits use destination defaults; zero selects unlimited. The same setters work with `restoreWithProgress()`, and `maxConnections()` remains a deprecated TCP-only alias.
 
+`Sandbox.restore(...).network((n) => n.dnsRebindProtection(enabled))` sets DNS rebind protection on a local restore. Full restores use the destination default (enabled) when you omit this setting.
+
 ```typescript
 maxTcpConnections(max: number): this
 ```

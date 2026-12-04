@@ -280,7 +280,7 @@ HTTP CONNECT and SOCKS4 support TCP; SOCKS5 also supports non-DNS UDP. HTTP CONN
 | `direction` | `egress` (default), `ingress`, `any` |
 | `target` | See *Targets* below |
 | `proto` | `tcp`, `udp`, `icmpv4`, `icmpv6`, `any` (default) |
-| `ports` | `<port>`, `<lo>-<hi>`, or `any` (default) |
+| `ports` | `<port>`, `<lo>-<hi>`, or `any` (default). ICMP rules take no ports; omit the field or use `any` |
 
 **Targets**
 

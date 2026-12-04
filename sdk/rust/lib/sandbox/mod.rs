@@ -246,6 +246,8 @@ pub use microsandbox_types::{
 };
 pub use microsandbox_types::{ExternalMountRestorePolicy, ExternalMountWarning};
 pub use restore_builder::RestoreBuilder;
+#[cfg(feature = "net")]
+pub use restore_builder::RestoreNetworkBuilder;
 #[cfg(feature = "local")]
 #[doc(hidden)]
 pub use storage_preview::{StoragePreview, StoragePreviewEntry};
