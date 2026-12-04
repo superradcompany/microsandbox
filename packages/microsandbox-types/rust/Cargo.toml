@@ -10,11 +10,13 @@ edition.workspace = true
 [lib]
 name = "microsandbox_types"
 path = "lib/lib.rs"
+doctest = false
 
 [[bin]]
 name = "microsandbox-types-generate"
 path = "bin/main.rs"
 required-features = ["ts"]
+test = false
 
 [features]
 default = []

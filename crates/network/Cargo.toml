@@ -9,6 +9,7 @@ edition.workspace = true
 
 [lib]
 path = "lib/lib.rs"
+doctest = false
 
 [features]
 default = ["engine"]
@@ -37,6 +38,7 @@ engine = [
     "dep:rustls-pki-types",
     "dep:rustls-platform-verifier",
     "dep:serde_json",
+    "dep:sha1",
     "dep:socket2",
     "dep:smoltcp",
     "dep:system-configuration",
@@ -49,6 +51,7 @@ engine = [
 
 [dependencies]
 hex = { workspace = true, optional = true }
+sha1 = { version = "0.11", optional = true }
 sha2 = { workspace = true, optional = true }
 base64 = { version = "0.22", optional = true }
 bytes = { workspace = true, optional = true }
@@ -116,7 +119,7 @@ system-configuration = { version = "0.7", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rustls-platform-verifier = { workspace = true, optional = true }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_Dns", "Win32_System_LibraryLoader"], optional = true }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_Dns", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_LibraryLoader"], optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

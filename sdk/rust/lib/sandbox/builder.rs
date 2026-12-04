@@ -97,6 +97,7 @@ pub struct RegistryConfigBuilder {
     pub(crate) auth: Option<RegistryAuth>,
     pub(crate) insecure: bool,
     pub(crate) ca_certs: Vec<Vec<u8>>,
+    pub(crate) cache_dir: Option<PathBuf>,
 }
 
 impl RegistryConfigBuilder {
@@ -115,6 +116,16 @@ impl RegistryConfigBuilder {
     /// Add PEM-encoded CA root certificates to trust.
     pub fn ca_certs(mut self, pem_data: Vec<u8>) -> Self {
         self.ca_certs.push(pem_data);
+        self
+    }
+
+    /// Override the OCI image cache directory used for this sandbox's image pull.
+    ///
+    /// On multi-tenant hosts, set this to a per-tenant directory (for example,
+    /// `$MSB_HOME/cache/orgs/<org_id>`) for authenticated pulls while leaving
+    /// anonymous pulls on the shared global cache.
+    pub fn cache_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(path.into());
         self
     }
 }
@@ -797,8 +808,22 @@ impl SandboxBuilder {
         if let Some(auth) = builder.auth {
             self.config.registry_auth = Some(Some(auth));
         }
+        if let Some(cache_dir) = builder.cache_dir {
+            self.config.image_cache_dir = Some(Some(cache_dir));
+        }
         self.config.insecure = Some(builder.insecure);
         self.config.ca_certs = Some(builder.ca_certs);
+        self
+    }
+
+    /// Override the OCI image cache directory for this sandbox.
+    ///
+    /// When set, the sandbox pulls, materializes, and boots its OCI image from
+    /// this directory instead of the backend's shared global cache. Local
+    /// backends persist the resolved path so subsequent restarts find the
+    /// sandbox's VMDK in the same isolated cache.
+    pub fn image_cache_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.image_cache_dir = Some(Some(path.into()));
         self
     }
 
@@ -2435,6 +2460,34 @@ impl SandboxBuilder {
             return Err(err);
         }
 
+        Self::validate_contents(sandbox)?;
+
+        // Reject any two DiskImage mounts pointing at the same host file.
+        // Each virtio-blk device caches independently on the host, so any
+        // mix of writable+writable, writable+read-only, or even two
+        // read-only mounts of the same image will diverge from the
+        // kernel's view (RW invalidates the RO cache; RO+RO doubles the
+        // page-cache footprint with no benefit). Compare against the
+        // canonical path so symlinks and `./` prefixes don't bypass the
+        // check.
+        let mut seen: Vec<PathBuf> = Vec::new();
+        for mount in &sandbox.spec.mounts {
+            if let VolumeMount::DiskImage { host, .. } = mount {
+                let canonical = std::fs::canonicalize(host).map_err(|e| {
+                    crate::MicrosandboxError::InvalidConfig(format!(
+                        "disk image host path does not exist: {} ({e})",
+                        host.display()
+                    ))
+                })?;
+                super::validation::reject_duplicate_disk_path(&mut seen, &canonical)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Validate configuration values without inspecting host resources.
+    pub(super) fn validate_contents(sandbox: &mut SandboxConfig) -> MicrosandboxResult<()> {
         if sandbox.resumed_from_full_snapshot {
             let mut boot = sandbox.restore_boot_overrides;
             boot.new_command |= !matches!(sandbox.launch_intent, super::config::LaunchIntent::None);
@@ -2447,6 +2500,15 @@ impl SandboxBuilder {
         if sandbox.spec.name.is_empty() {
             return Err(crate::MicrosandboxError::InvalidConfig(
                 "sandbox name is required".into(),
+            ));
+        }
+        if sandbox
+            .image_cache_dir
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(crate::MicrosandboxError::InvalidConfig(
+                "image cache directory must not be empty".into(),
             ));
         }
         super::validate_sandbox_name(&sandbox.spec.name)?;
@@ -2552,6 +2614,7 @@ impl SandboxBuilder {
         super::types::validate_volume_mounts(&mut sandbox.spec.mounts)?;
         super::validate_env(&sandbox.spec.env)?;
         super::validate_labels(&sandbox.spec.labels)?;
+        super::validate_workdir(sandbox.spec.runtime.workdir.as_deref())?;
         Self::validate_vsock_routes(sandbox)?;
 
         if let Err(error) = microsandbox_types::resolve_default_command(
@@ -2577,33 +2640,6 @@ impl SandboxBuilder {
             .map_err(|err| {
                 crate::MicrosandboxError::InvalidConfig(format!("invalid network secrets: {err}"))
             })?;
-
-        // Reject any two DiskImage mounts pointing at the same host file.
-        // Each virtio-blk device caches independently on the host, so any
-        // mix of writable+writable, writable+read-only, or even two
-        // read-only mounts of the same image will diverge from the
-        // kernel's view (RW invalidates the RO cache; RO+RO doubles the
-        // page-cache footprint with no benefit). Compare against the
-        // canonical path so symlinks and `./` prefixes don't bypass the
-        // check.
-        let mut seen: Vec<PathBuf> = Vec::new();
-        for mount in &sandbox.spec.mounts {
-            if let VolumeMount::DiskImage { host, .. } = mount {
-                let canonical = std::fs::canonicalize(host).map_err(|e| {
-                    crate::MicrosandboxError::InvalidConfig(format!(
-                        "disk image host path does not exist: {} ({e})",
-                        host.display()
-                    ))
-                })?;
-                if seen.contains(&canonical) {
-                    return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                        "disk-image volumes cannot share the same host path: {}",
-                        canonical.display()
-                    )));
-                }
-                seen.push(canonical);
-            }
-        }
 
         Ok(())
     }
@@ -5035,6 +5071,24 @@ mod tests {
                 .unwrap_err();
 
             assert!(err.to_string().contains(expected), "{key:?}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_builder_rejects_workdir_the_guest_cannot_boot_with() {
+        for (workdir, expected) in [
+            ("", "workdir must not be empty"),
+            ("app", "workdir must be an absolute guest path"),
+            ("/app\0x", "workdir must not contain NUL"),
+        ] {
+            let err = SandboxBuilder::new("test")
+                .image("alpine")
+                .workdir(workdir)
+                .build()
+                .await
+                .unwrap_err();
+
+            assert!(err.to_string().contains(expected), "{workdir:?}: {err}");
         }
     }
 
