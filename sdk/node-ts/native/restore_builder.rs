@@ -11,6 +11,7 @@ use crate::init_options_builder::JsInitOptionsBuilder;
 use crate::mount_builder::JsMountBuilder;
 use crate::network_builder::accept_queue_size;
 use crate::network_policy_builder::JsNetworkPolicyBuilder;
+use crate::numeric::safe_integer;
 use crate::outbound_proxy_builder::{JsOutboundProxyBuilder, take_selected_proxy};
 use crate::pull_progress::JsPullProgressStream;
 use crate::sandbox::Sandbox;
@@ -268,7 +269,7 @@ impl JsRestoreBuilder {
     /// Cap destination host-side TCP connections; zero selects unlimited.
     #[napi(js_name = "maxTcpConnections")]
     pub fn max_tcp_connections(&mut self, count: f64) -> Result<&Self> {
-        let count = crate::numeric::safe_integer(count, "count")?;
+        let count = safe_integer(count, "count")?;
         self.inner = Some(self.take_inner()?.max_tcp_connections(count as usize));
         Ok(self)
     }
@@ -276,7 +277,7 @@ impl JsRestoreBuilder {
     /// Cap destination host-side UDP sessions; zero selects unlimited.
     #[napi(js_name = "maxUdpConnections")]
     pub fn max_udp_connections(&mut self, count: f64) -> Result<&Self> {
-        let count = crate::numeric::safe_integer(count, "count")?;
+        let count = safe_integer(count, "count")?;
         self.inner = Some(self.take_inner()?.max_udp_connections(count as usize));
         Ok(self)
     }
@@ -296,8 +297,10 @@ impl JsRestoreBuilder {
         let initial = JsRestoreNetworkBuilder::default().into_instance(env)?;
         let mut returned = configure.call(initial)?;
         let settings = std::mem::take(&mut *returned);
-        let prev = self.take_inner()?;
-        self.inner = Some(prev.network(|network| settings.apply(network)));
+
+        let restore = self.take_inner()?;
+        self.inner = Some(restore.network(|network| settings.apply(network)));
+
         Ok(self)
     }
 
@@ -624,7 +627,7 @@ impl JsRestoreNetworkBuilder {
     /// Cap destination host-side TCP connections; zero selects unlimited.
     #[napi(js_name = "maxTcpConnections")]
     pub fn max_tcp_connections(&mut self, count: f64) -> Result<&Self> {
-        let count = crate::numeric::safe_integer(count, "count")?;
+        let count = safe_integer(count, "count")?;
         self.max_tcp_connections = Some(count as usize);
         Ok(self)
     }
@@ -632,7 +635,7 @@ impl JsRestoreNetworkBuilder {
     /// Cap destination host-side UDP sessions; zero selects unlimited.
     #[napi(js_name = "maxUdpConnections")]
     pub fn max_udp_connections(&mut self, count: f64) -> Result<&Self> {
-        let count = crate::numeric::safe_integer(count, "count")?;
+        let count = safe_integer(count, "count")?;
         self.max_udp_connections = Some(count as usize);
         Ok(self)
     }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use microsandbox::sandbox::{
     CpuPlacement, DeploymentProfile, NetworkPolicy, Patch, PullPolicy, SandboxBuilder,
@@ -9,7 +10,6 @@ use microsandbox_network::dns::Nameserver;
 use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDelta, PyDict, PyInt, PyList, PyModule};
-use std::time::Duration;
 
 use crate::snapshot::PySnapshot;
 
@@ -406,11 +406,13 @@ pub(crate) fn restore_builder_from_reference(
     if let Some(hostname) = extract_opt::<String>(kwargs, "hostname")? {
         builder = builder.hostname(hostname);
     }
-    let scope = match kwargs.get_item("network")?.filter(|v| !v.is_none()) {
+
+    let network_options = match kwargs.get_item("network")?.filter(|v| !v.is_none()) {
         Some(value) => config_dict(&value, "RestoreNetwork")?,
         None => PyDict::new(kwargs.py()),
     };
-    // Each setting has one home: the flat keyword or the network scope, never both.
+
+    // A setting supplied in both places would have ambiguous precedence.
     for (flat, scoped, key) in [
         ("network_policy", "network.policy", "custom_policy"),
         (
@@ -429,12 +431,13 @@ pub(crate) fn restore_builder_from_reference(
             "max_udp_connections",
         ),
     ] {
-        if scope.contains(key)? && kwargs.get_item(flat)?.is_some_and(|v| !v.is_none()) {
+        if network_options.contains(key)? && kwargs.get_item(flat)?.is_some_and(|v| !v.is_none()) {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "{flat} and {scoped} are mutually exclusive"
             )));
         }
     }
+
     if let Some(value) = kwargs.get_item("network_policy")?.filter(|v| !v.is_none()) {
         // Accept only the existing policy value, not a Network config that could alter bootstrap.
         let policy = config_dict(&value, "NetworkPolicy")?;
@@ -476,19 +479,21 @@ pub(crate) fn restore_builder_from_reference(
     if let Some(count) = extract_opt::<usize>(kwargs, "max_udp_connections")? {
         builder = builder.max_udp_connections(count);
     }
-    if !scope.is_empty() {
-        let policy = parse_network_policy(&scope)?;
-        let tcp = extract_opt::<usize>(&scope, "max_tcp_connections")?;
-        let udp = extract_opt::<usize>(&scope, "max_udp_connections")?;
-        let dns_rebind_protection = extract_opt::<bool>(&scope, "dns_rebind_protection")?;
+
+    if !network_options.is_empty() {
+        let policy = parse_network_policy(&network_options)?;
+        let max_tcp_connections = extract_opt::<usize>(&network_options, "max_tcp_connections")?;
+        let max_udp_connections = extract_opt::<usize>(&network_options, "max_udp_connections")?;
+        let dns_rebind_protection = extract_opt::<bool>(&network_options, "dns_rebind_protection")?;
+
         builder = builder.network(|mut network| {
             if let Some(policy) = policy {
                 network = network.policy(policy);
             }
-            if let Some(count) = tcp {
+            if let Some(count) = max_tcp_connections {
                 network = network.max_tcp_connections(count);
             }
-            if let Some(count) = udp {
+            if let Some(count) = max_udp_connections {
                 network = network.max_udp_connections(count);
             }
             if let Some(enabled) = dns_rebind_protection {
@@ -497,6 +502,7 @@ pub(crate) fn restore_builder_from_reference(
             network
         });
     }
+
     if extract_opt::<bool>(kwargs, "disable_network")?.unwrap_or(false) {
         builder = builder.disable_network();
     }

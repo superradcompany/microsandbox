@@ -9,13 +9,13 @@ use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
 #[cfg(feature = "net")]
 use microsandbox_types::{DnsConfigPatch, NetworkSpecPatch, SandboxSpecPatch};
 
+#[cfg(feature = "net")]
+use super::SandboxConfigPatch;
 use super::config::SnapshotRestoreMode;
 use super::{
     ExternalMountRestorePolicy, InitOptionsBuilder, MountBuilder, PullPolicy, Sandbox,
     SandboxBuilder, SecurityProfile,
 };
-#[cfg(feature = "net")]
-use crate::sandbox::SandboxConfigPatch;
 use crate::size::Mebibytes;
 use crate::snapshot::SnapshotReference;
 use crate::{MicrosandboxError, MicrosandboxResult, Operation, UnsupportedReason};
@@ -363,26 +363,26 @@ impl RestoreBuilder {
         mut self,
         configure: impl FnOnce(RestoreNetworkBuilder) -> RestoreNetworkBuilder,
     ) -> Self {
-        let RestoreNetworkBuilder { policy, mut patch } = configure(RestoreNetworkBuilder {
+        let settings = configure(RestoreNetworkBuilder {
             policy: None,
             patch: NetworkSpecPatch::new(),
         });
-        if let Some(policy) = policy {
-            match serde_json::to_value(policy).and_then(serde_json::from_value) {
-                Ok(policy) => patch.policy = Some(policy),
-                Err(error) => {
-                    self.inner.build_error.get_or_insert_with(|| error.into());
-                    return self;
-                }
+        let network = match settings.into_patch() {
+            Ok(network) => network,
+            Err(error) => {
+                self.inner.build_error.get_or_insert(error);
+                return self;
             }
+        };
+
+        if network.is_empty() {
+            return self;
         }
 
-        self.dns_rebind_protection_requested |= patch.dns.is_some();
-        if !patch.is_empty() {
-            self.inner = self
-                .inner
-                .overlay(SandboxConfigPatch::new().spec(SandboxSpecPatch::new().network(patch)));
-        }
+        self.dns_rebind_protection_requested |= network.dns.is_some();
+        let patch = SandboxConfigPatch::new().spec(SandboxSpecPatch::new().network(network));
+        self.inner = self.inner.overlay(patch);
+
         self
     }
 
@@ -489,28 +489,48 @@ impl RestoreBuilder {
 #[cfg(feature = "net")]
 impl RestoreNetworkBuilder {
     /// Set the destination host's network policy. See [`RestoreBuilder::network_policy`].
-    pub fn policy(mut self, policy: NetworkPolicy) -> Self {
-        self.policy = Some(policy);
-        self
+    pub fn policy(self, policy: NetworkPolicy) -> Self {
+        Self {
+            policy: Some(policy),
+            ..self
+        }
     }
 
     /// Set the destination's concurrent TCP connection limit; zero explicitly means unlimited.
-    pub fn max_tcp_connections(mut self, limit: usize) -> Self {
-        self.patch.max_tcp_connections = Some(limit);
-        self
+    pub fn max_tcp_connections(self, limit: usize) -> Self {
+        Self {
+            patch: self.patch.max_tcp_connections(limit),
+            ..self
+        }
     }
 
     /// Set the destination's concurrent UDP session limit; zero explicitly means unlimited.
-    pub fn max_udp_connections(mut self, limit: usize) -> Self {
-        self.patch.max_udp_connections = Some(limit);
-        self
+    pub fn max_udp_connections(self, limit: usize) -> Self {
+        Self {
+            patch: self.patch.max_udp_connections(limit),
+            ..self
+        }
     }
 
     /// Enable or disable DNS rebind protection on the local destination host's resolver. With
     /// protection off, a hostname may resolve to a private address and the policy decides.
-    pub fn dns_rebind_protection(mut self, enabled: bool) -> Self {
-        self.patch.dns = Some(DnsConfigPatch::new().rebind_protection(enabled));
-        self
+    pub fn dns_rebind_protection(self, enabled: bool) -> Self {
+        let dns = DnsConfigPatch::new().rebind_protection(enabled);
+        Self {
+            patch: self.patch.dns(dns),
+            ..self
+        }
+    }
+
+    fn into_patch(self) -> MicrosandboxResult<NetworkSpecPatch> {
+        let Some(policy) = self.policy else {
+            return Ok(self.patch);
+        };
+
+        let policy_json = serde_json::to_value(policy)?;
+        let policy = serde_json::from_value(policy_json)?;
+
+        Ok(self.patch.policy(policy))
     }
 }
 
