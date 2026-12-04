@@ -5,6 +5,9 @@
 //! methods (stop, kill, drain, wait) and access to the [`AgentClient`]
 //! for guest communication.
 
+mod agent_lease;
+#[cfg(feature = "cloud")]
+mod agent_pool;
 pub(crate) mod attach;
 pub(crate) mod branch;
 mod branch_batch;
@@ -42,6 +45,8 @@ pub(crate) mod identity;
 pub mod init;
 pub(crate) mod init_provenance;
 pub mod jobs;
+#[cfg(all(feature = "local", target_os = "linux"))]
+mod lease_recovery;
 pub(crate) mod metrics;
 #[cfg(any(feature = "local", feature = "cloud"))]
 mod modify;
@@ -54,6 +59,8 @@ pub(crate) mod network_presence;
 mod network_presence_tests;
 #[cfg(feature = "local")]
 mod patch;
+#[cfg(feature = "local")]
+pub(crate) mod patch_sources;
 #[cfg(feature = "local")]
 pub(crate) mod storage_preview;
 mod storage_recovery;
@@ -82,6 +89,8 @@ pub(crate) mod terminal;
 mod types;
 #[cfg(feature = "local")]
 pub(crate) mod upper;
+pub(crate) mod validation;
+mod workdir;
 
 use std::{collections::BTreeMap, process::ExitStatus, sync::Arc};
 
@@ -160,6 +169,11 @@ pub(crate) use reap::reap_leaked_runtime_process;
 pub(crate) use types::validate_named_disk_mount_options;
 #[cfg(any(feature = "local", feature = "cloud"))]
 pub(crate) use types::validate_volume_mounts;
+#[cfg(all(test, feature = "local"))]
+pub(crate) use workdir::check_workdir;
+#[cfg(feature = "local")]
+pub(crate) use workdir::validate_guest_workdir;
+pub(crate) use workdir::validate_workdir;
 
 //--------------------------------------------------------------------------------------------------
 // Re-Exports
@@ -622,10 +636,10 @@ impl Sandbox {
         config: SandboxConfig,
     ) -> Self {
         let identity = SandboxIdentity::Local(local.db_id);
-        let session = state::RuntimeSession {
-            inner: crate::context::SandboxInner::Local(Arc::new(local)),
-            config: config.clone(),
-        };
+        let session = state::RuntimeSession::new(
+            crate::context::SandboxInner::Local(Arc::new(local)),
+            config.clone(),
+        );
         Self {
             backend,
             identity,
@@ -748,10 +762,15 @@ impl Sandbox {
     /// Start a sandbox modification.
     ///
     /// Returns a builder; `dry_run` plans the patch, `apply` applies it.
+    /// On a local sandbox, a successful apply also updates the running config
+    /// retained by this sandbox and its clones so subsequent execs see live changes.
     #[cfg(any(feature = "local", feature = "cloud"))]
     pub fn modify(&self) -> SandboxModificationBuilder {
-        SandboxModificationBuilder::new(self.backend.clone(), self.name.clone())
-            .bound_to(self.identity())
+        let builder = SandboxModificationBuilder::new(self.backend.clone(), self.name.clone())
+            .bound_to(self.identity());
+        #[cfg(feature = "local")]
+        let builder = builder.refreshing(self.identity(), self.binding.clone());
+        builder
     }
 
     /// Explicitly compact sealed backing layers of the root and sandbox-owned data disks.
@@ -884,8 +903,7 @@ impl Sandbox {
             .backend
             .as_local()
             .ok_or_else(|| crate::MicrosandboxError::local_only(Operation::SandboxLogger))?;
-        let log_dir = crate::logs::log_dir_for_local(local, &self.name);
-        Ok(crate::logs::SandboxLogger::new(self.name.clone(), log_dir))
+        Ok(crate::logs::SandboxLogger::for_local(local, &self.name))
     }
 
     /// Check whether agentd is reachable without refreshing the sandbox idle timer.
@@ -935,6 +953,8 @@ impl Sandbox {
     /// Local completion includes release of runtime ownership for the targeted run.
     /// Cancelling this wait never requests force termination; use [`Self::kill`] explicitly.
     pub async fn stop(&self) -> MicrosandboxResult<()> {
+        #[cfg(feature = "cloud")]
+        self.binding.invalidate_cloud_running();
         stop::stop(
             self.backend.clone(),
             &self.name,
@@ -953,6 +973,8 @@ impl Sandbox {
     /// error is returned without substituting process termination. On cloud
     /// this issues `POST /v1/sandboxes/by-name/:name/stop`.
     pub async fn request_stop(&self) -> MicrosandboxResult<()> {
+        #[cfg(feature = "cloud")]
+        self.binding.invalidate_cloud_running();
         tracing::debug!(sandbox = %self.name, "stop: dispatching");
         self.backend
             .sandbox_ops()
@@ -965,6 +987,10 @@ impl Sandbox {
     /// Expiry returns [`crate::MicrosandboxError::StopTimeout`] without killing. Zero has no
     /// dispatch budget. A delivered shutdown request may still complete after timeout.
     pub async fn stop_with_timeout(&self, timeout: std::time::Duration) -> MicrosandboxResult<()> {
+        #[cfg(feature = "cloud")]
+        if !timeout.is_zero() {
+            self.binding.invalidate_cloud_running();
+        }
         stop::stop(
             self.backend.clone(),
             &self.name,
@@ -1062,6 +1088,8 @@ impl Sandbox {
 
     /// Stop and start this exact sandbox with explicit lifecycle options.
     pub async fn restart_with(&self, options: RestartOptions) -> MicrosandboxResult<Sandbox> {
+        #[cfg(feature = "cloud")]
+        self.binding.invalidate_cloud_running();
         self.refresh_handle().await?.restart_with(options).await
     }
 
@@ -1072,6 +1100,8 @@ impl Sandbox {
 
     /// Stop and remove this exact sandbox with explicit lifecycle options.
     pub async fn destroy_with(&self, options: DestroyOptions) -> MicrosandboxResult<()> {
+        #[cfg(feature = "cloud")]
+        self.binding.invalidate_cloud_running();
         self.refresh_handle().await?.destroy_with(options).await
     }
 
@@ -1136,8 +1166,26 @@ pub(crate) fn create_spawn_mode(config: &SandboxConfig, requested: SpawnMode) ->
 }
 
 /// Build an `ExecRequest` by merging sandbox config with caller-provided overrides.
+///
+/// Whether the request asks agentd to drop boot env defaults that `config` no
+/// longer has depends on `backend` (see [`replaces_default_env`](exec::replaces_default_env)).
+pub(crate) struct ExecRequestSpec<'a> {
+    pub(crate) default_env: exec::DefaultEnvPolicy,
+    pub(crate) config: &'a SandboxConfig,
+    pub(crate) cmd: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) user: Option<String>,
+    pub(crate) env: &'a [EnvVar],
+    pub(crate) rlimits: &'a [Rlimit],
+    pub(crate) tty: bool,
+    pub(crate) rows: u16,
+    pub(crate) cols: u16,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_exec_request(
+    backend: &dyn crate::context::Context,
     config: &SandboxConfig,
     cmd: String,
     args: Vec<String>,
@@ -1149,6 +1197,35 @@ pub(crate) fn build_exec_request(
     rows: u16,
     cols: u16,
 ) -> ExecRequest {
+    build_exec_request_from_spec(ExecRequestSpec {
+        default_env: exec::DefaultEnvPolicy::for_context(backend),
+        config,
+        cmd,
+        args,
+        cwd,
+        user,
+        env,
+        rlimits,
+        tty,
+        rows,
+        cols,
+    })
+}
+
+pub(crate) fn build_exec_request_from_spec(spec: ExecRequestSpec<'_>) -> ExecRequest {
+    let ExecRequestSpec {
+        default_env,
+        config,
+        cmd,
+        args,
+        cwd,
+        user,
+        env,
+        rlimits,
+        tty,
+        rows,
+        cols,
+    } = spec;
     let merged = config::merge_env_pairs(&config.spec.env, env);
     let mut env: Vec<String> = merged
         .iter()
@@ -1180,6 +1257,7 @@ pub(crate) fn build_exec_request(
         rows,
         cols,
         rlimits,
+        replace_default_env: default_env.replaces_default_env(),
     }
 }
 
@@ -1430,6 +1508,21 @@ pub(super) async fn remove_local_persisted_sandbox(
 
     let _storage = CreationStorage::acquire(local_backend, name)?;
     local_backend.remove_socket_artifacts(name)?;
+    #[cfg(target_os = "linux")]
+    if local_backend.config().runtime.private_writeback_leases
+        || local_backend.private_writeback_lease_dir(name).exists()
+    {
+        lease_recovery::recover(
+            local_backend,
+            pools.read(),
+            pools.write(),
+            name,
+            expected_id,
+        )
+        .await?;
+    }
+    #[cfg(target_os = "linux")]
+    crate::runtime::private_metrics::remove(&local_backend.config().run_dir(), name)?;
     microsandbox_runtime::checkpoint::remove_sandbox_identity(
         &local_backend.config().home(),
         expected_id,
@@ -1881,10 +1974,16 @@ mod tests {
         assert!(!sandbox_dir.exists());
     }
 
+    #[cfg(feature = "local")]
     #[test]
     fn exec_request_leaves_cwd_to_the_sandbox_when_no_workdir_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = crate::test_support::local_backend_builder(dir.path())
+            .build()
+            .unwrap();
         let request = |config: &super::SandboxConfig, cwd: Option<&str>| {
             super::build_exec_request(
+                &backend,
                 config,
                 "pwd".into(),
                 Vec::new(),

@@ -681,13 +681,15 @@ pub fn enter(config: Config) -> ! {
     // Capture log_dir before moving config into run() — we need it after
     // a failure to write boot-error.json, regardless of how far run() got.
     let log_dir = config.log_dir.clone();
+    let run_dir = config.run_dir.clone();
+    let sandbox_name = config.sandbox_name.clone();
     let metrics_slot = config.metrics_slot.clone();
     let failure_channel = super::progress::StartupFailureChannel::default();
     let result = run(config, &failure_channel);
     match result {
         Ok(infallible) => match infallible {},
         Err(e) => {
-            release_reserved_metrics_slot(metrics_slot.as_ref());
+            release_reserved_metrics_slot(metrics_slot.as_ref(), &run_dir, &sandbox_name);
             // Write the structured boot-error record so the parent CLI
             // can surface a real cause inline. Best-effort: any failure
             // to write falls back to the existing eprintln path, which
@@ -823,6 +825,31 @@ fn run(
         relay.install_command_bindings(bindings, &boot_id);
         Ok::<_, RuntimeError>((relay, db, run_db_id))
     })?;
+
+    #[cfg(target_os = "linux")]
+    let _run_owner = {
+        let lifecycle = crate::ipc::lifecycle_lock_path(&config.run_dir, &config.sandbox_name);
+        match crate::ipc::lock_run_owner(&lifecycle, run_db_id) {
+            Ok(file) => Some(file),
+            // Local filesystems normally support record locks. Keep the existing
+            // descriptor-based stop contract on mounts that cannot publish one.
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::ENOLCK | libc::EROFS | libc::ENOSYS)
+                ) =>
+            {
+                tracing::warn!(%error, "runtime owner record lock unavailable");
+                None
+            }
+            Err(error) => {
+                let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+                return Err(RuntimeError::Custom(format!(
+                    "cannot lock runtime ownership: {error}"
+                )));
+            }
+        }
+    };
 
     // This fence is durable before VM construction/activation or recovery can change guest
     // backing state. It does not change the shared catalog schema or active_config cleanup.
@@ -974,6 +1001,8 @@ fn run(
     // so a missing handoff means sampling is disabled for this sandbox.
     let metrics_writer = activate_metrics_writer(
         config.metrics_slot.as_ref(),
+        &config.run_dir,
+        &config.sandbox_name,
         config.metrics_sample_interval_ms,
         run_db_id,
         pid,
@@ -987,7 +1016,11 @@ fn run(
         && config.metrics_slot.is_some()
         && config.metrics_sample_interval_ms.is_some()
     {
-        release_reserved_metrics_slot(config.metrics_slot.as_ref());
+        release_reserved_metrics_slot(
+            config.metrics_slot.as_ref(),
+            &config.run_dir,
+            &config.sandbox_name,
+        );
     }
 
     // Build the VM with an exit observer for DB cleanup and socket removal.
@@ -1242,7 +1275,11 @@ fn run(
             if let Some(writer) = metrics_writer.clone() {
                 let _ = writer.release(ReleaseMode::Free);
             } else {
-                release_reserved_metrics_slot(config.metrics_slot.as_ref());
+                release_reserved_metrics_slot(
+                    config.metrics_slot.as_ref(),
+                    &config.run_dir,
+                    &config.sandbox_name,
+                );
             }
             let _ = crate::ipc::remove_socket_pair(&config.agent_sock_path);
             let _ = socket_paths.remove_artifacts();
@@ -1376,7 +1413,11 @@ fn run(
             if let Some(writer) = metrics_writer.clone() {
                 let _ = writer.release(ReleaseMode::Free);
             } else {
-                release_reserved_metrics_slot(config.metrics_slot.as_ref());
+                release_reserved_metrics_slot(
+                    config.metrics_slot.as_ref(),
+                    &config.run_dir,
+                    &config.sandbox_name,
+                );
             }
             let _ = crate::ipc::remove_socket_pair(&config.agent_sock_path);
             let _ = socket_paths.remove_artifacts();
@@ -1508,10 +1549,20 @@ fn run(
                     return;
                 }
                 #[cfg(feature = "net")]
-                if let Some(network_activation) = network_activation_handle {
-                    // Published-port listeners and all packet processing start only after the
-                    // restored workload and local control surfaces are ready.
-                    network_activation.activate();
+                if let Some(network_activation) = network_activation_handle
+                    && let Err(error) = network_activation.activate()
+                {
+                    let error = RuntimeError::Custom(format!(
+                        "activate published network endpoints: {error}"
+                    ));
+                    tracing::error!(%error, "activate restored network");
+                    super::progress::publish_failure(&relay_boot_log_dir, &error);
+                    relay_exit_reason.store(
+                        EXIT_REASON_AGENT_UNRESPONSIVE,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    relay_exit_handle.trigger();
+                    return;
                 }
                 #[cfg(not(feature = "net"))]
                 let _ = network_activation_handle;
@@ -2093,8 +2144,7 @@ fn build_vm(
             Ok::<_, RuntimeError>(prepared)
         })
         .transpose()?;
-    let mut bootstrap = vm.bootstrap.clone();
-    bootstrap.init_failure_ack = true;
+    let mut bootstrap = guest_bootstrap(&vm.bootstrap);
     let balloon_stats_interval = config
         .metrics_sample_interval_ms
         .map(|interval_ms| Duration::from_millis(interval_ms.get()));
@@ -2887,7 +2937,7 @@ fn build_vm(
 
         bootstrap.network = Some(network.guest_bootstrap_network());
         bootstrap.host_alias = Some(network.guest_host_alias().to_string());
-        bootstrap.default_env.extend(network.guest_secret_env());
+        add_secret_env(&mut bootstrap, network.guest_secret_env());
 
         builder = builder.net(move |mut n| {
             n = n.mac(guest_mac);
@@ -3033,6 +3083,30 @@ fn build_vm(
         runtime_script_root,
         mounted_filesystems,
     ))
+}
+
+/// The bootstrap sent to agentd, before the network adds its secret placeholders.
+///
+/// It always names the placeholders, as an empty list until any are added, so
+/// agentd can tell this runtime from an older one that added them unnamed.
+fn guest_bootstrap(launch: &GuestBootstrap) -> GuestBootstrap {
+    let mut bootstrap = launch.clone();
+    bootstrap.init_failure_ack = true;
+    bootstrap.secret_env_keys.get_or_insert_with(Vec::new);
+    bootstrap
+}
+
+/// Add secret placeholders to the guest's default environment, naming each one.
+#[cfg(feature = "net")]
+fn add_secret_env(
+    bootstrap: &mut GuestBootstrap,
+    secret_env: Vec<microsandbox_protocol::bootstrap::BootstrapEnvVar>,
+) {
+    bootstrap
+        .secret_env_keys
+        .get_or_insert_with(Vec::new)
+        .extend(secret_env.iter().map(|variable| variable.key.clone()));
+    bootstrap.default_env.extend(secret_env);
 }
 
 fn encode_bootstrap_frame(bootstrap: &GuestBootstrap) -> RuntimeResult<Vec<u8>> {
@@ -3382,17 +3456,50 @@ fn canonicalize_owned_mount_root(path: &Path) -> RuntimeResult<PathBuf> {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn is_private_metrics_handoff(handoff: &MetricsSlotHandoff, sandbox_name: &str) -> bool {
+    use sha2::{Digest, Sha256};
+
+    if handoff.slot != 0 {
+        return false;
+    }
+    let digest = hex::encode(Sha256::digest(sandbox_name.as_bytes()));
+    handoff.shm_name == format!("/msb-met-{}", &digest[..20])
+}
+
+fn open_metrics_registry(
+    handoff: &MetricsSlotHandoff,
+    run_dir: &Path,
+    sandbox_name: &str,
+) -> microsandbox_metrics::MetricsResult<MetricsRegistry> {
+    #[cfg(target_os = "linux")]
+    if is_private_metrics_handoff(handoff, sandbox_name) {
+        let private_path = run_dir.join("runtime-metrics").join(sandbox_name);
+        match MetricsRegistry::open_file(&private_path) {
+            Ok(reg) => return Ok(reg),
+            Err(microsandbox_metrics::MetricsError::Io(err))
+                if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (run_dir, sandbox_name);
+    MetricsRegistry::open(&handoff.shm_name)
+}
+
 /// Open the shared-memory registry and promote the host-reserved slot to
 /// `Active`, returning a writer handle for the sampler.
 fn activate_metrics_writer(
     handoff: Option<&MetricsSlotHandoff>,
+    run_dir: &Path,
+    sandbox_name: &str,
     interval: Option<NonZero<u64>>,
     run_id: i32,
     pid: u32,
 ) -> Option<microsandbox_metrics::MetricsSlotWriter> {
     interval?;
     let handoff = handoff?;
-    let registry = match MetricsRegistry::open(&handoff.shm_name) {
+    let registry = match open_metrics_registry(handoff, run_dir, sandbox_name) {
         Ok(reg) => reg,
         Err(err) => {
             tracing::warn!(error = %err, shm = %handoff.shm_name, "failed to open metrics registry");
@@ -3416,9 +3523,13 @@ fn activate_metrics_writer(
 }
 
 /// Best-effort release of a metrics slot that has not been activated yet.
-fn release_reserved_metrics_slot(handoff: Option<&MetricsSlotHandoff>) {
+fn release_reserved_metrics_slot(
+    handoff: Option<&MetricsSlotHandoff>,
+    run_dir: &Path,
+    sandbox_name: &str,
+) {
     let Some(handoff) = handoff else { return };
-    if let Ok(reg) = MetricsRegistry::open(&handoff.shm_name) {
+    if let Ok(reg) = open_metrics_registry(handoff, run_dir, sandbox_name) {
         let _ = reg.release_reserved(handoff.slot, handoff.generation);
     }
 }
@@ -3598,7 +3709,7 @@ async fn insert_run(
         started_at: Set(Some(now)),
         ..Default::default()
     };
-    db.transaction(|txn| {
+    db.transaction_immediate(|txn| {
         let record = record.clone();
         async move {
             let policy = crate::command_bindings::admit(&txn, sandbox_id).await?;
@@ -4153,12 +4264,10 @@ mod custom_backend_tests;
 #[cfg(test)]
 mod tests {
     use super::VmConfig;
-    #[cfg(feature = "net")]
-    use super::to_krun_network_rate_limiters;
     use super::{
         AGENT_BULK_QUEUE_SIZE, AGENT_CONTROL_QUEUE_SIZE, AgentTransportProfile, ConsoleSharedState,
         HostPermissions, StatVirtualization, agent_kernel_cmdline, agent_primary_queue_size,
-        append_block_root_env, bind_rootfs_backend, encode_bootstrap_frame,
+        append_block_root_env, bind_rootfs_backend, encode_bootstrap_frame, guest_bootstrap,
         guest_shutdown_flush_timeout, guest_shutdown_flush_timeout_with_override,
         host_directory_mount_config, parse_mount_spec, prepend_scripts_path,
         request_guest_shutdown, request_guest_shutdown_with_timeout, thp_kernel_cmdline,
@@ -4175,6 +4284,8 @@ mod tests {
         DiskMountSpec, UpperLayerSpec, UpperSpec, prepare_runtime_restore_namespace,
         recover_owned_disk_layers, validate_disk_mount_layers, validate_upper_layers,
     };
+    #[cfg(feature = "net")]
+    use super::{add_secret_env, to_krun_network_rate_limiters};
 
     use microsandbox_filesystem::{Context, DynFileSystem, FsOptions, PassthroughFs};
     use microsandbox_protocol::{bootstrap::GuestBootstrap, codec, message::MessageType};
@@ -5157,6 +5268,39 @@ mod tests {
     }
 
     #[test]
+    fn test_guest_bootstrap_always_names_secret_placeholders() {
+        let bootstrap = guest_bootstrap(&GuestBootstrap::default());
+
+        assert!(bootstrap.init_failure_ack);
+        assert_eq!(bootstrap.secret_env_keys, Some(Vec::new()));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn test_secret_placeholders_are_named_as_they_are_added() {
+        use microsandbox_protocol::bootstrap::BootstrapEnvVar;
+
+        let mut bootstrap = guest_bootstrap(&GuestBootstrap {
+            default_env: vec![BootstrapEnvVar {
+                key: "MODE".to_string(),
+                value: "dev".to_string(),
+            }],
+            ..GuestBootstrap::default()
+        });
+        add_secret_env(
+            &mut bootstrap,
+            vec![BootstrapEnvVar {
+                key: "API_KEY".to_string(),
+                value: "$MSB_API_KEY".to_string(),
+            }],
+        );
+
+        assert_eq!(bootstrap.secret_env_keys, Some(vec!["API_KEY".to_string()]));
+        let keys: Vec<_> = bootstrap.default_env.iter().map(|var| &var.key).collect();
+        assert_eq!(keys, ["MODE", "API_KEY"]);
+    }
+
+    #[test]
     fn test_primary_agent_queue_tracks_whether_it_carries_bulk() {
         assert_eq!(agent_primary_queue_size(false), AGENT_BULK_QUEUE_SIZE);
         assert_eq!(agent_primary_queue_size(true), AGENT_CONTROL_QUEUE_SIZE);
@@ -5288,5 +5432,148 @@ mod tests {
         let mut env = vec!["PATH=/.msb/scripts:/usr/bin".to_string()];
         prepend_scripts_path(&mut env);
         assert_eq!(env, vec!["PATH=/.msb/scripts:/usr/bin".to_string()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_metrics_registry_prefers_private_file_only_for_private_handoffs() {
+        use microsandbox_metrics::MetricsRegistry;
+        use sha2::{Digest, Sha256};
+
+        use super::{MetricsSlotHandoff, is_private_metrics_handoff, open_metrics_registry};
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path();
+        let sandbox_name = "metrics-route-test";
+        let digest = hex::encode(Sha256::digest(sandbox_name.as_bytes()));
+        let private_shm = format!("/msb-met-{}", &digest[..20]);
+        let shared_shm = format!(
+            "/msb-metrics-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        );
+
+        // Seed a private single-slot file at run/runtime-metrics/<name>.
+        let seed_shm = format!(
+            "/msb-pmet-seed-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        );
+        let seed = MetricsRegistry::open_or_create(&seed_shm, 1).unwrap();
+        let priv_res = seed
+            .reserve(microsandbox_metrics::ReserveSlot {
+                sandbox_id: 10,
+                name: sandbox_name,
+                memory_limit_bytes: 1024,
+            })
+            .unwrap();
+        let bytes =
+            std::fs::read(std::path::Path::new("/dev/shm").join(seed_shm.trim_start_matches('/')))
+                .unwrap();
+        drop(seed);
+        let c_seed = std::ffi::CString::new(seed_shm.as_bytes()).unwrap();
+        unsafe { libc::shm_unlink(c_seed.as_ptr()) };
+
+        let metrics_dir = run_dir.join("runtime-metrics");
+        std::fs::create_dir_all(&metrics_dir).unwrap();
+        let private_file = metrics_dir.join(sandbox_name);
+        std::fs::write(&private_file, &bytes).unwrap();
+
+        // Seed a shared registry with slot 0 reserved for the same sandbox.
+        let shared = MetricsRegistry::open_or_create(&shared_shm, 4).unwrap();
+        let shared_res = shared
+            .reserve(microsandbox_metrics::ReserveSlot {
+                sandbox_id: 10,
+                name: sandbox_name,
+                memory_limit_bytes: 2048,
+            })
+            .unwrap();
+        assert_eq!(shared_res.slot, 0);
+
+        let private_handoff = MetricsSlotHandoff {
+            shm_name: private_shm.clone(),
+            slot: priv_res.slot,
+            generation: priv_res.generation,
+        };
+        let shared_handoff = MetricsSlotHandoff {
+            shm_name: shared_shm.clone(),
+            slot: shared_res.slot,
+            generation: shared_res.generation,
+        };
+        assert!(is_private_metrics_handoff(&private_handoff, sandbox_name));
+        assert!(!is_private_metrics_handoff(&shared_handoff, sandbox_name));
+        assert!(!is_private_metrics_handoff(
+            &MetricsSlotHandoff {
+                slot: 1,
+                ..private_handoff.clone()
+            },
+            sandbox_name
+        ));
+
+        let write_sample = |writer: &microsandbox_metrics::MetricsSlotWriter, memory_bytes: u64| {
+            writer
+                .write_sample(microsandbox_metrics::SampleWrite {
+                    sampled_at: chrono::Utc::now(),
+                    cpu_percent: Some(1.0),
+                    vcpu_time_ns: Some(0),
+                    memory_bytes: Some(memory_bytes),
+                    memory_available_bytes: None,
+                    memory_host_resident_bytes: None,
+                    memory_limit_bytes: None,
+                    disk_read_bytes: 0,
+                    disk_write_bytes: 0,
+                    net_rx_bytes: 0,
+                    net_tx_bytes: 0,
+                    net_inbound_tcp_rejected: None,
+                    net_outbound_tcp_rejected: None,
+                    net_outbound_udp_evicted: None,
+                    upper_used_bytes: None,
+                    upper_free_bytes: None,
+                    upper_host_allocated_bytes: None,
+                })
+                .unwrap();
+        };
+
+        // Private handoff updates the private file directly (never touching /dev/shm).
+        let opened_priv = open_metrics_registry(&private_handoff, run_dir, sandbox_name).unwrap();
+        let priv_writer = opened_priv
+            .activate_writer(microsandbox_metrics::ActivateSlot {
+                slot: priv_res.slot,
+                generation: priv_res.generation,
+                run_id: 101,
+                pid: std::process::id() as i32,
+                started_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        write_sample(&priv_writer, 512);
+        let snap =
+            MetricsRegistry::read_file_snapshot(&std::fs::File::open(&private_file).unwrap())
+                .unwrap()
+                .identified_snapshot(false);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].metric.run_id, 101);
+        assert_eq!(snap[0].metric.memory_bytes, 512);
+        drop(priv_writer);
+
+        // Shared handoff on slot 0 still opens the shared registry even though the
+        // leftover private file exists on disk.
+        let opened_shared = open_metrics_registry(&shared_handoff, run_dir, sandbox_name).unwrap();
+        let shared_writer = opened_shared
+            .activate_writer(microsandbox_metrics::ActivateSlot {
+                slot: shared_res.slot,
+                generation: shared_res.generation,
+                run_id: 202,
+                pid: std::process::id() as i32,
+                started_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        write_sample(&shared_writer, 1024);
+        let shared_snap = shared.identified_snapshot(false);
+        assert_eq!(shared_snap.len(), 1);
+        assert_eq!(shared_snap[0].metric.run_id, 202);
+        assert_eq!(shared_snap[0].metric.memory_bytes, 1024);
+        drop(shared_writer);
+
+        drop(shared);
+        let c_shared = std::ffi::CString::new(shared_shm.as_bytes()).unwrap();
+        unsafe { libc::shm_unlink(c_shared.as_ptr()) };
     }
 }

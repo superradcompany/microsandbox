@@ -34,6 +34,7 @@ class Config:
     queue_timeout: int = 5400
     enabled: bool = False
     runner_group_id: int = 1
+    build_runners: tuple[str, ...] = ("windows-latest",)
 
     def __post_init__(self):
         import ipaddress
@@ -53,10 +54,16 @@ class Config:
             raise ValueError("Expected one OpenSSH public key")
         if set(self.images) != set(PLATFORMS):
             raise ValueError("Both Windows images are required")
-        if not 1 <= self.capacity <= 2 or not 300 <= self.lifetime <= 3600:
+        if not 1 <= self.capacity <= 6 or not 300 <= self.lifetime <= 3600:
             raise ValueError("Fleet size or lifetime exceeds its safety limit")
         if not 300 <= self.queue_timeout <= 5400 or self.runner_group_id < 1:
             raise ValueError("Invalid admission deadline or runner group")
+        if not isinstance(self.build_runners, (list, tuple)) or not self.build_runners:
+            raise ValueError("At least one trusted Windows build runner label is required")
+        for label in self.build_runners:
+            if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", label) or label.lower() == "self-hosted":
+                raise ValueError("Invalid trusted Windows build runner label")
+        object.__setattr__(self, "build_runners", tuple(self.build_runners))
         for image in self.images.values():
             marketplace = set(image) == {"publisher", "offer", "sku", "version"} and image["version"] != "latest"
             if not marketplace and not self.prepared_image(image):
@@ -138,7 +145,7 @@ def candidate(cfg, run, job, approval_policy, now):
     # only self-hosted jobs remain. Do not require a runner to exist already.
     if run.get("status") not in {"queued", "in_progress"} or run.get("conclusion") is not None:
         return None
-    if run.get("event") not in {"push", "pull_request", "workflow_dispatch"}:
+    if run.get("event") not in {"push", "pull_request", "merge_group", "workflow_dispatch"}:
         return None
     if job.get("status") != "queued" or job.get("run_id") != run["id"]:
         return None

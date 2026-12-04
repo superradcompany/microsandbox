@@ -1222,7 +1222,13 @@ type MetricsStreamHandle struct {
 }
 
 // Recv blocks until the next metrics snapshot arrives or ctx is cancelled.
-// Returns nil, nil when the stream has ended (sandbox exited).
+//
+// Stopping the sandbox ends the stream: Recv returns (nil, nil) once the
+// sandbox stops, after any snapshot buffered while it was still running. A
+// restarted sandbox needs a fresh stream from Sandbox.MetricsStream.
+//
+// Close releases the handle; calling Recv after Close reports an
+// invalid-handle error.
 func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 	m, err := h.inner.Recv(ctx)
 	if err != nil {

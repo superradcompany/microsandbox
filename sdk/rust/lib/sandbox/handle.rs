@@ -274,7 +274,9 @@ impl SandboxRecord {
     /// Parse the stored configuration. Returns an error if the JSON
     /// is malformed (e.g., schema changed since the sandbox was created).
     ///
-    /// For local handles this deserializes the persisted [`SandboxConfig`].
+    /// For local handles this deserializes the saved [`SandboxConfig`], which
+    /// the next start uses. [`active_config`](Self::active_config) is the one
+    /// the running VM uses.
     /// For cloud handles this returns an `Unsupported` error: the cloud wire
     /// shape is [`CloudCreateSandboxRequest`](crate::context::CloudCreateSandboxRequest),
     /// not `SandboxConfig`. Use [`config_json`](Self::config_json) to read the
@@ -686,7 +688,7 @@ impl SandboxRecord {
                 // The local transport is name-addressed. Recheck after the
                 // handshake so concurrent name reuse cannot silently rebind
                 // this receiver to the replacement.
-                self.refresh().await?;
+                let current = self.refresh().await?;
                 let after = crate::LocalContext::load_latest_run(
                     local_backend.db().await?.read(),
                     local.db_id,
@@ -699,10 +701,11 @@ impl SandboxRecord {
                         self.name,
                     )));
                 }
-                let config = SandboxConfig::from_stored(
-                    &local.config_json,
-                    local.caller_config_overrides_json.as_deref(),
-                )?;
+                // Execs build their env and workdir from this config, so take the
+                // copy the running VM uses as of the handshake. Sandboxes started
+                // before that copy was recorded fall back to the saved config.
+                let config =
+                    SandboxConfig::running_or_saved(current.active_config()?, current.config()?);
 
                 Ok(Sandbox::from_local(
                     self.backend.clone(),
@@ -744,7 +747,7 @@ impl SandboxRecord {
                         ))
                     })?;
 
-                    Ok(Sandbox::from_cloud_state(
+                    Ok(Sandbox::from_cloud_state_with_readiness(
                         self.backend.clone(),
                         SandboxRemoteState {
                             id: cloud.id.clone(),
@@ -753,6 +756,7 @@ impl SandboxRecord {
                         },
                         self.name.clone(),
                         config,
+                        self.status_snapshot() == SandboxStatus::Running,
                     ))
                 }
             }

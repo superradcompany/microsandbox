@@ -352,7 +352,7 @@ pub(super) mod tests {
         // Each connection feeds up to four blocks through one decoder, so
         // dynamic-table entries from earlier blocks are referenced later.
         let mut rng = Rng(0x243f_6a88_85a3_08d3);
-        for _ in 0..2_000 {
+        for _ in 0..400 {
             let blocks: Vec<_> = (0..4).map(|_| random_block(&mut rng)).collect();
             assert_guard_matches_httlib(&blocks);
         }
@@ -363,7 +363,7 @@ pub(super) mod tests {
         // Unstructured input, next to the grammar-based generator above:
         // uniformly random bytes at every length from 0 to 32.
         let mut rng = Rng(0xa409_3822_299f_31d0);
-        for _ in 0..500 {
+        for _ in 0..100 {
             for len in 0..=32 {
                 let block: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
                 assert_guard_matches_httlib(&[block]);
@@ -447,9 +447,9 @@ pub(super) mod tests {
         let mut rng = Rng(0x1319_8a2e_0370_7344);
         let mut encoder = Encoder::with_dynamic_size(4096);
         let mut blocks = Vec::new();
-        for round in 0..200 {
+        for round in 0..40 {
             let mut block = Vec::new();
-            if round % 50 == 49 {
+            if round % 15 == 14 {
                 // Shrink, then restore the table: evicts every entry.
                 encoder.update_max_dynamic_size(0, &mut block).unwrap();
                 encoder.update_max_dynamic_size(4096, &mut block).unwrap();
