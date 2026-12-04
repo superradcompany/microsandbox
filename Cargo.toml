@@ -117,8 +117,8 @@ microsandbox-runtime = { version = "=0.8.4", path = "crates/runtime", default-fe
 microsandbox-utils = { version = "=0.8.4", path = "crates/utils" }
 microsandbox-vsock = { version = "=0.8.4", path = "crates/vsock" }
 # Keep runtime APIs and shared metrics types on the same published release.
-msb_krun = "=0.1.46"
-msb_krun_utils = "=0.1.46"
+msb_krun = "=0.1.47"
+msb_krun_utils = "=0.1.47"
 test-macros = { path = "crates/testing/macros" }
 test-utils = { path = "crates/testing/utils" }
 
@@ -242,9 +242,9 @@ rpassword = "7"
 russh = "0.65.4"
 russh-sftp = "2.3.0"
 
-# Temporary native APIs from libkrun PR #173, pinned for reproducible builds.
-# Replace these patches with the maintainer's published native version before
-# publishing dependent crates: workspace patches do not propagate to consumers.
+# Temporary native APIs from libkrun PR #173 on top of the 0.1.47 release.
+# Replace these patches with a published version that includes those APIs
+# before publishing dependent crates. Workspace patches do not propagate.
 [patch.crates-io]
-msb_krun = { git = "https://github.com/superradcompany/libkrun", rev = "77cad8a1b7d3c519fe12fd1e1e8dc6b2c5d383a3" }
-msb_krun_utils = { git = "https://github.com/superradcompany/libkrun", rev = "77cad8a1b7d3c519fe12fd1e1e8dc6b2c5d383a3" }
+msb_krun = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
+msb_krun_utils = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
