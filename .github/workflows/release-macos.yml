@@ -15,14 +15,6 @@ on:
         description: GitHub Actions runner label.
         required: true
         type: string
-      os:
-        description: Operating-system family (linux or darwin).
-        required: true
-        type: string
-      arch:
-        description: Release architecture label.
-        required: true
-        type: string
       agentd_artifact:
         description: Matching musl agentd artifact.
         required: true
@@ -94,17 +86,6 @@ jobs:
           cache-targets: true
           shared-key: release-runtime-${{ inputs.target }}
 
-      - name: Download release CI tools
-        if: inputs.os == 'linux'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-release-tools
-          path: ${{ runner.temp }}/ci-release-tools
-
-      - name: Install build dependencies (Linux)
-        if: inputs.os == 'linux'
-        run: bash "$RUNNER_TEMP/ci-release-tools/install-apt-packages.sh" libcap-ng-dev
-
       - name: Download agentd
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -117,17 +98,7 @@ jobs:
           name: ${{ inputs.firmware_artifact }}
           path: firmware/
 
-      - name: Stage libkrunfw (Linux)
-        if: inputs.os == 'linux'
-        run: |
-          mkdir -p build
-          cp firmware/${{ inputs.libkrunfw_file }} build/
-          cd build
-          ln -sf ${{ inputs.libkrunfw_file }} libkrunfw.so.${{ env.LIBKRUNFW_ABI }}
-          ln -sf libkrunfw.so.${{ env.LIBKRUNFW_ABI }} libkrunfw.so
-
       - name: Build libkrunfw (macOS)
-        if: inputs.os == 'darwin'
         run: |
           mkdir -p build
           # Homebrew rewrites the dylib ID when relocating its bottle. Reserve
@@ -143,7 +114,6 @@ jobs:
           cp target/release/msb build/msb
 
       - name: Codesign msb (macOS)
-        if: inputs.os == 'darwin'
         run: codesign --entitlements msb-entitlements.plist --force -s - build/msb
 
       - name: Verify runtime binary
@@ -212,17 +182,6 @@ jobs:
           cache-targets: true
           shared-key: release-go-${{ inputs.target }}
 
-      - name: Download release CI tools
-        if: inputs.os == 'linux'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-release-tools
-          path: ${{ runner.temp }}/ci-release-tools
-
-      - name: Install build dependencies (Linux)
-        if: inputs.os == 'linux'
-        run: bash "$RUNNER_TEMP/ci-release-tools/install-apt-packages.sh" libcap-ng-dev
-
       - name: Download runtime artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -272,17 +231,6 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: sdk/node-ts/package-lock.json
-
-      - name: Download release CI tools
-        if: inputs.os == 'linux'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-release-tools
-          path: ${{ runner.temp }}/ci-release-tools
-
-      - name: Install build dependencies (Linux)
-        if: inputs.os == 'linux'
-        run: bash "$RUNNER_TEMP/ci-release-tools/install-apt-packages.sh" libcap-ng-dev
 
       - name: Download runtime artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -346,17 +294,6 @@ jobs:
           cache-targets: true
           shared-key: release-python-${{ inputs.target }}
 
-      - name: Download release CI tools
-        if: inputs.os == 'linux'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-release-tools
-          path: ${{ runner.temp }}/ci-release-tools
-
-      - name: Install build dependencies (Linux)
-        if: inputs.os == 'linux'
-        run: bash "$RUNNER_TEMP/ci-release-tools/install-apt-packages.sh" libcap-ng-dev
-
       - name: Download runtime artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -377,8 +314,7 @@ jobs:
           working-directory: sdk/python
           command: build
           args: --release --out dist
-          manylinux: ${{ inputs.os == 'linux' && '2_28' || 'off' }}
-          before-script-linux: dnf install -y libcap-ng-devel
+          manylinux: "off"
 
       - name: Build selected Python providers
         run: python3 scripts/ci/build-python-providers.py --out sdk/python/dist
@@ -426,9 +362,6 @@ jobs:
           cp bundle/runtime/msb artifacts/msb-${{ inputs.target }}
           cp bundle/metrics/msb-metrics artifacts/msb-metrics-${{ inputs.target }}
           cp bundle/runtime/${{ inputs.libkrunfw_file }} artifacts/${{ inputs.libkrunfw_asset }}
-          if [ "${{ inputs.os }}" = "linux" ]; then
-            cp bundle/runtime/agentd artifacts/agentd-${{ inputs.arch }}
-          fi
           tar -czf artifacts/microsandbox-${{ inputs.target }}.tar.gz \
             -C bundle/runtime msb ${{ inputs.libkrunfw_file }}
           cp bundle/go/${{ inputs.go_ffi_file }} artifacts/${{ inputs.go_bundle_name }}

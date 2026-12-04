@@ -628,6 +628,8 @@ pub enum Operation {
     SandboxStart,
     /// `Sandbox::stop`.
     SandboxStop,
+    /// `Sandbox::restart`.
+    SandboxRestart,
     /// `Sandbox::pause`.
     SandboxPause,
     /// `Sandbox::resume`.
@@ -834,6 +836,7 @@ impl Operation {
             Operation::SandboxCreate => "Sandbox::create",
             Operation::SandboxStart => "Sandbox::start",
             Operation::SandboxStop => "Sandbox::stop",
+            Operation::SandboxRestart => "Sandbox::restart",
             Operation::SandboxPause => "Sandbox::pause",
             Operation::SandboxResume => "Sandbox::resume",
             Operation::SandboxRemove => "Sandbox::remove",
@@ -1082,6 +1085,21 @@ impl std::fmt::Display for SnapshotSourceRecoveryError {
             write!(f, "; snapshot publication failed: {error}")?;
         }
         Ok(())
+    }
+}
+
+impl MicrosandboxError {
+    /// Whether this error is a definitive `409 sandbox_not_running` rejection from the cloud API.
+    #[cfg(feature = "cloud")]
+    pub(crate) fn is_sandbox_not_running(&self) -> bool {
+        matches!(
+            self,
+            Self::CloudHttp {
+                status: 409,
+                code: Some(code),
+                ..
+            } if code == "sandbox_not_running"
+        )
     }
 }
 

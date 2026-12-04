@@ -27,7 +27,8 @@ use crate::sandbox::exec::{ExecHandle, ExecOptions, ExecOutput};
 use crate::sandbox::fs::{FsEntry, FsMetadata, FsReadStream, FsWriteSink};
 use crate::sandbox::metrics::SandboxMetrics;
 use crate::sandbox::{
-    DEFAULT_STOP_TIMEOUT, Sandbox, SandboxConfig, SandboxListBuilder, SandboxRecord, SandboxStatus,
+    DEFAULT_STOP_TIMEOUT, RestartOptions, Sandbox, SandboxConfig, SandboxListBuilder,
+    SandboxRecord, SandboxStatus,
 };
 
 // Keep the pre-split path `crate::context::sandbox::cloud_status_to_sandbox_status`
@@ -66,6 +67,7 @@ pub struct SandboxRecordPage {
 /// Users never see this enum directly — they get the outer `Sandbox` and reach
 /// variant-specific data through the [`Sandbox::local_state`](crate::sandbox::Sandbox::local_state)
 /// / [`Sandbox::remote_state`](crate::sandbox::Sandbox::remote_state) accessors.
+#[derive(Clone)]
 pub enum SandboxInner {
     /// Local libkrun-backed sandbox state.
     Local(Arc<SandboxLocalState>),
@@ -323,6 +325,21 @@ pub trait SandboxOps: Send + Sync {
         _identity: SandboxIdentity,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
         self.kill(backend, name)
+    }
+
+    /// Restart the exact persisted sandbox identified by `identity`.
+    ///
+    /// The default stops the sandbox and starts it again.
+    fn restart_identified<'a>(
+        &'a self,
+        backend: Arc<dyn Context>,
+        name: &'a str,
+        identity: SandboxIdentity,
+        options: RestartOptions,
+    ) -> BoxFuture<'a, MicrosandboxResult<Sandbox>> {
+        Box::pin(crate::sandbox::restart_by_stop_and_start(
+            backend, name, identity, options,
+        ))
     }
 
     /// Trigger a graceful drain on a sandbox by name.
