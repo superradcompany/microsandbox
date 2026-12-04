@@ -268,10 +268,6 @@ fn changed() -> MicrosandboxError {
     MicrosandboxError::Runtime("runtime process identity changed during lifecycle operation".into())
 }
 
-//--------------------------------------------------------------------------------------------------
-// Functions: Helpers
-//--------------------------------------------------------------------------------------------------
-
 /// Turns the capture of a recorded PID into its owner. ERROR_ACCESS_DENIED means the
 /// PID is live but not openable by this token; like `pid_is_alive`, that is alive.
 fn owner_from_capture(
