@@ -38,7 +38,6 @@ mod tests {
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -94,7 +93,6 @@ mod tests {
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -138,7 +136,6 @@ mod tests {
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 1,
             init_time_ns: 2,
             ready_time_ns: 3,
@@ -193,7 +190,6 @@ mod tests {
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -224,7 +220,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
         let stream = client
             .stream(TypedMessage::new(MessageType::ExecRequest, &request))
@@ -242,10 +237,11 @@ mod tests {
 
     #[test]
     fn version_compat_across_generations() {
-        use MessageType::{ExecRequest, FsReadFile, FsRequest, FsWriteFile};
+        use MessageType::{ExecDefaultsUpdate, ExecRequest, FsReadFile, FsRequest, FsWriteFile};
         // (message type, peer generation, expected allowed). Generation 1 is the
         // pre-0.5 legacy runtime (no filesystem); generation 2 introduced the
-        // Fs* types; generation 12 introduced single-RPC inline file reads/writes.
+        // Fs* types; generation 12 introduced single-RPC inline file reads/writes;
+        // generation 13 introduced live exec-default updates.
         let cases = [
             (ExecRequest, 1, true),
             (ExecRequest, 2, true),
@@ -257,6 +253,8 @@ mod tests {
             (FsReadFile, 12, true),
             (FsWriteFile, 11, false),
             (FsWriteFile, 12, true),
+            (ExecDefaultsUpdate, 12, false),
+            (ExecDefaultsUpdate, 13, true),
         ];
         for (t, generation, allowed) in cases {
             assert_eq!(
@@ -308,7 +306,6 @@ mod tests {
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -349,7 +346,6 @@ mod tests {
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -401,7 +397,6 @@ mod tests {
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -453,7 +448,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
         let mut rx = client
             .stream(TypedMessage::new(MessageType::ExecRequest, &request))

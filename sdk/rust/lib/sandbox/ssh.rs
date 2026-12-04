@@ -1284,7 +1284,6 @@ impl SshSession {
         let cols = pty.as_ref().map(|p| p.cols).unwrap_or(80);
         let client = self.agent_client().await?;
         let mut handle = crate::sandbox::exec::agent::exec_stream_on_client(
-            self.settings.sandbox.backend().as_ref(),
             client,
             self.settings.sandbox.name(),
             &runtime.config,
