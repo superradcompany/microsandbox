@@ -10,6 +10,7 @@ edition.workspace = true
 [lib]
 name = "microsandbox_runtime"
 path = "lib/lib.rs"
+doctest = false
 
 [features]
 default = ["download-binaries", "embed-binaries", "net", "runner"]

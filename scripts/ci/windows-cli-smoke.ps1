@@ -101,7 +101,7 @@ $childRemoved = $false
 try {
     $attempted = $true
     Invoke-Msb 'create' @(
-        'create', 'mirror.gcr.io/library/alpine:3.22', '--name', $name,
+        'create', 'ghcr.io/superradcompany/ci/alpine:3.22', '--name', $name,
         '--cpus', '1', '--memory', '512', '--quiet',
         '--mount-dir', "${shared}:/work", '--mount-dir', "${shared}:/readonly:ro"
     ) | Out-Null

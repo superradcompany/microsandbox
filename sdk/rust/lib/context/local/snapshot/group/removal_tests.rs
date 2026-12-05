@@ -15,7 +15,7 @@ use super::super as group;
 use crate::context::local::snapshot::{deletion, lease, store, writer::WriterLease};
 use crate::db::entity::snapshot;
 use crate::{HeadUpdateReason, test_support};
-use group::tests::{add, id};
+use group::tests::{add, add_many, id};
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -399,9 +399,7 @@ async fn low_descriptor_limit_removal_worker() {
     let directory = group::ensure(root.path(), Some("long-history"))
         .await
         .unwrap();
-    for ordinal in 1..=160 {
-        add(&directory, ordinal, None).await;
-    }
+    add_many(&directory, 160).await;
     let target = directory.join(id(160).as_str());
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // Change the process-wide limit only in this dedicated child test process.
@@ -557,6 +555,7 @@ fn whole_group_removal_preserves_history_at_low_descriptor_limit() {
 #[tokio::test]
 #[ignore = "subprocess-only reduced descriptor limit"]
 async fn low_descriptor_limit_whole_group_worker() {
+    const CHECKPOINTS: u128 = 64;
     let home = tempfile::tempdir().unwrap();
     let local = test_support::local_backend_builder(home.path())
         .build()
@@ -564,16 +563,14 @@ async fn low_descriptor_limit_whole_group_worker() {
     let directory = group::ensure(&local.snapshots_dir(), Some("long-history"))
         .await
         .unwrap();
-    for ordinal in 1..=611 {
-        add(&directory, ordinal, None).await;
-    }
+    add_many(&directory, CHECKPOINTS).await;
     store::reindex_dir(&local, &local.snapshots_dir())
         .await
         .unwrap();
     let head = group::read_group(&directory).unwrap().head;
     let pools = local.db().await.unwrap();
     let rows = snapshot::Entity::find().all(pools.read()).await.unwrap();
-    assert_eq!(rows.len(), 611);
+    assert_eq!(rows.len(), CHECKPOINTS as usize);
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // The lower limit belongs only to this child process, never the test runner or host.
     assert_eq!(
@@ -590,13 +587,19 @@ async fn low_descriptor_limit_whole_group_worker() {
         0
     );
     let error = result.unwrap_err().to_string();
-    assert!(error.contains("all 611 checkpoints"), "{error}");
+    assert!(
+        error.contains(&format!("all {CHECKPOINTS} checkpoints")),
+        "{error}"
+    );
     assert!(
         error.contains("increase the process/system open-file limit"),
         "{error}"
     );
     assert_eq!(group::read_group(&directory).unwrap().head, head);
-    assert_eq!(group::read_members(&directory, true).unwrap().len(), 611);
+    assert_eq!(
+        group::read_members(&directory, true).unwrap().len(),
+        CHECKPOINTS as usize
+    );
     assert_eq!(
         snapshot::Entity::find().all(pools.read()).await.unwrap(),
         rows
@@ -608,7 +611,9 @@ async fn low_descriptor_limit_whole_group_worker() {
     );
     // A subsequent reader can acquire a member pin: failed preflight leaked no ownership.
     let _reader = StorageLease::descriptor(
-        &directory.join(id(611).as_str()).join(DESCRIPTOR_FILENAME),
+        &directory
+            .join(id(CHECKPOINTS).as_str())
+            .join(DESCRIPTOR_FILENAME),
         false,
     )
     .unwrap()

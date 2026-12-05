@@ -16,7 +16,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--image", default="mirror.gcr.io/library/alpine")
+    parser.add_argument("--image", default="ghcr.io/superradcompany/ci/alpine")
+    parser.add_argument(
+        "--nested",
+        action="store_true",
+        help="also check /dev/kvm; requires host nested virtualization",
+    )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     args.output.mkdir(parents=True, exist_ok=False)
@@ -44,10 +49,14 @@ def main():
         for profile in ("default", "restricted"):
             name = "device-permissions-" + profile
             names.append(name)
+            nested_args = ("--nested-virt",) if args.nested else ()
+            devices = ("/dev/fuse", "/dev/net/tun")
+            if args.nested:
+                devices += ("/dev/kvm",)
             result = run("create", "--name", name, "--security", profile,
-                         "--cpus", "1", "--memory", "256M", "--no-net",
-                         "--max-duration", "2m", "--tmpfs", "/mnt/profile:1M",
-                         args.image)
+                         *nested_args, "--cpus", "1", "--memory", "256M",
+                         "--no-net", "--max-duration", "2m",
+                         "--tmpfs", "/mnt/profile:1M", args.image)
             if result.returncode:
                 raise RuntimeError(result.stderr)
             prefix = ("exec", "--no-tty", "--no-stdin", "--timeout", "30s", name)
@@ -72,7 +81,7 @@ def main():
                          "&& umount /mnt/probe")
             check((result.returncode == 0) != restricted,
                   profile + ": wrong mount permission")
-            for device in ("/dev/fuse", "/dev/net/tun"):
+            for device in devices:
                 result = run(*prefix, "--", "stat", "-c", "%a %u %g", device)
                 check(result.returncode == 0 and result.stdout.strip() == "666 0 0",
                       profile + ": wrong mode or owner for " + device)

@@ -99,6 +99,10 @@ PTY completion follows the tracked process's exit rather than waiting for every 
 
 No wire fields, protocol versions, SDK signatures, or persisted layouts change. Older SDKs can observe the corrected completion through the existing event; newer SDKs still encounter the bug when the running guest uses an unpatched agent. Deploying the corrected guest agent requires a new guest boot; replacing the SDK alone or restoring a memory snapshot containing the old agent does not apply the fix. Validation includes the released 0.7.15 SDK/runtime with the patched agent and the revamp SDK with that runtime, plus legacy and flow-controlled agent tests. `scripts/smoke/managed-job-pty-exit.mjs` verifies normal exit, explicit kill, repeatable waits, exact final output, and descendant survival in a disposable local home.
 
+### Inline small-file filesystem RPCs
+
+Generation 12 adds `core.fs.read_file` and `core.fs.write_file` with `FLAG_SESSION_START`. Both reply with `core.fs.response` carrying `FsResponseData::Data` or `FsResponseData::TooLarge`, and generation-2 `FsOp` does not change. `agentd` advertises its 256 KiB byte cap in the optional `Ready.fs_inline_max_bytes` field. Clients send inline requests only when the negotiated generation is at least 12 and `fs_inline_max_bytes` is nonzero. Older guests and relays cause newer SDKs to fall back to handle-based streaming. Older SDKs ignore the optional `Ready` field and keep using handle-based streaming against newer guests. `core.fs.write_file` charges workload bulk credit instead of control credit so queued writes cannot block control-lane commands. While a sandbox is paused, the relay rejects `core.fs.read_file` and `core.fs.write_file` with `CoreError` without forwarding them to the guest. Oversized inline writes return an error without touching the target file. Disk and catalog formats do not change. Full-memory restores keep the captured `Ready` payload verbatim so restored older guests stay on handle-based streaming.
+
 ## 2. Bootstrap, Init, and Guest Runtime Contract
 
 The first current-protocol host frame is `core.bootstrap` with message ID zero and no flags. The guest then reports resolved init state, the relay installs identity mappings, the host acknowledges init, and only then may the guest become ready.
@@ -439,6 +443,8 @@ Customer checkpoint fixes retain original construction geometry separately from 
 
 External filesystem capture uses defaultable freeze tags and an `external_mounts_synced` acknowledgement; absence is not proof of writeback. A full checkpoint with external mounts fails closed without that proof. Restored exports retain exact transport/node/handle identities; strict is default, and relaxed mode uses explicit EIO/ESTALE backends without recreating host data. Source-local authorization and restore warning records are host-only files in the sandbox directory, not the guest-writable runtime share. Cross-host archive paths grant no host authority. Managed additional disk volumes carry standalone immutable generations and become child-private disks; incremental root-prefix selectors never omit them accidentally.
 
+On macOS, an external filesystem capture records host-deleted objects without open handles in the existing invalid-inode set. After restore, requests using those cached node IDs return ESTALE so the guest can look up the path again. Existing readers already handle this field, and strict restore still validates every captured object that was present at capture.
+
 For flat roots, `--with-image` archives may contain image configuration without layered EROFS/VMDK artifacts: the snapshot already supplies the whole root disk. Managed/tmpfs image dependencies still require the complete layered cache. An included layered cache must be complete even for a flat target; malformed partial bundles are not accepted. Older development readers that require layered artifacts refuse metadata-only bundles rather than silently cold-booting or substituting an image.
 
 ## 10. OCI Cache and Materializer ABI
@@ -455,7 +461,9 @@ A local snapshot copy can retain its isolated cache in the descriptor-bound `ima
 
 Released SDKs and CLIs through v0.8.1 ignore both additions. Before rewriting local state, managed downgrade to those versions refuses sandbox configurations and retained snapshots with an isolated cache, even after the source sandbox is removed. Preflight checks the snapshot index and sidecars on standalone snapshots and group members in the managed snapshot directory. Run supporting SDKs and CLIs when opening homes that use isolated snapshots or sandboxes. Use separate cache roots for older tools because they can reuse authenticated entries without checking provenance. Already-running VMs retain their resolved disk path, and selecting an older VM runtime still uses the existing launch contract and capability checks. No new migration ledger entry, launch field, portable archive field, or stop-all-sandboxes gate is required. Rust callers can keep using existing `RegistryOptions` and `CachedImageMetadata` struct literals.
 
-Sources: [`crates/image/MATERIALIZATION.md`](crates/image/MATERIALIZATION.md), [`crates/image/lib/cache/store.rs`](crates/image/lib/cache/store.rs), and [`crates/image/lib/flat.rs`](crates/image/lib/flat.rs).
+`ImageConfig::parse` sorts the unordered OCI map-derived fields `exposed_ports` and `volumes` so newly written cached manifest entries are deterministic, and `image_metadata_json_equivalent` normalizes those two string arrays before comparison. New readers accept either sorted entries or pre-existing unsorted entries already on disk without clearing the cache; older readers keep order-sensitive array comparison on those two fields. Stored fields, ordered arrays (`env`, `cmd`, `entrypoint`, `layers`), and image digests are unchanged.
+
+Sources: [`crates/image/MATERIALIZATION.md`](crates/image/MATERIALIZATION.md), [`crates/image/lib/config.rs`](crates/image/lib/config.rs), [`crates/image/lib/cache/store.rs`](crates/image/lib/cache/store.rs), and [`crates/image/lib/flat.rs`](crates/image/lib/flat.rs).
 
 ## 11. Host Filesystem Metadata
 
@@ -463,7 +471,7 @@ Bind mounts and volumes persist virtual Linux stat information outside the guest
 
 Compatibility-sensitive elements include xattr, ADS, and sidecar names; payload version, width, and byte order; uid, gid, mode, and rdev interpretation; symlink representation; path encoding; hidden-metadata filtering; reserved inode/handle values; and whiteout immunity.
 
-Guest xattr access on Unix passthrough host mounts is limited to user.* attributes outside Microsandbox's reserved user.msb and OverlayFS's user.overlay namespaces. New runtimes hide other host xattr namespaces and reject guest reads, writes, and removals; older runtimes retain their previous behavior. Existing host xattrs are not rewritten or removed.
+Guest xattr access on Unix passthrough host mounts is limited to user.* attributes outside Microsandbox's reserved user.msb and OverlayFS's user.overlay namespaces. New runtimes hide other host xattr namespaces: a guest read of such a name answers ENODATA, as though it were absent, and a write or removal is rejected with EACCES; older runtimes retain their previous behavior. Existing host xattrs are not rewritten or removed.
 
 Sources: [`crates/filesystem/lib/backends/shared/stat_override.rs`](crates/filesystem/lib/backends/shared/stat_override.rs), [`crates/filesystem/lib/backends/passthroughfs/windows`](crates/filesystem/lib/backends/passthroughfs/windows), and [`crates/filesystem/lib/backends/shared/init_binary.rs`](crates/filesystem/lib/backends/shared/init_binary.rs).
 
@@ -552,6 +560,10 @@ Heartbeat semantics are compatibility-sensitive: missing or stale data alone is 
 Sources: [`crates/protocol/lib/heartbeat.rs`](crates/protocol/lib/heartbeat.rs), [`crates/runtime/lib/runner/heartbeat.rs`](crates/runtime/lib/runner/heartbeat.rs), [`crates/runtime/lib/client/boot_error.rs`](crates/runtime/lib/client/boot_error.rs), and [`crates/runtime/lib/runner/exec_log.rs`](crates/runtime/lib/runner/exec_log.rs).
 
 Add optional fields where readers are tolerant. Rename files or fields only with dual-read or migration behavior for the supported horizon.
+
+On Unix, the SDK reads the runtime's existing `runtime.log.1` through `runtime.log.4` rotation chain and joins lines across consecutive files. A joined line uses the first file's timestamp fallback and the last file's newline position. Windows continues to read the append-only `runtime.log`.
+
+Serialized log cursors keep the existing base64 encoding unless their runtime position was read from a rotated file. Those cursors use a `v2:` prefix so older SDKs reject them before applying the rotated file's offset to the active file. The current SDK reads both encodings. A legacy cursor can resume from its original runtime inode while that file remains in the rotation chain.
 
 ## 17. Lifecycle, Locks, Leases, and Ordering
 
@@ -898,6 +910,26 @@ Resource observation admission requires both guest generation 11 and the host-ow
 
 Resize `Read` and `Current` return the latest retained operation evidence and coalesce a wake for the runtime observer. They do not query the guest synchronously on the shared ordinary-control queue. Completion still requires the existing generation-fenced host/guest observation; an accepted target, a status read or a wake cannot establish completion. Pending records report paused while execution is unavailable, while completed records retain their historical outcome. Old mutation requests, wire fields, history identities, observation capability checks and catalog formats are unchanged.
 
+
+## Snapshot restore network options
+
+The restore SDKs group destination policy and connection limits with an optional
+DNS rebind protection override. This reuses the existing local launch network
+configuration. The DNS override replaces only the rebind setting, preserving
+other network settings selected during restore, including the saved firewall
+policy of portable disk snapshots. Omission keeps existing restore behavior.
+Remote restores reject an explicit DNS override against the final destination
+before sending an allocation request, including when spawning from a retained
+checkpoint. The runtime wire format, snapshot descriptors and catalog are unchanged.
+
+Go requires the loaded native library to acknowledge `dns_rebind_protection`
+through the existing restore-options capability response before sending an
+explicit value. Omitted overrides require no new capability.
+
+The Node wrapper initializes the restore network builder when the native addon
+exports it. Older addons continue to support existing restore entry points and
+flat setters. Calling the scoped `network()` setter with an older addon throws
+an `UnsupportedError` before restore starts.
 
 ## Remote context compute selection
 

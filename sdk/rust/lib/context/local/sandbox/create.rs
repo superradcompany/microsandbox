@@ -1386,7 +1386,7 @@ impl LocalContext {
         // Construction needs the original boot geometry, but future starts/modifications need
         // the captured requested sizes. Replace only values that still match construction:
         // a concurrent explicit desired edit must survive this readiness publication.
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             let before = microsandbox_db::catalog::sandbox_query(&txn)
                 .await?
                 .filter(sandbox_entity::Column::Id.eq(sandbox_id))
@@ -1984,9 +1984,7 @@ impl LocalContext {
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<(PullResult, CachedImageMetadata)> {
         let platform = microsandbox_image::Platform::host_linux();
-        let image_ref: Reference = reference.parse().map_err(|e| {
-            MicrosandboxError::InvalidConfig(format!("invalid image reference: {e}"))
-        })?;
+        let image_ref = crate::sandbox::validation::parse_image_reference(reference)?;
         let options = PullOptions {
             pull_policy: Self::image_pull_policy(pull_policy),
             materialization,
@@ -2611,7 +2609,7 @@ impl LocalContext {
         sandbox_id: i32,
         manifest_digest: &str,
     ) -> MicrosandboxResult<()> {
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             Self::replace_oci_manifest_pin(&txn, sandbox_id, manifest_digest).await?;
             Ok((txn, ()))
         })

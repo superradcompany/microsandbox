@@ -2726,16 +2726,24 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        assert_eq!(
+            crate::engine::tcp::deferred_close::DRAIN_IDLE_TIMEOUT,
+            std::time::Duration::from_secs(30)
+        );
+        // Bound the idle drain deadline in this isolated subprocess so the test
+        // exercises the exact wakeup mechanism without waiting 40 real seconds.
+        let drain_timeout = std::time::Duration::from_millis(350);
+        crate::engine::tcp::deferred_close::set_test_drain_idle_timeout(drain_timeout);
         runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(65), async {
-                check_stalled_drain_wakeup().await;
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                check_stalled_drain_wakeup(drain_timeout).await;
             })
             .await
             .expect("poll-loop regression timed out");
         });
     }
 
-    async fn check_stalled_drain_wakeup() {
+    async fn check_stalled_drain_wakeup(drain_timeout: std::time::Duration) {
         use std::time::Duration;
 
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2752,9 +2760,9 @@ mod tests {
             stream.write_all(&vec![b'x'; 131072]).await.unwrap();
             sent_tx.send(()).unwrap();
 
-            // Let zero-window retransmission backoff grow before host EOF starts
-            // the drain timer. The next TCP timer alone would wake too late.
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            // Let zero-window retransmission backoff grow past the drain deadline
+            // before host EOF starts the drain timer.
+            tokio::time::sleep(Duration::from_millis(750)).await;
         });
 
         let shared = Arc::new(SharedState::new(256));
@@ -2824,7 +2832,7 @@ mod tests {
 
         // From here on, never send guest packets or wake the network thread.
         // Reading its output ring does not signal either of its wake sources.
-        tokio::time::timeout(Duration::from_secs(55), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some((_, _, _, fin, rst)) = last_tcp_reply(&shared) {
                     assert!(!fin, "queued response must not be discarded with FIN");
@@ -2837,10 +2845,7 @@ mod tests {
         })
         .await
         .expect("drain deadline did not wake the idle poll loop");
-        assert!(
-            started.elapsed() >= Duration::from_secs(30),
-            "premature reset"
-        );
+        assert!(started.elapsed() >= drain_timeout, "premature reset");
         host.await.unwrap();
     }
 

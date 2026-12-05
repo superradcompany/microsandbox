@@ -13,7 +13,7 @@ describe.skipIf(!msbPath())("revamp real-runtime contracts", () => {
   let sb: Sandbox;
 
   beforeAll(async () => {
-    sb = await Sandbox.builder(name).image("alpine").cpus(1).memory(512).create();
+    sb = await Sandbox.builder(name).image("ghcr.io/superradcompany/ci/alpine").cpus(1).memory(512).create();
   });
 
   afterAll(async () => {
@@ -68,10 +68,10 @@ describe.skipIf(!msbPath())("revamp real-runtime contracts", () => {
   });
 
   it("rejects stale receivers after replacement instead of returning cached information", async () => {
-    const stale = await Sandbox.builder(`${name}-replacement`).image("alpine").memory(256).create();
+    const stale = await Sandbox.builder(`${name}-replacement`).image("ghcr.io/superradcompany/ci/alpine").memory(256).create();
     await stale.config();
     await stale.stop();
-    const replacement = await Sandbox.builder(stale.name).image("alpine").memory(256).replace().create();
+    const replacement = await Sandbox.builder(stale.name).image("ghcr.io/superradcompany/ci/alpine").memory(256).replace().create();
     try {
       expect(replacement.id).not.toBe(stale.id);
       await expect(stale.config()).rejects.toThrow();

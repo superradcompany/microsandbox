@@ -1032,7 +1032,7 @@ Cloud raises `UnsupportedError`.
 #### <span className="msb-recv">handle.</span><span className="msb-hn">checkpoint()</span>
 
 ```python
-async def snapshot(self, name: str) -> Checkpoint
+async def checkpoint(self, name: str) -> Checkpoint
 ```
 
 Checkpoint this sandbox into its default group with the given member name. Local live disk captures preserve the source's running or paused state. Cloud requires a stopped persistent source. Use the returned artifact path or `sandbox:member` to open it later. Called on a [`Sandbox`](/sdk/python/sandbox#sandbox), obtained from [`Sandbox.get()`](/sdk/python/sandbox#sandbox-get).
@@ -1291,6 +1291,40 @@ child = await Sandbox.restore(
     "api:baseline",
     name="api-restored",
     volumes={"/data": Volume.disk("./seed.img", fstype="ext4")},
+)
+```
+
+</Accordion>
+
+#### <span className="msb-recv">restore.</span><span className="msb-hn">network</span>
+
+```python
+network: RestoreNetwork | None = None
+
+RestoreNetwork(
+    policy: NetworkPolicy | None = None,
+    max_tcp_connections: int | None = None,
+    max_udp_connections: int | None = None,
+    dns_rebind_protection: bool | None = None,
+)
+```
+
+Keyword option for `Sandbox.restore()` and `restore_with_progress()`. Set destination network overrides in one scope. `RestoreNetwork` holds only the settings a restore can change; `None` leaves a setting unset. `network_policy`, `max_tcp_connections`, `max_connections` and `max_udp_connections` set the same values. Giving a setting both as one of these keywords and in `network` raises `ValueError`.
+
+The DNS rebind protection override is available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot.
+
+<Accordion title="Example">
+
+```python
+from microsandbox import NetworkPolicy, NetworkProfile, RestoreNetwork, Sandbox
+
+child = await Sandbox.restore(
+    "api:baseline",
+    name="api-restored",
+    network=RestoreNetwork(
+        policy=NetworkPolicy.from_profiles([NetworkProfile.PUBLIC, NetworkProfile.PRIVATE]),
+        dns_rebind_protection=False,
+    ),
 )
 ```
 

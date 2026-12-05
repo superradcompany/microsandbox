@@ -70,7 +70,7 @@ impl AllocationLease {
         let vcpus = report.vcpus.clone();
         let memory = report.memory.clone();
         let shared = self.shared;
-        db.transaction(|transaction| {
+        db.transaction_immediate(|transaction| {
             let allocation_id = allocation_id.clone();
             let vcpus = vcpus.clone();
             let memory = memory.clone();

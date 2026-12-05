@@ -323,6 +323,28 @@ pub struct BootstrapHandoffInit {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Validate a required bootstrap string without resolving its guest-side meaning.
+pub fn validate_nonempty_bootstrap_string(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.contains('\0') {
+        return Err(format!(
+            "{label} must be non-empty and must not contain NUL"
+        ));
+    }
+    Ok(())
+}
+
+/// Reject a repeated resource name while preserving the caller's validation order.
+pub fn validate_unique_rlimit_resource(resource: &str, seen: &[String]) -> Result<(), String> {
+    if seen.iter().any(|name| name == resource) {
+        return Err(format!("duplicate resource: {resource}"));
+    }
+    Ok(())
+}
+
+//--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
 
@@ -333,6 +355,39 @@ mod tests {
         codec,
         message::{Message, MessageType, PROTOCOL_VERSION},
     };
+
+    #[test]
+    fn unique_rlimit_resource_rejects_a_seen_resource() {
+        let seen = vec!["nofile".to_string(), "nproc".to_string()];
+
+        assert_eq!(
+            validate_unique_rlimit_resource("nproc", &seen),
+            Err("duplicate resource: nproc".to_string())
+        );
+    }
+
+    #[test]
+    fn unique_rlimit_resource_accepts_a_new_resource() {
+        let seen = vec!["nofile".to_string()];
+
+        assert!(validate_unique_rlimit_resource("nproc", &seen).is_ok());
+    }
+
+    #[test]
+    fn nonempty_bootstrap_string_rejects_empty_and_nul_values() {
+        for value in ["", "root\0user"] {
+            assert_eq!(
+                validate_nonempty_bootstrap_string("bootstrap user", value),
+                Err("bootstrap user must be non-empty and must not contain NUL".to_string()),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonempty_bootstrap_string_accepts_a_user_value() {
+        assert!(validate_nonempty_bootstrap_string("bootstrap user", "1000:1000").is_ok());
+    }
 
     #[test]
     fn guest_bootstrap_round_trips_transport_sensitive_values() {
