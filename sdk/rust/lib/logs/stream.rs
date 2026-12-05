@@ -657,39 +657,45 @@ impl Reader {
             return Ok(chunk);
         }
 
-        if self.rotation.rotates() {
-            self.handle_rotation().await
-        } else {
-            self.replace_live().await
+        if !self.rotation.rotates() {
+            return self.replace_live().await;
         }
-    }
 
-    /// Live inode changed: locate where the formerly-live file
-    /// rotated to, queue any intermediate files that appeared
-    /// (rotated past in between reads), and open the new live FD.
-    /// Returns [`MicrosandboxError::MissedRotation`] when the file
-    /// has rotated past the retention window.
-    async fn handle_rotation(&mut self) -> MicrosandboxResult<ParsedChunk> {
-        let live = self
-            .live
-            .as_ref()
-            .expect("handle_rotation called with no live");
-        let live_inode = live.inode;
-        let live_offset = live.offset;
-        let Some(rotation_index) = self.rotation.find_index(live_inode).await else {
+        let Some(rotation_index) = self.rotation.find_index(live.inode).await else {
             return Err(MicrosandboxError::MissedRotation {
-                dropped_from_offset: live_offset,
+                dropped_from_offset: live.offset,
             });
         };
+        self.handle_rotation(rotation_index).await
+    }
+
+    /// Open the files that follow the previous live file, then check
+    /// that another rotation didn't shift the slots while we opened them.
+    async fn handle_rotation(&mut self, rotation_index: usize) -> MicrosandboxResult<ParsedChunk> {
+        let mut backfill = VecDeque::new();
+        self.rotation
+            .queue_rotated(rotation_index.saturating_sub(1), &mut backfill)
+            .await?;
         let Some(new_live) =
             FileHandle::open(&self.primary_path, &self.rotation.host_file_policy).await?
         else {
             return Ok(ParsedChunk::default());
         };
-        let mut backfill = VecDeque::new();
-        self.rotation
-            .queue_rotated(rotation_index.saturating_sub(1), &mut backfill)
-            .await?;
+
+        let previous_live_inode = self
+            .live
+            .as_ref()
+            .expect("rotation needs a live file")
+            .inode;
+        let previous_slot = self.rotation.path(rotation_index);
+        if FileHandle::generation_of_path(&previous_slot).await != Some(previous_live_inode) {
+            // Keep the old reader and retry from its inode. The writer shifts
+            // this slot before the newer ones we just opened.
+            return Ok(ParsedChunk {
+                made_progress: true,
+                ..Default::default()
+            });
+        }
 
         let previous_live = self.live.replace(new_live);
         if self.parser.joins_rotated_text() {
@@ -892,6 +898,68 @@ mod tests {
             .expect("stream not ended")
             .expect("not an error");
         assert_eq!(second.data, Bytes::from("second".as_bytes()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn catches_up_when_rotation_shifts_the_slots_before_open() {
+        for config in &LOG_FILES[..2] {
+            let dir = tempfile::tempdir().unwrap();
+            let live_path = dir.path().join(config.filename);
+            let write_entry = |body: &str| {
+                let line = match config.format {
+                    LogFileFormat::Jsonl => {
+                        make_jsonl_line("2026-04-30T20:33:00.000Z", "stdout", body, Some(1))
+                    }
+                    LogFileFormat::Text => format!("2026-04-30T20:33:00.000Z {body}"),
+                };
+                write_lines(&live_path, &[line]);
+            };
+            write_entry("first");
+
+            let mut reader = Reader::open(
+                config,
+                dir.path(),
+                config.produces,
+                &LogStreamStart::Beginning,
+                FilePosition::default(),
+                HostFilePolicy::Standard,
+            )
+            .await
+            .unwrap();
+            let first = reader.read_chunk(None).await.unwrap();
+            assert_eq!(first.entries.len(), 1);
+
+            let rotate = |new_body: &str| {
+                for generation in (0..3).rev() {
+                    let from = reader.rotation.path(generation);
+                    let to = reader.rotation.path(generation + 1);
+                    if from.exists() {
+                        std::fs::rename(from, to).unwrap();
+                    }
+                }
+                write_entry(new_body);
+            };
+            rotate("second");
+            rotate("third");
+            let previous_inode = reader.live.as_ref().unwrap().inode;
+            let stale_slot = reader.rotation.find_index(previous_inode).await.unwrap();
+            rotate("fourth");
+            reader.handle_rotation(stale_slot).await.unwrap();
+
+            let mut bodies = Vec::new();
+            loop {
+                let chunk = reader.read_chunk(None).await.unwrap();
+                if !chunk.made_progress {
+                    break;
+                }
+                for (entry, _) in chunk.entries {
+                    bodies.push(String::from_utf8_lossy(&entry.data).trim_end().to_owned());
+                }
+            }
+
+            assert_eq!(bodies, ["second", "third", "fourth"], "{}", config.filename);
+        }
     }
 
     #[tokio::test]
