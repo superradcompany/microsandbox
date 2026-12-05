@@ -96,10 +96,22 @@ use tokio_util::sync::CancellationToken;
 fn rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("failed to build tokio runtime")
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.enable_all();
+        // A cdylib loaded into a Go program inherits Go's SIGPIPE
+        // disposition; a writev to a closed agent socket on a Rust
+        // worker would then kill the host process. Block SIGPIPE on
+        // the runtime's threads so the failure surfaces as EPIPE.
+        #[cfg(unix)]
+        {
+            builder.on_thread_start(|| unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGPIPE);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            });
+        }
+        builder.build().expect("failed to build tokio runtime")
     })
 }
 
@@ -8004,6 +8016,56 @@ mod tests {
     use microsandbox::{MicrosandboxError, RestoreKind};
 
     use super::FfiError;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_write_to_closed_socket_survives_sigpipe() {
+        // Rust executables already ignore SIGPIPE, so an EPIPE write alone
+        // proves nothing about the on_thread_start hook. Assert both that
+        // the runtime's workers block SIGPIPE (the contract a Go host needs)
+        // and that the failing write surfaces as EPIPE. Without the hook the
+        // Go host would die with exit status 141 instead.
+        let blocked = super::rt()
+            .spawn(async {
+                unsafe {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    assert_eq!(libc::sigemptyset(&mut set), 0);
+                    assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut set), 0);
+                    libc::sigismember(&set, libc::SIGPIPE) == 1
+                }
+            })
+            .await
+            .unwrap();
+        assert!(
+            blocked,
+            "runtime workers must block SIGPIPE for the Go host's disposition"
+        );
+
+        let (written, error) = super::rt()
+            .spawn(async {
+                unsafe {
+                    let mut fds = [0i32; 2];
+                    assert_eq!(
+                        libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()),
+                        0
+                    );
+                    assert_eq!(libc::close(fds[1]), 0);
+                    let payload = b"x";
+                    let iov = libc::iovec {
+                        iov_base: payload.as_ptr() as *mut std::ffi::c_void,
+                        iov_len: payload.len(),
+                    };
+                    let written = libc::writev(fds[0], &iov, 1);
+                    let error = std::io::Error::last_os_error();
+                    assert_eq!(libc::close(fds[0]), 0);
+                    (written, error)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(written, -1);
+        assert_eq!(error.raw_os_error(), Some(libc::EPIPE));
+    }
 
     #[cfg(all(windows, feature = "local"))]
     #[test]
