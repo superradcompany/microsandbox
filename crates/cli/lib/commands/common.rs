@@ -1995,27 +1995,18 @@ pub fn apply_volume(builder: SandboxBuilder, spec: &str) -> anyhow::Result<Sandb
         let (guest, mount) = parse_restore_volume(spec)?;
         return Ok(builder.snapshot_volume(guest, |_| mount));
     }
-    let parsed = parse_volume_mount_spec(spec)?;
-    let is_path = microsandbox_utils::looks_like_local_path_text(parsed.source);
-    let source = parsed.source.to_string();
-    let guest = parsed.guest.to_string();
-    let options = parsed.options;
+    let (guest, mount) = volume_mount(spec)?;
 
     // Keep SDK validation at the existing SandboxBuilder boundary. YAML uses
     // the same configurator below but builds the individual mount immediately.
-    Ok(builder.volume(guest, move |mount| {
-        configure_volume_mount(mount, &source, is_path, options)
-    }))
+    Ok(builder.volume(guest, move |_| mount))
 }
 
-/// Restore-only guest-path shorthand; explicit mappings retain the existing path grammar.
-pub(crate) fn parse_restore_volume(spec: &str) -> anyhow::Result<(String, MountBuilder)> {
-    if spec.starts_with('/') && !spec.contains(':') {
-        return Ok((spec.into(), MountBuilder::new(spec).captured()));
-    }
+/// Parse a `-v/--volume` spec into its guest path and mount builder.
+pub(crate) fn volume_mount(spec: &str) -> anyhow::Result<(String, MountBuilder)> {
     let parsed = parse_volume_mount_spec(spec)?;
-    let guest = parsed.guest.to_string();
     let is_path = microsandbox_utils::looks_like_local_path_text(parsed.source);
+    let guest = parsed.guest.to_string();
     let mount = configure_volume_mount(
         MountBuilder::new(&guest),
         parsed.source,
@@ -2023,6 +2014,14 @@ pub(crate) fn parse_restore_volume(spec: &str) -> anyhow::Result<(String, MountB
         parsed.options,
     );
     Ok((guest, mount))
+}
+
+/// Restore-only guest-path shorthand; explicit mappings retain the existing path grammar.
+pub(crate) fn parse_restore_volume(spec: &str) -> anyhow::Result<(String, MountBuilder)> {
+    if spec.starts_with('/') && !spec.contains(':') {
+        return Ok((spec.into(), MountBuilder::new(spec).captured()));
+    }
+    volume_mount(spec)
 }
 
 /// Parse and materialize a bind mount with the shared `-v/--volume` options.
@@ -3795,8 +3794,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use microsandbox::sandbox::{
-        HostPermissions, MountOptions, Patch, RootfsSource, SandboxConfig, StatVirtualization,
-        VolumeMount,
+        HostPermissions, MountOptions, NamedVolumeMode, Patch, RootfsSource, SandboxConfig,
+        StatVirtualization, VolumeMount,
     };
 
     use super::*;
@@ -5512,6 +5511,24 @@ mod tests {
             }
             other => panic!("expected named mount, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn volume_mount_named_source_carries_only_the_default_creation_intent() {
+        let (_, plain) = volume_mount("data:/vol").unwrap();
+        let (_, with_quota) = volume_mount("data:/vol:quota=64").unwrap();
+
+        let plain = plain.build().unwrap();
+        let with_quota = with_quota.build().unwrap();
+        let plain_create = plain.named_create().unwrap();
+        let quota_create = with_quota.named_create().unwrap();
+
+        assert_eq!(plain_create.mode, NamedVolumeMode::EnsureExists);
+        assert_eq!(plain_create.kind, VolumeKind::Directory);
+        assert_eq!(plain_create.quota_mib, None);
+        assert_eq!(plain_create.capacity_mib, None);
+        assert!(plain_create.labels.is_empty());
+        assert_eq!(quota_create.quota_mib, Some(64));
     }
 
     #[tokio::test]

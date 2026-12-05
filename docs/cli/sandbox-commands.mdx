@@ -645,10 +645,12 @@ msb modify api -e MODE=prod                 # New commands see MODE=prod
 msb modify api -e MODE=prod --restart       # Restart so every process sees it
 msb modify api --max-memory 16G --next-start # Raise the ceiling on next start
 msb modify api --cpus 8 --dry-run           # Show the plan, apply nothing
+msb modify api -v /host/apps:/opt/apps:ro --next-start # Add a mount on next start
+msb modify api --volume-rm /opt/apps --restart         # Remove a mount now
 ```
 </CodeGroup>
 
-Like create/run, modify accepts `-c`/`--cpus`, `-m`/`--memory`, `-e`/`--env`, and `-w`/`--workdir`. Use `--wait` to wait for resize completion and `-t`/`--timeout SECS` to bound that wait (default 60 seconds). The timeout option requires `--wait`.
+Like create/run, modify accepts `-c`/`--cpus`, `-m`/`--memory`, `-e`/`--env`, `-w`/`--workdir`, `-v`/`--volume`, and `-p`/`--port`. Use `--wait` to wait for resize completion and `-t`/`--timeout SECS` to bound that wait (default 60 seconds). The timeout option requires `--wait`.
 
 Before lowering a live memory target, a capable runtime asks the guest how much memory is available. If the guest clearly cannot release enough memory, the request fails before unplugging. The previous target stays in effect. Free memory or request a larger target and retry. A process can still allocate memory after the check, and the guest can run out of memory during an accepted shrink. Older guests without pressure reporting retain their existing shrink behavior.
 
@@ -679,6 +681,8 @@ Env and workdir changes on a running sandbox apply to commands started afterward
 | `--env`, `--env-rm` | Set (`KEY=VALUE`) or remove an environment variable for new commands |
 | `--label`, `--label-rm` | Set (`KEY=VALUE`) or remove a label |
 | `--workdir` | Working directory for new commands |
+| `-v`, `--volume` | Add a mount (`SOURCE:DEST[:OPTIONS]`, same syntax as create). A mount at a guest path that already has one replaces it. A named volume must already exist, so `quota=` is rejected for it. Restart-backed |
+| `--volume-rm` | Remove the mount at a guest path. Private volumes (`--mount-owned`) cannot be removed. A running sandbox needs `--restart` to remove the last saved mount of a named directory volume it still uses. This also applies to named disk volumes on Windows |
 | `--secret`, `--secret-rm` | Add or rotate a secret (`NAME[:OPTIONS]@HOST[,HOST...]`), or remove one |
 | `--secret-violation-action` | Set the sandbox-wide blocking action for placeholder violations |
 | `-p`, `--port` | Add or update `[BIND_ADDR:]HOST[-END]:GUEST[-END][/tcp\|udp]`; ranges must have equal lengths and other mappings stay unchanged |

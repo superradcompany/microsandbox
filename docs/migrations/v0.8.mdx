@@ -297,6 +297,8 @@ Saving and reloading can change the image digest. New sandboxes can use the relo
 
 The protected storage layout was introduced in v0.7.12. It is not a new v0.8 migration. If an older sandbox cannot start because its storage needs attention, use [Sandbox storage migration](/migrations/v0.7#sandbox-storage-migration). Do not recreate the sandbox or remove migration records to bypass a refusal.
 
+When using a release with mount modification, remove or replace the last saved mount of an active named directory volume with a restart, or stop the sandbox before editing it. On Windows, follow the same rule for named disk volumes. Older tools use saved configuration to check whether a volume is in use. Retaining the saved mount until the guest stops protects the volume during a mixed-version upgrade.
+
 ## Returning to an older release
 
 Keep the original backup and runtime pair until the upgrade is verified. Older tools may refuse the catalog, saved settings, or snapshots written by a newer release. Follow the CLI's compatibility checks; replacing a binary alone does not convert stored data.

@@ -70,7 +70,7 @@ impl LocalContext {
             ));
         }
         let pools = self.db().await?;
-        if storage_token(pools.write(), name).await?.is_some() {
+        if Self::has_pending_replacement(pools.read(), name).await? {
             let file = super::open_transition_lock(&self.config().run_dir(), name).await?;
             if !microsandbox_utils::process_lock::try_lock_exclusive(&file)? {
                 return Err(MicrosandboxError::Runtime(format!(
@@ -80,6 +80,14 @@ impl LocalContext {
             self.recover_replacement(name, None).await?;
         }
         Ok(())
+    }
+
+    /// Whether a replacement still owns the name, including before it parks the original row.
+    pub(crate) async fn has_pending_replacement(
+        db: &impl ConnectionTrait,
+        name: &str,
+    ) -> MicrosandboxResult<bool> {
+        Ok(storage_token(db, name).await?.is_some())
     }
 
     /// Caller owns the name transition. An attempt token prevents a returning
@@ -268,7 +276,10 @@ async fn lookup(db: &DbWriteConnection, name: &str) -> MicrosandboxResult<Option
     .transpose()
 }
 
-async fn storage_token(db: &DbWriteConnection, name: &str) -> MicrosandboxResult<Option<String>> {
+async fn storage_token(
+    db: &impl ConnectionTrait,
+    name: &str,
+) -> MicrosandboxResult<Option<String>> {
     if !microsandbox_db::catalog::has_table(db, "sandbox_replacement_storage").await? {
         return Ok(None);
     }
