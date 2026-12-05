@@ -16,6 +16,7 @@ use percent_encoding::percent_decode;
 use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
 use super::hpack::check_header_block;
+use crate::engine::addr::normalize_ip_addr;
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
@@ -2805,9 +2806,24 @@ fn host_pattern_allowed(
     };
 
     host_alias_matches(pattern, sni, identity)
+        || ip_literal_matches(pattern, sni, identity)
         || identity
             .shared
             .any_resolved_hostname(identity.guest_ip, |hostname| pattern.matches(hostname))
+}
+
+fn ip_literal_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIdentity<'_>) -> bool {
+    if !matches!(pattern, HostPattern::Exact(_)) {
+        return false;
+    }
+
+    let host = sni
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(sni);
+
+    host.parse::<IpAddr>()
+        .is_ok_and(|ip| normalize_ip_addr(ip) == normalize_ip_addr(identity.guest_ip))
 }
 
 fn host_alias_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIdentity<'_>) -> bool {
@@ -5335,6 +5351,89 @@ mod tests {
         let input = b"POST / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: api.openai.com\r\nContent-Length: 4\r\n\r\n$KEY";
         let output = handler.substitute(input).unwrap();
         assert_eq!(output.as_ref(), b"POST / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: api.openai.com\r\nContent-Length: 4\r\n\r\n$KEY");
+    }
+
+    #[test]
+    fn new_plain_http_substitutes_explicit_ipv4_literal_without_dns() {
+        let mut secret = make_secret("$KEY", "real-secret", "192.168.1.10");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let shared = SharedState::new(4);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let mut handler = SecretsHandler::new_plain_http(&config, "192.168.1.10", ip, &shared);
+
+        let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: 192.168.1.10\r\n\r\n";
+        let output = handler.substitute(input).unwrap();
+        assert_eq!(
+            output.as_ref(),
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: 192.168.1.10\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn new_plain_http_blocks_ipv4_literal_when_guest_ip_mismatches() {
+        let mut secret = make_secret("$KEY", "real-secret", "192.168.1.10");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let shared = SharedState::new(4);
+        let spoofed_dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let mut handler =
+            SecretsHandler::new_plain_http(&config, "192.168.1.10", spoofed_dst, &shared);
+
+        let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: 192.168.1.10\r\n\r\n";
+        assert_eq!(
+            handler.substitute(input).unwrap_err(),
+            SecretViolationAction::Block
+        );
+    }
+
+    #[test]
+    fn new_plain_http_blocks_ipv4_literal_when_require_tls_identity_true() {
+        let secret = make_secret("$KEY", "real-secret", "192.168.1.10");
+        let config = make_config(vec![secret]);
+        let shared = SharedState::new(4);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let mut handler = SecretsHandler::new_plain_http(&config, "192.168.1.10", ip, &shared);
+
+        let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: 192.168.1.10\r\n\r\n";
+        assert_eq!(
+            handler.substitute(input).unwrap_err(),
+            SecretViolationAction::Block
+        );
+    }
+
+    #[test]
+    fn new_plain_http_substitutes_explicit_ipv6_literal_without_dns() {
+        let mut secret = make_secret("$KEY", "real-secret", "2001:db8::1");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let shared = SharedState::new(4);
+        let ip: IpAddr = "2001:db8::1".parse().unwrap();
+        let mut handler = SecretsHandler::new_plain_http(&config, "2001:db8::1", ip, &shared);
+
+        let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: [2001:db8::1]\r\n\r\n";
+        let output = handler.substitute(input).unwrap();
+        assert_eq!(
+            output.as_ref(),
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: [2001:db8::1]\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn new_plain_http_substitutes_ipv4_literal_with_ipv4_mapped_ipv6_guest_ip() {
+        let mut secret = make_secret("$KEY", "real-secret", "192.168.1.10");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let shared = SharedState::new(4);
+        let ip: IpAddr = "::ffff:192.168.1.10".parse().unwrap();
+        let mut handler = SecretsHandler::new_plain_http(&config, "192.168.1.10", ip, &shared);
+
+        let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: 192.168.1.10\r\n\r\n";
+        let output = handler.substitute(input).unwrap();
+        assert_eq!(
+            output.as_ref(),
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: 192.168.1.10\r\n\r\n"
+        );
     }
 
     #[test]
