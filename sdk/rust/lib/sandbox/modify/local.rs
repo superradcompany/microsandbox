@@ -9,7 +9,9 @@ use std::{
 use microsandbox_control_client::{
     GrowRootDisk, SecretsResult, SetCpuTarget, SetMemoryTarget, UpdateSecrets,
 };
-use microsandbox_protocol::core::REPLACE_DEFAULT_ENV_VERSION;
+use microsandbox_protocol::core::CoreError;
+use microsandbox_protocol::exec::ExecDefaultsUpdateRequest;
+use microsandbox_protocol::message::MessageType;
 use microsandbox_protocol::resize::ResizeTarget;
 use microsandbox_types::secret_plan::{
     self, DesiredSecret, RunningSecret, SecretPlanCapability, SecretPlanInput, SecretPlanStatus,
@@ -771,6 +773,34 @@ pub(super) async fn apply(
         .await?;
     }
     if !plan.changes.is_empty() {
+        // Serialize all catalog/runtime spec commits (including DesiredOnly) and
+        // guest exec-defaults RPCs across independent handles and processes for
+        // the same sandbox, and re-verify the saved catalog row and active run
+        // session before mutating the guest so a stale caller fails closed
+        // without leaving unpersisted values live in `agentd`.
+        let _live_modify_lock = match builder.backend.as_local() {
+            Some(local) => Some(acquire_live_modify_lock(local, &builder.name).await?),
+            None => None,
+        };
+        if running_status(status) && !restart_required && has_live_exec_default_change(&plan) {
+            if let (Some(local), Some(stored)) = (builder.backend.as_local(), handle.local_state())
+            {
+                verify_live_config_unchanged(
+                    local,
+                    stored,
+                    active_json.as_deref(),
+                    session.as_ref(),
+                )
+                .await?;
+            }
+            apply_live_exec_defaults_to_guest(
+                &builder.backend,
+                &builder.name,
+                active.as_ref(),
+                &builder.patch,
+            )
+            .await?;
+        }
         config.apply_modification(&builder.patch);
         config.update_secrets(&builder.patch)?;
         match live_spec_commit {
@@ -1174,8 +1204,9 @@ async fn live_control(
     ))
 }
 
-/// Whether the running guest agent drops removed env defaults from new execs. Holds for
-/// this run: the agent changes only on restart, which rewrites the active configuration.
+/// Whether the running guest agent supports live exec default updates (including removing
+/// env defaults for future execs). Holds for this run: the agent changes only on restart,
+/// which rewrites the active configuration.
 async fn live_env_removal(
     backend: &Arc<dyn Context>,
     name: &str,
@@ -1199,8 +1230,191 @@ async fn live_env_removal(
                 "could not ask the guest agent whether it can remove env variables: {cause}"
             ))
         })?;
-    let ready = client.ready()?;
-    Ok(ready.replace_default_env_version == Some(REPLACE_DEFAULT_ENV_VERSION))
+    Ok(client.supports(MessageType::ExecDefaultsUpdate))
+}
+
+/// Cross-process advisory lock serializing live spec commits and guest
+/// `core.exec.defaults.update` RPCs for one sandbox name.
+struct LiveModifyLock(std::fs::File);
+
+impl Drop for LiveModifyLock {
+    fn drop(&mut self) {
+        let _ = microsandbox_utils::process_lock::unlock(&self.0);
+    }
+}
+
+async fn acquire_live_modify_lock(
+    local: &crate::LocalContext,
+    name: &str,
+) -> MicrosandboxResult<LiveModifyLock> {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(name.as_bytes());
+    let path = local
+        .config()
+        .run_dir()
+        .join("modify-locks")
+        .join(format!("{}.lock", hex::encode(&digest[..16])));
+    let file = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = microsandbox_utils::process_lock::open_lock_file(&path)?;
+        microsandbox_utils::process_lock::lock_exclusive(&file)?;
+        Ok(file)
+    })
+    .await
+    .map_err(|cause| {
+        MicrosandboxError::Runtime(format!("live modify lock task failed: {cause}"))
+    })??;
+    Ok(LiveModifyLock(file))
+}
+
+/// Confirm the catalog row and active run session still match the snapshot this
+/// call planned against before sending a live mutation to the guest agent.
+async fn verify_live_config_unchanged(
+    local: &crate::LocalContext,
+    stored: &crate::context::SandboxRecordLocalState,
+    expected_active: Option<&str>,
+    session: Option<&ControlSession>,
+) -> MicrosandboxResult<()> {
+    let Some(expected_active) = expected_active else {
+        return Err(MicrosandboxError::ControlStateChanged);
+    };
+    let read_db = local.db().await?.read();
+    if let Some(session) = session {
+        session.verify_still_current(read_db).await?;
+    }
+    let row = sandbox_entity::Entity::find_by_id(stored.db_id)
+        .one(read_db)
+        .await?
+        .ok_or(MicrosandboxError::ControlStateChanged)?;
+    if !matches!(row.status, SandboxStatus::Running | SandboxStatus::Draining) {
+        return Err(MicrosandboxError::ControlStateChanged);
+    }
+    if row.active_config.as_deref() != Some(expected_active)
+        || row.config != stored.config_json
+        || row.caller_config_overrides != stored.caller_config_overrides_json
+    {
+        return Err(MicrosandboxError::ControlStateChanged);
+    }
+    Ok(())
+}
+
+/// Push live exec default changes (env sets/removals, workdir) to a running gen-13+ guest agent.
+///
+/// When an active env variable is being removed (including clearing a plain override over a
+/// secret key to restore its boot placeholder), the guest must support and accept
+/// `core.exec.defaults.update` before host config is persisted. When only setting env vars or
+/// updating workdir (which `ExecRequest` also carries per command), older `< gen 13` guests and
+/// offline test stubs without an agent socket are skipped, while a reachable gen-13+ guest still
+/// updates its defaults atomically.
+async fn apply_live_exec_defaults_to_guest(
+    backend: &Arc<dyn Context>,
+    name: &str,
+    active: Option<&SandboxConfig>,
+    patch: &SandboxModificationPatch,
+) -> MicrosandboxResult<()> {
+    let Some(local) = backend.as_local() else {
+        return Ok(());
+    };
+    let mut env_set: Vec<String> = patched_env(patch)
+        .filter(|var| !patch.env_remove.contains(&var.key))
+        .map(|var| format!("{}={}", var.key, var.value))
+        .collect();
+    let secret_placeholders: std::collections::HashMap<String, String> = active
+        .filter(|cfg| cfg.spec.network.enabled)
+        .and_then(|cfg| cfg.spec.network.secrets.as_ref())
+        .map(|secrets| {
+            secrets
+                .secrets
+                .iter()
+                .map(|entry| (entry.env_var.clone(), entry.placeholder.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut env_remove = Vec::new();
+    let mut seen_removed = std::collections::HashSet::new();
+    let mut restored_secret_override = false;
+    for key in &patch.env_remove {
+        if !seen_removed.insert(key.as_str())
+            || !active.is_some_and(|cfg| env_entry(cfg, key).is_some())
+        {
+            continue;
+        }
+        if let Some(placeholder) = secret_placeholders.get(key.as_str()) {
+            // Removing a plain env override for a secret key must clear the live
+            // override in `agentd` while restoring the boot secret placeholder.
+            env_set.push(format!("{key}={placeholder}"));
+            restored_secret_override = true;
+        } else {
+            env_remove.push(key.clone());
+        }
+    }
+    let cwd = patch.workdir.clone();
+
+    if env_set.is_empty() && env_remove.is_empty() && cwd.is_none() {
+        return Ok(());
+    }
+
+    let require_guest_update = !env_remove.is_empty() || restored_secret_override;
+    if !require_guest_update
+        && cfg!(unix)
+        && !local
+            .agent_socket_paths(name)
+            .iter()
+            .any(|path| path.exists())
+    {
+        return Ok(());
+    }
+
+    let client = match crate::sandbox::fs::agent::connect_agent(backend.as_ref(), name).await {
+        Ok(client) => client,
+        Err(cause) if require_guest_update => {
+            return Err(MicrosandboxError::InvalidConfig(format!(
+                "could not update exec defaults in guest agent: {cause}"
+            )));
+        }
+        Err(_) => return Ok(()),
+    };
+    if !client.supports(MessageType::ExecDefaultsUpdate) {
+        if require_guest_update {
+            return Err(MicrosandboxError::InvalidConfig(
+                "guest agent does not support live exec default updates".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let request = ExecDefaultsUpdateRequest {
+        env_set,
+        env_remove,
+        cwd,
+    };
+    let reply = client
+        .request(MessageType::ExecDefaultsUpdate, &request)
+        .await
+        .map_err(|cause| {
+            MicrosandboxError::InvalidConfig(format!(
+                "could not update exec defaults in guest agent: {cause}"
+            ))
+        })?;
+    match reply.t {
+        MessageType::ExecDefaultsUpdated => Ok(()),
+        MessageType::CoreError => {
+            let message = reply
+                .payload::<CoreError>()
+                .map(|err| err.message)
+                .unwrap_or_else(|_| "unknown guest error".into());
+            Err(MicrosandboxError::InvalidConfig(format!(
+                "guest agent rejected exec default update: {message}"
+            )))
+        }
+        other => Err(MicrosandboxError::InvalidConfig(format!(
+            "unexpected guest response to exec default update: {}",
+            other.as_str()
+        ))),
+    }
 }
 
 fn control_session(session: &Option<ControlSession>) -> MicrosandboxResult<&ControlSession> {
@@ -1529,10 +1743,11 @@ fn resolve_secret_source_value(
 
 /// Save the desired config, its caller overrides, and searchable labels in one transaction.
 ///
-/// With `active_update`, also replace `active_config`, but only while the
-/// sandbox is running or draining and `active_config` still equals
-/// `expected_json`; otherwise the transaction rolls back and returns
-/// [`MicrosandboxError::ControlStateChanged`].
+/// The update checks that `config` and `caller_config_overrides` still match the
+/// snapshot observed when `handle` was loaded. With `active_update`, it also
+/// replaces `active_config`, only while the sandbox is running or draining and
+/// `active_config` still equals `expected_json`; otherwise the transaction rolls
+/// back and returns [`MicrosandboxError::ControlStateChanged`].
 async fn persist_config(
     backend: &Arc<dyn Context>,
     handle: &crate::sandbox::SandboxRecord,
@@ -1550,6 +1765,8 @@ async fn persist_config(
     let write_db = local_backend.db().await?.write();
     let config_json = serde_json::to_string(config)?;
     let caller_config_overrides_json = config.caller_config_overrides_json(&config_json)?;
+    let expected_config_json = local.config_json.clone();
+    let expected_caller_overrides_json = local.caller_config_overrides_json.clone();
 
     write_db
         .transaction(|txn| {
@@ -1557,9 +1774,11 @@ async fn persist_config(
             let labels = labels.clone();
             let active_update = active_update.as_ref();
             let caller_config_overrides_json = caller_config_overrides_json.clone();
+            let expected_config_json = expected_config_json.clone();
+            let expected_caller_overrides_json = expected_caller_overrides_json.clone();
 
             async move {
-                sandbox_entity::Entity::update_many()
+                let mut update = sandbox_entity::Entity::update_many()
                     .col_expr(sandbox_entity::Column::Config, Expr::value(config_json))
                     .col_expr(
                         sandbox_entity::Column::CallerConfigOverrides,
@@ -1570,8 +1789,32 @@ async fn persist_config(
                         Expr::value(chrono::Utc::now().naive_utc()),
                     )
                     .filter(sandbox_entity::Column::Id.eq(local.db_id))
-                    .exec(&txn)
-                    .await?;
+                    .filter(sandbox_entity::Column::Config.eq(expected_config_json))
+                    .filter(match expected_caller_overrides_json {
+                        Some(expected) => {
+                            sandbox_entity::Column::CallerConfigOverrides.eq(expected)
+                        }
+                        None => sandbox_entity::Column::CallerConfigOverrides.is_null(),
+                    });
+                if let Some(active_update) = active_update {
+                    update = update
+                        .col_expr(
+                            sandbox_entity::Column::ActiveConfig,
+                            Expr::value(active_update.active_config_json.clone()),
+                        )
+                        .filter(
+                            sandbox_entity::Column::Status
+                                .is_in([SandboxStatus::Running, SandboxStatus::Draining]),
+                        )
+                        .filter(
+                            sandbox_entity::Column::ActiveConfig
+                                .eq(active_update.expected_json.clone()),
+                        );
+                }
+                let result = update.exec(&txn).await?;
+                if result.rows_affected != 1 {
+                    return Err(MicrosandboxError::ControlStateChanged);
+                }
 
                 sandbox_label_entity::Entity::delete_many()
                     .filter(sandbox_label_entity::Column::SandboxId.eq(local.db_id))
@@ -1587,32 +1830,6 @@ async fn persist_config(
                     ))
                     .exec(&txn)
                     .await?;
-                }
-
-                if let Some(active_update) = active_update {
-                    let result = sandbox_entity::Entity::update_many()
-                        .col_expr(
-                            sandbox_entity::Column::ActiveConfig,
-                            Expr::value(active_update.active_config_json.clone()),
-                        )
-                        .col_expr(
-                            sandbox_entity::Column::UpdatedAt,
-                            Expr::value(chrono::Utc::now().naive_utc()),
-                        )
-                        .filter(sandbox_entity::Column::Id.eq(local.db_id))
-                        .filter(
-                            sandbox_entity::Column::Status
-                                .is_in([SandboxStatus::Running, SandboxStatus::Draining]),
-                        )
-                        .filter(
-                            sandbox_entity::Column::ActiveConfig
-                                .eq(active_update.expected_json.clone()),
-                        )
-                        .exec(&txn)
-                        .await?;
-                    if result.rows_affected != 1 {
-                        return Err(MicrosandboxError::ControlStateChanged);
-                    }
                 }
 
                 Ok((txn, ()))
@@ -1632,6 +1849,7 @@ async fn persist_active_config(
     let local_backend = backend
         .as_local()
         .ok_or_else(|| crate::MicrosandboxError::local_only(Operation::SandboxModify))?;
+    let _live_modify_lock = acquire_live_modify_lock(local_backend, &active.spec.name).await?;
     let json = session
         .persist_active_config(
             local_backend.db().await?.write(),
@@ -2110,6 +2328,14 @@ fn push_spec_conflicts(
                     "env {} is both set and removed in the same modification",
                     var.key
                 ),
+            });
+        }
+    }
+    for key in &patch.env_remove {
+        if key.is_empty() {
+            conflicts.push(ModificationConflict {
+                field: ENV_FIELD.to_string(),
+                message: "environment variable key must not be empty".to_string(),
             });
         }
     }
@@ -3569,12 +3795,12 @@ mod tests {
         assert_eq!(stored.spec.labels, updated.spec.labels);
 
         // Reload through the real handle boundary before rebuilding with new defaults.
-        let reloaded = backend
+        let reloaded_handle = backend
             .sandbox_ops()
             .get(backend.clone(), &updated.spec.name)
             .await
             .unwrap();
-        let reloaded = reloaded.config().unwrap();
+        let reloaded = reloaded_handle.config().unwrap();
         let intent = reloaded.caller_config_overrides.as_ref().unwrap();
         assert_eq!(intent.spec.runtime.workdir, Some(None));
         assert_eq!(intent.spec.runtime.cmd, Some(Vec::new()));
@@ -3592,7 +3818,7 @@ mod tests {
 
         let mut without_labels = updated;
         without_labels.spec.labels.clear();
-        persist_config(&backend, &handle, &without_labels, None)
+        persist_config(&backend, &reloaded_handle, &without_labels, None)
             .await
             .unwrap();
 
@@ -3721,7 +3947,6 @@ mod tests {
                 serde_json::to_value(&saved).unwrap()
             );
             let request = crate::sandbox::build_exec_request(
-                backend.as_ref(),
                 &runtime_config,
                 "env".into(),
                 Vec::new(),
@@ -4350,8 +4575,31 @@ mod tests {
         ready: microsandbox_protocol::core::Ready,
         stat: FakeStat,
     ) -> tokio::task::JoinHandle<()> {
+        serve_fake_agent_with_version(
+            local,
+            name,
+            microsandbox_protocol::message::PROTOCOL_VERSION,
+            ready,
+            stat,
+            None,
+            None,
+        )
+    }
+
+    #[cfg(unix)]
+    fn serve_fake_agent_with_version(
+        local: &LocalContext,
+        name: &str,
+        protocol_version: u8,
+        ready: microsandbox_protocol::core::Ready,
+        stat: FakeStat,
+        received_exec_defaults: Option<Arc<std::sync::Mutex<Vec<ExecDefaultsUpdateRequest>>>>,
+        reject_exec_defaults: Option<String>,
+    ) -> tokio::task::JoinHandle<()> {
         use microsandbox_protocol::{
             codec,
+            core::{CoreError, CoreErrorKind},
+            exec::ExecDefaultsUpdated,
             fs::{FsEntryInfo, FsResponse, FsResponseData},
             message::{Message, MessageType},
         };
@@ -4363,12 +4611,47 @@ mod tests {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let ready = ready.clone();
+                let received_exec_defaults = received_exec_defaults.clone();
+                let reject_exec_defaults = reject_exec_defaults.clone();
                 tokio::spawn(async move {
                     stream.write_all(&1u32.to_be_bytes()).await.unwrap();
                     stream.write_all(&1024u32.to_be_bytes()).await.unwrap();
-                    let frame = Message::with_payload(MessageType::Ready, 0, &ready).unwrap();
+                    let mut frame = Message::with_payload(MessageType::Ready, 0, &ready).unwrap();
+                    frame.v = protocol_version;
                     codec::write_message(&mut stream, &frame).await.unwrap();
                     while let Ok(request) = codec::read_message(&mut stream).await {
+                        if request.t == MessageType::ExecDefaultsUpdate {
+                            let payload: ExecDefaultsUpdateRequest = request.payload().unwrap();
+                            if let Some(log) = &received_exec_defaults {
+                                log.lock().unwrap().push(payload);
+                            }
+                            let mut reply = if let Some(message) = &reject_exec_defaults {
+                                Message::with_payload(
+                                    MessageType::CoreError,
+                                    request.id,
+                                    &CoreError {
+                                        kind: CoreErrorKind::InvalidSession,
+                                        message: message.clone(),
+                                        offending_type: Some(
+                                            MessageType::ExecDefaultsUpdate.as_str().into(),
+                                        ),
+                                        init_failure: None,
+                                        workload_failure: None,
+                                    },
+                                )
+                                .unwrap()
+                            } else {
+                                Message::with_payload(
+                                    MessageType::ExecDefaultsUpdated,
+                                    request.id,
+                                    &ExecDefaultsUpdated {},
+                                )
+                                .unwrap()
+                            };
+                            reply.v = request.v;
+                            codec::write_message(&mut stream, &reply).await.unwrap();
+                            continue;
+                        }
                         if request.t != MessageType::FsRequest {
                             continue;
                         }
@@ -4783,11 +5066,21 @@ mod tests {
             let (local, backend) = label_backend(temp.path()).await;
             let current = exec_default_config();
             let sandbox_id = seed_running_labeled(&local, &current, &current).await;
-            let ready = microsandbox_protocol::core::Ready {
-                replace_default_env_version: supported.then_some(REPLACE_DEFAULT_ENV_VERSION),
-                ..Default::default()
+            let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let protocol_version = if supported {
+                microsandbox_protocol::message::PROTOCOL_VERSION
+            } else {
+                12
             };
-            let agent = serve_fake_agent(&local, &current.spec.name, ready, FakeStat::Directory);
+            let agent = serve_fake_agent_with_version(
+                &local,
+                &current.spec.name,
+                protocol_version,
+                Default::default(),
+                FakeStat::Directory,
+                Some(updates.clone()),
+                None,
+            );
             let before = row_configs(&local, sandbox_id).await;
 
             let result = SandboxModificationBuilder::new(backend, &current.spec.name)
@@ -4804,6 +5097,14 @@ mod tests {
                     PlannedChange::Config(change)
                         if change.disposition == ModificationDisposition::Live
                 )));
+                assert_eq!(
+                    updates.lock().unwrap().as_slice(),
+                    &[ExecDefaultsUpdateRequest {
+                        env_set: vec!["MODE=prod".into()],
+                        env_remove: vec!["KEEP".into()],
+                        cwd: None,
+                    }]
+                );
                 let expected = vec![EnvVar::new("MODE", "prod")];
                 let (saved, active) = saved_and_active(&local, sandbox_id).await;
                 assert_eq!(saved.spec.env, expected);
@@ -4815,6 +5116,7 @@ mod tests {
                     error.to_string().contains("env requires restart"),
                     "{error}"
                 );
+                assert!(updates.lock().unwrap().is_empty());
                 assert_eq!(row_configs(&local, sandbox_id).await, before);
             }
         }
@@ -4988,12 +5290,15 @@ mod tests {
         let mut saved = running.clone();
         saved.spec.env.push(EnvVar::new("QUEUED", "1"));
         let sandbox_id = seed_running_labeled(&local, &saved, &running).await;
-        // This agent cannot drop a default from new execs.
-        let agent = serve_fake_agent(
+        // This agent cannot drop a default from new execs (gen 12).
+        let agent = serve_fake_agent_with_version(
             &local,
             &running.spec.name,
+            12,
             Default::default(),
             FakeStat::Directory,
+            None,
+            None,
         );
 
         let plan = SandboxModificationBuilder::new(backend, &running.spec.name)
@@ -5016,76 +5321,373 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn exec_requests_replace_the_default_env_only_on_local_sandboxes() {
+    async fn live_exec_defaults_update_surfaces_guest_rejection_and_saves_nothing() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let current = exec_default_config();
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        seed_running_run(&local, sandbox_id).await;
+        let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = serve_fake_agent_with_version(
+            &local,
+            &current.spec.name,
+            microsandbox_protocol::message::PROTOCOL_VERSION,
+            Default::default(),
+            FakeStat::Directory,
+            Some(updates.clone()),
+            Some("workload is paused".into()),
+        );
+        let before = row_configs(&local, sandbox_id).await;
+
+        let error = SandboxModificationBuilder::new(backend, &current.spec.name)
+            .env("MODE", "prod")
+            .remove_env("KEEP")
+            .workdir("/srv")
+            .apply()
+            .await
+            .unwrap_err();
+        agent.abort();
+
+        assert!(
+            error.to_string().contains("workload is paused"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            updates.lock().unwrap().as_slice(),
+            &[ExecDefaultsUpdateRequest {
+                env_set: vec!["MODE=prod".into()],
+                env_remove: vec!["KEEP".into()],
+                cwd: Some("/srv".into()),
+            }]
+        );
+        assert_eq!(row_configs(&local, sandbox_id).await, before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removing_plain_env_override_for_secret_key_restores_placeholder_in_guest() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let mut current = exec_default_config();
+        current.spec.network.enabled = true;
+        current.spec.env.push(EnvVar::new("API_KEY", "temporary"));
+        current.spec.network.secrets = Some(microsandbox_types::SecretsConfig {
+            secrets: vec![microsandbox_types::SecretEntry {
+                env_var: "API_KEY".into(),
+                value: "real-secret-value".to_string().into(),
+                source: None,
+                placeholder: "$MSB_API_KEY".into(),
+                allowed_hosts: vec![microsandbox_types::HostPattern::Exact(
+                    "api.example.com".into(),
+                )],
+                substitution: Default::default(),
+                passthrough_hosts: Vec::new(),
+                violation_action: None,
+                require_tls_identity: false,
+            }],
+            ..Default::default()
+        });
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        seed_running_run(&local, sandbox_id).await;
+        let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = serve_fake_agent_with_version(
+            &local,
+            &current.spec.name,
+            microsandbox_protocol::message::PROTOCOL_VERSION,
+            Default::default(),
+            FakeStat::Directory,
+            Some(updates.clone()),
+            None,
+        );
+
+        let plan = SandboxModificationBuilder::new(backend, &current.spec.name)
+            .remove_env("API_KEY")
+            .apply()
+            .await
+            .unwrap();
+        agent.abort();
+
+        assert!(plan.changes.iter().all(|change| matches!(
+            change,
+            PlannedChange::Config(change)
+                if change.disposition == ModificationDisposition::Live
+        )));
+        assert_eq!(
+            updates.lock().unwrap().as_slice(),
+            &[ExecDefaultsUpdateRequest {
+                env_set: vec!["API_KEY=$MSB_API_KEY".into()],
+                env_remove: vec![],
+                cwd: None,
+            }]
+        );
+        let (saved, active) = saved_and_active(&local, sandbox_id).await;
+        assert!(saved.spec.env.iter().all(|var| var.key != "API_KEY"));
+        assert!(
+            active
+                .unwrap()
+                .spec
+                .env
+                .iter()
+                .all(|var| var.key != "API_KEY")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removing_plain_env_for_secret_key_with_network_disabled_removes_var_without_placeholder()
+     {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let mut current = exec_default_config();
+        current.spec.network.enabled = false;
+        current.spec.env.push(EnvVar::new("API_KEY", "temporary"));
+        current.spec.network.secrets = Some(microsandbox_types::SecretsConfig {
+            secrets: vec![microsandbox_types::SecretEntry {
+                env_var: "API_KEY".into(),
+                value: "real-secret-value".to_string().into(),
+                source: None,
+                placeholder: "$MSB_API_KEY".into(),
+                allowed_hosts: vec![microsandbox_types::HostPattern::Exact(
+                    "api.example.com".into(),
+                )],
+                substitution: Default::default(),
+                passthrough_hosts: Vec::new(),
+                violation_action: None,
+                require_tls_identity: false,
+            }],
+            ..Default::default()
+        });
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        seed_running_run(&local, sandbox_id).await;
+        let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = serve_fake_agent_with_version(
+            &local,
+            &current.spec.name,
+            microsandbox_protocol::message::PROTOCOL_VERSION,
+            Default::default(),
+            FakeStat::Directory,
+            Some(updates.clone()),
+            None,
+        );
+
+        SandboxModificationBuilder::new(backend, &current.spec.name)
+            .remove_env("API_KEY")
+            .apply()
+            .await
+            .unwrap();
+        agent.abort();
+
+        assert_eq!(
+            updates.lock().unwrap().as_slice(),
+            &[ExecDefaultsUpdateRequest {
+                env_set: vec![],
+                env_remove: vec!["API_KEY".into()],
+                cwd: None,
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_independent_live_exec_defaults_modify_does_not_leave_failed_change_live_in_guest()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         use microsandbox_protocol::{
             codec,
-            exec::ExecRequest,
+            exec::ExecDefaultsUpdated,
             message::{Message, MessageType},
         };
 
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let (local, backend) = label_backend(temp.path()).await;
-        let backend: Arc<dyn Context> = backend;
-        let config = exec_default_config();
-        let sandbox_id = seed_running_labeled(&local, &config, &config).await;
+        let current = exec_default_config();
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
         seed_running_run(&local, sandbox_id).await;
-        let path = local.agent_socket_paths(&config.spec.name).remove(0);
+
+        let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_arrived = Arc::new(tokio::sync::Notify::new());
+        let second_checked_in = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+
+        let path = local.agent_socket_paths(&current.spec.name).remove(0);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let listener = tokio::net::UnixListener::bind(path).unwrap();
-        // Capture the request `Sandbox::exec` sends to the guest agent.
+        let updates_srv = updates.clone();
+        let arrived_srv = first_arrived.clone();
+        let second_srv = second_checked_in.clone();
+        let release_srv = release_first.clone();
+        let conns_srv = accepted_connections.clone();
         let agent = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            stream.write_all(&1u32.to_be_bytes()).await.unwrap();
-            stream.write_all(&1024u32.to_be_bytes()).await.unwrap();
-            let ready = microsandbox_protocol::core::Ready::default();
-            let ready = Message::with_payload(MessageType::Ready, 0, &ready).unwrap();
-            codec::write_message(&mut stream, &ready).await.unwrap();
             loop {
-                let message = codec::read_message(&mut stream).await.unwrap();
-                if message.t == MessageType::ExecRequest {
-                    return message.payload::<ExecRequest>().unwrap();
-                }
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let conn_index = conns_srv.fetch_add(1, Ordering::SeqCst);
+                let updates = updates_srv.clone();
+                let arrived = arrived_srv.clone();
+                let second = second_srv.clone();
+                let release = release_srv.clone();
+                tokio::spawn(async move {
+                    stream.write_all(&1u32.to_be_bytes()).await.unwrap();
+                    stream.write_all(&1024u32.to_be_bytes()).await.unwrap();
+                    let ready = microsandbox_protocol::core::Ready::default();
+                    let mut frame = Message::with_payload(MessageType::Ready, 0, &ready).unwrap();
+                    frame.v = microsandbox_protocol::message::PROTOCOL_VERSION;
+                    codec::write_message(&mut stream, &frame).await.unwrap();
+                    if conn_index == 1 {
+                        // Connection #2 comes from Caller B's `live_env_removal` probe,
+                        // which runs strictly after Caller B reads the pre-commit DB row
+                        // and before Caller B acquires `LiveModifyLock`.
+                        second.notify_one();
+                    }
+                    while let Ok(request) = codec::read_message(&mut stream).await {
+                        if request.t != MessageType::ExecDefaultsUpdate {
+                            continue;
+                        }
+                        let payload: ExecDefaultsUpdateRequest = request.payload().unwrap();
+                        let is_first = {
+                            let mut log = updates.lock().unwrap();
+                            log.push(payload);
+                            log.len() == 1
+                        };
+                        if is_first {
+                            arrived.notify_one();
+                            release.notified().await;
+                        }
+                        let mut reply = Message::with_payload(
+                            MessageType::ExecDefaultsUpdated,
+                            request.id,
+                            &ExecDefaultsUpdated {},
+                        )
+                        .unwrap();
+                        reply.v = request.v;
+                        codec::write_message(&mut stream, &reply).await.unwrap();
+                    }
+                });
             }
         });
 
-        let sandbox = backend
-            .sandbox_ops()
-            .get(backend.clone(), &config.spec.name)
+        let name_a = current.spec.name.clone();
+        let backend_a = backend.clone();
+        let caller_a = tokio::spawn(async move {
+            SandboxModificationBuilder::new(backend_a, &name_a)
+                .env("MODE", "caller-a")
+                .apply()
+                .await
+        });
+
+        // Wait until Caller A holds the live modify lock and is in flight to `agentd`.
+        first_arrived.notified().await;
+
+        // Caller B independently reads the same pre-commit `active_config`, probes the
+        // fake agent for `remove_env("KEEP")`, and then contends for `LiveModifyLock`.
+        let name_b = current.spec.name.clone();
+        let backend_b = backend.clone();
+        let caller_b = tokio::spawn(async move {
+            SandboxModificationBuilder::new(backend_b, &name_b)
+                .env("MODE", "caller-b")
+                .remove_env("KEEP")
+                .apply()
+                .await
+        });
+
+        second_checked_in.notified().await;
+        release_first.notify_one();
+
+        let result_a = caller_a.await.unwrap();
+        let result_b = caller_b.await.unwrap();
+        agent.abort();
+
+        assert!(result_a.is_ok(), "caller A should succeed: {result_a:?}");
+        assert!(
+            matches!(result_b, Err(MicrosandboxError::ControlStateChanged)),
+            "caller B should fail with ControlStateChanged, got: {result_b:?}"
+        );
+        assert_eq!(
+            updates.lock().unwrap().as_slice(),
+            &[ExecDefaultsUpdateRequest {
+                env_set: vec!["MODE=caller-a".into()],
+                env_remove: vec![],
+                cwd: None,
+            }],
+            "failed caller B must not mutate the live guest agent"
+        );
+        let (saved, active) = saved_and_active(&local, sandbox_id).await;
+        assert_eq!(env_entry(&saved, "MODE").unwrap().value, "caller-a");
+        assert_eq!(
+            env_entry(active.as_ref().unwrap(), "MODE").unwrap().value,
+            "caller-a"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_env_remove_key_is_rejected_before_mutating_guest() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let current = exec_default_config();
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        seed_running_run(&local, sandbox_id).await;
+        let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = serve_fake_agent_with_version(
+            &local,
+            &current.spec.name,
+            microsandbox_protocol::message::PROTOCOL_VERSION,
+            Default::default(),
+            FakeStat::Directory,
+            Some(updates.clone()),
+            None,
+        );
+
+        let err = SandboxModificationBuilder::new(backend, &current.spec.name)
+            .env("MODE", "prod")
+            .remove_env("")
+            .apply()
             .await
-            .unwrap()
-            .connect()
+            .expect_err("empty remove_env key must be rejected");
+        agent.abort();
+
+        assert!(
+            err.to_string()
+                .contains("environment variable key must not be empty"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            updates.lock().unwrap().is_empty(),
+            "rejected empty remove_env must not mutate guest"
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_config_rejects_stale_desired_config_when_desired_only() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let current = exec_default_config();
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let stale_handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), &current.spec.name)
             .await
             .unwrap();
-        let exec = tokio::spawn(async move { sandbox.exec("env", Vec::<String>::new()).await });
-        let request = agent.await.unwrap();
-        exec.abort();
-        assert!(request.replace_default_env);
 
-        let mut backends = vec![(backend.clone(), true)];
-        #[cfg(feature = "cloud")]
-        backends.push((
-            Arc::new(
-                crate::test_support::cloud_backend("https://unused.invalid", "msb_test_exec")
-                    .unwrap(),
-            ) as Arc<dyn Context>,
-            false,
-        ));
-        for (backend, expected) in backends {
-            let request = crate::sandbox::build_exec_request(
-                backend.as_ref(),
-                &config,
-                "env".into(),
-                Vec::new(),
-                None,
-                None,
-                &[],
-                &[],
-                false,
-                0,
-                0,
-            );
-            assert_eq!(request.replace_default_env, expected);
-        }
+        // Advance desired config independently via NextStart (DesiredOnly path).
+        SandboxModificationBuilder::new(backend.clone(), &current.spec.name)
+            .next_start()
+            .env("MODE", "next-a")
+            .apply()
+            .await
+            .unwrap();
+
+        let mut competing = current.clone();
+        competing.spec.env.push(EnvVar::new("OTHER", "stale"));
+        let err = persist_config(&backend, &stale_handle, &competing, None)
+            .await
+            .expect_err("stale DesiredOnly write must fail closed");
+        assert!(matches!(err, MicrosandboxError::ControlStateChanged));
+
+        let (saved, _) = saved_and_active(&local, sandbox_id).await;
+        assert_eq!(env_entry(&saved, "MODE").unwrap().value, "next-a");
+        assert!(env_entry(&saved, "OTHER").is_none());
     }
 
     /// Insert a running sandbox row and return a live `Sandbox` object bound to it.
@@ -5141,7 +5743,6 @@ mod tests {
             EnvVar::new("NEW", "1"),
         ];
         assert_eq!(kept.prepared_runtime().unwrap().config.spec.env, running);
-        assert!(crate::sandbox::exec::replaces_default_env(backend.as_ref()));
     }
 
     #[tokio::test]

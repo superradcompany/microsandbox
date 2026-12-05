@@ -9,7 +9,7 @@ use crate::error::ProtocolResult;
 //--------------------------------------------------------------------------------------------------
 
 /// Current protocol version.
-pub const PROTOCOL_VERSION: u8 = 12;
+pub const PROTOCOL_VERSION: u8 = 13;
 
 /// Frame flag: this is the last message for the given correlation ID.
 ///
@@ -251,6 +251,14 @@ pub enum MessageType {
     #[strum(serialize = "core.exec.stdin.ack")]
     ExecStdinAck,
 
+    /// Host updates the guest agent's default exec environment and working directory.
+    #[strum(serialize = "core.exec.defaults.update")]
+    ExecDefaultsUpdate,
+
+    /// Guest confirms that default exec environment and working directory were updated.
+    #[strum(serialize = "core.exec.defaults.updated")]
+    ExecDefaultsUpdated,
+
     /// Host requests a filesystem operation.
     #[strum(serialize = "core.fs.request")]
     FsRequest,
@@ -379,10 +387,12 @@ impl MessageType {
             | Self::CoreError
             | Self::ExecExited
             | Self::ExecFailed
+            | Self::ExecDefaultsUpdated
             | Self::FsResponse
             | Self::TcpClosed
             | Self::TcpFailed => FLAG_TERMINAL,
             Self::ExecRequest
+            | Self::ExecDefaultsUpdate
             | Self::FsRequest
             | Self::FsReadFile
             | Self::FsWriteFile
@@ -431,6 +441,7 @@ impl MessageType {
             | Self::ExecResize
             | Self::ExecSignal => 1,
             Self::ExecOutputAck | Self::ExecStdinAck => 10,
+            Self::ExecDefaultsUpdate | Self::ExecDefaultsUpdated => 13,
             Self::FsRequest | Self::FsResponse | Self::FsData => 2,
             Self::FsReadFile | Self::FsWriteFile => 12,
             Self::CoreError => 5,
@@ -790,6 +801,11 @@ mod tests {
         assert!(MessageType::FsReadFile.is_available_at(12));
         assert!(!MessageType::FsWriteFile.is_available_at(11));
         assert!(MessageType::FsWriteFile.is_available_at(12));
+        // Live exec default updates are generation-13 only.
+        assert!(!MessageType::ExecDefaultsUpdate.is_available_at(12));
+        assert!(MessageType::ExecDefaultsUpdate.is_available_at(13));
+        assert!(!MessageType::ExecDefaultsUpdated.is_available_at(12));
+        assert!(MessageType::ExecDefaultsUpdated.is_available_at(13));
     }
 
     #[test]
@@ -865,10 +881,23 @@ mod tests {
             );
         }
 
+        for mt in [
+            MessageType::ExecDefaultsUpdate,
+            MessageType::ExecDefaultsUpdated,
+        ] {
+            assert_eq!(
+                mt.min_protocol_version(),
+                13,
+                "{mt:?} should require gen 13"
+            );
+        }
+
         // Every current type must be sendable to a current peer.
         assert!(MessageType::FsRequest.min_protocol_version() <= PROTOCOL_VERSION);
         assert!(MessageType::FsReadFile.min_protocol_version() <= PROTOCOL_VERSION);
         assert!(MessageType::FsWriteFile.min_protocol_version() <= PROTOCOL_VERSION);
+        assert!(MessageType::ExecDefaultsUpdate.min_protocol_version() <= PROTOCOL_VERSION);
+        assert!(MessageType::ExecDefaultsUpdated.min_protocol_version() <= PROTOCOL_VERSION);
     }
 
     #[test]

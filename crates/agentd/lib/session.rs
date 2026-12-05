@@ -2583,7 +2583,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
 
         let session = ExecSession::spawn(
@@ -2737,7 +2736,6 @@ mod tests {
                     rows: 24,
                     cols: 80,
                     rlimits: Vec::new(),
-                    replace_default_env: false,
                 };
                 ExecSession::spawn(
                     100 + offset,
@@ -2836,7 +2834,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
         let _session = ExecSession::spawn(
             id,
@@ -3027,7 +3024,6 @@ mod tests {
                             hard: 0,
                         },
                     ],
-                    replace_default_env: false,
                 };
                 let session = ExecSession::spawn(7, &req, &[], tx, None, profile, None, None)
                     .expect("spawn non-root command with raised memlock and nofile=0");
@@ -3080,7 +3076,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: true,
         };
         let session = ExecSession::spawn(
             7,
@@ -3439,7 +3434,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
 
         let session =
@@ -3505,7 +3499,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
 
         let resolved = resolve_requested_user(&req, Some("0:0")).expect("resolve requested user");
@@ -3524,7 +3517,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
 
         let uid = unsafe { libc::getuid() };
@@ -3548,7 +3540,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
 
         let resolved = resolve_requested_user(&req, None).expect("resolve absent user");
@@ -3573,7 +3564,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
         let user = ResolvedUser {
             uid: 1000,
@@ -3603,7 +3593,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
         let root = resolve_user_spec(DEFAULT_USER_SPEC).expect("resolve implicit root");
 
@@ -3628,7 +3617,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
         let user = ResolvedUser {
             uid: 1000,
@@ -3657,7 +3645,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
 
         // Use the process-wide manager because other tests may have already

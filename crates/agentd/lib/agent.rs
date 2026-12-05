@@ -1,6 +1,6 @@
 //! Main agent loop: serial I/O, session management, heartbeat.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -32,9 +32,9 @@ use microsandbox_protocol::core::{
     WorkloadFrozen, WorkloadThawed, WorkloadTransportCredit, WorkloadTransportPosition,
 };
 use microsandbox_protocol::exec::{
-    ExecExited, ExecFailed, ExecFailureKind, ExecOutputAck, ExecRequest, ExecResize, ExecSignal,
-    ExecStarted, ExecStderr, ExecStdin, ExecStdinAck, ExecStdinError, ExecStdout,
-    MAX_EXEC_CONTROL_BYTES,
+    ExecDefaultsUpdateRequest, ExecDefaultsUpdated, ExecExited, ExecFailed, ExecFailureKind,
+    ExecOutputAck, ExecRequest, ExecResize, ExecSignal, ExecStarted, ExecStderr, ExecStdin,
+    ExecStdinAck, ExecStdinError, ExecStdout, MAX_EXEC_CONTROL_BYTES,
 };
 use microsandbox_protocol::fs::{
     FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsReadFileRequest, FsRequest, FsResponse,
@@ -172,6 +172,15 @@ struct AgentState {
     bulk_received_offsets: HashMap<u32, u64>,
     pending_bulk_finishes: HashMap<u32, BulkFinish>,
     fs: FsState,
+    exec_defaults: LiveExecDefaults,
+}
+
+/// Live exec defaults updated via generation-13 `core.exec.defaults.update`.
+#[derive(Default)]
+struct LiveExecDefaults {
+    default_cwd: Option<String>,
+    env_overrides: BTreeMap<String, String>,
+    removed_env: BTreeSet<String>,
 }
 
 /// Bounded command path for one filesystem bulk write, isolated from the control loop.
@@ -306,7 +315,69 @@ impl Default for AgentState {
             bulk_received_offsets: HashMap::new(),
             pending_bulk_finishes: HashMap::new(),
             fs: FsState::default(),
+            exec_defaults: LiveExecDefaults::default(),
         }
+    }
+}
+
+impl LiveExecDefaults {
+    fn apply(&mut self, request: ExecDefaultsUpdateRequest) -> Result<(), String> {
+        let mut parsed_set = Vec::with_capacity(request.env_set.len());
+        for entry in request.env_set {
+            let Some((key, value)) = entry.split_once('=') else {
+                return Err("env_set entries must have KEY=VALUE format".into());
+            };
+            if key.is_empty() || key.contains('\0') || value.contains('\0') {
+                return Err("env_set key must be non-empty and NUL-free".into());
+            }
+            parsed_set.push((key.to_string(), value.to_string()));
+        }
+        for key in &request.env_remove {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err("env_remove keys must be non-empty and contain no '=' or NUL".into());
+            }
+        }
+        if let Some(ref cwd) = request.cwd
+            && (cwd.is_empty() || !cwd.starts_with('/') || cwd.contains('\0'))
+        {
+            return Err("cwd must be an absolute path without NUL bytes".into());
+        }
+
+        let agentd_owned = tls::installed_env_keys();
+        for key in request.env_remove {
+            self.env_overrides.remove(&key);
+            if !agentd_owned.contains(&key.as_str()) {
+                self.removed_env.insert(key);
+            }
+        }
+        for (key, value) in parsed_set {
+            self.removed_env.remove(&key);
+            self.env_overrides.insert(key, value);
+        }
+        if let Some(cwd) = request.cwd {
+            self.default_cwd = Some(cwd);
+        }
+        Ok(())
+    }
+
+    fn prepare_exec(&self, config: &AgentdConfig, req: &mut ExecRequest) -> Vec<String> {
+        if req.cwd.is_none() {
+            req.cwd = self
+                .default_cwd
+                .clone()
+                .or_else(|| config.default_cwd().map(str::to_string));
+        }
+        if !self.env_overrides.is_empty() {
+            let mut merged = Vec::with_capacity(self.env_overrides.len() + req.env.len());
+            for (key, value) in &self.env_overrides {
+                merged.push(format!("{key}={value}"));
+            }
+            merged.append(&mut req.env);
+            req.env = merged;
+        }
+        let path_removed = self.removed_env.contains("PATH");
+        prepend_scripts_to_path(req, path_removed);
+        self.removed_env.iter().cloned().collect()
     }
 }
 
@@ -576,7 +647,6 @@ pub async fn run(
                 // the runtime over the guest consoles, so the runtime injects this capability later.
                 local_transport: None,
                 workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
-                replace_default_env_version: config.replace_default_env_version(),
                 exec_limits: config.exec_limits,
                 fs_inline_max_bytes: Some(FS_INLINE_MAX_BYTES as u32),
             },
@@ -2988,6 +3058,53 @@ async fn handle_message_with_charge(
             }
         }
 
+        MessageType::ExecDefaultsUpdate => {
+            if !MessageType::ExecDefaultsUpdated.is_available_at(msg.v) {
+                return encode_core_error_if_supported(
+                    &msg,
+                    msg.id,
+                    CoreErrorKind::UnsupportedProtocolGeneration,
+                    "exec default updates require protocol generation 13".into(),
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            let Some(request) =
+                decode_payload_or_core_error::<ExecDefaultsUpdateRequest>(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            if workload.is_frozen() {
+                return encode_core_error_if_supported(
+                    &msg,
+                    msg.id,
+                    CoreErrorKind::InvalidSession,
+                    "sandbox workload is frozen for checkpoint activation".into(),
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            if let Err(message) = state.exec_defaults.apply(request) {
+                return encode_core_error_if_supported(
+                    &msg,
+                    msg.id,
+                    CoreErrorKind::InvalidPayload,
+                    message,
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            let reply = Message::with_payload(
+                MessageType::ExecDefaultsUpdated,
+                msg.id,
+                &ExecDefaultsUpdated {},
+            )
+            .map_err(|e| AgentdError::ExecSession(format!("encode exec defaults updated: {e}")))?;
+            codec::encode_to_buf(&reply, out_buf).map_err(|e| {
+                AgentdError::ExecSession(format!("encode exec defaults updated frame: {e}"))
+            })?;
+        }
+
         MessageType::ExecRequest => {
             let Some(mut req) = decode_payload_or_core_error::<ExecRequest>(&msg, out_buf)? else {
                 return Ok(());
@@ -3011,11 +3128,7 @@ async fn handle_message_with_charge(
                 )?;
                 return Ok(());
             }
-            if req.cwd.is_none() {
-                req.cwd = config.default_cwd().map(str::to_string);
-            }
-            let removed_env = take_removed_default_env(config, &mut req);
-            prepend_scripts_to_path(&mut req);
+            let removed_env = state.exec_defaults.prepare_exec(config, &mut req);
             if workload.is_frozen() {
                 encode_exec_failed(
                     msg.id,
@@ -4087,26 +4200,13 @@ fn errno_name(code: i32) -> Option<String> {
     Some(name.to_string())
 }
 
-/// Boot defaults the child of `req` must not inherit. An agentd that does not
-/// advertise the capability clears the flag, since the host sets it unchecked.
-fn take_removed_default_env(config: &AgentdConfig, req: &mut ExecRequest) -> Vec<String> {
-    if config.replace_default_env_version().is_none() {
-        req.replace_default_env = false;
-    }
-    if !req.replace_default_env {
-        return Vec::new();
-    }
-    config.omitted_default_env(&req.env, tls::installed_env_keys(), |key| env::var_os(key))
-}
-
-fn prepend_scripts_to_path(req: &mut microsandbox_protocol::exec::ExecRequest) {
+fn prepend_scripts_to_path(req: &mut microsandbox_protocol::exec::ExecRequest, path_removed: bool) {
     // Entries apply in order, so the child sees the request's last PATH.
     if let Some(entry) = req.env.iter_mut().rfind(|e| e.starts_with("PATH=")) {
         let existing = &entry["PATH=".len()..];
         *entry = format!("PATH={}", scripts_path(Some(existing)));
-    } else if req.replace_default_env {
-        // The request's defaults have no PATH, so the boot one is not inherited
-        // either: start from the default guest PATH, as boot does without one.
+    } else if path_removed {
+        // Boot PATH was removed and not replaced: start from the default guest PATH.
         req.env.push(format!("PATH={}", scripts_path(None)));
     } else {
         let inherited = env::var("PATH").ok();
@@ -4504,7 +4604,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let mut workload = WorkloadLatch::unavailable("test process has no workload cgroup");
             let heartbeat = heartbeat::HeartbeatControl::default();
@@ -4803,7 +4902,6 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
-            secret_env_keys: None,
         };
         let heartbeat = heartbeat::HeartbeatControl::default();
         let mut workload = crate::workload::tests::fake_latch();
@@ -4930,7 +5028,6 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
-            secret_env_keys: None,
         };
         let heartbeat = heartbeat::HeartbeatControl::default();
         let mut workload = crate::workload::tests::fake_latch();
@@ -5170,7 +5267,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let mut workload = crate::workload::tests::fake_latch();
             let heartbeat = heartbeat::HeartbeatControl::default();
@@ -6643,7 +6739,6 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
-            secret_env_keys: None,
         };
         let mut workload = crate::workload::tests::fake_latch();
         let owner = [0x51; CLIENT_INCARNATION_SIZE];
@@ -6796,7 +6891,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let mut workload = crate::workload::tests::fake_latch();
             workload.freeze("stdin-cut").unwrap();
@@ -6818,7 +6912,6 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
-                replace_default_env: false,
             };
             let session = ExecSession::spawn(
                 1,
@@ -7008,7 +7101,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let request = ExecRequest {
                 cmd: "/bin/sh".into(),
@@ -7020,7 +7112,6 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
-                replace_default_env: false,
             };
             let mut encoded = Vec::new();
             handle_message(
@@ -7103,7 +7194,6 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
-                replace_default_env: false,
             };
             let session = ExecSession::spawn(
                 id,
@@ -7422,63 +7512,194 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_secret_placeholders_make_agentd_ignore_default_env_replacement() {
-        let request = || ExecRequest {
-            cmd: "/bin/true".into(),
-            args: vec![],
-            env: vec![],
-            cwd: None,
-            user: None,
-            tty: false,
-            rows: 24,
-            cols: 80,
-            rlimits: vec![],
-            replace_default_env: true,
-        };
-        let config = |secret_env_keys| AgentdConfig {
+    fn live_exec_defaults_applies_env_set_remove_cwd_and_rejects_invalid_atomically() {
+        let config = AgentdConfig {
             exec_limits: None,
             user: None,
             security_profile: Default::default(),
-            default_cwd: None,
-            default_env: vec![microsandbox_protocol::bootstrap::BootstrapEnvVar {
-                key: "API_KEY".into(),
-                value: "$MSB_API_KEY".into(),
-            }],
-            secret_env_keys,
+            default_cwd: Some("/boot".into()),
+            default_env: Vec::new(),
         };
+        let mut defaults = LiveExecDefaults::default();
 
-        // An older runtime appended the placeholder without naming it.
-        let older = config(None);
-        assert_eq!(older.replace_default_env_version(), None);
-        let mut req = request();
-        assert!(take_removed_default_env(&older, &mut req).is_empty());
-        assert!(!req.replace_default_env);
-
-        let current = config(Some(vec!["API_KEY".into()]));
-        assert_eq!(
-            current.replace_default_env_version(),
-            Some(microsandbox_protocol::core::REPLACE_DEFAULT_ENV_VERSION)
+        // Invalid entry must leave state untouched.
+        assert!(
+            defaults
+                .apply(ExecDefaultsUpdateRequest {
+                    env_set: vec!["GOOD=1".into(), "MISSING_EQUALS".into()],
+                    env_remove: vec!["OLD".into()],
+                    cwd: Some("/next".into()),
+                })
+                .is_err()
         );
-        let mut req = request();
-        take_removed_default_env(&current, &mut req);
-        assert!(req.replace_default_env);
+        assert!(defaults.env_overrides.is_empty());
+        assert!(defaults.removed_env.is_empty());
+        assert_eq!(defaults.default_cwd, None);
+
+        // Apply live set, removal, and workdir update.
+        defaults
+            .apply(ExecDefaultsUpdateRequest {
+                env_set: vec!["MODE=prod".into()],
+                env_remove: vec!["LEGACY".into(), "PATH".into()],
+                cwd: Some("/workspace".into()),
+            })
+            .unwrap();
+
+        let mut req = ExecRequest {
+            cmd: "/bin/true".into(),
+            env: vec!["MODE=override".into(), "CALLER=1".into()],
+            ..ExecRequest::default()
+        };
+        let removed = defaults.prepare_exec(&config, &mut req);
+        assert_eq!(req.cwd.as_deref(), Some("/workspace"));
+        assert!(removed.contains(&"LEGACY".to_string()));
+        assert!(removed.contains(&"PATH".to_string()));
+        // Live default precedes per-exec override so per-exec wins, and removed PATH resets to guest default + scripts dir.
+        assert_eq!(
+            req.env,
+            vec![
+                "MODE=prod".to_string(),
+                "MODE=override".to_string(),
+                "CALLER=1".to_string(),
+                format!("PATH={}", scripts_path(None)),
+            ]
+        );
+
+        // Re-setting a previously removed key clears it from removed_env.
+        defaults
+            .apply(ExecDefaultsUpdateRequest {
+                env_set: vec!["LEGACY=restored".into()],
+                env_remove: Vec::new(),
+                cwd: None,
+            })
+            .unwrap();
+        assert!(!defaults.removed_env.contains("LEGACY"));
+        assert_eq!(
+            defaults.env_overrides.get("LEGACY").map(String::as_str),
+            Some("restored")
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_defaults_update_message_validates_generation_and_payload() {
+        use microsandbox_protocol::core::CoreErrorKind;
+
+        let mut state = AgentState::default();
+        let (mut sender, _output) = SessionOutputSender::channel();
+        let mut activity = ActivityTracker::new();
+        let config = AgentdConfig {
+            exec_limits: None,
+            user: None,
+            security_profile: Default::default(),
+            default_cwd: Some("/boot".into()),
+            default_env: Vec::new(),
+        };
+        let heartbeat = heartbeat::HeartbeatControl::default();
+        let mut workload = crate::workload::tests::fake_latch();
+
+        // Generation 12 is rejected before mutating state.
+        let mut old_msg = Message::with_payload(
+            MessageType::ExecDefaultsUpdate,
+            10,
+            &ExecDefaultsUpdateRequest {
+                env_set: vec!["A=1".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        old_msg.v = 12;
+        let mut out = Vec::new();
+        handle_message(
+            old_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let reply = codec::try_decode_from_buf(&mut out).unwrap().unwrap();
+        assert_eq!(reply.t, MessageType::CoreError);
+        assert_eq!(
+            reply.payload::<CoreError>().unwrap().kind,
+            CoreErrorKind::UnsupportedProtocolGeneration
+        );
+        assert!(state.exec_defaults.env_overrides.is_empty());
+
+        // Generation 13 succeeds and updates live defaults.
+        let ok_msg = Message::with_payload(
+            MessageType::ExecDefaultsUpdate,
+            11,
+            &ExecDefaultsUpdateRequest {
+                env_set: vec!["MODE=prod".into()],
+                env_remove: vec!["OLD".into()],
+                cwd: Some("/srv".into()),
+            },
+        )
+        .unwrap();
+        out.clear();
+        handle_message(
+            ok_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let reply = codec::try_decode_from_buf(&mut out).unwrap().unwrap();
+        assert_eq!(reply.t, MessageType::ExecDefaultsUpdated);
+        assert_eq!(reply.id, 11);
+        assert_eq!(reply.v, microsandbox_protocol::message::PROTOCOL_VERSION);
+        assert_eq!(state.exec_defaults.default_cwd.as_deref(), Some("/srv"));
+        assert!(state.exec_defaults.removed_env.contains("OLD"));
+
+        // Invalid payload is rejected without disturbing previous defaults.
+        let bad_msg = Message::with_payload(
+            MessageType::ExecDefaultsUpdate,
+            12,
+            &ExecDefaultsUpdateRequest {
+                cwd: Some("relative/dir".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        out.clear();
+        handle_message(
+            bad_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let reply = codec::try_decode_from_buf(&mut out).unwrap().unwrap();
+        assert_eq!(reply.t, MessageType::CoreError);
+        assert_eq!(
+            reply.payload::<CoreError>().unwrap().kind,
+            CoreErrorKind::InvalidPayload
+        );
+        assert_eq!(state.exec_defaults.default_cwd.as_deref(), Some("/srv"));
     }
 
     #[test]
     fn scripts_dir_goes_on_the_last_path_entry() {
         let mut req = ExecRequest {
             cmd: "/bin/true".into(),
-            args: vec![],
             env: vec!["PATH=/first".into(), "PATH=/last".into()],
-            cwd: None,
-            user: None,
-            tty: false,
-            rows: 24,
-            cols: 80,
-            rlimits: vec![],
-            replace_default_env: false,
+            ..ExecRequest::default()
         };
-        prepend_scripts_to_path(&mut req);
+        prepend_scripts_to_path(&mut req, false);
         assert_eq!(
             req.env,
             vec![
@@ -7506,7 +7727,6 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
-            secret_env_keys: None,
         };
         let heartbeat = heartbeat::HeartbeatControl::default();
         let mut workload = crate::workload::tests::fake_latch();
@@ -7665,7 +7885,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let heartbeat = heartbeat::HeartbeatControl::default();
             let mut workload = crate::workload::tests::fake_latch();

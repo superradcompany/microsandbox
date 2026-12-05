@@ -11,6 +11,42 @@ use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig};
 //--------------------------------------------------------------------------------------------------
 
 impl ControlSession {
+    pub(crate) async fn verify_still_current(
+        &self,
+        db: &impl ConnectionTrait,
+    ) -> MicrosandboxResult<()> {
+        let conflict = || MicrosandboxError::ControlStateChanged;
+        if self.entry.invalidated.is_cancelled() {
+            return Err(conflict());
+        }
+        self.entry
+            .connector
+            .verify_session(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+            .await
+            .map_err(|_| conflict())?;
+        let key = self.entry.key;
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT 1
+                 WHERE ? = (SELECT id FROM run WHERE sandbox_id = ?
+                            AND status = 'Running' ORDER BY id DESC LIMIT 1)
+                   AND EXISTS (SELECT 1 FROM run WHERE id = ? AND pid = ?
+                               AND status = 'Running')",
+                [
+                    key.run_id.into(),
+                    key.sandbox_id.into(),
+                    key.run_id.into(),
+                    key.pid.into(),
+                ],
+            ))
+            .await?;
+        if row.is_none() {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn persist_active_config(
         &self,
         db: &DbWriteConnection,
