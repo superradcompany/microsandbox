@@ -213,12 +213,7 @@ impl LocalContext {
         let mut lock_owned = try_acquire_lifecycle_guard(&run_dir, name)?.is_none();
         #[cfg(windows)]
         let legacy_alive = match &owner {
-            Some(owner) if !owner.lifecycle_lock => owner
-                .process
-                .as_ref()
-                .map(|process| process.alive())
-                .transpose()?
-                .unwrap_or(false),
+            Some(owner) if !owner.lifecycle_lock => owner.alive()?,
             None if !lock_owned
                 && run
                     .as_ref()
@@ -323,8 +318,7 @@ impl LocalContext {
             #[cfg(windows)]
             let legacy_alive = owner
                 .filter(|owner| !owner.lifecycle_lock)
-                .and_then(|owner| owner.process.as_ref())
-                .map(|process| process.alive())
+                .map(|owner| owner.alive())
                 .transpose()?
                 .unwrap_or(false);
             #[cfg(not(windows))]
@@ -406,16 +400,12 @@ impl LocalContext {
             #[cfg(windows)]
             let process_released = !owner
                 .as_ref()
-                .and_then(|owner| {
-                    let process = owner.process.as_ref()?;
-                    // Modern runtimes hold the lifecycle lock, but `_exit()` closes the
-                    // Windows handle table incrementally: the lock handle can close before
-                    // branch RAM or disk handles are released. Still wait for the recorded
-                    // child process object to signal exit (never self in unit-test fixtures).
-                    (!owner.lifecycle_lock || process.pid() != std::process::id() as i32)
-                        .then_some(process)
-                })
-                .map(|process| process.alive())
+                // Modern runtimes hold the lifecycle lock, but `_exit()` closes the
+                // Windows handle table incrementally: the lock handle can close before
+                // branch RAM or disk handles are released. Still wait for the recorded
+                // child process object to signal exit (never self in unit-test fixtures).
+                .filter(|owner| !owner.lifecycle_lock || owner.pid() != std::process::id() as i32)
+                .map(|owner| owner.alive())
                 .transpose()?
                 .unwrap_or(false);
             #[cfg(not(windows))]
