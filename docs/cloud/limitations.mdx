@@ -20,6 +20,6 @@ We’re working toward full compatibility between local execution and our manage
 | SSH | `msb ssh serve` is local-only. Reusable SDK servers require explicit keys. |
 | Image management | Local cache commands, plain-HTTP registries, and custom registry CAs are local-only. |
 | Reconfiguration | Only secrets can be changed. Values, allowed hosts, and removal can apply live; other secret changes need the next-start policy. Recreate the sandbox to change CPU, memory, mounts, or other settings. |
-| Snapshots | Capture requires a stopped persistent sandbox. Live capture, full checkpoints, forking, groups, and client-local archive import/export are local-only. |
+| Snapshots | Full checkpoints (memory and process state), forking, and client-local archive import/export are local-only. Disk snapshot groups and live disk snapshots are supported on persistent cloud sandboxes. |
 | Metrics clients | SDK metrics methods, `msb metrics`, and `msb-metrics` exporters are local-only. Use the [dashboard](https://dashboard.microsandbox.dev) or [REST API](/api-reference/endpoints/sandboxes/get-sandbox-metrics). |
 | Process controls | Pause/resume, force kill, drain, ping, and touch are local-only. |

@@ -199,9 +199,9 @@ export type CloudCreateSandboxRequest = {
    */
   disk_snapshot_ref: CloudSnapshotLocation;
   /**
-   * CPU and memory resources.
+   * CPU, memory, and optional writable disk size resources.
    */
-  resources: CloudSandboxComputeResources;
+  resources: CloudSandboxResources;
   /**
    * Pull policy used if the snapshot's pinned base image must be fetched.
    */
@@ -457,7 +457,7 @@ export type CloudSandboxResources = {
    */
   memory_mib: number;
   /**
-   * Writable disk size in MiB. Applies only to OCI root filesystems.
+   * Writable disk size in MiB. Applies to OCI and disk-snapshot root filesystems.
    */
   disk_size_mib?: number | null;
 };
@@ -957,6 +957,14 @@ export type CloudSnapshot = {
    */
   sandbox_id: string | null;
   /**
+   * Snapshot group name when this checkpoint belongs to a named group.
+   */
+  group?: string | null;
+  /**
+   * Parent checkpoint digest when recorded in a snapshot group.
+   */
+  parent_digest?: string | null;
+  /**
    * Snapshot identity: the `sha256:` digest of the canonical descriptor.
    */
   digest: string;
@@ -991,6 +999,14 @@ export type CloudSnapshotDetails = {
    * Identifier of the sandbox the snapshot was captured from, when known.
    */
   sandbox_id: string | null;
+  /**
+   * Snapshot group name when this checkpoint belongs to a named group.
+   */
+  group?: string | null;
+  /**
+   * Parent checkpoint digest when recorded in a snapshot group.
+   */
+  parent_digest?: string | null;
   /**
    * Snapshot identity: the `sha256:` digest of the canonical descriptor.
    */
@@ -1045,6 +1061,10 @@ export type CloudSnapshotOperation = {
    */
   result: CloudSnapshot | null;
   /**
+   * Group head outcome committed by this operation, when targeting a snapshot group.
+   */
+  head_update?: CloudHeadUpdate | null;
+  /**
    * Error details for a failed operation.
    */
   error: CloudErrorDetails | null;
@@ -1069,6 +1089,220 @@ export type CloudSnapshotOperationStatus =
   | "failed";
 
 export type CloudSnapshotKind = "disk";
+
+export type CloudCreateSnapshotGroupRequest = {
+  /**
+   * Organization-unique name for the new snapshot group.
+   */
+  name: string;
+  /**
+   * Immutable identifier of the sandbox bound to this group.
+   */
+  sandbox_id: string;
+  /**
+   * Optional group-local name for the initial checkpoint.
+   */
+  checkpoint_name?: string | null;
+  /**
+   * User-defined labels stored on the initial checkpoint.
+   */
+  labels?: { [key in string]: string };
+  /**
+   * Record payload integrity metadata during capture.
+   */
+  record_integrity?: boolean;
+};
+
+export type CloudAppendGroupCheckpointRequest = {
+  /**
+   * Optional expected source sandbox identifier; must match the group's binding if provided.
+   */
+  sandbox_id?: string | null;
+  /**
+   * Optional group-local name for the new checkpoint.
+   */
+  checkpoint_name?: string | null;
+  /**
+   * User-defined labels stored on the new checkpoint.
+   */
+  labels?: { [key in string]: string };
+  /**
+   * Record payload integrity metadata during capture.
+   */
+  record_integrity?: boolean;
+};
+
+export type CloudSetGroupHeadRequest = {
+  /**
+   * Group member selector (name, UUID, or `snap_...`), or `None` to clear head selection.
+   */
+  member: string | null;
+};
+
+export type CloudSnapshotGroupSummary = {
+  /**
+   * Server-side snapshot group identifier.
+   */
+  id: string;
+  /**
+   * Organization-unique group name.
+   */
+  name: string;
+  /**
+   * Selected head's stable checkpoint ID (`snap_...`), or `None` when headless.
+   */
+  head: string | null;
+  /**
+   * Selected head's group-local checkpoint name, or `None` when headless.
+   */
+  head_name: string | null;
+  /**
+   * Server-side UUID of the selected head snapshot, or `None` when headless.
+   */
+  head_snapshot_id: string | null;
+  /**
+   * Number of retained checkpoints in this group.
+   */
+  checkpoint_count: number;
+  /**
+   * Bound source sandbox metadata, when recorded.
+   */
+  source: CloudSnapshotSourceBinding | null;
+  /**
+   * Creation timestamp.
+   */
+  created_at: string;
+  /**
+   * Last modification timestamp.
+   */
+  updated_at: string;
+};
+
+export type CloudSnapshotGroupInfo = {
+  /**
+   * Server-side snapshot group identifier.
+   */
+  id: string;
+  /**
+   * Organization-unique group name.
+   */
+  name: string;
+  /**
+   * Selected head's stable checkpoint ID (`snap_...`), or `None` when headless.
+   */
+  head: string | null;
+  /**
+   * Selected head's group-local checkpoint name, or `None` when headless.
+   */
+  head_name: string | null;
+  /**
+   * Server-side UUID of the selected head snapshot, or `None` when headless.
+   */
+  head_snapshot_id: string | null;
+  /**
+   * Number of retained checkpoints in this group.
+   */
+  checkpoint_count: number;
+  /**
+   * Bound source sandbox metadata, when recorded.
+   */
+  source: CloudSnapshotSourceBinding | null;
+  /**
+   * Creation timestamp.
+   */
+  created_at: string;
+  /**
+   * Last modification timestamp.
+   */
+  updated_at: string;
+};
+
+export type CloudSnapshotSourceBinding = {
+  /**
+   * Immutable cloud sandbox identifier bound to this group, or `None` when the sandbox was deleted.
+   */
+  sandbox_id: string | null;
+  /**
+   * Sandbox name recorded when the group was created.
+   */
+  recorded_name: string;
+  /**
+   * Current name of the bound sandbox, when it still exists.
+   */
+  current_name: string | null;
+  /**
+   * Availability of the bound source sandbox at inspection time.
+   */
+  status: CloudSnapshotSourceStatus;
+};
+
+export type CloudSnapshotSourceStatus = "available" | "missing_sandbox";
+
+export type CloudHeadUpdate = {
+  /**
+   * Snapshot group name.
+   */
+  group: string;
+  /**
+   * Previously selected stable checkpoint ID (`snap_...`), if any.
+   */
+  previous: string | null;
+  /**
+   * Selected stable checkpoint ID (`snap_...`) after the operation, if any.
+   */
+  head: string | null;
+  /**
+   * Reason the head changed or stayed unchanged.
+   */
+  reason: CloudHeadUpdateReason;
+  /**
+   * Whether the selected head changed.
+   */
+  changed: boolean;
+};
+
+export type CloudHeadUpdateReason =
+  | "initialized"
+  | "fast_forwarded"
+  | "selected"
+  | "unchanged"
+  | "diverged"
+  | "cleared"
+  | "parent_selected";
+
+export type CloudSnapshotGroupRemoveResult = {
+  /**
+   * Removed group's name.
+   */
+  group: string;
+  /**
+   * Stable checkpoint IDs (`snap_...`) removed with the group.
+   */
+  removed: Array<string>;
+  /**
+   * Head outcome recorded by this removal.
+   */
+  head_update: CloudHeadUpdate;
+  /**
+   * Non-fatal cleanup notes, if any.
+   */
+  warnings?: Array<string>;
+};
+
+export type CloudCheckpointRemoveResult = {
+  /**
+   * Stable checkpoint ID (`snap_...`) removed by this operation.
+   */
+  id: string;
+  /**
+   * Group head decision committed atomically with removal.
+   */
+  head_update: CloudHeadUpdate | null;
+  /**
+   * Non-fatal cleanup notes, if any.
+   */
+  warnings?: Array<string>;
+};
 
 export type CloudSandboxModificationPlanRequest = {
   /**

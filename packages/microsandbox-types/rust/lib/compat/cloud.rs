@@ -215,15 +215,12 @@ impl CreateRequest {
                 disk_snapshot_ref,
                 resources,
                 pull_policy,
-            } => {
-                reject_disk_size(&resources)?;
-                CloudCreateSandboxRequest::DiskSnapshot {
-                    sandbox,
-                    disk_snapshot_ref,
-                    resources: resources.into(),
-                    pull_policy,
-                }
-            }
+            } => CloudCreateSandboxRequest::DiskSnapshot {
+                sandbox,
+                disk_snapshot_ref,
+                resources,
+                pull_policy,
+            },
         })
     }
 }

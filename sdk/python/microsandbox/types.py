@@ -2170,8 +2170,8 @@ SnapshotSourceStatus: TypeAlias = Literal["available", "missing_sandbox", "diffe
 class SnapshotSourceBinding(TypedDict):
     """The recorded sandbox instance and its availability at inspection time."""
 
-    database_uuid: str
-    sandbox_id: int
+    database_uuid: str | None
+    sandbox_id: str | None
     recorded_name: str
     current_name: str | None
     status: SnapshotSourceStatus
@@ -2181,7 +2181,7 @@ class SnapshotGroupInfo(TypedDict):
     """One protected metadata read; source=None identifies an unbound history."""
 
     name: str
-    path: str
+    path: str | None
     head: str | None
     checkpoint_count: int
     source: SnapshotSourceBinding | None
