@@ -846,6 +846,12 @@ jobs:
             legacy_terminal_row_waits_for_exact_process_even_without_its_sidecar `
             modern_lifecycle_lock_release_still_waits_for_recorded_process_exit
 
+      - name: Test vsock named-pipe relay
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo +stable test -p microsandbox-vsock --target ${{ matrix.rust_target }}
+
       - name: Test Windows DNS resolver and strict UDP egress
         shell: pwsh
         run: |
