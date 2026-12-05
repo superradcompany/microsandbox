@@ -773,22 +773,25 @@ pub(super) async fn apply(
         .await?;
     }
     if !plan.changes.is_empty() {
-        // Serialize live spec commits and guest exec-defaults RPCs across
-        // independent handles and processes for the same sandbox, and re-verify
-        // the saved catalog snapshot before mutating the guest so a stale caller
-        // fails closed without leaving unpersisted values live in `agentd`.
-        let _live_modify_lock = match (&live_spec_commit, builder.backend.as_local()) {
-            (LiveSpecCommit::Runtime { .. } | LiveSpecCommit::Catalog, Some(local)) => {
-                Some(acquire_live_modify_lock(local, &builder.name).await?)
-            }
-            _ => None,
+        // Serialize all catalog/runtime spec commits (including DesiredOnly) and
+        // guest exec-defaults RPCs across independent handles and processes for
+        // the same sandbox, and re-verify the saved catalog row and active run
+        // session before mutating the guest so a stale caller fails closed
+        // without leaving unpersisted values live in `agentd`.
+        let _live_modify_lock = match builder.backend.as_local() {
+            Some(local) => Some(acquire_live_modify_lock(local, &builder.name).await?),
+            None => None,
         };
         if running_status(status) && !restart_required && has_live_exec_default_change(&plan) {
             if let (Some(local), Some(stored)) = (builder.backend.as_local(), handle.local_state())
             {
-                let check_desired = matches!(live_spec_commit, LiveSpecCommit::Runtime { .. });
-                verify_live_config_unchanged(local, stored, active_json.as_deref(), check_desired)
-                    .await?;
+                verify_live_config_unchanged(
+                    local,
+                    stored,
+                    active_json.as_deref(),
+                    session.as_ref(),
+                )
+                .await?;
             }
             apply_live_exec_defaults_to_guest(
                 &builder.backend,
@@ -1267,30 +1270,31 @@ async fn acquire_live_modify_lock(
     Ok(LiveModifyLock(file))
 }
 
-/// Confirm the catalog row still matches the snapshot this call planned against
-/// before sending a live mutation to the guest agent.
+/// Confirm the catalog row and active run session still match the snapshot this
+/// call planned against before sending a live mutation to the guest agent.
 async fn verify_live_config_unchanged(
     local: &crate::LocalContext,
     stored: &crate::context::SandboxRecordLocalState,
     expected_active: Option<&str>,
-    check_desired: bool,
+    session: Option<&ControlSession>,
 ) -> MicrosandboxResult<()> {
     let Some(expected_active) = expected_active else {
         return Err(MicrosandboxError::ControlStateChanged);
     };
+    let read_db = local.db().await?.read();
+    if let Some(session) = session {
+        session.verify_still_current(read_db).await?;
+    }
     let row = sandbox_entity::Entity::find_by_id(stored.db_id)
-        .one(local.db().await?.read())
+        .one(read_db)
         .await?
         .ok_or(MicrosandboxError::ControlStateChanged)?;
     if !matches!(row.status, SandboxStatus::Running | SandboxStatus::Draining) {
         return Err(MicrosandboxError::ControlStateChanged);
     }
-    if row.active_config.as_deref() != Some(expected_active) {
-        return Err(MicrosandboxError::ControlStateChanged);
-    }
-    if check_desired
-        && (row.config != stored.config_json
-            || row.caller_config_overrides != stored.caller_config_overrides_json)
+    if row.active_config.as_deref() != Some(expected_active)
+        || row.config != stored.config_json
+        || row.caller_config_overrides != stored.caller_config_overrides_json
     {
         return Err(MicrosandboxError::ControlStateChanged);
     }
@@ -1318,20 +1322,17 @@ async fn apply_live_exec_defaults_to_guest(
         .filter(|var| !patch.env_remove.contains(&var.key))
         .map(|var| format!("{}={}", var.key, var.value))
         .collect();
-    #[cfg(feature = "net")]
     let secret_placeholders: std::collections::HashMap<String, String> = active
-        .and_then(|cfg| cfg.local_network_config().ok())
-        .map(|net| {
-            net.secrets
+        .filter(|cfg| cfg.spec.network.enabled)
+        .and_then(|cfg| cfg.spec.network.secrets.as_ref())
+        .map(|secrets| {
+            secrets
                 .secrets
-                .into_iter()
-                .map(|entry| (entry.env_var, entry.placeholder))
+                .iter()
+                .map(|entry| (entry.env_var.clone(), entry.placeholder.clone()))
                 .collect()
         })
         .unwrap_or_default();
-    #[cfg(not(feature = "net"))]
-    let secret_placeholders: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
     let mut env_remove = Vec::new();
     let mut seen_removed = std::collections::HashSet::new();
     let mut restored_secret_override = false;
@@ -1742,10 +1743,11 @@ fn resolve_secret_source_value(
 
 /// Save the desired config, its caller overrides, and searchable labels in one transaction.
 ///
-/// With `active_update`, also replace `active_config`, but only while the
-/// sandbox is running or draining and `active_config` still equals
-/// `expected_json`; otherwise the transaction rolls back and returns
-/// [`MicrosandboxError::ControlStateChanged`].
+/// The update checks that `config` and `caller_config_overrides` still match the
+/// snapshot observed when `handle` was loaded. With `active_update`, it also
+/// replaces `active_config`, only while the sandbox is running or draining and
+/// `active_config` still equals `expected_json`; otherwise the transaction rolls
+/// back and returns [`MicrosandboxError::ControlStateChanged`].
 async fn persist_config(
     backend: &Arc<dyn Context>,
     handle: &crate::sandbox::SandboxRecord,
@@ -1763,6 +1765,8 @@ async fn persist_config(
     let write_db = local_backend.db().await?.write();
     let config_json = serde_json::to_string(config)?;
     let caller_config_overrides_json = config.caller_config_overrides_json(&config_json)?;
+    let expected_config_json = local.config_json.clone();
+    let expected_caller_overrides_json = local.caller_config_overrides_json.clone();
 
     write_db
         .transaction(|txn| {
@@ -1770,9 +1774,11 @@ async fn persist_config(
             let labels = labels.clone();
             let active_update = active_update.as_ref();
             let caller_config_overrides_json = caller_config_overrides_json.clone();
+            let expected_config_json = expected_config_json.clone();
+            let expected_caller_overrides_json = expected_caller_overrides_json.clone();
 
             async move {
-                sandbox_entity::Entity::update_many()
+                let mut update = sandbox_entity::Entity::update_many()
                     .col_expr(sandbox_entity::Column::Config, Expr::value(config_json))
                     .col_expr(
                         sandbox_entity::Column::CallerConfigOverrides,
@@ -1783,8 +1789,32 @@ async fn persist_config(
                         Expr::value(chrono::Utc::now().naive_utc()),
                     )
                     .filter(sandbox_entity::Column::Id.eq(local.db_id))
-                    .exec(&txn)
-                    .await?;
+                    .filter(sandbox_entity::Column::Config.eq(expected_config_json))
+                    .filter(match expected_caller_overrides_json {
+                        Some(expected) => {
+                            sandbox_entity::Column::CallerConfigOverrides.eq(expected)
+                        }
+                        None => sandbox_entity::Column::CallerConfigOverrides.is_null(),
+                    });
+                if let Some(active_update) = active_update {
+                    update = update
+                        .col_expr(
+                            sandbox_entity::Column::ActiveConfig,
+                            Expr::value(active_update.active_config_json.clone()),
+                        )
+                        .filter(
+                            sandbox_entity::Column::Status
+                                .is_in([SandboxStatus::Running, SandboxStatus::Draining]),
+                        )
+                        .filter(
+                            sandbox_entity::Column::ActiveConfig
+                                .eq(active_update.expected_json.clone()),
+                        );
+                }
+                let result = update.exec(&txn).await?;
+                if result.rows_affected != 1 {
+                    return Err(MicrosandboxError::ControlStateChanged);
+                }
 
                 sandbox_label_entity::Entity::delete_many()
                     .filter(sandbox_label_entity::Column::SandboxId.eq(local.db_id))
@@ -1800,32 +1830,6 @@ async fn persist_config(
                     ))
                     .exec(&txn)
                     .await?;
-                }
-
-                if let Some(active_update) = active_update {
-                    let result = sandbox_entity::Entity::update_many()
-                        .col_expr(
-                            sandbox_entity::Column::ActiveConfig,
-                            Expr::value(active_update.active_config_json.clone()),
-                        )
-                        .col_expr(
-                            sandbox_entity::Column::UpdatedAt,
-                            Expr::value(chrono::Utc::now().naive_utc()),
-                        )
-                        .filter(sandbox_entity::Column::Id.eq(local.db_id))
-                        .filter(
-                            sandbox_entity::Column::Status
-                                .is_in([SandboxStatus::Running, SandboxStatus::Draining]),
-                        )
-                        .filter(
-                            sandbox_entity::Column::ActiveConfig
-                                .eq(active_update.expected_json.clone()),
-                        )
-                        .exec(&txn)
-                        .await?;
-                    if result.rows_affected != 1 {
-                        return Err(MicrosandboxError::ControlStateChanged);
-                    }
                 }
 
                 Ok((txn, ()))
@@ -2324,6 +2328,14 @@ fn push_spec_conflicts(
                     "env {} is both set and removed in the same modification",
                     var.key
                 ),
+            });
+        }
+    }
+    for key in &patch.env_remove {
+        if key.is_empty() {
+            conflicts.push(ModificationConflict {
+                field: ENV_FIELD.to_string(),
+                message: "environment variable key must not be empty".to_string(),
             });
         }
     }
@@ -3783,12 +3795,12 @@ mod tests {
         assert_eq!(stored.spec.labels, updated.spec.labels);
 
         // Reload through the real handle boundary before rebuilding with new defaults.
-        let reloaded = backend
+        let reloaded_handle = backend
             .sandbox_ops()
             .get(backend.clone(), &updated.spec.name)
             .await
             .unwrap();
-        let reloaded = reloaded.config().unwrap();
+        let reloaded = reloaded_handle.config().unwrap();
         let intent = reloaded.caller_config_overrides.as_ref().unwrap();
         assert_eq!(intent.spec.runtime.workdir, Some(None));
         assert_eq!(intent.spec.runtime.cmd, Some(Vec::new()));
@@ -3806,7 +3818,7 @@ mod tests {
 
         let mut without_labels = updated;
         without_labels.spec.labels.clear();
-        persist_config(&backend, &handle, &without_labels, None)
+        persist_config(&backend, &reloaded_handle, &without_labels, None)
             .await
             .unwrap();
 
@@ -5351,12 +5363,13 @@ mod tests {
         assert_eq!(row_configs(&local, sandbox_id).await, before);
     }
 
-    #[cfg(all(unix, feature = "net"))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn removing_plain_env_override_for_secret_key_restores_placeholder_in_guest() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let (local, backend) = label_backend(temp.path()).await;
         let mut current = exec_default_config();
+        current.spec.network.enabled = true;
         current.spec.env.push(EnvVar::new("API_KEY", "temporary"));
         current.spec.network.secrets = Some(microsandbox_types::SecretsConfig {
             secrets: vec![microsandbox_types::SecretEntry {
@@ -5421,8 +5434,65 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn removing_plain_env_for_secret_key_with_network_disabled_removes_var_without_placeholder()
+     {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let mut current = exec_default_config();
+        current.spec.network.enabled = false;
+        current.spec.env.push(EnvVar::new("API_KEY", "temporary"));
+        current.spec.network.secrets = Some(microsandbox_types::SecretsConfig {
+            secrets: vec![microsandbox_types::SecretEntry {
+                env_var: "API_KEY".into(),
+                value: "real-secret-value".to_string().into(),
+                source: None,
+                placeholder: "$MSB_API_KEY".into(),
+                allowed_hosts: vec![microsandbox_types::HostPattern::Exact(
+                    "api.example.com".into(),
+                )],
+                substitution: Default::default(),
+                passthrough_hosts: Vec::new(),
+                violation_action: None,
+                require_tls_identity: false,
+            }],
+            ..Default::default()
+        });
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        seed_running_run(&local, sandbox_id).await;
+        let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = serve_fake_agent_with_version(
+            &local,
+            &current.spec.name,
+            microsandbox_protocol::message::PROTOCOL_VERSION,
+            Default::default(),
+            FakeStat::Directory,
+            Some(updates.clone()),
+            None,
+        );
+
+        SandboxModificationBuilder::new(backend, &current.spec.name)
+            .remove_env("API_KEY")
+            .apply()
+            .await
+            .unwrap();
+        agent.abort();
+
+        assert_eq!(
+            updates.lock().unwrap().as_slice(),
+            &[ExecDefaultsUpdateRequest {
+                env_set: vec![],
+                env_remove: vec!["API_KEY".into()],
+                cwd: None,
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn concurrent_independent_live_exec_defaults_modify_does_not_leave_failed_change_live_in_guest()
      {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         use microsandbox_protocol::{
             codec,
             exec::ExecDefaultsUpdated,
@@ -5437,19 +5507,25 @@ mod tests {
 
         let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
         let first_arrived = Arc::new(tokio::sync::Notify::new());
+        let second_checked_in = Arc::new(tokio::sync::Notify::new());
         let release_first = Arc::new(tokio::sync::Notify::new());
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
 
         let path = local.agent_socket_paths(&current.spec.name).remove(0);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let listener = tokio::net::UnixListener::bind(path).unwrap();
         let updates_srv = updates.clone();
         let arrived_srv = first_arrived.clone();
+        let second_srv = second_checked_in.clone();
         let release_srv = release_first.clone();
+        let conns_srv = accepted_connections.clone();
         let agent = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
+                let conn_index = conns_srv.fetch_add(1, Ordering::SeqCst);
                 let updates = updates_srv.clone();
                 let arrived = arrived_srv.clone();
+                let second = second_srv.clone();
                 let release = release_srv.clone();
                 tokio::spawn(async move {
                     stream.write_all(&1u32.to_be_bytes()).await.unwrap();
@@ -5458,6 +5534,12 @@ mod tests {
                     let mut frame = Message::with_payload(MessageType::Ready, 0, &ready).unwrap();
                     frame.v = microsandbox_protocol::message::PROTOCOL_VERSION;
                     codec::write_message(&mut stream, &frame).await.unwrap();
+                    if conn_index == 1 {
+                        // Connection #2 comes from Caller B's `live_env_removal` probe,
+                        // which runs strictly after Caller B reads the pre-commit DB row
+                        // and before Caller B acquires `LiveModifyLock`.
+                        second.notify_one();
+                    }
                     while let Ok(request) = codec::read_message(&mut stream).await {
                         if request.t != MessageType::ExecDefaultsUpdate {
                             continue;
@@ -5497,19 +5579,19 @@ mod tests {
         // Wait until Caller A holds the live modify lock and is in flight to `agentd`.
         first_arrived.notified().await;
 
-        // Caller B independently reads the same pre-commit `active_config` and
-        // contends for the same sandbox's live modify lock.
+        // Caller B independently reads the same pre-commit `active_config`, probes the
+        // fake agent for `remove_env("KEEP")`, and then contends for `LiveModifyLock`.
         let name_b = current.spec.name.clone();
         let backend_b = backend.clone();
         let caller_b = tokio::spawn(async move {
             SandboxModificationBuilder::new(backend_b, &name_b)
                 .env("MODE", "caller-b")
+                .remove_env("KEEP")
                 .apply()
                 .await
         });
 
-        // Give Caller B time to read the stale DB row and block on the modify lock.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        second_checked_in.notified().await;
         release_first.notify_one();
 
         let result_a = caller_a.await.unwrap();
@@ -5536,6 +5618,76 @@ mod tests {
             env_entry(active.as_ref().unwrap(), "MODE").unwrap().value,
             "caller-a"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_env_remove_key_is_rejected_before_mutating_guest() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let current = exec_default_config();
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        seed_running_run(&local, sandbox_id).await;
+        let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = serve_fake_agent_with_version(
+            &local,
+            &current.spec.name,
+            microsandbox_protocol::message::PROTOCOL_VERSION,
+            Default::default(),
+            FakeStat::Directory,
+            Some(updates.clone()),
+            None,
+        );
+
+        let err = SandboxModificationBuilder::new(backend, &current.spec.name)
+            .env("MODE", "prod")
+            .remove_env("")
+            .apply()
+            .await
+            .expect_err("empty remove_env key must be rejected");
+        agent.abort();
+
+        assert!(
+            err.to_string()
+                .contains("environment variable key must not be empty"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            updates.lock().unwrap().is_empty(),
+            "rejected empty remove_env must not mutate guest"
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_config_rejects_stale_desired_config_when_desired_only() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let current = exec_default_config();
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let stale_handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), &current.spec.name)
+            .await
+            .unwrap();
+
+        // Advance desired config independently via NextStart (DesiredOnly path).
+        SandboxModificationBuilder::new(backend.clone(), &current.spec.name)
+            .next_start()
+            .env("MODE", "next-a")
+            .apply()
+            .await
+            .unwrap();
+
+        let mut competing = current.clone();
+        competing.spec.env.push(EnvVar::new("OTHER", "stale"));
+        let err = persist_config(&backend, &stale_handle, &competing, None)
+            .await
+            .expect_err("stale DesiredOnly write must fail closed");
+        assert!(matches!(err, MicrosandboxError::ControlStateChanged));
+
+        let (saved, _) = saved_and_active(&local, sandbox_id).await;
+        assert_eq!(env_entry(&saved, "MODE").unwrap().value, "next-a");
+        assert!(env_entry(&saved, "OTHER").is_none());
     }
 
     /// Insert a running sandbox row and return a live `Sandbox` object bound to it.
