@@ -1316,7 +1316,7 @@ Control retrieval of the snapshot's recorded image digest. The default `if-missi
 func WithRestoreProxy(proxy *OutboundProxy) RestoreOption
 ```
 
-Select the destination host proxy before disk boot or full-memory resume. This preserves the captured guest interface and does not inject guest trust material. SOCKS5 passwords use destination environment references; resolved passwords are not saved in snapshot configuration. Older native bindings missing this capability reject explicit use before dispatch.
+Select the destination host proxy before disk boot or full-memory resume. This preserves the captured guest interface and does not inject guest trust material. HTTP CONNECT and SOCKS5 passwords use destination host environment or host secret-store references; resolved passwords are not saved in snapshot configuration. Older native bindings missing this capability reject explicit use before dispatch.
 
 #### WithRestoreHostname
 

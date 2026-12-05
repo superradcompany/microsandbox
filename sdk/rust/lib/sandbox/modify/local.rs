@@ -914,7 +914,7 @@ pub(super) async fn apply(
         }
     }
     if !restart_required {
-        let updates = live_secret_updates(&plan, &builder.patch)?;
+        let updates = live_secret_updates(&plan, &builder.patch).await?;
         if !updates.is_empty() {
             control_secrets_update(control_session(&session)?, updates).await?;
             // The running network layer changed: mirror the secret patch
@@ -1664,8 +1664,7 @@ enum SecretMaterial {
     Source(SecretSource),
 }
 
-/// Extract the material from a spec, enforcing the value/source exclusivity
-/// and the store-source gap. Errors carry the secret name only.
+/// Extract the material from a spec, enforcing value/source exclusivity.
 #[cfg(feature = "net")]
 fn secret_material(spec: &SecretModificationPatch) -> MicrosandboxResult<Option<SecretMaterial>> {
     if !spec.value.is_empty() {
@@ -1677,14 +1676,7 @@ fn secret_material(spec: &SecretModificationPatch) -> MicrosandboxResult<Option<
         }
         return Ok(Some(SecretMaterial::Value(spec.value.clone())));
     }
-    match &spec.source {
-        Some(source @ SecretSource::Env { .. }) => Ok(Some(SecretMaterial::Source(source.clone()))),
-        Some(SecretSource::Store { .. }) => Err(crate::MicrosandboxError::Custom(format!(
-            "secret {}: store-backed secret sources are not supported yet",
-            spec.name
-        ))),
-        None => Ok(None),
-    }
+    Ok(spec.source.clone().map(SecretMaterial::Source))
 }
 
 #[cfg(feature = "net")]
@@ -1775,7 +1767,7 @@ fn parse_host_patterns(
 /// caller-supplied value is passed through as-is, a source reference is
 /// resolved host-side. Either way the value goes straight to the control
 /// socket and never into the plan or logs.
-fn live_secret_updates(
+async fn live_secret_updates(
     plan: &SandboxModificationPlan,
     patch: &SandboxModificationPatch,
 ) -> MicrosandboxResult<Vec<microsandbox_runtime::control::SecretLiveChange>> {
@@ -1804,7 +1796,7 @@ fn live_secret_updates(
         match planned.change {
             SecretChangeKind::Rotated => {
                 let spec = spec_for(&planned.name)?;
-                let value = resolve_secret_value(spec)?;
+                let value = resolve_secret_value(spec).await?;
                 updates.push(SecretLiveChange::Rotate {
                     name: spec.name.clone(),
                     value: SecretValue(value),
@@ -1843,36 +1835,31 @@ fn live_secret_updates(
 /// Resolve a spec's material into the value sent over the control socket.
 /// A caller-supplied value wins; otherwise the source reference resolves
 /// host-side. Errors name the secret and the source reference only.
-fn resolve_secret_value(spec: &SecretModificationPatch) -> MicrosandboxResult<String> {
+async fn resolve_secret_value(spec: &SecretModificationPatch) -> MicrosandboxResult<String> {
     if !spec.value.is_empty() {
         return Ok(spec.value.as_str().to_owned());
     }
-    resolve_secret_source_value(&spec.name, spec.source.as_ref())
+    resolve_secret_source_value(&spec.name, spec.source.as_ref()).await
 }
 
 /// Resolve a secret source into its value at apply time. Errors name the
 /// secret and the source reference; they never carry values.
-fn resolve_secret_source_value(
+async fn resolve_secret_source_value(
     name: &str,
     source: Option<&SecretSource>,
 ) -> MicrosandboxResult<String> {
     match source {
-        Some(SecretSource::Env { var }) => {
-            let value = std::env::var(var).map_err(|_| {
-                crate::MicrosandboxError::InvalidConfig(format!(
-                    "secret {name}: host environment variable {var} is not set"
-                ))
-            })?;
-            if value.is_empty() {
-                return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                    "secret {name}: host environment variable {var} is empty"
-                )));
-            }
-            Ok(value)
-        }
-        Some(SecretSource::Store { .. }) => Err(crate::MicrosandboxError::Custom(format!(
-            "secret {name}: store-backed secret sources are not supported yet"
-        ))),
+        #[cfg(feature = "net")]
+        Some(source) => crate::secret_store::resolve_secret_source(source)
+            .await
+            .map(|value| value.as_str().to_owned())
+            .map_err(|error| {
+                crate::MicrosandboxError::InvalidConfig(format!("secret {name}: {error}"))
+            }),
+        #[cfg(not(feature = "net"))]
+        Some(_) => Err(MicrosandboxError::Custom(
+            SECRETS_UNAVAILABLE_WITHOUT_NET.into(),
+        )),
         None => Err(crate::MicrosandboxError::Custom(format!(
             "secret {name} needs a host-side source or value to rotate"
         ))),
@@ -11366,8 +11353,8 @@ mod tests {
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn secret_policy_edits_are_planned_and_never_sent_live() {
+    #[tokio::test]
+    async fn secret_policy_edits_are_planned_and_never_sent_live() {
         let config = config_with_secret("API_KEY", SECRET_SENTINEL);
         for spec in secret_policy_specs() {
             for (status, policy, expected, apply_allowed) in [
@@ -11460,7 +11447,7 @@ mod tests {
                                 assert_eq!(change.disposition, expected);
                             }
                         }
-                        assert!(live_secret_updates(&plan, &patch).unwrap().is_empty());
+                        assert!(live_secret_updates(&plan, &patch).await.unwrap().is_empty());
                         assert_eq!(validate_apply_supported(&plan).is_ok(), apply_allowed,);
                         assert_eq!(
                             plan_requires_restart(&plan),
@@ -11479,8 +11466,8 @@ mod tests {
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn secret_policy_comparison_preserves_noops_and_checks_active_rules() {
+    #[tokio::test]
+    async fn secret_policy_comparison_preserves_noops_and_checks_active_rules() {
         let original = config_with_secret("API_KEY", SECRET_SENTINEL);
         for spec in secret_policy_specs() {
             let patch = patch_with_specs(vec![spec]);
@@ -11519,7 +11506,12 @@ mod tests {
             );
             assert!(plan_requires_restart(&pending));
             assert!(validate_apply_supported(&pending).is_err());
-            assert!(live_secret_updates(&pending, &patch).unwrap().is_empty());
+            assert!(
+                live_secret_updates(&pending, &patch)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
 
             let omitted = patch_with_specs(vec![bare_spec("API_KEY", &[])]);
             let unchanged = build_plan(
@@ -12132,14 +12124,12 @@ mod tests {
         let conflicts = planned_conflicts(&config, &patch);
         assert!(conflicts[0].message.contains("mutually exclusive"));
 
-        // Store-backed sources are not implemented yet.
+        // Store-backed sources are valid durable references.
         let mut spec = source_spec("API_KEY", &[]);
-        spec.source = Some(SecretSource::Store {
-            reference: "vault://team/api-key".to_string(),
-        });
+        spec.source = Some(SecretSource::store("team/api-key"));
         let patch = patch_with_specs(vec![spec]);
         let conflicts = planned_conflicts(&config, &patch);
-        assert!(conflicts[0].message.contains("store-backed"));
+        assert!(conflicts.is_empty());
 
         // Configuring and removing the same secret in one patch.
         let mut patch = patch_with_specs(vec![source_spec("API_KEY", &[])]);
@@ -12676,7 +12666,12 @@ mod tests {
         live_patch.secrets[0].source = Some(SecretSource::Env {
             var: "API_KEY_MODIFY_LEAK_TEST".to_string(),
         });
-        let updates = live_secret_updates(&plan, &live_patch).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let updates = runtime
+            .block_on(live_secret_updates(&plan, &live_patch))
+            .unwrap();
         assert!(!updates.is_empty());
         let request =
             microsandbox_runtime::control::ControlRequest::SecretsUpdate { changes: updates };
@@ -12684,21 +12679,22 @@ mod tests {
         unsafe { std::env::remove_var("API_KEY_MODIFY_LEAK_TEST") };
 
         // Resolution failures name the variable, never a value.
-        let error = resolve_secret_source_value(
-            "API_KEY",
-            Some(&SecretSource::Env {
-                var: "API_KEY_MODIFY_LEAK_TEST_MISSING".to_string(),
-            }),
-        )
-        .unwrap_err();
+        let error = runtime
+            .block_on(resolve_secret_source_value(
+                "API_KEY",
+                Some(&SecretSource::Env {
+                    var: "API_KEY_MODIFY_LEAK_TEST_MISSING".to_string(),
+                }),
+            ))
+            .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("API_KEY_MODIFY_LEAK_TEST_MISSING"));
         assert!(!message.contains(SECRET_SENTINEL));
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn value_bearing_patch_never_leaks_into_plans_debug_or_live_request_debug() {
+    #[tokio::test]
+    async fn value_bearing_patch_never_leaks_into_plans_debug_or_live_request_debug() {
         const VALUE_SENTINEL: &str = "value-sentinel-material";
 
         let config = config_with_secret("API_KEY", SECRET_SENTINEL);
@@ -12737,22 +12733,24 @@ mod tests {
 
         // The live rotate uses the caller value without touching the host
         // environment, and the request's Debug form stays redacted.
-        let updates = live_secret_updates(&plan, &patch).unwrap();
+        let updates = live_secret_updates(&plan, &patch).await.unwrap();
         assert_eq!(updates.len(), 1);
         let request =
             microsandbox_runtime::control::ControlRequest::SecretsUpdate { changes: updates };
         assert!(!format!("{request:?}").contains(VALUE_SENTINEL));
 
         // Material-free rotate errors name the secret only.
-        let error = resolve_secret_value(&bare_spec("API_KEY", &[])).unwrap_err();
+        let error = resolve_secret_value(&bare_spec("API_KEY", &[]))
+            .await
+            .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("API_KEY"));
         assert!(!message.contains(VALUE_SENTINEL));
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn live_secret_updates_cover_only_live_dispositions() {
+    #[tokio::test]
+    async fn live_secret_updates_cover_only_live_dispositions() {
         use microsandbox_runtime::control::SecretLiveChange;
 
         let config = config_with_secret("API_KEY", SECRET_SENTINEL);
@@ -12780,7 +12778,7 @@ mod tests {
             patch.clone(),
             ModificationPolicy::NoRestart,
         );
-        let updates = live_secret_updates(&live_plan, &patch).unwrap();
+        let updates = live_secret_updates(&live_plan, &patch).await.unwrap();
         assert_eq!(updates.len(), 1);
         assert!(matches!(
             &updates[0],
@@ -12803,7 +12801,9 @@ mod tests {
             removal_patch.clone(),
             ModificationPolicy::NoRestart,
         );
-        let updates = live_secret_updates(&removal_plan, &removal_patch).unwrap();
+        let updates = live_secret_updates(&removal_plan, &removal_patch)
+            .await
+            .unwrap();
         assert_eq!(updates.len(), 1);
         assert!(matches!(&updates[0], SecretLiveChange::Remove { name } if name == "API_KEY"));
 
@@ -12820,6 +12820,7 @@ mod tests {
         );
         assert!(
             live_secret_updates(&stopped_plan, &patch)
+                .await
                 .unwrap()
                 .is_empty()
         );
@@ -12954,8 +12955,8 @@ mod tests {
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn next_start_hosts_then_same_change_no_restart_is_live() {
+    #[tokio::test]
+    async fn next_start_hosts_then_same_change_no_restart_is_live() {
         use microsandbox_runtime::control::SecretLiveChange;
 
         let patch = patch_with_specs(vec![bare_spec("API_KEY", &["*.example.org"])]);
@@ -12978,7 +12979,7 @@ mod tests {
             vec![ModificationDisposition::Live]
         );
         assert!(validate_apply_supported(&plan).is_ok());
-        let updates = live_secret_updates(&plan, &patch).unwrap();
+        let updates = live_secret_updates(&plan, &patch).await.unwrap();
         assert!(matches!(
             updates.as_slice(),
             [SecretLiveChange::SetAllowedHosts { name, hosts }]
@@ -12987,8 +12988,8 @@ mod tests {
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn next_start_placeholder_then_same_change_no_restart_requires_restart() {
+    #[tokio::test]
+    async fn next_start_placeholder_then_same_change_no_restart_requires_restart() {
         let patch = patch_with_specs(vec![SecretModificationPatch {
             placeholder: Some("$NEW".into()),
             ..bare_spec("API_KEY", &["*.example.org"])
@@ -13015,7 +13016,7 @@ mod tests {
 
         // Apply mirrors the patch into the active snapshot only after a live
         // update. None is sent, so the snapshot keeps the running placeholder.
-        let updates = live_secret_updates(&plan, &patch).unwrap();
+        let updates = live_secret_updates(&plan, &patch).await.unwrap();
         assert!(updates.is_empty());
         let mut active = config_with_secret("API_KEY", SECRET_SENTINEL);
         if !updates.is_empty() {
@@ -13026,8 +13027,8 @@ mod tests {
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn next_start_removal_then_same_change_no_restart_is_live() {
+    #[tokio::test]
+    async fn next_start_removal_then_same_change_no_restart_is_live() {
         use microsandbox_runtime::control::SecretLiveChange;
 
         let patch = SandboxModificationPatch {
@@ -13055,7 +13056,7 @@ mod tests {
         assert_eq!(change.before_ref.as_deref(), Some("$MSB_API_KEY"));
         assert_eq!(change.allow_hosts, vec!["api.example.com"]);
         assert!(validate_apply_supported(&plan).is_ok());
-        let updates = live_secret_updates(&plan, &patch).unwrap();
+        let updates = live_secret_updates(&plan, &patch).await.unwrap();
         assert!(matches!(
             updates.as_slice(),
             [SecretLiveChange::Remove { name }] if name == "API_KEY"

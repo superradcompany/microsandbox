@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 use super::layers::BackendConfig;
-use super::{GlobalConfig, GlobalConfigPatch, layers::Overlay};
+use super::{GlobalConfig, GlobalConfigPatch, keyring::KeyringStore, layers::Overlay};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -21,10 +21,6 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 //--------------------------------------------------------------------------------------------------
 
 /// Service name for microsandbox-managed registry credentials in the OS keyring.
-#[cfg(all(
-    feature = "keyring",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
 const REGISTRY_KEYRING_SERVICE: &str = "dev.microsandbox.registry";
 
 //--------------------------------------------------------------------------------------------------
@@ -285,24 +281,10 @@ impl RegistryAuthEntry {
     }
 }
 
-#[cfg(all(
-    feature = "keyring",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
 impl KeyringRegistryCredential {
     fn load(hostname: &str) -> Result<Option<Self>, String> {
-        let entry = keyring::Entry::new(REGISTRY_KEYRING_SERVICE, hostname).map_err(|e| {
-            format!("failed to open OS credential store entry for `{hostname}`: {e}")
-        })?;
-
-        let payload = match entry.get_secret() {
-            Ok(payload) => payload,
-            Err(keyring::Error::NoEntry) => return Ok(None),
-            Err(error) => {
-                return Err(format!(
-                    "failed to read OS credential for `{hostname}`: {error}"
-                ));
-            }
+        let Some(payload) = KeyringStore::new(REGISTRY_KEYRING_SERVICE).get(hostname)? else {
+            return Ok(None);
         };
 
         serde_json::from_slice::<Self>(&payload)
@@ -311,62 +293,14 @@ impl KeyringRegistryCredential {
     }
 
     fn save(&self, hostname: &str) -> Result<(), String> {
-        let entry = keyring::Entry::new(REGISTRY_KEYRING_SERVICE, hostname).map_err(|e| {
-            format!("failed to open OS credential store entry for `{hostname}`: {e}")
-        })?;
-
-        let payload = serde_json::to_vec(self)
-            .map_err(|e| format!("failed to serialize keyring credential for `{hostname}`: {e}"))?;
-
-        entry
-            .set_secret(&payload)
-            .map_err(|e| format!("failed to store OS credential for `{hostname}`: {e}"))
+        let payload = zeroize::Zeroizing::new(serde_json::to_vec(self).map_err(|e| {
+            format!("failed to serialize keyring credential for `{hostname}`: {e}")
+        })?);
+        KeyringStore::new(REGISTRY_KEYRING_SERVICE).set(hostname, &payload)
     }
 
     fn delete(hostname: &str) -> Result<(), String> {
-        let entry = keyring::Entry::new(REGISTRY_KEYRING_SERVICE, hostname).map_err(|e| {
-            format!("failed to open OS credential store entry for `{hostname}`: {e}")
-        })?;
-
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(format!(
-                "failed to delete OS credential for `{hostname}`: {error}"
-            )),
-        }
-    }
-}
-
-#[cfg(not(all(
-    feature = "keyring",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-)))]
-impl KeyringRegistryCredential {
-    fn load(hostname: &str) -> Result<Option<Self>, String> {
-        Err(Self::unavailable_message(hostname))
-    }
-
-    fn save(&self, hostname: &str) -> Result<(), String> {
-        Err(Self::unavailable_message(hostname))
-    }
-
-    fn delete(hostname: &str) -> Result<(), String> {
-        Err(Self::unavailable_message(hostname))
-    }
-
-    fn unavailable_message(hostname: &str) -> String {
-        #[cfg(not(feature = "keyring"))]
-        {
-            format!(
-                "secure OS credential storage is disabled; enable the `keyring` feature to use it for `{hostname}`"
-            )
-        }
-
-        #[cfg(all(
-            feature = "keyring",
-            not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
-        ))]
-        format!("secure OS credential storage is not supported on this platform for `{hostname}`")
+        KeyringStore::new(REGISTRY_KEYRING_SERVICE).remove(hostname)
     }
 }
 

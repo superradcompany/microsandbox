@@ -79,6 +79,8 @@ An enforced `multi-tenant` [deployment profile](/networking/overview#deployment-
 
 Employees can read `managed.json`. Distribute credential references rather than passwords or tokens, and provision the credentials separately. For registries, omit `auth` to preserve employee credentials, supply it to enforce an authentication configuration, or set it to `null` to require anonymous access. See the [registry example](/enterprise/corporate-networking#connect-to-private-registries).
 
+Use [`msb secret set`](/cli/secret-commands) to provision credentials in each employee's OS credential store. Remote profiles can refer to them with `keyring:dev.microsandbox.secret:<name>`; local sandbox secrets and proxy passwords use store references. Provision entries for the employee account that runs microsandbox, not the device manager's administrator account.
+
 ## Protect the policy file
 
 Your deployment tool must install the policy at the system location below and prevent employees from modifying or replacing it.

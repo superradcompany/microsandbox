@@ -531,4 +531,7 @@ Supported credential references for `api_key_ref`:
 | Prefix | Description |
 |--------|-------------|
 | `env:<VAR_NAME>` | Read the API key from an environment variable |
+| `keyring:<service>:<name>` | Read the API key from the OS credential store. `msb secret set <name>` uses service `dev.microsandbox.secret` |
 | `inline:<API_KEY>` | Store the API key directly in `config.json`; use only for development or CI |
+
+Credential references are resolved when a context is constructed. After rotating a stored key, construct a new SDK context; each CLI invocation resolves the current value. See [secret commands](/cli/secret-commands) for setup.
