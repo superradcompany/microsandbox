@@ -129,7 +129,7 @@ Capture a local destination. Construction does not start a VM. Collections and r
 Microsandbox::RemoteContext.new(url: nil, api_key: nil, profile: nil, request_timeout_ms: nil, user_agent: nil, compute_type: nil) # => RemoteContext
 ```
 
-Capture a remote API destination using explicit credentials or a named profile. `request_timeout_ms` must be a nonnegative integer. `compute_type` accepts `"standard"` or `"shared"` for new sandboxes; omission uses the server default. See [compute types](/cloud/pricing#choose-a-compute-type).
+Capture a remote API destination using explicit credentials or a named profile. `request_timeout_ms` must be a nonnegative integer. `compute_type` accepts `"shared"` or `"performance"` for new sandboxes; omission uses the server default. See [compute types](/cloud/pricing#choose-a-compute-type).
 
 #### with_url
 

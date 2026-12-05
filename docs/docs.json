@@ -542,7 +542,7 @@
     },
     {
       "source": "/cloud/compute-types",
-      "destination": "/cloud/pricing#standard-or-shared"
+      "destination": "/cloud/pricing#shared-or-performance"
     },
     {
       "source": "/cloud/supported-features",
