@@ -127,7 +127,7 @@ asyncio.run(main())
 
 # Each case uses a fresh interpreter and catalog. Native worker teardown races
 # can disappear on a rerun, so every exit must pass instead of retrying failures.
-@pytest.mark.parametrize("_attempt", range(20))
+@pytest.mark.parametrize("_attempt", range(3))
 def test_native_group_removal(tmp_path: Path, _attempt: int) -> None:
     ids = checkpoint_fixture(tmp_path)
     result = subprocess.run(

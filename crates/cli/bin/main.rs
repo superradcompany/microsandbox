@@ -9,7 +9,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use console::style;
 use microsandbox_cli::{
     commands::{
-        completion, context, image, install, pull, registry,
+        check, completion, context, image, install, pull, registry,
         sandbox::{self, SandboxCommands},
         self_cmd, service,
         snapshot::{self, SnapshotCommands},
@@ -27,9 +27,9 @@ const TOP_LEVEL_COMMAND_GROUPS: &[CommandGroup] = &[
     CommandGroup {
         heading: "Sandboxes",
         commands: &[
-            "run", "create", "restore", "modify", "start", "stop", "pause", "resume", "fork",
-            "restart", "wait", "ping", "touch", "list", "status", "metrics", "remove", "exec",
-            "copy", "logs", "ssh", "inspect", "sandbox",
+            "run", "create", "check", "restore", "modify", "start", "stop", "pause", "resume",
+            "fork", "restart", "wait", "ping", "touch", "list", "status", "metrics", "remove",
+            "exec", "copy", "logs", "ssh", "inspect", "sandbox",
         ],
     },
     CommandGroup {
@@ -108,6 +108,12 @@ enum Commands {
     /// Report launch wire capabilities without initializing a backend.
     #[command(name = "__launch-protocol", hide = true)]
     LaunchProtocol,
+
+    /// Validate inputs without starting a sandbox.
+    Check {
+        #[command(subcommand)]
+        command: check::CheckCommands,
+    },
 
     /// Manage sandboxes (also available as top-level commands).
     #[command(visible_alias = "sbx")]
@@ -814,10 +820,10 @@ fn run_async_command_anyhow(
     log_level: Option<microsandbox::LogLevel>,
     selected: Option<microsandbox::ContextKind>,
 ) -> anyhow::Result<()> {
-    // Internal maintenance commands do not execute sandbox operations and
-    // must remain usable while diagnosing an invalid backend configuration.
+    // Checks and maintenance commands that do not need an async runtime.
     let command = match command {
         Commands::SchemaBaseline(args) => return self_cmd::run_schema_baseline(args),
+        Commands::Check { command } => return check::run(command),
         command => command,
     };
 
@@ -862,7 +868,9 @@ fn run_async_command_anyhow(
                 unreachable!("handled before Tokio starts")
             }
             Commands::SandboxShortcut(_) => unreachable!("normalized before dispatch"),
-            Commands::SchemaBaseline(_) => unreachable!("handled before backend resolution"),
+            Commands::SchemaBaseline(_) | Commands::Check { .. } => {
+                unreachable!("handled before Tokio starts")
+            }
             Commands::Context(args) => context::run(args),
             #[cfg(windows)]
             Commands::WindowsSelfSwap(args) => self_cmd::run_windows_self_swap(args).await,
@@ -960,6 +968,7 @@ fn is_backend_independent_command(command: &Commands) -> bool {
     match command {
         Commands::Context(args) => args.command.is_some(),
         Commands::SchemaBaseline(_)
+        | Commands::Check { .. }
         | Commands::Doctor(_)
         | Commands::Update(_)
         | Commands::Downgrade(_)

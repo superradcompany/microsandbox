@@ -85,6 +85,16 @@ pub(super) async fn add(group: &Path, value: u128, parent: Option<u128>) -> Head
         .unwrap()
 }
 
+pub(super) async fn add_many(group: &Path, count: u128) -> HeadUpdate {
+    let manifests: Vec<_> = (1..=count)
+        .map(|ordinal| descriptor(ordinal, None))
+        .collect();
+    let staging = stage(group.parent().unwrap(), &manifests);
+    publish(group, staging.path(), &BTreeMap::new(), &id(count), false)
+        .await
+        .unwrap()
+}
+
 #[test]
 fn cancelled_head_selection_retains_writer_until_blocking_mutation_finishes() {
     // A single poll below must reach the blocked worker queue. In the parallel

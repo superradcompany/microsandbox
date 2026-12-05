@@ -206,7 +206,9 @@ impl Image {
             return Ok(image_ref_id);
         }
 
-        db.transaction(|txn| {
+        // Wait for the writer before entering the upsert, where an existing
+        // manifest can make the initial insert a no-op.
+        db.transaction_immediate(|txn| {
             let reference = reference.clone();
             let metadata = metadata.clone();
             async move {
@@ -825,8 +827,12 @@ async fn try_persist_fast_path(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::time::Duration;
 
+    use microsandbox_db::{DbWriteConnection, retry::IsSqliteBusy};
     use microsandbox_image::{CachedImageMetadata, ImageConfig};
+    use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
+    use sea_orm::{SqliteTransactionMode, TransactionOptions, TransactionTrait};
 
     use super::*;
 
@@ -877,5 +883,54 @@ mod tests {
                 "org.example.feature": "enabled"
             }))
         );
+    }
+
+    #[tokio::test]
+    async fn persist_reports_busy_when_another_writer_outlasts_retries() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = LocalContext::builder()
+            .config_path(temp.path().join("config.json"))
+            .managed_config_path(temp.path().join("managed.json"))
+            .home(temp.path())
+            .busy_timeout_secs(0)
+            .build()
+            .unwrap();
+        local.db().await.unwrap();
+
+        let db_path = temp.path().join(DB_SUBDIR).join(DB_FILENAME);
+        let holder =
+            DbWriteConnection::open(&db_path, Duration::from_secs(5), Duration::from_secs(5))
+                .await
+                .unwrap();
+        let held = holder
+            .inner()
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let reference = "registry.example.com/acme/contended-image:latest";
+        let metadata = CachedImageMetadata {
+            manifest_digest:
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            config_digest:
+                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            raw_manifest_json: r#"{"schemaVersion":2,"layers":[]}"#.into(),
+            raw_config_json: r#"{"config":{}}"#.into(),
+            config: ImageConfig::default(),
+            layers: Vec::new(),
+        };
+
+        let error = Image::persist(&local, reference, metadata.clone())
+            .await
+            .unwrap_err();
+        assert!(error.is_sqlite_busy(), "expected SQLite busy, got {error}");
+
+        held.rollback().await.unwrap();
+        let image_id = Image::persist(&local, reference, metadata).await.unwrap();
+        let detail = Image::inspect_local(&local, reference).await.unwrap();
+        assert_eq!(detail.handle.db_id, image_id);
     }
 }

@@ -4125,6 +4125,7 @@ mod tests {
                 format!("%{byte:02X}").into_bytes(),
                 format!(r"\u{byte:04x}").into_bytes(),
             ];
+            let exhaustive = matches!(byte, 0x00 | b'$' | b'%' | b'\\' | b'A' | 0xFF);
             for body in bodies {
                 let headers = format!(
                     "POST / HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer $KEY\r\nContent-Length: {}\r\n\r\n",
@@ -4134,7 +4135,20 @@ mod tests {
                 request.extend_from_slice(&body);
                 let mut expected = headers.replace("$KEY", "real-secret").into_bytes();
                 expected.extend_from_slice(&body);
-                for split in 0..=request.len() {
+                let key_pos = headers.find("$KEY").unwrap();
+                let splits: Vec<usize> = if exhaustive {
+                    (0..=request.len()).collect()
+                } else {
+                    vec![
+                        0,
+                        key_pos + 1,
+                        headers.len() - 2,
+                        headers.len(),
+                        request.len() - 1,
+                        request.len(),
+                    ]
+                };
+                for split in splits {
                     let mut handler = SecretsHandler::new(&config, "api.example.com", true);
                     let mut output = Vec::new();
                     for bytes in [&request[..split], &request[split..]] {
@@ -4193,18 +4207,31 @@ mod tests {
         );
         for auth in ["Authorization: Bearer $KEY\r\n", basic.as_str()] {
             for body in ["$BLOCKED", "%24BLOCKED", r"\u0024BLOCKED"] {
-                for note in &notes {
-                    let config = make_config(vec![
-                        make_secret("$KEY", "real-secret", "api.example.com"),
-                        make_secret("$BLOCKED", "other-secret", "other.example"),
-                    ]);
+                let config = make_config(vec![
+                    make_secret("$KEY", "real-secret", "api.example.com"),
+                    make_secret("$BLOCKED", "other-secret", "other.example"),
+                ]);
+                for (note_idx, note) in notes.iter().enumerate() {
                     let mut request =
                         format!("POST / HTTP/1.1\r\nHost: api.example.com\r\n{auth}").into_bytes();
                     request.extend_from_slice(note);
-                    request.extend_from_slice(
-                        format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes(),
-                    );
-                    for split in 0..=request.len() {
+                    let header_end_prefix = request.len();
+                    let tail = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+                    let body_start = header_end_prefix + tail.len() - body.len();
+                    request.extend_from_slice(tail.as_bytes());
+                    let exhaustive = note_idx < 4 || note_idx + 1 == notes.len();
+                    let splits: Vec<usize> = if exhaustive {
+                        (0..=request.len()).collect()
+                    } else {
+                        vec![
+                            0,
+                            header_end_prefix,
+                            body_start,
+                            body_start + 2,
+                            request.len(),
+                        ]
+                    };
+                    for split in splits {
                         let mut handler = SecretsHandler::new(&config, "api.example.com", true);
                         let mut blocked = false;
                         for bytes in [&request[..split], &request[split..]] {

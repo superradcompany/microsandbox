@@ -2094,6 +2094,49 @@ fn guest_path_components(guest_path: &str) -> MicrosandboxResult<VecDeque<Pendin
     Ok(components)
 }
 
+/// Check snapshot destinations without resolving the snapshot or opening its disks.
+pub(crate) fn validate_snapshot_patch_paths(patches: &[Patch]) -> MicrosandboxResult<()> {
+    for patch in patches {
+        microsandbox_protocol::snapshot_patch::validate_destination(
+            patch_destination(patch).as_bytes(),
+        )
+        .map_err(|error| crate::MicrosandboxError::PatchFailed(error.to_string()))?;
+        if let Patch::Symlink { target, .. } = patch {
+            microsandbox_protocol::snapshot_patch::validate_symlink_target(target.as_bytes())
+                .map_err(|error| crate::MicrosandboxError::PatchFailed(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Reuse each rootfs kind's patch syntax checks without opening its filesystem.
+pub(crate) fn validate_patch_paths(
+    image: &RootfsSource,
+    patches: &[Patch],
+) -> MicrosandboxResult<()> {
+    if patches.is_empty() {
+        return Ok(());
+    }
+    match image {
+        RootfsSource::Bind {
+            path,
+            follow_root_symlinks,
+        } => {
+            validate_bind_patches(patches)?;
+            if !follow_root_symlinks {
+                bind_root_components(path)?;
+            }
+        }
+        RootfsSource::Oci(_) => {
+            for patch in patches {
+                normalize_guest_path_bytes(patch_destination(patch))?;
+            }
+        }
+        RootfsSource::DiskImage { .. } => {}
+    }
+    Ok(())
+}
+
 fn validate_bind_patches(patches: &[Patch]) -> MicrosandboxResult<()> {
     for patch in patches {
         guest_path_components(patch_destination(patch))?;
@@ -2217,6 +2260,32 @@ fn join_components(components: &[OsString], final_name: Option<&OsStr>) -> PathB
 /// held open while the next component is resolved. This both rejects links and
 /// prevents a component from being renamed out from under the root walk.
 fn open_root_without_links(path: &Path) -> MicrosandboxResult<Dir> {
+    let (base, names) = bind_root_components(path)?;
+
+    let mut current = Dir::open_ambient_dir(&base, ambient_authority())
+        .map_err(|err| root_open_error(path, &format!("could not open base: {err}")))?
+        .into_std_file();
+    for name in names {
+        let next = cap_primitives::fs::open_dir_nofollow(&current, Path::new(&name))
+            .map_err(|err| root_open_error(path, &format!("contains a linked component: {err}")))?;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if next.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(root_open_error(path, "contains a reparse point"));
+            }
+        }
+
+        current = next;
+    }
+    Ok(Dir::from_std_file(current))
+}
+
+/// Parse the host root's lexical components before any handle is opened.
+fn bind_root_components(path: &Path) -> MicrosandboxResult<(PathBuf, Vec<OsString>)> {
     #[cfg(windows)]
     if path
         .as_os_str()
@@ -2254,26 +2323,7 @@ fn open_root_without_links(path: &Path) -> MicrosandboxResult<Dir> {
         }
     }
 
-    let mut current = Dir::open_ambient_dir(&base, ambient_authority())
-        .map_err(|err| root_open_error(path, &format!("could not open base: {err}")))?
-        .into_std_file();
-    for name in names {
-        let next = cap_primitives::fs::open_dir_nofollow(&current, Path::new(&name))
-            .map_err(|err| root_open_error(path, &format!("contains a linked component: {err}")))?;
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-            if next.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(root_open_error(path, "contains a reparse point"));
-            }
-        }
-
-        current = next;
-    }
-    Ok(Dir::from_std_file(current))
+    Ok((base, names))
 }
 
 fn root_open_error(path: &Path, reason: &str) -> crate::MicrosandboxError {

@@ -901,7 +901,7 @@ snap, err := h.Checkpoint(ctx, "deps")
 #### <span className="msb-recv">h.</span><span className="msb-hn">Checkpoint()</span>
 
 ```go
-func (h *Sandbox) Snapshot(ctx context.Context, name string) (*Checkpoint, error)
+func (h *Sandbox) Checkpoint(ctx context.Context, name string) (*Checkpoint, error)
 ```
 
 Snapshot this sandbox into its default group with the given member name. Local live disk captures preserve the source's running or paused state. Cloud requires a stopped persistent source. Use the returned artifact path or `sandbox:member` to open it later.
@@ -1425,6 +1425,37 @@ func WithAllowMissingResources() RestoreOption
 
 Allow unavailable external filesystems or additional disks. Full restore records warnings; root and owned storage remain required. Disabled by default. This does not relax validation of supplied mappings.
 
+#### <span className="msb-hn">WithRestoreNetwork()</span>
+
+```go
+func WithRestoreNetwork(network RestoreNetworkOptions) RestoreOption
+
+type RestoreNetworkOptions struct {
+    Policy              *NetworkConfig
+    MaxTCPConnections   *uint
+    MaxUDPConnections   *uint
+    DNSRebindProtection *bool
+}
+```
+
+Set destination network overrides in one scope. `RestoreNetworkOptions` holds only the settings a restore can change. Nil fields leave the matching setting unchanged. `WithRestoreNetworkPolicy`, `WithRestoreMaxTCPConnections`, `WithRestoreMaxUDPConnections` and the matching `RestoreConfig` fields set the same values.
+
+The DNS rebind protection override is available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot. An explicit override requires a native Go library that supports it.
+
+<Accordion title="Example">
+
+```go
+disabled := false
+child, err := m.RestoreSandbox(ctx, "api:baseline", "api-restored",
+    m.WithRestoreNetwork(m.RestoreNetworkOptions{
+        Policy:              m.NetworkPolicy.FromProfiles(m.NetworkProfilePublic, m.NetworkProfilePrivate),
+        DNSRebindProtection: &disabled,
+    }),
+)
+```
+
+</Accordion>
+
 
 <span id="disk-maintenance-and-incremental-export" />
 
@@ -1499,10 +1530,10 @@ Stable opaque snapshot identity
 #### <span className="msb-recv">s.</span><span className="msb-hn">Path()</span>
 
 ```go
-func (s *Checkpoint) Path() string
+func (s *Checkpoint) Path() (string, error)
 ```
 
-Local artifact directory; panics on cloud
+Local artifact directory; remote snapshots return an unsupported-operation error
 
 #### <span className="msb-recv">s.</span><span className="msb-hn">Reference()</span>
 
@@ -1595,10 +1626,10 @@ Stable opaque snapshot identity
 #### <span className="msb-recv">h.</span><span className="msb-hn">Path()</span>
 
 ```go
-func (h *Checkpoint) Path() string
+func (h *Checkpoint) Path() (string, error)
 ```
 
-Local artifact directory; panics on cloud
+Local artifact directory; remote snapshots return an unsupported-operation error
 
 [`Digest()`](#h-digest): Manifest digest.
 

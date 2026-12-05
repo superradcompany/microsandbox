@@ -1455,6 +1455,58 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "local", feature = "net"))]
+    #[tokio::test]
+    async fn remote_checkpoint_rejects_local_builder_dns_override() {
+        let remote = crate::test_support::cloud_backend("http://127.0.0.1:1", "test-key").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+        let manifest = wire_manifest();
+        let digest = manifest.digest().unwrap();
+        let checkpoint = Snapshot::from_descriptor(
+            Arc::new(remote),
+            SnapshotReference::id("managed-resource-id"),
+            digest.clone(),
+            project_cloud_descriptor(&manifest, &digest).unwrap(),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+
+        for enabled in [true, false] {
+            let options = || {
+                crate::Sandbox::ctx(&local)
+                    .restore("unused")
+                    .name("destination")
+                    .network(|network| network.dns_rebind_protection(enabled))
+            };
+            let direct = checkpoint.spawn_sandbox_with(|_| options()).await;
+            let with_progress = match checkpoint
+                .spawn_sandbox_with_progress_with(|_| options())
+                .await
+            {
+                Ok((_progress, task)) => task.await.unwrap(),
+                Err(error) => Err(error),
+            };
+            for result in [direct.map(|_| ()), with_progress.map(|_| ())] {
+                assert!(
+                    matches!(
+                        result,
+                        Err(MicrosandboxError::Unsupported {
+                            reason: crate::error::UnsupportedReason::ConfigField(
+                                "restore network.dns.rebind_protection (local-only)"
+                            ),
+                            ..
+                        })
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn cloud_projection_rejects_a_mismatched_wire_digest() {
         let wire = wire_manifest();
