@@ -563,6 +563,10 @@ Sources: [`crates/protocol/lib/heartbeat.rs`](crates/protocol/lib/heartbeat.rs),
 
 Add optional fields where readers are tolerant. Rename files or fields only with dual-read or migration behavior for the supported horizon.
 
+On Unix, the SDK reads the runtime's existing `runtime.log.1` through `runtime.log.4` rotation chain and joins lines across consecutive files. A joined line uses the first file's timestamp fallback and the last file's newline position. Windows continues to read the append-only `runtime.log`.
+
+Serialized log cursors keep the existing base64 encoding unless their runtime position was read from a rotated file. Those cursors use a `v2:` prefix so older SDKs reject them before applying the rotated file's offset to the active file. The current SDK reads both encodings. A legacy cursor can resume from its original runtime inode while that file remains in the rotation chain.
+
 ## 17. Lifecycle, Locks, Leases, and Ordering
 
 Compatibility can depend on operation order even when no serialized shape changes. Lifecycle locks, database run rows, PID ownership, endpoints, metrics slots, CPU and writeback allocations, heartbeat state, maintenance leases, signals, shutdown delays, and cleanup together determine whether a sandbox is live and who may mutate it.

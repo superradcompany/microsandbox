@@ -18,8 +18,11 @@
 //!   JSON Lines, captured stdout / stderr / pty output written by
 //!   the runtime relay tap. Rotates at 10 MiB per file, retains up
 //!   to four historical files on disk (~40 MiB ceiling).
-//! - `runtime.log`: plain text, runtime diagnostics. Only read when
-//!   `System` is in the requested sources. Does not rotate.
+//! - `runtime.log` + rotated siblings (`runtime.log.1` ...
+//!   `runtime.log.4`): plain text, runtime diagnostics. Only read
+//!   when `System` is in the requested sources. On Linux and macOS
+//!   it rotates at 10 MiB per file and retains up to four
+//!   historical files; on Windows the runtime appends to one file.
 //! - `kernel.log`: plain text, guest kernel console. Only read when
 //!   `System` is in the requested sources. Does not rotate.
 //!
@@ -119,7 +122,11 @@ const LOG_FILES: &[LogFileConfig] = &[
     LogFileConfig {
         filename: "runtime.log",
         format: LogFileFormat::Text,
-        max_rotation_index: 0,
+        // Only Unix runtimes rotate runtime.log. Elsewhere the runtime
+        // appends to one file, and `FileHandle::generation_of_meta`
+        // hashes the file length, so every append would look like a
+        // rotation the walker cannot place.
+        max_rotation_index: if cfg!(unix) { 4 } else { 0 },
         produces: &[LogSource::System],
     },
     LogFileConfig {

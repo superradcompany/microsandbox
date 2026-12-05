@@ -142,8 +142,11 @@ Sandbox logs live under `<sandbox-dir>/logs/`:
 |------|----------|
 | `exec.log` | User-program output as JSON Lines |
 | `runtime.log` | Sandbox runtime diagnostics |
+| `runtime.log.1` through `runtime.log.4` | Older runtime diagnostics on Linux and macOS |
 | `kernel.log` | Guest kernel and agent console output |
 | `boot-error.json` | Structured startup failure details, when boot fails early |
+
+A saved cursor that points into a rotated runtime log requires an SDK that supports runtime log rotation.
 
 ## Reference
 
