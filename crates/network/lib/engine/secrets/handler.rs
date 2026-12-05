@@ -12,13 +12,15 @@ use std::sync::Arc;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use httlib_hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
 use percent_encoding::percent_decode;
+use tokio::sync::watch;
 
 use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
 use super::hpack::check_header_block;
+use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
 use crate::netstack::shared::SharedState;
-use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
+use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy};
 use crate::secrets::config::{
     HostPattern, MAX_SECRET_PLACEHOLDER_BYTES, SecretEntry, SecretViolationAction, SecretsConfig,
 };
@@ -227,6 +229,7 @@ enum HttpAuthorityValidator {
         guest_dst: SocketAddr,
         network_policy: Arc<NetworkPolicy>,
         shared: Arc<SharedState>,
+        dns_forwarder: DnsForwarderHandle,
         /// Secret eligibility and passthrough are connection-scoped. Keep their
         /// proven host identity even when network policy also permits another host.
         secret_host: Option<String>,
@@ -615,10 +618,20 @@ impl SecretsHandler {
                 guest_dst,
                 network_policy,
                 shared: shared.clone(),
+                dns_forwarder: watch::channel(None).1,
                 secret_host: config.has_host_scoped_secrets().then(|| host.to_string()),
             }),
             false,
         )
+    }
+
+    /// Use the sandbox's configured resolver when an HTTP authority binding expires.
+    pub(crate) fn with_dns_forwarder(mut self, forwarder: DnsForwarderHandle) -> Self {
+        if let Some(HttpAuthorityValidator::Policy { dns_forwarder, .. }) = &mut self.http_authority
+        {
+            *dns_forwarder = forwarder;
+        }
+        self
     }
 
     /// Handler for a plain-HTTP connection with no usable Host header.
@@ -785,7 +798,7 @@ impl SecretsHandler {
     ///
     /// Returns the violation action if a placeholder is detected going to a
     /// disallowed host.
-    pub fn substitute<'a>(
+    pub async fn substitute<'a>(
         &mut self,
         data: &'a [u8],
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
@@ -810,23 +823,25 @@ impl SecretsHandler {
         }
 
         if self.http2_state.is_some() {
-            return self.substitute_http2(data);
+            return self.substitute_http2(data).await;
         }
 
         // Body bytes cannot start a new protocol, even when they resemble an
         // HTTP/2 preface. Consume them according to the established framing.
         match std::mem::replace(&mut self.http_state, HttpState::AwaitingHeaders) {
             HttpState::BufferingBody { remaining } => {
-                return self.substitute_buffered_body(data, remaining);
+                return self.substitute_buffered_body(data, remaining).await;
             }
             HttpState::InBody { remaining } => {
-                return self.substitute_body_chunk(data, remaining);
+                return self.substitute_body_chunk(data, remaining).await;
             }
             HttpState::InChunkedBody { state } => {
-                return self.substitute_chunked_body_chunk(data, state);
+                return self.substitute_chunked_body_chunk(data, state).await;
             }
             HttpState::InChunkedRewriteBody { state } => {
-                return self.substitute_chunked_rewrite_body_chunk(data, state);
+                return self
+                    .substitute_chunked_rewrite_body_chunk(data, state)
+                    .await;
             }
             HttpState::AwaitingHeaders => {}
         }
@@ -837,7 +852,7 @@ impl SecretsHandler {
                     return Err(SecretViolationAction::Block);
                 }
                 self.http2_state = Some(Http2State::default());
-                return self.substitute_http2(data);
+                return self.substitute_http2(data).await;
             }
             if is_http2_preface_prefix(data) {
                 self.http_pending.extend_from_slice(data);
@@ -853,7 +868,7 @@ impl SecretsHandler {
                 }
                 self.http_pending.clear();
                 self.http2_state = Some(Http2State::default());
-                return self.substitute_http2(&pending_prefix);
+                return self.substitute_http2(&pending_prefix).await;
             }
             if is_http2_preface_prefix(&pending_prefix) {
                 self.http_pending = pending_prefix;
@@ -884,7 +899,7 @@ impl SecretsHandler {
             }
 
             let pending = std::mem::take(&mut self.http_pending);
-            let output = self.substitute_headers(&pending)?.into_owned();
+            let output = self.substitute_headers(&pending).await?.into_owned();
             return Ok(Cow::Owned(output));
         }
 
@@ -903,7 +918,7 @@ impl SecretsHandler {
             return Ok(Cow::Owned(Vec::new()));
         }
 
-        self.substitute_headers(data)
+        self.substitute_headers(data).await
     }
 
     /// Build a secret-policy denial only for the first recognized HTTP/1 request.
@@ -973,27 +988,27 @@ impl SecretsHandler {
         update_tail_buffer(&mut self.prev_tail, data, tail_len.max(base_len));
     }
 
-    fn substitute_http2<'a>(
+    async fn substitute_http2<'a>(
         &mut self,
         data: &[u8],
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         let mut state = self.http2_state.take().unwrap_or_default();
-        let output = state.process(self, data)?;
+        let output = state.process(self, data).await?;
         self.http2_state = Some(state);
         Ok(Cow::Owned(output))
     }
 
-    fn substitute_headers<'a>(
+    async fn substitute_headers<'a>(
         &mut self,
         data: &'a [u8],
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         self.http1_requests = self.http1_requests.saturating_add(1);
         self.http1_response_allowed =
             self.http1_requests == 1 && classify_http_request(data) == Some(true);
-        self.substitute_ready(data)
+        self.substitute_ready(data).await
     }
 
-    fn substitute_ready<'a>(
+    async fn substitute_ready<'a>(
         &mut self,
         data: &'a [u8],
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
@@ -1049,7 +1064,7 @@ impl SecretsHandler {
             let request_summary = http1_request_summary(header_text.as_ref());
             if let Some(validator) = self.http_authority.as_ref() {
                 match parse_http_request_metadata(header_bytes)? {
-                    Some(metadata) => validate_http1_authority(&metadata, validator)?,
+                    Some(metadata) => validate_http1_authority(&metadata, validator).await?,
                     None if self.strict_upgrade.is_some() => {
                         return Err(SecretViolationAction::Block);
                     }
@@ -1067,12 +1082,14 @@ impl SecretsHandler {
                 if let Some(tracker) = &mut self.strict_upgrade {
                     tracker.record_request(&header_text);
                 }
-                return self.substitute_chunked_ready(
-                    data,
-                    header_bytes,
-                    after_headers,
-                    header_text.as_ref(),
-                );
+                return self
+                    .substitute_chunked_ready(
+                        data,
+                        header_bytes,
+                        after_headers,
+                        header_text.as_ref(),
+                    )
+                    .await;
             }
 
             let framing = next_state_after_headers(header_text.as_ref(), after_headers)?;
@@ -1143,7 +1160,9 @@ impl SecretsHandler {
         if self.eligible_for_substitution.is_empty() {
             // No substitution needed; pass this request through and let the
             // recursive call handle the spillover (if any).
-            return self.append_pipelined_spillover(data, this_request, spillover);
+            return self
+                .append_pipelined_spillover(data, this_request, spillover)
+                .await;
         }
 
         // Start with borrowed bytes; allocate only when a substitution is needed.
@@ -1184,7 +1203,9 @@ impl SecretsHandler {
         // No header or body replacement was produced. Forward this request
         // unchanged and recurse on the spillover.
         if !header_changed && !body_changed {
-            return self.append_pipelined_spillover(data, this_request, spillover);
+            return self
+                .append_pipelined_spillover(data, this_request, spillover)
+                .await;
         }
 
         let header_len = header_str
@@ -1213,13 +1234,13 @@ impl SecretsHandler {
         output.extend_from_slice(body_bytes_out);
 
         if !spillover.is_empty() {
-            let next_out = self.substitute(spillover)?;
+            let next_out = Box::pin(self.substitute(spillover)).await?;
             output.extend_from_slice(next_out.as_ref());
         }
         Ok(Cow::Owned(output))
     }
 
-    fn substitute_buffered_body<'a>(
+    async fn substitute_buffered_body<'a>(
         &mut self,
         data: &'a [u8],
         remaining: usize,
@@ -1236,10 +1257,10 @@ impl SecretsHandler {
 
         self.http_state = HttpState::AwaitingHeaders;
         let request = std::mem::take(&mut self.http_pending);
-        let mut output = self.substitute_ready(&request)?.into_owned();
+        let mut output = self.substitute_ready(&request).await?.into_owned();
 
         if data.len() > take {
-            let spillover = self.substitute(&data[take..])?;
+            let spillover = Box::pin(self.substitute(&data[take..])).await?;
             output.extend_from_slice(spillover.as_ref());
         }
 
@@ -1250,7 +1271,7 @@ impl SecretsHandler {
     /// recursively `substitute()` the `spillover` (the start of a
     /// pipelined next request). When both halves pass through unchanged,
     /// returns `Cow::Borrowed(parent)` for zero-copy.
-    fn append_pipelined_spillover<'a>(
+    async fn append_pipelined_spillover<'a>(
         &mut self,
         parent: &'a [u8],
         this_request: &'a [u8],
@@ -1259,7 +1280,7 @@ impl SecretsHandler {
         if spillover.is_empty() {
             return Ok(Cow::Borrowed(parent));
         }
-        let next_out = self.substitute(spillover)?;
+        let next_out = Box::pin(self.substitute(spillover)).await?;
         if let Cow::Borrowed(b) = &next_out
             && std::ptr::eq(b.as_ptr(), spillover.as_ptr())
             && b.len() == spillover.len()
@@ -1277,7 +1298,7 @@ impl SecretsHandler {
     }
 
     /// Handle a chunked request whose headers are complete in `parent`.
-    fn substitute_chunked_ready<'a>(
+    async fn substitute_chunked_ready<'a>(
         &mut self,
         parent: &'a [u8],
         header_bytes: &'a [u8],
@@ -1285,7 +1306,9 @@ impl SecretsHandler {
         headers: &str,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         if self.needs_body_substitution() && !has_non_identity_content_encoding(headers) {
-            return self.substitute_chunked_rewrite_ready(header_bytes, after_headers, headers);
+            return self
+                .substitute_chunked_rewrite_ready(header_bytes, after_headers, headers)
+                .await;
         }
 
         // Chunked parsing below owns every post-header byte. Scan the complete
@@ -1321,17 +1344,18 @@ impl SecretsHandler {
             output.extend_from_slice(headers.as_bytes());
             output.extend_from_slice(body_part);
             if !spillover.is_empty() {
-                let next_out = self.substitute(spillover)?;
+                let next_out = Box::pin(self.substitute(spillover)).await?;
                 output.extend_from_slice(next_out.as_ref());
             }
             return Ok(Cow::Owned(output));
         }
 
         self.append_pipelined_spillover(parent, this_request, spillover)
+            .await
     }
 
     /// Handle a chunked request that needs body substitution.
-    fn substitute_chunked_rewrite_ready<'a>(
+    async fn substitute_chunked_rewrite_ready<'a>(
         &mut self,
         header_bytes: &'a [u8],
         after_headers: &'a [u8],
@@ -1380,7 +1404,7 @@ impl SecretsHandler {
         output.extend_from_slice(&rewrite.output);
 
         if !spillover.is_empty() {
-            let next_out = self.substitute(spillover)?;
+            let next_out = Box::pin(self.substitute(spillover)).await?;
             output.extend_from_slice(next_out.as_ref());
         }
 
@@ -1396,7 +1420,7 @@ impl SecretsHandler {
     ///
     /// Body substitution across chunks is unsupported (would require
     /// rewriting Content-Length in already-forwarded headers).
-    fn substitute_body_chunk<'a>(
+    async fn substitute_body_chunk<'a>(
         &mut self,
         data: &'a [u8],
         remaining: usize,
@@ -1444,10 +1468,11 @@ impl SecretsHandler {
         };
 
         self.append_pipelined_spillover(data, body_part, spillover)
+            .await
     }
 
     /// Handle continuation bytes for a chunked request body.
-    fn substitute_chunked_body_chunk<'a>(
+    async fn substitute_chunked_body_chunk<'a>(
         &mut self,
         data: &'a [u8],
         mut state: ChunkedBodyState,
@@ -1466,11 +1491,12 @@ impl SecretsHandler {
         };
 
         self.append_pipelined_spillover(data, body_part, spillover)
+            .await
     }
 
     /// Handle continuation bytes for a chunked request body that is being
     /// decoded and re-encoded for body substitution.
-    fn substitute_chunked_rewrite_body_chunk<'a>(
+    async fn substitute_chunked_rewrite_body_chunk<'a>(
         &mut self,
         data: &'a [u8],
         mut state: ChunkedRewriteState,
@@ -1490,7 +1516,7 @@ impl SecretsHandler {
 
         let mut output = rewrite.output;
         if !spillover.is_empty() {
-            let next_out = self.substitute(spillover)?;
+            let next_out = Box::pin(self.substitute(spillover)).await?;
             output.extend_from_slice(next_out.as_ref());
         }
 
@@ -1901,7 +1927,7 @@ impl SecretsHandler {
 }
 
 impl Http2State {
-    fn process(
+    async fn process(
         &mut self,
         handler: &mut SecretsHandler,
         data: &[u8],
@@ -1937,13 +1963,13 @@ impl Http2State {
 
             let frame = self.buffer[..full_len].to_vec();
             self.buffer.drain(..full_len);
-            self.process_frame(handler, &frame, &mut output)?;
+            self.process_frame(handler, &frame, &mut output).await?;
         }
 
         Ok(output)
     }
 
-    fn process_frame(
+    async fn process_frame(
         &mut self,
         handler: &mut SecretsHandler,
         raw: &[u8],
@@ -1956,8 +1982,11 @@ impl Http2State {
         }
 
         match frame.kind {
-            HTTP2_FRAME_HEADERS => self.process_headers_frame(handler, frame, output),
-            HTTP2_FRAME_CONTINUATION => self.process_continuation_frame(handler, frame, output),
+            HTTP2_FRAME_HEADERS => self.process_headers_frame(handler, frame, output).await,
+            HTTP2_FRAME_CONTINUATION => {
+                self.process_continuation_frame(handler, frame, output)
+                    .await
+            }
             HTTP2_FRAME_DATA => self.process_data_frame(handler, frame, output),
             HTTP2_FRAME_PUSH_PROMISE => Err(SecretViolationAction::Block),
             _ => {
@@ -1967,7 +1996,7 @@ impl Http2State {
         }
     }
 
-    fn process_headers_frame(
+    async fn process_headers_frame(
         &mut self,
         handler: &mut SecretsHandler,
         frame: Http2Frame<'_>,
@@ -1990,14 +2019,14 @@ impl Http2State {
         };
 
         if frame.flags & HTTP2_FLAG_END_HEADERS != 0 {
-            self.finish_header_block(handler, block, output)
+            self.finish_header_block(handler, block, output).await
         } else {
             self.header_block = Some(block);
             Ok(())
         }
     }
 
-    fn process_continuation_frame(
+    async fn process_continuation_frame(
         &mut self,
         handler: &mut SecretsHandler,
         frame: Http2Frame<'_>,
@@ -2016,7 +2045,7 @@ impl Http2State {
         }
 
         if frame.flags & HTTP2_FLAG_END_HEADERS != 0 {
-            self.finish_header_block(handler, block, output)
+            self.finish_header_block(handler, block, output).await
         } else {
             self.header_block = Some(block);
             Ok(())
@@ -2070,7 +2099,7 @@ impl Http2State {
         Ok(())
     }
 
-    fn finish_header_block(
+    async fn finish_header_block(
         &mut self,
         handler: &mut SecretsHandler,
         block: Http2HeaderBlock,
@@ -2095,7 +2124,7 @@ impl Http2State {
         }
 
         if let Some(validator) = handler.http_authority.as_ref() {
-            validate_http2_authority(&headers, validator, is_initial_request)?;
+            validate_http2_authority(&headers, validator, is_initial_request).await?;
         }
 
         let detection_bytes = http2_header_detection_bytes(&headers);
@@ -2360,7 +2389,7 @@ fn append_http2_frame(
     Ok(())
 }
 
-fn validate_http1_authority(
+async fn validate_http1_authority(
     metadata: &HttpRequestMetadata,
     validator: &HttpAuthorityValidator,
 ) -> Result<(), SecretViolationAction> {
@@ -2373,13 +2402,13 @@ fn validate_http1_authority(
         .iter()
         .chain(metadata.target_authority.iter())
     {
-        validate_authority(authority, validator)?;
+        validate_authority(authority, validator).await?;
     }
 
     Ok(())
 }
 
-fn validate_http2_authority(
+async fn validate_http2_authority(
     headers: &[(Vec<u8>, Vec<u8>)],
     validator: &HttpAuthorityValidator,
     require_authority: bool,
@@ -2390,10 +2419,10 @@ fn validate_http2_authority(
         if name.eq_ignore_ascii_case(b":authority") {
             authority_count += 1;
             let authority = String::from_utf8_lossy(value);
-            validate_authority(authority.as_ref(), validator)?;
+            validate_authority(authority.as_ref(), validator).await?;
         } else if name.eq_ignore_ascii_case(b"host") {
             let host = String::from_utf8_lossy(value);
-            validate_authority(host.as_ref(), validator)?;
+            validate_authority(host.as_ref(), validator).await?;
         }
     }
 
@@ -2404,7 +2433,7 @@ fn validate_http2_authority(
     Ok(())
 }
 
-fn validate_authority(
+async fn validate_authority(
     authority: &str,
     validator: &HttpAuthorityValidator,
 ) -> Result<(), SecretViolationAction> {
@@ -2416,6 +2445,7 @@ fn validate_authority(
             guest_dst,
             network_policy,
             shared,
+            dns_forwarder,
             secret_host,
         } => {
             // A network allow does not authorize using a secret selected for a
@@ -2431,12 +2461,16 @@ fn validate_authority(
             };
             let hostname = hostname.to_ascii_lowercase();
             let authority_dst = SocketAddr::new(guest_dst.ip(), guest_dst.port());
-            match network_policy.evaluate_egress_with_source(
-                authority_dst,
-                Protocol::Tcp,
-                shared,
-                HostnameSource::Sni(&hostname),
-            ) {
+            match network_policy
+                .evaluate_tcp_egress(
+                    authority_dst,
+                    shared,
+                    HostnameSource::Sni(&hostname),
+                    dns_forwarder,
+                )
+                .await
+                .0
+            {
                 EgressEvaluation::Allow => Ok(()),
                 EgressEvaluation::Deny | EgressEvaluation::DeferUntilHostname => {
                     Err(SecretViolationAction::Block)
@@ -3596,8 +3630,8 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
 
-    #[test]
-    fn legacy_header_scopes_merge_for_http1_and_http2() {
+    #[tokio::test]
+    async fn legacy_header_scopes_merge_for_http1_and_http2() {
         for headers in [false, true] {
             for basic_auth in [false, true] {
                 let mut wire = serde_json::json!({"on_violation":"block", "secrets":[{
@@ -3616,7 +3650,7 @@ mod tests {
                 );
                 for tls in [false, true] {
                     let mut handler = SecretsHandler::new(&config, "api.example.com", tls);
-                    let output = handler.substitute(input.as_bytes()).unwrap();
+                    let output = handler.substitute(input.as_bytes()).await.unwrap();
                     let output = String::from_utf8(output.into_owned()).unwrap();
                     let expected_basic = BASE64.encode(if headers {
                         "user:real-secret"
@@ -3656,13 +3690,13 @@ mod tests {
                     );
                 }
                 let mut denied = SecretsHandler::new(&config, "denied.example", true);
-                assert!(denied.substitute(input.as_bytes()).is_err());
+                assert!(denied.substitute(input.as_bytes()).await.is_err());
             }
         }
     }
 
-    #[test]
-    fn decoded_v06_policy_uses_current_disabled_body_enforcement() {
+    #[tokio::test]
+    async fn decoded_v06_policy_uses_current_disabled_body_enforcement() {
         let mut wire = serde_json::json!({"on_violation":"block", "secrets":[{
             "env_var":"KEY", "value":"real-secret", "placeholder":"$KEY",
             "allowed_hosts":[{"exact":"api.example.com"}],
@@ -3673,16 +3707,16 @@ mod tests {
         let config: SecretsConfig = serde_json::from_value(wire).unwrap();
         let request = b"POST / HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 4\r\n\r\n$KEY";
         let mut handler = SecretsHandler::new(&config, "api.example.com", true);
-        assert_eq!(handler.substitute(request).unwrap().as_ref(), request);
+        assert_eq!(handler.substitute(request).await.unwrap().as_ref(), request);
         let mut denied = SecretsHandler::new(&config, "denied.example", true);
         assert_eq!(
-            denied.substitute(request).unwrap_err(),
+            denied.substitute(request).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn global_passthrough_preserves_fallback_and_per_secret_overrides() {
+    #[tokio::test]
+    async fn global_passthrough_preserves_fallback_and_per_secret_overrides() {
         let input = b"GET / HTTP/1.1\r\nX-Key: $KEY\r\n\r\n";
         let mut secret = make_secret("$KEY", "real-secret", "allowed.example");
         secret.passthrough_hosts = vec![HostPattern::Exact("entry.example".into())];
@@ -3691,24 +3725,24 @@ mod tests {
         config.violation_action = SecretViolationAction::BlockAndLog;
         for host in ["entry.example", "global.example"] {
             let mut handler = SecretsHandler::new(&config, host, true);
-            assert_eq!(handler.substitute(input).unwrap().as_ref(), input);
+            assert_eq!(handler.substitute(input).await.unwrap().as_ref(), input);
         }
         let mut denied = SecretsHandler::new(&config, "denied.example", true);
         assert_eq!(
-            denied.substitute(input).unwrap_err(),
+            denied.substitute(input).await.unwrap_err(),
             SecretViolationAction::BlockAndLog
         );
         config.secrets[0].passthrough_hosts.clear();
         config.secrets[0].violation_action = Some(SecretViolationAction::BlockAndTerminate);
         let mut overridden = SecretsHandler::new(&config, "global.example", true);
         assert_eq!(
-            overridden.substitute(input).unwrap_err(),
+            overridden.substitute(input).await.unwrap_err(),
             SecretViolationAction::BlockAndTerminate
         );
         // The global default also applies to a secret added later without an override.
         config.secrets[0].violation_action = None;
         let mut inherited = SecretsHandler::new(&config, "global.example", true);
-        assert_eq!(inherited.substitute(input).unwrap().as_ref(), input);
+        assert_eq!(inherited.substitute(input).await.unwrap().as_ref(), input);
     }
 
     fn make_config(secrets: Vec<SecretEntry>) -> SecretsConfig {
@@ -3771,14 +3805,15 @@ mod tests {
         )
     }
 
-    #[test]
-    fn plain_http_policy_keeps_secret_identity_across_allowed_host_switch() {
+    #[tokio::test]
+    async fn plain_http_policy_keeps_secret_identity_across_allowed_host_switch() {
         let mut secret = make_secret("$KEY", "real-secret", "a.example");
         secret.require_tls_identity = false;
         let config = make_config(vec![secret]);
         let mut handler = plain_http_policy_handler(&config);
         let first = handler
             .substitute(b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n")
+            .await
             .unwrap();
         assert!(String::from_utf8_lossy(&first).contains("Auth: real-secret"));
 
@@ -3787,42 +3822,48 @@ mod tests {
         assert!(
             handler
                 .substitute(b"GET\t/two HTTP/1.1\r\nHost: b.exam")
+                .await
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
             handler
                 .substitute(b"ple\r\nAuth: $KEY\r\n\r\n")
+                .await
                 .unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn plain_http_policy_keeps_passthrough_identity_across_host_switch() {
+    #[tokio::test]
+    async fn plain_http_policy_keeps_passthrough_identity_across_host_switch() {
         let mut secret = make_secret("$KEY", "real-secret", "secret.example");
         secret.passthrough_hosts = vec![HostPattern::Exact("a.example".into())];
         let config = make_config(vec![secret]);
         let mut handler = plain_http_policy_handler(&config);
         let first = b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n";
-        assert_eq!(handler.substitute(first).unwrap().as_ref(), first);
+        assert_eq!(handler.substitute(first).await.unwrap().as_ref(), first);
         assert_eq!(
             handler
                 .substitute(b"GET /two HTTP/1.1\r\nHost: b.example\r\nAuth: $KEY\r\n\r\n",)
+                .await
                 .unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn plain_http_policy_preserves_secret_free_host_switches() {
+    #[tokio::test]
+    async fn plain_http_policy_preserves_secret_free_host_switches() {
         let mut handler = plain_http_policy_handler(&SecretsConfig::default());
         let pipeline = b"GET /one HTTP/1.1\r\nHost: a.example\r\n\r\nGET /two HTTP/1.1\r\nHost: b.example\r\n\r\n";
-        assert_eq!(handler.substitute(pipeline).unwrap().as_ref(), pipeline);
+        assert_eq!(
+            handler.substitute(pipeline).await.unwrap().as_ref(),
+            pipeline
+        );
     }
 
-    #[test]
-    fn plain_http_policy_preserves_host_agnostic_secret_switches() {
+    #[tokio::test]
+    async fn plain_http_policy_preserves_host_agnostic_secret_switches() {
         let mut secret = make_secret("$KEY", "real-secret", "a.example");
         secret.allowed_hosts = vec![HostPattern::Any];
         secret.require_tls_identity = false;
@@ -3830,12 +3871,13 @@ mod tests {
         let mut handler = plain_http_policy_handler(&config);
         let second = handler
             .substitute(b"GET / HTTP/1.1\r\nHost: b.example\r\nAuth: $KEY\r\n\r\n")
+            .await
             .unwrap();
         assert!(String::from_utf8_lossy(&second).contains("Auth: real-secret"));
     }
 
-    #[test]
-    fn plain_http_policy_keeps_secret_identity_for_http2_authority() {
+    #[tokio::test]
+    async fn plain_http_policy_keeps_secret_identity_for_http2_authority() {
         let mut secret = make_secret("$KEY", "real-secret", "a.example");
         secret.require_tls_identity = false;
         let config = make_config(vec![secret]);
@@ -3851,7 +3893,7 @@ mod tests {
             true,
         );
         assert_eq!(
-            handler.substitute(&request).unwrap_err(),
+            handler.substitute(&request).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
@@ -4071,8 +4113,8 @@ mod tests {
         assert_eq!(report.host.as_deref(), Some("evil.example.com"));
     }
 
-    #[test]
-    fn http1_harmless_encoding_preserves_substitution_across_reads() {
+    #[tokio::test]
+    async fn http1_harmless_encoding_preserves_substitution_across_reads() {
         for body in [
             r#"{"x":"plain"}"#,
             r#"{"x":"100%"}"#,
@@ -4103,7 +4145,7 @@ mod tests {
                         if bytes.is_empty() {
                             continue;
                         }
-                        output.extend_from_slice(&handler.substitute(bytes).unwrap_or_else(
+                        output.extend_from_slice(&handler.substitute(bytes).await.unwrap_or_else(
                             |action| {
                                 panic!("body={body:?}, query={query}, split={split}: {action:?}")
                             },
@@ -4115,8 +4157,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http1_every_body_byte_preserves_header_substitution() {
+    #[tokio::test]
+    async fn http1_every_body_byte_preserves_header_substitution() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.example.com")]);
         for byte in 0..=u8::MAX {
             // Every byte is legal in an HTTP body, including NUL and invalid UTF-8.
@@ -4153,13 +4195,13 @@ mod tests {
                     let mut output = Vec::new();
                     for bytes in [&request[..split], &request[split..]] {
                         if !bytes.is_empty() {
-                            output.extend_from_slice(&handler.substitute(bytes).unwrap_or_else(
-                                |action| {
+                            output.extend_from_slice(
+                                &handler.substitute(bytes).await.unwrap_or_else(|action| {
                                     panic!(
                                         "byte={byte:02x}, body={body:?}, split={split}: {action:?}"
                                     )
-                                },
-                            ));
+                                }),
+                            );
                         }
                     }
                     assert_eq!(
@@ -4171,8 +4213,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http1_unrelated_header_and_query_characters_preserve_substitution() {
+    #[tokio::test]
+    async fn http1_unrelated_header_and_query_characters_preserve_substitution() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.example.com")]);
         for byte in 0..=u8::MAX {
             // Encode arbitrary query bytes; header values permit printable ASCII.
@@ -4186,15 +4228,19 @@ mod tests {
             );
             let mut handler = SecretsHandler::new(&config, "api.example.com", true);
             assert_eq!(
-                handler.substitute(request.as_bytes()).unwrap().as_ref(),
+                handler
+                    .substitute(request.as_bytes())
+                    .await
+                    .unwrap()
+                    .as_ref(),
                 request.replace("$KEY", "real-secret").as_bytes(),
                 "byte={byte:02x}"
             );
         }
     }
 
-    #[test]
-    fn http1_allowed_header_cannot_mask_forbidden_encoded_locations() {
+    #[tokio::test]
+    async fn http1_allowed_header_cannot_mask_forbidden_encoded_locations() {
         let basic = format!("Authorization: Basic {}\r\n", BASE64.encode(b"user:$KEY"));
         let mut notes = vec![
             Vec::new(),
@@ -4238,7 +4284,7 @@ mod tests {
                             if bytes.is_empty() {
                                 continue;
                             }
-                            if let Err(action) = handler.substitute(bytes) {
+                            if let Err(action) = handler.substitute(bytes).await {
                                 assert_eq!(action, SecretViolationAction::Block);
                                 blocked = true;
                                 break;
@@ -4254,8 +4300,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http_request_locations_enforce_the_same_policy_in_both_protocols() {
+    #[tokio::test]
+    async fn http_request_locations_enforce_the_same_policy_in_both_protocols() {
         for target in ["/", "/$KEY", "/%24KEY", "/?key=$KEY", "/?key=%24KEY"] {
             for header_value in ["plain", "$KEY", "%24KEY"] {
                 for headers in [false, true] {
@@ -4292,7 +4338,7 @@ mod tests {
                             } else {
                                 format!("GET {target} HTTP/1.1\r\nHost: api.example.com\r\nX-Key: {header_value}\r\n\r\n").into_bytes()
                             };
-                            let output = handler.substitute(&request).unwrap();
+                            let output = handler.substitute(&request).await.unwrap();
                             if http2 {
                                 let fields = decode_first_h2_headers(&output);
                                 assert_eq!(h2_header_value(&fields, b":path"), expected_target);
@@ -4306,36 +4352,36 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn substitute_in_headers() {
+    #[tokio::test]
+    async fn substitute_in_headers() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         assert_eq!(
             String::from_utf8(output.into_owned()).unwrap(),
             "GET / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\n\r\n"
         );
     }
 
-    #[test]
-    fn header_field_allowlist_scopes_substitution() {
+    #[tokio::test]
+    async fn header_field_allowlist_scopes_substitution() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.header_fields = vec!["authorization".into()];
         let config = make_config(vec![secret]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nX-Trace: redacted\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         assert_eq!(
             String::from_utf8(output.into_owned()).unwrap(),
             "GET / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nX-Trace: redacted\r\n\r\n"
         );
     }
 
-    #[test]
-    fn header_field_allowlist_forwards_placeholder_in_other_headers() {
+    #[tokio::test]
+    async fn header_field_allowlist_forwards_placeholder_in_other_headers() {
         // A placeholder in a non-allowlisted header is a disabled location: on
         // a trusted destination it is forwarded unchanged, not substituted.
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
@@ -4344,25 +4390,25 @@ mod tests {
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"GET / HTTP/1.1\r\nX-Other: $KEY\r\nAuthorization: Bearer redacted\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         assert_eq!(output.as_ref(), input);
     }
 
-    #[test]
-    fn empty_header_field_allowlist_substitutes_every_header() {
+    #[tokio::test]
+    async fn empty_header_field_allowlist_substitutes_every_header() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"GET / HTTP/1.1\r\nX-Custom: $KEY\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         assert_eq!(
             String::from_utf8(output.into_owned()).unwrap(),
             "GET / HTTP/1.1\r\nX-Custom: real-secret\r\n\r\n"
         );
     }
 
-    #[test]
-    fn header_field_allowlist_scopes_basic_auth() {
+    #[tokio::test]
+    async fn header_field_allowlist_scopes_basic_auth() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.header_fields = vec!["authorization".into()];
         let config = make_config(vec![secret]);
@@ -4370,7 +4416,7 @@ mod tests {
 
         let encoded = BASE64.encode(b"user:$KEY");
         let input = format!("GET / HTTP/1.1\r\nAuthorization: Basic {encoded}\r\n\r\n");
-        let output = handler.substitute(input.as_bytes()).unwrap();
+        let output = handler.substitute(input.as_bytes()).await.unwrap();
         let auth = String::from_utf8(output.into_owned())
             .unwrap()
             .split("Authorization: Basic ")
@@ -4381,8 +4427,8 @@ mod tests {
         assert_eq!(BASE64.decode(auth).unwrap(), b"user:real-secret");
     }
 
-    #[test]
-    fn header_field_allowlist_forwards_basic_auth_when_authorization_excluded() {
+    #[tokio::test]
+    async fn header_field_allowlist_forwards_basic_auth_when_authorization_excluded() {
         // Excluding `authorization` from the allowlist leaves the encoded Basic
         // credential placeholder unchanged on a trusted destination.
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
@@ -4392,12 +4438,12 @@ mod tests {
 
         let encoded = BASE64.encode(b"user:$KEY");
         let input = format!("GET / HTTP/1.1\r\nAuthorization: Basic {encoded}\r\n\r\n");
-        let output = handler.substitute(input.as_bytes()).unwrap();
+        let output = handler.substitute(input.as_bytes()).await.unwrap();
         assert_eq!(output.as_ref(), input.as_bytes());
     }
 
-    #[test]
-    fn header_field_allowlist_scopes_http2_substitution() {
+    #[tokio::test]
+    async fn header_field_allowlist_scopes_http2_substitution() {
         let ip = Ipv4Addr::new(203, 0, 113, 60);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -4417,7 +4463,7 @@ mod tests {
         );
         let mut handler =
             SecretsHandler::new_tls_intercepted(&config, "api.openai.com", IpAddr::V4(ip), &shared);
-        let output = handler.substitute(&allowed).unwrap().into_owned();
+        let output = handler.substitute(&allowed).await.unwrap().into_owned();
         let headers = decode_first_h2_headers(&output);
         assert_eq!(
             h2_header_value(&headers, b"authorization"),
@@ -4436,13 +4482,13 @@ mod tests {
         );
         let mut handler =
             SecretsHandler::new_tls_intercepted(&config, "api.openai.com", IpAddr::V4(ip), &shared);
-        let output = handler.substitute(&forwarded).unwrap().into_owned();
+        let output = handler.substitute(&forwarded).await.unwrap().into_owned();
         let headers = decode_first_h2_headers(&output);
         assert_eq!(h2_header_value(&headers, b"x-trace"), "$KEY");
     }
 
-    #[test]
-    fn tls_intercepted_http2_encoded_query_is_forwarded_when_query_scope_disabled() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_encoded_query_is_forwarded_when_query_scope_disabled() {
         let ip = Ipv4Addr::new(203, 0, 113, 61);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -4462,32 +4508,33 @@ mod tests {
             ],
             true,
         );
-        let output = handler.substitute(&request).unwrap().into_owned();
+        let output = handler.substitute(&request).await.unwrap().into_owned();
         let headers = decode_first_h2_headers(&output);
         assert_eq!(h2_header_value(&headers, b":path"), "/?token=%24KEY");
     }
 
-    #[test]
-    fn no_substitute_for_wrong_host() {
+    #[tokio::test]
+    async fn no_substitute_for_wrong_host() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn split_http1_post_is_not_misclassified_as_http2_preface() {
+    #[tokio::test]
+    async fn split_http1_post_is_not_misclassified_as_http2_preface() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
-        assert_eq!(handler.substitute(b"P").unwrap().as_ref(), b"");
+        assert_eq!(handler.substitute(b"P").await.unwrap().as_ref(), b"");
 
         let output = handler
             .substitute(b"OST / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n")
+            .await
             .unwrap();
         assert_eq!(
             String::from_utf8(output.into_owned()).unwrap(),
@@ -4495,15 +4542,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn allowed_placeholder_substitutes_when_another_secret_is_ineligible() {
+    #[tokio::test]
+    async fn allowed_placeholder_substitutes_when_another_secret_is_ineligible() {
         let allowed = make_secret("$ALLOWED", "allowed-secret", "api.openai.com");
         let blocked = make_secret("$BLOCKED", "blocked-secret", "api.github.com");
         let config = make_config(vec![allowed, blocked]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $ALLOWED\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
 
         assert_eq!(
             String::from_utf8(output.into_owned()).unwrap(),
@@ -4511,8 +4558,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn same_placeholder_substitutes_when_duplicate_secret_is_ineligible() {
+    #[tokio::test]
+    async fn same_placeholder_substitutes_when_duplicate_secret_is_ineligible() {
         let allowed = make_secret("$KEY", "real-secret", "api.github.com");
         let mut duplicate_host = make_secret("$KEY", "real-secret", "unused.example.com");
         duplicate_host.allowed_hosts =
@@ -4522,7 +4569,7 @@ mod tests {
 
         let input =
             b"POST /user HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nContent-Length: 4\r\n\r\n$KEY";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
 
         assert_eq!(
             String::from_utf8(output.into_owned()).unwrap(),
@@ -4530,39 +4577,39 @@ mod tests {
         );
     }
 
-    #[test]
-    fn passthrough_host_forwards_placeholder_unchanged() {
+    #[tokio::test]
+    async fn passthrough_host_forwards_placeholder_unchanged() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.passthrough_hosts = vec![HostPattern::Exact("api.anthropic.com".into())];
         let config = make_config(vec![secret]);
         let mut handler = SecretsHandler::new(&config, "api.anthropic.com", true);
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         assert_eq!(&*output, input);
     }
 
-    #[test]
-    fn per_secret_passthrough_host_forwards_placeholder_unchanged() {
+    #[tokio::test]
+    async fn per_secret_passthrough_host_forwards_placeholder_unchanged() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.passthrough_hosts = vec![HostPattern::Exact("api.anthropic.com".into())];
         let config = make_config(vec![secret]);
         let mut handler = SecretsHandler::new(&config, "api.anthropic.com", true);
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         assert_eq!(&*output, input);
     }
 
-    #[test]
-    fn any_host_passthrough_forwards_disallowed_placeholder_unchanged() {
+    #[tokio::test]
+    async fn any_host_passthrough_forwards_disallowed_placeholder_unchanged() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.passthrough_hosts = vec![HostPattern::Any];
         let config = make_config(vec![secret]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         assert_eq!(&*output, input);
     }
 
@@ -4576,8 +4623,8 @@ mod tests {
         assert!(handler.is_empty());
     }
 
-    #[test]
-    fn passthrough_host_does_not_allow_other_disallowed_placeholders() {
+    #[tokio::test]
+    async fn passthrough_host_does_not_allow_other_disallowed_placeholders() {
         let mut passthrough = make_secret("$PASSTHROUGH", "real-secret-a", "api.openai.com");
         passthrough.passthrough_hosts = vec![HostPattern::Exact("api.anthropic.com".into())];
         let blocked = make_secret("$BLOCKED", "real-secret-b", "api.github.com");
@@ -4586,13 +4633,13 @@ mod tests {
 
         let input = b"GET / HTTP/1.1\r\nX-A: $PASSTHROUGH\r\nX-B: $BLOCKED\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn per_secret_passthrough_blocks_for_non_matching_host() {
+    #[tokio::test]
+    async fn per_secret_passthrough_blocks_for_non_matching_host() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.passthrough_hosts = vec![HostPattern::Exact("api.anthropic.com".into())];
         let config = make_config(vec![secret]);
@@ -4600,13 +4647,13 @@ mod tests {
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn passthrough_blocks_for_non_matching_host() {
+    #[tokio::test]
+    async fn passthrough_blocks_for_non_matching_host() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.passthrough_hosts = vec![HostPattern::Exact("api.anthropic.com".into())];
         let mut config = make_config(vec![secret]);
@@ -4615,26 +4662,26 @@ mod tests {
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::BlockAndLog
         );
     }
 
-    #[test]
-    fn global_block_and_terminate_marks_violation_as_terminating() {
+    #[tokio::test]
+    async fn global_block_and_terminate_marks_violation_as_terminating() {
         let mut config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         config.violation_action = SecretViolationAction::BlockAndTerminate;
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::BlockAndTerminate
         );
     }
 
-    #[test]
-    fn per_secret_block_and_terminate_marks_violation_as_terminating() {
+    #[tokio::test]
+    async fn per_secret_block_and_terminate_marks_violation_as_terminating() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.violation_action = Some(SecretViolationAction::BlockAndTerminate);
         let config = make_config(vec![secret]);
@@ -4642,13 +4689,13 @@ mod tests {
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::BlockAndTerminate
         );
     }
 
-    #[test]
-    fn disabled_body_substitution_preserves_placeholder_only_for_verified_allowed_host() {
+    #[tokio::test]
+    async fn disabled_body_substitution_preserves_placeholder_only_for_verified_allowed_host() {
         let body = b"{\"key\":\"$KEY\"}";
         for action in [
             SecretViolationAction::Block,
@@ -4704,7 +4751,7 @@ mod tests {
                             ]
                             .concat()
                         };
-                        let result = handler.substitute(&request);
+                        let result = handler.substitute(&request).await;
                         if pinned && host == "api.example.com" {
                             let output = result.unwrap();
                             if framing == "http2" {
@@ -4722,9 +4769,9 @@ mod tests {
         }
     }
 
-    #[test]
+    #[tokio::test]
     #[allow(deprecated)] // Both public names must enforce the same network policy.
-    fn placeholder_permission_keeps_substitution_and_blocking_independent() {
+    async fn placeholder_permission_keeps_substitution_and_blocking_independent() {
         for legacy in [None, Some(false), Some(true)] {
             let secret = crate::config::builder::SecretBuilder::new()
                 .env("API_KEY")
@@ -4740,43 +4787,46 @@ mod tests {
             let input = b"POST / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nContent-Length: 15\r\n\r\n{\"key\": \"$KEY\"}";
             let mut allowed = SecretsHandler::new(&config, "api.openai.com", true);
             let output =
-                String::from_utf8(allowed.substitute(input).unwrap().into_owned()).unwrap();
+                String::from_utf8(allowed.substitute(input).await.unwrap().into_owned()).unwrap();
             assert!(output.contains("Authorization: Bearer real-secret"));
             assert!(output.contains("{\"key\": \"$KEY\"}"));
             let mut placeholder_host = SecretsHandler::new(&config, "placeholder.example", true);
             if legacy.is_some() {
-                assert_eq!(placeholder_host.substitute(input).unwrap().as_ref(), input);
+                assert_eq!(
+                    placeholder_host.substitute(input).await.unwrap().as_ref(),
+                    input
+                );
             } else {
                 assert_eq!(
-                    placeholder_host.substitute(input).unwrap_err(),
+                    placeholder_host.substitute(input).await.unwrap_err(),
                     SecretViolationAction::Block
                 );
             }
             let mut forbidden = SecretsHandler::new(&config, "evil.example.com", true);
             assert_eq!(
-                forbidden.substitute(input).unwrap_err(),
+                forbidden.substitute(input).await.unwrap_err(),
                 SecretViolationAction::Block
             );
         }
     }
 
-    #[test]
-    fn body_injection_when_enabled() {
+    #[tokio::test]
+    async fn body_injection_when_enabled() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"POST / HTTP/1.1\r\nContent-Length: 15\r\n\r\n{\"key\": \"$KEY\"}";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         assert_eq!(
             String::from_utf8(output.into_owned()).unwrap(),
             "POST / HTTP/1.1\r\nContent-Length: 22\r\n\r\n{\"key\": \"real-secret\"}"
         );
     }
 
-    #[test]
-    fn body_injection_updates_content_length() {
+    #[tokio::test]
+    async fn body_injection_updates_content_length() {
         let mut secret = make_secret("$KEY", "a]longer]secret]value", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -4788,7 +4838,7 @@ mod tests {
             body.len(),
             body
         );
-        let output = handler.substitute(input.as_bytes()).unwrap();
+        let output = handler.substitute(input.as_bytes()).await.unwrap();
         let result = String::from_utf8(output.into_owned()).unwrap();
 
         let expected_body = "{\"key\": \"a]longer]secret]value\"}";
@@ -4796,8 +4846,8 @@ mod tests {
         assert!(result.contains(&format!("Content-Length: {}", expected_body.len())));
     }
 
-    #[test]
-    fn body_injection_buffers_until_content_length_complete() {
+    #[tokio::test]
+    async fn body_injection_buffers_until_content_length_complete() {
         let mut secret = make_secret("$KEY", "longer-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -4811,18 +4861,18 @@ mod tests {
         .into_bytes();
         chunk1.extend_from_slice(&body[..5]);
 
-        let out1 = handler.substitute(&chunk1).unwrap();
+        let out1 = handler.substitute(&chunk1).await.unwrap();
         assert!(out1.is_empty());
 
-        let out2 = handler.substitute(&body[5..]).unwrap();
+        let out2 = handler.substitute(&body[5..]).await.unwrap();
         let result = String::from_utf8(out2.into_owned()).unwrap();
         let expected_body = "{\"key\":\"longer-secret\"}";
         assert!(result.contains(expected_body));
         assert!(result.contains(&format!("Content-Length: {}", expected_body.len())));
     }
 
-    #[test]
-    fn body_injection_blocks_content_length_over_buffer_limit() {
+    #[tokio::test]
+    async fn body_injection_blocks_content_length_over_buffer_limit() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -4834,13 +4884,13 @@ mod tests {
         );
 
         assert_eq!(
-            handler.substitute(input.as_bytes()).unwrap_err(),
+            handler.substitute(input.as_bytes()).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn invalid_content_length_is_blocked() {
+    #[tokio::test]
+    async fn invalid_content_length_is_blocked() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -4850,26 +4900,26 @@ mod tests {
             b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: nope\r\n\r\nxx$KEYyy";
 
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn conflicting_content_lengths_are_blocked() {
+    #[tokio::test]
+    async fn conflicting_content_lengths_are_blocked() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 8\r\nContent-Length: 9\r\n\r\nxx$KEYyy";
 
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn body_injection_no_content_length_header() {
+    #[tokio::test]
+    async fn body_injection_no_content_length_header() {
         let mut secret = make_secret("$KEY", "longer-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -4879,22 +4929,22 @@ mod tests {
         // decodes and re-encodes chunked framing instead.
         let input =
             b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nF\r\n{\"key\": \"$KEY\"}\r\n0\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         let result = String::from_utf8(output.into_owned()).unwrap();
         assert!(!result.contains("$KEY"));
         assert!(result.contains("longer-secret"));
         assert!(!result.contains("Content-Length"));
     }
 
-    #[test]
-    fn chunked_body_injection_rewrites_split_placeholder_across_chunks() {
+    #[tokio::test]
+    async fn chunked_body_injection_rewrites_split_placeholder_across_chunks() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nxx$K\r\n2\r\nEY\r\n0\r\n\r\n";
-        let output = handler.substitute(input).unwrap().into_owned();
+        let output = handler.substitute(input).await.unwrap().into_owned();
         let (_, body) = split_http_body(&output);
         let (decoded, trailers, consumed) = decode_chunked_payload(body);
 
@@ -4903,8 +4953,8 @@ mod tests {
         assert_eq!(consumed, body.len());
     }
 
-    #[test]
-    fn chunked_body_injection_rewrites_placeholder_split_across_tls_reads() {
+    #[tokio::test]
+    async fn chunked_body_injection_rewrites_placeholder_split_across_tls_reads() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -4913,8 +4963,8 @@ mod tests {
         let chunk1 = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nxx$K\r\n";
         let chunk2 = b"2\r\nEY\r\n0\r\n\r\n";
 
-        let mut output = handler.substitute(chunk1).unwrap().into_owned();
-        output.extend_from_slice(handler.substitute(chunk2).unwrap().as_ref());
+        let mut output = handler.substitute(chunk1).await.unwrap().into_owned();
+        output.extend_from_slice(handler.substitute(chunk2).await.unwrap().as_ref());
         let (_, body) = split_http_body(&output);
         let (decoded, trailers, consumed) = decode_chunked_payload(body);
 
@@ -4923,8 +4973,8 @@ mod tests {
         assert_eq!(consumed, body.len());
     }
 
-    #[test]
-    fn chunked_body_injection_preserves_trailers_and_recurses_to_next_request() {
+    #[tokio::test]
+    async fn chunked_body_injection_preserves_trailers_and_recurses_to_next_request() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -4933,7 +4983,7 @@ mod tests {
         let mut input = b"POST /a HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n$KEY\r\n0\r\nX-Trailer: yes\r\n\r\n".to_vec();
         input.extend_from_slice(b"GET /b HTTP/1.1\r\nHost: api.openai.com\r\nAuth: $KEY\r\n\r\n");
 
-        let output = handler.substitute(&input).unwrap().into_owned();
+        let output = handler.substitute(&input).await.unwrap().into_owned();
         let (_, body_and_next) = split_http_body(&output);
         let (decoded, trailers, consumed) = decode_chunked_payload(body_and_next);
         let next_request = &body_and_next[consumed..];
@@ -4946,8 +4996,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn chunked_body_injection_blocks_content_encoded_placeholder() {
+    #[tokio::test]
+    async fn chunked_body_injection_blocks_content_encoded_placeholder() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -4956,13 +5006,13 @@ mod tests {
         let input = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n4\r\n$KEY\r\n0\r\n\r\n";
 
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn unsupported_transfer_encoding_chain_is_blocked() {
+    #[tokio::test]
+    async fn unsupported_transfer_encoding_chain_is_blocked() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -4971,13 +5021,13 @@ mod tests {
         let input = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: gzip, chunked\r\n\r\n4\r\n$KEY\r\n0\r\n\r\n";
 
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn transfer_encoding_with_content_length_is_blocked() {
+    #[tokio::test]
+    async fn transfer_encoding_with_content_length_is_blocked() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -4986,39 +5036,39 @@ mod tests {
         let input = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n4\r\n$KEY\r\n0\r\n\r\n";
 
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn split_chunked_body_payload_blocks_for_wrong_host() {
+    #[tokio::test]
+    async fn split_chunked_body_payload_blocks_for_wrong_host() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
         let input = b"POST / HTTP/1.1\r\nHost: evil.com\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n$K\r\n2\r\nEY\r\n0\r\n\r\n";
 
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn split_chunked_trailer_blocks_for_wrong_host() {
+    #[tokio::test]
+    async fn split_chunked_trailer_blocks_for_wrong_host() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
         let first = b"POST / HTTP/1.1\r\nHost: evil.com\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nX-Token: $K";
-        assert_eq!(handler.substitute(first).unwrap().as_ref(), first);
+        assert_eq!(handler.substitute(first).await.unwrap().as_ref(), first);
         assert_eq!(
-            handler.substitute(b"EY\r\n\r\n").unwrap_err(),
+            handler.substitute(b"EY\r\n\r\n").await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn split_chunked_trailer_preserves_placeholder_on_allowed_host() {
+    #[tokio::test]
+    async fn split_chunked_trailer_preserves_placeholder_on_allowed_host() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -5028,30 +5078,33 @@ mod tests {
         // rewrite path buffers this partial line, then forwards the placeholder
         // unchanged because this destination is allowed to receive the credential.
         let first = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nX-Token: $K";
-        let output = handler.substitute(first).unwrap();
+        let output = handler.substitute(first).await.unwrap();
         assert!(!output.as_ref().ends_with(b"$K"));
         assert_eq!(
-            handler.substitute(b"EY\r\n\r\n").unwrap().as_ref(),
+            handler.substitute(b"EY\r\n\r\n").await.unwrap().as_ref(),
             b"X-Token: $KEY\r\n\r\n"
         );
     }
 
-    #[test]
-    fn split_chunk_extension_blocks_for_wrong_host() {
+    #[tokio::test]
+    async fn split_chunk_extension_blocks_for_wrong_host() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
         let first =
             b"POST / HTTP/1.1\r\nHost: evil.com\r\nTransfer-Encoding: chunked\r\n\r\n1;token=$K";
-        assert_eq!(handler.substitute(first).unwrap().as_ref(), first);
+        assert_eq!(handler.substitute(first).await.unwrap().as_ref(), first);
         assert_eq!(
-            handler.substitute(b"EY\r\nx\r\n0\r\n\r\n").unwrap_err(),
+            handler
+                .substitute(b"EY\r\nx\r\n0\r\n\r\n")
+                .await
+                .unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn split_chunk_extension_blocks_during_body_rewrite() {
+    #[tokio::test]
+    async fn split_chunk_extension_blocks_during_body_rewrite() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![
@@ -5061,16 +5114,19 @@ mod tests {
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let first = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n1;token=$B";
-        let output = handler.substitute(first).unwrap();
+        let output = handler.substitute(first).await.unwrap();
         assert!(!output.as_ref().ends_with(b"$B"));
         assert_eq!(
-            handler.substitute(b"LOCKED\r\nx\r\n0\r\n\r\n").unwrap_err(),
+            handler
+                .substitute(b"LOCKED\r\nx\r\n0\r\n\r\n")
+                .await
+                .unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn chunked_passthrough_allows_split_metadata_placeholders() {
+    #[tokio::test]
+    async fn chunked_passthrough_allows_split_metadata_placeholders() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.passthrough_hosts = vec![HostPattern::Exact("evil.com".into())];
         let config = make_config(vec![secret]);
@@ -5082,12 +5138,15 @@ mod tests {
             b"EY\r\n\r\n",
         ];
         for fragment in fragments {
-            assert_eq!(handler.substitute(fragment).unwrap().as_ref(), fragment);
+            assert_eq!(
+                handler.substitute(fragment).await.unwrap().as_ref(),
+                fragment
+            );
         }
     }
 
-    #[test]
-    fn chunked_rewrite_substitutes_body_and_preserves_passthrough_trailer() {
+    #[tokio::test]
+    async fn chunked_rewrite_substitutes_body_and_preserves_passthrough_trailer() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         secret.passthrough_hosts = vec![HostPattern::Exact("api.openai.com".into())];
@@ -5095,7 +5154,7 @@ mod tests {
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n$KEY\r\n0\r\nX-Token: $KEY\r\n\r\n";
-        let output = handler.substitute(input).unwrap().into_owned();
+        let output = handler.substitute(input).await.unwrap().into_owned();
         let (_, body) = split_http_body(&output);
         let (decoded, trailers, consumed) = decode_chunked_payload(body);
 
@@ -5104,8 +5163,8 @@ mod tests {
         assert_eq!(consumed, body.len());
     }
 
-    #[test]
-    fn chunked_detection_does_not_join_distinct_protocol_locations() {
+    #[tokio::test]
+    async fn chunked_detection_does_not_join_distinct_protocol_locations() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
@@ -5113,11 +5172,11 @@ mod tests {
         // a chunk extension ends in `$K`, payload starts with `EY`, a later
         // payload ends in `$K`, and the trailer starts with `EY`.
         let input = b"POST / HTTP/1.1\r\nHost: evil.com\r\nTransfer-Encoding: chunked\r\n\r\n2;note=$K\r\nEY\r\n2\r\n$K\r\n0\r\nEY: yes\r\n\r\n";
-        assert_eq!(handler.substitute(input).unwrap().as_ref(), input);
+        assert_eq!(handler.substitute(input).await.unwrap().as_ref(), input);
     }
 
-    #[test]
-    fn basic_auth_placeholder_in_chunked_trailer_is_blocked() {
+    #[tokio::test]
+    async fn basic_auth_placeholder_in_chunked_trailer_is_blocked() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
@@ -5125,7 +5184,7 @@ mod tests {
         // detection must retain the encoded Basic-auth scan used by headers.
         let input = b"POST / HTTP/1.1\r\nHost: evil.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nAuthorization: Basic YWRtaW46JEtFWQ==\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
@@ -5158,8 +5217,8 @@ mod tests {
         assert_eq!(report.host.as_deref(), Some("evil.com"));
     }
 
-    #[test]
-    fn oversized_secret_placeholder_is_rejected() {
+    #[tokio::test]
+    async fn oversized_secret_placeholder_is_rejected() {
         let placeholder = "x".repeat(MAX_SECRET_PLACEHOLDER_BYTES + 1);
         let config = make_config(vec![make_secret(
             &placeholder,
@@ -5169,27 +5228,30 @@ mod tests {
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         assert_eq!(
-            handler.substitute(b"GET / HTTP/1.1\r\n\r\n").unwrap_err(),
+            handler
+                .substitute(b"GET / HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn header_only_substitution_preserves_content_length() {
+    #[tokio::test]
+    async fn header_only_substitution_preserves_content_length() {
         let config = make_config(vec![make_secret("$KEY", "longer-value", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input =
             b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nContent-Length: 5\r\n\r\nhello";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         let result = String::from_utf8(output.into_owned()).unwrap();
         // Body unchanged, Content-Length should stay 5.
         assert!(result.contains("Content-Length: 5"));
         assert!(result.ends_with("hello"));
     }
 
-    #[test]
-    fn eligible_secret_preserves_binary_body_without_placeholder() {
+    #[tokio::test]
+    async fn eligible_secret_preserves_binary_body_without_placeholder() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
@@ -5201,12 +5263,12 @@ mod tests {
         .into_bytes();
         input.extend_from_slice(&body);
 
-        let output = handler.substitute(&input).unwrap();
+        let output = handler.substitute(&input).await.unwrap();
         assert_eq!(&*output, input.as_slice());
     }
 
-    #[test]
-    fn body_injection_blocks_content_encoded_placeholder() {
+    #[tokio::test]
+    async fn body_injection_blocks_content_encoded_placeholder() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -5221,13 +5283,13 @@ mod tests {
         input.extend_from_slice(body);
 
         assert_eq!(
-            handler.substitute(&input).unwrap_err(),
+            handler.substitute(&input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn body_injection_blocks_split_content_encoded_placeholder() {
+    #[tokio::test]
+    async fn body_injection_blocks_split_content_encoded_placeholder() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -5235,26 +5297,26 @@ mod tests {
 
         let first = b"POST /git-upload-pack HTTP/1.1\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\n$K";
 
-        let output = handler.substitute(first).unwrap();
+        let output = handler.substitute(first).await.unwrap();
         assert_eq!(&*output, first.as_slice());
         assert_eq!(
-            handler.substitute(b"EY").unwrap_err(),
+            handler.substitute(b"EY").await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn eligible_secret_preserves_binary_chunk_without_placeholder() {
+    #[tokio::test]
+    async fn eligible_secret_preserves_binary_chunk_without_placeholder() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = [0x1f, 0x8b, 0x08, 0x00, 0xff, 0x00, 0x80, 0xfe];
-        let output = handler.substitute(&input).unwrap();
+        let output = handler.substitute(&input).await.unwrap();
         assert_eq!(&*output, input.as_slice());
     }
 
-    #[test]
-    fn body_injection_preserves_non_utf8_bytes() {
+    #[tokio::test]
+    async fn body_injection_preserves_non_utf8_bytes() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution.body = true;
         let config = make_config(vec![secret]);
@@ -5265,7 +5327,7 @@ mod tests {
             format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
         input.extend_from_slice(&body);
 
-        let output = handler.substitute(&input).unwrap().into_owned();
+        let output = handler.substitute(&input).await.unwrap().into_owned();
         let expected_body = [b"\xffreal-secret".as_slice(), &[0xfe]].concat();
         let expected = [
             format!(
@@ -5280,31 +5342,31 @@ mod tests {
         assert_eq!(output, expected);
     }
 
-    #[test]
-    fn no_secrets_passthrough() {
+    #[tokio::test]
+    async fn no_secrets_passthrough() {
         let config = make_config(vec![]);
         let mut handler = SecretsHandler::new(&config, "anything.com", true);
 
         let input = b"GET / HTTP/1.1\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         assert_eq!(&*output, input);
     }
 
-    #[test]
-    fn require_tls_identity_blocks_on_non_intercepted() {
+    #[tokio::test]
+    async fn require_tls_identity_blocks_on_non_intercepted() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         // tls_intercepted = false — secret requires TLS identity
         let mut handler = SecretsHandler::new(&config, "api.openai.com", false);
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn new_plain_http_blocks_require_tls_identity_secrets() {
+    #[tokio::test]
+    async fn new_plain_http_blocks_require_tls_identity_secrets() {
         // new_plain_http must NOT substitute require_tls_identity=true secrets
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let shared = SharedState::new(4);
@@ -5315,13 +5377,13 @@ mod tests {
 
         let input = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 4\r\n\r\n$KEY";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn new_plain_http_substitutes_when_tls_identity_not_required() {
+    #[tokio::test]
+    async fn new_plain_http_substitutes_when_tls_identity_not_required() {
         // new_plain_http MUST substitute secrets with require_tls_identity=false
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.require_tls_identity = false;
@@ -5333,12 +5395,12 @@ mod tests {
             SecretsHandler::new_plain_http(&config, "api.openai.com", IpAddr::V4(ip), &shared);
 
         let input = b"POST / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: api.openai.com\r\nContent-Length: 4\r\n\r\n$KEY";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         assert_eq!(output.as_ref(), b"POST / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: api.openai.com\r\nContent-Length: 4\r\n\r\n$KEY");
     }
 
-    #[test]
-    fn new_plain_http_invalid_host_blocks_host_bound_secret() {
+    #[tokio::test]
+    async fn new_plain_http_invalid_host_blocks_host_bound_secret() {
         // Host could not be proven: a host-bound secret must not be substituted,
         // and its placeholder must not leak unchanged to the server.
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
@@ -5348,11 +5410,11 @@ mod tests {
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
         // violation_action is Block, so the placeholder is blocked, not forwarded.
-        assert!(handler.substitute(input).is_err());
+        assert!(handler.substitute(input).await.is_err());
     }
 
-    #[test]
-    fn new_plain_http_invalid_host_substitutes_when_all_secrets_any() {
+    #[tokio::test]
+    async fn new_plain_http_invalid_host_substitutes_when_all_secrets_any() {
         // When every secret allows HostPattern::Any the host is irrelevant, so
         // substitution is allowed even with no provable host.
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
@@ -5362,7 +5424,7 @@ mod tests {
         let mut handler = SecretsHandler::new_plain_http_invalid_host(&config);
 
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         assert!(
             String::from_utf8(output.into_owned())
                 .unwrap()
@@ -5370,8 +5432,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn new_plain_http_invalid_host_blocks_any_secret_when_mixed() {
+    #[tokio::test]
+    async fn new_plain_http_invalid_host_blocks_any_secret_when_mixed() {
         // The all-Any exception is all-or-nothing: a single host-bound secret
         // alongside an Any secret makes every secret ineligible.
         let mut any_secret = make_secret("$ANY", "any-value", "api.openai.com");
@@ -5384,11 +5446,11 @@ mod tests {
 
         // Even the Any secret's placeholder is now blocked, not substituted.
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $ANY\r\n\r\n";
-        assert!(handler.substitute(input).is_err());
+        assert!(handler.substitute(input).await.is_err());
     }
 
-    #[test]
-    fn opaque_prefix_never_receives_secret_substitution() {
+    #[tokio::test]
+    async fn opaque_prefix_never_receives_secret_substitution() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.require_tls_identity = false;
         secret.allowed_hosts = vec![HostPattern::Any];
@@ -5396,22 +5458,25 @@ mod tests {
         let mut handler = SecretsHandler::new_plain_http_invalid_host(&config);
         let input = b"BINARY3 v1\0opaque\r\nAuthorization: $KEY\r\n\r\n";
 
-        assert_eq!(handler.substitute(input).unwrap().as_ref(), input);
+        assert_eq!(handler.substitute(input).await.unwrap().as_ref(), input);
     }
 
-    #[test]
-    fn opaque_prefix_blocks_basic_auth_encoded_placeholder() {
+    #[tokio::test]
+    async fn opaque_prefix_blocks_basic_auth_encoded_placeholder() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.require_tls_identity = false;
         let config = make_config(vec![secret]);
         let mut handler = SecretsHandler::new_plain_http_invalid_host(&config);
         let input = b"BINARY3 v1\0\r\nAuthorization: Basic dXNlcjokS0VZ\r\n\r\n";
 
-        assert_eq!(handler.substitute(input), Err(SecretViolationAction::Block));
+        assert_eq!(
+            handler.substitute(input).await,
+            Err(SecretViolationAction::Block)
+        );
     }
 
-    #[test]
-    fn opaque_prefix_blocks_basic_auth_split_after_long_prefix() {
+    #[tokio::test]
+    async fn opaque_prefix_blocks_basic_auth_split_after_long_prefix() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.require_tls_identity = false;
         let config = make_config(vec![secret]);
@@ -5423,27 +5488,29 @@ mod tests {
         let first = format!("BINARY3 v1\0\r\nAuthorization: Basic {encoded_prefix}");
 
         assert_eq!(
-            handler.substitute(first.as_bytes()).unwrap(),
+            handler.substitute(first.as_bytes()).await.unwrap(),
             first.as_bytes()
         );
         assert_eq!(
-            handler.substitute(format!("{}\r\n\r\n", &encoded[encoded_prefix.len()..]).as_bytes()),
+            handler
+                .substitute(format!("{}\r\n\r\n", &encoded[encoded_prefix.len()..]).as_bytes())
+                .await,
             Err(SecretViolationAction::Block)
         );
     }
 
-    #[test]
-    fn opaque_prefix_forwards_oversized_authorization_like_data() {
+    #[tokio::test]
+    async fn opaque_prefix_forwards_oversized_authorization_like_data() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new_plain_http_invalid_host(&config);
         let mut input = b"BINARY3 v1\0\r\naUtHoRiZaTiOn: ".to_vec();
         input.resize(input.len() + MAX_HTTP_HEADER_BYTES + 1, b'x');
 
-        assert_eq!(handler.substitute(&input).unwrap(), input.as_slice());
+        assert_eq!(handler.substitute(&input).await.unwrap(), input.as_slice());
     }
 
-    #[test]
-    fn opaque_prefix_blocks_oversized_basic_auth_split_placeholder() {
+    #[tokio::test]
+    async fn opaque_prefix_blocks_oversized_basic_auth_split_placeholder() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new_plain_http_invalid_host(&config);
         let decoded_prefix = vec![b'x'; 3 * (MAX_HTTP_HEADER_BYTES / 4 + 1)];
@@ -5452,100 +5519,104 @@ mod tests {
         let first = format!("BINARY3 v1\0\r\nAuthorization: Basic {encoded_prefix}");
 
         assert_eq!(
-            handler.substitute(first.as_bytes()).unwrap(),
+            handler.substitute(first.as_bytes()).await.unwrap(),
             first.as_bytes()
         );
         assert_eq!(
-            handler.substitute(format!("{}\r\n", &encoded[encoded_prefix.len()..]).as_bytes()),
+            handler
+                .substitute(format!("{}\r\n", &encoded[encoded_prefix.len()..]).as_bytes())
+                .await,
             Err(SecretViolationAction::Block)
         );
     }
 
-    #[test]
-    fn opaque_prefix_blocks_basic_auth_with_split_header_name() {
+    #[tokio::test]
+    async fn opaque_prefix_blocks_basic_auth_with_split_header_name() {
         let config = make_config(vec![make_secret("$", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new_plain_http_invalid_host(&config);
         let first = b"BINARY3 v1\0opaque\r\nAuthorizatio";
 
-        assert_eq!(handler.substitute(first).unwrap(), &first[..]);
+        assert_eq!(handler.substitute(first).await.unwrap(), &first[..]);
         assert_eq!(
-            handler.substitute(b"n: Basic dXNlcjok\r\n\r\n"),
+            handler.substitute(b"n: Basic dXNlcjok\r\n\r\n").await,
             Err(SecretViolationAction::Block)
         );
     }
 
-    #[test]
-    fn opaque_prefix_blocks_placeholder_split_across_writes() {
+    #[tokio::test]
+    async fn opaque_prefix_blocks_placeholder_split_across_writes() {
         let mut secret = make_secret("$MSB_KEY", "real-secret", "api.openai.com");
         secret.require_tls_identity = false;
         let config = make_config(vec![secret]);
         let mut handler = SecretsHandler::new_plain_http_invalid_host(&config);
 
         assert_eq!(
-            handler.substitute(b"BINARY3 v1\0opaque $MS").unwrap(),
+            handler.substitute(b"BINARY3 v1\0opaque $MS").await.unwrap(),
             &b"BINARY3 v1\0opaque $MS"[..]
         );
         assert_eq!(
-            handler.substitute(b"B_KEY\0request"),
+            handler.substitute(b"B_KEY\0request").await,
             Err(SecretViolationAction::Block)
         );
     }
 
-    #[test]
-    fn opaque_prefix_keeps_later_ascii_writes_opaque() {
+    #[tokio::test]
+    async fn opaque_prefix_keeps_later_ascii_writes_opaque() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new_plain_http_invalid_host(&config);
 
         assert_eq!(
-            handler.substitute(b"BINARY3 v1\0opaque").unwrap(),
+            handler.substitute(b"BINARY3 v1\0opaque").await.unwrap(),
             &b"BINARY3 v1\0opaque"[..]
         );
-        assert_eq!(handler.substitute(b"PING").unwrap(), &b"PING"[..]);
+        assert_eq!(handler.substitute(b"PING").await.unwrap(), &b"PING"[..]);
     }
 
-    #[test]
-    fn tab_delimited_non_http_prefix_is_not_buffered() {
+    #[tokio::test]
+    async fn tab_delimited_non_http_prefix_is_not_buffered() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new_plain_http_invalid_host(&config);
 
         assert_eq!(
-            handler.substitute(b"PING\tpayload").unwrap(),
+            handler.substitute(b"PING\tpayload").await.unwrap(),
             &b"PING\tpayload"[..]
         );
     }
 
-    #[test]
-    fn opaque_prefix_uses_connection_policy() {
+    #[tokio::test]
+    async fn opaque_prefix_uses_connection_policy() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "a.example")]);
         let mut handler = plain_http_policy_handler(&config);
 
         assert_eq!(
-            handler.substitute(b"AMQP\0\0\x09\x01").unwrap(),
+            handler.substitute(b"AMQP\0\0\x09\x01").await.unwrap(),
             &b"AMQP\0\0\x09\x01"[..]
         );
         assert_eq!(
-            handler.substitute(b"PING HTTP/1.1").unwrap(),
+            handler.substitute(b"PING HTTP/1.1").await.unwrap(),
             &b"PING HTTP/1.1"[..]
         );
         assert_eq!(
-            handler.substitute(b" $KEY"),
+            handler.substitute(b" $KEY").await,
             Err(SecretViolationAction::Block)
         );
     }
 
-    #[test]
-    fn http_shaped_binary_control_is_blocked_when_authority_is_required() {
+    #[tokio::test]
+    async fn http_shaped_binary_control_is_blocked_when_authority_is_required() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "a.example")]);
         let mut handler = plain_http_policy_handler(&config);
 
         assert_eq!(
-            handler.substitute(b"GET\0 / HTTP/1.1\r\nHost: b.example\r\n\r\n"),
+            handler
+                .substitute(b"GET\0 / HTTP/1.1\r\nHost: b.example\r\n\r\n")
+                .await,
             Err(SecretViolationAction::Block)
         );
     }
 
-    #[test]
-    fn basic_auth_decodes_substitutes_and_reencodes_credentials() {
+    #[tokio::test]
+    async fn basic_auth_decodes_substitutes_and_reencodes_credentials() {
         let mut user = make_secret("$MSB_USER", "alice", "api.openai.com");
         user.env_var = "USER".into();
         user.substitution = basic_auth_only();
@@ -5557,7 +5628,7 @@ mod tests {
 
         let encoded = BASE64.encode(b"$MSB_USER:$MSB_PASSWORD");
         let input = format!("GET / HTTP/1.1\r\nAuthorization: Basic {encoded}\r\n\r\n");
-        let output = handler.substitute(input.as_bytes()).unwrap();
+        let output = handler.substitute(input.as_bytes()).await.unwrap();
         let result = String::from_utf8(output.into_owned()).unwrap();
 
         assert!(result.contains(&format!(
@@ -5568,8 +5639,8 @@ mod tests {
         assert!(!result.contains("$MSB_PASSWORD"));
     }
 
-    #[test]
-    fn basic_auth_encoded_placeholder_is_blocked_for_wrong_host() {
+    #[tokio::test]
+    async fn basic_auth_encoded_placeholder_is_blocked_for_wrong_host() {
         let mut secret = make_secret("$MSB_PASSWORD", "s3cr3t", "api.openai.com");
         secret.substitution = basic_auth_only();
         let config = make_config(vec![secret]);
@@ -5579,13 +5650,13 @@ mod tests {
         let input = format!("GET / HTTP/1.1\r\nAuthorization: Basic {encoded}\r\n\r\n");
 
         assert_eq!(
-            handler.substitute(input.as_bytes()).unwrap_err(),
+            handler.substitute(input.as_bytes()).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn basic_auth_encoded_placeholder_is_not_replaced_when_scope_disabled() {
+    #[tokio::test]
+    async fn basic_auth_encoded_placeholder_is_not_replaced_when_scope_disabled() {
         let mut secret = make_secret("$MSB_PASSWORD", "s3cr3t", "api.openai.com");
         secret.substitution = SecretSubstitution {
             headers: false,
@@ -5599,13 +5670,13 @@ mod tests {
         let encoded = BASE64.encode(b"user:$MSB_PASSWORD");
         let input = format!("GET / HTTP/1.1\r\nAuthorization: Basic {encoded}\r\n\r\n");
         assert_eq!(
-            handler.substitute(input.as_bytes()).unwrap().as_ref(),
+            handler.substitute(input.as_bytes()).await.unwrap().as_ref(),
             input.as_bytes()
         );
     }
 
-    #[test]
-    fn query_params_substitution() {
+    #[tokio::test]
+    async fn query_params_substitution() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution = SecretSubstitution {
             headers: false,
@@ -5617,15 +5688,15 @@ mod tests {
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"GET /api?key=$KEY HTTP/1.1\r\nHost: api.openai.com\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         let result = String::from_utf8(output.into_owned()).unwrap();
         // Request line should be substituted.
         assert!(result.contains("GET /api?key=real-secret HTTP/1.1"));
         // Other headers should NOT be substituted.
     }
 
-    #[test]
-    fn query_params_do_not_substitute_path() {
+    #[tokio::test]
+    async fn query_params_do_not_substitute_path() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.substitution = SecretSubstitution {
             headers: false,
@@ -5637,48 +5708,48 @@ mod tests {
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"GET /path/$KEY?token=$KEY HTTP/1.1\r\nHost: api.openai.com\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
         let result = String::from_utf8(output.into_owned()).unwrap();
 
         assert!(result.contains("GET /path/$KEY?token=real-secret HTTP/1.1"));
     }
 
-    #[test]
-    fn header_injection_does_not_substitute_request_line_query() {
+    #[tokio::test]
+    async fn header_injection_does_not_substitute_request_line_query() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let input = b"GET /api?key=$KEY HTTP/1.1\r\nHost: api.openai.com\r\n\r\n";
-        assert_eq!(handler.substitute(input).unwrap().as_ref(), input);
+        assert_eq!(handler.substitute(input).await.unwrap().as_ref(), input);
     }
 
-    #[test]
-    fn url_encoded_placeholder_in_query_blocks_for_wrong_host() {
+    #[tokio::test]
+    async fn url_encoded_placeholder_in_query_blocks_for_wrong_host() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
         // `%24KEY` is the URL-encoded form of `$KEY`.
         let input = b"GET /api?token=%24KEY HTTP/1.1\r\nHost: evil.com\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn url_encoded_placeholder_in_body_blocks_for_wrong_host() {
+    #[tokio::test]
+    async fn url_encoded_placeholder_in_body_blocks_for_wrong_host() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
         let input = b"POST / HTTP/1.1\r\nContent-Length: 13\r\n\r\nkey=%24KEY&x=1";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn json_escaped_placeholder_in_body_blocks_for_wrong_host() {
+    #[tokio::test]
+    async fn json_escaped_placeholder_in_body_blocks_for_wrong_host() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
@@ -5686,28 +5757,28 @@ mod tests {
         let input =
             b"POST / HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"k\":\"\\u0024KEY\"}";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn split_url_encoded_placeholder_blocks_for_wrong_host() {
+    #[tokio::test]
+    async fn split_url_encoded_placeholder_blocks_for_wrong_host() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
         let chunk1 = b"POST / HTTP/1.1\r\nHost: evil.com\r\nContent-Length: 14\r\n\r\nkey=%24K";
         let chunk2 = b"EY&x=1";
 
-        assert!(handler.substitute(chunk1).is_ok());
+        assert!(handler.substitute(chunk1).await.is_ok());
         assert_eq!(
-            handler.substitute(chunk2).unwrap_err(),
+            handler.substitute(chunk2).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn split_json_escaped_placeholder_blocks_for_wrong_host() {
+    #[tokio::test]
+    async fn split_json_escaped_placeholder_blocks_for_wrong_host() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
@@ -5715,15 +5786,15 @@ mod tests {
             b"POST / HTTP/1.1\r\nHost: evil.com\r\nContent-Length: 17\r\n\r\n{\"k\":\"\\u0024K";
         let chunk2 = b"EY\"}";
 
-        assert!(handler.substitute(chunk1).is_ok());
+        assert!(handler.substitute(chunk1).await.is_ok());
         assert_eq!(
-            handler.substitute(chunk2).unwrap_err(),
+            handler.substitute(chunk2).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn placeholder_split_across_writes_blocks_for_wrong_host() {
+    #[tokio::test]
+    async fn placeholder_split_across_writes_blocks_for_wrong_host() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
@@ -5732,16 +5803,16 @@ mod tests {
         let second = b"EY\r\nHost: evil.com\r\n\r\n";
 
         // The first chunk doesn't contain the full placeholder, so it forwards.
-        assert!(handler.substitute(first).is_ok());
+        assert!(handler.substitute(first).await.is_ok());
         // The second chunk completes the placeholder when stitched with the tail.
         assert_eq!(
-            handler.substitute(second).unwrap_err(),
+            handler.substitute(second).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn split_headers_do_not_leak_header_secret_into_body() {
+    #[tokio::test]
+    async fn split_headers_do_not_leak_header_secret_into_body() {
         let config = make_config(vec![make_passthrough_secret(
             "$KEY",
             "real-secret",
@@ -5750,11 +5821,11 @@ mod tests {
         let mut handler = SecretsHandler::new(&config, "example.com", true);
 
         let chunk1 = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 8\r\n";
-        let out1 = handler.substitute(chunk1).unwrap();
+        let out1 = handler.substitute(chunk1).await.unwrap();
         assert!(out1.is_empty());
 
         let chunk2 = b"\r\nxx$KEYyy";
-        let out2 = handler.substitute(chunk2).unwrap();
+        let out2 = handler.substitute(chunk2).await.unwrap();
         let result = String::from_utf8(out2.into_owned()).unwrap();
 
         assert!(result.contains("xx$KEYyy"));
@@ -5779,8 +5850,8 @@ mod tests {
         assert!(!json_escaped_contains(b"KEY", b"$KEY"));
     }
 
-    #[test]
-    fn body_in_separate_chunk_preserves_non_utf8_bytes() {
+    #[tokio::test]
+    async fn body_in_separate_chunk_preserves_non_utf8_bytes() {
         // substitute() is called once per chunk from the TLS stream. A
         // single HTTP request can arrive as (headers) then (body) in
         // separate calls; the second call carries body bytes with no
@@ -5801,7 +5872,7 @@ mod tests {
 
         // Chunk 1: headers only; Content-Length announces 13 body bytes.
         let chunk1 = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 13\r\n\r\n";
-        handler.substitute(chunk1).unwrap();
+        handler.substitute(chunk1).await.unwrap();
 
         // Chunk 2: 13 body bytes, no boundary marker. `$KEY` sits between
         // 0xff / 0xfe bytes so misclassification corrupts both.
@@ -5810,12 +5881,12 @@ mod tests {
         body.extend_from_slice(&[0x81, 0xc1, 0xee, 0xef]);
         assert_eq!(body.len(), 13);
 
-        let out = handler.substitute(&body).unwrap();
+        let out = handler.substitute(&body).await.unwrap();
         assert_eq!(out.as_ref(), body.as_slice());
     }
 
-    #[test]
-    fn body_split_across_two_chunks_round_trips() {
+    #[tokio::test]
+    async fn body_split_across_two_chunks_round_trips() {
         // Body bytes arrive across two substitute() calls: the first chunk
         // carries headers + the first slice of body, the second chunk
         // carries the remainder. Both halves must pass through byte-for-byte
@@ -5840,7 +5911,7 @@ mod tests {
             b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 15\r\n\r\n".to_vec();
         chunk1.extend_from_slice(&body[..5]);
 
-        let out1 = handler.substitute(&chunk1).unwrap();
+        let out1 = handler.substitute(&chunk1).await.unwrap();
         let boundary = out1
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
@@ -5848,12 +5919,12 @@ mod tests {
             .unwrap();
         assert_eq!(&out1[boundary..], &body[..5]);
 
-        let out2 = handler.substitute(&body[5..]).unwrap();
+        let out2 = handler.substitute(&body[5..]).await.unwrap();
         assert_eq!(out2.as_ref(), &body[5..]);
     }
 
-    #[test]
-    fn framing_state_resets_after_request_completes() {
+    #[tokio::test]
+    async fn framing_state_resets_after_request_completes() {
         // Once a body has been fully forwarded, the next chunk must be
         // parsed as a fresh request — not continued as body. A regression
         // here would silently treat the next request line as body bytes.
@@ -5864,17 +5935,17 @@ mod tests {
         let mut chunk1 =
             b"POST /a HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n".to_vec();
         chunk1.extend_from_slice(&body);
-        handler.substitute(&chunk1).unwrap();
+        handler.substitute(&chunk1).await.unwrap();
 
         // Second request on the same connection. With state correctly reset
         // to AwaitingHeaders, this is parsed normally and forwarded.
         let chunk2 = b"GET /b HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        let out2 = handler.substitute(chunk2).unwrap();
+        let out2 = handler.substitute(chunk2).await.unwrap();
         assert_eq!(out2.as_ref(), chunk2.as_slice());
     }
 
-    #[test]
-    fn violation_detected_in_body_continuation_chunk() {
+    #[tokio::test]
+    async fn violation_detected_in_body_continuation_chunk() {
         // Placeholder bytes for a host that is not allowed to receive the
         // real secret arrive in a body-continuation chunk. The body-only
         // path must still run violation detection.
@@ -5882,17 +5953,17 @@ mod tests {
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
         let chunk1 = b"POST /a HTTP/1.1\r\nHost: evil.com\r\nContent-Length: 16\r\n\r\n";
-        handler.substitute(chunk1).unwrap();
+        handler.substitute(chunk1).await.unwrap();
 
         let chunk2 = b"prefix:$KEY:suffix";
         assert_eq!(
-            handler.substitute(chunk2).unwrap_err(),
+            handler.substitute(chunk2).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn header_only_secret_preserves_placeholder_in_body_continuation_chunk() {
+    #[tokio::test]
+    async fn header_only_secret_preserves_placeholder_in_body_continuation_chunk() {
         // Security regression: a secret with the default substitution scopes
         // (substitute_headers=true, substitute_body=false) must NOT substitute its
         // placeholder when the placeholder appears in body bytes. Without
@@ -5905,17 +5976,17 @@ mod tests {
 
         // Chunk 1: headers only. Content-Length announces 24 body bytes.
         let chunk1 = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 24\r\n\r\n";
-        handler.substitute(chunk1).unwrap();
+        handler.substitute(chunk1).await.unwrap();
 
         // Chunk 2: ASCII body containing a literal `$KEY` token. The
         // placeholder must remain unchanged, never replaced with the secret value.
         let body = b"prefix:$KEY:more-padding";
         assert_eq!(body.len(), 24);
-        assert_eq!(handler.substitute(body).unwrap().as_ref(), body);
+        assert_eq!(handler.substitute(body).await.unwrap().as_ref(), body);
     }
 
-    #[test]
-    fn pipelined_request_in_body_continuation_chunk_is_substituted() {
+    #[tokio::test]
+    async fn pipelined_request_in_body_continuation_chunk_is_substituted() {
         // HTTP/1.1 pipelining: request 1's body ends partway through chunk
         // 2 and request 2's headers follow in the same chunk. Without
         // recursion into the spillover, request 2's bytes are forwarded
@@ -5928,14 +5999,14 @@ mod tests {
         let mut chunk1 =
             b"POST /a HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n".to_vec();
         chunk1.extend_from_slice(b"abcd");
-        handler.substitute(&chunk1).unwrap();
+        handler.substitute(&chunk1).await.unwrap();
 
         // Chunk 2: last body byte, then a complete pipelined request with
         // `$KEY` in a header.
         let mut chunk2 = b"e".to_vec();
         chunk2.extend_from_slice(b"GET /b HTTP/1.1\r\nHost: example.com\r\nAuth: $KEY\r\n\r\n");
 
-        let out = handler.substitute(&chunk2).unwrap();
+        let out = handler.substitute(&chunk2).await.unwrap();
 
         let mut expected = b"e".to_vec();
         expected.extend_from_slice(
@@ -5944,8 +6015,8 @@ mod tests {
         assert_eq!(out.as_ref(), expected.as_slice());
     }
 
-    #[test]
-    fn pipelined_request_in_same_chunk_as_headers_is_substituted() {
+    #[tokio::test]
+    async fn pipelined_request_in_same_chunk_as_headers_is_substituted() {
         // Headers-path pipelining: a single chunk carries request 1's
         // headers + complete body + the start of request 2. The header
         // parser must scope the body to Content-Length and recurse on
@@ -5959,7 +6030,7 @@ mod tests {
         chunk.extend_from_slice(b"abcde");
         chunk.extend_from_slice(b"GET /b HTTP/1.1\r\nHost: example.com\r\nAuth: $KEY\r\n\r\n");
 
-        let out = handler.substitute(&chunk).unwrap();
+        let out = handler.substitute(&chunk).await.unwrap();
 
         let mut expected =
             b"POST /a HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n".to_vec();
@@ -5970,8 +6041,8 @@ mod tests {
         assert_eq!(out.as_ref(), expected.as_slice());
     }
 
-    #[test]
-    fn three_pipelined_requests_in_one_chunk_all_substitute() {
+    #[tokio::test]
+    async fn three_pipelined_requests_in_one_chunk_all_substitute() {
         // Three pipelined requests in one chunk. The recursion nests
         // twice. Each request has a substitutable placeholder in a
         // header that must be replaced.
@@ -5988,7 +6059,7 @@ mod tests {
         chunk.extend_from_slice(r2);
         chunk.extend_from_slice(r3);
 
-        let out = handler.substitute(&chunk).unwrap();
+        let out = handler.substitute(&chunk).await.unwrap();
 
         let r1_out = b"POST /a HTTP/1.1\r\nHost: example.com\r\nAuth: real-secret\r\nContent-Length: 3\r\n\r\nbod";
         let r2_out = b"PUT /b HTTP/1.1\r\nHost: example.com\r\nAuth: real-secret\r\nContent-Length: 2\r\n\r\nXY";
@@ -6001,8 +6072,8 @@ mod tests {
         assert_eq!(out.as_ref(), expected.as_slice());
     }
 
-    #[test]
-    fn pipelined_spillover_without_substitution_stays_zero_copy() {
+    #[tokio::test]
+    async fn pipelined_spillover_without_substitution_stays_zero_copy() {
         // No eligible secret matches this host; the chunk just needs to
         // be forwarded. Even with a pipelined boundary inside the chunk,
         // the output should be the original borrowed slice (no allocation).
@@ -6015,13 +6086,13 @@ mod tests {
         chunk.extend_from_slice(r1);
         chunk.extend_from_slice(r2);
 
-        let out = handler.substitute(&chunk).unwrap();
+        let out = handler.substitute(&chunk).await.unwrap();
         assert!(matches!(out, Cow::Borrowed(_)));
         assert_eq!(out.as_ref(), chunk.as_slice());
     }
 
-    #[test]
-    fn violation_in_pipelined_next_request_basic_auth_is_detected() {
+    #[tokio::test]
+    async fn violation_in_pipelined_next_request_basic_auth_is_detected() {
         // Request 1's body ends in this chunk and request 2's headers
         // follow. Request 2 carries `Authorization: Basic <b64>` whose
         // decoded credentials contain a placeholder for a host that is
@@ -6033,7 +6104,7 @@ mod tests {
         let mut handler = SecretsHandler::new(&config, "evil.com", true);
 
         let chunk1 = b"POST /a HTTP/1.1\r\nHost: evil.com\r\nContent-Length: 3\r\n\r\n";
-        handler.substitute(chunk1).unwrap();
+        handler.substitute(chunk1).await.unwrap();
 
         // base64("admin:$KEY") = "YWRtaW46JEtFWQ==" - no literal `$KEY` in the
         // encoded form, so byte-level scanning over the body chunk misses it.
@@ -6042,13 +6113,13 @@ mod tests {
             b"POST /b HTTP/1.1\r\nHost: evil.com\r\nAuthorization: Basic YWRtaW46JEtFWQ==\r\n\r\n",
         );
         assert_eq!(
-            handler.substitute(&chunk2).unwrap_err(),
+            handler.substitute(&chunk2).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn pipelined_get_without_content_length_recurses_into_next_request() {
+    #[tokio::test]
+    async fn pipelined_get_without_content_length_recurses_into_next_request() {
         // Per RFC 9112 §6.3 case 6, a request with no Content-Length and no
         // Transfer-Encoding has a zero-length body. Any trailing bytes are
         // the start of the next pipelined request, not body of this one.
@@ -6060,7 +6131,7 @@ mod tests {
         let mut chunk = b"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec();
         chunk.extend_from_slice(b"GET /b HTTP/1.1\r\nHost: example.com\r\nAuth: $KEY\r\n\r\n");
 
-        let out = handler.substitute(&chunk).unwrap();
+        let out = handler.substitute(&chunk).await.unwrap();
 
         let mut expected = b"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec();
         expected.extend_from_slice(
@@ -6069,8 +6140,8 @@ mod tests {
         assert_eq!(out.as_ref(), expected.as_slice());
     }
 
-    #[test]
-    fn substitution_resumes_after_chunked_request_body_terminator() {
+    #[tokio::test]
+    async fn substitution_resumes_after_chunked_request_body_terminator() {
         // A chunked-encoded request must not poison the connection state.
         // After the chunked body terminator (`0\r\n\r\n`), the next bytes
         // are the start of a fresh request whose headers must be parsed
@@ -6081,14 +6152,14 @@ mod tests {
 
         // Chunk 1: request 1 headers with `Transfer-Encoding: chunked`.
         let chunk1 = b"POST /a HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
-        handler.substitute(chunk1).unwrap();
+        handler.substitute(chunk1).await.unwrap();
 
         // Chunk 2: a 5-byte chunk (`hello`), the chunked terminator, then
         // a pipelined request with `$KEY` in a header.
         let mut chunk2 = b"5\r\nhello\r\n0\r\n\r\n".to_vec();
         chunk2.extend_from_slice(b"GET /b HTTP/1.1\r\nHost: example.com\r\nAuth: $KEY\r\n\r\n");
 
-        let out = handler.substitute(&chunk2).unwrap();
+        let out = handler.substitute(&chunk2).await.unwrap();
 
         let mut expected = b"5\r\nhello\r\n0\r\n\r\n".to_vec();
         expected.extend_from_slice(
@@ -6097,8 +6168,8 @@ mod tests {
         assert_eq!(out.as_ref(), expected.as_slice());
     }
 
-    #[test]
-    fn exact_host_requires_dns_pin_for_tls_intercepted_secret() {
+    #[tokio::test]
+    async fn exact_host_requires_dns_pin_for_tls_intercepted_secret() {
         let ip = Ipv4Addr::new(203, 0, 113, 10);
         let shared = SharedState::new(16);
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
@@ -6107,14 +6178,14 @@ mod tests {
 
         let input = b"GET / HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer $KEY\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
 
         cache_host(&shared, "api.openai.com", ip);
         let mut handler =
             SecretsHandler::new_tls_intercepted(&config, "api.openai.com", IpAddr::V4(ip), &shared);
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
 
         assert!(
             String::from_utf8(output.into_owned())
@@ -6123,8 +6194,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn any_host_bypasses_dns_pin_for_tls_intercepted_secret() {
+    #[tokio::test]
+    async fn any_host_bypasses_dns_pin_for_tls_intercepted_secret() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.allowed_hosts = vec![HostPattern::Any];
         let config = make_config(vec![secret]);
@@ -6138,7 +6209,7 @@ mod tests {
 
         let input =
             b"GET / HTTP/1.1\r\nHost: unresolved.example\r\nAuthorization: Bearer $KEY\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
 
         assert!(
             String::from_utf8(output.into_owned())
@@ -6147,8 +6218,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn host_alias_matches_gateway_without_dns_pin() {
+    #[tokio::test]
+    async fn host_alias_matches_gateway_without_dns_pin() {
         let gateway = Ipv4Addr::new(192, 0, 2, 1);
         let shared = SharedState::new(16);
         shared.set_gateway_ips(Some(gateway), None);
@@ -6165,7 +6236,7 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer $KEY\r\n\r\n",
             crate::HOST_ALIAS
         );
-        let output = handler.substitute(input.as_bytes()).unwrap();
+        let output = handler.substitute(input.as_bytes()).await.unwrap();
 
         assert!(
             String::from_utf8(output.into_owned())
@@ -6174,8 +6245,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tls_ip_authority_compares_addresses_without_allowing_hostname_fronting() {
+    #[tokio::test]
+    async fn tls_ip_authority_compares_addresses_without_allowing_hostname_fronting() {
         let shared = SharedState::new(16);
         let config = SecretsConfig::default();
         for (identity, authority, allowed) in [
@@ -6195,15 +6266,15 @@ mod tests {
             let mut handler = SecretsHandler::new_tls_intercepted(&config, identity, ip, &shared);
             let request = format!("GET / HTTP/1.1\r\nHost: {authority}\r\n\r\n");
             assert_eq!(
-                handler.substitute(request.as_bytes()).is_ok(),
+                handler.substitute(request.as_bytes()).await.is_ok(),
                 allowed,
                 "identity={identity}, authority={authority}"
             );
         }
     }
 
-    #[test]
-    fn tls_intercepted_http_host_must_match_sni() {
+    #[tokio::test]
+    async fn tls_intercepted_http_host_must_match_sni() {
         let ip = Ipv4Addr::new(203, 0, 113, 30);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6213,26 +6284,26 @@ mod tests {
 
         let input = b"GET / HTTP/1.1\r\nHost: evil.com\r\nAuthorization: Bearer $KEY\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn connect_tls_intercepted_http_host_must_match_sni() {
+    #[tokio::test]
+    async fn connect_tls_intercepted_http_host_must_match_sni() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler =
             SecretsHandler::new_tls_intercepted_via_connect(&config, "api.openai.com");
 
         let input = b"GET / HTTP/1.1\r\nHost: evil.com\r\nAuthorization: Bearer $KEY\r\n\r\n";
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http_host_validation_buffers_split_headers() {
+    #[tokio::test]
+    async fn tls_intercepted_http_host_validation_buffers_split_headers() {
         let ip = Ipv4Addr::new(203, 0, 113, 31);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6242,18 +6313,20 @@ mod tests {
 
         let out1 = handler
             .substitute(b"GET / HTTP/1.1\r\nHost: evil.com\r\n")
+            .await
             .unwrap();
         assert!(out1.is_empty());
         assert_eq!(
             handler
                 .substitute(b"Authorization: Bearer $KEY\r\n\r\n")
+                .await
                 .unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http_host_validation_survives_leading_empty_block() {
+    #[tokio::test]
+    async fn tls_intercepted_http_host_validation_survives_leading_empty_block() {
         let ip = Ipv4Addr::new(203, 0, 113, 32);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6262,19 +6335,20 @@ mod tests {
             SecretsHandler::new_tls_intercepted(&config, "api.openai.com", IpAddr::V4(ip), &shared);
 
         assert_eq!(
-            handler.substitute(b"\r\n\r\n").unwrap().as_ref(),
+            handler.substitute(b"\r\n\r\n").await.unwrap().as_ref(),
             b"\r\n\r\n"
         );
         assert_eq!(
             handler
                 .substitute(b"GET / HTTP/1.1\r\nHost: evil.com\r\nAuth: $KEY\r\n\r\n")
+                .await
                 .unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http_host_validation_blocks_leading_empty_request() {
+    #[tokio::test]
+    async fn tls_intercepted_http_host_validation_blocks_leading_empty_request() {
         let ip = Ipv4Addr::new(203, 0, 113, 34);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6285,13 +6359,13 @@ mod tests {
         let input = b"\r\nGET / HTTP/1.1\r\nHost: evil.com\r\nAuth: $KEY\r\n\r\n";
 
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http_host_validation_buffers_split_leading_empty_request() {
+    #[tokio::test]
+    async fn tls_intercepted_http_host_validation_buffers_split_leading_empty_request() {
         let ip = Ipv4Addr::new(203, 0, 113, 35);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6301,16 +6375,17 @@ mod tests {
 
         let out1 = handler
             .substitute(b"\r\nGET / HTTP/1.1\r\nHost: evil.com\r\n")
+            .await
             .unwrap();
         assert!(out1.is_empty());
         assert_eq!(
-            handler.substitute(b"Auth: $KEY\r\n\r\n").unwrap_err(),
+            handler.substitute(b"Auth: $KEY\r\n\r\n").await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http_blocks_malformed_request_line() {
+    #[tokio::test]
+    async fn tls_intercepted_http_blocks_malformed_request_line() {
         let ip = Ipv4Addr::new(203, 0, 113, 36);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6321,13 +6396,13 @@ mod tests {
         let input = b"GET / \r\nHost: api.openai.com\r\nAuth: $KEY\r\n\r\n";
 
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http_absolute_target_must_match_sni() {
+    #[tokio::test]
+    async fn tls_intercepted_http_absolute_target_must_match_sni() {
         let ip = Ipv4Addr::new(203, 0, 113, 37);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6339,13 +6414,13 @@ mod tests {
             b"GET https://evil.com/path HTTP/1.1\r\nHost: api.openai.com\r\nAuth: $KEY\r\n\r\n";
 
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http_absolute_target_allows_matching_sni() {
+    #[tokio::test]
+    async fn tls_intercepted_http_absolute_target_allows_matching_sni() {
         let ip = Ipv4Addr::new(203, 0, 113, 38);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6354,7 +6429,7 @@ mod tests {
             SecretsHandler::new_tls_intercepted(&config, "api.openai.com", IpAddr::V4(ip), &shared);
 
         let input = b"GET https://api.openai.com/path HTTP/1.1\r\nHost: api.openai.com\r\nAuth: $KEY\r\n\r\n";
-        let output = handler.substitute(input).unwrap();
+        let output = handler.substitute(input).await.unwrap();
 
         assert!(
             String::from_utf8(output.into_owned())
@@ -6363,8 +6438,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tls_intercepted_http_duplicate_host_is_blocked() {
+    #[tokio::test]
+    async fn tls_intercepted_http_duplicate_host_is_blocked() {
         let ip = Ipv4Addr::new(203, 0, 113, 39);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6376,7 +6451,7 @@ mod tests {
             b"GET / HTTP/1.1\r\nHost: api.openai.com\r\nHost: api.openai.com\r\nAuth: $KEY\r\n\r\n";
 
         assert_eq!(
-            handler.substitute(input).unwrap_err(),
+            handler.substitute(input).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
@@ -6389,13 +6464,13 @@ mod tests {
             .with_require_http(true)
     }
 
-    #[test]
-    fn strict_intercept_validates_each_http_request() {
+    #[tokio::test]
+    async fn strict_intercept_validates_each_http_request() {
         let mut handler = strict_intercept_handler();
         let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let mut output = Vec::new();
         for byte in request {
-            output.extend_from_slice(&handler.substitute(&[*byte]).unwrap());
+            output.extend_from_slice(&handler.substitute(&[*byte]).await.unwrap());
         }
         assert_eq!(output, request);
         for invalid in [
@@ -6405,9 +6480,12 @@ mod tests {
             &[0, 1, 2],
         ] {
             let mut reused = strict_intercept_handler();
-            assert_eq!(reused.substitute(request).unwrap(), request.as_slice());
             assert_eq!(
-                reused.substitute(invalid).unwrap_err(),
+                reused.substitute(request).await.unwrap(),
+                request.as_slice()
+            );
+            assert_eq!(
+                reused.substitute(invalid).await.unwrap_err(),
                 SecretViolationAction::Block
             );
         }
@@ -6422,14 +6500,17 @@ mod tests {
                 true,
             );
             assert_eq!(
-                strict_intercept_handler().substitute(&message).is_ok(),
+                strict_intercept_handler()
+                    .substitute(&message)
+                    .await
+                    .is_ok(),
                 allowed
             );
         }
     }
 
-    #[test]
-    fn strict_websocket_needs_a_matching_upstream_handshake() {
+    #[tokio::test]
+    async fn strict_websocket_needs_a_matching_upstream_handshake() {
         let frame = [0x89, 0x80, 1, 2, 3, 4]; // A masked ping with an empty payload.
         let rejected = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
         let wrong_key = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: wrong\r\n\r\n";
@@ -6442,53 +6523,54 @@ mod tests {
             missing_upgrade,
         ] {
             let mut handler = strict_intercept_handler();
-            assert_eq!(handler.substitute(WS_REQUEST).unwrap(), WS_REQUEST);
+            assert_eq!(handler.substitute(WS_REQUEST).await.unwrap(), WS_REQUEST);
             handler.observe_upstream(response);
             assert_eq!(
-                handler.substitute(&frame).unwrap_err(),
+                handler.substitute(&frame).await.unwrap_err(),
                 SecretViolationAction::Block
             );
         }
         let mut handler = strict_intercept_handler();
-        assert_eq!(handler.substitute(WS_REQUEST).unwrap(), WS_REQUEST);
+        assert_eq!(handler.substitute(WS_REQUEST).await.unwrap(), WS_REQUEST);
         handler.observe_upstream(b"HTTP/1.1 103 Early Hints\r\n\r\n");
         for byte in WS_ACCEPT {
             handler.observe_upstream(&[*byte]);
         }
-        assert_eq!(handler.substitute(&frame).unwrap(), frame.as_slice());
+        assert_eq!(handler.substitute(&frame).await.unwrap(), frame.as_slice());
     }
 
-    #[test]
-    fn strict_websocket_preserves_opaque_secret_checks() {
+    #[tokio::test]
+    async fn strict_websocket_preserves_opaque_secret_checks() {
         let config = make_config(vec![make_secret("$PRIVATE", "value", "other.example")]);
         let mut handler = SecretsHandler::new_tls_intercepted_via_connect(&config, "example.com")
             .with_require_http(true);
-        handler.substitute(WS_REQUEST).unwrap();
+        handler.substitute(WS_REQUEST).await.unwrap();
         handler.observe_upstream(WS_ACCEPT);
         assert!(handler.opaque);
-        handler.substitute(b"$PRI").unwrap();
+        handler.substitute(b"$PRI").await.unwrap();
         assert_eq!(
-            handler.substitute(b"VATE").unwrap_err(),
+            handler.substitute(b"VATE").await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn strict_websocket_rejected_upgrade_can_resume_http() {
+    #[tokio::test]
+    async fn strict_websocket_rejected_upgrade_can_resume_http() {
         let mut handler = strict_intercept_handler();
-        handler.substitute(WS_REQUEST).unwrap();
+        handler.substitute(WS_REQUEST).await.unwrap();
         handler.observe_upstream(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
         let retry = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        assert_eq!(handler.substitute(retry).unwrap().as_ref(), retry);
+        assert_eq!(handler.substitute(retry).await.unwrap().as_ref(), retry);
         assert!(
             handler
                 .substitute(b"GET / HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n")
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn strict_websocket_tracks_the_response_on_a_reused_connection() {
+    #[tokio::test]
+    async fn strict_websocket_tracks_the_response_on_a_reused_connection() {
         let fixed = format!("Content-Length: {}\r\n\r\n", WS_ACCEPT.len());
         for (framing, chunked) in [
             (fixed.as_str(), false),
@@ -6497,9 +6579,10 @@ mod tests {
             let mut handler = strict_intercept_handler();
             handler
                 .substitute(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .await
                 .unwrap();
             handler.observe_upstream(format!("HTTP/1.1 200 OK\r\n{framing}").as_bytes());
-            handler.substitute(WS_REQUEST).unwrap();
+            handler.substitute(WS_REQUEST).await.unwrap();
             if chunked {
                 handler.observe_upstream(format!("{:x}\r\n", WS_ACCEPT.len()).as_bytes());
             }
@@ -6516,8 +6599,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tls_intercepted_http2_authority_must_match_sni() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_authority_must_match_sni() {
         let ip = Ipv4Addr::new(203, 0, 113, 33);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6537,13 +6620,13 @@ mod tests {
         );
 
         assert_eq!(
-            handler.substitute(&request).unwrap_err(),
+            handler.substitute(&request).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn connect_tls_intercepted_http2_authority_must_match_sni() {
+    #[tokio::test]
+    async fn connect_tls_intercepted_http2_authority_must_match_sni() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler =
             SecretsHandler::new_tls_intercepted_via_connect(&config, "api.openai.com");
@@ -6560,13 +6643,13 @@ mod tests {
         );
 
         assert_eq!(
-            handler.substitute(&request).unwrap_err(),
+            handler.substitute(&request).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn http2_trailers_preserve_permitted_placeholders_and_block_other_hosts() {
+    #[tokio::test]
+    async fn http2_trailers_preserve_permitted_placeholders_and_block_other_hosts() {
         for (allowed, passthrough) in [(true, false), (false, true), (false, false)] {
             let mut secret = make_secret("$KEY", "real-secret", "api.example.com");
             if !allowed {
@@ -6586,10 +6669,10 @@ mod tests {
                 ],
                 false,
             );
-            assert!(handler.substitute(&initial).is_ok());
+            assert!(handler.substitute(&initial).await.is_ok());
             let mut trailers = Vec::new();
             append_h2_headers(&mut trailers, 1, &[(b"x-key", b"$KEY")], true);
-            let result = handler.substitute(&trailers);
+            let result = handler.substitute(&trailers).await;
             if allowed || passthrough {
                 let mut output = HTTP2_PREFACE.to_vec();
                 output.extend_from_slice(&result.unwrap());
@@ -6603,8 +6686,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tls_intercepted_http2_substitutes_header_secret() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_substitutes_header_secret() {
         let ip = Ipv4Addr::new(203, 0, 113, 34);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6623,7 +6706,7 @@ mod tests {
             true,
         );
 
-        let output = handler.substitute(&request).unwrap().into_owned();
+        let output = handler.substitute(&request).await.unwrap().into_owned();
         let headers = decode_first_h2_headers(&output);
         assert_eq!(
             h2_header_value(&headers, b"authorization"),
@@ -6631,8 +6714,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tls_intercepted_http2_preface_can_span_tls_reads() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_preface_can_span_tls_reads() {
         let ip = Ipv4Addr::new(203, 0, 113, 38);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6651,9 +6734,16 @@ mod tests {
             true,
         );
 
-        assert_eq!(handler.substitute(&request[..1]).unwrap().as_ref(), b"");
+        assert_eq!(
+            handler.substitute(&request[..1]).await.unwrap().as_ref(),
+            b""
+        );
 
-        let output = handler.substitute(&request[1..]).unwrap().into_owned();
+        let output = handler
+            .substitute(&request[1..])
+            .await
+            .unwrap()
+            .into_owned();
         let headers = decode_first_h2_headers(&output);
         assert_eq!(
             h2_header_value(&headers, b"authorization"),
@@ -6661,8 +6751,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tls_intercepted_http2_substitutes_query_and_basic_auth() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_substitutes_query_and_basic_auth() {
         let ip = Ipv4Addr::new(203, 0, 113, 35);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6689,7 +6779,7 @@ mod tests {
             true,
         );
 
-        let output = handler.substitute(&request).unwrap().into_owned();
+        let output = handler.substitute(&request).await.unwrap().into_owned();
         let headers = decode_first_h2_headers(&output);
         assert_eq!(
             h2_header_value(&headers, b":path"),
@@ -6703,8 +6793,8 @@ mod tests {
         assert_eq!(decoded, "user:real-secret");
     }
 
-    #[test]
-    fn tls_intercepted_http2_split_header_block_is_validated() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_split_header_block_is_validated() {
         let ip = Ipv4Addr::new(203, 0, 113, 36);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6724,13 +6814,13 @@ mod tests {
         );
 
         assert_eq!(
-            handler.substitute(&request).unwrap_err(),
+            handler.substitute(&request).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http2_body_placeholder_blocks_until_body_rewrite_exists() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_body_placeholder_blocks_until_body_rewrite_exists() {
         let ip = Ipv4Addr::new(203, 0, 113, 37);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6751,13 +6841,13 @@ mod tests {
         );
 
         assert_eq!(
-            handler.substitute(&request).unwrap_err(),
+            handler.substitute(&request).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http2_body_placeholder_split_across_data_frames_blocks() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_body_placeholder_split_across_data_frames_blocks() {
         let ip = Ipv4Addr::new(203, 0, 113, 39);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6791,13 +6881,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            handler.substitute(&request).unwrap_err(),
+            handler.substitute(&request).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http2_data_tails_are_tracked_per_stream() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_data_tails_are_tracked_per_stream() {
         let ip = Ipv4Addr::new(203, 0, 113, 40);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6832,11 +6922,11 @@ mod tests {
         )
         .unwrap();
 
-        assert!(handler.substitute(&request).is_ok());
+        assert!(handler.substitute(&request).await.is_ok());
     }
 
-    #[test]
-    fn tls_intercepted_http2_large_data_frame_without_placeholder_passes() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_large_data_frame_without_placeholder_passes() {
         let ip = Ipv4Addr::new(203, 0, 113, 41);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6857,12 +6947,12 @@ mod tests {
             &payload,
         );
 
-        let output = handler.substitute(&request).unwrap().into_owned();
+        let output = handler.substitute(&request).await.unwrap().into_owned();
         assert!(output.ends_with(&payload));
     }
 
-    #[test]
-    fn tls_intercepted_http2_data_before_headers_is_blocked() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_data_before_headers_is_blocked() {
         let ip = Ipv4Addr::new(203, 0, 113, 42);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6882,13 +6972,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            handler.substitute(&request).unwrap_err(),
+            handler.substitute(&request).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http2_decoded_header_list_size_is_bounded() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_decoded_header_list_size_is_bounded() {
         let ip = Ipv4Addr::new(203, 0, 113, 43);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6946,13 +7036,13 @@ mod tests {
         append_http2_header_frames(&mut request, 3, true, &second_block).unwrap();
 
         assert_eq!(
-            handler.substitute(&request).unwrap_err(),
+            handler.substitute(&request).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http2_limits_concurrent_open_streams() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_limits_concurrent_open_streams() {
         let ip = Ipv4Addr::new(203, 0, 113, 44);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -6977,13 +7067,13 @@ mod tests {
         }
 
         assert_eq!(
-            handler.substitute(&request).unwrap_err(),
+            handler.substitute(&request).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http2_closed_streams_release_tracking_state() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_closed_streams_release_tracking_state() {
         let ip = Ipv4Addr::new(203, 0, 113, 45);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -7007,15 +7097,15 @@ mod tests {
             );
         }
 
-        assert!(handler.substitute(&request).is_ok());
+        assert!(handler.substitute(&request).await.is_ok());
     }
 
     // The HTTP/2 stream-id reuse checks below are ported from #1227
     // (originally authored by Liraz Siri). They fail closed when a client
     // presents a completed stream id as a new request.
 
-    #[test]
-    fn tls_intercepted_http2_rejects_reused_stream_id_after_headers_end_stream() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_rejects_reused_stream_id_after_headers_end_stream() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
         let request = h2_request(
@@ -7027,7 +7117,7 @@ mod tests {
             ],
             true,
         );
-        handler.substitute(&request).unwrap();
+        handler.substitute(&request).await.unwrap();
 
         let mut reused = Vec::new();
         append_h2_headers(
@@ -7044,13 +7134,13 @@ mod tests {
         );
 
         assert_eq!(
-            handler.substitute(&reused).unwrap_err(),
+            handler.substitute(&reused).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http2_rejects_reused_stream_id_after_data_end_stream() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_rejects_reused_stream_id_after_data_end_stream() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
         let request = h2_request(
@@ -7062,7 +7152,7 @@ mod tests {
             ],
             false,
         );
-        handler.substitute(&request).unwrap();
+        handler.substitute(&request).await.unwrap();
 
         let mut completed = Vec::new();
         append_http2_frame(
@@ -7073,7 +7163,7 @@ mod tests {
             b"",
         )
         .unwrap();
-        handler.substitute(&completed).unwrap();
+        handler.substitute(&completed).await.unwrap();
 
         let mut reused = Vec::new();
         append_h2_headers(
@@ -7090,13 +7180,13 @@ mod tests {
         );
 
         assert_eq!(
-            handler.substitute(&reused).unwrap_err(),
+            handler.substitute(&reused).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn tls_intercepted_http2_allows_higher_stream_id_after_close() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_allows_higher_stream_id_after_close() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
         let request = h2_request(
@@ -7108,7 +7198,7 @@ mod tests {
             ],
             true,
         );
-        handler.substitute(&request).unwrap();
+        handler.substitute(&request).await.unwrap();
 
         let mut next = Vec::new();
         append_h2_headers(
@@ -7124,7 +7214,7 @@ mod tests {
             true,
         );
 
-        let output = handler.substitute(&next).unwrap();
+        let output = handler.substitute(&next).await.unwrap();
         let mut framed = HTTP2_PREFACE.to_vec();
         framed.extend_from_slice(&output);
         let headers = decode_first_h2_headers(&framed);
@@ -7134,18 +7224,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn chunked_body_internal_terminator_bytes_do_not_end_request() {
+    #[tokio::test]
+    async fn chunked_body_internal_terminator_bytes_do_not_end_request() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "example.com")]);
         let mut handler = SecretsHandler::new(&config, "example.com", true);
 
         let chunk1 = b"POST /a HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
-        handler.substitute(chunk1).unwrap();
+        handler.substitute(chunk1).await.unwrap();
 
         let mut chunk2 = b"B\r\nAA\r\n0\r\n\r\nBB\r\n0\r\n\r\n".to_vec();
         chunk2.extend_from_slice(b"GET /b HTTP/1.1\r\nHost: example.com\r\nAuth: $KEY\r\n\r\n");
 
-        let out = handler.substitute(&chunk2).unwrap();
+        let out = handler.substitute(&chunk2).await.unwrap();
 
         let mut expected = b"B\r\nAA\r\n0\r\n\r\nBB\r\n0\r\n\r\n".to_vec();
         expected.extend_from_slice(
@@ -7154,22 +7244,22 @@ mod tests {
         assert_eq!(out.as_ref(), expected.as_slice());
     }
 
-    #[test]
-    fn split_chunked_terminator_resumes_next_request() {
+    #[tokio::test]
+    async fn split_chunked_terminator_resumes_next_request() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "example.com")]);
         let mut handler = SecretsHandler::new(&config, "example.com", true);
 
         let chunk1 = b"POST /a HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
-        handler.substitute(chunk1).unwrap();
+        handler.substitute(chunk1).await.unwrap();
 
         let chunk2 = b"5\r\nhello\r\n0\r";
-        let out2 = handler.substitute(chunk2).unwrap();
+        let out2 = handler.substitute(chunk2).await.unwrap();
         assert_eq!(out2.as_ref(), chunk2.as_slice());
 
         let mut chunk3 = b"\n\r\n".to_vec();
         chunk3.extend_from_slice(b"GET /b HTTP/1.1\r\nHost: example.com\r\nAuth: $KEY\r\n\r\n");
 
-        let out3 = handler.substitute(&chunk3).unwrap();
+        let out3 = handler.substitute(&chunk3).await.unwrap();
 
         let mut expected = b"\n\r\n".to_vec();
         expected.extend_from_slice(
@@ -7198,8 +7288,8 @@ mod tests {
         append_http2_frame(out, HTTP2_FRAME_CONTINUATION, end, stream_id, tail).unwrap();
     }
 
-    #[test]
-    fn http2_malformed_hpack_block_is_blocked() {
+    #[tokio::test]
+    async fn http2_malformed_hpack_block_is_blocked() {
         // Each block made httlib-hpack 0.1.3 index out of bounds, which aborts
         // the sandbox process in release builds (`panic = "abort"`).
         let config = make_config(vec![make_secret("$KEY", "real-secret", "a.example")]);
@@ -7216,7 +7306,7 @@ mod tests {
                 ];
                 for mut handler in handlers {
                     assert_eq!(
-                        handler.substitute(&request).unwrap_err(),
+                        handler.substitute(&request).await.unwrap_err(),
                         SecretViolationAction::Block,
                         "{block:02x?} split at {split_at}"
                     );
@@ -7225,8 +7315,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http2_random_header_blocks_never_panic() {
+    #[tokio::test]
+    async fn http2_random_header_blocks_never_panic() {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "a.example")]);
         let request_prefix = encode_h2_header_block(&[
             (b":method", b"GET"),
@@ -7258,7 +7348,7 @@ mod tests {
                 plain_http_policy_handler(&make_config(Vec::new())),
             ];
             for (index, mut handler) in handlers.into_iter().enumerate() {
-                if handler.substitute(&request).is_ok() {
+                if handler.substitute(&request).await.is_ok() {
                     processed[index] += 1;
                 }
             }
@@ -7274,8 +7364,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http2_dynamic_table_reference_across_streams_is_decoded() {
+    #[tokio::test]
+    async fn http2_dynamic_table_reference_across_streams_is_decoded() {
         // Deterministic later-stream dynamic reference: stream 1 inserts
         // `x-a: 1` with incremental indexing, so index 62 names it; stream 3
         // sends only `be` (indexed field 62). A successful decode proves the
@@ -7297,20 +7387,20 @@ mod tests {
         let mut request = HTTP2_PREFACE.to_vec();
         append_http2_frame(&mut request, 0x4, 0, 0, &[]).unwrap();
         append_http2_header_frames(&mut request, 1, true, &request_block).unwrap();
-        handler.substitute(&request).unwrap();
+        handler.substitute(&request).await.unwrap();
 
         let mut next = Vec::new();
         append_http2_header_frames(&mut next, 3, true, &reference_block).unwrap();
         let mut output = HTTP2_PREFACE.to_vec();
-        output.extend_from_slice(&handler.substitute(&next).unwrap());
+        output.extend_from_slice(&handler.substitute(&next).await.unwrap());
         assert_eq!(
             h2_header_value(&decode_first_h2_headers(&output), b"x-a"),
             "1"
         );
     }
 
-    #[test]
-    fn tls_intercepted_http2_output_is_unchanged_for_indexed_guest_blocks() {
+    #[tokio::test]
+    async fn tls_intercepted_http2_output_is_unchanged_for_indexed_guest_blocks() {
         let ip = Ipv4Addr::new(203, 0, 113, 45);
         let shared = SharedState::new(16);
         cache_host(&shared, "api.openai.com", ip);
@@ -7347,7 +7437,7 @@ mod tests {
             append_http2_header_frames(&mut request, stream_id, true, &block).unwrap();
         }
 
-        let output = handler.substitute(&request).unwrap().into_owned();
+        let output = handler.substitute(&request).await.unwrap().into_owned();
 
         // Every output field is a never-indexed literal with raw strings, so
         // the bytes do not depend on how the guest encoded its block.
@@ -7360,8 +7450,8 @@ mod tests {
         assert_eq!(output, expected);
     }
 
-    #[test]
-    fn http2_size_update_only_trailer_block_is_accepted_and_applied() {
+    #[tokio::test]
+    async fn http2_size_update_only_trailer_block_is_accepted_and_applied() {
         // A trailer block may hold only table size updates (RFC 7541 §4.2).
         // The request adds `x-a: 1` to the guest's dynamic table; `be` in the
         // next request refers to it. `20` (size 0) evicts it, so that
@@ -7388,7 +7478,7 @@ mod tests {
             append_http2_frame(&mut request, 0x4, 0, 0, &[]).unwrap();
             append_http2_header_frames(&mut request, 1, false, &request_block).unwrap();
             append_http2_header_frames(&mut request, 1, true, trailer).unwrap();
-            let output = handler.substitute(&request).unwrap().into_owned();
+            let output = handler.substitute(&request).await.unwrap().into_owned();
             // The trailer is forwarded as an empty header block.
             let mut empty_trailer = Vec::new();
             append_http2_header_frames(&mut empty_trailer, 1, true, &[]).unwrap();
@@ -7396,7 +7486,7 @@ mod tests {
 
             let mut next = Vec::new();
             append_http2_header_frames(&mut next, 3, true, &next_block).unwrap();
-            let result = handler.substitute(&next);
+            let result = handler.substitute(&next).await;
             if evicted {
                 assert_eq!(
                     result.unwrap_err(),
@@ -7414,8 +7504,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http2_header_block_limit_is_64_kib_across_continuation_frames() {
+    #[tokio::test]
+    async fn http2_header_block_limit_is_64_kib_across_continuation_frames() {
         // A trailer has no pseudo-header fields, so one raw literal can fill
         // the block while its decoded size (name + value + 4) stays below the
         // decoded-size limit. The block is sent as HEADERS plus three 16 KiB
@@ -7437,7 +7527,7 @@ mod tests {
             append_http2_header_frames(&mut request, 1, true, &block).unwrap();
 
             let mut handler = SecretsHandler::new(&config, "a.example", false);
-            let result = handler.substitute(&request);
+            let result = handler.substitute(&request).await;
             if extra == 0 {
                 // Re-encoding uses the same never-indexed raw literals.
                 assert_eq!(result.unwrap().into_owned(), request);
@@ -7483,8 +7573,8 @@ mod tests {
         block
     }
 
-    #[test]
-    fn http2_header_field_count_boundary_is_1024() {
+    #[tokio::test]
+    async fn http2_header_field_count_boundary_is_1024() {
         // The field limit is checked before each field is pushed, so exactly
         // 1,024 fields decode and the 1,025th blocks.
         let config = make_config(vec![make_secret("$KEY", "real-secret", "a.example")]);
@@ -7500,7 +7590,7 @@ mod tests {
             }
             let request = h2_request(&fields, true);
             let mut handler = SecretsHandler::new(&config, "a.example", false);
-            let result = handler.substitute(&request);
+            let result = handler.substitute(&request).await;
             if accepted {
                 assert!(result.is_ok(), "1,024 fields must be accepted");
             } else {
@@ -7509,8 +7599,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http2_decoded_size_boundary_is_exact_for_huffman_values() {
+    #[tokio::test]
+    async fn http2_decoded_size_boundary_is_exact_for_huffman_values() {
         // Decoded size is `name + value + 4` per field; the four pseudo-headers
         // contribute 63 bytes, so value length 65,468 reaches exactly 65,536
         // and 65,469 reaches 65,537. Both Huffman-compressed blocks are far
@@ -7523,7 +7613,7 @@ mod tests {
             append_http2_frame(&mut request, 0x4, 0, 0, &[]).unwrap();
             append_http2_header_frames(&mut request, 1, true, &block).unwrap();
             let mut handler = SecretsHandler::new(&config, "a.example", false);
-            let result = handler.substitute(&request);
+            let result = handler.substitute(&request).await;
             if accepted {
                 assert!(result.is_ok(), "decoded size at the limit must be accepted");
             } else {
@@ -7532,8 +7622,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http2_block_under_the_cap_can_expand_past_the_decoded_limit() {
+    #[tokio::test]
+    async fn http2_block_under_the_cap_can_expand_past_the_decoded_limit() {
         // A block under the 64 KiB cap can still expand past 64 KiB decoded: a
         // ~62.5 KiB Huffman value decodes to 100,000 bytes, so only the
         // decoded-size check can reject it.
@@ -7545,13 +7635,13 @@ mod tests {
         let config = make_config(vec![make_secret("$KEY", "real-secret", "a.example")]);
         let mut handler = SecretsHandler::new(&config, "a.example", false);
         assert_eq!(
-            handler.substitute(&request).unwrap_err(),
+            handler.substitute(&request).await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
 
-    #[test]
-    fn http2_size_update_storm_is_bounded_and_terminates() {
+    #[tokio::test]
+    async fn http2_size_update_storm_is_bounded_and_terminates() {
         // Pre-existing behaviour, not introduced by the guard: `httlib-hpack`
         // drains the front of its buffer once per representation, so a 64 KiB
         // block that is almost all one-byte size updates moves on the order of
@@ -7575,7 +7665,7 @@ mod tests {
             append_http2_frame(&mut request, 0x4, 0, 0, &[]).unwrap();
             append_http2_header_frames(&mut request, 1, false, &request_block).unwrap();
             append_http2_header_frames(&mut request, 1, true, &trailer).unwrap();
-            let output = handler.substitute(&request).unwrap();
+            let output = handler.substitute(&request).await.unwrap();
             // A trailer of size updates decodes to no fields and is forwarded
             // as an empty header block.
             let mut empty_trailer = Vec::new();
@@ -7602,11 +7692,11 @@ mod tests {
         let mut request = HTTP2_PREFACE.to_vec();
         append_http2_frame(&mut request, 0x4, 0, 0, &[]).unwrap();
         append_http2_header_frames(&mut request, 1, true, &interspersed).unwrap();
-        assert!(handler.substitute(&request).is_ok());
+        assert!(handler.substitute(&request).await.is_ok());
     }
 
-    #[test]
-    fn non_http_ascii_first_line_never_receives_secret_substitution() {
+    #[tokio::test]
+    async fn non_http_ascii_first_line_never_receives_secret_substitution() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.passthrough_hosts = vec![HostPattern::Exact("api.openai.com".into())];
         let config = make_config(vec![secret]);
@@ -7614,13 +7704,14 @@ mod tests {
         // Single write without \r\n\r\n.
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
         let payload = b"SSH-2.0-OpenSSH_9.0\r\nAuthorization: Bearer $KEY\r\n";
-        assert_eq!(handler.substitute(payload).unwrap().as_ref(), payload);
+        assert_eq!(handler.substitute(payload).await.unwrap().as_ref(), payload);
 
         // Split writes: banner first, then placeholder line without \r\n\r\n.
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
         assert_eq!(
             handler
                 .substitute(b"SSH-2.0-OpenSSH_9.0\r\n")
+                .await
                 .unwrap()
                 .as_ref(),
             b"SSH-2.0-OpenSSH_9.0\r\n"
@@ -7628,6 +7719,7 @@ mod tests {
         assert_eq!(
             handler
                 .substitute(b"Authorization: Bearer $KEY\r\n")
+                .await
                 .unwrap()
                 .as_ref(),
             b"Authorization: Bearer $KEY\r\n"
@@ -7637,28 +7729,28 @@ mod tests {
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
         let with_crlf_crlf = b"SSH-2.0-OpenSSH_9.0\r\nAuthorization: Bearer $KEY\r\n\r\n";
         assert_eq!(
-            handler.substitute(with_crlf_crlf).unwrap().as_ref(),
+            handler.substitute(with_crlf_crlf).await.unwrap().as_ref(),
             with_crlf_crlf
         );
     }
 
-    #[test]
-    fn non_http_three_token_first_line_is_not_buffered_as_http() {
+    #[tokio::test]
+    async fn non_http_three_token_first_line_is_not_buffered_as_http() {
         let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
         secret.passthrough_hosts = vec![HostPattern::Exact("api.openai.com".into())];
         let config = make_config(vec![secret]);
         let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
 
         let payload = b"SSH-2.0-OpenSSH_9.0 foo bar\r\nAuthorization: Bearer $KEY\r\n";
-        assert_eq!(handler.substitute(payload).unwrap().as_ref(), payload);
+        assert_eq!(handler.substitute(payload).await.unwrap().as_ref(), payload);
     }
 
-    #[test]
-    fn empty_header_block_is_blocked_when_require_http_is_enabled() {
+    #[tokio::test]
+    async fn empty_header_block_is_blocked_when_require_http_is_enabled() {
         let mut handler = SecretsHandler::new(&SecretsConfig::default(), "api.openai.com", true)
             .with_require_http(true);
         assert_eq!(
-            handler.substitute(b"\r\n\r\n").unwrap_err(),
+            handler.substitute(b"\r\n\r\n").await.unwrap_err(),
             SecretViolationAction::Block
         );
     }
