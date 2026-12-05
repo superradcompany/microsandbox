@@ -455,6 +455,7 @@ struct DnsInput {
 #[serde(default, deny_unknown_fields)]
 struct TlsInput {
     enabled: Option<bool>,
+    intercepted_ports: Option<Vec<u16>>,
     bypass: Option<Vec<String>>,
     verify_upstream: Option<bool>,
     block_quic: Option<bool>,
@@ -1840,6 +1841,12 @@ fn materialize_network_patch(
         let tls = input.tls.unwrap_or_default();
         if let Some(enabled) = tls.enabled {
             value = value.enabled(enabled);
+        }
+        if let Some(intercepted_ports) = tls.intercepted_ports {
+            if intercepted_ports.contains(&0) {
+                anyhow::bail!("network.tls.intercepted_ports: port must be between 1 and 65535");
+            }
+            value = value.intercepted_ports(intercepted_ports);
         }
         if let Some(bypass) = tls.bypass {
             value = value.bypass(bypass);
@@ -3493,5 +3500,139 @@ network:
 
         let error = materialize_patch(&input, true).unwrap_err().to_string();
         assert!(error.contains("patch.copy_file.src"));
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn net_conf_parses_and_lowers_tls_intercepted_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = |kind, file, yaml| {
+            SandboxConfigSources::default().source(kind, write_config(dir.path(), file, yaml))
+        };
+        let lower = |sources: SandboxConfigSources, image: Option<&'static str>| async move {
+            let mut b = SandboxBuilder::new("tls-ports-test");
+            if let Some(img) = image {
+                b = b.image(img);
+            }
+            resolve(&sources)
+                .unwrap()
+                .apply(b)
+                .unwrap()
+                .build()
+                .await
+                .unwrap()
+                .spec
+                .network
+                .tls
+                .unwrap()
+        };
+
+        let tls = lower(
+            src(
+                SandboxConfigKind::Network,
+                "net-policy.yaml",
+                "policy: public\nallow: [\"dns\", \"internal.example.com\"]\nstrict: true\ntls:\n  enabled: true\n  intercepted_ports: [443, 8442]\n  verify_upstream: true\n  block_quic: true\n",
+            ),
+            Some("alpine"),
+        )
+        .await;
+        assert!(tls.enabled && tls.verify_upstream && tls.block_quic_on_intercept);
+        assert_eq!(tls.intercepted_ports, vec![443, 8442]);
+
+        let default_tls = lower(
+            src(
+                SandboxConfigKind::Root,
+                "omitted.yaml",
+                "image: \"alpine\"\nnetwork:\n  tls:\n    enabled: true\n",
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(default_tls.intercepted_ports, vec![443]);
+
+        check(&src(
+            SandboxConfigKind::Root,
+            "checked.yaml",
+            "image: \"alpine\"\nnetwork:\n  tls:\n    enabled: true\n    intercepted_ports: [443, 8442]\n",
+        ))
+        .unwrap();
+
+        let err = resolve(&src(
+            SandboxConfigKind::Network,
+            "zero.yaml",
+            "tls:\n  enabled: true\n  intercepted_ports: [443, 0]\n",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("network.tls.intercepted_ports") && err.contains("1 and 65535"));
+
+        let empty_tls = lower(
+            src(
+                SandboxConfigKind::Network,
+                "empty.yaml",
+                "tls:\n  enabled: true\n  intercepted_ports: []\n",
+            ),
+            Some("alpine"),
+        )
+        .await;
+        assert!(empty_tls.intercepted_ports.is_empty());
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn tls_intercepted_ports_layering_and_cli_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = write_config(
+            dir.path(),
+            "base.yaml",
+            "image: \"alpine\"\nnetwork:\n  tls:\n    enabled: true\n    intercepted_ports: [443, 8442]\n    bypass: [\"lower.example.com\"]\n",
+        );
+        let net_override = write_config(
+            dir.path(),
+            "net.yaml",
+            "tls:\n  bypass: [\"higher.example.com\"]\n",
+        );
+        let resolved = resolve(
+            &SandboxConfigSources::default()
+                .source(SandboxConfigKind::Root, base)
+                .source(SandboxConfigKind::Network, net_override),
+        )
+        .unwrap();
+
+        let build_tls = |name: &str, opts: SandboxOpts| {
+            let builder = resolved.apply(SandboxBuilder::new(name)).unwrap();
+            async move {
+                crate::commands::common::apply_sandbox_opts_after_config(builder, &opts)
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap()
+                    .spec
+                    .network
+                    .tls
+                    .unwrap()
+            }
+        };
+
+        let kept = build_tls(
+            "tls-keep",
+            SandboxOpts {
+                tls_bypass: vec!["cli.example.com".into()],
+                ..SandboxOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(kept.intercepted_ports, vec![443, 8442]);
+        assert_eq!(kept.bypass, vec!["higher.example.com", "cli.example.com"]);
+
+        let overridden = build_tls(
+            "tls-override",
+            SandboxOpts {
+                tls_intercept_port: vec![443, 9443],
+                ..SandboxOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(overridden.intercepted_ports, vec![443, 9443]);
     }
 }
