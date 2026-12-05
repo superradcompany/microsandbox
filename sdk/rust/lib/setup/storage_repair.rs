@@ -158,7 +158,7 @@ pub(crate) async fn preview_target(
 /// List only catalog names for an explicitly opened repair picker. No sandbox disk is inspected.
 #[doc(hidden)]
 pub async fn storage_repair_targets(options: GlobalConfigPatch) -> MicrosandboxResult<Vec<String>> {
-    let config = inspection_config(options)?;
+    let config = inspection_config(options).await?;
     let mut db = open_catalog(config.resolved_config()).await?;
     // Bound both individual names and the row count before retaining any catalog data.
     let rows = sqlx::query("SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN name END AS name FROM sandbox ORDER BY name LIMIT 4097")
