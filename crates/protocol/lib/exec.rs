@@ -22,7 +22,7 @@ pub const MAX_EXEC_CONTROL_BYTES: usize = 4096;
 //--------------------------------------------------------------------------------------------------
 
 /// Request to execute a command in the guest.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecRequest {
     /// The command to execute (program path).
     pub cmd: String,
@@ -289,6 +289,22 @@ fn default_cols() -> u16 {
     80
 }
 
+impl Default for ExecRequest {
+    fn default() -> Self {
+        Self {
+            cmd: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+            user: None,
+            tty: false,
+            rows: default_rows(),
+            cols: default_cols(),
+            rlimits: Vec::new(),
+        }
+    }
+}
+
 impl FromStr for ExecRlimit {
     type Err = String;
 
@@ -334,7 +350,28 @@ pub use microsandbox_types::RlimitResource;
 
 #[cfg(test)]
 mod tests {
-    use super::{ExecDefaultsUpdateRequest, ExecDefaultsUpdated, ExecRlimit};
+    use super::{
+        ExecDefaultsUpdateRequest, ExecDefaultsUpdated, ExecRequest, ExecRlimit, default_cols,
+        default_rows,
+    };
+
+    #[test]
+    fn exec_request_default_matches_deserialized_defaults() {
+        let constructed = ExecRequest::default();
+        let decoded: ExecRequest = serde_json::from_str(r#"{"cmd":""}"#).unwrap();
+
+        assert_eq!(constructed.cmd, decoded.cmd);
+        assert_eq!(constructed.args, decoded.args);
+        assert_eq!(constructed.env, decoded.env);
+        assert_eq!(constructed.cwd, decoded.cwd);
+        assert_eq!(constructed.user, decoded.user);
+        assert_eq!(constructed.tty, decoded.tty);
+        assert_eq!(constructed.rows, default_rows());
+        assert_eq!(constructed.cols, default_cols());
+        assert_eq!(constructed.rows, decoded.rows);
+        assert_eq!(constructed.cols, decoded.cols);
+        assert_eq!(constructed.rlimits, decoded.rlimits);
+    }
 
     #[test]
     fn exec_defaults_update_round_trips_and_omits_empty_fields() {
