@@ -78,49 +78,6 @@ pub enum ImageError {
         reference: String,
     },
 
-    /// A cached image cannot be marked as a local archive because its backing
-    /// artifacts are missing or invalid for the requested materialization.
-    #[error(
-        "cached image {reference} is incomplete; re-load it from its archive before marking it local"
-    )]
-    LocalArchiveIncomplete {
-        /// The image reference.
-        reference: String,
-    },
-
-    /// A cached image cannot be marked as a local archive because its recorded
-    /// provenance is not compatible with an offline local-archive mark.
-    #[error(
-        "refusing to mark {reference} as local_archive: it was cached with {provenance:?} provenance"
-    )]
-    ProvenanceNotMarkable {
-        /// The image reference.
-        reference: String,
-        /// The provenance recorded on the cache entry.
-        provenance: crate::CacheAuthProvenance,
-    },
-
-    /// A cached image with unverified (`unknown`) provenance could not be
-    /// revalidated against its registry, so its reuse remains unconfirmed.
-    ///
-    /// The remedy depends on whether the entry's backing artifacts were complete:
-    /// a complete entry can also be re-attributed by marking it as loaded from a
-    /// local archive, while an incomplete entry must be re-loaded from its archive
-    /// before it can be reused offline.
-    #[error(
-        "cached image {reference} has unverified provenance and could not be revalidated against the registry: {source}; {}",
-        cache_provenance_remedy(*complete)
-    )]
-    CacheProvenanceUnverified {
-        /// The image reference.
-        reference: String,
-        /// Whether the cached entry's backing artifacts were complete.
-        complete: bool,
-        /// The registry or revalidation error that prevented confirmation.
-        #[source]
-        source: Box<ImageError>,
-    },
-
     /// Invalid PEM certificate data.
     #[error("invalid PEM certificate: {0}")]
     InvalidCertificate(String),
@@ -128,24 +85,6 @@ pub enum ImageError {
     /// General I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
-}
-
-//--------------------------------------------------------------------------------------------------
-// Functions
-//--------------------------------------------------------------------------------------------------
-
-/// Remedy text for a cached entry whose unverified provenance could not be
-/// revalidated against its registry.
-///
-/// Complete entries can alternatively be re-attributed offline by marking them
-/// as loaded from a local archive; incomplete entries must be re-loaded from
-/// their archive first.
-fn cache_provenance_remedy(complete: bool) -> &'static str {
-    if complete {
-        "if it was loaded from a local archive it can be marked as locally loaded for offline reuse, otherwise supply registry credentials"
-    } else {
-        "re-load it from its archive"
-    }
 }
 
 //--------------------------------------------------------------------------------------------------
