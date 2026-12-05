@@ -42,6 +42,7 @@ use crate::{
     platform::Platform,
     progress::{self, PullProgress, PullProgressHandle, PullProgressSender},
     pull::{PullOptions, PullPolicy, PullResult, RootfsMaterialization},
+    retry::retry_transient,
     tar::{self, Compression},
     tree::{
         DeviceNode, DirectoryNode, FileData, FileTree, RegularFileId, RegularFileNode,
@@ -811,14 +812,18 @@ impl Registry {
     }
 
     /// Fetch manifest and config from the registry.
+    ///
+    /// Retries transient registry failures so a throttled mirror request does
+    /// not fail an otherwise healthy pull.
     async fn fetch_manifest_and_config(
         &self,
         reference: &oci_client::Reference,
     ) -> ImageResult<(Vec<u8>, String, Vec<u8>)> {
-        let (manifest, manifest_digest, config) = self
-            .client
-            .pull_manifest_and_config(reference, &self.auth)
-            .await?;
+        let operation = format!("pull manifest and config for {reference}");
+        let (manifest, manifest_digest, config) = retry_transient(&operation, || {
+            self.client.pull_manifest_and_config(reference, &self.auth)
+        })
+        .await?;
 
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|e| ImageError::ManifestParse(format!("failed to serialize manifest: {e}")))?;
@@ -2983,15 +2988,45 @@ mod tests {
         index_media_type: Option<&'static str>,
         corrupt_index: bool,
         corrupt_manifest: bool,
+        /// Manifest requests rejected with `429 TOOMANYREQUESTS` before serving.
+        throttle_manifest_requests: usize,
+        /// Layer blob requests rejected with `429 TOOMANYREQUESTS` before serving.
+        throttle_blob_requests: usize,
+    }
+
+    /// Reply with a throttling error in the OCI distribution error envelope.
+    fn write_throttled_response(stream: &mut std::net::TcpStream) {
+        use std::io::Write;
+
+        let body =
+            br#"{"errors":[{"code":"TOOMANYREQUESTS","message":"pull request limit exceeded"}]}"#;
+        let header = format!(
+            "HTTP/1.1 429 Too Many Requests\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body);
+    }
+
+    /// Parse the start offset from a `Range: bytes=N-` request header.
+    fn parse_range_offset(value: &str) -> Option<u64> {
+        let range = value.strip_prefix("bytes=")?;
+        range.split_once('-')?.0.parse().ok()
     }
 
     struct MockOciRegistry {
         addr: std::net::SocketAddr,
         index_digest: String,
         manifest_digest: String,
+        layer_digest: String,
+        layer_bytes: std::sync::Arc<Vec<u8>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         manifest_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         layer_blob_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        layer_range_offsets: std::sync::Arc<std::sync::Mutex<Vec<Option<u64>>>>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -3026,6 +3061,7 @@ mod tests {
             }
 
             let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(&tar_bytes)));
+            let layer_bytes = std::sync::Arc::new(tar_bytes);
             let config_bytes = serde_json::to_vec(&serde_json::json!({
                 "architecture": Platform::host_linux().arch.to_string(),
                 "os": "linux",
@@ -3050,7 +3086,7 @@ mod tests {
                 "layers": [{
                     "mediaType": "application/vnd.oci.image.layer.v1.tar",
                     "digest": layer_digest,
-                    "size": tar_bytes.len()
+                    "size": layer_bytes.len()
                 }]
             }))
             .unwrap();
@@ -3101,10 +3137,14 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let manifest_requests = Arc::new(AtomicUsize::new(0));
             let layer_blob_requests = Arc::new(AtomicUsize::new(0));
+            let layer_range_offsets = Arc::new(std::sync::Mutex::new(Vec::new()));
 
             let thread_stop = Arc::clone(&stop);
             let thread_manifest_requests = Arc::clone(&manifest_requests);
             let thread_layer_blob_requests = Arc::clone(&layer_blob_requests);
+            let thread_layer_range_offsets = Arc::clone(&layer_range_offsets);
+            let thread_layer_bytes = Arc::clone(&layer_bytes);
+            let thread_layer_digest = layer_digest.clone();
             let required_auth = required_auth_header.map(str::to_owned);
             let server_index_digest = index_digest.clone();
             let server_manifest_digest = manifest_digest.clone();
@@ -3139,11 +3179,18 @@ mod tests {
                     let _method = parts.next().unwrap_or_default();
                     let path = parts.next().unwrap_or_default();
 
-                    let auth_header = lines.find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("authorization")
-                            .then(|| value.trim().to_owned())
-                    });
+                    let mut auth_header = None;
+                    let mut range_offset = None;
+                    for line in lines {
+                        let Some((name, value)) = line.split_once(':') else {
+                            continue;
+                        };
+                        if name.eq_ignore_ascii_case("authorization") {
+                            auth_header = Some(value.trim().to_owned());
+                        } else if name.eq_ignore_ascii_case("range") {
+                            range_offset = parse_range_offset(value.trim());
+                        }
+                    }
 
                     if let Some(expected_auth) = &required_auth
                         && auth_header.as_deref() != Some(expected_auth.as_str())
@@ -3169,7 +3216,11 @@ mod tests {
                                       Connection: close\r\n\r\n{}";
                         let _ = stream.write_all(header.as_bytes());
                     } else if path.contains("/manifests/") {
-                        thread_manifest_requests.fetch_add(1, Ordering::SeqCst);
+                        let seen = thread_manifest_requests.fetch_add(1, Ordering::SeqCst);
+                        if seen < options.throttle_manifest_requests {
+                            write_throttled_response(&mut stream);
+                            continue;
+                        }
                         // Resolve the child by digest; tag and other digest requests
                         // receive the index so incorrect pins exercise verification.
                         let (bytes, digest, media_type) = if options.index_media_type.is_some()
@@ -3203,17 +3254,42 @@ mod tests {
                         );
                         let _ = stream.write_all(header.as_bytes());
                         let _ = stream.write_all(&config_bytes);
-                    } else if path.ends_with(&format!("/blobs/{layer_digest}")) {
-                        thread_layer_blob_requests.fetch_add(1, Ordering::SeqCst);
+                    } else if path.ends_with(&format!("/blobs/{thread_layer_digest}")) {
+                        let seen = thread_layer_blob_requests.fetch_add(1, Ordering::SeqCst);
+                        thread_layer_range_offsets
+                            .lock()
+                            .unwrap()
+                            .push(range_offset);
+                        if seen < options.throttle_blob_requests {
+                            write_throttled_response(&mut stream);
+                            continue;
+                        }
+                        let total = thread_layer_bytes.len();
+                        let (status, content_range, body) = match range_offset {
+                            Some(offset) => {
+                                let start =
+                                    usize::try_from(offset).unwrap_or(usize::MAX).min(total);
+                                (
+                                    "206 Partial Content",
+                                    format!(
+                                        "Content-Range: bytes {start}-{}/{total}\r\n",
+                                        total.saturating_sub(1)
+                                    ),
+                                    &thread_layer_bytes[start..],
+                                )
+                            }
+                            None => ("200 OK", String::new(), &thread_layer_bytes[..]),
+                        };
                         let header = format!(
-                            "HTTP/1.1 200 OK\r\n\
+                            "HTTP/1.1 {status}\r\n\
+                             {content_range}\
                              Content-Type: application/vnd.oci.image.layer.v1.tar\r\n\
                              Content-Length: {}\r\n\
                              Connection: close\r\n\r\n",
-                            tar_bytes.len()
+                            body.len()
                         );
                         let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(&tar_bytes);
+                        let _ = stream.write_all(body);
                     } else {
                         let header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(header.as_bytes());
@@ -3225,9 +3301,12 @@ mod tests {
                 addr,
                 index_digest,
                 manifest_digest,
+                layer_digest,
+                layer_bytes,
                 stop,
                 manifest_requests,
                 layer_blob_requests,
+                layer_range_offsets,
                 handle: Some(handle),
             }
         }
@@ -3248,6 +3327,10 @@ mod tests {
         fn layer_blob_requests(&self) -> usize {
             self.layer_blob_requests
                 .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn layer_range_offsets(&self) -> Vec<Option<u64>> {
+            self.layer_range_offsets.lock().unwrap().clone()
         }
 
         fn stop(mut self) {
@@ -3328,6 +3411,88 @@ mod tests {
         assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
         assert_eq!(server.manifest_requests(), 1);
         assert_eq!(server.layer_blob_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_pull_retries_after_registry_throttling() {
+        let server = MockOciRegistry::start_with_manifests(
+            None,
+            MockManifestOptions {
+                throttle_manifest_requests: 1,
+                throttle_blob_requests: 1,
+                ..Default::default()
+            },
+        );
+        let reference = server.reference(&format!("library/public@{}", server.manifest_digest));
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache)
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let result = registry
+            .pull(&reference, &PullOptions::default())
+            .await
+            .unwrap();
+
+        assert!(!result.cached);
+        assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
+        assert_eq!(
+            server.manifest_requests(),
+            2,
+            "throttled manifest request must be retried"
+        );
+        assert_eq!(
+            server.layer_blob_requests(),
+            2,
+            "throttled layer request must be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_layer_download_retries_resumed_range_with_same_offset() {
+        let server = MockOciRegistry::start_with_manifests(
+            None,
+            MockManifestOptions {
+                throttle_blob_requests: 1,
+                ..Default::default()
+            },
+        );
+        let reference = server.reference(&format!("library/public@{}", server.manifest_digest));
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let digest: crate::digest::Digest = server.layer_digest.parse().unwrap();
+        let layer_bytes = server.layer_bytes.as_slice();
+        let prefix_len = layer_bytes.len() / 2;
+        std::fs::write(cache.part_path(&digest), &layer_bytes[..prefix_len]).unwrap();
+
+        let layer = crate::layer::Layer::new(digest.clone(), &cache);
+        layer
+            .download(
+                &registry.client,
+                &reference,
+                Some(layer_bytes.len() as u64),
+                false,
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+
+        let downloaded = std::fs::read(cache.tar_path(&digest)).unwrap();
+        assert_eq!(downloaded, layer_bytes);
+        assert_eq!(server.layer_blob_requests(), 2);
+        assert_eq!(
+            server.layer_range_offsets(),
+            vec![Some(prefix_len as u64), Some(prefix_len as u64)],
+            "retry must reuse the resume offset"
+        );
     }
 
     #[tokio::test]

@@ -33,6 +33,7 @@ mod platform;
 mod progress;
 mod pull;
 mod registry;
+mod retry;
 pub mod snapshot;
 pub(crate) mod stitch;
 pub mod storage_lease;
