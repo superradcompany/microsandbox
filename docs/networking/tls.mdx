@@ -211,6 +211,8 @@ TLS interception applies to port `443` by default. To inspect HTTPS on non-stand
 
 <CodeGroup>
 ```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
 await using sb = await Sandbox.builder("worker")
   .image("python")
   .network((n) => n.tls((t) => t.interceptedPorts([443, 8442])))
@@ -218,6 +220,8 @@ await using sb = await Sandbox.builder("worker")
 ```
 
 ```rust Rust
+use microsandbox::Sandbox;
+
 let sb = Sandbox::builder("worker")
     .image("python")
     .network(|n| n.tls(|t| t.intercepted_ports(vec![443, 8442])))
@@ -226,6 +230,8 @@ let sb = Sandbox::builder("worker")
 ```
 
 ```python Python
+from microsandbox import Network, Sandbox, TlsConfig
+
 sb = await Sandbox.create(
     "worker",
     image="python",
