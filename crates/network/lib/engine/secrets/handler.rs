@@ -2816,10 +2816,12 @@ fn ip_literal_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIde
     if !matches!(pattern, HostPattern::Exact(_)) {
         return false;
     }
+
     let host = sni
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(sni);
+
     host.parse::<IpAddr>()
         .is_ok_and(|ip| normalize_ip_addr(ip) == normalize_ip_addr(identity.guest_ip))
 }
