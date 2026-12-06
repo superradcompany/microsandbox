@@ -1,7 +1,7 @@
 #[cfg(feature = "local")]
 use microsandbox::image as msb_image;
 #[cfg(feature = "local")]
-use microsandbox::image::{ImageDetail, ImageHandle, ImagePruneReport};
+use microsandbox::image::{ImageDetail, ImageHandle, ImagePruneOptions, ImagePruneReport};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
@@ -227,8 +227,10 @@ pub async fn image_remove(reference: String, force: Option<bool>) -> Result<()> 
 }
 
 /// Remove cached image data that is not used by any sandbox or indexed snapshot.
+/// `danglingOnly` removes only manifests with no image reference or pin, and
+/// never removes an image reference.
 #[napi(js_name = "imagePrune")]
-pub async fn image_prune() -> Result<ImagePruneReportJs> {
+pub async fn image_prune(dangling_only: Option<bool>) -> Result<ImagePruneReportJs> {
     #[cfg(not(feature = "local"))]
     {
         Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
@@ -239,7 +241,11 @@ pub async fn image_prune() -> Result<ImagePruneReportJs> {
     {
         let backend = resolve_local()?;
         let local = backend.as_local().expect("checked above");
-        msb_image::Image::prune_local(local)
+        let options = ImagePruneOptions {
+            dangling_only: dangling_only.unwrap_or(false),
+            ..Default::default()
+        };
+        msb_image::Image::prune_local_with_options(local, &options)
             .await
             .map(image_prune_report_to_js)
             .map_err(to_napi_error)
