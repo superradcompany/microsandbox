@@ -26,7 +26,7 @@ use magnus::{
 use microsandbox_core::{
     AgentClientError, ChangeState, ContextKind, MicrosandboxError, MicrosandboxResult, Operation,
     ServiceError, UnsupportedReason,
-    image::{Image, ImageHandle},
+    image::{Image, ImageHandle, ImagePruneOptions},
     logs::{LogEntry, LogOptions, LogSource},
     sandbox::{
         DestroyOptions, ExecOptionsBuilder, ExecOutput, FsEntry, FsEntryKind, FsMetadata,
@@ -2438,10 +2438,16 @@ fn image_remove(ruby: &Ruby, args: &[Value]) -> Result<(), Error> {
 
 fn image_prune(ruby: &Ruby, args: &[Value]) -> Result<RHash, Error> {
     let parsed = scan_args::<(), (), (), (), RHash, ()>(args)?;
-    if !parsed.keywords.is_empty() {
-        return Err(argument_error(ruby, "prune does not accept keywords"));
-    }
-    let report = run(ruby, Image::prune())?;
+    reject_unknown_keywords(ruby, parsed.keywords, &["dangling_only"])?;
+    let dangling_only = keyword::<bool>(parsed.keywords, "dangling_only")?.unwrap_or(false);
+    let options = ImagePruneOptions {
+        dangling_only,
+        ..Default::default()
+    };
+    let report = run(
+        ruby,
+        async move { Image::prune_with_options(&options).await },
+    )?;
     let hash = current_ruby().hash_new();
     hash.aset("image_refs_removed", report.image_refs_removed)?;
     hash.aset("manifests_removed", report.manifests_removed)?;
