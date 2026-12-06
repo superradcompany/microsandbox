@@ -81,7 +81,7 @@ export interface NativeBindings {
   readonly imageList: () => Promise<NapiImageInfo[]>;
   readonly imageInspect: (reference: string) => Promise<NapiImageDetail>;
   readonly imageRemove: (reference: string, force?: boolean) => Promise<void>;
-  readonly imagePrune: () => Promise<NapiImagePruneReport>;
+  readonly imagePrune: (danglingOnly?: boolean) => Promise<NapiImagePruneReport>;
   readonly storageUsage?: () => Promise<NapiStorageUsage>;
   readonly storagePrune?: (dryRun?: boolean, olderThanSeconds?: number) => Promise<NapiMemoryCacheReport>;
   readonly imageLoad: (

@@ -16,3 +16,14 @@ it("preserves busy-entry counts and accepts reports from older native libraries"
   native.imagePrune.mockResolvedValue(report);
   expect((await Image.prune()).skippedInUse).toBe(0);
 });
+
+it("forwards danglingOnly and leaves the default call unchanged", async () => {
+  native.imagePrune.mockResolvedValue({
+    imageRefsRemoved: 0, manifestsRemoved: 1, layersRemoved: 1,
+    fsmetaRemoved: 1, vmdkRemoved: 1, bytesReclaimed: 10,
+  });
+  await Image.prune({ danglingOnly: true });
+  expect(native.imagePrune).toHaveBeenCalledWith(true);
+  await Image.prune();
+  expect(native.imagePrune).toHaveBeenLastCalledWith(undefined);
+});

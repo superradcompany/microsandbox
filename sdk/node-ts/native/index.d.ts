@@ -2286,8 +2286,12 @@ export declare function imageList(): Promise<Array<ImageInfo>>
  */
 export declare function imageLoad(inputPath: string, tag?: string | undefined | null): Promise<Array<ImageInfo>>
 
-/** Remove cached image data that is not used by any sandbox or indexed snapshot. */
-export declare function imagePrune(): Promise<ImagePruneReportJs>
+/**
+ * Remove cached image data that is not used by any sandbox or indexed snapshot.
+ * `danglingOnly` removes only manifests with no image reference or pin, and
+ * never removes an image reference.
+ */
+export declare function imagePrune(danglingOnly?: boolean | undefined | null): Promise<ImagePruneReportJs>
 
 /** Summary of artifacts removed by `imagePrune`. */
 export interface ImagePruneReportJs {
