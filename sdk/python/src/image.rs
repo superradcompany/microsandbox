@@ -10,7 +10,7 @@ use microsandbox::ImageArchiveFormat;
 use microsandbox::image::{
     Image as RustImage, ImageConfigDetail as RustImageConfigDetail, ImageDetail as RustImageDetail,
     ImageHandle as RustImageHandle, ImageLayerDetail as RustImageLayerDetail,
-    ImagePruneReport as RustImagePruneReport,
+    ImagePruneOptions as RustImagePruneOptions, ImagePruneReport as RustImagePruneReport,
 };
 
 use crate::error::to_py_err;
@@ -264,8 +264,13 @@ impl PyImage {
     }
 
     /// Remove cached image data that is not used by any sandbox or indexed snapshot.
+    ///
+    /// With `dangling_only`, only manifests that no image reference points to and
+    /// that are not used by any sandbox or indexed snapshot are removed; every
+    /// referenced image is preserved.
     #[staticmethod]
-    fn prune<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, dangling_only = false))]
+    fn prune<'py>(py: Python<'py>, dangling_only: bool) -> PyResult<Bound<'py, PyAny>> {
         #[cfg(not(feature = "local"))]
         {
             Err(to_py_err(microsandbox::MicrosandboxError::local_only(
@@ -278,7 +283,13 @@ impl PyImage {
                 let backend =
                     resolve_local(microsandbox::Operation::ImagePrune).map_err(to_py_err)?;
                 let local = backend.as_local().expect("checked above");
-                let report = RustImage::prune_local(local).await.map_err(to_py_err)?;
+                let options = RustImagePruneOptions {
+                    dangling_only,
+                    ..Default::default()
+                };
+                let report = RustImage::prune_local_with_options(local, &options)
+                    .await
+                    .map_err(to_py_err)?;
                 Ok(PyImagePruneReport::from_rust(report))
             })
         }
