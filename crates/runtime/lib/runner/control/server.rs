@@ -396,7 +396,8 @@ async fn framed_requests<R: AsyncRead + Unpin>(
         .await
         .map_err(|_| expired())??;
         let lease = Lease::acquire(frame.id, &ids, &capacity)?;
-        let reply_limit = reply_bytes(&frame, selected.generation)?;
+        let reply_limit = reply_bytes(&frame, selected.generation)?
+            .min(selected.max_frame_size.saturating_add(4));
         let output_budget = Budget::reserve_reply(&bytes, &dispatcher.bytes, reply_limit)?;
         let job = Job {
             input: Input::Framed {

@@ -10,7 +10,7 @@ use microsandbox_network::policy::NetworkPolicy as RustNetworkPolicy;
 use crate::dns_builder::JsDnsBuilder;
 use crate::http_builder::JsHttpBuilder;
 use crate::interface_overrides_builder::JsInterfaceOverridesBuilder;
-use crate::network_policy_builder::JsNetworkPolicyBuilder;
+use crate::network_policy::JsNetworkPolicyBuilder;
 use crate::rate_limiter_builder::{JsNetworkRateLimiterBuilder, RateLimiterValues};
 use crate::secret_builder::{JsSecretBuilder, parse_violation_action};
 use crate::tls_builder::JsTlsBuilder;

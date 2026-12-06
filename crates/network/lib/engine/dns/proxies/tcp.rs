@@ -102,13 +102,13 @@ impl DnsTcpProxy {
             shared,
         } = self;
 
-        let Some(forwarder) = DnsForwarder::wait(forwarder).await else {
+        if DnsForwarder::wait(forwarder.clone()).await.is_none() {
             tracing::debug!(
                 %dst,
                 "dns/tcp: upstream forwarder unavailable; closing connection",
             );
             return;
-        };
+        }
 
         let original_dst = Some(dst.ip());
         loop {
@@ -127,7 +127,9 @@ impl DnsTcpProxy {
             // doesn't block subsequent pipelined queries on the same
             // connection.
             while let Some(query) = take_message(&mut frame_buf) {
-                let forwarder = forwarder.clone();
+                let Some(forwarder) = forwarder.borrow().clone() else {
+                    continue;
+                };
                 let to_smoltcp = to_smoltcp.clone();
                 let shared = shared.clone();
                 tokio::spawn(async move {

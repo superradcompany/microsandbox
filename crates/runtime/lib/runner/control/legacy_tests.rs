@@ -163,6 +163,8 @@ fn capabilities_response_serializes_flags() {
             secrets_update: true,
             checkpoint_create: true,
             disk_checkpoint_create: true,
+            network_modify: false,
+            network_guest_trust: false,
         }),
         ..Default::default()
     };

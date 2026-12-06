@@ -506,6 +506,11 @@ bool provider_has_port_modification(msb_library *library) {
 }
 bool has_port_modification(void) { return provider_has_port_modification(&default_library); }
 
+bool provider_has_network_modification(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_network_modification") != NULL;
+}
+bool has_network_modification(void) { return provider_has_network_modification(&default_library); }
+
 bool provider_has_secret_policy_modification(msb_library *library) {
     return library->handle && dlsym(library->handle, "msb_supports_secret_policy_modification") != NULL;
 }
@@ -7358,6 +7363,21 @@ func (library *Library) RequirePortModification() error {
 	}
 	if !bool(C.provider_has_port_modification(library.table)) {
 		return fmt.Errorf("published-port modification requires an updated native library")
+	}
+	return nil
+}
+
+// RequireNetworkModification rejects requests that an older library would ignore.
+func RequireNetworkModification() error {
+	return defaultLibrary().RequireNetworkModification()
+}
+
+func (library *Library) RequireNetworkModification() error {
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !bool(C.provider_has_network_modification(library.table)) {
+		return fmt.Errorf("network modification requires an updated native library")
 	}
 	return nil
 }

@@ -1,3 +1,4 @@
+export type { LiveNetworkModification, NetworkModify, NetworkModifyResult, PublishedPort } from "./network.js";
 /** Browser-safe control protocol; native transport entry points live in /node. */
 export * from "./client.js";
 export * from "./protocol.js";

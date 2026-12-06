@@ -4,8 +4,8 @@ use microsandbox_protocol::{
     control::{
         BranchCreate, BranchResult, Capabilities, CheckpointCreate, CheckpointResult, ControlError,
         CpuState, CpuTarget, DiskCheckpointCreate, DiskCheckpointState, DiskCompact, Empty,
-        MemoryState, MemoryTarget, Pause, PauseState, RootDiskGrow, RootDiskState,
-        RuntimeCapabilities, SecretChange, SecretsResult,
+        MemoryState, MemoryTarget, NetworkModify, NetworkModifyResult, Pause, PauseState,
+        RootDiskGrow, RootDiskState, RuntimeCapabilities, SecretChange, SecretsResult,
     },
     wire,
 };
@@ -25,6 +25,12 @@ use zeroize::Zeroizing;
 /// Query available host operations.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GetCapabilities;
+/// Apply one sparse network modification through framed control generation three.
+///
+/// One request can replace the tenant policy and published ports and change live engine
+/// settings. The runtime applies all of it or none of it.
+#[derive(Debug, Clone)]
+pub struct ModifyNetwork(pub NetworkModify);
 /// Query the complete generation-two runtime facility inventory.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GetRuntimeCapabilities;
@@ -141,6 +147,33 @@ impl CompatibleControlRequest for ManageResize {
     fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
         Err(ControlClientError::UnsupportedMode)
     }
+    fn decode_compatibility_json(&self, _reply: JsonReply) -> ControlClientResult<Self::Response> {
+        Err(ControlClientError::UnsupportedMode)
+    }
+}
+
+impl Request<ControlProtocol> for ModifyNetwork {
+    type Response = NetworkModifyResult;
+    type Error = ControlClientError;
+
+    fn message(&self) -> ControlClientResult<EncodedMessage> {
+        prepared("control.network.modify", &self.0)
+    }
+
+    fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
+        checked(response, 3, "control.network.modify.result")
+    }
+}
+
+impl CompatibleControlRequest for ModifyNetwork {
+    fn min_generation(&self) -> u8 {
+        3
+    }
+
+    fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
+        Err(ControlClientError::UnsupportedMode)
+    }
+
     fn decode_compatibility_json(&self, _reply: JsonReply) -> ControlClientResult<Self::Response> {
         Err(ControlClientError::UnsupportedMode)
     }

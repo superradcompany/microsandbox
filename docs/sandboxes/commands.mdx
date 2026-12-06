@@ -319,6 +319,56 @@ msb exec worker \
 ```
 </CodeGroup>
 
+### Set defaults
+
+For local sandboxes, restart to apply new environment and working-directory defaults. The directory must already exist in the sandbox:
+
+<CodeGroup>
+```typescript TypeScript
+await sb.modify({
+  env: { MODE: "prod" },
+  workdir: "/app",
+  policy: "restart",
+});
+
+const output = await sb.exec("printenv", ["MODE"]);
+```
+
+```rust Rust
+sb.modify()
+    .env("MODE", "prod")
+    .workdir("/app")
+    .restart()
+    .apply()
+    .await?;
+
+let output = sb.exec("printenv", ["MODE"]).await?;
+```
+
+```python Python
+from microsandbox import ModificationPolicy
+
+await sb.modify(env={"MODE": "prod"}, workdir="/app", policy=ModificationPolicy.RESTART)
+output = await sb.exec("printenv", ["MODE"])
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Env:     map[string]string{"MODE": "prod"},
+    Workdir: "/app",
+    Policy:  m.ModificationPolicyRestart,
+})
+out, err := sb.Exec(ctx, "printenv", []string{"MODE"})
+```
+
+```bash CLI
+msb modify worker --env MODE=prod --workdir /app --restart
+msb exec worker -- printenv MODE
+```
+</CodeGroup>
+
+Restart interrupts running processes. To keep the current workload running, save these defaults for the [next start](/sandboxes/tuning#choose-when-to-apply) instead.
+
 ## Shell commands
 
 Run a command through the sandbox's configured shell (defaults to `/bin/sh`). Useful for pipelines, redirects, and other shell syntax that `exec` doesn't interpret.

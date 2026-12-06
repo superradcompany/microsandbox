@@ -20,7 +20,7 @@ use super::state::TlsState;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
 use crate::netstack::shared::SharedState;
-use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy};
+use crate::policy::{EgressEvaluation, NetworkPolicy};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::config::SecretViolationAction;
 use crate::secrets::handler::SecretsHandler;
@@ -175,6 +175,11 @@ impl TlsProxy {
         let sni_name = sni_name.unwrap_or_else(|| guest_dst.ip().to_string());
         let sni_name = sni_name.trim_end_matches('.').to_ascii_lowercase();
 
+        if has_sni {
+            proxy_connect.record_hostname(&sni_name);
+        }
+        let network_policy = proxy_connect.current_policy(&network_policy);
+
         if let Some(expected) = expected_sni.as_deref()
             && !sni_name.eq_ignore_ascii_case(expected.trim_end_matches('.'))
         {
@@ -191,11 +196,8 @@ impl TlsProxy {
 
         // Policy uses cached DNS evidence when the client supplied no hostname.
         // Certificate and secret identity remain bound to the destination IP.
-        let hostname_source = if has_sni {
-            HostnameSource::Sni(&sni_name)
-        } else {
-            HostnameSource::CacheOnly
-        };
+        let hostname_source =
+            proxy_connect.policy_source(guest_dst, has_sni.then_some(sni_name.as_str()));
         let (eval, allowed_by_hostname) = network_policy
             .evaluate_tcp_egress(guest_dst, &shared, hostname_source, &dns_forwarder)
             .await;
@@ -722,8 +724,7 @@ async fn forward_plaintext(
                     shared.trigger_termination();
                 } else if shared.secret_deny_response_enabled()
                     && !upstream_response_started
-                    && let Some(response) =
-                        secrets_handler.http1_violation_response(shared.secret_deny_message())
+                    && let Some(response) = shared.secret_denial_response(secrets_handler)
                 {
                     guest_tls.writer().write_all(&response)?;
                     guest_tls.send_close_notify();

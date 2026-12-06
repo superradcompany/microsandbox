@@ -82,14 +82,13 @@ impl UdpProxy {
             guest_mac,
         } = self;
 
-        let Some(forwarder) = DnsForwarder::wait(forwarder).await else {
-            tracing::debug!("dns/udp: upstream forwarder unavailable; UDP queries will be dropped");
-            return;
-        };
-
+        // A failed boot resolver can be replaced later. Keep draining the socket.
+        let _ = DnsForwarder::wait(forwarder.clone()).await;
         while let Some(query) = query_rx.recv().await {
             let shared = shared.clone();
-            let forwarder = forwarder.clone();
+            let Some(forwarder) = forwarder.borrow().clone() else {
+                continue;
+            };
             // Two views of the same address: smoltcp's IpAddress for
             // the outgoing source-IP stamp on the response, and std's
             // IpAddr for the forwarder's policy lookup.

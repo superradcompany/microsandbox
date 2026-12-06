@@ -23,15 +23,20 @@ use msb_krun::backends::net::NetBackend;
 
 use crate::config::{ConnectionLimit, MultiTenantConfig, PortProtocol, ResolvedNetworkConfig};
 use crate::dns::Nameserver;
+use crate::engine::dns::DnsConfigHandle;
 use crate::engine::tls::state::{TlsState, TlsStateError};
 use crate::netstack::{
     backend::SmoltcpBackend,
     poll::{self, GatewayIps, PollLoopConfig},
     shared::{DEFAULT_QUEUE_CAPACITY, SharedState},
 };
-use crate::policy::{NetworkPolicy, NetworkProfile};
-use crate::ports::{BoundPublishedPorts, PublishedPortBindError};
+use crate::policy::{NetworkPolicy, NetworkPolicyHandle, NetworkProfile};
+use crate::ports::{BoundPublishedPorts, PortPublisherHandle, PublishedPortBindError};
 use crate::secrets::handle::SecretsHandle;
+
+mod settings;
+pub(crate) use settings::NetworkSettings;
+pub use settings::{GuestTrust, NetworkSettingsHandle, PreparedNetworkSettings};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -68,6 +73,7 @@ pub struct SmoltcpNetwork {
     config: ResolvedNetworkConfig,
     /// Host-owned policy floor derived from the deployment profile and
     /// enforced in addition to the sandbox's configured network policy.
+    /// Never swappable: a tenant policy update cannot lower it.
     platform_policy: Option<NetworkPolicy>,
     shared: Arc<SharedState>,
     backend: Option<SmoltcpBackend>,
@@ -90,6 +96,12 @@ pub struct SmoltcpNetwork {
 
     // Live-swappable secrets view shared with the poll loop and TLS state.
     secrets: SecretsHandle,
+
+    // Live-swappable tenant policy view shared with every admission point.
+    network_policy: NetworkPolicyHandle,
+    port_publisher: PortPublisherHandle,
+    dns_updates: DnsConfigHandle,
+    settings: NetworkSettingsHandle,
 }
 
 #[derive(Clone, Default)]
@@ -448,6 +460,7 @@ impl SmoltcpNetwork {
             })?;
         let backend = SmoltcpBackend::new(shared.clone());
 
+        let network_policy = NetworkPolicyHandle::new(config.policy.clone()).with_engine(&shared);
         let secrets = SecretsHandle::new(config.secrets.clone());
         let tls_state = if config.tls.enabled {
             Some(Arc::new(TlsState::new(
@@ -458,6 +471,17 @@ impl SmoltcpNetwork {
             None
         };
 
+        let dns_updates = DnsConfigHandle::default();
+        let port_publisher = PortPublisherHandle::for_profile(deployment_profile);
+        let settings = NetworkSettingsHandle::new(
+            &resolved_config,
+            tls_state.clone(),
+            dns_updates.clone(),
+            shared.clone(),
+            secrets.clone(),
+            deployment_profile,
+            network_policy.clone(),
+        );
         Ok(Self {
             config: resolved_config,
             platform_policy,
@@ -474,6 +498,10 @@ impl SmoltcpNetwork {
             gateway_ipv6,
             tls_state,
             secrets,
+            network_policy,
+            port_publisher,
+            dns_updates,
+            settings,
         })
     }
 
@@ -533,10 +561,11 @@ impl SmoltcpNetwork {
             mtu: self.mtu as usize,
         };
         let config = self.config.config();
-        let network_policy = config.policy.clone();
+        let network_policy = self.network_policy.clone();
+        let port_publisher = self.port_publisher.clone();
         let platform_policy = self.platform_policy.clone();
         let dns_config = config.dns.clone();
-        let tls_state = self.tls_state.clone();
+        let dns_updates = self.dns_updates.clone();
         let tcp_accept_queue_size = config.tcp_accept_queue_size.unwrap_or_default();
         let published_ports = {
             // Install reservations under the same lock used to activate them.
@@ -560,13 +589,9 @@ impl SmoltcpNetwork {
                 Some(ports)
             }
         };
-        let strict = config.strict;
-        let max_tcp_connections = config.max_tcp_connections.and_then(ConnectionLimit::cap);
-        let max_udp_connections = config.max_udp_connections;
-        let max_inbound_tcp_connections = config.max_inbound_tcp_connections;
+        let settings = self.settings.subscribe();
         let secrets = self.secrets.clone();
         let activation_gate = self.activation_gate.take();
-        let outbound_proxy = self.config.outbound_proxy().cloned().map(Arc::new);
 
         self.poll_handle = Some(
             std::thread::Builder::new()
@@ -580,21 +605,18 @@ impl SmoltcpNetwork {
                     } else {
                         published_ports.expect("cold network owns its published ports")
                     };
-                    poll::smoltcp_poll_loop(
+                    poll::run_poll_loop(
                         shared,
                         poll_config,
                         network_policy,
+                        port_publisher,
                         platform_policy,
                         dns_config,
-                        tls_state,
+                        dns_updates,
                         published_ports,
-                        strict,
-                        max_tcp_connections,
-                        max_udp_connections,
-                        max_inbound_tcp_connections,
+                        settings,
                         tokio_handle,
                         secrets,
-                        outbound_proxy,
                     );
                 })
                 .expect("failed to spawn smoltcp poll thread"),
@@ -716,10 +738,9 @@ impl SmoltcpNetwork {
     /// cost of computing a delta. Returns `None` when the host store is
     /// empty or the feature is disabled.
     pub fn host_cas_cert_pem(&self) -> Option<Vec<u8>> {
-        if !self.config.config().trust_host_cas {
-            return None;
-        }
-        crate::engine::tls::host_cas::collect_host_cas()
+        // The settings handle captured this bundle once, so later live trust
+        // changes start from exactly what the guest received at boot.
+        self.settings.guest_trust().host_cas.map(String::into_bytes)
     }
 
     /// Create a handle for wiring runtime termination into the network stack.
@@ -741,6 +762,28 @@ impl SmoltcpNetwork {
     /// updates without restarting the sandbox.
     pub fn secrets_handle(&self) -> SecretsHandle {
         self.secrets.clone()
+    }
+
+    /// Live-swappable view of the tenant network policy. The runtime control
+    /// socket uses it to apply policy updates without restarting the sandbox.
+    ///
+    /// Updates apply to traffic admitted afterwards: new TCP connections, new
+    /// DNS queries, and subsequent UDP and ICMP packets. Established TCP
+    /// connections are closed if the new policy denies them. The host-owned
+    /// platform policy floor is not reachable through this handle and is
+    /// never affected by an update.
+    pub fn network_policy_handle(&self) -> NetworkPolicyHandle {
+        self.network_policy.clone()
+    }
+
+    /// Control host listeners while retaining accepted TCP connections.
+    pub fn port_publisher_handle(&self) -> PortPublisherHandle {
+        self.port_publisher.clone()
+    }
+
+    /// Live networking settings for this engine.
+    pub fn settings_handle(&self) -> NetworkSettingsHandle {
+        self.settings.clone()
     }
 }
 
@@ -1714,3 +1757,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod live_policy_tests;

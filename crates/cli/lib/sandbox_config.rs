@@ -897,6 +897,37 @@ fn load_root(path: &Path) -> anyhow::Result<SandboxConfigInput> {
     Ok(input)
 }
 
+/// Read policy and settings updates, resolving certificate paths beside the file.
+#[cfg(feature = "net")]
+pub(crate) fn load_network_modification(
+    path: &Path,
+) -> anyhow::Result<microsandbox::sandbox::NetworkModification> {
+    reject_scoped_wrapper(path, "network", "--net-conf")?;
+    let mut value: Value = load_typed(path, "network modification")?;
+    // Match policy-builder defaults without changing persisted policy decoding.
+    if let Some(replacement) = value.get_mut("replace").and_then(Value::as_object_mut) {
+        replacement
+            .entry("default_ingress")
+            .or_insert_with(|| Value::String("allow".into()));
+    }
+    let mut patch: microsandbox::sandbox::NetworkModification = serde_json::from_value(value)
+        .map_err(|err| anyhow::anyhow!("invalid network modification {}: {err}", path.display()))?;
+
+    // TLS carries the only host paths a settings patch can name.
+    let Some(tls) = &mut patch.tls else {
+        return Ok(patch);
+    };
+    let base = config_base(path)?;
+
+    tls.try_map_host_paths(|path| {
+        let mut path = path.to_path_buf();
+        absolutize(&mut path, &base);
+        Ok::<_, std::convert::Infallible>(path)
+    })?;
+
+    Ok(patch)
+}
+
 fn load_typed<T: DeserializeOwned>(path: &Path, kind: &str) -> anyhow::Result<T> {
     load_typed_at(path, kind, Vec::new())
 }
@@ -1992,6 +2023,63 @@ fn parse_duration_millis(value: &str) -> anyhow::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn network_modification_replacement_defaults_match_policy_builders() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("update.yaml");
+        for (file, egress, ingress) in [
+            ("replace: {}", "deny", "allow"),
+            ("replace: {default_egress: allow}", "allow", "allow"),
+            ("replace: {default_ingress: deny}", "deny", "deny"),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            let patch = load_network_modification(&path).unwrap();
+            let policy = serde_json::to_value(patch.replace.unwrap()).unwrap();
+            assert_eq!(policy["default_egress"], egress);
+            assert_eq!(policy["default_ingress"], ingress);
+        }
+        std::fs::write(&path, "strict: true").unwrap();
+        assert!(load_network_modification(&path).unwrap().replace.is_none());
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn network_modification_ports_default_to_tcp_loopback() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("update.yaml");
+        std::fs::write(&path, "ports_add: [{host_port: 8080, guest_port: 80}]").unwrap();
+        let patch = load_network_modification(&path).unwrap();
+        let port = &patch.ports_add.unwrap()[0];
+        assert_eq!(port.host_bind, "127.0.0.1");
+        assert_eq!(port.protocol, microsandbox_types::PortProtocol::Tcp);
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn network_modification_paths_are_relative_to_the_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("update.yaml");
+        std::fs::write(&path, "tls:\n  intercept_ca:\n    cert_path: ca.pem\n    key_path: null\n  upstream_ca_cert: [upstream.pem]\n  scoped_upstream_ca_cert: [{pattern: example.com, path: scoped.pem}]\n").unwrap();
+        let tls = load_network_modification(&path).unwrap().tls.unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let ca = tls.intercept_ca.unwrap();
+        assert_eq!(ca.cert_path, Some(Some(base.join("ca.pem"))));
+        assert_eq!(ca.key_path, Some(None));
+        assert_eq!(tls.upstream_ca_cert.unwrap(), [base.join("upstream.pem")]);
+        assert_eq!(
+            tls.scoped_upstream_ca_cert.unwrap()[0].path,
+            base.join("scoped.pem")
+        );
+        std::fs::write(&path, "network: {strict: false}").unwrap();
+        assert!(
+            load_network_modification(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("without a `network:` wrapper")
+        );
+    }
 
     #[test]
     fn configured_snapshot_paths_use_the_contributing_file_directory() {

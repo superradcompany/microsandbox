@@ -7,7 +7,8 @@ import {
   ClientError, decodeEnvelope, encodeEnvelope, encodeFrame, encodeRecord, readRawFrame,
   type ByteTransport, type RawFrame,
 } from "@microsandbox/protocol-client";
-import { ControlClient, GetCapabilities, GetMemoryState, decodeHello, encodedMessage, typedMessage } from "../src/index.js";
+import { readRecord } from "@microsandbox/protocol-client";
+import { ControlClient, ModifyNetwork, GetCapabilities, GetMemoryState, decodeHello, encodedMessage, typedMessage } from "../src/index.js";
 import { connectFramedControl } from "../src/node.js";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -54,7 +55,7 @@ async function opening(transport: ByteTransport): Promise<void> {
   const envelope = decodeEnvelope(raw.body);
   expect([envelope.v, envelope.t]).toEqual([1, "control.hello"]);
   expect(decodeHello(envelope.p)).toMatchObject({
-    min_generation: 1, max_generation: 2, max_in_flight: 64, protocol: "msb.control",
+    min_generation: 1, max_generation: 3, max_in_flight: 64, protocol: "msb.control",
   });
 }
 
@@ -77,11 +78,56 @@ it("sends a direct hello, preserves fragmented welcome bytes, and multiplexes on
   await client.clone().close(); expect(client.isClosed()).toBe(true);
 });
 
+it("omits undefined network fields on the wire and preserves explicit clears", () => {
+  const patch = { max_tcp_connections: null, outbound_proxy: undefined,
+    http: { deny_response: true, deny_message: undefined } };
+  const { payload } = new ModifyNetwork({ modification: patch }).message();
+  const fields = readRecord(readRecord(payload).get("modification")!);
+  expect(fields.has("outbound_proxy")).toBe(false);
+  expect(fields.get("max_tcp_connections")).toEqual(encodeRecord(null));
+  expect([...readRecord(fields.get("http")!).keys()]).toEqual(["deny_response"]);
+});
+
+it("gates network modification on generation three", async () => {
+  const minimum = 3;
+  const payload: import("../src/index.js").NetworkModify = {
+    modification: {
+      replace: { default_egress: "deny", default_ingress: "allow", rules: [] },
+      ports_replace: [],
+      max_tcp_connections: null,
+    },
+  };
+  const result = { policy: payload.modification.replace, ports: [], settings: true };
+  for (const generation of [minimum - 1, minimum]) {
+    const endpoint = await server(async transport => {
+      await opening(transport);
+      await transport.write(packet(0, "control.welcome", { ...welcome, generation }));
+      if (generation < minimum) {
+        expect(await transport.read(1)).toBeNull();
+        return;
+      }
+      const request = (await readRawFrame(transport))!.frame;
+      const envelope = decodeEnvelope(request.body);
+      expect([envelope.v, envelope.t]).toEqual([minimum, "control.network.modify"]);
+      await transport.write(packet(request.id, "control.network.modify.result", result, 1, minimum));
+    });
+    const client = await connectFramedControl(endpoint);
+    cleanup.push(() => client.close());
+    const request = client.requestTyped(new ModifyNetwork(payload));
+    if (generation < minimum) {
+      await expect(request).rejects.toMatchObject({ code: "unsupported_operation", delivery: "not_sent" });
+    } else {
+      expect(await request).toEqual(result);
+    }
+    await client.close();
+  }
+});
+
 it("rejects invalid or over-offer welcomes and never sends application bytes afterward", async () => {
   const cases = [
     packet(1, "control.welcome", welcome), packet(0, "control.welcome", welcome, 0),
     packet(0, "control.welcome", welcome, 1, 2), packet(0, "wrong", welcome),
-    ...[{ protocol: "wrong" }, { generation: 3 }, { max_frame_size: 4095 }, { max_in_flight: 65 }, { max_in_flight: 0 }].map(overrides => packet(0, "control.welcome", { ...welcome, ...overrides })),
+    ...[{ protocol: "wrong" }, { generation: 4 }, { max_frame_size: 4095 }, { max_in_flight: 65 }, { max_in_flight: 0 }].map(overrides => packet(0, "control.welcome", { ...welcome, ...overrides })),
   ];
   for (const bytes of cases) {
     let afterHello = false;

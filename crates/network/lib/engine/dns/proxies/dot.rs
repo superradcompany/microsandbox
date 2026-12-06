@@ -107,7 +107,7 @@ struct DotSession {
     /// validation when the forwarder takes the direct path.
     sni: String,
     /// Shared forwarder handle used by every inner query.
-    forwarder: Arc<DnsForwarder>,
+    forwarder: DnsForwarderHandle,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -145,10 +145,10 @@ impl DotProxy {
             shared,
         } = self;
 
-        let Some(forwarder) = DnsForwarder::wait(forwarder).await else {
+        if DnsForwarder::wait(forwarder.clone()).await.is_none() {
             tracing::debug!(%dst, "DoT: forwarder unavailable; closing connection");
             return;
-        };
+        }
         let proxy = match DotSession::new(
             dst,
             from_smoltcp,
@@ -183,7 +183,7 @@ impl DotSession {
         dst: SocketAddr,
         mut from_smoltcp: mpsc::Receiver<Bytes>,
         to_smoltcp: mpsc::Sender<Bytes>,
-        forwarder: Arc<DnsForwarder>,
+        forwarder: DnsForwarderHandle,
         tls_state: Arc<TlsState>,
         shared: Arc<SharedState>,
     ) -> io::Result<Self> {
@@ -278,7 +278,7 @@ impl DotSession {
                         Ok(None) => break,
                         Err(_) => {
                             tracing::debug!(dst = %self.dst, "DoT: idle timeout, closing connection");
-                            return Ok(());
+                            break;
                         }
                     }
                 }
@@ -308,7 +308,9 @@ impl DotSession {
     fn dispatch_ready_queries(&mut self, resp_tx: &mpsc::Sender<Bytes>) {
         let original_dst: Option<IpAddr> = Some(self.dst.ip());
         while let Some(query) = take_message(&mut self.plaintext_buf) {
-            let forwarder = self.forwarder.clone();
+            let Some(forwarder) = self.forwarder.borrow().clone() else {
+                continue;
+            };
             let resp_tx = resp_tx.clone();
             let sni = self.sni.clone();
             tokio::spawn(async move {
@@ -467,6 +469,7 @@ mod tests {
             ipv6: None,
         };
         let forwarder = DnsForwarder::for_proxy_test(shared.clone(), gateway, None).await;
+        let (_, forwarder) = tokio::sync::watch::channel(Some(forwarder));
         let (guest_tls, mut client_tls) = connected_tls_pair();
         let (from_guest_tx, from_smoltcp) = mpsc::channel(1);
         let (to_smoltcp, mut to_guest_rx) = mpsc::channel(8);

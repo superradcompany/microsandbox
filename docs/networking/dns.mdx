@@ -6,8 +6,6 @@ icon: "magnifying-glass"
 
 microsandbox handles DNS queries on the host instead of letting the guest contact a resolver directly. This makes domain rules and DNS rebinding protection possible.
 
-The DNS configuration examples use TypeScript, Rust, Python, Go, and the CLI. Ruby does not expose domain-block rules or nameserver overrides.
-
 ## DNS as egress
 
 Every DNS query must pass the sandbox's egress policy.
@@ -169,6 +167,51 @@ msb create python --name safe-agent \
 </CodeGroup>
 
 An application can request a specific resolver, such as with `dig @1.1.1.1`. That request skips the configured default list, but it still has to pass the network policy.
+
+<span id="update-dns-settings" />
+
+### Change resolver
+
+Switch the running sandbox to one resolver. New queries use it immediately, and queries already in progress finish with the previous resolver.
+
+<CodeGroup>
+```typescript TypeScript
+await sb.modify({
+  network: {
+    dns: { nameservers: ["9.9.9.9"] },
+  },
+});
+```
+
+```rust Rust
+sb.modify()
+    .network(|net| net
+        .dns(|dns| dns.nameservers(vec!["9.9.9.9".into()])))
+    .apply().await?;
+```
+
+```python Python
+from microsandbox import DnsModification, NetworkModification
+
+await sb.modify(
+    network=NetworkModification(
+        dns=DnsModification(nameservers=("9.9.9.9",)),
+    ),
+)
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{
+        DNS: &m.DNSModification{Nameservers: []string{"9.9.9.9"}},
+    },
+})
+```
+
+```bash CLI
+msb modify safe-agent --dns-nameserver 9.9.9.9
+```
+</CodeGroup>
 
 ## DNS over alternative transports
 

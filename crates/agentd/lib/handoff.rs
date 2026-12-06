@@ -253,6 +253,7 @@ fn build_envp(extras: &[(OsString, OsString)]) -> Vec<CString> {
 
     let mut env: HashMap<OsString, OsString> = std::env::vars_os().collect();
 
+    env.extend(crate::tls::command_trust_env().map(|(k, v)| (k.into(), v.into())));
     for (k, v) in extras {
         env.insert(k.clone(), v.clone());
     }

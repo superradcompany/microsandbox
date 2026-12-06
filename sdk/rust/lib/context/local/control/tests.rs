@@ -1007,6 +1007,85 @@ mod unix {
     }
 
     #[tokio::test]
+    async fn network_policy_persistence_updates_both_snapshots_or_neither() {
+        let fixture = fixture(false, false).await;
+        let pools = fixture.backend.db().await.unwrap();
+        let registry = ControlSessions::default();
+        let session = registry
+            .get(
+                RuntimeKey {
+                    sandbox_id: fixture.sandbox_id,
+                    run_id: fixture.run_id,
+                    pid: std::process::id() as i32,
+                    start: ProcessStart(1, 1),
+                },
+                GatedConnector::new(false),
+            )
+            .await
+            .unwrap();
+        let before = sandbox::Entity::find_by_id(fixture.sandbox_id)
+            .one(pools.read())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: crate::SandboxConfig =
+            serde_json::from_str(before.active_config.as_deref().unwrap()).unwrap();
+        let mut saved: crate::SandboxConfig = serde_json::from_str(&before.config).unwrap();
+        let policy = serde_json::from_str(
+            r#"{"default_egress":"deny","default_ingress":"deny","rules":[]}"#,
+        )
+        .unwrap();
+        active.spec.network.policy = Some(policy);
+        saved.spec.network.policy = active.spec.network.policy.clone();
+        saved.spec.labels.insert("policy".into(), "updated".into());
+
+        session
+            .persist_network_config(
+                pools.write(),
+                before.active_config.as_deref(),
+                &before.config,
+                &active,
+                &saved,
+            )
+            .await
+            .unwrap();
+        let after = sandbox::Entity::find_by_id(fixture.sandbox_id)
+            .one(pools.read())
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: crate::SandboxConfig = serde_json::from_str(&after.config).unwrap();
+        let running: crate::SandboxConfig =
+            serde_json::from_str(after.active_config.as_deref().unwrap()).unwrap();
+        assert_eq!(persisted.spec.network.policy, active.spec.network.policy);
+        assert_eq!(running.spec.network.policy, active.spec.network.policy);
+
+        // A stale editor cannot erase either the desired policy or the active one.
+        saved.spec.network.policy = None;
+        let error = session
+            .persist_network_config(
+                pools.write(),
+                after.active_config.as_deref(),
+                &before.config,
+                &active,
+                &saved,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::MicrosandboxError::ControlStateChanged
+        ));
+        let unchanged = sandbox::Entity::find_by_id(fixture.sandbox_id)
+            .one(pools.read())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.config, after.config);
+        assert_eq!(unchanged.active_config, after.active_config);
+    }
+
+    #[tokio::test]
     async fn connected_peer_must_match_the_recorded_runtime_pid() {
         let fixture = fixture(true, false).await;
         let mut child = tokio::process::Command::new("sh")

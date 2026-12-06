@@ -7,8 +7,8 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use smoltcp::iface::{SocketHandle, SocketSet};
@@ -16,7 +16,10 @@ use smoltcp::socket::tcp;
 use smoltcp::wire::IpListenEndpoint;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
+use crate::netstack::shared::{SharedState, normalize_hostname};
+use crate::policy::{HostnameSource, NetworkPolicy, NetworkPolicyHandle};
 use crate::tcp::deferred_close::DeferredClose;
 use crate::tcp::pending::PendingConnect;
 use crate::tcp::socket::new_guest_socket;
@@ -64,6 +67,15 @@ pub enum ProxyConnectStatus {
 /// whether the guest should see a clean close or a TCP reset.
 pub struct ProxyConnectState {
     status: AtomicU8,
+    hostname: OnceLock<String>,
+    names: Vec<String>,
+    tunnel_names: OnceLock<Vec<String>>,
+    remote_authority: OnceLock<String>,
+    dns_proxy: bool,
+    policy: OnceLock<NetworkPolicyHandle>,
+    platform_policy: OnceLock<Arc<NetworkPolicy>>,
+    task: OnceLock<AbortHandle>,
+    tunnel_destination: OnceLock<SocketAddr>,
 }
 
 /// Tracks TCP connections between guest and proxy tasks.
@@ -95,7 +107,9 @@ pub type ConnectionTracker = TcpConnectionTracker;
 pub enum TcpAcceptMode {
     /// Complete the handshake only after the host connection succeeds.
     WaitForUpstream,
-    /// Accept for hostname inspection or local DNS handling.
+    /// Delegate policy checks to the DNS forwarder for the lifetime of this connection.
+    DnsProxy,
+    /// Accept for hostname inspection.
     AcceptImmediately,
     /// Accept only to send an HTTP denial response.
     RespondWithDenial,
@@ -152,6 +166,10 @@ struct Connection {
     /// Egress policy already denied this flow at SYN time; the connection
     /// was accepted only so an HTTP/HTTPS client can be answered with 403.
     policy_denied: bool,
+    /// Last policy checked for this connection; a new snapshot triggers revocation.
+    network_policy: Arc<NetworkPolicy>,
+    evaluated_hostname: bool,
+    evaluated_tunnel: bool,
 }
 
 /// Proxy-side channel ends, created at socket creation time and taken when
@@ -182,6 +200,8 @@ pub struct NewConnection {
     /// Egress policy already denied this flow at SYN time. The dispatcher
     /// must answer it (HTTP 403) and never dial upstream.
     pub policy_denied: bool,
+    /// Latest policy checked before handing the connection to its proxy.
+    pub network_policy: Arc<NetworkPolicy>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -208,7 +228,97 @@ impl ProxyConnectState {
     pub fn new() -> Self {
         Self {
             status: AtomicU8::new(ProxyConnectStatus::Pending.as_u8()),
+            hostname: OnceLock::new(),
+            names: Vec::new(),
+            tunnel_names: OnceLock::new(),
+            remote_authority: OnceLock::new(),
+            dns_proxy: false,
+            policy: OnceLock::new(),
+            platform_policy: OnceLock::new(),
+            task: OnceLock::new(),
+            tunnel_destination: OnceLock::new(),
         }
+    }
+
+    /// Retain the authenticated or inspected name for later policy revocation.
+    pub fn record_hostname(&self, hostname: &str) {
+        let _ = self.hostname.set(normalize_hostname(hostname));
+    }
+
+    /// Name observed on this connection, when available.
+    pub fn hostname(&self) -> Option<&str> {
+        self.hostname.get().map(String::as_str)
+    }
+
+    pub(crate) fn flow_names(&self, dst: SocketAddr) -> &[String] {
+        if self.tunnel_destination.get() == Some(&dst) {
+            return self.tunnel_names.get().map_or(&[], Vec::as_slice);
+        }
+        &self.names
+    }
+
+    pub(crate) fn policy_source<'a>(
+        &'a self,
+        dst: SocketAddr,
+        sni: Option<&'a str>,
+    ) -> HostnameSource<'a> {
+        if self.tunnel_destination.get() == Some(&dst)
+            && let Some(authority) = self.remote_authority.get()
+        {
+            return HostnameSource::ProxyAuthority(authority);
+        }
+        HostnameSource::Established {
+            names: self.flow_names(dst),
+            sni,
+        }
+    }
+
+    /// Record a CONNECT target separately from the proxy endpoint.
+    pub(crate) fn record_tunnel_destination(
+        &self,
+        destination: SocketAddr,
+        authority: Option<&str>,
+        shared: &SharedState,
+    ) {
+        if let Some(authority) = authority {
+            let _ = self.remote_authority.set(authority.to_owned());
+        }
+        let _ = self
+            .tunnel_names
+            .set(shared.flow_hostnames(destination.ip()));
+        let _ = self.tunnel_destination.set(destination);
+    }
+
+    /// Bind application-layer checks to the live policy before starting the proxy.
+    pub(crate) fn follow_policy(
+        &self,
+        policy: NetworkPolicyHandle,
+        platform: Option<Arc<NetworkPolicy>>,
+    ) {
+        if let Some(platform) = platform {
+            let _ = self.platform_policy.set(platform);
+        }
+        let _ = self.policy.set(policy);
+    }
+
+    pub(crate) fn platform_policy(&self) -> Option<&NetworkPolicy> {
+        self.platform_policy.get().map(Arc::as_ref)
+    }
+
+    /// Current policy for deferred checks; isolated proxies use their supplied policy.
+    pub(crate) fn current_policy(&self, initial: &Arc<NetworkPolicy>) -> Arc<NetworkPolicy> {
+        self.policy
+            .get()
+            .map_or_else(|| initial.clone(), NetworkPolicyHandle::load)
+    }
+
+    pub(crate) fn policy_handle(&self) -> Option<NetworkPolicyHandle> {
+        self.policy.get().cloned()
+    }
+
+    /// Retain cancellation so revocation closes even a stalled upstream socket.
+    pub(crate) fn track_task(&self, task: AbortHandle) {
+        let _ = self.task.set(task);
     }
 
     /// Mark the proxy as successfully connected to upstream.
@@ -243,6 +353,11 @@ impl Default for ProxyConnectState {
 }
 
 impl TcpConnectionTracker {
+    /// Update the cap for new TCP connections. Existing connections drain normally.
+    pub(crate) fn set_limit(&mut self, limit: Option<NonZeroUsize>) {
+        self.max_tcp_connections = limit;
+    }
+
     /// Create a new tracker with the given connection limit.
     pub fn new(max_tcp_connections: Option<NonZeroUsize>) -> Self {
         Self::with_tcp_nagle(max_tcp_connections, false)
@@ -337,8 +452,21 @@ impl TcpConnectionTracker {
         &mut self,
         src: SocketAddr,
         dst: SocketAddr,
+        network_policy: Arc<NetworkPolicy>,
         sockets: &mut SocketSet<'_>,
         mode: TcpAcceptMode,
+    ) -> bool {
+        self.create_socket(src, dst, network_policy, sockets, mode, None)
+    }
+
+    pub(crate) fn create_socket(
+        &mut self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        network_policy: Arc<NetworkPolicy>,
+        sockets: &mut SocketSet<'_>,
+        mode: TcpAcceptMode,
+        shared: Option<&SharedState>,
     ) -> bool {
         if matches!(mode, TcpAcceptMode::Reject) {
             return false;
@@ -384,7 +512,11 @@ impl TcpConnectionTracker {
         let (to_proxy_tx, to_proxy_rx) = mpsc::channel(CHANNEL_CAPACITY);
         // proxy → smoltcp (server sends data, proxy relays to guest):
         let (from_proxy_tx, from_proxy_rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let proxy_connect = Arc::new(ProxyConnectState::new());
+        let proxy_connect = Arc::new(ProxyConnectState {
+            dns_proxy: matches!(mode, TcpAcceptMode::DnsProxy),
+            names: shared.map_or_else(Vec::new, |shared| shared.flow_hostnames(dst.ip())),
+            ..ProxyConnectState::new()
+        });
 
         self.connection_keys.insert((src, dst));
         self.connections.insert(
@@ -409,6 +541,9 @@ impl TcpConnectionTracker {
                 read_buf: None,
                 deferred_close: DeferredClose::default(),
                 policy_denied,
+                network_policy,
+                evaluated_hostname: false,
+                evaluated_tunnel: false,
             },
         );
 
@@ -558,6 +693,7 @@ impl TcpConnectionTracker {
                         to_smoltcp: channels.to_smoltcp,
                         proxy_connect: conn.proxy_connect.clone(),
                         policy_denied: conn.policy_denied,
+                        network_policy: conn.network_policy.clone(),
                     });
                 }
             }
@@ -617,6 +753,64 @@ impl TcpConnectionTracker {
                 true
             }
         });
+    }
+
+    /// End every open connection that `denies` now refuses, given its destination and the
+    /// TLS server name it presented: the guest gets an RST and the host-side proxy task's
+    /// channels close, so it exits. Used when a running sandbox's policy narrows. Returns
+    /// how many connections were ended. The predicate's final argument identifies a
+    /// CONNECT target, which does not use the direct endpoint's DNS interception.
+    pub fn abort_denied(
+        &mut self,
+        sockets: &mut SocketSet<'_>,
+        current: &Arc<NetworkPolicy>,
+        mut denies: impl FnMut(SocketAddr, HostnameSource<'_>) -> bool,
+    ) -> usize {
+        let mut ended = 0;
+        for (&handle, conn) in self.connections.iter_mut() {
+            let hostname = conn.proxy_connect.hostname();
+            let tunnel = conn.proxy_connect.tunnel_destination.get().copied();
+            if conn.proxy_connect.dns_proxy
+                || conn.policy_denied
+                || (Arc::ptr_eq(&conn.network_policy, current)
+                    && (hostname.is_none() || conn.evaluated_hostname)
+                    && (tunnel.is_none() || conn.evaluated_tunnel))
+            {
+                continue;
+            }
+            conn.network_policy = current.clone();
+            conn.evaluated_hostname = hostname.is_some();
+            conn.evaluated_tunnel = tunnel.is_some();
+            let denied = match tunnel {
+                Some(target) => {
+                    denies(
+                        conn.dst,
+                        HostnameSource::Established {
+                            names: &conn.proxy_connect.names,
+                            sni: None,
+                        },
+                    ) || denies(target, conn.proxy_connect.policy_source(target, hostname))
+                }
+                None => denies(
+                    conn.dst,
+                    conn.proxy_connect.policy_source(conn.dst, hostname),
+                ),
+            };
+            if !denied {
+                continue;
+            }
+            conn.policy_denied = true;
+            conn.proxy_connect.mark_policy_denied();
+            if let Some(task) = conn.proxy_connect.task.get() {
+                task.abort();
+            }
+            sockets.get_mut::<tcp::Socket>(handle).abort();
+            conn.to_proxy = None;
+            conn.from_proxy.close();
+            conn.proxy_channels = None;
+            ended += 1;
+        }
+        ended
     }
 }
 
@@ -686,6 +880,7 @@ mod tests {
             assert!(tracker.create_tcp_socket(
                 "10.0.0.1:12345".parse().unwrap(),
                 "10.0.0.2:8099".parse().unwrap(),
+                Arc::new(NetworkPolicy::allow_all()),
                 &mut network.sockets,
                 TcpAcceptMode::AcceptImmediately,
             ));
@@ -719,6 +914,7 @@ mod tests {
             assert!(tracker.create_tcp_socket(
                 "10.0.0.1:12345".parse().unwrap(),
                 "10.0.0.2:8099".parse().unwrap(),
+                Arc::new(NetworkPolicy::allow_all()),
                 &mut network.sockets,
                 TcpAcceptMode::AcceptImmediately,
             ));
@@ -761,6 +957,7 @@ mod tests {
             assert!(tracker.create_tcp_socket(
                 src,
                 dst,
+                Arc::new(NetworkPolicy::allow_all()),
                 &mut sockets,
                 TcpAcceptMode::AcceptImmediately
             ));

@@ -54,6 +54,7 @@ export type {
   ModifyOptions,
   ModifyPort,
   ModifyPortEndpoint,
+  NetworkModification,
   PlannedChange,
   ResourceConvergenceState,
   ResourceKind,
@@ -469,3 +470,5 @@ export { configuredContext, Context, LocalContext, RemoteContext, LocalContextBu
 export type { ContextInfo, ComputeType, LocalContextOptions, RemoteContextOptions } from "./context.js";
 
 export type { SandboxConfigInspection, SandboxRuntimeInspection, RemoteSandboxInspection, LocalSandboxInspection, RemoteMountInspection, RemoteSecretInspection } from "./config-inspection.js";
+
+export type { PublishedPortModification, NetworkInterfaceModification, DnsModification, TlsModification, InterceptCaModification, CertCacheModification, HttpModification, RateLimitModification, NetworkRateLimitModification } from "./modify.js";

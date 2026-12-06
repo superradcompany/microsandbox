@@ -27,7 +27,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -37,7 +37,8 @@ use hickory_net::proto::rr::rdata::{A, AAAA, CNAME};
 use hickory_net::proto::rr::{Name, RData, Record, RecordType};
 use hickory_net::proto::serialize::binary::{BinDecodable, BinEncodable};
 use hickory_net::xfer::DnsHandle;
-use tokio::sync::{OnceCell, watch};
+use tokio::runtime::Handle;
+use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, watch};
 
 use super::client::{Client, build_direct_client, build_tcp_client, build_udp_client};
 use super::common::config::NormalizedDnsConfig;
@@ -53,11 +54,13 @@ use super::response_policy::filter_response;
 use super::windows_resolver::WindowsSystemResolver;
 use super::wire_names::expand_names;
 use crate::addr::normalize_ip_addr;
+use crate::config::DnsConfig;
+use crate::dns::Nameserver;
 use crate::netstack::{
     poll::GatewayIps,
     shared::{ResolvedHostnameFamily, SharedState},
 };
-use crate::policy::{Action, DomainName, NetworkPolicy};
+use crate::policy::{Action, DomainName, NetworkPolicy, NetworkPolicyHandle};
 
 #[cfg(target_os = "linux")]
 mod linux_resolver;
@@ -95,14 +98,102 @@ const HOST_DNS_FILE_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Shared handle to the DNS forwarder, populated once upstream selection
-/// is ready. Both the UDP interceptor's per-query
-/// tasks and the TCP/53 proxy clone this handle and `await` the
-/// forwarder before serving any query.
+/// Shared handle to the current DNS forwarder across every transport.
 ///
-/// Stays at `None` if upstream init fails; consumers observe that as
-/// "drop the query" (UDP) or "close the connection" (TCP).
+/// Both the UDP interceptor's per-query tasks and the TCP/53 proxy clone this
+/// handle and `await` the forwarder before serving any query. Stays at `None`
+/// if upstream init fails; consumers observe that as "drop the query" (UDP) or
+/// "close the connection" (TCP).
 pub(crate) type DnsForwarderHandle = watch::Receiver<Option<Arc<DnsForwarder>>>;
+
+/// Reconfigures the resolver used by subsequent DNS queries.
+#[derive(Clone, Default)]
+pub struct DnsConfigHandle {
+    active: Arc<OnceLock<Arc<ResolverContext>>>,
+}
+
+struct ResolverContext {
+    sender: watch::Sender<Option<Arc<DnsForwarder>>>,
+    runtime: Handle,
+    updates: Arc<Mutex<()>>,
+    gateway_ips: Arc<HashSet<IpAddr>>,
+    network_policy: NetworkPolicyHandle,
+    platform_policy: Option<Arc<NetworkPolicy>>,
+    shared: Arc<SharedState>,
+    gateway: GatewayIps,
+    boot_nameservers: Vec<Nameserver>,
+}
+
+pub(crate) struct PreparedResolver {
+    context: Arc<ResolverContext>,
+    resolver: Arc<DnsForwarder>,
+    _update: OwnedMutexGuard<()>,
+}
+
+impl PreparedResolver {
+    pub(crate) fn publish(self) {
+        self.context.sender.send_replace(Some(self.resolver));
+    }
+}
+
+impl DnsConfigHandle {
+    /// Resolve the configured upstream addresses before publishing a new resolver.
+    #[cfg(test)]
+    async fn replace(&self, config: DnsConfig) -> io::Result<()> {
+        self.prepare(config).await?.publish();
+        Ok(())
+    }
+
+    pub(crate) async fn prepare(&self, config: DnsConfig) -> io::Result<PreparedResolver> {
+        let context = self
+            .active
+            .get()
+            .ok_or_else(|| io::Error::other("network has not started"))?
+            .clone();
+        if context.platform_policy.is_some()
+            && (config.nameservers != context.boot_nameservers || !config.rebind_protection)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "multi-tenant DNS requires host nameservers and rebind protection",
+            ));
+        }
+        if config.query_timeout_ms == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DNS query timeout must be positive",
+            ));
+        }
+        let update = context.updates.clone().lock_owned().await;
+        let build = context.clone();
+        let config = Arc::new(NormalizedDnsConfig::from_config(config));
+        let updated = context
+            .runtime
+            .spawn(async move { build.build(config).await })
+            .await
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("could not initialize DNS upstreams"))?;
+        Ok(PreparedResolver {
+            context,
+            resolver: updated,
+            _update: update,
+        })
+    }
+}
+
+impl ResolverContext {
+    async fn build(&self, config: Arc<NormalizedDnsConfig>) -> Option<Arc<DnsForwarder>> {
+        DnsForwarder::build(
+            config,
+            self.gateway_ips.clone(),
+            self.network_policy.clone(),
+            self.platform_policy.clone(),
+            self.shared.clone(),
+            self.gateway,
+        )
+        .await
+    }
+}
 
 /// Owns the operator-configured upstream client(s), gateway IP set,
 /// network policy, and normalized DNS config. Cheaply cloneable via
@@ -116,9 +207,11 @@ pub(crate) struct DnsForwarder {
     /// the configured upstream; queries to other IPs go through the
     /// direct path subject to network egress policy.
     gateway_ips: Arc<HashSet<IpAddr>>,
-    /// Network policy. Direct-path queries consult this for outbound
-    /// permission to the chosen `@target` resolver IP.
-    network_policy: Arc<NetworkPolicy>,
+    /// Live view of the network policy. Every query loads one snapshot and
+    /// uses it for all of its decisions — the block list, the `@target`
+    /// resolver, and rebind protection — so a policy update applies from the
+    /// next query onward without splitting a single query's verdict.
+    network_policy: NetworkPolicyHandle,
     /// Optional host-owned policy floor. Direct resolvers and private DNS
     /// answers must pass this policy in addition to the tenant policy.
     platform_policy: Option<Arc<NetworkPolicy>>,
@@ -398,11 +491,14 @@ impl DnsForwarder {
         let domain = question.name().to_string();
         let domain = domain.trim_end_matches('.').to_owned();
 
+        // One snapshot for this whole query, taken before any decision is made.
+        let network_policy = self.network_policy.load();
+
         // Refuse queries denied by the network policy. DNS is evaluated
         // as egress over the guest-facing DNS transport, so deny-by-
         // default policies fail closed unless a rule allows the name or
         // the DNS protocol/port.
-        if decide_dns_action(&self.network_policy, &domain, transport).is_deny() {
+        if decide_dns_action(&network_policy, &domain, transport).is_deny() {
             tracing::debug!(domain = %domain, "DNS query denied by network policy");
             // NXDOMAIN, not REFUSED: stub resolvers (e.g. glibc) don't
             // fail-fast on REFUSED, so a denied lookup hangs the guest in a
@@ -440,7 +536,7 @@ impl DnsForwarder {
         if to_gateway
             && self.config.rebind_protection
             && !NamePolicy::new(
-                &self.network_policy,
+                &network_policy,
                 self.platform_policy.as_deref(),
                 &self.shared,
             )
@@ -455,7 +551,10 @@ impl DnsForwarder {
         // upstreams in order so a timeout or transport failure falls
         // over to the next one; the guest was handed the gateway as its
         // only nameserver, so it cannot retry elsewhere itself.
-        let response = match self.select_upstream(original_dst, transport, sni).await {
+        let response = match self
+            .select_upstream(&network_policy, original_dst, transport, sni)
+            .await
+        {
             UpstreamChoice::PolicyDenied => {
                 tracing::debug!(
                     domain = %domain,
@@ -480,8 +579,9 @@ impl DnsForwarder {
         // Cache bindings may expire or change while upstream is pending. Take
         // a fresh view for this synchronous authorization stage, including the
         // question, rather than retaining the preflight snapshot across await.
+        let network_policy = self.network_policy.load();
         let name_policy = NamePolicy::new(
-            &self.network_policy,
+            &network_policy,
             self.platform_policy.as_deref(),
             &self.shared,
         );
@@ -543,13 +643,14 @@ impl DnsForwarder {
     /// matters.
     async fn select_upstream(
         &self,
+        network_policy: &NetworkPolicy,
         original_dst: Option<IpAddr>,
         transport: Transport,
         sni: Option<&str>,
     ) -> UpstreamChoice {
         match decide_upstream_with_platform(
             &self.gateway_ips,
-            &self.network_policy,
+            network_policy,
             self.platform_policy.as_deref(),
             &self.shared,
             original_dst,
@@ -740,30 +841,38 @@ impl DnsForwarder {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn(
         handle: &tokio::runtime::Handle,
+        updates: DnsConfigHandle,
         config: Arc<NormalizedDnsConfig>,
         gateway_ips: Arc<HashSet<IpAddr>>,
-        network_policy: Arc<NetworkPolicy>,
+        network_policy: NetworkPolicyHandle,
         platform_policy: Option<Arc<NetworkPolicy>>,
         shared: Arc<SharedState>,
         gateway: GatewayIps,
     ) -> DnsForwarderHandle {
         let (forwarder_tx, forwarder_rx) = watch::channel(None);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let boot = lock
+            .clone()
+            .try_lock_owned()
+            .expect("fresh DNS initialization lock");
+        let context = Arc::new(ResolverContext {
+            sender: forwarder_tx,
+            runtime: handle.clone(),
+            updates: lock,
+            gateway_ips,
+            network_policy,
+            platform_policy,
+            shared,
+            gateway,
+            boot_nameservers: config.nameservers.clone(),
+        });
+        assert!(
+            updates.active.set(context.clone()).is_ok(),
+            "DNS resolver already started"
+        );
         handle.spawn(async move {
-            let Some(forwarder) = Self::build(
-                config,
-                gateway_ips,
-                network_policy,
-                platform_policy,
-                shared,
-                gateway,
-            )
-            .await
-            else {
-                // Drop forwarder_tx by returning; waiters observe init
-                // failure as `Self::wait().await == None`.
-                return;
-            };
-            let _ = forwarder_tx.send(Some(forwarder));
+            let _boot = boot;
+            context.sender.send_replace(context.build(config).await);
         });
         forwarder_rx
     }
@@ -773,7 +882,7 @@ impl DnsForwarder {
     async fn build(
         config: Arc<NormalizedDnsConfig>,
         gateway_ips: Arc<HashSet<IpAddr>>,
-        network_policy: Arc<NetworkPolicy>,
+        network_policy: NetworkPolicyHandle,
         platform_policy: Option<Arc<NetworkPolicy>>,
         shared: Arc<SharedState>,
         gateway: GatewayIps,
@@ -958,18 +1067,12 @@ impl DnsForwarder {
         Some(configured)
     }
 
-    /// Wait until the forwarder cell is populated, then return a
-    /// handle. Returns `None` if the upstream init task exited without
-    /// populating the cell (i.e. configured upstream connection
-    /// failed). Called by each proxy task before it starts serving
-    /// queries.
+    /// Read the current resolver, waiting for initialization if it is still in progress.
+    /// A failed initialization publishes `None`; a later update can recover it.
     pub(crate) async fn wait(mut handle: DnsForwarderHandle) -> Option<Arc<Self>> {
         if let Some(f) = handle.borrow().clone() {
             return Some(f);
         }
-        // changed() returns Err only if the sender dropped, which
-        // happens when the init task exited without sending — treat as
-        // init failure.
         handle.changed().await.ok()?;
         handle.borrow().clone()
     }
@@ -1004,7 +1107,7 @@ impl DnsForwarder {
                 tcp: OnceCell::new(),
             }]),
             gateway_ips,
-            network_policy: Arc::new(NetworkPolicy::allow_all()),
+            network_policy: NetworkPolicyHandle::new(NetworkPolicy::allow_all()),
             platform_policy: None,
             shared,
             gateway,
@@ -1380,7 +1483,9 @@ mod tests {
         Arc::new(DnsForwarder {
             configured: ConfiguredResolver::Direct(configured),
             gateway_ips: Arc::new(HashSet::from([gateway_ip])),
-            network_policy: Arc::new(NetworkPolicy::from_profiles([NetworkProfile::Public])),
+            network_policy: NetworkPolicyHandle::new(NetworkPolicy::from_profiles([
+                NetworkProfile::Public,
+            ])),
             platform_policy: None,
             shared: Arc::new(SharedState::new(4)),
             gateway: GatewayIps {
@@ -1506,7 +1611,8 @@ mod tests {
             let mut forwarder = forwarder_over(&[upstream]).await;
             let mut policy = NetworkPolicy::from_profiles([NetworkProfile::Public]);
             policy.rules.push(egress_rule(cidr, Action::Allow));
-            with_rebind_protection(&mut forwarder).network_policy = Arc::new(policy);
+            with_rebind_protection(&mut forwarder).network_policy =
+                NetworkPolicyHandle::new(policy);
             assert_eq!(
                 resolve_name_via_gateway(&forwarder, "_services._dns-sd._udp.local.").await,
                 ResponseCode::NXDomain,
@@ -1527,7 +1633,7 @@ mod tests {
             .rules
             .push(egress_rule("192.168.0.0/16", Action::Deny));
         policy.rules.push(egress_rule("10.0.0.0/8", Action::Allow));
-        with_rebind_protection(&mut forwarder).network_policy = Arc::new(policy);
+        with_rebind_protection(&mut forwarder).network_policy = NetworkPolicyHandle::new(policy);
 
         assert_eq!(
             resolve_name_via_gateway(&forwarder, "5.1.168.192.in-addr.arpa.").await,
@@ -1546,7 +1652,7 @@ mod tests {
         let (upstream, hits) = responding_udp(Ipv4Addr::new(192, 168, 1, 20)).await;
         let mut forwarder = forwarder_over(&[upstream]).await;
         with_rebind_protection(&mut forwarder).network_policy =
-            Arc::new(NetworkPolicy::from_profiles([
+            NetworkPolicyHandle::new(NetworkPolicy::from_profiles([
                 NetworkProfile::Public,
                 NetworkProfile::Private,
             ]));
@@ -1578,12 +1684,203 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacing_resolver_switches_new_queries() {
+        let first_ip = Ipv4Addr::new(1, 1, 1, 1);
+        let second_ip = Ipv4Addr::new(8, 8, 8, 8);
+        let (first, _) = responding_udp(first_ip).await;
+        let (second, _) = responding_udp(second_ip).await;
+        let updates = DnsConfigHandle::default();
+        let config = |addr: SocketAddr| crate::config::DnsConfig {
+            nameservers: vec![addr.to_string().parse().unwrap()],
+            ..Default::default()
+        };
+        let gateway = Ipv4Addr::new(10, 0, 0, 1);
+        let receiver = DnsForwarder::spawn(
+            &tokio::runtime::Handle::current(),
+            updates.clone(),
+            Arc::new(NormalizedDnsConfig::from_config(config(first))),
+            Arc::new(HashSet::from([IpAddr::V4(gateway)])),
+            NetworkPolicyHandle::new(NetworkPolicy::allow_all()),
+            None,
+            Arc::new(SharedState::new(4)),
+            GatewayIps {
+                ipv4: Some(gateway),
+                ipv6: None,
+            },
+        );
+        let initial = DnsForwarder::wait(receiver.clone()).await.unwrap();
+        assert_eq!(resolve_via_gateway(&initial).await, Some(first_ip));
+        // The control caller may exit immediately after the acknowledgement.
+        // The network runtime must still own all upstream client tasks.
+        tokio::task::spawn_blocking(move || {
+            let caller = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            caller.block_on(updates.replace(config(second))).unwrap();
+        })
+        .await
+        .unwrap();
+        let updated = DnsForwarder::wait(receiver).await.unwrap();
+        assert_eq!(resolve_via_gateway(&updated).await, Some(second_ip));
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_resolver_rejects_unsafe_live_settings() {
+        let updates = DnsConfigHandle::default();
+        let gateway = Ipv4Addr::new(10, 0, 0, 1);
+        let _receiver = DnsForwarder::spawn(
+            &tokio::runtime::Handle::current(),
+            updates.clone(),
+            Arc::new(NormalizedDnsConfig::from_config(Default::default())),
+            Arc::new(HashSet::from([IpAddr::V4(gateway)])),
+            NetworkPolicyHandle::new(NetworkPolicy::allow_all()),
+            Some(Arc::new(NetworkPolicy::from_profiles([
+                NetworkProfile::Public,
+            ]))),
+            Arc::new(SharedState::new(4)),
+            GatewayIps {
+                ipv4: Some(gateway),
+                ipv6: None,
+            },
+        );
+        for unsafe_config in [
+            crate::config::DnsConfig {
+                rebind_protection: false,
+                ..Default::default()
+            },
+            crate::config::DnsConfig {
+                nameservers: vec!["127.0.0.1:53".parse().unwrap()],
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                updates.replace(unsafe_config).await.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_resolver_preserves_operator_nameservers_on_timeout_edit() {
+        let answer_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let (operator_addr, _) = responding_udp(answer_ip).await;
+        let operator_ns: crate::dns::Nameserver = operator_addr.to_string().parse().unwrap();
+        let boot_config = crate::config::DnsConfig {
+            nameservers: vec![operator_ns.clone()],
+            query_timeout_ms: 5000,
+            rebind_protection: true,
+        };
+        let updates = DnsConfigHandle::default();
+        let gateway = Ipv4Addr::new(10, 0, 0, 1);
+        let receiver = DnsForwarder::spawn(
+            &tokio::runtime::Handle::current(),
+            updates.clone(),
+            Arc::new(NormalizedDnsConfig::from_config(boot_config)),
+            Arc::new(HashSet::from([IpAddr::V4(gateway)])),
+            NetworkPolicyHandle::new(NetworkPolicy::allow_all()),
+            Some(Arc::new(NetworkPolicy::from_profiles([
+                NetworkProfile::Public,
+            ]))),
+            Arc::new(SharedState::new(4)),
+            GatewayIps {
+                ipv4: Some(gateway),
+                ipv6: None,
+            },
+        );
+        let initial = DnsForwarder::wait(receiver.clone()).await.unwrap();
+        assert_eq!(resolve_via_gateway(&initial).await, Some(answer_ip));
+
+        // Updating only the timeout while preserving the operator's resolvers succeeds.
+        updates
+            .replace(crate::config::DnsConfig {
+                nameservers: vec![operator_ns],
+                query_timeout_ms: 2500,
+                rebind_protection: true,
+            })
+            .await
+            .unwrap();
+        let updated = DnsForwarder::wait(receiver).await.unwrap();
+        assert_eq!(resolve_via_gateway(&updated).await, Some(answer_ip));
+
+        // Clearing or replacing operator resolvers is still denied.
+        for unsafe_config in [
+            crate::config::DnsConfig {
+                nameservers: Vec::new(),
+                query_timeout_ms: 2500,
+                rebind_protection: true,
+            },
+            crate::config::DnsConfig {
+                nameservers: vec!["127.0.0.1:53".parse().unwrap()],
+                query_timeout_ms: 2500,
+                rebind_protection: true,
+            },
+        ] {
+            assert_eq!(
+                updates.replace(unsafe_config).await.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    /// Resolve `example.com` through the gateway path on `transport` and
+    /// return the response code the forwarder produced.
+    async fn gateway_response_code(forwarder: &DnsForwarder, transport: Transport) -> ResponseCode {
+        let query = make_query("example.com.", RecordType::A);
+        let raw = query.to_bytes().expect("encode query");
+        let gateway: IpAddr = "10.0.0.1".parse().unwrap();
+        let bytes = forwarder
+            .forward(&raw, Some(gateway), transport, None)
+            .await
+            .expect("forwarder should answer");
+        Message::from_bytes(&bytes)
+            .expect("parse response")
+            .metadata
+            .response_code
+    }
+
+    /// Each query is checked against the snapshot it loads, so a policy
+    /// update takes effect from the next query onward and a query already in
+    /// flight keeps one consistent verdict.
+    #[tokio::test]
+    async fn dns_queries_follow_a_live_policy_swap() {
+        let (upstream, _) = responding_udp(Ipv4Addr::new(93, 184, 216, 34)).await;
+        let forwarder = forwarder_over(&[upstream]).await;
+
+        assert_eq!(
+            gateway_response_code(&forwarder, Transport::Udp).await,
+            ResponseCode::NoError
+        );
+
+        forwarder.network_policy.replace(NetworkPolicy::none());
+
+        // NXDOMAIN, not SERVFAIL: the deny is synthesized before any upstream
+        // is selected. TCP DNS shares this forwarder and must load the policy
+        // the same way the UDP path does.
+        for transport in [Transport::Udp, Transport::Tcp] {
+            assert_eq!(
+                gateway_response_code(&forwarder, transport).await,
+                ResponseCode::NXDomain,
+                "{transport:?} queries must honor the updated policy",
+            );
+        }
+
+        forwarder
+            .network_policy
+            .replace(NetworkPolicy::from_profiles([NetworkProfile::Public]));
+        assert_eq!(
+            gateway_response_code(&forwarder, Transport::Udp).await,
+            ResponseCode::NoError
+        );
+    }
+
+    #[tokio::test]
     async fn proxy_domain_resolution_bypasses_guest_filters() {
         let expected = Ipv4Addr::new(10, 0, 0, 7);
         let (upstream, hits) = responding_udp(expected).await;
         let mut forwarder = forwarder_over(&[upstream]).await;
         let forwarder_mut = Arc::get_mut(&mut forwarder).expect("unique test forwarder");
-        forwarder_mut.network_policy = Arc::new(NetworkPolicy::none());
+        forwarder_mut.network_policy = NetworkPolicyHandle::new(NetworkPolicy::none());
         forwarder_mut.config = Arc::new(NormalizedDnsConfig {
             rebind_protection: true,
             nameservers: Vec::new(),
@@ -1830,7 +2127,7 @@ mod tests {
                         Rule::deny_egress(Destination::Cidr("0.0.0.0/0".parse().unwrap())),
                     );
                 }
-                inner.network_policy = Arc::new(policy.clone());
+                inner.network_policy = NetworkPolicyHandle::new(policy.clone());
                 inner.config = Arc::new(NormalizedDnsConfig {
                     rebind_protection: outcome == "rebind",
                     nameservers: Vec::new(),
