@@ -241,6 +241,7 @@ typedef char *(*msb_image_list_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf_
 typedef char *(*msb_image_inspect_fn)(uint64_t cancel_id, const char *reference, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_image_remove_fn)(uint64_t cancel_id, const char *reference, bool force, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_image_prune_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_image_prune_with_options_fn)(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_snapshot_object_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef char *(*msb_snapshot_object_owned_fn)(uint64_t, uint64_t, const char *, uint8_t **, size_t *);
 typedef void (*msb_snapshot_object_close_fn)(uint64_t);
@@ -466,6 +467,7 @@ struct msb_library {
     msb_image_inspect_fn ptr_msb_image_inspect;
     msb_image_remove_fn ptr_msb_image_remove;
     msb_image_prune_fn ptr_msb_image_prune;
+    msb_image_prune_with_options_fn ptr_msb_image_prune_with_options;
     msb_service_create_fn ptr_msb_service_create;
     msb_service_get_fn ptr_msb_service_get;
     msb_service_list_fn ptr_msb_service_list;
@@ -768,6 +770,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_image_inspect);
 	RESOLVE(msb_image_remove);
 	RESOLVE(msb_image_prune);
+	RESOLVE_OPTIONAL(msb_image_prune_with_options);
 	RESOLVE_OPTIONAL(msb_storage_usage);
 	RESOLVE_OPTIONAL(msb_snapshot_object);
 	RESOLVE_OPTIONAL(msb_snapshot_object_owned);
@@ -1485,6 +1488,12 @@ char * provider_call_msb_storage_prune(msb_library *library, uint64_t cancel_id,
 	return library->ptr_msb_storage_prune ? library->ptr_msb_storage_prune(cancel_id, options_json, buf, buf_len) : NULL;
 }
 char * call_msb_storage_prune(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_storage_prune(&default_library, cancel_id, options_json, buf, buf_len); }
+bool provider_has_msb_image_prune_with_options(msb_library *library) { return library->ptr_msb_image_prune_with_options != NULL; }
+bool has_msb_image_prune_with_options(void) { return provider_has_msb_image_prune_with_options(&default_library); }
+char * provider_call_msb_image_prune_with_options(msb_library *library, uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_image_prune_with_options ? library->ptr_msb_image_prune_with_options(cancel_id, options_json, buf, buf_len) : NULL;
+}
+char * call_msb_image_prune_with_options(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_image_prune_with_options(&default_library, cancel_id, options_json, buf, buf_len); }
 char * provider_call_msb_image_load(msb_library *library, uint64_t cancel_id, const char *input_path, const char *tags_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_image_load ? library->ptr_msb_image_load(cancel_id, input_path, tags_json, buf, buf_len) : NULL;
 }

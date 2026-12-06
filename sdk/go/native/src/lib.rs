@@ -6462,6 +6462,12 @@ pub unsafe extern "C" fn msb_image_remove(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ImagePruneOptionsRequest {
+    #[serde(default)]
+    dangling_only: bool,
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_image_prune(
     cancel_id: u64,
@@ -6485,6 +6491,59 @@ pub unsafe extern "C" fn msb_image_prune(
                     FfiError::invalid_argument("image ops require a local backend")
                 })?;
                 let report = microsandbox::image::Image::prune_local(local)
+                    .await
+                    .map_err(FfiError::from)?;
+                Ok(serde_json::json!({
+                    "image_refs_removed": report.image_refs_removed,
+                    "manifests_removed": report.manifests_removed,
+                    "layers_removed": report.layers_removed,
+                    "fsmeta_removed": report.fsmeta_removed,
+                    "vmdk_removed": report.vmdk_removed,
+                    "skipped_in_use": report.skipped_in_use,
+                    "bytes_reclaimed": report.bytes_reclaimed,
+                })
+                .to_string())
+            }))
+        })
+    }
+}
+
+/// Prune cached image data with explicit options. `options_json` selects the
+/// prune mode; `{"dangling_only":true}` removes only unpinned, unreferenced
+/// manifests and never removes an image reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_image_prune_with_options(
+    cancel_id: u64,
+    options_json: *const c_char,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    #[cfg(not(feature = "local"))]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImagePrune,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            let raw_options = unsafe { cstr(options_json) }?;
+            let request: ImagePruneOptionsRequest =
+                serde_json::from_str(&raw_options).map_err(|error| {
+                    FfiError::invalid_argument(format!("invalid image prune options: {error}"))
+                })?;
+            let options = microsandbox::image::ImagePruneOptions {
+                dangling_only: request.dangling_only,
+                keep_references: Vec::new(),
+            };
+            Ok(Box::pin(async move {
+                let backend = microsandbox::context::configured_context();
+                let local = backend.as_local().ok_or_else(|| {
+                    FfiError::invalid_argument("image ops require a local backend")
+                })?;
+                let report = microsandbox::image::Image::prune_local_with_options(local, &options)
                     .await
                     .map_err(FfiError::from)?;
                 Ok(serde_json::json!({
