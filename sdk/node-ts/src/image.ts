@@ -1,3 +1,4 @@
+import { UnsupportedOperationError } from "./errors.js";
 import { withMappedErrors } from "./internal/error-mapping.js";
 import { napi } from "./internal/napi.js";
 import type {
@@ -105,6 +106,11 @@ export class Image {
   static async prune(
     opts: { danglingOnly?: boolean } = {},
   ): Promise<ImagePruneReport> {
+    if (opts.danglingOnly && !napi.supportsDanglingOnlyImagePrune?.()) {
+      throw new UnsupportedOperationError(
+        "Native SDK does not support dangling-only image pruning; update the native SDK",
+      );
+    }
     const raw = await withMappedErrors(() => napi.imagePrune(opts.danglingOnly));
     return {
       imageRefsRemoved: raw.imageRefsRemoved,

@@ -3028,6 +3028,9 @@ export interface StreamOpenResult {
   handle: bigint
 }
 
+/** Whether this native library supports dangling-only image prune. */
+export declare function supportsDanglingOnlyImagePrune(): boolean
+
 /** Whether this native library understands published-port modification. */
 export declare function supportsPortModification(): boolean
 

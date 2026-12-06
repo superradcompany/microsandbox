@@ -6463,6 +6463,7 @@ pub unsafe extern "C" fn msb_image_remove(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ImagePruneOptionsRequest {
     #[serde(default)]
     dangling_only: bool,
@@ -8857,5 +8858,21 @@ mod tests {
         // Debug output of the patch must redact the raw secret material.
         let debug = format!("{:?}", opts.patch);
         assert!(!debug.contains("sk_test_123"), "debug output leaks value");
+    }
+
+    #[test]
+    fn image_prune_options_reject_unknown_fields() {
+        let parsed: super::ImagePruneOptionsRequest =
+            serde_json::from_str(r#"{"dangling_only":true}"#).unwrap();
+        assert!(parsed.dangling_only);
+
+        assert!(
+            serde_json::from_str::<super::ImagePruneOptionsRequest>(r#"{"danglingOnly":true}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<super::ImagePruneOptionsRequest>(r#"{"keep_references":[]}"#)
+                .is_err()
+        );
     }
 }
