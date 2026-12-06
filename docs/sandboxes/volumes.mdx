@@ -496,6 +496,16 @@ Mounts use normal Linux behavior by default: writable, executable, suid-enabled,
 
 For stronger in-guest hardening, create the sandbox with the restricted security profile. Restricted sandboxes set `no_new_privs`, drop mount-admin capability from user commands, and force `nosuid,nodev` on user mounts. This profile is incompatible with workloads such as `sudo` and Docker-in-Docker.
 
+### Stat virtualization
+
+Bind mounts and directory-backed named volumes use `strict`, `relaxed`, or `off` stat virtualization. The default is `strict`.
+
+- `strict` is fail-closed: it probes the host backing path and requires xattr support. On Linux, guest-created symlinks are stored as file-backed regular files because `user.*` xattrs cannot be attached to real symlinks, and `strict` uses that xattr overlay for guest ownership and mode. Host tools therefore see a regular file whose contents are the link target.
+- `relaxed` applies the overlay when present and tolerates missing xattr support. Use it when host-side tools need real symlinks while regular files should still get stat virtualization.
+- `off` presents literal host metadata and neither reads nor writes the override xattr.
+
+Under `relaxed` and `off`, guest-created symlinks are real host symlinks. Guest reads remain contained by the backend, but host tools reading the shared directory follow those symlinks anywhere the host user can. Guest xattr queries on a real symlink report no attributes instead of failing; Linux does not attach `user.*` xattrs to symlinks.
+
 ### Fallback guest ownership
 
 Bind mounts and directory-backed named volumes normally present host files without a per-file metadata override using the sandbox user's fallback identity. Set a mount owner when those files should consistently appear as another guest `(uid, gid)` pair. This changes only the guest view: it does not `chown` the host files or create per-file metadata overrides, and an existing per-file override still takes precedence.

@@ -123,6 +123,14 @@ pub(crate) fn do_getxattr(
         return Err(platform::enodata());
     }
 
+    #[cfg(target_os = "linux")]
+    if inode_is_real_host_symlink(fs, ino)? {
+        // Linux cannot attach user.* xattrs to real symlinks, so an allowed
+        // name is absent. Do not open the symlink: open_inode_fd rejects it
+        // with ELOOP.
+        return Err(platform::enodata());
+    }
+
     with_xattr_fd(fs, ino, |fd| {
         if size == 0 {
             // Query size.
@@ -193,6 +201,17 @@ pub(crate) fn do_listxattr(
     size: u32,
 ) -> io::Result<ListxattrReply> {
     if fs.is_virtual_init_inode(ino) {
+        if size == 0 {
+            return Ok(ListxattrReply::Count(0));
+        }
+        return Ok(ListxattrReply::Names(Vec::new()));
+    }
+
+    #[cfg(target_os = "linux")]
+    if inode_is_real_host_symlink(fs, ino)? {
+        // A real host symlink has no xattrs on Linux; llistxattr returns 0.
+        // Match that empty result instead of opening the symlink, which would
+        // fail with ELOOP.
         if size == 0 {
             return Ok(ListxattrReply::Count(0));
         }
@@ -347,6 +366,25 @@ fn list_raw_xattr_names(fd: i32) -> io::Result<Vec<u8>> {
     }
 
     Err(platform::erange())
+}
+
+/// Whether the inode is a real host symlink rather than a Strict file-backed one.
+///
+/// Strict stores guest symlinks as regular files on the host, so only Relaxed
+/// and Off produce real `S_IFLNK` inodes. Querying the inode fd avoids opening
+/// the symlink for I/O.
+#[cfg(target_os = "linux")]
+fn inode_is_real_host_symlink(fs: &PassthroughFs, ino: u64) -> io::Result<bool> {
+    // Guest handles are created only by open/create, which cannot target a
+    // symlink. Skip the temporary fd when a pinned handle already answers the
+    // question, so ordinary file xattr calls keep their close budget.
+    if fs.handles.read().unwrap().for_inode(ino).is_some() {
+        return Ok(false);
+    }
+
+    let inode_fd = inode::get_inode_fd(fs, ino)?;
+    let st = platform::fstat(inode_fd.raw())?;
+    Ok(platform::mode_file_type(st.st_mode) == platform::MODE_LNK)
 }
 
 fn open_xattr_fd(fs: &PassthroughFs, ino: u64) -> io::Result<i32> {
