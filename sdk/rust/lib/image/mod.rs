@@ -103,6 +103,17 @@ pub struct ImageLayerDetail {
     pub position: i32,
 }
 
+/// Options for removing cached image data.
+#[derive(Debug, Clone, Default)]
+pub struct ImagePruneOptions {
+    /// Remove only manifests with no image reference and no sandbox or snapshot pin.
+    pub dangling_only: bool,
+    /// OCI references to preserve from reference removal.
+    ///
+    /// Must be empty when `dangling_only` is set; dangling-only removes no references.
+    pub keep_references: Vec<String>,
+}
+
 /// Summary of artifacts removed by an image prune operation.
 #[derive(Debug, Clone, Default)]
 pub struct ImagePruneReport {
@@ -313,11 +324,22 @@ impl Image {
     /// If a later cleanup batch fails, the error message includes removal counts from
     /// completed batches. The failing batch may have made additional progress.
     pub async fn prune() -> MicrosandboxResult<ImagePruneReport> {
+        Self::prune_with_options(&ImagePruneOptions::default()).await
+    }
+
+    /// Remove cached image data according to `options`.
+    ///
+    /// With `dangling_only`, manifests that no image reference points to and that are
+    /// not used by any sandbox or indexed snapshot are removed, while every referenced
+    /// image is preserved.
+    pub async fn prune_with_options(
+        options: &ImagePruneOptions,
+    ) -> MicrosandboxResult<ImagePruneReport> {
         let backend = crate::context::configured_context_async().await;
         let local = backend
             .as_local()
             .ok_or_else(|| MicrosandboxError::local_only(Operation::ImagePrune))?;
-        Self::prune_local(local).await
+        Self::prune_local_with_options(local, options).await
     }
 
     /// Load images from a local archive into the active local backend's cache.

@@ -12,7 +12,7 @@ use microsandbox_image::{
 };
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter};
 
-use super::{ImagePruneReport, cleanup_journal::Journal};
+use super::{ImagePruneOptions, ImagePruneReport, cleanup_journal::Journal};
 use crate::context::LocalContext;
 use crate::context::local::snapshot::cache_binding::INDEX_BINDING;
 use crate::db::{
@@ -60,6 +60,7 @@ struct CleanupScope {
     selected_manifests: HashSet<i32>,
     selected_layers: HashSet<i32>,
     keep_refs: HashSet<String>,
+    dangling_only: bool,
 }
 
 /// Prepared claims and journal remain owned until catalog commit and filesystem cleanup finish.
@@ -84,7 +85,13 @@ impl Image {
         reference: &str,
         force: bool,
     ) -> MicrosandboxResult<()> {
-        Self::delete_local(local, Some((reference.to_owned(), force)), HashSet::new()).await?;
+        Self::delete_local(
+            local,
+            Some((reference.to_owned(), force)),
+            HashSet::new(),
+            false,
+        )
+        .await?;
         Ok(())
     }
 
@@ -96,7 +103,37 @@ impl Image {
     /// If a later cleanup batch fails, the error message includes removal counts from
     /// completed batches. The failing batch may have made additional progress.
     pub async fn prune_local(local: &LocalContext) -> MicrosandboxResult<ImagePruneReport> {
-        Self::delete_local(local, None, HashSet::new()).await
+        Self::prune_local_with_options(local, &ImagePruneOptions::default()).await
+    }
+
+    /// Remove cached image data according to `options`.
+    ///
+    /// With `dangling_only`, only manifests that no image reference points to and
+    /// that are not used by any sandbox or indexed snapshot are removed. Every
+    /// referenced image, including an idle one, is preserved and no image
+    /// reference is removed.
+    ///
+    /// Each entry in `keep_references` is normalized using the same OCI reference
+    /// rules as image pulls and the local cache. Matching cached image references,
+    /// their manifests, and their referenced layers are preserved.
+    ///
+    /// Returns [`MicrosandboxError::InvalidConfig`] if any reference in
+    /// `keep_references` is invalid, or if `dangling_only` is set together with a
+    /// non-empty `keep_references`, before removing any cached entries.
+    pub async fn prune_local_with_options(
+        local: &LocalContext,
+        options: &ImagePruneOptions,
+    ) -> MicrosandboxResult<ImagePruneReport> {
+        let mut keep_refs = HashSet::new();
+        for reference in &options.keep_references {
+            keep_refs.insert(normalize_reference(reference)?);
+        }
+        if options.dangling_only && !options.keep_references.is_empty() {
+            return Err(MicrosandboxError::InvalidConfig(
+                "keep_references cannot be used with dangling-only pruning".into(),
+            ));
+        }
+        Self::delete_local(local, None, keep_refs, options.dangling_only).await
     }
 
     /// Remove cached image data that is not used by any sandbox, indexed snapshot,
@@ -116,17 +153,21 @@ impl Image {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut keep_refs = HashSet::new();
-        for reference in keep_references {
-            keep_refs.insert(normalize_reference(reference.as_ref())?);
-        }
-        Self::delete_local(local, None, keep_refs).await
+        let options = ImagePruneOptions {
+            dangling_only: false,
+            keep_references: keep_references
+                .into_iter()
+                .map(|reference| reference.as_ref().to_owned())
+                .collect(),
+        };
+        Self::prune_local_with_options(local, &options).await
     }
 
     async fn delete_local(
         local: &LocalContext,
         selected: Option<(String, bool)>,
         keep_refs: HashSet<String>,
+        dangling_only: bool,
     ) -> MicrosandboxResult<ImagePruneReport> {
         crate::context::local::snapshot::publication::recover(local).await?;
         Journal::recover(local).await?;
@@ -163,6 +204,7 @@ impl Image {
                 selected_layers.clone(),
                 keep_refs.clone(),
                 skipped,
+                dangling_only,
             )
             .await;
             let (report, more, next_skipped) = match result {
@@ -212,6 +254,7 @@ impl Image {
         selected_layers: HashSet<i32>,
         keep_refs: HashSet<String>,
         skipped: HashSet<PathBuf>,
+        dangling_only: bool,
     ) -> MicrosandboxResult<(ImagePruneReport, bool, HashSet<PathBuf>)> {
         let cache = GlobalCache::new_async(&local.cache_dir()).await?;
         let pools = local.db().await?;
@@ -225,6 +268,7 @@ impl Image {
             selected_layers.clone(),
             keep_refs.clone(),
             skipped,
+            dangling_only,
         )
         .await?;
 
@@ -236,6 +280,7 @@ impl Image {
                 selected_manifests,
                 selected_layers,
                 keep_refs,
+                dangling_only,
             )
             .await
     }
@@ -309,6 +354,9 @@ impl Cleanup {
         scope: &CleanupScope,
         report: &mut ImagePruneReport,
     ) -> MicrosandboxResult<()> {
+        if scope.dangling_only {
+            return Ok(());
+        }
         let references = image_ref::Entity::find()
             .find_also_related(manifest::Entity)
             .all(txn)
@@ -607,6 +655,7 @@ impl PreparedCleanup {
         selected_layers: HashSet<i32>,
         keep_refs: HashSet<String>,
         skipped: HashSet<PathBuf>,
+        dangling_only: bool,
     ) -> MicrosandboxResult<Self> {
         tokio::task::spawn_blocking(move || {
             let mut cleanup = Cleanup {
@@ -615,42 +664,44 @@ impl PreparedCleanup {
             };
             let mut report = ImagePruneReport::default();
             let mut claimed_references = HashSet::new();
-            for (reference, manifest) in &catalog.references {
-                if let Some((name, _)) = &selected
-                    && &reference.reference != name
-                {
-                    continue;
-                }
-                let Some(manifest) = manifest else {
-                    continue;
-                };
-                if selected.is_some() && !selected_manifests.contains(&manifest.id) {
-                    return Err(MicrosandboxError::ImageInUse(
-                        "image reference changed during removal; retry".into(),
-                    ));
-                }
-                if selected.is_none() && is_kept_reference(&keep_refs, &reference.reference) {
-                    continue;
-                }
-                if catalog.retains(manifest) {
-                    match &selected {
-                        None => continue,
-                        Some((_, false)) => {
-                            return Err(MicrosandboxError::ImageInUse(
-                                "sandbox or snapshot dependency".into(),
-                            ));
-                        }
-                        Some((_, true)) => {}
+            if !dangling_only {
+                for (reference, manifest) in &catalog.references {
+                    if let Some((name, _)) = &selected
+                        && &reference.reference != name
+                    {
+                        continue;
                     }
-                }
-                let reference_path = cache.image_metadata_path(
-                    &reference
-                        .reference
-                        .parse::<Reference>()
-                        .map_err(|error| MicrosandboxError::InvalidConfig(error.to_string()))?,
-                );
-                if cleanup.claim(vec![reference_path], &mut report)? {
-                    claimed_references.insert(reference.id);
+                    let Some(manifest) = manifest else {
+                        continue;
+                    };
+                    if selected.is_some() && !selected_manifests.contains(&manifest.id) {
+                        return Err(MicrosandboxError::ImageInUse(
+                            "image reference changed during removal; retry".into(),
+                        ));
+                    }
+                    if selected.is_none() && is_kept_reference(&keep_refs, &reference.reference) {
+                        continue;
+                    }
+                    if catalog.retains(manifest) {
+                        match &selected {
+                            None => continue,
+                            Some((_, false)) => {
+                                return Err(MicrosandboxError::ImageInUse(
+                                    "sandbox or snapshot dependency".into(),
+                                ));
+                            }
+                            Some((_, true)) => {}
+                        }
+                    }
+                    let reference_path = cache.image_metadata_path(
+                        &reference
+                            .reference
+                            .parse::<Reference>()
+                            .map_err(|error| MicrosandboxError::InvalidConfig(error.to_string()))?,
+                    );
+                    if cleanup.claim(vec![reference_path], &mut report)? {
+                        claimed_references.insert(reference.id);
+                    }
                 }
             }
 
@@ -723,6 +774,7 @@ impl PreparedCleanup {
     }
 
     /// Recheck owners and commit only prepared entries, then finish filesystem cleanup.
+    #[allow(clippy::too_many_arguments)]
     async fn commit(
         self,
         local: &LocalContext,
@@ -731,12 +783,14 @@ impl PreparedCleanup {
         selected_manifests: HashSet<i32>,
         selected_layers: HashSet<i32>,
         keep_refs: HashSet<String>,
+        dangling_only: bool,
     ) -> MicrosandboxResult<(ImagePruneReport, bool, HashSet<PathBuf>)> {
         let scope = CleanupScope {
             selected,
             selected_manifests,
             selected_layers,
             keep_refs,
+            dangling_only,
         };
         let pools = local.db().await?;
         let (report, cleanup) = pools
@@ -815,7 +869,7 @@ mod tests {
     use std::time::Duration;
 
     use microsandbox_image::{CachedImageMetadata, CachedLayerMetadata, ImageConfig};
-    use sea_orm::ConnectionTrait;
+    use sea_orm::{ConnectionTrait, Set};
 
     use super::*;
     use crate::Image;
@@ -1351,6 +1405,7 @@ mod tests {
             HashSet::new(),
             HashSet::new(),
             HashSet::new(),
+            false,
         )
         .await
         .unwrap();
@@ -1369,6 +1424,7 @@ mod tests {
                     HashSet::new(),
                     HashSet::new(),
                     HashSet::new(),
+                    false,
                 )
                 .await
         });
@@ -1455,6 +1511,7 @@ mod tests {
             HashSet::new(),
             HashSet::new(),
             HashSet::new(),
+            false,
         )
         .await
         .unwrap();
@@ -1466,6 +1523,7 @@ mod tests {
                 HashSet::new(),
                 HashSet::new(),
                 HashSet::new(),
+                false,
             )
             .await
             .unwrap();
@@ -1510,6 +1568,7 @@ mod tests {
             HashSet::new(),
             HashSet::new(),
             HashSet::new(),
+            false,
         )
         .await
         .unwrap();
@@ -1746,5 +1805,206 @@ mod tests {
                 .image_metadata_path(&"docker.io/library/alpine:3.20".parse().unwrap())
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn dangling_only_prunes_superseded_manifest_and_keeps_referenced_image() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+
+        let shared = CachedLayerMetadata {
+            digest: format!("sha256:{}", "0".repeat(64)),
+            media_type: None,
+            size_bytes: Some(7),
+            diff_id: format!("sha256:{}", "0".repeat(64)),
+        };
+        let mut old = metadata('a', '1');
+        old.layers.insert(0, shared.clone());
+        let mut new = metadata('b', '2');
+        new.layers.insert(0, shared.clone());
+
+        let cache = install(&local, "example.com/app:latest", &old).await;
+        install(&local, "example.com/app:latest", &new).await;
+
+        let report = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                dangling_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.image_refs_removed, 0);
+        assert_eq!(report.manifests_removed, 1);
+        assert_eq!(report.layers_removed, 1);
+        assert_eq!(report.fsmeta_removed, 1);
+        assert_eq!(report.vmdk_removed, 1);
+
+        let old_digest: Digest = old.manifest_digest.parse().unwrap();
+        let new_digest: Digest = new.manifest_digest.parse().unwrap();
+        assert!(!cache.fsmeta_erofs_path(&old_digest).exists());
+        assert!(!cache.vmdk_path(&old_digest).exists());
+        assert!(cache.fsmeta_erofs_path(&new_digest).exists());
+        assert!(
+            !cache
+                .layer_erofs_path(&format!("sha256:{}", "1".repeat(64)).parse().unwrap())
+                .exists()
+        );
+        assert!(
+            cache
+                .layer_erofs_path(&format!("sha256:{}", "0".repeat(64)).parse().unwrap())
+                .exists()
+        );
+
+        let images = Image::list_local(&local).await.unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(
+            images[0].manifest_digest(),
+            Some(new.manifest_digest.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn dangling_only_keeps_pinned_dangling_manifest() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+        let old = metadata('a', '1');
+        let new = metadata('b', '2');
+        let cache = install(&local, "example.com/app:latest", &old).await;
+        install(&local, "example.com/app:latest", &new).await;
+
+        let now = chrono::Utc::now().naive_utc();
+        snapshot::Entity::insert(snapshot::ActiveModel {
+            artifact_path: Set(home.path().join("pinned").display().to_string()),
+            digest: Set("pinned-descriptor".into()),
+            scope: Set("disk".into()),
+            state_kind: Set("file".into()),
+            image_ref: Set("example.com/app:latest".into()),
+            image_manifest_digest: Set(old.manifest_digest.clone()),
+            locality: Set("embedded".into()),
+            availability: Set("available".into()),
+            migration_state: Set("current".into()),
+            created_at: Set(now),
+            indexed_at: Set(now),
+            child_count: Set(0),
+            ..Default::default()
+        })
+        .exec(local.db().await.unwrap().write())
+        .await
+        .unwrap();
+
+        let report = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                dangling_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.manifests_removed, 0);
+        assert!(
+            cache
+                .fsmeta_erofs_path(&old.manifest_digest.parse().unwrap())
+                .exists()
+        );
+
+        snapshot::Entity::delete_many()
+            .filter(snapshot::Column::Digest.eq("pinned-descriptor"))
+            .exec(local.db().await.unwrap().write())
+            .await
+            .unwrap();
+        let report = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                dangling_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.manifests_removed, 1);
+    }
+
+    #[tokio::test]
+    async fn dangling_only_rechecks_references_before_commit() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+        let old = metadata('a', '1');
+        let new = metadata('b', '2');
+        let cache = install(&local, "example.com/app:latest", &old).await;
+        install(&local, "example.com/app:latest", &new).await;
+
+        let pools = local.db().await.unwrap();
+        let catalog = CleanupCatalog::load(pools.read()).await.unwrap();
+        let prepared = PreparedCleanup::prepare(
+            local.cache_dir(),
+            GlobalCache::new(&local.cache_dir()).unwrap(),
+            catalog,
+            None,
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let old_manifest = manifest::Entity::find()
+            .filter(manifest::Column::Digest.eq(old.manifest_digest.clone()))
+            .one(pools.read())
+            .await
+            .unwrap()
+            .unwrap();
+        image_ref::Entity::insert(image_ref::ActiveModel {
+            reference: Set("example.com/revived:latest".into()),
+            manifest_id: Set(old_manifest.id),
+            ..Default::default()
+        })
+        .exec(pools.write())
+        .await
+        .unwrap();
+
+        let (report, _, _) = prepared
+            .commit(
+                &local,
+                GlobalCache::new(&local.cache_dir()).unwrap(),
+                None,
+                HashSet::new(),
+                HashSet::new(),
+                HashSet::new(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.manifests_removed, 0);
+        assert!(
+            cache
+                .fsmeta_erofs_path(&old.manifest_digest.parse().unwrap())
+                .exists()
+        );
+        assert_eq!(Image::list_local(&local).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dangling_only_rejects_keep_references() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+
+        let error = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                dangling_only: true,
+                keep_references: vec!["alpine:3.20".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, MicrosandboxError::InvalidConfig(_)));
     }
 }
