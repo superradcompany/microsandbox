@@ -504,7 +504,7 @@ Bind mounts and directory-backed named volumes use `strict`, `relaxed`, or `off`
 - `relaxed` applies the overlay when present and tolerates missing xattr support. Use it when host-side tools need real symlinks while regular files should still get stat virtualization.
 - `off` presents literal host metadata and neither reads nor writes the override xattr.
 
-Under `relaxed` and `off`, guest-created symlinks are real host symlinks. Guest reads remain contained by the backend, but host tools reading the shared directory follow those symlinks anywhere the host user can. Guest xattr queries on a real symlink report no attributes instead of failing; Linux does not attach `user.*` xattrs to symlinks.
+Under `relaxed` and `off`, guest-created symlinks are real host symlinks. Guest reads remain contained by the backend, but host tools reading the shared directory follow those symlinks anywhere the host user can. On Linux, guest xattr queries on a real symlink report no attributes instead of failing, because Linux does not attach `user.*` xattrs to symlinks. macOS keeps its existing symlink xattr behavior.
 
 ### Fallback guest ownership
 

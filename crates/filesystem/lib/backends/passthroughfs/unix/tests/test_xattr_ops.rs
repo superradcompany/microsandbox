@@ -473,5 +473,20 @@ fn test_real_host_symlink_xattr_queries_are_empty_in_relaxed_and_off() {
                 .getxattr(sb.ctx(), entry.inode, &TestSandbox::cstr("user.test"), 256),
             LINUX_ENODATA,
         );
+        TestSandbox::assert_errno(
+            sb.fs.setxattr(
+                sb.ctx(),
+                entry.inode,
+                &TestSandbox::cstr("user.test"),
+                b"v",
+                0,
+            ),
+            LINUX_EPERM,
+        );
+        TestSandbox::assert_errno(
+            sb.fs
+                .removexattr(sb.ctx(), entry.inode, &TestSandbox::cstr("user.test")),
+            LINUX_EPERM,
+        );
     }
 }

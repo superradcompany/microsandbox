@@ -15,12 +15,10 @@
 //! guest's output buffer. This avoids leaking host-only names through the count and avoids
 //! returning ERANGE just because filtered-out names made the host list larger.
 
-use std::{
-    ffi::CStr,
-    fs::File,
-    io,
-    os::fd::{AsRawFd, FromRawFd},
-};
+use std::{ffi::CStr, io, os::fd::AsRawFd};
+
+#[cfg(target_os = "macos")]
+use std::{fs::File, os::fd::FromRawFd};
 
 #[cfg(target_os = "macos")]
 use super::metadata;
@@ -62,45 +60,50 @@ pub(crate) fn do_setxattr(
         return Err(platform::eacces());
     }
 
-    with_xattr_fd(fs, ino, |fd| {
-        #[cfg(target_os = "linux")]
-        {
-            let path = format!("/proc/self/fd/{fd}\0");
-            let ret = unsafe {
-                libc::setxattr(
-                    path.as_ptr() as *const libc::c_char,
-                    name.as_ptr(),
-                    value.as_ptr() as *const libc::c_void,
-                    value.len(),
-                    flags as i32,
-                )
-            };
-            if ret < 0 {
-                let err = io::Error::last_os_error();
-                return Err(platform::linux_error(err));
+    with_xattr_fd(
+        fs,
+        ino,
+        || Err(platform::eperm()),
+        |fd| {
+            #[cfg(target_os = "linux")]
+            {
+                let path = format!("/proc/self/fd/{fd}\0");
+                let ret = unsafe {
+                    libc::setxattr(
+                        path.as_ptr() as *const libc::c_char,
+                        name.as_ptr(),
+                        value.as_ptr() as *const libc::c_void,
+                        value.len(),
+                        flags as i32,
+                    )
+                };
+                if ret < 0 {
+                    let err = io::Error::last_os_error();
+                    return Err(platform::linux_error(err));
+                }
             }
-        }
 
-        #[cfg(target_os = "macos")]
-        {
-            let ret = unsafe {
-                libc::fsetxattr(
-                    fd,
-                    name.as_ptr(),
-                    value.as_ptr() as *const libc::c_void,
-                    value.len(),
-                    0,
-                    flags as i32,
-                )
-            };
-            if ret < 0 {
-                let err = io::Error::last_os_error();
-                return Err(platform::linux_error(err));
+            #[cfg(target_os = "macos")]
+            {
+                let ret = unsafe {
+                    libc::fsetxattr(
+                        fd,
+                        name.as_ptr(),
+                        value.as_ptr() as *const libc::c_void,
+                        value.len(),
+                        0,
+                        flags as i32,
+                    )
+                };
+                if ret < 0 {
+                    let err = io::Error::last_os_error();
+                    return Err(platform::linux_error(err));
+                }
             }
-        }
 
-        Ok(())
-    })
+            Ok(())
+        },
+    )
 }
 
 /// Get an extended attribute.
@@ -123,74 +126,72 @@ pub(crate) fn do_getxattr(
         return Err(platform::enodata());
     }
 
-    #[cfg(target_os = "linux")]
-    if inode_is_real_host_symlink(fs, ino)? {
-        // Linux cannot attach user.* xattrs to real symlinks, so an allowed
-        // name is absent. Do not open the symlink: open_inode_fd rejects it
-        // with ELOOP.
-        return Err(platform::enodata());
-    }
+    with_xattr_fd(
+        fs,
+        ino,
+        || Err(platform::enodata()),
+        |fd| {
+            if size == 0 {
+                // Query size.
+                #[cfg(target_os = "linux")]
+                let ret = {
+                    let path = format!("/proc/self/fd/{fd}\0");
+                    unsafe {
+                        libc::getxattr(
+                            path.as_ptr() as *const libc::c_char,
+                            name.as_ptr(),
+                            std::ptr::null_mut(),
+                            0,
+                        )
+                    }
+                };
 
-    with_xattr_fd(fs, ino, |fd| {
-        if size == 0 {
-            // Query size.
-            #[cfg(target_os = "linux")]
-            let ret = {
-                let path = format!("/proc/self/fd/{fd}\0");
-                unsafe {
-                    libc::getxattr(
-                        path.as_ptr() as *const libc::c_char,
-                        name.as_ptr(),
-                        std::ptr::null_mut(),
-                        0,
-                    )
+                #[cfg(target_os = "macos")]
+                let ret =
+                    unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+
+                if ret < 0 {
+                    let err = io::Error::last_os_error();
+                    return Err(platform::linux_error(err));
                 }
-            };
+                Ok(GetxattrReply::Count(ret as u32))
+            } else {
+                let mut buf = vec![0u8; size as usize];
 
-            #[cfg(target_os = "macos")]
-            let ret = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+                #[cfg(target_os = "linux")]
+                let ret = {
+                    let path = format!("/proc/self/fd/{fd}\0");
+                    unsafe {
+                        libc::getxattr(
+                            path.as_ptr() as *const libc::c_char,
+                            name.as_ptr(),
+                            buf.as_mut_ptr() as *mut libc::c_void,
+                            buf.len(),
+                        )
+                    }
+                };
 
-            if ret < 0 {
-                let err = io::Error::last_os_error();
-                return Err(platform::linux_error(err));
-            }
-            Ok(GetxattrReply::Count(ret as u32))
-        } else {
-            let mut buf = vec![0u8; size as usize];
-
-            #[cfg(target_os = "linux")]
-            let ret = {
-                let path = format!("/proc/self/fd/{fd}\0");
-                unsafe {
-                    libc::getxattr(
-                        path.as_ptr() as *const libc::c_char,
+                #[cfg(target_os = "macos")]
+                let ret = unsafe {
+                    libc::fgetxattr(
+                        fd,
                         name.as_ptr(),
                         buf.as_mut_ptr() as *mut libc::c_void,
                         buf.len(),
+                        0,
+                        0,
                     )
+                };
+
+                if ret < 0 {
+                    let err = io::Error::last_os_error();
+                    return Err(platform::linux_error(err));
                 }
-            };
-
-            #[cfg(target_os = "macos")]
-            let ret = unsafe {
-                libc::fgetxattr(
-                    fd,
-                    name.as_ptr(),
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                    0,
-                    0,
-                )
-            };
-
-            if ret < 0 {
-                let err = io::Error::last_os_error();
-                return Err(platform::linux_error(err));
+                buf.truncate(ret as usize);
+                Ok(GetxattrReply::Value(buf))
             }
-            buf.truncate(ret as usize);
-            Ok(GetxattrReply::Value(buf))
-        }
-    })
+        },
+    )
 }
 
 /// List extended attribute names visible to the guest.
@@ -207,33 +208,34 @@ pub(crate) fn do_listxattr(
         return Ok(ListxattrReply::Names(Vec::new()));
     }
 
-    #[cfg(target_os = "linux")]
-    if inode_is_real_host_symlink(fs, ino)? {
-        // A real host symlink has no xattrs on Linux; llistxattr returns 0.
-        // Match that empty result instead of opening the symlink, which would
-        // fail with ELOOP.
-        if size == 0 {
-            return Ok(ListxattrReply::Count(0));
-        }
-        return Ok(ListxattrReply::Names(Vec::new()));
-    }
+    with_xattr_fd(
+        fs,
+        ino,
+        || {
+            // A real host symlink has no xattrs on Linux; llistxattr returns 0.
+            if size == 0 {
+                Ok(ListxattrReply::Count(0))
+            } else {
+                Ok(ListxattrReply::Names(Vec::new()))
+            }
+        },
+        |fd| {
+            let raw_names = list_raw_xattr_names(fd)?;
+            let names = filter_xattr_names(&raw_names);
 
-    with_xattr_fd(fs, ino, |fd| {
-        let raw_names = list_raw_xattr_names(fd)?;
-        let names = filter_xattr_names(&raw_names);
+            if size == 0 {
+                return Ok(ListxattrReply::Count(names.len() as u32));
+            }
 
-        if size == 0 {
-            return Ok(ListxattrReply::Count(names.len() as u32));
-        }
+            // Host names rejected by the guest policy can make the raw list larger
+            // than the guest buffer even when the filtered result fits. Filter first.
+            if names.len() > size as usize {
+                return Err(platform::erange());
+            }
 
-        // Host names rejected by the guest policy can make the raw list larger
-        // than the guest buffer even when the filtered result fits. Filter first.
-        if names.len() > size as usize {
-            return Err(platform::erange());
-        }
-
-        Ok(ListxattrReply::Names(names))
-    })
+            Ok(ListxattrReply::Names(names))
+        },
+    )
 }
 
 /// Remove an extended attribute.
@@ -254,29 +256,35 @@ pub(crate) fn do_removexattr(
         return Err(platform::eacces());
     }
 
-    with_xattr_fd(fs, ino, |fd| {
-        #[cfg(target_os = "linux")]
-        {
-            let path = format!("/proc/self/fd/{fd}\0");
-            let ret =
-                unsafe { libc::removexattr(path.as_ptr() as *const libc::c_char, name.as_ptr()) };
-            if ret < 0 {
-                let err = io::Error::last_os_error();
-                return Err(platform::linux_error(err));
+    with_xattr_fd(
+        fs,
+        ino,
+        || Err(platform::eperm()),
+        |fd| {
+            #[cfg(target_os = "linux")]
+            {
+                let path = format!("/proc/self/fd/{fd}\0");
+                let ret = unsafe {
+                    libc::removexattr(path.as_ptr() as *const libc::c_char, name.as_ptr())
+                };
+                if ret < 0 {
+                    let err = io::Error::last_os_error();
+                    return Err(platform::linux_error(err));
+                }
             }
-        }
 
-        #[cfg(target_os = "macos")]
-        {
-            let ret = unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) };
-            if ret < 0 {
-                let err = io::Error::last_os_error();
-                return Err(platform::linux_error(err));
+            #[cfg(target_os = "macos")]
+            {
+                let ret = unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) };
+                if ret < 0 {
+                    let err = io::Error::last_os_error();
+                    return Err(platform::linux_error(err));
+                }
             }
-        }
 
-        Ok(())
-    })
+            Ok(())
+        },
+    )
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -368,42 +376,27 @@ fn list_raw_xattr_names(fd: i32) -> io::Result<Vec<u8>> {
     Err(platform::erange())
 }
 
-/// Whether the inode is a real host symlink rather than a Strict file-backed one.
-///
-/// Strict stores guest symlinks as regular files on the host, so only Relaxed
-/// and Off produce real `S_IFLNK` inodes. Querying the inode fd avoids opening
-/// the symlink for I/O.
-#[cfg(target_os = "linux")]
-fn inode_is_real_host_symlink(fs: &PassthroughFs, ino: u64) -> io::Result<bool> {
-    // Guest handles are created only by open/create, which cannot target a
-    // symlink. Skip the temporary fd when a pinned handle already answers the
-    // question, so ordinary file xattr calls keep their close budget.
-    if fs.handles.read().unwrap().for_inode(ino).is_some() {
-        return Ok(false);
-    }
-
-    let inode_fd = inode::get_inode_fd(fs, ino)?;
-    let st = platform::fstat(inode_fd.raw())?;
-    Ok(platform::mode_file_type(st.st_mode) == platform::MODE_LNK)
-}
-
+#[cfg(target_os = "macos")]
 fn open_xattr_fd(fs: &PassthroughFs, ino: u64) -> io::Result<i32> {
-    #[cfg(target_os = "macos")]
-    {
-        let guest_file_type = platform::mode_file_type(inode::stat_inode(fs, ino)?.st_mode);
-        if guest_file_type == platform::MODE_LNK {
-            return metadata::open_symlink_inode_fd_macos(fs, ino);
-        }
+    let guest_file_type = platform::mode_file_type(inode::stat_inode(fs, ino)?.st_mode);
+    if guest_file_type == platform::MODE_LNK {
+        return metadata::open_symlink_inode_fd_macos(fs, ino);
     }
 
     inode::open_inode_fd(fs, ino, libc::O_RDONLY)
 }
 
-/// Borrow a pinned guest handle when available; otherwise open read-only.
-/// Holding the file lock keeps checkpoint handle replacement from closing it.
+/// Run an xattr operation against the inode's pinned handle or host object.
+///
+/// Holding the handle lock keeps checkpoint handle replacement from closing it.
+/// On Linux, the inode fd is resolved once and used directly through
+/// `/proc/self/fd`; this avoids a second lookup in `open_inode_fd` and gives
+/// real symlinks a chance to answer without opening them. macOS keeps using
+/// the xattr-capable symlink fd helper.
 fn with_xattr_fd<T>(
     fs: &PassthroughFs,
     ino: u64,
+    on_symlink: impl FnOnce() -> io::Result<T>,
     operation: impl FnOnce(i32) -> io::Result<T>,
 ) -> io::Result<T> {
     let data = fs.handles.read().unwrap().for_inode(ino).cloned();
@@ -412,8 +405,22 @@ fn with_xattr_fd<T>(
         return operation(file.as_raw_fd());
     }
 
-    let file = unsafe { File::from_raw_fd(open_xattr_fd(fs, ino)?) };
-    operation(file.as_raw_fd())
+    #[cfg(target_os = "linux")]
+    {
+        let inode_fd = inode::get_inode_fd(fs, ino)?;
+        let st = platform::fstat(inode_fd.raw())?;
+        if platform::mode_file_type(st.st_mode) == platform::MODE_LNK {
+            return on_symlink();
+        }
+        return operation(inode_fd.raw());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = on_symlink;
+        let file = unsafe { File::from_raw_fd(open_xattr_fd(fs, ino)?) };
+        operation(file.as_raw_fd())
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
