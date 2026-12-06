@@ -3,7 +3,6 @@ package microsandbox
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"time"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
@@ -311,11 +310,7 @@ func validateRestoreConfig(config RestoreConfig) error {
 		return err
 	}
 	if config.NetworkPolicy != nil {
-		remaining := *config.NetworkPolicy
-		remaining.Rules, remaining.DefaultEgress, remaining.DefaultIngress = nil, "", ""
-		// Check the whole remainder so future NetworkConfig fields cannot silently
-		// become ignored or broaden restore's deliberately policy-only surface.
-		if !reflect.DeepEqual(remaining, NetworkConfig{}) {
+		if !networkPolicyOnly(*config.NetworkPolicy) {
 			return fmt.Errorf("microsandbox: restore network policy accepts only Rules, DefaultEgress, and DefaultIngress")
 		}
 	}

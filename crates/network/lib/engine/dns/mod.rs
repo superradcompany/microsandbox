@@ -15,3 +15,5 @@ pub(super) mod response_policy;
 #[cfg(windows)]
 pub(crate) mod windows_resolver;
 mod wire_names;
+
+pub use forwarder::DnsConfigHandle;

@@ -15,6 +15,12 @@ pub extern "C" fn msb_supports_port_modification() -> bool {
     true
 }
 
+/// Capability marker for network modification in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_network_modification() -> bool {
+    true
+}
+
 /// Capability marker for secret policy modification in the Go bindings.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_secret_policy_modification() -> bool {

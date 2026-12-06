@@ -50,6 +50,25 @@ pub enum SandboxStatus {
 //--------------------------------------------------------------------------------------------------
 
 impl SandboxStatus {
+    /// Lowercase lifecycle status used in modification reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SandboxStatus::Created => "created",
+            SandboxStatus::Starting => "starting",
+            SandboxStatus::Running => "running",
+            SandboxStatus::Draining => "draining",
+            SandboxStatus::Paused => "paused",
+            SandboxStatus::Stopped => "stopped",
+            SandboxStatus::Crashed => "crashed",
+        }
+    }
+
+    /// Whether the sandbox is inactive: created, stopped, or crashed.
+    /// Starting, running, draining, and paused sandboxes are not stopped.
+    pub fn is_stopped(self) -> bool {
+        matches!(self, Self::Created | Self::Stopped | Self::Crashed)
+    }
+
     /// Whether this status represents a live runtime or an in-flight runtime transition.
     pub fn has_active_runtime_state(self) -> bool {
         match self {

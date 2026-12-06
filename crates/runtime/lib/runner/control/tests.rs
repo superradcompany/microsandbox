@@ -37,6 +37,35 @@ fn concurrent_job_replies_fit_the_connection_budget() {
     assert!(connection.available_permits() >= CONNECTION_BYTES / 2);
 }
 
+#[test]
+fn large_policy_reply_fits_the_budget_reserved_before_mutation() {
+    let rule = serde_json::json!({
+        "direction": "egress", "destination": {"domain": "dependency.example"},
+        "protocols": ["tcp"], "ports": [], "action": "allow"
+    });
+    let result: NetworkModifyResult = serde_json::from_value(serde_json::json!({
+        "policy": {"default_egress": "deny", "default_ingress": "deny", "rules": vec![rule; 2000]}
+    }))
+    .unwrap();
+    let reply = Reply::NetworkModify(result);
+    let request = Envelope::new(3, "control.network.modify", &Empty {})
+        .unwrap()
+        .frame(1, 0)
+        .unwrap();
+    let reserved = super::dispatch::reply_bytes(&request, 3).unwrap();
+    let connection = Arc::new(tokio::sync::Semaphore::new(
+        super::dispatch::CONNECTION_BYTES,
+    ));
+    let runtime = Arc::new(tokio::sync::Semaphore::new(RUNTIME_BYTES));
+    let _reservations: Vec<_> = (0..4)
+        .map(|_| super::dispatch::Budget::reserve_reply(&connection, &runtime, reserved).unwrap())
+        .collect();
+    assert!(connection.available_permits() >= super::dispatch::CONNECTION_BYTES / 2);
+    let encoded = super::dispatch::framed_reply(&reply, 3, 1, reserved).unwrap();
+    assert!(encoded.len() > super::dispatch::EXTENDED_REPLY_BYTES as usize);
+    assert!(encoded.len() <= reserved as usize);
+}
+
 #[derive(Default)]
 struct FakeHost {
     calls: Mutex<Vec<u32>>,

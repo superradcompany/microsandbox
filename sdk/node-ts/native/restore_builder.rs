@@ -10,7 +10,7 @@ use crate::error::to_napi_error;
 use crate::init_options_builder::JsInitOptionsBuilder;
 use crate::mount_builder::JsMountBuilder;
 use crate::network_builder::accept_queue_size;
-use crate::network_policy_builder::JsNetworkPolicyBuilder;
+use crate::network_policy::JsNetworkPolicyBuilder;
 use crate::numeric::safe_integer;
 use crate::outbound_proxy_builder::{JsOutboundProxyBuilder, take_selected_proxy};
 use crate::pull_progress::JsPullProgressStream;

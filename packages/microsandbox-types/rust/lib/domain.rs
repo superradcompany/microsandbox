@@ -779,7 +779,7 @@ pub struct Socks5Credentials {
 }
 
 /// A published port mapping between host and guest.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PublishedPortSpec {
@@ -2804,6 +2804,14 @@ impl fmt::Debug for SecretEntry {
 }
 
 impl HostPattern {
+    /// Consume the pattern and return its configured host representation.
+    pub fn into_string(self) -> String {
+        match self {
+            Self::Exact(host) | Self::Wildcard(host) => host,
+            Self::Any => "*".to_string(),
+        }
+    }
+
     /// Parse a user-facing host string: `*` is any host, `*.`-prefixed
     /// strings are wildcards, everything else matches exactly.
     pub fn parse(host: &str) -> Self {

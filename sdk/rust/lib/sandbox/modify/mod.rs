@@ -7,13 +7,15 @@
 mod builder;
 #[cfg(feature = "local")]
 mod local;
+mod network;
+#[cfg(feature = "local")]
+mod ports;
 
 //--------------------------------------------------------------------------------------------------
 // Re-Exports
 //--------------------------------------------------------------------------------------------------
 
-pub use builder::SandboxModificationResult;
-pub use builder::{SandboxModificationBuilder, SecretPatchBuilder};
+pub use builder::{SandboxModificationBuilder, SandboxModificationResult, SecretPatchBuilder};
 pub use microsandbox_types::modify::{
     ChangeKind, ConfigPlannedChange, ModificationConflict, ModificationDisposition,
     ModificationPolicy, ModificationWarning, PlannedChange, PublishedPortKey,
@@ -21,3 +23,4 @@ pub use microsandbox_types::modify::{
     SandboxModificationPlan, SecretChangeKind, SecretModificationPatch, SecretPlannedChange,
     SecretSource,
 };
+pub use network::NetworkModificationBuilder;

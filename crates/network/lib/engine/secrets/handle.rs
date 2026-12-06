@@ -58,6 +58,15 @@ impl SecretsHandle {
         self.inner.read().expect("secrets lock poisoned").clone()
     }
 
+    /// Change violation handling without overwriting concurrent secret rotations.
+    pub(crate) fn set_violation_action(&self, action: microsandbox_types::SecretViolationAction) {
+        let mut active = self
+            .inner
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        Arc::make_mut(&mut active).violation_action = action;
+    }
+
     /// Replace the value of an existing secret. The guest-visible placeholder
     /// and host allow-list are unchanged.
     pub fn rotate_value(&self, name: &str, value: String) -> Result<(), SecretsUpdateError> {

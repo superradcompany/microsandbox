@@ -217,6 +217,7 @@ func TestRestoreRejectsBroadNetworkOptionsBeforeFFI(t *testing.T) {
 	for _, policy := range []*NetworkConfig{
 		{TLS: &TLSConfig{}}, {DNS: &DNSConfig{}}, {Ports: map[uint16]uint16{8080: 80}},
 		{IPv4Pool: "10.0.0.0/8"}, {DenyDomains: []string{"example.com"}},
+		{NAT64Prefixes: []string{}}, {PortBindings: []PortBinding{}}, {Ports: map[uint16]uint16{}},
 		{MaxConnections: &zero}, {MaxTCPConnections: &zero}, {MaxUDPConnections: &zero},
 	} {
 		config := RestoreConfig{NetworkPolicy: policy}

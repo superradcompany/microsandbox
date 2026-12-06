@@ -39,6 +39,14 @@ Create a [`NetworkPolicyBuilder`](#networkpolicybuilder) to configure rules and 
   </div>
 </div>
 
+#### <span className="msb-recv">NetworkPolicy::</span><span className="msb-hn">validate()</span>
+
+```rust
+fn validate(&self) -> Result<(), BuildError>
+```
+
+Check an existing policy against the builder's rule constraints, including port ranges, domain suffixes, and egress-only ICMP. Live policy updates run this check before changing the active rules. See [live network rule changes](/networking/overview#change-defaults).
+
 #### <span className="msb-recv">NetworkPolicy::</span><span className="msb-hn">none()</span>
 
 ```rust

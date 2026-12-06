@@ -9,6 +9,7 @@ mod image;
 mod jobs;
 mod logs;
 mod metrics;
+mod modify;
 mod provider;
 mod resize;
 mod runtime;

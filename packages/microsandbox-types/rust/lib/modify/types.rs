@@ -3,14 +3,19 @@
 //! These are the serializable request/response types behind `sandbox.modify()`:
 //! the patch a caller submits, and the plan that classifies each change. The
 //! builder lives in the SDK and secret classification in the shared
-//! `secret_plan` module; this module owns only the wire-shaped data so every
-//! backend and every language binding speaks the same contract.
+//! `secret_plan` module. This module owns the shared data, plan checks, and
+//! secret-material validation and resolution so every backend and language
+//! binding speaks the same contract.
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use zeroize::Zeroizing;
 
+use super::network::NetworkModification;
+
 use crate::domain::{
-    EnvVar, PortProtocol, PublishedPortSpec, SecretSubstitution, SecretViolationAction, VolumeMount,
+    EnvVar, HostPattern, PortProtocol, PublishedPortSpec, SecretEntry, SecretSubstitution,
+    SecretViolationAction, SecretsConfig, VolumeMount,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -26,6 +31,9 @@ use crate::domain::{
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SandboxModificationPatch {
+    /// Tenant network access rules to change. Omission leaves the policy unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkModification>,
     /// Desired effective vCPU count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpus: Option<u8>,
@@ -204,20 +212,6 @@ pub enum SecretSource {
         /// Store-specific secret reference.
         reference: String,
     },
-}
-
-impl SecretSource {
-    /// Creates a host environment-variable source.
-    pub fn env(var: impl Into<String>) -> Self {
-        Self::Env { var: var.into() }
-    }
-
-    /// Creates a host secret-store source.
-    pub fn store(reference: impl Into<String>) -> Self {
-        Self::Store {
-            reference: reference.into(),
-        }
-    }
 }
 
 /// Serializable dry-run or apply plan for a sandbox modification.
@@ -474,6 +468,319 @@ pub struct ResourceResizeStatus {
     pub state: ResourceConvergenceState,
 }
 
+/// A conflict or disposition that prevents applying a modification plan.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct ModificationPlanError(String);
+
+/// Failure to validate or resolve secret material. Errors never contain secret values.
+#[derive(Debug, Error)]
+pub enum SecretModificationError {
+    /// Adding a secret requires an inline value or source reference.
+    #[error("secret {name} needs a host-side source or value to add")]
+    MissingMaterialForAdd {
+        /// Secret identity.
+        name: String,
+    },
+    /// Both a raw value and a source reference were supplied.
+    #[error("secret {name}: value and source are mutually exclusive")]
+    ConflictingMaterial {
+        /// Secret identity.
+        name: String,
+    },
+    /// Store references cannot currently be resolved.
+    #[error("secret {name}: store-backed secret sources are not supported yet")]
+    UnsupportedStore {
+        /// Secret identity.
+        name: String,
+    },
+    /// Rotation has neither an inline value nor a source reference.
+    #[error("secret {name} needs a host-side source or value to rotate")]
+    MissingMaterial {
+        /// Secret identity.
+        name: String,
+    },
+    /// The environment variable is missing or cannot be read as Unicode.
+    #[error("secret {name}: host environment variable {var} is not set")]
+    MissingEnvironmentVariable {
+        /// Secret identity.
+        name: String,
+        /// Host environment variable name.
+        var: String,
+    },
+    /// The environment variable contains an empty value.
+    #[error("secret {name}: host environment variable {var} is empty")]
+    EmptyEnvironmentVariable {
+        /// Secret identity.
+        name: String,
+        /// Host environment variable name.
+        var: String,
+    },
+}
+
+/// Secret material carried by one spec: a raw value or a source reference.
+enum SecretMaterial {
+    Value(zeroize::Zeroizing<String>),
+    Source(SecretSource),
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl SecretsConfig {
+    /// Apply one secret patch, preserving fields omitted from the patch.
+    pub fn apply_modification(
+        &mut self,
+        spec: &SecretModificationPatch,
+    ) -> Result<(), SecretModificationError> {
+        let material = SecretMaterial::from_patch(spec)?;
+        if let Some(entry) = self
+            .secrets
+            .iter_mut()
+            .find(|entry| entry.env_var == spec.name)
+        {
+            match material {
+                Some(SecretMaterial::Value(value)) => {
+                    entry.value = value;
+                    entry.source = None;
+                }
+                Some(SecretMaterial::Source(source)) => {
+                    entry.value = zeroize::Zeroizing::new(String::new());
+                    entry.source = Some(source);
+                }
+                None => {}
+            }
+            if let Some(placeholder) = &spec.placeholder {
+                entry.placeholder = placeholder.clone();
+            }
+            if !spec.allowed_hosts.is_empty() {
+                entry.allowed_hosts = parse_host_patterns(&spec.allowed_hosts);
+            }
+            if let Some(substitution) = &spec.substitution {
+                entry.substitution = substitution.clone();
+            }
+            if !spec.passthrough_hosts.is_empty() {
+                entry.passthrough_hosts = parse_host_patterns(&spec.passthrough_hosts);
+            }
+            if let Some(action) = &spec.violation_action {
+                entry.violation_action = Some(action.clone());
+            }
+            if let Some(required) = spec.require_tls_identity {
+                entry.require_tls_identity = required;
+            }
+        } else {
+            let (value, source) = match material {
+                Some(SecretMaterial::Value(value)) => (value, None),
+                Some(SecretMaterial::Source(source)) => {
+                    (zeroize::Zeroizing::new(String::new()), Some(source))
+                }
+                None => {
+                    return Err(SecretModificationError::MissingMaterialForAdd {
+                        name: spec.name.clone(),
+                    });
+                }
+            };
+            self.secrets.push(SecretEntry {
+                env_var: spec.name.clone(),
+                value,
+                source,
+                placeholder: spec
+                    .placeholder
+                    .clone()
+                    .unwrap_or_else(|| format!("$MSB_{}", spec.name)),
+                allowed_hosts: parse_host_patterns(&spec.allowed_hosts),
+                substitution: spec.substitution.clone().unwrap_or_default(),
+                passthrough_hosts: parse_host_patterns(&spec.passthrough_hosts),
+                violation_action: spec.violation_action.clone(),
+                require_tls_identity: spec.require_tls_identity.unwrap_or(true),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl SecretModificationPatch {
+    /// Validate material exclusivity and supported source kinds without resolving a value.
+    /// A patch with no material is valid for edits to metadata or policy alone.
+    pub fn validate_material(&self) -> Result<(), SecretModificationError> {
+        if !self.value.is_empty() && self.source.is_some() {
+            return Err(SecretModificationError::ConflictingMaterial {
+                name: self.name.clone(),
+            });
+        }
+        if matches!(self.source, Some(SecretSource::Store { .. })) {
+            return Err(SecretModificationError::UnsupportedStore {
+                name: self.name.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Resolve rotation material in the calling process at apply time.
+    /// A nonempty inline value wins; otherwise the source is resolved. Call
+    /// `validate_material` separately to reject conflicting material inputs.
+    pub fn resolve_value(&self) -> Result<String, SecretModificationError> {
+        if !self.value.is_empty() {
+            return Ok(self.value.as_str().to_owned());
+        }
+        let source =
+            self.source
+                .as_ref()
+                .ok_or_else(|| SecretModificationError::MissingMaterial {
+                    name: self.name.clone(),
+                })?;
+        source.resolve_value(&self.name)
+    }
+}
+
+impl SecretSource {
+    /// Creates a host environment-variable source.
+    pub fn env(var: impl Into<String>) -> Self {
+        Self::Env { var: var.into() }
+    }
+
+    /// Creates a host secret-store source.
+    pub fn store(reference: impl Into<String>) -> Self {
+        Self::Store {
+            reference: reference.into(),
+        }
+    }
+
+    /// Resolve this reference in the calling process. Errors identify the secret and
+    /// environment variable, never the resolved value or a store reference.
+    pub fn resolve_value(&self, name: &str) -> Result<String, SecretModificationError> {
+        match self {
+            Self::Env { var } => {
+                let value = std::env::var(var).map_err(|_| {
+                    SecretModificationError::MissingEnvironmentVariable {
+                        name: name.to_owned(),
+                        var: var.clone(),
+                    }
+                })?;
+                if value.is_empty() {
+                    return Err(SecretModificationError::EmptyEnvironmentVariable {
+                        name: name.to_owned(),
+                        var: var.clone(),
+                    });
+                }
+                Ok(value)
+            }
+            Self::Store { .. } => Err(SecretModificationError::UnsupportedStore {
+                name: name.to_owned(),
+            }),
+        }
+    }
+}
+
+impl SandboxModificationPlan {
+    /// The live CPU target, when the plan classified the `cpus` change as live.
+    pub fn live_cpu_target(&self, patch: &SandboxModificationPatch) -> Option<u8> {
+        let live_cpus = self.changes.iter().any(|change| {
+            matches!(
+                change,
+                PlannedChange::Config(change)
+                    if change.field == "cpus"
+                        && matches!(change.disposition, ModificationDisposition::Live)
+            )
+        });
+        if live_cpus { patch.cpus } else { None }
+    }
+
+    /// The live memory target in MiB, when the plan classified `memory` as live.
+    pub fn live_memory_target(&self, patch: &SandboxModificationPatch) -> Option<u32> {
+        let live_memory = self.changes.iter().any(|change| {
+            matches!(
+                change,
+                PlannedChange::Config(change)
+                    if change.field == "memory"
+                        && matches!(change.disposition, ModificationDisposition::Live)
+            )
+        });
+        if live_memory { patch.memory_mib } else { None }
+    }
+
+    /// Reject conflicts, unsupported changes, and unapproved restart requirements.
+    pub fn validate_apply_supported(&self) -> Result<(), ModificationPlanError> {
+        if let Some(conflict) = self.conflicts.first() {
+            return Err(ModificationPlanError(format!(
+                "cannot apply modification: {}",
+                conflict.message
+            )));
+        }
+
+        for change in &self.changes {
+            match change {
+                PlannedChange::Config(change) => {
+                    if matches!(change.disposition, ModificationDisposition::Unsupported) {
+                        return Err(ModificationPlanError(format!(
+                            "cannot apply modification: {} is unsupported",
+                            change.field
+                        )));
+                    }
+                    if matches!(change.disposition, ModificationDisposition::RequiresRestart) {
+                        if self.policy == ModificationPolicy::Restart {
+                            continue;
+                        }
+                        return Err(ModificationPlanError(format!(
+                            "cannot apply modification: {} requires restart",
+                            change.field
+                        )));
+                    }
+                }
+                PlannedChange::Secret(change) => {
+                    if matches!(change.disposition, ModificationDisposition::Unsupported) {
+                        let reason = change
+                            .reason
+                            .as_deref()
+                            .map(|reason| format!(" ({reason})"))
+                            .unwrap_or_default();
+                        return Err(ModificationPlanError(format!(
+                            "cannot apply modification: secret {} is unsupported{reason}",
+                            change.name
+                        )));
+                    }
+                    if matches!(change.disposition, ModificationDisposition::RequiresRestart) {
+                        if self.policy == ModificationPolicy::Restart {
+                            continue;
+                        }
+                        return Err(ModificationPlanError(format!(
+                            "cannot apply modification: secret {} requires restart",
+                            change.name
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Whether any planned change requires a sandbox restart.
+    pub fn requires_restart(&self) -> bool {
+        self.changes.iter().any(|change| match change {
+            PlannedChange::Config(change) => {
+                matches!(change.disposition, ModificationDisposition::RequiresRestart)
+            }
+            PlannedChange::Secret(change) => {
+                matches!(change.disposition, ModificationDisposition::RequiresRestart)
+            }
+        })
+    }
+}
+
+impl SecretMaterial {
+    /// Extract the material from a spec, enforcing the value/source exclusivity
+    /// and the store-source gap. Errors carry the secret name only.
+    fn from_patch(spec: &SecretModificationPatch) -> Result<Option<Self>, SecretModificationError> {
+        spec.validate_material()?;
+        if !spec.value.is_empty() {
+            return Ok(Some(Self::Value(spec.value.clone())));
+        }
+        Ok(spec.source.clone().map(Self::Source))
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
@@ -499,6 +806,14 @@ impl std::fmt::Debug for SecretModificationPatch {
             .field("allowed_hosts", &self.allowed_hosts)
             .finish()
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+fn parse_host_patterns(hosts: &[String]) -> Vec<HostPattern> {
+    hosts.iter().map(|host| HostPattern::parse(host)).collect()
 }
 
 //--------------------------------------------------------------------------------------------------

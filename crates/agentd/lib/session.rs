@@ -1310,15 +1310,14 @@ impl ExecSession {
             .iter()
             .filter_map(|key| CString::new(key.as_str()).ok())
             .collect();
-        let c_env: Vec<(CString, CString)> = req
-            .env
-            .iter()
-            .filter_map(|var| {
+        let c_env: Vec<(CString, CString)> = crate::tls::command_trust_env()
+            .map(|(k, v)| (CString::new(k).unwrap(), CString::new(v).unwrap()))
+            .chain(req.env.iter().filter_map(|var| {
                 let (key, val) = var.split_once('=')?;
                 let k = CString::new(key).ok()?;
                 let v = CString::new(val).ok()?;
                 Some((k, v))
-            })
+            }))
             .collect();
 
         // Pre-build cwd CString.
@@ -1553,6 +1552,7 @@ impl ExecSession {
         for key in removed_env {
             cmd.env_remove(key);
         }
+        cmd.envs(crate::tls::command_trust_env());
         for var in &req.env {
             if let Some((key, val)) = var.split_once('=') {
                 cmd.env(key, val);

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use microsandbox_control_client::{
     ClientError, ControlClientError, ControlClientResult, ErrorKind, VerifiedControlConnector,
@@ -23,6 +24,13 @@ use super::identity::{DatabaseIdentity, ProcessIdentity};
 use super::registry::RuntimeKey;
 use super::session::ControlSession;
 use crate::{MicrosandboxError, MicrosandboxResult};
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Time budget for session verification outside an existing request deadline.
+pub(super) const SESSION_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -113,7 +121,7 @@ impl LocalContext {
             allow_starting,
         });
         owner
-            .verify_session(Instant::now() + std::time::Duration::from_secs(10))
+            .verify_session(Instant::now() + SESSION_VERIFY_TIMEOUT)
             .await
             .map_err(|error| MicrosandboxError::ControlClient(Arc::new(error)))?;
         self.inner

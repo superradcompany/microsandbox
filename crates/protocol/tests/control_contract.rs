@@ -321,8 +321,8 @@ fn neutral_envelope_preserves_existing_agent_encoding() {
         assert_eq!(agent_bytes, neutral_bytes, "agent generation {generation}");
     }
     assert_eq!(
-        CONTROL_GENERATION, 2,
-        "agent observations must not bump control generation"
+        CONTROL_GENERATION, 3,
+        "agent observations must not bump control generation beyond the current control surface"
     );
 }
 
@@ -454,7 +454,7 @@ fn handshake_limits_and_generation_are_validated_in_both_directions() {
             welcome.max_frame_size,
             welcome.max_in_flight
         ),
-        (2, 8192, 4)
+        (3, 8192, 4)
     );
     welcome.validate_for(&hello).unwrap();
     let mut bad = welcome.clone();
@@ -466,7 +466,7 @@ fn handshake_limits_and_generation_are_validated_in_both_directions() {
     bad = welcome;
     bad.generation = 8;
     assert!(bad.validate_for(&hello).is_err());
-    hello.min_generation = 3;
+    hello.min_generation = 4;
     assert_eq!(
         ControlWelcome::negotiate(&hello, 64).unwrap_err().code,
         "unsupported_generation"
@@ -681,5 +681,154 @@ fn generation_two_rejects_duplicate_nested_compaction_selectors() {
     assert_eq!(
         ControlOperation::from_envelope(&envelope, 2).unwrap_err(),
         WireError::DuplicateKey
+    );
+}
+
+#[test]
+fn network_modify_is_generation_gated_and_sparse() {
+    let request = NetworkModify {
+        modification: serde_json::from_value(json!({
+            "replace": {"default_egress": "deny", "default_ingress": "deny", "rules": []},
+            "ports_replace": [{
+                "host_bind": "127.0.0.1", "host_port": 8080,
+                "guest_port": 80, "protocol": "tcp"
+            }],
+            "max_tcp_connections": null,
+        }))
+        .unwrap(),
+        outbound_proxy_password: None,
+    };
+    let current = Envelope::new(3, "control.network.modify", &request).unwrap();
+    let ControlOperation::NetworkModify(decoded) =
+        ControlOperation::from_envelope(&current, 3).unwrap()
+    else {
+        panic!("expected a network modification");
+    };
+    assert_eq!(decoded.modification.replace, request.modification.replace);
+    assert_eq!(
+        decoded.modification.ports_replace,
+        request.modification.ports_replace
+    );
+    // An explicit clear survives the wire; omitted fields stay omitted.
+    assert_eq!(decoded.modification.max_tcp_connections, Some(None));
+    assert!(decoded.modification.max_udp_connections.is_none());
+    assert!(decoded.modification.dns.is_none());
+
+    for name in ["control.network.modify", "control.network.modify.result"] {
+        assert_eq!(control_message_min_generation(name), Some(3));
+    }
+    for retired in [
+        "control.network.policy.update",
+        "control.network.ports.update",
+    ] {
+        assert_eq!(control_message_min_generation(retired), None);
+    }
+    let old = Envelope::new(2, "control.network.modify", &request).unwrap();
+    assert!(ControlOperation::from_envelope(&old, 2).is_err());
+
+    // Unknown top-level extension values stay opaque.
+    let mut extended = wire::decode_value(&current.p).unwrap();
+    let Value::Map(fields) = &mut extended else {
+        unreachable!()
+    };
+    fields.push(field("future", Value::Map(vec![(1.into(), 2.into())])));
+    let extension = Envelope::new(3, "control.network.modify", &extended).unwrap();
+    assert!(ControlOperation::from_envelope(&extension, 3).is_ok());
+
+    // Unknown modification fields are rejected rather than silently ignored.
+    let unknown = Envelope::new(
+        3,
+        "control.network.modify",
+        &json!({"modification": {"future_setting": true}}),
+    )
+    .unwrap();
+    assert!(ControlOperation::from_envelope(&unknown, 3).is_err());
+}
+
+#[test]
+fn network_modify_rejects_duplicate_keys_at_any_depth() {
+    let rule = |extra: Option<(Value, Value)>| {
+        let mut destination = vec![field("domain", "example.com".into())];
+        destination.extend(extra);
+        Value::Map(vec![
+            field("direction", "egress".into()),
+            field("action", "allow".into()),
+            field("destination", Value::Map(destination)),
+        ])
+    };
+    let payload = |rule: Value, port: Vec<(Value, Value)>| {
+        Value::Map(vec![field(
+            "modification",
+            Value::Map(vec![
+                field(
+                    "replace",
+                    Value::Map(vec![
+                        field("default_egress", "deny".into()),
+                        field("default_ingress", "deny".into()),
+                        field("rules", Value::Array(vec![rule])),
+                    ]),
+                ),
+                field("ports_replace", Value::Array(vec![Value::Map(port)])),
+            ]),
+        )])
+    };
+    let port = vec![
+        field("host_bind", "127.0.0.1".into()),
+        field("host_port", 8080.into()),
+        field("guest_port", 80.into()),
+        field("protocol", "tcp".into()),
+    ];
+    let valid = Envelope::new(
+        3,
+        "control.network.modify",
+        &payload(rule(None), port.clone()),
+    )
+    .unwrap();
+    ControlOperation::from_envelope(&valid, 3).unwrap();
+
+    let nested = Envelope::new(
+        3,
+        "control.network.modify",
+        &payload(
+            rule(Some(field("domain", "example.org".into()))),
+            port.clone(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        ControlOperation::from_envelope(&nested, 3).unwrap_err(),
+        WireError::DuplicateKey
+    );
+
+    let mut duplicate_port = port;
+    duplicate_port.push(field("host_port", 9090.into()));
+    let ports = Envelope::new(
+        3,
+        "control.network.modify",
+        &payload(rule(None), duplicate_port),
+    )
+    .unwrap();
+    assert_eq!(
+        ControlOperation::from_envelope(&ports, 3).unwrap_err(),
+        WireError::DuplicateKey
+    );
+}
+
+#[test]
+fn network_modify_password_is_redacted_and_round_trips() {
+    let request = NetworkModify {
+        modification: Default::default(),
+        outbound_proxy_password: Some(SecretValue("sentinel-proxy-password".into())),
+    };
+    assert!(!format!("{request:?}").contains("sentinel-proxy-password"));
+    let envelope = Envelope::new(3, "control.network.modify", &request).unwrap();
+    let ControlOperation::NetworkModify(decoded) =
+        ControlOperation::from_envelope(&envelope, 3).unwrap()
+    else {
+        panic!("expected a network modification");
+    };
+    assert_eq!(
+        decoded.outbound_proxy_password.unwrap().0,
+        "sentinel-proxy-password"
     );
 }

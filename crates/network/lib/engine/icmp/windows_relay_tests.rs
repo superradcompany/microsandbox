@@ -35,6 +35,8 @@ fn only_admitted_requests_reach_windows_and_return_their_own_frames() {
     );
     let allow = NetworkPolicy::allow_all();
     let deny = NetworkPolicy::builder().default_deny().build().unwrap();
+    let allow_handle = NetworkPolicyHandle::new(allow.clone());
+    let deny_handle = NetworkPolicyHandle::new(deny.clone());
 
     // Hold the sole worker so submissions remain observable until we release it.
     // Dropping the sender also frees the worker if an assertion unwinds the test.
@@ -77,10 +79,10 @@ fn only_admitted_requests_reach_windows_and_return_their_own_frames() {
         };
 
         let slots = relay.echo_slots.available_permits();
-        assert!(relay.relay_outbound_if_echo(&request, &config, &allow, Some(&deny)));
-        assert!(relay.relay_outbound_if_echo(&request, &config, &deny, Some(&allow)));
+        assert!(relay.relay_outbound_if_echo(&request, &config, &allow_handle, Some(&deny)));
+        assert!(relay.relay_outbound_if_echo(&request, &config, &deny_handle, Some(&allow)));
         assert_eq!(relay.echo_slots.available_permits(), slots);
-        assert!(relay.relay_outbound_if_echo(&request, &config, &allow, Some(&allow)));
+        assert!(relay.relay_outbound_if_echo(&request, &config, &allow_handle, Some(&allow)));
         assert_eq!(
             relay.echo_slots.available_permits(),
             slots.saturating_sub(1)

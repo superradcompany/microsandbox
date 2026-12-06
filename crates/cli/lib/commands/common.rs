@@ -3034,7 +3034,7 @@ impl CliRateLimiter {
 /// Parse a `VALUE/DURATION` rate spec like `1M/1s` or `1000/1s`. A bare
 /// value means per second.
 #[cfg(feature = "net")]
-fn parse_rate(
+pub(crate) fn parse_rate(
     flag: &str,
     spec: &str,
     parse_value: impl Fn(&str) -> anyhow::Result<u64>,

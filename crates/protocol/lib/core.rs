@@ -9,6 +9,9 @@ use crate::transport::{BulkTransportReady, LocalTransportReady, RelayLeaseReady}
 // Constants
 //--------------------------------------------------------------------------------------------------
 
+/// Correlation ID reserved for private runtime-to-guest control, outside all SDK leases.
+pub const WORKLOAD_CONTROL_ID: u32 = u32::MAX;
+
 /// Complete-frame workload barrier with logical control/data admission classes.
 ///
 /// Version 1 was an unreleased development contract that charged stdin to control. Its captured
@@ -222,6 +225,26 @@ pub enum WorkloadThawMode {
 pub struct WorkloadThawed {
     /// Attempt identity whose workload boundary is now runnable.
     pub attempt_id: String,
+}
+
+/// Full set of Microsandbox-managed guest trust roots after a live update.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsTrustUpdate {
+    /// Interception CA PEM, or none when interception is disabled.
+    pub interception_ca: Option<String>,
+    /// Host trust roots as a PEM bundle, or none to withdraw managed host trust.
+    pub host_cas: Option<String>,
+}
+
+/// A guest trust error records whether rollback could restore the original store.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TlsTrustError {
+    /// Common guest protocol error fields.
+    #[serde(flatten)]
+    pub error: CoreError,
+    /// True only if the guest could not undo a partial update.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rollback_failed: bool,
 }
 
 /// Root disk growth target, in bytes, used for preflight and apply.

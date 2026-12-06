@@ -49,10 +49,9 @@ There are two related values to preserve:
 | Known-operation availability gate | Minimum of host generation and ready-frame generation | Minimum of generation 1 and ready-frame generation |
 | Generation emitted in native/encoded envelopes | Host's existing `PROTOCOL_VERSION` | Generation 1 |
 
-The current path historically emits the host generation even when its availability gate is lower. The extraction preserves that behavior. Do not rewrite every outgoing agent `v` to the negotiated minimum under the assumption that this would be a neutral cleanup. The Rust agent constant is 13 (live exec-default updates via `core.exec.defaults.update` and `core.exec.defaults.updated`; inline file reads and writes remain generation 12, resource observation remains generation 11, and execution acknowledgements remain generation 10) and the standalone TypeScript client retains its existing generation 5; adding framed host control does not bump either value or imply that both client packages expose every agent operation.
+The current path historically emits the host generation even when its availability gate is lower. The extraction preserves that behavior. Do not rewrite every outgoing agent `v` to the negotiated minimum under the assumption that this would be a neutral cleanup. The Rust agent constant is 14 (managed guest trust via `core.tls.trust.update` and `core.tls.trust.updated`; live exec-default updates remain generation 13, inline file reads and writes remain generation 12, resource observation remains generation 11, and execution acknowledgements remain generation 10) and the standalone TypeScript client retains its existing generation 5; adding framed host control does not bump either value or imply that both client packages expose every agent operation.
 
 For live exec-default changes, generation 13 is necessary and the runtime also requires the guest's private `private_exec_defaults` Ready capability. The runtime sends validation and application requests on its reserved guest channel. The optional `guest_exec_defaults` host discovery field reports support for both catalog commit and guest publication. Older peers keep their existing exec and host metadata contracts.
-
 
 Known message types have an introduction generation in `MessageType::min_protocol_version()`. `AgentProtocol::prepare` checks availability before admitting native or encoded sends. An unsupported known operation returns the shared client's unsupported-operation category without sending it or closing unrelated streams. Dynamic names and raw bytes remain available to callers who deliberately own their protocol interpretation.
 
@@ -72,6 +71,10 @@ Released older SDKs retain their existing execution behavior through the legacy 
 
 Generation 10 remains unreleased. Intermediate generation-10 builds are not a compatibility target; the acknowledgement wire names replace their earlier `.credit` names without a separate capability version.
 
+### Managed guest trust (generation 14)
+
+`core.tls.trust.update` replaces the certificates Microsandbox manages in the guest. The guest replies with `core.tls.trust.updated` after updating its trust store. Certificate ownership is recorded from installation so a live removal preserves trust supplied by the image or guest administrator. Older agents apply trust changes on restart.
+
 ### Bootstrap and shutdown
 
 `core.bootstrap` is a one-shot startup frame sent before the ordinary `core.ready` exchange. It configures a newly launched VM with the agent bundled by the selected build. The guest validates its minimum generation and accepts newer bootstrap generations under the existing optional-field rules. This is distinct from connecting a new SDK to an already-running old VM, and it does not prove compatibility of the host SDK/runtime launch JSON or shared database.
@@ -90,11 +93,13 @@ first byte
 
 The inspected byte is retained. Opening framed messages are limited to 4,096 bytes, so the hello's four-byte length prefix starts with zero. Malformed input never switches parsers. Empty existence probes close without becoming application requests. This dispatch rule adds no agent or guest route for host-only control operations.
 
-Control uses its own generations, currently 1 through 2. The opening `control.hello`, `control.welcome`, and handshake `control.error` envelopes keep their generation-1 bootstrap encoding and ID zero. Hello has flags zero; welcome and errors have terminal flags. Application requests use nonzero IDs, flags zero, and the selected control generation; replies use the same ID and terminal flags.
+Control uses its own generations, currently 1 through 3. The opening `control.hello`, `control.welcome`, and handshake `control.error` envelopes keep their generation-1 bootstrap encoding and ID zero. Hello has flags zero; welcome and errors have terminal flags. Application requests use nonzero IDs, flags zero, and the selected control generation; replies use the same ID and terminal flags.
 
-Hello identifies `msb.control`, offers generations 1 through 2, and supplies maximum frame size and in-flight limits. The server selects the highest common generation and takes the smaller limits. The client rejects a welcome outside its offer before sending an operation. The framed control client has the full nonzero u32 ID space and performs no agent relay range exchange.
+Hello identifies `msb.control`, offers generations 1 through 3, and supplies maximum frame size and in-flight limits. The server selects the highest common generation and takes the smaller limits. The client rejects a welcome outside its offer before sending an operation. The framed control client has the full nonzero u32 ID space and performs no agent relay range exchange.
 
 Generation 1 is frozen at capabilities, memory state/target, CPU state/target, and secret updates. Generation 2 adds full checkpoints, disk-only checkpoints, direct local branching, pause/resume/state, root-disk growth, disk compaction, their typed results, and the complete runtime capability record. The released generation-1 Rust enum and TypeScript legacy request union remain unchanged so downstream exhaustive matches continue compiling; additive dispatch types own generation-2 operations.
+
+Generation 3 adds the framed-only `control.network.modify` operation and its `control.network.modify.result` reply.
 
 Control records use unsigned integers of their declared widths, text keys, and independently encoded payloads. Generated encoders emit definite containers, shortest integers, and the declared field order. Checked decoders accept other map orders and unknown optional fields, but reject duplicate record keys, missing required fields, invalid types, out-of-range integers, and trailing input. Optional fields are omitted rather than encoded as null. Raw paths retain original bytes and unknown fields without imposing checked-record interpretation.
 

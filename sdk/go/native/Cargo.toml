@@ -22,6 +22,7 @@ remote = ["microsandbox/cloud", "microsandbox/net", "microsandbox/keyring"]
 [dependencies]
 microsandbox = { workspace = true, default-features = false, features = ["ssh"] }
 microsandbox-network = { workspace = true, default-features = false }
+microsandbox-types.workspace = true
 ipnetwork.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

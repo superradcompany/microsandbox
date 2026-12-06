@@ -7,6 +7,11 @@ use microsandbox_network::policy::{
     RuleBuilder as RustRuleBuilder,
 };
 
+use microsandbox::sandbox::{NetworkAccessAction, NetworkAccessRule};
+use microsandbox_types::{Destination, DestinationGroup, Direction, PortRange, Protocol};
+
+use crate::numeric;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -632,13 +637,119 @@ pub struct NetworkPolicyDestination {
 #[derive(Clone)]
 #[napi(object)]
 pub struct NetworkPolicyPortRange {
-    pub start: u32,
-    pub end: u32,
+    // Preserve the JS number until validation; N-API integer fields can truncate or wrap.
+    // All valid ports are exactly representable as f64 and are checked before conversion to u16.
+    pub start: f64,
+    pub end: f64,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods: Policy conversion
+//--------------------------------------------------------------------------------------------------
+
+impl NetworkPolicyDestination {
+    /// Convert a public destination into its core representation.
+    pub(crate) fn to_core(&self) -> Result<Destination> {
+        let required = |value: &Option<String>, name: &str| {
+            value
+                .clone()
+                .ok_or_else(|| Error::from_reason(format!("missing network destination {name}")))
+        };
+
+        match self.kind.as_str() {
+            "any" => Ok(Destination::Any),
+            "cidr" => {
+                let cidr = required(&self.cidr, "cidr")?;
+                let network = cidr.parse().map_err(|error| {
+                    Error::from_reason(format!("invalid network CIDR: {error}"))
+                })?;
+                Ok(Destination::Cidr(network))
+            }
+            "domain" => Ok(Destination::Domain(required(&self.domain, "domain")?)),
+            "domainSuffix" => Ok(Destination::DomainSuffix(required(&self.suffix, "suffix")?)),
+            "group" => {
+                // Keep accepting both the JS spelling and the shared wire spelling.
+                let group = required(&self.group, "group")?.replace('_', "-");
+                let group = match parse_group(&group)? {
+                    RustDestinationGroup::Public => DestinationGroup::Public,
+                    RustDestinationGroup::Private => DestinationGroup::Private,
+                    RustDestinationGroup::Loopback => DestinationGroup::Loopback,
+                    RustDestinationGroup::LinkLocal => DestinationGroup::LinkLocal,
+                    RustDestinationGroup::Metadata => DestinationGroup::Metadata,
+                    RustDestinationGroup::Multicast => DestinationGroup::Multicast,
+                    RustDestinationGroup::Host => DestinationGroup::Host,
+                };
+                Ok(Destination::Group(group))
+            }
+            other => Err(Error::from_reason(format!(
+                "invalid network destination kind: {other}"
+            ))),
+        }
+    }
+}
+
+impl NetworkPolicyRule {
+    /// Convert a public rule, validating its protocols and numeric ports.
+    pub(crate) fn to_core(&self) -> Result<NetworkAccessRule> {
+        let destination = self.destination.to_core()?;
+        let ports = self
+            .ports
+            .iter()
+            .map(|port| {
+                Ok(PortRange {
+                    start: numeric::uint16(port.start, "port start")?,
+                    end: numeric::uint16(port.end, "port end")?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(NetworkAccessRule {
+            direction: network_direction_to_core(&self.direction)?,
+            destination,
+            protocols: self
+                .protocols
+                .iter()
+                .map(|value| network_protocol_to_core(value))
+                .collect::<Result<Vec<_>>>()?,
+            ports,
+            action: network_action_to_core(&self.action)?,
+        })
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+pub(crate) fn network_action_to_core(value: &str) -> Result<NetworkAccessAction> {
+    Ok(match parse_action(value)? {
+        RustAction::Allow => NetworkAccessAction::Allow,
+        RustAction::Deny => NetworkAccessAction::Deny,
+    })
+}
+
+fn network_direction_to_core(value: &str) -> Result<Direction> {
+    match value {
+        "egress" => Ok(Direction::Egress),
+        "ingress" => Ok(Direction::Ingress),
+        "any" => Ok(Direction::Any),
+        other => Err(Error::from_reason(format!(
+            "invalid network direction: {other}"
+        ))),
+    }
+}
+
+fn network_protocol_to_core(value: &str) -> Result<Protocol> {
+    match value {
+        "tcp" => Ok(Protocol::Tcp),
+        "udp" => Ok(Protocol::Udp),
+        "icmpv4" => Ok(Protocol::Icmpv4),
+        "icmpv6" => Ok(Protocol::Icmpv6),
+        other => Err(Error::from_reason(format!(
+            "invalid network protocol: {other}"
+        ))),
+    }
+}
 
 fn apply_rule_ops(rb: &mut RustRuleBuilder, ops: Vec<RuleOp>) -> &mut RustRuleBuilder {
     for op in ops {
@@ -776,7 +887,7 @@ fn apply_group_shortcut(rb: &mut RustRuleBuilder, action: RustAction, g: RustDes
     }
 }
 
-fn parse_action(s: &str) -> Result<RustAction> {
+pub(crate) fn parse_action(s: &str) -> Result<RustAction> {
     match s {
         "allow" => Ok(RustAction::Allow),
         "deny" => Ok(RustAction::Deny),
@@ -786,7 +897,7 @@ fn parse_action(s: &str) -> Result<RustAction> {
     }
 }
 
-fn parse_group(s: &str) -> Result<RustDestinationGroup> {
+pub(crate) fn parse_group(s: &str) -> Result<RustDestinationGroup> {
     match s {
         "public" => Ok(RustDestinationGroup::Public),
         "private" => Ok(RustDestinationGroup::Private),
@@ -879,8 +990,8 @@ fn rust_policy_to_js(p: RustNetworkPolicy) -> NetworkPolicy {
                 .ports
                 .into_iter()
                 .map(|pr| NetworkPolicyPortRange {
-                    start: pr.start as u32,
-                    end: pr.end as u32,
+                    start: f64::from(pr.start),
+                    end: f64::from(pr.end),
                 })
                 .collect(),
             action: action_to_str(r.action),
@@ -892,3 +1003,7 @@ fn rust_policy_to_js(p: RustNetworkPolicy) -> NetworkPolicy {
         rules,
     }
 }
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------

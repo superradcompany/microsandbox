@@ -2125,6 +2125,11 @@ export interface AttachOptions {
   rlimits: Array<Rlimit>
 }
 
+export interface CertCacheModificationOptions {
+  capacity?: number
+  validityHours?: number
+}
+
 /** The exact member and head outcome of one capture. */
 export interface CheckpointCaptureResult {
   checkpoint: Snapshot
@@ -2150,6 +2155,12 @@ export interface DnsConfig {
   nameservers: Array<string>
   /** Per-query timeout in milliseconds. Default: 5000. */
   queryTimeoutMs: number
+}
+
+export interface DnsModificationOptions {
+  rebindProtection?: boolean
+  nameservers?: Array<string>
+  queryTimeoutMs?: number
 }
 
 /** Reuse a resolved pair and install only when it is wholly absent. */
@@ -2220,6 +2231,17 @@ export interface HeadUpdate {
   head?: string
   reason: string
   changed: boolean
+}
+
+export interface HttpModificationOptions {
+  denyResponse?: boolean
+  denyMessage?: string
+  clearDenyMessage?: boolean
+  denyResponseFormat?: string
+  networkDenyMessage?: string
+  clearNetworkDenyMessage?: boolean
+  secretDenyMessage?: string
+  clearSecretDenyMessage?: boolean
 }
 
 /** OCI config fields extracted from the database. */
@@ -2314,6 +2336,13 @@ export declare function imageSave(references: Array<string>, outputPath: string,
 
 /** Explicitly install a runtime pair from the selected source. */
 export declare function installRuntime(configJson: string, optionsJson: string): Promise<string>
+
+export interface InterceptCaModificationOptions {
+  certPath?: string
+  clearCertPath?: boolean
+  keyPath?: string
+  clearKeyPath?: boolean
+}
 
 /** Check whether a complete runtime pair resolves. */
 export declare function isRuntimeInstalled(configJson: string): boolean
@@ -2460,6 +2489,56 @@ export interface ModifyPortEndpoint {
   protocol?: string
 }
 
+export interface NetworkInterfaceModificationOptions {
+  mac?: Array<number>
+  clearMac?: boolean
+  mtu?: number
+  clearMtu?: boolean
+  ipv4Address?: string
+  clearIpv4Address?: boolean
+  ipv4Pool?: string
+  clearIpv4Pool?: boolean
+  ipv6Address?: string
+  clearIpv6Address?: boolean
+  ipv6Pool?: string
+  clearIpv6Pool?: boolean
+}
+
+/** Network policy edits accepted by `SandboxModifyOptions.network`. */
+export interface NetworkModifyOptions {
+  enabled?: boolean
+  interface?: NetworkInterfaceModificationOptions
+  portsReplace?: Array<PublishedPortSpecOptions>
+  portsAdd?: Array<PublishedPortSpecOptions>
+  portsRemove?: Array<PublishedPortSpecOptions>
+  dns?: DnsModificationOptions
+  tls?: TlsModificationOptions
+  strict?: boolean
+  maxTcpConnections?: number
+  clearMaxTcpConnections?: boolean
+  maxInboundTcpConnections?: number
+  clearMaxInboundTcpConnections?: boolean
+  maxUdpConnections?: number
+  clearMaxUdpConnections?: boolean
+  tcpAcceptQueueSize?: number
+  clearTcpAcceptQueueSize?: boolean
+  rateLimiter?: NetworkRateLimitModificationOptions
+  clearRateLimiter?: boolean
+  nat64Prefixes?: Array<string>
+  trustHostCAs?: boolean
+  http?: HttpModificationOptions
+  outboundProxy?: NetworkProxyOptions
+  clearOutboundProxy?: boolean
+  secretViolationAction?: string
+  replace?: NetworkPolicy
+  rulesReplace?: Array<NetworkPolicyRule>
+  rulesAdd?: Array<NetworkPolicyRule>
+  rulesPrepend?: Array<NetworkPolicyRule>
+  rulesRemove?: Array<NetworkPolicyRule>
+  defaultEgress?: string
+  defaultIngress?: string
+}
+
 export interface NetworkPolicy {
   defaultEgress: string
   defaultIngress: string
@@ -2486,6 +2565,30 @@ export interface NetworkPolicyRule {
   protocols: Array<string>
   ports: Array<NetworkPolicyPortRange>
   action: string
+}
+
+export interface NetworkProxyCredentials {
+  username: string
+  password: NetworkProxySecretSource
+}
+
+export interface NetworkProxyOptions {
+  protocol: string
+  address: string
+  userId?: string
+  credentials?: NetworkProxyCredentials
+}
+
+export interface NetworkProxySecretSource {
+  kind: string
+  var: string
+}
+
+export interface NetworkRateLimitModificationOptions {
+  egress?: RateLimitModificationOptions
+  clearEgress?: boolean
+  ingress?: RateLimitModificationOptions
+  clearIngress?: boolean
 }
 
 /**
@@ -2534,6 +2637,13 @@ export interface PatchReplaceOnly {
 /** Package loaders validate this before accepting any native objects. */
 export declare function providerInfo(): string
 
+export interface PublishedPortSpecOptions {
+  hostPort: number
+  guestPort: number
+  protocol?: string
+  hostBind?: string
+}
+
 /**
  * One progress event emitted during image pull and EROFS materialization.
  *
@@ -2563,6 +2673,13 @@ export interface PullProgressEvent {
   downloadedBytes?: number
   totalBytes?: number
   bytesRead?: number
+}
+
+export interface RateLimitModificationOptions {
+  bandwidth?: TokenBucketConfigOptions
+  clearBandwidth?: boolean
+  ops?: TokenBucketConfigOptions
+  clearOps?: boolean
 }
 
 /**
@@ -2648,7 +2765,7 @@ export interface SandboxMetrics {
 }
 
 /**
- * Options accepted by `Sandbox.modify()`.
+ * Options accepted by `Sandbox.modify()` / `SandboxHandle.modify()`.
  *
  * `memoryMib` / `maxMemoryMib` / `rootDiskSizeMib` are in MiB. `policy` is `"no_restart"`
  * (default), `"next_start"`, or `"restart"`. With `dryRun: true` the plan
@@ -2671,10 +2788,11 @@ export interface SandboxModifyOptions {
   mounts?: Array<VolumeMount>
   /** Guest paths of the mounts to remove. */
   mountsRemove?: Array<string>
-  ports?: Array<ModifyPort>
-  portsRemove?: Array<ModifyPortEndpoint>
   policy?: string
   dryRun?: boolean
+  network?: NetworkModifyOptions
+  ports?: Array<ModifyPort>
+  portsRemove?: Array<ModifyPortEndpoint>
 }
 
 /** Result returned by `Sandbox.ping()`. */
@@ -2728,8 +2846,18 @@ export interface ScopedUpstreamCaCert {
   path: string
 }
 
+export interface ScopedUpstreamCaCertOptions {
+  pattern: string
+  path: string
+}
+
 /** Host-scoped upstream certificate verification override. */
 export interface ScopedVerifyUpstream {
+  pattern: string
+  verify: boolean
+}
+
+export interface ScopedVerifyUpstreamOptions {
   pattern: string
   verify: boolean
 }
@@ -2864,12 +2992,6 @@ export interface SnapshotCaptureOptions {
   guestFlush?: string
   labels?: Record<string, string>
 }
-
-/**
- * Report that this native build applies mount changes in `modify`, so the TypeScript layer
- * can refuse them cleanly when paired with an older native addon.
- */
-export declare function supportsModifyMounts(): boolean
 
 /** Built snapshot configuration produced by `SnapshotBuilder.build()`. */
 export interface SnapshotConfig {
@@ -3024,6 +3146,15 @@ export interface StreamOpenResult {
   handle: bigint
 }
 
+/**
+ * Report that this native build applies mount changes in `modify`, so the TypeScript layer
+ * can refuse them cleanly when paired with an older native addon.
+ */
+export declare function supportsModifyMounts(): boolean
+
+/** Whether this native library understands network modification. */
+export declare function supportsNetworkModification(): boolean
+
 /** Whether this native library understands published-port modification. */
 export declare function supportsPortModification(): boolean
 
@@ -3042,6 +3173,25 @@ export interface TlsConfig {
   scopedVerifyUpstream: Array<ScopedVerifyUpstream>
   interceptCaCertPath?: string
   interceptCaKeyPath?: string
+}
+
+export interface TlsModificationOptions {
+  enabled?: boolean
+  interceptedPorts?: Array<number>
+  bypass?: Array<string>
+  verifyUpstream?: boolean
+  blockQuicOnIntercept?: boolean
+  upstreamCaCert?: Array<string>
+  scopedUpstreamCaCert?: Array<ScopedUpstreamCaCertOptions>
+  scopedVerifyUpstream?: Array<ScopedVerifyUpstreamOptions>
+  interceptCa?: InterceptCaModificationOptions
+  cache?: CertCacheModificationOptions
+}
+
+export interface TokenBucketConfigOptions {
+  size: number
+  refillTimeMs: number
+  oneTimeBurst: number
 }
 
 /** Built volume configuration produced by `VolumeBuilder.build()`. */

@@ -1,12 +1,136 @@
 import { UnsupportedOperationError } from "./errors.js";
+import { checkKeys, checkPorts, networkSettingsToNative } from "./internal/modify/network.js";
 import {
   napi,
   type NativeBindings,
+  type NapiNetworkPolicyBuilder,
   type NapiSandboxModifyOptions,
   type NapiVolumeMount as VolumeMount,
 } from "./internal/napi.js";
-import type { SecretSubstitution } from "./network-config.js";
+import type { Action, NetworkPolicy, Rule } from "./policy/types.js";
+import type {
+  PublishedPort,
+  TokenBucketConfig,
+  ScopedUpstreamCaCert,
+  ScopedVerifyUpstream,
+  OutboundProxy,
+  SecretSubstitution,
+} from "./network-config.js";
 import type { ViolationAction } from "./violation-action.js";
+
+export type {
+  NetworkInterfaceModificationNative,
+  DnsModificationNative,
+  InterceptCaModificationNative,
+  CertCacheModificationNative,
+  TlsModificationNative,
+  HttpModificationNative,
+  RateLimitModificationNative,
+  NetworkRateLimitModificationNative,
+} from "./internal/modify/network.js";
+export { networkSettingsToNative } from "./internal/modify/network.js";
+
+/** Published-port update; protocol defaults to TCP and hostBind to loopback. */
+export type PublishedPortModification = Omit<
+  PublishedPort,
+  "protocol" | "hostBind"
+> &
+  Partial<Pick<PublishedPort, "protocol" | "hostBind">>;
+
+/** Sparse settings applied at restart or next start. */
+export interface NetworkInterfaceModification {
+  mac?: readonly number[] | null;
+  mtu?: number | null;
+  ipv4Address?: string | null;
+  ipv4Pool?: string | null;
+  ipv6Address?: string | null;
+  ipv6Pool?: string | null;
+}
+
+/** Sparse settings. The modification plan reports when changes take effect. */
+export interface DnsModification {
+  rebindProtection?: boolean;
+  nameservers?: readonly string[];
+  queryTimeoutMs?: number;
+}
+
+/** Sparse settings. The modification plan reports when changes take effect. */
+export interface InterceptCaModification {
+  certPath?: string | null;
+  keyPath?: string | null;
+}
+
+/** Sparse settings. The modification plan reports when changes take effect. */
+export interface CertCacheModification {
+  capacity?: number;
+  validityHours?: number;
+}
+
+/** Sparse settings. The modification plan reports when changes take effect. */
+export interface TlsModification {
+  enabled?: boolean;
+  interceptedPorts?: readonly number[];
+  bypass?: readonly string[];
+  verifyUpstream?: boolean;
+  blockQuicOnIntercept?: boolean;
+  upstreamCaCert?: readonly string[];
+  scopedUpstreamCaCert?: readonly ScopedUpstreamCaCert[];
+  scopedVerifyUpstream?: readonly ScopedVerifyUpstream[];
+  interceptCa?: InterceptCaModification;
+  cache?: CertCacheModification;
+}
+
+/** Sparse settings. The modification plan reports when changes take effect. */
+export interface HttpModification {
+  denyResponse?: boolean;
+  denyMessage?: string | null;
+  denyResponseFormat?: "json" | "text";
+  networkDenyMessage?: string | null;
+  secretDenyMessage?: string | null;
+}
+
+/** Sparse settings applied at restart or next start. */
+export interface RateLimitModification {
+  bandwidth?: TokenBucketConfig | null;
+  ops?: TokenBucketConfig | null;
+}
+
+/** Sparse settings applied at restart or next start. */
+export interface NetworkRateLimitModification {
+  egress?: RateLimitModification | null;
+  ingress?: RateLimitModification | null;
+}
+
+/** Network settings and ordered policy edits. Replacement excludes other policy edits. */
+export interface NetworkModification {
+  replace?: NetworkPolicy | NapiNetworkPolicyBuilder;
+  /** Replace only rules; [] clears them. Defaults are preserved unless supplied. Excludes rulesAdd/rulesPrepend/rulesRemove. */
+  rulesReplace?: readonly Rule[];
+  rulesAdd?: readonly Rule[];
+  rulesPrepend?: readonly Rule[];
+  rulesRemove?: readonly Rule[];
+  defaultEgress?: Action;
+  defaultIngress?: Action;
+
+  enabled?: boolean;
+  interface?: NetworkInterfaceModification;
+  portsReplace?: readonly PublishedPortModification[];
+  portsAdd?: readonly PublishedPortModification[];
+  portsRemove?: readonly PublishedPortModification[];
+  dns?: DnsModification;
+  tls?: TlsModification;
+  strict?: boolean;
+  maxTcpConnections?: number | null;
+  maxInboundTcpConnections?: number | null;
+  maxUdpConnections?: number | null;
+  tcpAcceptQueueSize?: number | null;
+  rateLimiter?: NetworkRateLimitModification | null;
+  nat64Prefixes?: readonly string[];
+  trustHostCAs?: boolean;
+  http?: HttpModification;
+  outboundProxy?: OutboundProxy | null;
+  secretViolationAction?: ViolationAction;
+}
 
 // The wire contract for these shapes is generated from the Rust types in
 // packages/microsandbox-types (see packages/microsandbox-types/typescript/src/index.ts,
@@ -96,6 +220,8 @@ export interface ModifyOptions {
   policy?: ModificationPolicy;
   /** Compute the plan without applying anything. Defaults to `false`. */
   dryRun?: boolean;
+  /** Update networking settings. Preview the plan to see which changes can apply live. */
+  network?: NetworkModification;
 }
 
 /** A published host endpoint. Defaults to loopback TCP. */
@@ -172,6 +298,9 @@ export function requireModifyCapabilities(opts?: ModifyOptions, native: NativeBi
     throw new UnsupportedOperationError(
       "Native SDK does not support modifying mounts; update the native SDK",
     );
+  }
+  if (opts?.network !== undefined && !native.supportsNetworkModification?.()) {
+    throw new Error("network modification requires an updated native library");
   }
   if ((opts?.ports?.length || opts?.portsRemove?.length) && !native.supportsPortModification?.()) {
     throw new Error("published-port modification requires an updated native library");
@@ -293,8 +422,30 @@ export function modifyOptionsToNapi(
   opts?: ModifyOptions,
 ): NapiSandboxModifyOptions | undefined {
   if (!opts) return undefined;
+  checkKeys("modify", opts, [
+    "cpus", "maxCpus", "memory", "maxMemory", "rootDiskSize", "env", "envRemove", "labels",
+    "labelsRemove", "workdir", "secrets", "secretsRemove", "mounts", "mountsRemove", "ports",
+    "portsRemove", "policy", "dryRun", "network",
+  ] satisfies (keyof ModifyOptions)[]);
+  checkPorts(opts.ports, opts.portsRemove);
   if (opts.secrets) rejectUnknownSecretKeys(opts.secrets);
   return {
+    network:
+      opts.network === undefined
+        ? undefined
+        : {
+            ...networkSettingsToNative(opts.network),
+            replace:
+              opts.network.replace instanceof napi.NetworkPolicyBuilder
+                ? opts.network.replace.build()
+                : opts.network.replace,
+            rulesReplace: opts.network.rulesReplace,
+            rulesAdd: opts.network.rulesAdd,
+            rulesPrepend: opts.network.rulesPrepend,
+            rulesRemove: opts.network.rulesRemove,
+            defaultEgress: opts.network.defaultEgress,
+            defaultIngress: opts.network.defaultIngress,
+          },
     cpus: opts.cpus,
     maxCpus: opts.maxCpus,
     memoryMib: opts.memory,

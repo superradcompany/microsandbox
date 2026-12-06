@@ -158,7 +158,9 @@ pub fn matches_cidr(network: &IpNetwork, addr: IpAddr, shared: &SharedState) -> 
 /// remains the transport destination.
 fn nat64_ipv4_projection(addr: IpAddr, shared: &SharedState) -> Option<IpAddr> {
     match addr {
-        IpAddr::V6(v6) => nat64_embedded_ipv4_addr(v6, shared.nat64_prefixes()).map(IpAddr::V4),
+        IpAddr::V6(v6) => {
+            nat64_embedded_ipv4_addr(v6, &shared.active_nat64_prefixes()).map(IpAddr::V4)
+        }
         IpAddr::V4(_) => None,
     }
 }

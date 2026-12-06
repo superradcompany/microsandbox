@@ -54,7 +54,7 @@ func TestTrackedModifyPreservesOptionsAndMissingTracking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := trackedModifyRequest(opts)
+	raw, err := trackedModifyRequest(opts, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,7 +28,7 @@ use microsandbox_types::TlsConfig;
 /// and configuration. Shared across all TLS proxy tasks via `Arc`.
 pub struct TlsState {
     /// Interception CA for signing per-domain certs presented to the guest.
-    pub intercept_ca: CertAuthority,
+    pub intercept_ca: Arc<CertAuthority>,
     /// LRU cache of generated domain certificates.
     cert_cache: Mutex<LruCache<String, Arc<DomainCert>>>,
     /// Default TLS connector for upstream (real server) connections.
@@ -140,8 +140,20 @@ impl TlsState {
     /// 2. Microsandbox home TLS path (`$MSB_HOME/tls` or `~/.microsandbox/tls`)
     /// 3. Auto-generate and persist to the microsandbox home TLS path
     pub fn new(config: TlsConfig, secrets: SecretsHandle) -> Result<Self, TlsStateError> {
-        let ca = load_or_generate_ca(&config)?;
+        let ca = Arc::new(load_or_generate_ca(&config)?);
+        Self::with_ca(config, secrets, ca)
+    }
 
+    /// Rebuild connection settings using the CA that the guest already trusts.
+    pub(crate) fn reconfigured(&self, config: TlsConfig) -> Result<Self, TlsStateError> {
+        Self::with_ca(config, self.secrets.clone(), self.intercept_ca.clone())
+    }
+
+    fn with_ca(
+        config: TlsConfig,
+        secrets: SecretsHandle,
+        ca: Arc<CertAuthority>,
+    ) -> Result<Self, TlsStateError> {
         let capacity =
             NonZeroUsize::new(config.cache.capacity).unwrap_or(NonZeroUsize::new(1000).unwrap());
         let cert_cache = Mutex::new(LruCache::new(capacity));

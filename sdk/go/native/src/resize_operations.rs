@@ -2,15 +2,14 @@
 
 use std::ffi::{c_char, c_uchar};
 
-use microsandbox::Sandbox;
 use microsandbox::sandbox::{
     ResizeOperation, SandboxModificationBuilder, SandboxModificationResult,
 };
 use serde::Deserialize;
 
 use super::{
-    FfiError, Handle, SandboxModifyOpts, configure_modify, cstr, get, identified_sandbox_handle,
-    parse_modify_policy, resize, run_c,
+    FfiError, Handle, SandboxModifyOpts, cstr, get, identified_sandbox_handle, resize, run_c,
+    sandbox_record,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -60,13 +59,17 @@ pub unsafe extern "C" fn msb_sandbox_resize_operations(
         Ok(Box::pin(async move {
             match request {
                 Request::Modify { options } => {
-                    let policy = parse_modify_policy(options.policy.as_deref())?;
+                    let policy = options.policy()?;
+                    let dry_run = options.dry_run;
                     let builder = match sandbox {
                         Some(sb) => sb.modify(),
-                        None => Sandbox::get(&name).await.map_err(FfiError::from)?.modify(),
+                        None => sandbox_record(&name)
+                            .await
+                            .map_err(FfiError::from)?
+                            .modify(),
                     };
-                    let builder = configure_modify(builder, options.patch, policy);
-                    tracked_modify(builder, options.dry_run).await
+                    let builder = options.configure(builder, policy);
+                    tracked_modify(builder, dry_run).await
                 }
                 Request::Read => {
                     let operations = match sandbox {
@@ -107,8 +110,11 @@ pub unsafe extern "C" fn msb_sandbox_resize_operations(
 }
 
 fn parse_request(raw: &str) -> Result<Request, FfiError> {
-    let request: Request = serde_json::from_str(raw)
+    let mut request: Request = serde_json::from_str(raw)
         .map_err(|_| FfiError::invalid_argument("invalid resize operation request"))?;
+    if let Request::Modify { options } = &mut request {
+        options.normalize()?;
+    }
     if let Request::Wait { operations, .. } = &request
         && (operations.is_empty() || operations.len() > 2)
     {
