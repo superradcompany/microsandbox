@@ -520,9 +520,17 @@ func TestRestoreProxyKeepsDestinationCredentialReference(t *testing.T) {
 	var config RestoreConfig
 	WithRestoreProxy(SOCKS5Proxy("127.0.0.1:1080").Credentials("destination", SecretSourceEnv("DEST_PROXY_PASSWORD")))(&config)
 	proxy := buildFFIRestoreOptions("saved", config).Proxy
-	if proxy == nil || proxy.Protocol != "socks5" || proxy.Username == nil || *proxy.Username != "destination" || proxy.PasswordSource == nil || proxy.PasswordSource.Var != "DEST_PROXY_PASSWORD" {
+	if proxy == nil || proxy.Protocol != "socks5" || proxy.Username == nil || *proxy.Username != "destination" || proxy.PasswordSource == nil || proxy.PasswordSource.Kind != "env" || proxy.PasswordSource.Var != "DEST_PROXY_PASSWORD" {
 		t.Fatal("destination proxy or unresolved credential source was lost")
 	}
+
+	var storeConfig RestoreConfig
+	WithRestoreProxy(HTTPConnectProxy("127.0.0.1:8080").Credentials("destination", SecretSourceStore("proxy/restore")))(&storeConfig)
+	storeProxy := buildFFIRestoreOptions("saved", storeConfig).Proxy
+	if storeProxy == nil || storeProxy.Protocol != "http_connect" || storeProxy.Username == nil || *storeProxy.Username != "destination" || storeProxy.PasswordSource == nil || storeProxy.PasswordSource.Kind != "store" || storeProxy.PasswordSource.Reference != "proxy/restore" {
+		t.Fatal("destination HTTP CONNECT store credential reference was lost")
+	}
+
 	if buildFFIRestoreOptions("saved", RestoreConfig{}).Proxy != nil {
 		t.Fatal("omitted destination proxy must remain absent")
 	}

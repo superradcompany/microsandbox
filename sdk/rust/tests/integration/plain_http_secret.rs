@@ -121,6 +121,126 @@ async fn teardown(sb: Sandbox, name: &str) {
 
 // Tests
 
+#[cfg(feature = "keyring")]
+#[msb_test]
+async fn stored_secret_survives_live_rotation_and_restart_as_a_reference() {
+    check_stored_secret_lifecycle(true).await;
+}
+
+// Run against an actual older MSB_PATH to verify host resolution needs no new
+// runtime wire format. Older runtimes may require restart for all rotations.
+#[cfg(feature = "keyring")]
+#[msb_test]
+async fn stored_secret_survives_rotation_with_restart_only() {
+    check_stored_secret_lifecycle(false).await;
+}
+
+#[cfg(feature = "keyring")]
+async fn check_stored_secret_lifecycle(live_rotation: bool) {
+    use futures::FutureExt;
+    use microsandbox::{HostSecretStore, SecretSource};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let unique = tempfile::tempdir().unwrap();
+    let reference = format!(
+        "test/runtime/{}",
+        unique.path().file_name().unwrap().to_string_lossy()
+    );
+    let _cleanup = scopeguard::guard((), |_| {
+        let _ = HostSecretStore::remove(&reference);
+    });
+    let values = [
+        "keyring-launch-secret",
+        "keyring-live-secret",
+        "keyring-restart-secret",
+    ];
+    HostSecretStore::set(&reference, values[0]).unwrap();
+
+    let name = "keyring-secret-lifecycle";
+    let mut sb = Sandbox::builder(name)
+        .image(ALPINE_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .secret(|s| {
+            s.env("API_KEY")
+                .source(SecretSource::store(&reference))
+                .allow_any_host_dangerous(true)
+                .require_tls_identity(false)
+        })
+        .network(|n| {
+            n.policy(NetworkPolicy::allow_all())
+                .http(|http| http.deny_response(false))
+        })
+        .create()
+        .await
+        .expect("create sandbox with a stored secret");
+
+    let result = std::panic::AssertUnwindSafe(async {
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 {
+                HostSecretStore::set(&reference, value).unwrap();
+                if index == 1 && live_rotation {
+                    sb.modify()
+                        .secret(|s| s.env("API_KEY").source(SecretSource::store(&reference)))
+                        .apply()
+                        .await
+                        .expect("rotate the running sandbox's secret");
+                } else {
+                    sb = sb.restart().await.expect("restart with the updated store value");
+                }
+            }
+
+            let mut server = HostHttp::start().await.expect("http fixture");
+            sb.shell(format!(
+                r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{}/ 2>/dev/null"#,
+                server.port()
+            ))
+            .await
+            .expect("request with a substituted secret");
+            let auth = server
+                .try_received_auth(std::time::Duration::from_secs(5))
+                .await
+                .expect("proxy forwarded the request");
+            assert_eq!(auth, format!("Bearer {value}"));
+
+            let inspected = Sandbox::get(name).await.unwrap().config().await.unwrap();
+            let inspected_json = serde_json::to_string(&inspected).unwrap();
+            let ctx = microsandbox::context::default_local_context();
+            let pools = ctx.as_local().unwrap().db().await.unwrap();
+            let row = microsandbox_db::entity::sandbox::Entity::find()
+                .filter(microsandbox_db::entity::sandbox::Column::Name.eq(name))
+                .one(pools.read())
+                .await
+                .unwrap()
+                .expect("sandbox row exists");
+            for json in [
+                Some(inspected_json.as_str()),
+                Some(row.config.as_str()),
+                row.active_config.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(json.contains(&reference));
+                for secret in values {
+                    assert!(
+                        !json.contains(secret),
+                        "stored config leaked secret material"
+                    );
+                }
+            }
+        }
+    })
+    .catch_unwind()
+    .await;
+
+    teardown(sb, name).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 #[msb_test]
 async fn plain_http_substitutes_secret_in_authorization_header() {
     let mut server = HostHttp::start().await.expect("http fixture");

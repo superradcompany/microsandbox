@@ -2319,8 +2319,9 @@ type OutboundProxyOptions struct {
 
 // SecretSourceOptions is the JSON representation of a host-side secret source.
 type SecretSourceOptions struct {
-	Kind string `json:"kind"`
-	Var  string `json:"var,omitempty"`
+	Kind      string `json:"kind"`
+	Var       string `json:"var,omitempty"`
+	Reference string `json:"reference,omitempty"`
 }
 
 // PortBindingOptions publishes a host port on a specific host bind address.

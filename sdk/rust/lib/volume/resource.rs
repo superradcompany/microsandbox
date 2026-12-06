@@ -85,13 +85,13 @@ impl Volume {
     /// Locally fails with [`MicrosandboxError::VolumeAlreadyExists`] if a
     /// volume with the same name already exists.
     pub async fn create(config: VolumeConfig) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.volume_ops().create(backend.clone(), config).await
     }
 
     /// Look up a unified volume on the configured backend.
     pub async fn get(name: &str) -> MicrosandboxResult<Volume> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.volume_ops().get(backend.clone(), name).await
     }
 
@@ -100,19 +100,19 @@ impl Volume {
     /// The local backend deliberately returns [`MicrosandboxError::Unsupported`]
     /// so a missing cloud credential can never turn this into host filesystem access.
     pub async fn get_default() -> MicrosandboxResult<Volume> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.volume_ops().get_default(backend.clone()).await
     }
 
     /// List unified volumes on the configured backend.
     pub async fn list() -> MicrosandboxResult<Vec<Volume>> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.volume_ops().list(backend.clone()).await
     }
 
     /// Remove the name-selected volume on the configured backend.
     pub async fn remove(name: &str) -> MicrosandboxResult<()> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.volume_ops().remove(backend.clone(), name).await
     }
 }

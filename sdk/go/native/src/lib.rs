@@ -963,6 +963,8 @@ struct SecretSourceOpts {
     kind: String,
     #[serde(default)]
     var: Option<String>,
+    #[serde(default)]
+    reference: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1376,22 +1378,35 @@ fn proxy_credentials(
             "proxy username and password source must be provided together",
         ));
     };
-    if source.kind != "env" {
-        return Err(FfiError::invalid_argument(format!(
-            "unsupported proxy password source {:?}; only env is supported",
-            source.kind
-        )));
-    }
-    let Some(var) = source.var.as_deref().filter(|var| !var.is_empty()) else {
-        return Err(FfiError::invalid_argument(
-            "proxy password source requires a non-empty host environment variable name",
-        ));
+    let password = match source.kind.as_str() {
+        "env" => {
+            let Some(var) = source.var.as_deref().filter(|var| !var.is_empty()) else {
+                return Err(FfiError::invalid_argument(
+                    "proxy password source requires a non-empty host environment variable name",
+                ));
+            };
+            microsandbox::sandbox::SecretSource::env(var)
+        }
+        "store" => {
+            let Some(reference) = source
+                .reference
+                .as_deref()
+                .filter(|reference| !reference.is_empty())
+            else {
+                return Err(FfiError::invalid_argument(
+                    "proxy password source requires a non-empty host secret store reference",
+                ));
+            };
+            microsandbox::sandbox::SecretSource::store(reference)
+        }
+        kind => {
+            return Err(FfiError::invalid_argument(format!(
+                "unsupported proxy password source {kind:?}; expected env or store"
+            )));
+        }
     };
 
-    Ok(Some((
-        username.clone(),
-        microsandbox::sandbox::SecretSource::env(var),
-    )))
+    Ok(Some((username.clone(), password)))
 }
 
 /// Apply the single outbound proxy carried by the create payload.
