@@ -99,6 +99,8 @@ const dangling = await Image.prune({ danglingOnly: true });
 
 Remove cached image data that is not used by any sandbox or indexed snapshot. With `danglingOnly`, only manifests with no image reference and no sandbox or snapshot pin are removed, together with their exclusive fsmeta, VMDK, and layer artifacts. Every referenced image is kept and no image reference is removed.
 
+`danglingOnly` requires a native package that supports it. Older native packages throw `UnsupportedOperationError` instead of running a full prune.
+
 ---
 
 #### <span className="msb-recv">Image.</span><span className="msb-hn">load()</span>

@@ -226,6 +226,12 @@ pub async fn image_remove(reference: String, force: Option<bool>) -> Result<()> 
     }
 }
 
+/// Whether this native library supports dangling-only image prune.
+#[napi(js_name = "supportsDanglingOnlyImagePrune")]
+pub fn supports_dangling_only_image_prune() -> bool {
+    true
+}
+
 /// Remove cached image data that is not used by any sandbox or indexed snapshot.
 /// `danglingOnly` removes only manifests with no image reference or pin, and
 /// never removes an image reference.
