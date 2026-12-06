@@ -796,6 +796,16 @@ char *msb_image_remove(uint64_t cancel_id,
 char *msb_image_prune(uint64_t cancel_id, unsigned char *buf, uintptr_t buf_len);
 
 /**
+ * Prune cached image data with explicit options. `options_json` selects the
+ * prune mode; `{"dangling_only":true}` removes only unpinned, unreferenced
+ * manifests and never removes an image reference.
+ */
+char *msb_image_prune_with_options(uint64_t cancel_id,
+                                   const char *options_json,
+                                   unsigned char *buf,
+                                   uintptr_t buf_len);
+
+/**
  * Load images from a local archive (`docker save` tarball or OCI Image
  * Layout) into the cache. `tags_json` is a JSON array of extra references
  * applied to the first image in the archive. Returns a JSON array of image
