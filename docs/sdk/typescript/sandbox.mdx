@@ -445,7 +445,7 @@ const recent = await handle.logs({
 
 </Accordion>
 
-Read captured output from the sandbox's `exec.log`. Backed by an on-disk JSON Lines file the runtime writes via the relay tap. Works on running and stopped sandboxes alike - there is no protocol traffic. Reading logs does not start the sandbox.
+Read captured sandbox logs. For local sandboxes, this works while running or stopped without starting the sandbox or contacting the guest agent. See [Logs](/sandboxes/logs) for sources and files.
 
 The default sources are `"stdout"`, `"stderr"`, and `"output"` (PTY-merged). Pass `"system"` to also include synthetic lifecycle markers and runtime/kernel diagnostic lines, or `"all"` for every source.
 
@@ -486,7 +486,7 @@ for await (const e of stream) {
 
 </Accordion>
 
-Stream captured output as it appears, with optional follow. Backed by the same on-disk `exec.log` as [`logs()`](#sandbox-logs), but yields entries lazily. Pass `{ follow: true }` to keep the stream open past current EOF and pick up new entries as they are written; otherwise the stream drains the current contents and ends. Each yielded [`LogEntry`](#logentry) carries an opaque `cursor` that can be passed back via [`LogStreamOptions.fromCursor`](#logstreamoptions) to resume.
+Stream captured entries from the same [log sources](/sandboxes/logs#sources) as [`logs()`](#sandbox-logs). Pass `{ follow: true }` to keep the stream open past current EOF and pick up new entries as they are written; otherwise the stream drains the current contents and ends. Each yielded [`LogEntry`](#logentry) carries an opaque `cursor` that can be passed back via [`LogStreamOptions.fromCursor`](#logstreamoptions) to resume.
 
 <p className="msb-label">Parameters</p>
 

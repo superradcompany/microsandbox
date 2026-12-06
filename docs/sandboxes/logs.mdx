@@ -98,6 +98,8 @@ recent = sb.logs(tail: 50, sources: [:stdout, :stderr])
 ```
 </CodeGroup>
 
+Older SDKs reject resume cursors saved from rotated runtime logs.
+
 ## Sources
 
 | Source | Meaning |
@@ -140,13 +142,10 @@ Sandbox logs live under `<sandbox-dir>/logs/`:
 
 | File | Contents |
 |------|----------|
-| `exec.log` | User-program output as JSON Lines |
-| `runtime.log` | Sandbox runtime diagnostics |
-| `runtime.log.1` through `runtime.log.4` | Older runtime diagnostics on Linux and macOS |
+| `exec.log`, `exec.log.[1-4]` | User-program output as JSON Lines |
+| `runtime.log`, `runtime.log.[1-4]` (rotated copies on Linux and macOS) | Sandbox runtime diagnostics |
 | `kernel.log` | Guest kernel and agent console output |
 | `boot-error.json` | Structured startup failure details, when boot fails early |
-
-A saved cursor that points into a rotated runtime log requires an SDK that supports runtime log rotation.
 
 ## Reference
 
