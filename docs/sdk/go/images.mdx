@@ -251,7 +251,7 @@ fmt.Println(report.ManifestsRemoved, "manifests removed")
 
 </Accordion>
 
-Remove cached image data according to `options`. With `DanglingOnly`, only manifests with no image reference and no sandbox or snapshot pin are removed, together with their exclusive fsmeta, VMDK, and layer artifacts. Every referenced image is kept and no image reference is removed.
+Remove cached image data according to `options`. With `DanglingOnly`, only manifests with no image reference and no sandbox or snapshot pin are removed, together with their exclusive fsmeta, VMDK, and layer artifacts. Every referenced image is kept and no image reference is removed. Dangling-only requires a native SDK library that provides `msb_image_prune_with_options`; older libraries return `ErrUnsupportedOperation` with an upgrade instruction.
 
 #### <span className="msb-recv">Image.</span><span className="msb-hn">PruneDangling()</span>
 
@@ -271,7 +271,7 @@ fmt.Println(report.ManifestsRemoved, "manifests removed")
 
 </Accordion>
 
-Convenience for [`Image.PruneWithOptions`](#image-prunewithoptions) with `DanglingOnly: true`.
+Convenience for [`Image.PruneWithOptions`](#image-prunewithoptions) with `DanglingOnly: true`. Older native SDK libraries that lack `msb_image_prune_with_options` return `ErrUnsupportedOperation` with an upgrade instruction.
 
 ---
 
@@ -683,15 +683,20 @@ type ImagePruneOptions struct {
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| DanglingOnly | `bool` | Remove only manifests with no image reference and no sandbox or snapshot pin |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DanglingOnly</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Remove only manifests with no image reference and no sandbox or snapshot pin.</div>
+  </div>
+</div>
 
 ### ImagePruneReport
 
 <p className="msb-backref">Returned by <a href="#image-prune">Image.Prune()</a> · <a href="#image-prunewithoptions">Image.PruneWithOptions()</a> · <a href="#image-prunedangling">Image.PruneDangling()</a></p>
 
-Summarizes the artifacts removed by [`Image.Prune`](#image-prune).
+Summarizes the artifacts removed by [`Image.Prune`](#image-prune), [`Image.PruneWithOptions`](#image-prunewithoptions), and [`Image.PruneDangling`](#image-prunedangling).
 
 | Field | Type | Description |
 |-------|------|-------------|

@@ -389,10 +389,18 @@ Metadata for one image layer.
 
 Options for removing cached image data.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `dangling_only` | `bool` | Remove only manifests with no image reference and no sandbox or snapshot pin |
-| `keep_references` | `Vec<String>` | OCI references to preserve from reference removal; must be empty with `dangling_only` |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>dangling_only</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Remove only manifests with no image reference and no sandbox or snapshot pin.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>keep_references</code><span className="msb-type">Vec&lt;String&gt;</span></div>
+    <div className="msb-param-desc">OCI references to preserve from reference removal; must be empty with <code>dangling_only</code>.</div>
+  </div>
+</div>
 
 ### ImagePruneReport
 
