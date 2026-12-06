@@ -94,10 +94,28 @@ Remove a cached image.
 #### <span className="msb-recv">Microsandbox::Image.</span><span className="msb-hn">prune()</span>
 
 ```ruby
-Microsandbox::Image.prune # => Hash
+Microsandbox::Image.prune(dangling_only: false) # => Hash
 ```
 
-Prune unused cached images.
+<Accordion title="Example">
+
+```ruby
+report = Microsandbox::Image.prune(dangling_only: true)
+puts report.fetch("manifests_removed")
+```
+
+</Accordion>
+
+Prune cached image data that is not used by sandboxes or indexed snapshots. With `dangling_only: true`, remove only manifests with no image reference and no sandbox or snapshot pin, together with their exclusive artifacts. Every referenced image is kept and no image reference is removed.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>dangling_only</code><span className="msb-type">Boolean</span></div>
+    <div className="msb-param-desc">Remove only manifests with no image reference and no sandbox or snapshot pin. Optional keyword, defaults to false.</div>
+  </div>
+</div>
 
 <p className="msb-label">Returns</p>
 
