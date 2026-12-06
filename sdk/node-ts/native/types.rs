@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use napi_derive::napi;
 
-use crate::mount_builder::JsBuiltVolumeMount;
+pub(crate) use crate::modify::SandboxModifyOptions;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -33,36 +33,6 @@ pub struct SandboxTouchResult {
     pub activity_seq: f64,
 }
 
-/// Options accepted by `Sandbox.modify()`.
-///
-/// `memoryMib` / `maxMemoryMib` / `rootDiskSizeMib` are in MiB. `policy` is `"no_restart"`
-/// (default), `"next_start"`, or `"restart"`. With `dryRun: true` the plan
-/// is computed without applying anything.
-#[napi(object)]
-#[derive(Default)]
-pub struct SandboxModifyOptions {
-    pub cpus: Option<u32>,
-    pub max_cpus: Option<u32>,
-    pub memory_mib: Option<u32>,
-    pub max_memory_mib: Option<u32>,
-    pub root_disk_size_mib: Option<u32>,
-    pub env: Option<HashMap<String, String>>,
-    pub env_remove: Option<Vec<String>>,
-    pub labels: Option<HashMap<String, String>>,
-    pub labels_remove: Option<Vec<String>>,
-    pub workdir: Option<String>,
-    pub secrets: Option<HashMap<String, SecretModifySpec>>,
-    pub secrets_remove: Option<Vec<String>>,
-    /// Mounts to add; each replaces any mount already at its guest path.
-    pub mounts: Option<Vec<JsBuiltVolumeMount>>,
-    /// Guest paths of the mounts to remove.
-    pub mounts_remove: Option<Vec<String>>,
-    pub ports: Option<Vec<ModifyPort>>,
-    pub ports_remove: Option<Vec<ModifyPortEndpoint>>,
-    pub policy: Option<String>,
-    pub dry_run: Option<bool>,
-}
-
 /// Published port to add or update. Defaults to loopback TCP.
 #[napi(object)]
 #[derive(Clone)]
@@ -80,38 +50,6 @@ pub struct ModifyPortEndpoint {
     pub host_port: f64,
     pub host_bind: Option<String>,
     pub protocol: Option<String>,
-}
-
-/// Desired state for one secret in `SandboxModifyOptions.secrets`, keyed by
-/// secret name. `env` / `value` / `store` are mutually exclusive ways to
-/// provide the secret material; setting more than one is rejected at the
-/// boundary. Only `value` may carry raw secret material.
-///
-/// Omitted policy fields keep the stored setting; a supplied `substitution`
-/// replaces the whole rule.
-#[napi(object)]
-#[derive(Default, Clone)]
-pub struct SecretModifySpec {
-    pub env: Option<String>,
-    pub value: Option<String>,
-    pub store: Option<String>,
-    pub placeholder: Option<String>,
-    pub allowed_hosts: Option<Vec<String>>,
-    pub substitution: Option<SecretModifySubstitution>,
-    pub violation_action: Option<String>,
-    pub require_tls_identity: Option<bool>,
-    pub allow_placeholder_for: Option<Vec<String>>,
-}
-
-/// Substitution locations in `SecretModifySpec.substitution`. Omitted fields
-/// take the create defaults.
-#[napi(object)]
-#[derive(Default, Clone)]
-pub struct SecretModifySubstitution {
-    pub headers: Option<bool>,
-    pub header_fields: Option<Vec<String>>,
-    pub query: Option<bool>,
-    pub body: Option<bool>,
 }
 
 /// Exit status for an executed command.

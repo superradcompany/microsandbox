@@ -2,6 +2,7 @@
 
 use microsandbox_protocol::{
     control::*,
+    exec_control::ExecControlResponse,
     wire::{Envelope, WireError},
 };
 
@@ -19,6 +20,15 @@ pub struct ControlContext {
 pub(crate) trait Handler: Send + Sync + 'static {
     fn handle(&self, request: ControlOperation, generation: u8) -> Response;
 
+    fn handle_with_reply_limit(
+        &self,
+        request: ControlOperation,
+        generation: u8,
+        _reply_limit: u32,
+    ) -> Response {
+        self.handle(request, generation)
+    }
+
     fn handle_labels(
         &self,
         _request: microsandbox_protocol::labels::LabelsRequest,
@@ -32,8 +42,8 @@ pub(crate) trait Handler: Send + Sync + 'static {
     fn handle_exec_signal(
         &self,
         _request: microsandbox_protocol::exec_control::ExecControlRequest,
-    ) -> microsandbox_protocol::exec_control::ExecControlResponse {
-        microsandbox_protocol::exec_control::ExecControlResponse::error(
+    ) -> ExecControlResponse {
+        ExecControlResponse::error(
             "unsupported_feature",
             "independent exec control is unavailable",
         )
@@ -100,6 +110,7 @@ pub(crate) enum Reply {
     Resize(microsandbox_protocol::resize::ResizeResponse),
     Capabilities(Capabilities),
     RuntimeCapabilities(RuntimeCapabilities),
+    NetworkModify(NetworkModifyResult),
     Memory(MemoryState),
     Cpu(CpuState),
     Secrets(SecretsResult),
@@ -156,6 +167,9 @@ impl Reply {
             Self::RuntimeCapabilities(value) => {
                 Envelope::new(generation, "control.capabilities.result", value)
             }
+            Self::NetworkModify(value) => {
+                Envelope::new(generation, "control.network.modify.result", value)
+            }
             Self::Memory(value) => Envelope::new(generation, "control.memory.state", value),
             Self::Cpu(value) => Envelope::new(generation, "control.cpu.state", value),
             Self::Secrets(value) => Envelope::new(generation, "control.secrets.result", value),
@@ -198,7 +212,7 @@ impl Handler for ControlContext {
     fn handle_exec_signal(
         &self,
         request: microsandbox_protocol::exec_control::ExecControlRequest,
-    ) -> microsandbox_protocol::exec_control::ExecControlResponse {
+    ) -> ExecControlResponse {
         self.executor.exec_signal(request)
     }
     fn handle_job(
@@ -221,6 +235,37 @@ impl Handler for ControlContext {
     }
 
     fn handle(&self, request: ControlOperation, generation: u8) -> Response {
+        self.handle_with_reply_limit(
+            request,
+            generation,
+            microsandbox_protocol::control::NETWORK_MODIFY_REPLY_BYTES,
+        )
+    }
+
+    fn handle_with_reply_limit(
+        &self,
+        request: ControlOperation,
+        generation: u8,
+        reply_limit: u32,
+    ) -> Response {
+        let request = match request {
+            ControlOperation::NetworkModify(request) => {
+                return match self.executor.modify_network(*request, reply_limit) {
+                    Ok(result) => Response {
+                        json: JsonControlResponse {
+                            ok: true,
+                            ..Default::default()
+                        },
+                        framed: Reply::NetworkModify(result),
+                    },
+                    Err(error) => {
+                        let message = error.message.clone();
+                        Response::error(error, message)
+                    }
+                };
+            }
+            request => request,
+        };
         // Both transports enter the release's executor. Framed traffic cannot
         // bypass a checkpoint, resident pause, or revision ownership fence.
         let mutation = !matches!(
@@ -293,6 +338,8 @@ impl Handler for ControlContext {
                 secrets_update: caps.secrets_update,
                 checkpoint_create: caps.checkpoint_create,
                 disk_checkpoint_create: caps.disk_checkpoint_create,
+                network_modify: self.executor.network_modify_supported(),
+                network_guest_trust: self.executor.network_guest_trust_supported(),
             };
             if generation >= 2 {
                 Reply::RuntimeCapabilities(capabilities)
@@ -365,6 +412,12 @@ fn operation_to_legacy(
     };
 
     Ok(match operation {
+        ControlOperation::NetworkModify(_) => {
+            return Err(ControlError::rejected(
+                "unsupported_feature",
+                "network modification requires framed control generation three",
+            ));
+        }
         ControlOperation::GenerationOne(request) => match request {
             ControlRequest::Capabilities => Legacy::Capabilities,
             ControlRequest::MemoryTarget { total_mib } => Legacy::MemoryTarget { total_mib },

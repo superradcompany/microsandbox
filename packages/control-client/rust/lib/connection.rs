@@ -142,6 +142,7 @@ impl ControlConnection {
                     Selected::Framed(ControlClient::from_established(established).await?)
                 }
             };
+
             Ok(Self {
                 inner: Arc::new(Inner {
                     selected,
@@ -173,7 +174,7 @@ impl ControlConnection {
         &self.inner.capabilities
     }
 
-    /// Complete capability snapshot discovered through the compatibility endpoint.
+    /// Runtime capabilities reported by discovery.
     pub fn runtime_capabilities(&self) -> &crate::RuntimeCapabilities {
         &self.inner.runtime_capabilities
     }

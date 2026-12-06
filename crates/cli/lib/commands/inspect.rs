@@ -1,11 +1,15 @@
 //! `msb inspect` command — show detailed sandbox information.
 
+use std::collections::BTreeSet;
+
 use clap::Args;
 use console::style;
 use microsandbox::sandbox::{
     DeploymentProfile, HostPermissions, MountOptions, SandboxConfig, SandboxStatus,
     SecurityProfile, StatVirtualization, VolumeMount,
 };
+#[cfg(feature = "net")]
+use microsandbox_network::policy::NetworkPolicy;
 use serde::Serialize;
 
 use crate::ui::{self, OutputFormat};
@@ -75,7 +79,7 @@ pub struct InspectArgs {
 
 #[derive(Debug, Serialize)]
 struct PendingConfigChange {
-    field: &'static str,
+    field: String,
     /// The environment variable an `env` change is about.
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<String>,
@@ -435,7 +439,7 @@ fn pending_config_changes(
     let mut changes = Vec::new();
     if desired.spec.resources.cpus != active.spec.resources.cpus {
         changes.push(PendingConfigChange {
-            field: "cpus",
+            field: "cpus".into(),
             key: None,
             active: active.spec.resources.cpus.to_string(),
             desired: desired.spec.resources.cpus.to_string(),
@@ -444,7 +448,7 @@ fn pending_config_changes(
     }
     if desired.spec.resources.max_cpus != active.spec.resources.max_cpus {
         changes.push(PendingConfigChange {
-            field: "max_cpus",
+            field: "max_cpus".into(),
             key: None,
             active: active.spec.resources.max_cpus.to_string(),
             desired: desired.spec.resources.max_cpus.to_string(),
@@ -453,7 +457,7 @@ fn pending_config_changes(
     }
     if desired.spec.resources.memory_mib != active.spec.resources.memory_mib {
         changes.push(PendingConfigChange {
-            field: "memory",
+            field: "memory".into(),
             key: None,
             active: format_mib(active.spec.resources.memory_mib),
             desired: format_mib(desired.spec.resources.memory_mib),
@@ -462,7 +466,7 @@ fn pending_config_changes(
     }
     if desired.spec.resources.max_memory_mib != active.spec.resources.max_memory_mib {
         changes.push(PendingConfigChange {
-            field: "max_memory",
+            field: "max_memory".into(),
             key: None,
             active: format_mib(active.spec.resources.max_memory_mib),
             desired: format_mib(desired.spec.resources.max_memory_mib),
@@ -471,7 +475,7 @@ fn pending_config_changes(
     }
     if desired.spec.runtime.workdir != active.spec.runtime.workdir {
         changes.push(PendingConfigChange {
-            field: "workdir",
+            field: "workdir".into(),
             key: None,
             active: workdir_value(active),
             desired: workdir_value(desired),
@@ -489,7 +493,7 @@ fn pending_config_changes(
         let desired_value = env_value(desired, key);
         if active_value != desired_value {
             changes.push(PendingConfigChange {
-                field: "env",
+                field: "env".into(),
                 key: Some(key.to_string()),
                 active: active_value,
                 desired: desired_value,
@@ -498,6 +502,87 @@ fn pending_config_changes(
         }
     }
 
+    let active_network = active.spec.network.settings_view().unwrap_or_default();
+    let desired_network = desired.spec.network.settings_view().unwrap_or_default();
+    changes.extend(pending_settings_changes(
+        "network",
+        &active_network,
+        &desired_network,
+    ));
+
+    let active_policy = network_policy_value(active);
+    let desired_policy = network_policy_value(desired);
+    if desired_policy != active_policy {
+        changes.push(PendingConfigChange {
+            field: "network.policy".into(),
+            key: None,
+            active: active_policy.to_string(),
+            desired: desired_policy.to_string(),
+            effect: "applies on next start or full live policy replacement",
+        });
+    }
+
+    changes
+}
+
+/// Compare effective policies while preserving invalid stored values for inspection.
+fn network_policy_value(config: &SandboxConfig) -> serde_json::Value {
+    let value = serde_json::to_value(&config.spec.network.policy).unwrap_or_default();
+    #[cfg(feature = "net")]
+    {
+        let policy = if value.is_null() {
+            Ok(NetworkPolicy::default())
+        } else {
+            serde_json::from_value::<NetworkPolicy>(value.clone())
+        };
+        if let Ok(policy) = policy {
+            return serde_json::to_value(policy).unwrap_or(value);
+        }
+    }
+    value
+}
+
+/// Compare all redacted settings, including keys present on only one side.
+fn pending_settings_changes(
+    prefix: &str,
+    active: &serde_json::Value,
+    desired: &serde_json::Value,
+) -> Vec<PendingConfigChange> {
+    let keys: BTreeSet<_> = [active, desired]
+        .into_iter()
+        .filter_map(serde_json::Value::as_object)
+        .flat_map(|fields| fields.keys())
+        .collect();
+
+    let mut changes = Vec::new();
+    for key in keys {
+        let before = active.get(key).unwrap_or(&serde_json::Value::Null);
+        let after = desired.get(key).unwrap_or(&serde_json::Value::Null);
+        if before == after {
+            continue;
+        }
+
+        let field = format!("{prefix}.{key}");
+        // Keep secret-handling settings individually named. settings_view() has
+        // already removed secret entries; other nested settings remain grouped.
+        if key == "secrets" {
+            changes.extend(pending_settings_changes(&field, before, after));
+            continue;
+        }
+        let effect = if field == "network.ports" {
+            "next start or live port replacement when supported"
+        } else {
+            "requires restart"
+        };
+
+        changes.push(PendingConfigChange {
+            field,
+            key: None,
+            active: before.to_string(),
+            desired: after.to_string(),
+            effect,
+        });
+    }
     changes
 }
 
@@ -591,7 +676,7 @@ mod tests {
     #[test]
     fn resource_value_inlines_pending_divergence() {
         let change = PendingConfigChange {
-            field: "memory",
+            field: "memory".into(),
             key: None,
             active: "1 GiB".to_string(),
             desired: "4 GiB".to_string(),
@@ -629,7 +714,7 @@ mod tests {
             .iter()
             .map(|change| {
                 (
-                    change.field,
+                    change.field.as_str(),
                     change.key.as_deref(),
                     change.active.as_str(),
                     change.desired.as_str(),
@@ -644,6 +729,77 @@ mod tests {
                 ("env", Some("NEW"), "NEW (unset)", "NEW=1"),
                 ("env", Some("GONE"), "GONE=x", "GONE (unset)"),
             ]
+        );
+    }
+
+    #[test]
+    fn pending_network_changes_ignore_explicit_defaults() {
+        let active = config(2, 1024);
+        let mut desired = active.clone();
+        desired.spec.network.dns = Some(Default::default());
+        desired.spec.network.tls = Some(Default::default());
+        desired.spec.network.interface = Some(Default::default());
+        desired.spec.network.rate_limiter = Some(Default::default());
+        desired.spec.network.secrets = Some(Default::default());
+        assert!(
+            pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active))
+                .is_empty()
+        );
+        desired.spec.network.dns.as_mut().unwrap().query_timeout_ms = 7000;
+        let changes = pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field, "network.dns");
+    }
+
+    #[test]
+    fn pending_network_changes_use_public_tcp_limit_name() {
+        let active = config(2, 1024);
+        let mut desired = active.clone();
+        desired.spec.network.max_tcp_connections = Some(100);
+        let changes = pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field, "network.max_tcp_connections");
+        assert_eq!(changes[0].desired, "100");
+        // The display name must not change the persisted compatibility key.
+        let saved = serde_json::to_value(&desired.spec.network).unwrap();
+        assert_eq!(saved["max_connections"], 100);
+    }
+
+    #[test]
+    fn pending_settings_include_new_and_removed_fields() {
+        let active = serde_json::json!({"removed_setting": 10, "unchanged": true});
+        let desired = serde_json::json!({"new_setting": {"limit": 20}, "unchanged": true});
+        let changes = pending_settings_changes("network", &active, &desired);
+
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].field, "network.new_setting");
+        assert_eq!(changes[0].active, "null");
+        assert_eq!(changes[0].desired, r#"{"limit":20}"#);
+        assert_eq!(changes[1].field, "network.removed_setting");
+        assert_eq!(changes[1].active, "10");
+        assert_eq!(changes[1].desired, "null");
+    }
+
+    #[test]
+    fn pending_network_changes_exclude_secret_entries() {
+        let active = config(2, 1024);
+        let mut desired = active.clone();
+        desired.spec.network.secrets = Some(
+            serde_json::from_value(serde_json::json!({
+                "violation_action": "block",
+                "secrets": [{"env_var": "API_KEY", "value": "private-value", "placeholder": "placeholder-value", "allowed_hosts": []}]
+            }))
+            .unwrap(),
+        );
+        let changes = pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active));
+
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field, "network.secrets.violation_action");
+        assert_eq!(changes[0].desired, r#""block""#);
+        assert!(
+            !serde_json::to_string(&changes)
+                .unwrap()
+                .contains("private-value")
         );
     }
 

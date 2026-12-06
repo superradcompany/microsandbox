@@ -8,8 +8,8 @@ use microsandbox_types::{EnvVar, SecretSubstitution, SecretViolationAction, Volu
 #[cfg(feature = "local")]
 use super::local;
 use super::{
-    ModificationPolicy, PublishedPortKey, SandboxModificationPatch, SandboxModificationPlan,
-    SecretModificationPatch, SecretSource,
+    ModificationPolicy, NetworkModificationBuilder, PublishedPortKey, SandboxModificationPatch,
+    SandboxModificationPlan, SecretModificationPatch, SecretSource,
 };
 use crate::MicrosandboxResult;
 use crate::context::{Context, SandboxIdentity};
@@ -47,6 +47,10 @@ pub struct SandboxModificationBuilder {
     /// a successful local apply updates so subsequent execs see live changes.
     #[cfg(feature = "local")]
     pub(super) refresh: Option<ConfigRefresh>,
+    /// Local sandbox row id this builder was taken from, preventing a stale
+    /// handle from mutating a replacement that reused the same name.
+    #[cfg(feature = "local")]
+    pub(super) expected_local_id: Option<i32>,
     /// The Cloud sandbox this builder was taken from; requests address it by id.
     #[cfg(feature = "cloud")]
     cloud_id: Option<String>,
@@ -87,6 +91,8 @@ impl SandboxModificationBuilder {
             policy: ModificationPolicy::NoRestart,
             #[cfg(feature = "local")]
             refresh: None,
+            #[cfg(feature = "local")]
+            expected_local_id: None,
             #[cfg(feature = "cloud")]
             cloud_id: None,
         }
@@ -103,19 +109,68 @@ impl SandboxModificationBuilder {
         self
     }
 
-    /// Bind the builder to the sandbox it was taken from, so a Cloud request
-    /// addresses that sandbox by id and never a replacement that reused its name.
-    pub(crate) fn bound_to(self, identity: SandboxIdentity) -> Self {
-        #[cfg(feature = "cloud")]
-        if let SandboxIdentity::Cloud(id) = identity {
-            return Self {
-                cloud_id: Some(id),
-                ..self
-            };
+    /// Bind the builder to the sandbox it was taken from, so requests address
+    /// that sandbox by identity and never a replacement that reused its name.
+    pub(crate) fn bound_to(mut self, identity: SandboxIdentity) -> Self {
+        match identity {
+            SandboxIdentity::Local(id) => {
+                #[cfg(feature = "local")]
+                {
+                    self.expected_local_id = Some(id);
+                }
+                #[cfg(not(feature = "local"))]
+                let _ = id;
+            }
+            SandboxIdentity::Cloud(id) => {
+                #[cfg(feature = "cloud")]
+                {
+                    self.cloud_id = Some(id);
+                }
+                #[cfg(not(feature = "cloud"))]
+                let _ = id;
+            }
         }
-        #[cfg(not(feature = "cloud"))]
-        let _ = identity;
         self
+    }
+
+    /// Edit network policy and settings. Repeated calls accumulate edits.
+    /// Existing TCP connections close if the new policy denies them.
+    pub fn network(
+        mut self,
+        f: impl FnOnce(NetworkModificationBuilder) -> NetworkModificationBuilder,
+    ) -> Self {
+        let builder = NetworkModificationBuilder {
+            patch: self.patch.network.take().unwrap_or_default(),
+        };
+        self.patch.network = Some(f(builder).patch);
+        self
+    }
+
+    /// Pin newly supplied local host inputs before the first await; saved legacy
+    /// paths and remote-backend paths retain their existing interpretation.
+    #[cfg(feature = "local")]
+    pub(super) fn resolve_network_paths(&mut self) -> MicrosandboxResult<()> {
+        if self.backend.as_local().is_none() {
+            return Ok(());
+        }
+
+        let Some(tls) = self
+            .patch
+            .network
+            .as_mut()
+            .and_then(|network| network.tls.as_mut())
+        else {
+            return Ok(());
+        };
+
+        tls.try_map_host_paths(|path| {
+            if path.is_absolute() {
+                return Ok(path.to_path_buf());
+            }
+            std::path::absolute(path)
+        })?;
+
+        Ok(())
     }
 
     /// Set the desired effective vCPU count.
@@ -381,7 +436,7 @@ impl SandboxModificationBuilder {
                 .await;
         }
         #[cfg(feature = "local")]
-        return Ok(local::apply(self, false).await?.plan);
+        return Ok(Box::pin(local::apply(self, false)).await?.plan);
         #[cfg(not(feature = "local"))]
         Err(local_engine_missing())
     }
@@ -393,7 +448,7 @@ impl SandboxModificationBuilder {
         // an untracked cloud modification in place of the requested operation.
         #[cfg(feature = "local")]
         if self.backend.as_local().is_some() {
-            return local::apply(self, true).await;
+            return Box::pin(local::apply(self, true)).await;
         }
         Err(crate::MicrosandboxError::local_only(
             crate::error::Operation::SandboxModify,

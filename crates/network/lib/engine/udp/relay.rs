@@ -95,6 +95,8 @@ pub struct UdpRelay {
     shared: Arc<SharedState>,
     sessions: HashMap<(SocketAddr, SocketAddr), UdpSession>,
     max_sessions: Option<NonZeroUsize>,
+    /// Rate-limits expiry scans on rejected admissions while draining above a lowered cap.
+    last_cap_cleanup: Option<Instant>,
     gateway_mac: EthernetAddress,
     guest_mac: EthernetAddress,
     mtu: usize,
@@ -111,6 +113,9 @@ enum UdpUpstream {
 
 /// A single UDP relay session.
 struct UdpSession {
+    names: Arc<[String]>,
+    /// Cancel the host socket promptly when its flow is revoked.
+    task: tokio::task::AbortHandle,
     /// Channel to send outbound datagrams to the relay task.
     outbound_tx: mpsc::Sender<OutboundDatagram>,
     /// Approximate bytes currently queued on `outbound_tx`.
@@ -162,6 +167,7 @@ impl UdpRelay {
             shared,
             sessions: HashMap::new(),
             max_sessions: None,
+            last_cap_cleanup: None,
             gateway_mac: EthernetAddress(gateway_mac),
             guest_mac: EthernetAddress(guest_mac),
             mtu,
@@ -171,14 +177,18 @@ impl UdpRelay {
         }
     }
 
-    /// Configure the session cap. `None` selects unlimited.
+    /// Route new UDP sessions through the selected upstream.
+    pub(crate) fn set_proxy(&mut self, proxy: Option<Arc<ResolvedOutboundProxy>>) {
+        self.outbound_proxy = proxy;
+    }
+
+    /// Configure the session cap for new admissions. `None` selects unlimited.
+    ///
+    /// Existing sessions drain naturally via idle expiry rather than being evicted
+    /// synchronously when the cap is reduced.
     pub fn set_max_sessions(&mut self, limit: Option<NonZeroUsize>) {
         self.max_sessions = limit;
-        if let Some(limit) = limit {
-            while self.sessions.len() > limit.get() {
-                self.evict_oldest();
-            }
-        }
+        self.last_cap_cleanup = None;
     }
 
     /// Attaches the policy-aware resolver used for domain-form SOCKS5 relay addresses.
@@ -204,8 +214,20 @@ impl UdpRelay {
         guest_dst: SocketAddr,
         host_dst: SocketAddr,
     ) {
+        self.relay_allowed(frame, src, guest_dst, host_dst, |_| true);
+    }
+
+    /// Reauthorize each new session, including a retry after its host socket closes.
+    pub(crate) fn relay_allowed(
+        &mut self,
+        frame: &[u8],
+        src: SocketAddr,
+        guest_dst: SocketAddr,
+        host_dst: SocketAddr,
+        allowed: impl Fn(Option<&[String]>) -> bool,
+    ) {
         let key = (src, guest_dst);
-        if !self.ensure_session(key, src, guest_dst, host_dst) {
+        if !self.ensure_session(key, src, guest_dst, host_dst, &allowed) {
             return;
         }
 
@@ -249,7 +271,8 @@ impl UdpRelay {
                     session.release(queued_len);
                     self.sessions.remove(&key);
                     datagram = returned;
-                    if attempt == 0 && self.ensure_session(key, src, guest_dst, host_dst) {
+                    if attempt == 0 && self.ensure_session(key, src, guest_dst, host_dst, &allowed)
+                    {
                         continue;
                     }
                     tracing::debug!(
@@ -261,6 +284,17 @@ impl UdpRelay {
                 }
             }
         }
+    }
+
+    /// Close host sockets for destinations denied by a newly installed policy.
+    pub(crate) fn revoke_denied(&mut self, mut denies: impl FnMut(SocketAddr, &[String]) -> bool) {
+        self.sessions.retain(|(_, destination), session| {
+            if !denies(*destination, &session.names) {
+                return true;
+            }
+            session.task.abort();
+            false
+        });
     }
 
     /// Remove expired sessions.
@@ -278,21 +312,35 @@ impl UdpRelay {
         guest_src: SocketAddr,
         guest_dst: SocketAddr,
         host_dst: SocketAddr,
+        allowed: impl Fn(Option<&[String]>) -> bool,
     ) -> bool {
-        if self
-            .sessions
-            .get(&key)
-            .is_some_and(|s| s.last_active.elapsed() <= SESSION_TIMEOUT)
+        if let Some(session) = self.sessions.get(&key)
+            && session.last_active.elapsed() <= SESSION_TIMEOUT
+            && !session.outbound_tx.is_closed()
         {
-            return true;
+            return allowed(Some(&session.names));
+        }
+        if !allowed(None) {
+            return false;
         }
 
         self.sessions.remove(&key);
-        if self
-            .max_sessions
-            .is_some_and(|limit| self.sessions.len() >= limit.get())
-        {
-            self.evict_oldest();
+        if let Some(limit) = self.max_sessions {
+            if self.sessions.len() > limit.get()
+                && self
+                    .last_cap_cleanup
+                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+            {
+                self.cleanup_expired();
+                self.last_cap_cleanup = Some(Instant::now());
+            }
+            if self.sessions.len() > limit.get() {
+                // Existing sessions are still draining after a live cap reduction.
+                return false;
+            }
+            if self.sessions.len() >= limit.get() {
+                self.evict_oldest();
+            }
         }
 
         let Some(session) = self.create_session(guest_src, guest_dst, host_dst) else {
@@ -334,7 +382,7 @@ impl UdpRelay {
         let mtu = self.mtu;
         let dns_forwarder = self.dns_forwarder.clone();
         let task_queued_bytes = queued_bytes.clone();
-        self.tokio_handle.spawn(async move {
+        let task = self.tokio_handle.spawn(async move {
             let result = match upstream {
                 UdpUpstream::Socks5(outbound_proxy) => {
                     Self::relay_socks5_session(
@@ -378,6 +426,8 @@ impl UdpRelay {
         });
 
         Some(UdpSession {
+            names: self.shared.flow_hostnames(guest_dst.ip()),
+            task: task.abort_handle(),
             outbound_tx,
             queued_bytes,
             last_active: Instant::now(),
@@ -1570,7 +1620,7 @@ mod tests {
             .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
             .collect();
         for src in &sources[..2] {
-            assert!(relay.ensure_session((*src, dst), *src, dst, dst));
+            assert!(relay.ensure_session((*src, dst), *src, dst, dst, |_| true));
         }
         assert_eq!(relay.shared.outbound_udp_evicted(), 0);
         relay
@@ -1578,24 +1628,70 @@ mod tests {
             .get_mut(&(sources[0], dst))
             .unwrap()
             .last_active = Instant::now() - Duration::from_secs(1);
-        assert!(relay.ensure_session((sources[2], dst), sources[2], dst, dst));
+        assert!(relay.ensure_session((sources[2], dst), sources[2], dst, dst, |_| true));
         assert_eq!(relay.sessions.len(), 2);
         assert_eq!(relay.shared.outbound_udp_evicted(), 1);
         assert!(!relay.sessions.contains_key(&(sources[0], dst)));
         relay.set_max_sessions(None);
-        assert!(relay.ensure_session((sources[3], dst), sources[3], dst, dst));
+        assert!(relay.ensure_session((sources[3], dst), sources[3], dst, dst, |_| true));
         assert_eq!(relay.sessions.len(), 3);
         assert_eq!(relay.shared.outbound_udp_evicted(), 1);
+        // Lowering the cap changes admission while existing sessions drain naturally.
         relay.set_max_sessions(NonZeroUsize::new(1));
+        assert_eq!(relay.sessions.len(), 3);
+        assert_eq!(relay.shared.outbound_udp_evicted(), 1);
+        let extra_src = SocketAddr::from(([127, 0, 0, 1], 10004));
+        assert!(!relay.ensure_session((extra_src, dst), extra_src, dst, dst, |_| true));
+        assert_eq!(relay.sessions.len(), 3);
+
+        // Once surplus sessions expire and periodic cleanup runs, new admissions succeed under the lower cap.
+        for session in relay.sessions.values_mut() {
+            session.last_active = Instant::now() - SESSION_TIMEOUT - Duration::from_secs(1);
+        }
+        relay.cleanup_expired();
+        assert!(relay.ensure_session((extra_src, dst), extra_src, dst, dst, |_| true));
         assert_eq!(relay.sessions.len(), 1);
-        assert_eq!(relay.shared.outbound_udp_evicted(), 3);
+        assert_eq!(relay.shared.outbound_udp_evicted(), 1);
 
         // Expiration replaces the same session without a cap eviction.
         let key = *relay.sessions.keys().next().unwrap();
         relay.sessions.get_mut(&key).unwrap().last_active =
             Instant::now() - SESSION_TIMEOUT - Duration::from_secs(1);
-        assert!(relay.ensure_session(key, key.0, key.1, key.1));
-        assert_eq!(relay.shared.outbound_udp_evicted(), 3);
+        assert!(relay.ensure_session(key, key.0, key.1, key.1, |_| true));
+        assert_eq!(relay.shared.outbound_udp_evicted(), 1);
+    }
+
+    #[tokio::test]
+    async fn udp_admission_names_expire_with_the_session() {
+        use crate::netstack::shared::ResolvedHostnameFamily;
+        let shared = Arc::new(SharedState::new(16));
+        let mut relay = UdpRelay::new(
+            shared.clone(),
+            [2, 0, 0, 0, 0, 1],
+            [2, 0, 0, 0, 0, 2],
+            1500,
+            tokio::runtime::Handle::current(),
+            None,
+        );
+        let dst: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let src: SocketAddr = "127.0.0.1:10000".parse().unwrap();
+        let key = (src, dst);
+        shared.cache_resolved_hostname(
+            "peer.example",
+            ResolvedHostnameFamily::Ipv4,
+            [dst.ip()],
+            Duration::from_millis(40),
+        );
+        let allowed = |names: Option<&[String]>| {
+            names.is_some_and(|names| names.iter().any(|name| name == "peer.example"))
+                || shared.any_resolved_hostname(dst.ip(), |name| name == "peer.example")
+        };
+        assert!(relay.ensure_session(key, src, dst, dst, allowed));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!allowed(None));
+        assert!(relay.ensure_session(key, src, dst, dst, allowed));
+        relay.sessions.get_mut(&key).unwrap().last_active = Instant::now() - SESSION_TIMEOUT;
+        assert!(!relay.ensure_session(key, src, dst, dst, allowed));
     }
 
     #[test]

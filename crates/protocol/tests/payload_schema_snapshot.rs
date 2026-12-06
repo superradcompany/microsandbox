@@ -28,7 +28,7 @@ use microsandbox_protocol::{
     },
     bulk::{BulkOffer, DEFAULT_FILESYSTEM_BULK_WINDOW},
     control::{CONTROL_PROTOCOL, ControlHello, ControlWelcome},
-    core::{ClockSync, CoreError, CoreErrorKind, Ready},
+    core::{ClockSync, CoreError, CoreErrorKind, Ready, TlsTrustError, TlsTrustUpdate},
     exec::{
         ExecDefaultsUpdateRequest, ExecDefaultsUpdated, ExecExited, ExecFailed, ExecFailureKind,
         ExecLimits, ExecOutputAck, ExecRequest, ExecResize, ExecRlimit, ExecSignal, ExecStarted,
@@ -297,6 +297,20 @@ fn render_payload_shapes() -> String {
             "TcpData": entry(&TcpData { data: vec![1] }),
             "TcpFailed": entry(&TcpFailed {
                 error: "refused".into(),
+            }),
+            "TlsTrustError": entry(&TlsTrustError {
+                error: CoreError {
+                    kind: CoreErrorKind::InvalidPayload,
+                    message: "failed".into(),
+                    offending_type: Some("core.tls.trust_update".into()),
+                    init_failure: None,
+                    workload_failure: None,
+                },
+                rollback_failed: true,
+            }),
+            "TlsTrustUpdate": entry(&TlsTrustUpdate {
+                interception_ca: Some("-----BEGIN CERTIFICATE-----\n".into()),
+                host_cas: Some("-----BEGIN CERTIFICATE-----\n".into()),
             }),
         }
     });

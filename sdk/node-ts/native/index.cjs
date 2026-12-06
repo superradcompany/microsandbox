@@ -719,5 +719,6 @@ module.exports.storageUsage = nativeBinding.storageUsage
 module.exports.supportsCacheDirImagePrune = nativeBinding.supportsCacheDirImagePrune
 module.exports.supportsDanglingOnlyImagePrune = nativeBinding.supportsDanglingOnlyImagePrune
 module.exports.supportsModifyMounts = nativeBinding.supportsModifyMounts
+module.exports.supportsNetworkModification = nativeBinding.supportsNetworkModification
 module.exports.supportsPortModification = nativeBinding.supportsPortModification
 module.exports.supportsSecretPolicyModification = nativeBinding.supportsSecretPolicyModification

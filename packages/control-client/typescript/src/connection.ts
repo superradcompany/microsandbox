@@ -67,7 +67,7 @@ export class ControlConnection {
   get mode(): ControlMode { return this.session.framed ? "cbor" : "json"; }
   /** Validated discovery snapshot; GetCapabilities explicitly requests a fresh observation. */
   get capabilities(): Readonly<Capabilities> { return this.session.capabilities; }
-  /** Complete generation-two capability inventory obtained during discovery. */
+  /** Runtime capabilities reported by discovery. */
   get runtimeCapabilities(): Readonly<RuntimeCapabilities> { return this.session.runtimeCapabilities; }
   isClosed(): boolean { return this.session.json.isClosed() || (this.session.framed?.isClosed() ?? false); }
   framed(): ControlClient {
