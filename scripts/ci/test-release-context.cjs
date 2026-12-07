@@ -232,7 +232,7 @@ test('public npm checks, maintenance and Docker aliases are stable-only', () => 
   const publicNpm = jobs['published-npm'];
   assert.ok(publicNpm?.needs.includes('npm-publish'), 'public npm smoke test must follow npm publication');
   assert.equal(workflow('release-selection.yml').jobs['published-npm'], undefined);
-  for (const name of ['sync-mintlify', 'update-homebrew', 'update-winget', 'refresh-lockfile', 'published-npm']) {
+  for (const name of ['mcp-publish', 'sync-mintlify', 'update-homebrew', 'update-winget', 'refresh-lockfile', 'published-npm']) {
     assert.match(jobs[name].if, /needs\.release-context\.outputs\.channel == 'stable'/, name);
   }
   const metadata = jobs['docker-manifest'].steps.find(step => step.uses?.startsWith('docker/metadata-action@'));
