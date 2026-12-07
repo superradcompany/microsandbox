@@ -1965,6 +1965,10 @@ mod tests {
             (MessageType::WorkloadThaw, 8, false),
             (MessageType::WorkloadFreeze, 9, true),
             (MessageType::WorkloadThaw, 9, true),
+            (MessageType::FsReadFile, 11, false),
+            (MessageType::FsWriteFile, 11, false),
+            (MessageType::FsReadFile, 12, true),
+            (MessageType::FsWriteFile, 12, true),
         ];
         for (t, generation, allowed) in cases {
             assert_eq!(

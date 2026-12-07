@@ -30,6 +30,9 @@ impl Sandbox {
     #[doc(hidden)]
     pub async fn shutdown_owned(&self) -> MicrosandboxResult<()> {
         #[cfg(feature = "local")]
+        let _preparation = self.binding.preparation.lock().await;
+
+        #[cfg(feature = "local")]
         if self.owns_lifecycle()
             && let Some(local) = self.local_state()
             && let Some(run) = local.owned_run_id
@@ -72,6 +75,9 @@ impl Sandbox {
     /// available. An independent non-owner cannot disarm another object's owner.
     /// If disarming fails, the error is returned and cleanup remains armed.
     pub async fn detach(&self) -> MicrosandboxResult<()> {
+        #[cfg(feature = "local")]
+        let _preparation = self.binding.preparation.lock().await;
+
         #[cfg(feature = "local")]
         if let Some(local) = self.local_state()
             && let Some(cleanup) = &local.cleanup

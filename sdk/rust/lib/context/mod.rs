@@ -49,8 +49,9 @@ pub use microsandbox_types::{
 
 pub use profile::{
     Profile, ProfileKind, configured_context, configured_provider_kind, resolve_cli_context,
-    resolve_context, resolve_default_backend,
+    resolve_cli_context_async, resolve_context, resolve_default_backend,
 };
+pub(crate) use profile::{configured_context_async, resolve_default_backend_async};
 pub use sandbox::{
     SandboxIdentity, SandboxInner, SandboxOps, SandboxRecordCloudState, SandboxRecordInner,
     SandboxRemoteState,
