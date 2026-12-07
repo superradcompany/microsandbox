@@ -353,6 +353,20 @@ impl Default for FileTree {
     }
 }
 
+impl ResourceLimits {
+    /// Largest uncompressed tar stream a layer within these limits can need.
+    ///
+    /// Covers the file contents plus a header block and padding per entry and the
+    /// end-of-archive marker. Use this to bound raw layer streams, which carry tar
+    /// framing that does not count toward `max_total_size`.
+    pub fn max_tar_stream_size(&self) -> u64 {
+        const TAR_BLOCK: u64 = 512;
+        self.max_total_size
+            .saturating_add(self.max_entry_count.saturating_mul(2 * TAR_BLOCK))
+            .saturating_add(2 * TAR_BLOCK)
+    }
+}
+
 impl FileTree {
     pub fn new() -> Self {
         Self {

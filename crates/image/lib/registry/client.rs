@@ -1033,7 +1033,7 @@ impl Registry {
                             path,
                             layer.media_type.as_deref(),
                             diff_id,
-                            self.layer_limits.max_total_size,
+                            self.layer_limits.max_tar_stream_size(),
                         )
                         .await?;
                     }
@@ -1107,7 +1107,7 @@ impl Registry {
                                 path,
                                 media_type.as_deref(),
                                 &diff_id_digest,
-                                limits.max_total_size,
+                                limits.max_tar_stream_size(),
                             )
                             .await
                             .map_err(|error| LayerPipelineFailure { error })?;
@@ -1161,7 +1161,7 @@ impl Registry {
                                 path,
                                 media_type.as_deref(),
                                 &diff_id_digest,
-                                limits.max_total_size,
+                                limits.max_tar_stream_size(),
                             )
                             .await
                             .map_err(|error| LayerPipelineFailure { error })?;
@@ -1597,11 +1597,11 @@ async fn verify_staged_layer(
     path: &Path,
     media_type: Option<&str>,
     diff_id: &Digest,
-    max_total_size: u64,
+    max_stream_size: u64,
 ) -> ImageResult<()> {
     let file = tokio::fs::File::open(path).await?;
     let compression = Compression::from_media_type(media_type.unwrap_or_default());
-    let actual = tar::hash_compressed_tar(file, compression, max_total_size)
+    let actual = tar::hash_compressed_tar(file, compression, max_stream_size)
         .await
         .map_err(|error| ImageError::Materialize {
             digest: diff_id.to_string(),
@@ -3349,6 +3349,43 @@ mod tests {
         assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
         assert_eq!(server.manifest_requests(), 1);
         assert_eq!(server.layer_blob_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_staged_layer_verification_allows_tar_framing() {
+        use sha2::{Digest as Sha2Digest, Sha256};
+
+        // One file exactly at the extracted-size limit: extraction admits it, and
+        // verifying the staged tar must not count headers and padding against it.
+        let data = vec![7u8; 1024];
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "exact.bin", &data[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("layer.tar");
+        std::fs::write(&path, &tar_bytes).unwrap();
+        let diff_id = parse_digest(&format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(&tar_bytes))
+        ));
+        let limits = ResourceLimits {
+            max_total_size: data.len() as u64,
+            ..ResourceLimits::default()
+        };
+
+        assert!(tar_bytes.len() as u64 > limits.max_total_size);
+        super::verify_staged_layer(&path, None, &diff_id, limits.max_tar_stream_size())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
