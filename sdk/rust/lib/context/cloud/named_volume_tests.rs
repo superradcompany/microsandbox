@@ -220,3 +220,32 @@ async fn plain_named_mount_keeps_existing_only_behavior() {
         "/v1/sandboxes?start=true&wait_for=running&wait_timeout=90"
     );
 }
+
+#[tokio::test]
+async fn cloud_volume_remove_deletes_by_name_in_one_request() {
+    let server = FakeServer::scripted(vec![
+        reply(200, json!({"message": "volume deleted"})),
+        reply(
+            404,
+            json!({"error": {"code": "volume_not_found", "message": "volume not found"}}),
+        ),
+    ])
+    .await;
+    let volumes = crate::volume::Volume::ctx(server.backend().as_ref());
+
+    volumes.remove("cache").await.unwrap();
+    let missing = volumes.remove("missing").await;
+    assert!(matches!(missing, Err(MicrosandboxError::VolumeNotFound(_))));
+
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .map(|r| (r.method.as_str(), r.target.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("DELETE", "/v1/volumes/by-name/cache"),
+            ("DELETE", "/v1/volumes/by-name/missing"),
+        ],
+    );
+}
