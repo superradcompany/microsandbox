@@ -375,6 +375,7 @@ mod tests {
         PAGE_READWRITE,
     };
     use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -908,6 +909,10 @@ mod tests {
     /// The filtered token opens a mapping the elevated runtime created with default
     /// security for reading, writing and all access, with or without the opt-in, as it did
     /// on the metrics registry mapping of a real elevated runtime under UAC.
+    ///
+    /// That mapping's DACL comes from the inheritable ACEs of the session's object
+    /// directory, which an interactive session grants the logon SID. Session 0 (services,
+    /// an OpenSSH logon) may not, so a failure names the session.
     fn assert_default_mapping_opens(mapping: &[io::Result<()>; 3]) {
         for (access, result) in ["FILE_MAP_READ", "FILE_MAP_WRITE", "FILE_MAP_ALL_ACCESS"]
             .iter()
@@ -915,9 +920,19 @@ mod tests {
         {
             assert!(
                 result.is_ok(),
-                "open a default-security mapping for {access}: {result:?}"
+                "open a default-security mapping for {access} in session {}: {result:?}; \
+                 its access comes from the session's object directory, which session 0 \
+                 (services, OpenSSH) may not grant: run from an interactive session",
+                current_session_id()
             );
         }
+    }
+
+    /// This process's Terminal Services session ID, or `u32::MAX` if it cannot be read.
+    fn current_session_id() -> u32 {
+        let mut session = u32::MAX;
+        unsafe { ProcessIdToSessionId(std::process::id(), &mut session) };
+        session
     }
 
     /// With the opt-in, a non-elevated run of the same account (Administrators deny-only,
