@@ -18,6 +18,11 @@ pub struct ExternalMountAuthorization {
     pub token: String,
     /// Effective host-side mount specifications from the trusted source launcher.
     pub mounts: Vec<String>,
+    /// Whether `mounts` carry percent-encoded host paths. The same spec names a different
+    /// directory in each mode, so it is part of the identity. Records written before the
+    /// flag existed are raw.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mount_host_paths_encoded: bool,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -25,6 +30,11 @@ pub struct ExternalMountAuthorization {
 //--------------------------------------------------------------------------------------------------
 
 impl ExternalMountAuthorization {
+    /// Whether this record authorizes exactly these mounts, read in this encoding mode.
+    pub fn covers(&self, mounts: &[String], mount_host_paths_encoded: bool) -> bool {
+        self.mounts == mounts && self.mount_host_paths_encoded == mount_host_paths_encoded
+    }
+
     /// Read a bounded source-local authorization record. Never use an archive-provided path.
     pub fn read(runtime_dir: &Path) -> Result<Self, String> {
         let mut bytes = Vec::new();
@@ -63,11 +73,12 @@ pub(crate) fn bindings(
         .chain(vm.mounts.iter().cloned())
         .collect::<Vec<_>>();
     let authorization = match ExternalMountAuthorization::read(runtime_dir) {
-        Ok(record) if record.mounts == effective_mounts => record,
+        Ok(record) if record.covers(&effective_mounts, vm.mount_host_paths_encoded) => record,
         _ => {
             let record = ExternalMountAuthorization {
                 token: format!("external_{:032x}", rand::random::<u128>()),
                 mounts: effective_mounts.clone(),
+                mount_host_paths_encoded: vm.mount_host_paths_encoded,
             };
             let sandbox_dir = runtime_dir
                 .parent()
@@ -156,6 +167,7 @@ mod tests {
         let forged = ExternalMountAuthorization {
             token: "guest-forged".into(),
             mounts: vec!["tag:/guest-chosen".into()],
+            mount_host_paths_encoded: false,
         };
         std::fs::write(
             runtime.join("external-mounts.json"),
@@ -166,6 +178,7 @@ mod tests {
         let trusted = ExternalMountAuthorization {
             token: "host-record".into(),
             mounts: vec!["tag:/host-selected".into()],
+            mount_host_paths_encoded: false,
         };
         std::fs::write(
             sandbox.path().join("external-mounts.json"),
@@ -175,5 +188,27 @@ mod tests {
         let actual = ExternalMountAuthorization::read(&runtime).unwrap();
         assert_eq!(actual.token, trusted.token);
         assert_eq!(actual.mounts, trusted.mounts);
+    }
+
+    #[test]
+    fn authorization_identity_includes_the_mount_host_path_encoding() {
+        // `/data/a%2Cb` raw and `/data/a,b` encoded produce the same spec string.
+        let spec = vec!["tag:/data/a%2Cb".to_string()];
+        let raw: ExternalMountAuthorization =
+            serde_json::from_str(r#"{"token":"t","mounts":["tag:/data/a%2Cb"]}"#).unwrap();
+        assert!(!raw.mount_host_paths_encoded);
+        assert!(raw.covers(&spec, false));
+        assert!(!raw.covers(&spec, true));
+        assert!(!serde_json::to_string(&raw).unwrap().contains("encoded"));
+
+        let encoded = ExternalMountAuthorization {
+            mount_host_paths_encoded: true,
+            ..raw
+        };
+        assert!(encoded.covers(&spec, true));
+        assert!(!encoded.covers(&spec, false));
+        let round_trip: ExternalMountAuthorization =
+            serde_json::from_slice(&serde_json::to_vec(&encoded).unwrap()).unwrap();
+        assert!(round_trip.mount_host_paths_encoded);
     }
 }
