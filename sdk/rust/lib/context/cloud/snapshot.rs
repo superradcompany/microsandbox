@@ -191,10 +191,12 @@ impl SnapshotOps for RemoteContext {
         Box::pin(async move {
             let group = cloud_group_name(group)?;
             let members = self.list_all_group_checkpoints(group).await?;
-            members
+            let mut checkpoints = members
                 .into_iter()
                 .map(|snapshot| snapshot_from_cloud(backend.clone(), snapshot, None))
-                .collect()
+                .collect::<MicrosandboxResult<Vec<_>>>()?;
+            checkpoints.sort_by(|left, right| left.id().cmp(right.id()));
+            Ok(checkpoints)
         })
     }
 
@@ -1878,5 +1880,110 @@ mod tests {
         assert_eq!(source.recorded_name, "web-1");
         assert_eq!(source.current_name, None);
         assert_eq!(source.status, SnapshotSourceStatus::MissingSandbox);
+    }
+
+    #[tokio::test]
+    async fn group_members_returns_checkpoints_in_stable_id_order() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let wire_a = wire_manifest();
+        let mut wire_b = wire_manifest();
+        wire_b.created_at = "2026-05-02T12:00:00Z".into();
+        let digest_a = wire_a.digest().unwrap();
+        let digest_b = wire_b.digest().unwrap();
+        let id_a = microsandbox_types::snapshot::legacy::snapshot_id(&digest_a)
+            .unwrap()
+            .to_string();
+        let id_b = microsandbox_types::snapshot::legacy::snapshot_id(&digest_b)
+            .unwrap()
+            .to_string();
+        assert_ne!(id_a, id_b);
+
+        // Arrange so server returns the lexicographically larger ID first (e.g. newest-first).
+        let ((hi_id, hi_digest, hi_wire), (lo_id, lo_digest, lo_wire)) = if id_a > id_b {
+            ((id_a, digest_a, wire_a), (id_b, digest_b, wire_b))
+        } else {
+            ((id_b, digest_b, wire_b), (id_a, digest_a, wire_a))
+        };
+
+        let snap_hi = CloudSnapshot::Disk {
+            snapshot: CloudSnapshotDetails {
+                name: "newest".into(),
+                location: CloudSnapshotLocation::Managed {
+                    id: "00000000-0000-0000-0000-000000000202".into(),
+                },
+                sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
+                group: Some("app".into()),
+                parent_digest: Some(lo_digest.clone()),
+                digest: hi_digest,
+                size_bytes: 512,
+                manifest: hi_wire,
+                labels: BTreeMap::new(),
+                created_at: chrono::Utc::now(),
+            },
+        };
+        let snap_lo = CloudSnapshot::Disk {
+            snapshot: CloudSnapshotDetails {
+                name: "oldest".into(),
+                location: CloudSnapshotLocation::Managed {
+                    id: "00000000-0000-0000-0000-000000000201".into(),
+                },
+                sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
+                group: Some("app".into()),
+                parent_digest: None,
+                digest: lo_digest,
+                size_bytes: 512,
+                manifest: lo_wire,
+                labels: BTreeMap::new(),
+                created_at: chrono::Utc::now() - chrono::Duration::seconds(60),
+            },
+        };
+        let body = serde_json::to_string(&CloudPaginated {
+            data: vec![snap_hi, snap_lo],
+            next_cursor: None,
+        })
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let context: Arc<dyn Context> = Arc::new(
+            crate::test_support::cloud_backend(
+                format!("http://{}", listener.local_addr().unwrap()),
+                "test-key",
+            )
+            .unwrap(),
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut req_line = String::new();
+            stream.read_line(&mut req_line).await.unwrap();
+            assert_eq!(
+                req_line.trim_end(),
+                "GET /v1/snapshots?limit=100&group=app HTTP/1.1"
+            );
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let members = context
+            .snapshot_ops()
+            .group_members(context.clone(), &SnapshotReference::id("app"))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].id(), lo_id);
+        assert_eq!(members[1].id(), hi_id);
     }
 }
