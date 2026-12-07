@@ -4,7 +4,15 @@ description: Understand supervised lifecycle ownership, startup, routing, recove
 icon: "tower-control"
 ---
 
-Direct mode remains the default daemonless lifecycle owner for newly created local sandboxes. Opting into the local supervisor delegates durable lifecycle ownership to a home-scoped `msb supervisor` process that is built into the `msb` binary and starts on demand—you do not install or configure a separate service.
+Direct mode remains the default daemonless lifecycle owner for newly created local sandboxes. Opting into the local supervisor delegates durable lifecycle ownership to a home-scoped `msb supervisor` process that is built into the `msb` binary and starts on demand—you do not need to install or configure a separate daemon to get started.
+
+## At a glance: choosing a local mode
+
+| Mode | How to select it | What it gives you | Setup needed |
+| --- | --- | --- | --- |
+| **Direct** (default) | Omit mode flags (or pass `--direct`) | Simplest daemonless lifecycle; caller owns the VM process directly | None |
+| **Supervised** | `--supervised` | Durable lifecycle ownership, crash recovery, surviving VMs across CLI/SDK exits | None (autostarts on demand) |
+| **Supervised + Linux Jail** | `--supervised --isolation-profile linux-jail-v1` | Kernel-enforced host confinement (namespaces, seccomp, cgroup v2, `fs-verity`) around the VM process | One-time Linux setup ([setup guide](/operations/linux-jail)) |
 
 Existing catalog rows remain direct-owned, and a stopped sandbox changes owner only through an explicit legal mode transition (`msb start --supervised` or `msb start --direct`). Microsandbox never silently falls back from supervised to direct mode.
 
@@ -16,13 +24,32 @@ The default `Autostart` policy first connects to the home-derived `supervisor.so
 
 An autostarted supervisor exits after an idle grace period only when it has no active runtimes, non-terminal operations, transient-input leases, cleanup obligations, or unresolved effect authority. An explicitly started supervisor remains until an accepted `msb supervisor stop` or process termination.
 
+## Managing the supervisor
+
+You can inspect, start, or stop the home supervisor manually at any time:
+
+<CodeGroup>
+```bash Shell
+msb supervisor status          # Check whether it is running, active sandboxes, and isolation profiles
+msb supervisor start           # Start explicitly in the background (stays up until stopped)
+msb supervisor stop            # Stop cleanly once no sandboxes or pending operations remain
+```
+</CodeGroup>
+
+Supervisor logs are written to `<MSB_HOME>/run/supervisor.log`. For production Linux hosts — especially when enabling `linux-jail-v1` — run `msb supervisor serve --launch-profile service-managed` under `systemd --user` with `KillMode=process`.
+
 ## Request Linux host confinement
 
-Supervised ownership does not by itself jail the VM process. On create or restore, use `.mode(|m| m.supervised().linux_jail_v1())` in the Rust SDK or `--supervised --isolation-profile linux-jail-v1` in the CLI. Omitting the profile retains the current `none` behavior. A jail request is local-only and cannot be combined with direct mode or used to attach by name to an existing guest.
+Supervised ownership does not by itself jail the VM process. To isolate the host VMM process inside Linux namespaces, seccomp filters, cgroup v2 limits, and `fs-verity`, opt into `linux-jail-v1` on create or restore:
 
-The supervisor validates the requested profile before reserving a name or accepting work. An unsupported request returns `unsupported_isolation_profile`; the only durable result is the rejected request receipt. It does not retry with `none`. On Linux, readiness checks both namespace roles, delegated cgroup limits, and the immutable runtime and launcher bundle. A runtime with an unsupported ELF library search path is ineligible even if it runs in direct mode.
+- **CLI:** `--supervised --isolation-profile linux-jail-v1`
+- **Rust SDK:** `.mode(|m| m.supervised().linux_jail_v1())`
 
-For each admitted jailed boot, the supervisor starts the recovery broker and VM process behind separate gates. It records both process identities before releasing the broker. The VM gate opens only after the broker acknowledges that boot and its expected syscall policies over a private pipe. The VM receives a grant socket, not the recovery listener or authentication key. A failed or missing acknowledgment fails the launch.
+<Card title="Linux host jail setup guide" icon="shield-halved" href="/operations/linux-jail">
+  Follow the step-by-step Ubuntu 24.04 / systemd setup guide for `fs-verity`, AppArmor `userns`, `config.json`, `systemd --user`, and troubleshooting.
+</Card>
+
+The supervisor validates host prerequisites before reserving a name or accepting work. If a prerequisite is missing or misconfigured, the request fails closed with `unsupported_isolation_profile` and reports the underlying reason — it never silently retries with `none`. Run `msb doctor` and `msb supervisor status` to verify readiness.
 
 ## Ownership and socket routing
 
@@ -67,7 +94,7 @@ If the supervisor exits, running microVMs continue. The next supervisor instance
 
 The supervisor also monitors each active runtime's process-lifetime ownership lock. It acquires both the sandbox-name transition lock and lifecycle lock before projecting an unexpected exit, then rechecks the exact supervisor run, database run, sandbox row, lineage, ownership mode, and absence of an in-flight lifecycle operation in one transaction. A stale observation therefore cannot terminate a replacement boot. Unexpected exits mark the run terminal, clear active runtime fields and network allocation, publish a catalog event, and durably enqueue exact-lineage cleanup for ephemeral sandboxes.
 
-Registry credentials and other transient host authority never enter SQLite. A crash while an operation needs those inputs leaves the durable operation blocked. Resubmitting the same request reattaches the in-memory input lease to the existing operation.
+Registry credentials, caller-forwarded `--secret ENV@HOST` values (on create, restore, and modify), and other transient host authority never enter SQLite. A crash while an operation needs those inputs leaves the durable operation blocked. Resubmitting the same request reattaches the in-memory input lease to the existing operation. For a stopped supervised sandbox that uses `--secret ENV@HOST` under a persistent `systemd` supervisor, either supply persistent variables via the service's `EnvironmentFile=` or rotate them with `msb modify --secret ENV@HOST`.
 
 Terminal supervised ephemeral sandboxes are not self-deleted by their runtime. Runtime termination atomically creates a durable supervisor cleanup obligation. Cleanup is exact-lineage checked, retryable after process or filesystem failure, and releases the name only after the sandbox row is proven absent and a deletion tombstone is recorded.
 

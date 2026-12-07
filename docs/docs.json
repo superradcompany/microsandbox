@@ -76,6 +76,7 @@
             "pages": [
               "operations/configuration",
               "operations/supervisor",
+              "operations/linux-jail",
               "observability/msb-metrics",
               "sandboxes/optimization"
             ]
