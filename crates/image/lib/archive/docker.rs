@@ -18,6 +18,7 @@ use crate::{
     erofs::{ErofsEntryKind, ErofsReader},
     path_bytes::{os_str_bytes, os_string_from_vec, path_bytes},
     tar::Compression,
+    tree::ResourceLimits,
 };
 
 use super::tar_ext::TarBuilderExt;
@@ -51,6 +52,8 @@ pub struct ImageLoadOptions {
     pub tags: Vec<String>,
     /// Optional sink for materialization progress events. `None` stays silent.
     pub progress: Option<crate::progress::PullProgressSender>,
+    /// Bounds enforced while extracting each layer.
+    pub layer_limits: ResourceLimits,
 }
 
 /// Archive format to use when saving images.
@@ -448,7 +451,9 @@ where
                 .lease_paths_async(operation.metadata_paths(&image.metadata)?)
                 .await?;
         }
-        let registry = Registry::new(Platform::host_linux(), operation.clone())?;
+        let registry = Registry::builder(Platform::host_linux(), operation.clone())
+            .layer_limits(options.layer_limits)
+            .build()?;
         registry
             .materialize_cached_rootfs(
                 &reference,

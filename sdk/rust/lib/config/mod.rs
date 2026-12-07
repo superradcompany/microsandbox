@@ -223,6 +223,10 @@ pub struct GlobalConfig {
     #[config_patch(nested)]
     pub snapshots: SnapshotsConfig,
 
+    /// Limits applied while extracting OCI image layers.
+    #[config_patch(nested)]
+    pub images: ImagesConfig,
+
     /// Host-owned DNS settings.
     #[config_patch(nested)]
     pub dns: HostDnsConfig,
@@ -256,6 +260,31 @@ pub struct SnapshotsConfig {
     /// instead of hard links. Defaults to false. Copies may use reflinks or sparse extents,
     /// but never share inodes. Transient branch handoff files stay linked to their source.
     pub copy_files: bool,
+}
+
+/// Limits applied while extracting OCI image layers into the local cache.
+///
+/// These bound each layer tarball during `pull`, `load`, and sandbox creation so a
+/// malformed or hostile layer cannot exhaust host disk or memory. A value of `0` (the
+/// default) uses the built-in limit; see [`GlobalConfig::image_layer_limits`]. Raise a
+/// limit only for images you trust. Layers that were already extracted are reused
+/// without being checked again.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[derive(ConfigPatch)]
+#[config_patch(serde)]
+pub struct ImagesConfig {
+    /// Maximum total extracted size of one layer, in MiB. `0` uses the built-in
+    /// 10 GiB limit.
+    pub max_layer_size_mib: u64,
+
+    /// Maximum size of one file within a layer, in MiB. `0` uses the built-in
+    /// 5 GiB limit.
+    pub max_file_size_mib: u64,
+
+    /// Maximum number of entries in one layer. `0` uses the built-in limit of
+    /// 1,000,000 entries.
+    pub max_layer_entries: u64,
 }
 
 /// Live metrics registry configuration.
@@ -697,6 +726,28 @@ impl GlobalConfig {
         )
     }
 
+    /// Bounds enforced while extracting each image layer. Each `images` field
+    /// left at zero keeps the built-in default.
+    #[cfg(feature = "local")]
+    pub fn image_layer_limits(&self) -> microsandbox_image::tree::ResourceLimits {
+        const MIB: u64 = 1024 * 1024;
+        let defaults = microsandbox_image::tree::ResourceLimits::default();
+        let images = &self.images;
+        let or_default = |value: u64, default: u64| if value == 0 { default } else { value };
+        microsandbox_image::tree::ResourceLimits {
+            max_total_size: or_default(
+                images.max_layer_size_mib.saturating_mul(MIB),
+                defaults.max_total_size,
+            ),
+            max_file_size: or_default(
+                images.max_file_size_mib.saturating_mul(MIB),
+                defaults.max_file_size,
+            ),
+            max_entry_count: or_default(images.max_layer_entries, defaults.max_entry_count),
+            ..defaults
+        }
+    }
+
     /// Resolved capacity for the live metrics registry. Falls back to the
     /// built-in default when `metrics.capacity` is zero or unset.
     #[cfg(feature = "local")]
@@ -1016,6 +1067,11 @@ mod tests {
             "ssh": {"inactivity_timeout_secs": 45},
             "metrics": {"capacity": 128},
             "snapshots": {"max_filesystem_state_mib": 64, "copy_files": true},
+            "images": {
+                "max_layer_size_mib": 20480,
+                "max_file_size_mib": 8192,
+                "max_layer_entries": 2000000
+            },
             "dns": {"nameservers": ["9.9.9.9", "2620:fe::fe"]}
         });
         let mut previous = expected.clone();
@@ -1448,6 +1504,39 @@ mod tests {
         );
         let round: GlobalConfig = serde_json::from_str(&json).unwrap();
         assert!(round.sandbox_defaults.metrics_sample_interval_ms.is_none());
+    }
+
+    #[cfg(feature = "local")]
+    #[test]
+    fn test_image_layer_limits_default_to_image_crate_limits() {
+        let defaults = microsandbox_image::tree::ResourceLimits::default();
+        assert_eq!(GlobalConfig::default().image_layer_limits(), defaults);
+
+        let json = r#"{"images": {"max_layer_size_mib": 0, "max_file_size_mib": 0}}"#;
+        let cfg: GlobalConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.image_layer_limits(), defaults);
+    }
+
+    #[cfg(feature = "local")]
+    #[test]
+    fn test_image_layer_limits_explicit_values_override_defaults() {
+        let defaults = microsandbox_image::tree::ResourceLimits::default();
+        let json = r#"{"images": {"max_layer_size_mib": 20480, "max_layer_entries": 2000000}}"#;
+        let cfg: GlobalConfig = serde_json::from_str(json).unwrap();
+        let limits = cfg.image_layer_limits();
+        assert_eq!(limits.max_total_size, 20480 * 1024 * 1024);
+        assert_eq!(limits.max_file_size, defaults.max_file_size);
+        assert_eq!(limits.max_entry_count, 2_000_000);
+        assert_eq!(limits.max_path_length, defaults.max_path_length);
+
+        let cfg = GlobalConfig {
+            images: ImagesConfig {
+                max_file_size_mib: u64::MAX,
+                ..ImagesConfig::default()
+            },
+            ..GlobalConfig::default()
+        };
+        assert_eq!(cfg.image_layer_limits().max_file_size, u64::MAX);
     }
 
     #[cfg(feature = "local")]

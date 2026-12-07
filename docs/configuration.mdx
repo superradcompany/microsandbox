@@ -117,6 +117,9 @@ Use an absolute path to keep a location elsewhere. Programmatic SDK paths and en
   "snapshots": {
     "max_filesystem_state_mib": 4
   },
+  "images": {
+    "max_layer_size_mib": 20480
+  },
   "active_profile": "prod",
   "profiles": {
     "prod": {
@@ -161,6 +164,7 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `ssh` | [reference](#ssh) | Host-side SSH session defaults |
 | `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
 | `snapshots` | [reference](#snapshots) | Full snapshot capture and restore limits |
+| `images` | [reference](#images) | Limits applied while extracting image layers |
 | `active_profile` | `null` | Default [backend profile](#profiles) name |
 | `allowed_backends` | `null` | Permitted backends: `["local"]`, `["remote"]`, or both; `null` allows both and an empty list is invalid |
 | `profiles` | [reference](#profiles) | Named [backend profiles](/cloud/connect#profiles) |
@@ -494,6 +498,20 @@ After changing it, restart running sandboxes to update their capture limit. Host
 When reading snapshots, allow enough space for each device's saved state. The reader does not need to match the capture host's maximum. A smaller limit rejects oversized state before making changes.
 
 Before raising it, consider memory use, especially when restoring imported snapshots. Raise it only for snapshots you trust.
+
+## `images`
+
+<Tooltip tip="Applies to images pulled or loaded into the local cache."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+Bounds applied to each image layer as it is extracted during `msb pull`, `msb load`, and sandbox creation. They stop a malformed or hostile layer from exhausting host disk or memory.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `max_layer_size_mib` | `0` | Largest total extracted size of one layer, in MiB. `0` uses the built-in 10 GiB limit. |
+| `max_file_size_mib` | `0` | Largest single file within one layer, in MiB. `0` uses the built-in 5 GiB limit. |
+| `max_layer_entries` | `0` | Most entries (files, directories, links) in one layer. `0` uses the built-in limit of 1,000,000. |
+
+A layer that exceeds a limit fails with an error such as `total extracted size exceeded` or `file too large`. Raise a limit only for images you trust, for example large development base images with multi-gigabyte layers. Layers already in the cache are reused without being checked again, so lowering a limit does not affect them.
 
 ## `dns`
 

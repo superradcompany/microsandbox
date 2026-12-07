@@ -90,6 +90,8 @@ pub struct DataSpool {
     offset: u64,
 }
 
+/// Bounds enforced while ingesting one layer tarball.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceLimits {
     pub max_total_size: u64,
     pub max_file_size: u64,

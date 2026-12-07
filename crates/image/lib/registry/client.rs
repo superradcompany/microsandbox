@@ -71,6 +71,7 @@ pub struct Registry {
     pub(super) auth: oci_client::secrets::RegistryAuth,
     pub(super) platform: Platform,
     pub(super) cache: GlobalCache,
+    pub(super) layer_limits: ResourceLimits,
 }
 
 /// Resolved manifest layer descriptor used during download/materialization.
@@ -553,6 +554,7 @@ impl Registry {
         let platform = self.platform.clone();
 
         let cache = self.cache.clone();
+        let layer_limits = self.layer_limits;
 
         tokio::spawn(async move {
             let registry = Self {
@@ -560,6 +562,7 @@ impl Registry {
                 auth,
                 platform,
                 cache,
+                layer_limits,
             };
             let (result, _) = registry
                 .pull_inner(&reference, &options, Some(sender))
@@ -580,6 +583,7 @@ impl Registry {
             auth: self.auth.clone(),
             platform: self.platform.clone(),
             cache: self.cache.operation_or_new(),
+            layer_limits: self.layer_limits,
         };
         scoped.pull_scoped_inner(reference, options, progress).await
     }
@@ -1025,7 +1029,13 @@ impl Registry {
             if let Some(staged) = &staged_layers {
                 for (layer, diff_id) in layer_descriptors.iter().zip(&validated_diff_ids) {
                     if let Some(path) = staged.get(&layer.digest.to_string()) {
-                        verify_staged_layer(path, layer.media_type.as_deref(), diff_id).await?;
+                        verify_staged_layer(
+                            path,
+                            layer.media_type.as_deref(),
+                            diff_id,
+                            self.layer_limits.max_total_size,
+                        )
+                        .await?;
                     }
                 }
             }
@@ -1076,6 +1086,7 @@ impl Registry {
                 // Detached layer tasks retain their admitted files even if pull is cancelled.
                 let leases = _leases.clone();
                 let staging = staged_layers.clone();
+                let limits = self.layer_limits;
                 tokio::spawn(async move {
                     let _leases = leases;
                     let _staging = staging;
@@ -1092,9 +1103,14 @@ impl Registry {
 
                     if cache::is_valid_erofs_artifact_async(&erofs_path).await && !layer_force {
                         if !all_layers_valid && let Some(path) = &staged_tar_path {
-                            verify_staged_layer(path, media_type.as_deref(), &diff_id_digest)
-                                .await
-                                .map_err(|error| LayerPipelineFailure { error })?;
+                            verify_staged_layer(
+                                path,
+                                media_type.as_deref(),
+                                &diff_id_digest,
+                                limits.max_total_size,
+                            )
+                            .await
+                            .map_err(|error| LayerPipelineFailure { error })?;
                         }
                         if let Some(ref p) = progress {
                             p.send(PullProgress::LayerMaterializeComplete {
@@ -1141,9 +1157,14 @@ impl Registry {
                     // Re-check after lock — another process may have materialized it.
                     if cache::is_valid_erofs_artifact_async(&erofs_path).await && !layer_force {
                         if !all_layers_valid && let Some(path) = &staged_tar_path {
-                            verify_staged_layer(path, media_type.as_deref(), &diff_id_digest)
-                                .await
-                                .map_err(|error| LayerPipelineFailure { error })?;
+                            verify_staged_layer(
+                                path,
+                                media_type.as_deref(),
+                                &diff_id_digest,
+                                limits.max_total_size,
+                            )
+                            .await
+                            .map_err(|error| LayerPipelineFailure { error })?;
                         }
                         if let Some(ref p) = progress {
                             p.send(PullProgress::LayerMaterializeComplete {
@@ -1188,7 +1209,6 @@ impl Registry {
 
                     let compression =
                         Compression::from_media_type(media_type.as_deref().unwrap_or(""));
-                    let limits = ResourceLimits::default();
                     let spool_path = layer_work_path(&tmp_dir, &diff_id_digest, "spool");
                     let ingest_started_at = Instant::now();
                     let ingest_result = tar::ingest_compressed_tar(
@@ -1577,17 +1597,17 @@ async fn verify_staged_layer(
     path: &Path,
     media_type: Option<&str>,
     diff_id: &Digest,
+    max_total_size: u64,
 ) -> ImageResult<()> {
     let file = tokio::fs::File::open(path).await?;
     let compression = Compression::from_media_type(media_type.unwrap_or_default());
-    let actual =
-        tar::hash_compressed_tar(file, compression, ResourceLimits::default().max_total_size)
-            .await
-            .map_err(|error| ImageError::Materialize {
-                digest: diff_id.to_string(),
-                message: format!("archive layer verification failed: {error}"),
-                source: None,
-            })?;
+    let actual = tar::hash_compressed_tar(file, compression, max_total_size)
+        .await
+        .map_err(|error| ImageError::Materialize {
+            digest: diff_id.to_string(),
+            message: format!("archive layer verification failed: {error}"),
+            source: None,
+        })?;
     if actual != diff_id.hex() {
         return Err(ImageError::DigestMismatch {
             digest: diff_id.to_string(),
@@ -2064,7 +2084,8 @@ mod tests {
         ext4::EXT4_ROOTFS_MATERIALIZER_ABI,
         pull::{PullOptions, PullPolicy, RootfsMaterialization},
         tree::{
-            FileData, FileTree, InodeMetadata, RegularFileId, RegularFileNode, TreeNode, Xattr,
+            FileData, FileTree, InodeMetadata, RegularFileId, RegularFileNode, ResourceLimits,
+            TreeNode, Xattr,
         },
     };
 
@@ -3328,6 +3349,47 @@ mod tests {
         assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
         assert_eq!(server.manifest_requests(), 1);
         assert_eq!(server.layer_blob_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_pull_enforces_configured_layer_limits() {
+        let server = MockOciRegistry::start(None);
+        let reference = server.reference(&format!("library/public@{}", server.manifest_digest));
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+
+        // The mock layer holds one 25-byte file, so an 8-byte file limit rejects it.
+        let strict = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .layer_limits(ResourceLimits {
+                max_file_size: 8,
+                ..ResourceLimits::default()
+            })
+            .build()
+            .unwrap();
+        let error = strict
+            .pull(&reference, &PullOptions::default())
+            .await
+            .err()
+            .expect("a layer over the configured file limit must not materialize");
+        assert!(
+            error.to_string().contains("file too large"),
+            "unexpected error: {error}"
+        );
+
+        let raised = super::Registry::builder(Platform::host_linux(), cache)
+            .add_insecure_registries(vec![server.host()])
+            .layer_limits(ResourceLimits {
+                max_file_size: 1024,
+                ..ResourceLimits::default()
+            })
+            .build()
+            .unwrap();
+        let result = raised
+            .pull(&reference, &PullOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
     }
 
     #[tokio::test]
