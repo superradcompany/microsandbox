@@ -38,6 +38,7 @@ mod root_growth;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use microsandbox_db::DbWriteConnection;
 use microsandbox_db::pool::DbPools;
@@ -58,6 +59,7 @@ use crate::agent::AgentClient;
 use crate::config::RegistryOptions;
 use crate::context::Context;
 use crate::context::local::creation::{self, CreationStorage};
+use crate::context::local::host_paths;
 use crate::context::local::sandbox::create::restore::RestoreStaging;
 use crate::context::local::volume::EnsuredNamedVolumes;
 use crate::db::entity::{
@@ -67,6 +69,7 @@ use crate::db::entity::{
 use crate::runtime::handle::StartupProcess;
 use crate::runtime::launch_contract;
 use crate::runtime::protected_state::StoragePreparation;
+use crate::runtime::spawn::DiskReservations;
 use crate::runtime::{ProcessHandle, SpawnMode};
 use crate::sandbox::{
     PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxStatus,
@@ -644,24 +647,18 @@ impl LocalContext {
                 // pull, archive decode, child materialization, a `--replace` deletion) has already
                 // happened, as with the runtime's own boot-time failure. Older runtimes follow
                 // root symlinks, so only a runtime that refuses them is checked.
-                let runtime = match crate::setup::resolve_runtime(self.config()) {
-                    Ok(runtime) => Some(runtime),
-                    Err(MicrosandboxError::RuntimeNotInstalled(_)) => None,
-                    Err(error) => return Err(error),
-                };
-                let enforce = match &runtime {
-                    Some(runtime) => launch_contract::resolve(&runtime.msb_path)
-                        .await?
-                        .refuses_symlinked_bind_roots(),
-                    None => true,
-                };
-                if enforce {
-                    super::super::host_paths::check_bind_roots_do_not_follow_symlinks(&config)?;
+                if host_paths::runtime_refuses_symlinked_bind_roots(self.config()).await? {
+                    host_paths::check_bind_roots_do_not_follow_symlinks(&config)?;
                 }
 
                 // External-mount mappings can add a bind host path with `,`, `;` or `:`.
-                if let Some(runtime) = &runtime {
-                    launch_contract::validate_mount_host_paths(&runtime.msb_path, &config).await?;
+                match crate::setup::resolve_runtime(self.config()) {
+                    Ok(runtime) => {
+                        launch_contract::validate_mount_host_paths(&runtime.msb_path, &config)
+                            .await?
+                    }
+                    Err(MicrosandboxError::RuntimeNotInstalled(_)) => {}
+                    Err(error) => return Err(error),
                 }
 
                 if !installed_file_sources.is_empty() {
@@ -1193,9 +1190,14 @@ impl LocalContext {
         // Keep the large launch future out of this outer future's inline storage.
         // Nested group restores can otherwise exhaust a default-sized thread stack
         // in debug builds. Poll it here so ownership and cancellation stay unchanged.
-        let created =
-            Box::pin(self.create_sandbox_inner(config, sandbox_id, mode, Some(lifecycle_guard)))
-                .await;
+        let created = Box::pin(self.create_sandbox_inner(
+            config,
+            sandbox_id,
+            mode,
+            Some(lifecycle_guard),
+            DiskReservations::default(),
+        ))
+        .await;
         let (local_state, mut returned_config) = match created {
             Ok(pair) => pair,
             Err(e) => {
@@ -1468,11 +1470,18 @@ impl LocalContext {
         sandbox_id: i32,
         mode: SpawnMode,
         lifecycle_guard: Option<microsandbox_runtime::ipc::SandboxLifecycleGuard>,
+        disk_reservations: DiskReservations,
     ) -> MicrosandboxResult<(crate::context::SandboxLocalState, SandboxConfig)> {
         let (handle, agent_sock_path) = timing::measure(
             &config.spec.name,
             "process_launch",
-            self.launch_sandbox(&config, sandbox_id, mode, lifecycle_guard),
+            self.launch_sandbox(
+                &config,
+                sandbox_id,
+                mode,
+                lifecycle_guard,
+                disk_reservations,
+            ),
         )
         .await?;
         let mut startup_process = StartupProcess::new(handle);
@@ -2240,6 +2249,25 @@ impl LocalContext {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    /// Like [`Self::acquire_sandbox_transition_guard`], but `Some(timeout)` gives up with a
+    /// runtime error instead of waiting indefinitely behind another lifecycle operation.
+    pub(crate) async fn acquire_sandbox_transition_guard_with_timeout(
+        run_dir: &Path,
+        name: &str,
+        timeout: Option<Duration>,
+    ) -> MicrosandboxResult<SandboxTransitionGuard> {
+        let acquire = Self::acquire_sandbox_transition_guard(run_dir, name);
+        let Some(timeout) = timeout else {
+            return acquire.await;
+        };
+
+        tokio::time::timeout(timeout, acquire).await.map_err(|_| {
+            MicrosandboxError::Runtime(format!(
+                "sandbox {name:?}: timed out waiting for a concurrent lifecycle operation"
+            ))
+        })?
     }
 
     /// Stop the prior sandbox before recreating it.

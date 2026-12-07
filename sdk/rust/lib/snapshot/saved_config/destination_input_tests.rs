@@ -93,6 +93,33 @@ fn destination_inputs_compose_families_without_reapplying_the_raw_patch() {
     assert_eq!(serde_json::to_vec(&saved).unwrap(), before);
 }
 
+#[cfg(feature = "net")]
+#[test]
+fn restore_dns_override_preserves_saved_firewall_policy() {
+    let mut source = active();
+    let deny_all = json!({"default_egress":"deny","default_ingress":"deny","rules":[]});
+    source["network"]["policy"] = known(deny_all.clone());
+    let saved = document(source, json!({}));
+
+    let restore = crate::Sandbox::restore("saved")
+        .name("destination")
+        .network(|network| network.dns_rebind_protection(false));
+    let inputs = prepare(
+        &saved,
+        &restore.inner.config.spec,
+        SnapshotConfigMode::Saved,
+        disk(),
+        BTreeMap::new(),
+    )
+    .unwrap()
+    .into_destination_inputs()
+    .unwrap();
+
+    let network = &inputs.spec_inputs().network;
+    assert_eq!(serde_json::to_value(&network.policy).unwrap(), deny_all);
+    assert!(!network.dns.as_ref().unwrap().rebind_protection);
+}
+
 #[test]
 fn destination_inputs_keep_deferred_command_bindings_without_claiming_readiness() {
     let mut source = active();

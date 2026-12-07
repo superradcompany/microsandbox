@@ -1157,8 +1157,28 @@ fn strip_provenance_from_metadata_json(bytes: &[u8]) -> ImageResult<Vec<u8>> {
     serde_json::to_vec(&value).map_err(|error| ImageError::ConfigParse(error.to_string()))
 }
 
+fn normalize_metadata_value_for_equivalence(value: &mut serde_json::Value) {
+    strip_provenance_from_value(value);
+    if let Some(config) = value
+        .as_object_mut()
+        .and_then(|object| object.get_mut("config"))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for field in ["exposed_ports", "volumes"] {
+            if let Some(items) = config
+                .get_mut(field)
+                .and_then(serde_json::Value::as_array_mut)
+                && items.iter().all(serde_json::Value::is_string)
+            {
+                items.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+            }
+        }
+    }
+}
+
 /// Compare two cached image metadata JSON documents for immutable content equivalence,
-/// ignoring object key order and local auth-provenance markers.
+/// ignoring object key order, unordered OCI config set order (`exposed_ports`, `volumes`),
+/// and local auth-provenance markers.
 pub fn image_metadata_json_equivalent(left: &[u8], right: &[u8]) -> bool {
     if crate::snapshot::manifest::reject_duplicate_json_keys(left).is_err()
         || crate::snapshot::manifest::reject_duplicate_json_keys(right).is_err()
@@ -1170,8 +1190,8 @@ pub fn image_metadata_json_equivalent(left: &[u8], right: &[u8]) -> bool {
         serde_json::from_slice::<serde_json::Value>(right),
     ) {
         (Ok(mut left), Ok(mut right)) => {
-            strip_provenance_from_value(&mut left);
-            strip_provenance_from_value(&mut right);
+            normalize_metadata_value_for_equivalence(&mut left);
+            normalize_metadata_value_for_equivalence(&mut right);
             left == right
         }
         _ => false,
@@ -1613,5 +1633,75 @@ mod tests {
         let unknown_bytes = serde_json::to_vec(&auth_meta).unwrap();
         let auth_bytes = std::fs::read(cache.image_metadata_path(&reference)).unwrap();
         assert!(image_metadata_json_equivalent(&unknown_bytes, &auth_bytes));
+    }
+
+    #[tokio::test]
+    async fn metadata_equivalence_ignores_exposed_ports_and_volumes_order_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = GlobalCache::new(directory.path()).unwrap().operation();
+        let reference: Reference = "example.com/private@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .parse()
+            .unwrap();
+
+        let existing = CachedImageMetadata {
+            manifest_digest: digest('a').to_string(),
+            config_digest: digest('b').to_string(),
+            raw_manifest_json: "{}".into(),
+            raw_config_json: "{}".into(),
+            config: ImageConfig {
+                env: vec!["A=1".into(), "B=2".into()],
+                cmd: Some(vec!["--first".into(), "--second".into()]),
+                entrypoint: Some(vec!["/bin/sh".into(), "-c".into()]),
+                exposed_ports: vec!["9090/tcp".into(), "80/tcp".into(), "443/tcp".into()],
+                volumes: vec!["/var/log".into(), "/data".into(), "/cache".into()],
+                ..ImageConfig::default()
+            },
+            layers: Vec::new(),
+        };
+        cache.write_image_metadata(&reference, &existing).unwrap();
+
+        let mut permuted = existing.clone();
+        permuted.config.exposed_ports = vec!["443/tcp".into(), "80/tcp".into(), "9090/tcp".into()];
+        permuted.config.volumes = vec!["/cache".into(), "/data".into(), "/var/log".into()];
+
+        cache
+            .install_image_metadata_if_compatible_async(
+                &reference,
+                serde_json::to_vec(&permuted).unwrap(),
+            )
+            .await
+            .expect("permuted unordered OCI sets must match existing cached metadata");
+
+        let existing_bytes = serde_json::to_vec(&existing).unwrap();
+
+        let mut different_ports = existing.clone();
+        different_ports.config.exposed_ports =
+            vec!["80/tcp".into(), "443/tcp".into(), "8080/tcp".into()];
+        assert!(!image_metadata_json_equivalent(
+            &existing_bytes,
+            &serde_json::to_vec(&different_ports).unwrap()
+        ));
+
+        let mut duplicate_port = existing.clone();
+        duplicate_port.config.exposed_ports =
+            vec!["80/tcp".into(), "80/tcp".into(), "443/tcp".into()];
+        assert!(!image_metadata_json_equivalent(
+            &existing_bytes,
+            &serde_json::to_vec(&duplicate_port).unwrap()
+        ));
+
+        let mut reordered_env = existing.clone();
+        reordered_env.config.env.reverse();
+        assert!(!image_metadata_json_equivalent(
+            &existing_bytes,
+            &serde_json::to_vec(&reordered_env).unwrap()
+        ));
+
+        let mut reordered_cmd = existing.clone();
+        reordered_cmd.config.cmd = Some(vec!["--second".into(), "--first".into()]);
+        assert!(!image_metadata_json_equivalent(
+            &existing_bytes,
+            &serde_json::to_vec(&reordered_cmd).unwrap()
+        ));
     }
 }

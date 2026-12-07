@@ -468,6 +468,20 @@ func TestHTTPConnectProxyCredentials(t *testing.T) {
 	}
 }
 
+func TestHTTPConnectProxyStoreCredentials(t *testing.T) {
+	proxy := HTTPConnectProxy("127.0.0.1:3128").Credentials("sandbox", SecretSourceStore("proxy/http"))
+	if proxy.protocol != "http_connect" || proxy.password.kind != "store" || proxy.password.reference != "proxy/http" || !proxy.hasCredentials {
+		t.Fatalf("HTTPConnectProxy store credentials: got %+v", proxy)
+	}
+}
+
+func TestSOCKS5ProxyStoreCredentials(t *testing.T) {
+	proxy := SOCKS5Proxy("127.0.0.1:1080").Credentials("sandbox", SecretSourceStore("proxy/production"))
+	if proxy.password.kind != "store" || proxy.password.reference != "proxy/production" || !proxy.hasCredentials {
+		t.Fatalf("SOCKS5Proxy store credentials: got %+v", proxy)
+	}
+}
+
 func TestNetworkPolicyFactory(t *testing.T) {
 	if got := NetworkPolicy.None(); got.DefaultEgress != PolicyActionDeny || got.DefaultIngress != PolicyActionDeny {
 		t.Fatalf("None defaults = %q/%q", got.DefaultEgress, got.DefaultIngress)

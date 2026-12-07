@@ -246,6 +246,8 @@ pub use microsandbox_types::{
 };
 pub use microsandbox_types::{ExternalMountRestorePolicy, ExternalMountWarning};
 pub use restore_builder::RestoreBuilder;
+#[cfg(feature = "net")]
+pub use restore_builder::RestoreNetworkBuilder;
 #[cfg(feature = "local")]
 #[doc(hidden)]
 pub use storage_preview::{StoragePreview, StoragePreviewEntry};
@@ -406,7 +408,7 @@ impl Sandbox {
             // so an exiting CLI/SDK process cannot reap the successfully restored VM.
             return Self::create_detached(config).await;
         }
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .sandbox_ops()
             .create(backend.clone(), config, true)
@@ -419,7 +421,7 @@ impl Sandbox {
     /// `msb run --detach`, where the sandbox should keep running in the
     /// background after the command returns. Uses the configured context.
     pub async fn create_detached(config: SandboxConfig) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .sandbox_ops()
             .create_detached(backend.clone(), config)
@@ -509,7 +511,7 @@ impl Sandbox {
     /// [`MicrosandboxError::ModificationNotConfirmed`](crate::MicrosandboxError::ModificationNotConfirmed);
     /// this usually clears within seconds. Start again after a short wait.
     pub async fn start(name: &str) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.sandbox_ops().start(backend.clone(), name).await
     }
 
@@ -521,7 +523,7 @@ impl Sandbox {
     /// [`MicrosandboxError::ModificationNotConfirmed`](crate::MicrosandboxError::ModificationNotConfirmed);
     /// this usually clears within seconds. Start again after a short wait.
     pub async fn start_detached(name: &str) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .sandbox_ops()
             .start_detached(backend.clone(), name)
@@ -535,7 +537,7 @@ impl Sandbox {
     }
 
     pub(crate) async fn get_record(name: &str) -> MicrosandboxResult<SandboxRecord> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.sandbox_ops().get(backend.clone(), name).await
     }
 
@@ -557,7 +559,7 @@ impl Sandbox {
             )));
         }
 
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .sandbox_ops()
             .list(backend.clone(), query)
@@ -567,7 +569,7 @@ impl Sandbox {
 
     /// Remove a stopped sandbox by name in the configured context.
     pub async fn remove(name: &str) -> MicrosandboxResult<()> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.sandbox_ops().remove(backend.clone(), name).await
     }
 }

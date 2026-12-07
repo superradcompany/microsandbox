@@ -410,10 +410,10 @@ describe("SandboxBuilder.build", () => {
     for (const method of ["fromSnapshot", "forked", "diskOnly", "snapshotBase", "externalMountPolicy"]) {
       expect(create).not.toHaveProperty(method);
     }
-    for (const method of ["cmd", "entrypoint", "workdir", "shell", "env", "envs"]) {
+    for (const method of ["cmd", "entrypoint", "workdir", "shell", "env", "envs", "network"]) {
       expect(typeof (restore as unknown as Record<string, unknown>)[method], method).toBe("function");
     }
-    for (const method of ["image", "network", "foregroundCommand", "backgroundCommand", "replace", "create"]) {
+    for (const method of ["image", "foregroundCommand", "backgroundCommand", "replace", "create"]) {
       expect(restore).not.toHaveProperty(method);
     }
   });
@@ -514,6 +514,49 @@ describe("SandboxBuilder.build", () => {
         password: {
           kind: "env",
           var: "HTTP_CONNECT_PASSWORD",
+        },
+      },
+    });
+  });
+
+  it("renders store-backed HTTP CONNECT credentials", async () => {
+    const cfg = await Sandbox.builder("x")
+      .image("alpine")
+      .proxy((p) =>
+        p
+          .httpConnect("127.0.0.1:3128")
+          .credentials("sandbox", SecretSource.store("proxy/http")),
+      )
+      .build();
+
+    expect(cfg.network?.outboundProxy).toMatchObject({
+      protocol: "http_connect",
+      credentials: {
+        username: "sandbox",
+        password: {
+          kind: "store",
+          reference: "proxy/http",
+        },
+      },
+    });
+  });
+
+  it("renders store-backed SOCKS5 credentials", async () => {
+    const cfg = await Sandbox.builder("x")
+      .image("alpine")
+      .proxy((p) =>
+        p
+          .socks5("127.0.0.1:1080")
+          .credentials("sandbox", SecretSource.store("proxy/production")),
+      )
+      .build();
+
+    expect(cfg.network?.outboundProxy).toMatchObject({
+      credentials: {
+        username: "sandbox",
+        password: {
+          kind: "store",
+          reference: "proxy/production",
         },
       },
     });
