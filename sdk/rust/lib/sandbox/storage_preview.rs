@@ -69,7 +69,8 @@ impl Sandbox {
         name: &str,
         options: StorageRecoveryOptions,
     ) -> MicrosandboxResult<StoragePreview> {
-        crate::context::configured_context()
+        crate::context::configured_context_async()
+            .await
             .sandboxes()
             .preview_storage(name, options)
             .await

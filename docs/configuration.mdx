@@ -336,7 +336,7 @@ When the root-disk default is flat, both `msb pull IMAGE` and `msb load` prepare
 
 When enabled, the SDK refuses to follow a symlink anywhere in these host paths, and the paths cannot contain `..`. Existing symlinked paths keep working while it is off. Setting it on a non-Unix host fails backend construction.
 
-- Reads of a sandbox's `exec.log`, `runtime.log`, and `kernel.log`, including rotated `exec.log` files.
+- Reads of a sandbox's `exec.log`, `runtime.log`, and `kernel.log`, including rotated `exec.log` and `runtime.log` files.
 - The lock opened at launch on each disk-image root filesystem, writable OCI root disk, disk-image mount, and disk volume.
 
 <Accordion title="Coverage limits and older releases">
@@ -531,4 +531,7 @@ Supported credential references for `api_key_ref`:
 | Prefix | Description |
 |--------|-------------|
 | `env:<VAR_NAME>` | Read the API key from an environment variable |
+| `keyring:<service>:<name>` | Read the API key from the OS credential store. `msb secret set <name>` uses service `dev.microsandbox.secret` |
 | `inline:<API_KEY>` | Store the API key directly in `config.json`; use only for development or CI |
+
+Credential references are resolved when a context is constructed. After rotating a stored key, construct a new SDK context; each CLI invocation resolves the current value. See [secret commands](/cli/secret-commands) for setup.

@@ -728,7 +728,7 @@ export class Sandbox implements AsyncDisposable {
     if (typeof this.inner.modifyWithResizeTracking !== "function") {
       throw new Error("resize operation tracking requires an updated native library");
     }
-    requireModifyCapabilities(opts);
+    requireModifyCapabilities(opts, bindingFor(this.inner, napi));
     return modificationResultFromJson(await withMappedErrors(() =>
       this.inner.modifyWithResizeTracking!(modifyOptionsToNapi(opts)),
     ));
