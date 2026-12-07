@@ -14,6 +14,7 @@ path = "bin/main.rs"
 [lib]
 name = "microsandbox_cli"
 path = "lib/lib.rs"
+doctest = false
 
 [features]
 default = ["net", "download-binaries", "embed-binaries", "keyring", "ssh"]
@@ -38,7 +39,6 @@ net = [
     "microsandbox/net",
     "dep:ipnetwork",
     "dep:thiserror",
-    "dep:zeroize",
 ]
 
 [dependencies]
@@ -80,8 +80,8 @@ tempfile.workspace = true
 thiserror = { workspace = true, optional = true }
 tokio.workspace = true
 tracing.workspace = true
-zeroize = { workspace = true, optional = true }
 tracing-subscriber.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }

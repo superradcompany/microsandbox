@@ -61,6 +61,7 @@ from microsandbox._microsandbox import (
     Volume,
     Volumes,
     all_sandbox_metrics,
+    configured_context,
     version,
 )
 from microsandbox._microsandbox import (
@@ -170,6 +171,7 @@ from microsandbox.types import (
     ChangeState,
     ComputeType,
     ConfigPlannedChange,
+    ContextInfo,
     ContextKind,
     CpuPlacement,
     CpuResizeTarget,
@@ -233,6 +235,7 @@ from microsandbox.types import (
     ResourceConvergenceState,
     ResourceKind,
     ResourceResizeStatus,
+    RestoreNetwork,
     Rlimit,
     RlimitResource,
     RootDisk,
@@ -285,6 +288,8 @@ if _bundled_msb.is_file():
 
 
 __all__ = [
+    "configured_context",
+    "ContextInfo",
     "SandboxConfigInspection",
     "SandboxInspectionSpec",
     "SandboxRuntimeInspection",
@@ -414,6 +419,7 @@ __all__ = [
     "NetworkPolicy",
     "NetworkProfile",
     "NetworkRateLimiter",
+    "RestoreNetwork",
     "OutboundProxy",
     "SecretSource",
     "Rule",

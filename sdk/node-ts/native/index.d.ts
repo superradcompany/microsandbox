@@ -84,6 +84,8 @@ export declare class Context {
   constructor(optionsJson: string)
   /** Derive inside the retained provider; credentials never cross back into JavaScript. */
   deriveRemote(optionsJson: string): Context
+  /** Metadata belongs to this context, never a newly resolved default. */
+  get infoJson(): string
   get kind(): string
   sandboxBuilder(name: string): JsSandboxBuilder
   sandboxGet(name: string): Promise<Sandbox>
@@ -894,6 +896,11 @@ export declare class RestoreBuilder {
   maxTcpConnections(count: number): this
   /** Cap destination host-side UDP sessions; zero selects unlimited. */
   maxUdpConnections(count: number): this
+  /**
+   * Set destination network overrides in one scope. The callback receives a
+   * `RestoreNetworkBuilder` that exposes only the settings a restore can change.
+   */
+  network(configure: (arg: RestoreNetworkBuilder) => RestoreNetworkBuilder): this
   /** Disable networking; full restore rejects removal of a captured NIC. */
   disableNetwork(): this
   /** Set guest security for disk boot; explicit changes are rejected by full restore. */
@@ -962,6 +969,22 @@ export declare class RestoreBuilder {
   restoreWithProgress(): Promise<JsPullProgressCreate>
 }
 export type JsRestoreBuilder = RestoreBuilder
+
+/** Destination network settings that a restore can change. Unset settings are left unchanged. */
+export declare class RestoreNetworkBuilder {
+  constructor()
+  /** Set only host-side network policy, without DNS, TLS, or guest bootstrap changes. */
+  policyJson(json: string): this
+  /** Set host-side policy from the existing policy builder. */
+  policyFromBuilder(builder: NetworkPolicyBuilder): this
+  /** Cap destination host-side TCP connections; zero selects unlimited. */
+  maxTcpConnections(count: number): this
+  /** Cap destination host-side UDP sessions; zero selects unlimited. */
+  maxUdpConnections(count: number): this
+  /** Enable or disable DNS rebind protection on the destination host's resolver. */
+  dnsRebindProtection(enabled: boolean): this
+}
+export type JsRestoreNetworkBuilder = RestoreNetworkBuilder
 
 /**
  * Fluent builder for the root disk of an OCI image.
@@ -1727,7 +1750,7 @@ export type JsSftpClient = SftpClient
 
 /** A backend-neutral snapshot artifact. */
 export declare class Snapshot {
-  /** Whether this native library enforces import byte limits. */
+  /** Advertise support before an older provider can ignore the requested limit. */
   static supportsImportBudget(): boolean
   /**
    * Consume destination options; the receiver always selects the source and backend.
@@ -2108,6 +2131,9 @@ export interface CheckpointCaptureResult {
   headUpdate: HeadUpdate
 }
 
+/** Resolve configuration without starting a VM or making a remote request. */
+export declare function configuredContext(): Context
+
 /** Read selection before choosing a provider-specific native library. */
 export declare function configuredProviderKind(): string
 
@@ -2315,8 +2341,8 @@ export interface LoadOpts {
   group?: string
   /** Select the unique imported tip even when it is not a fast-forward. */
   setHead?: boolean
-  /** Maximum logical bytes imported; omit for unlimited. */
-  maximumDiskBytes?: number;
+  /** Maximum logical bytes imported. */
+  maximumDiskBytes?: number
 }
 
 /** One captured log entry from `exec.log`. */
@@ -2641,6 +2667,10 @@ export interface SandboxModifyOptions {
   workdir?: string
   secrets?: Record<string, SecretModifySpec>
   secretsRemove?: Array<string>
+  /** Mounts to add; each replaces any mount already at its guest path. */
+  mounts?: Array<VolumeMount>
+  /** Guest paths of the mounts to remove. */
+  mountsRemove?: Array<string>
   ports?: Array<ModifyPort>
   portsRemove?: Array<ModifyPortEndpoint>
   policy?: string
@@ -2762,10 +2792,12 @@ export interface SecretModifySubstitution {
 
 /** Host-side source for secret material. */
 export interface SecretSourceInput {
-  /** Source kind. Currently only `env` is supported for proxy credentials. */
+  /** Source kind (`env` or `store`). */
   kind: string
   /** Host environment variable name. */
-  var: string
+  var?: string
+  /** Host secret-store reference. */
+  reference?: string
 }
 
 /** Injection sites for a secret value. */
@@ -2832,6 +2864,12 @@ export interface SnapshotCaptureOptions {
   guestFlush?: string
   labels?: Record<string, string>
 }
+
+/**
+ * Report that this native build applies mount changes in `modify`, so the TypeScript layer
+ * can refuse them cleanly when paired with an older native addon.
+ */
+export declare function supportsModifyMounts(): boolean
 
 /** Built snapshot configuration produced by `SnapshotBuilder.build()`. */
 export interface SnapshotConfig {

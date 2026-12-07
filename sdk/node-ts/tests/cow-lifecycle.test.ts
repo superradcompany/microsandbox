@@ -39,7 +39,7 @@ it.skipIf(process.env.MSB_COW_LIVE !== "1")("captures a resident pause and resto
 
 it.skipIf(process.env.MSB_BATCH_LIVE !== "1")("branches one capture through both SDK surfaces", async () => {
   const name = `batch-node-${process.pid}`;
-  const source = await Sandbox.builder(name).image("mirror.gcr.io/library/alpine:3.20").rootDisk(512).memory(256).create();
+  const source = await Sandbox.builder(name).image("ghcr.io/superradcompany/ci/alpine:3.20").rootDisk(512).memory(256).create();
   const children: Sandbox[] = [];
   try {
     await source.exec("sh", ["-c", "echo original > /dev/shm/batch-marker"]);

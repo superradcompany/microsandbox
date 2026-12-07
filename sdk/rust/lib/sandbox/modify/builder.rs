@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use microsandbox_types::{EnvVar, SecretSubstitution, SecretViolationAction};
+use microsandbox_types::{EnvVar, SecretSubstitution, SecretViolationAction, VolumeMount};
 
 #[cfg(feature = "local")]
 use super::local;
@@ -43,9 +43,22 @@ pub struct SandboxModificationBuilder {
     pub(super) name: String,
     pub(super) patch: SandboxModificationPatch,
     pub(super) policy: ModificationPolicy,
+    /// The live [`Sandbox`](crate::sandbox::Sandbox) binding whose active config
+    /// a successful local apply updates so subsequent execs see live changes.
+    #[cfg(feature = "local")]
+    pub(super) refresh: Option<ConfigRefresh>,
     /// The Cloud sandbox this builder was taken from; requests address it by id.
     #[cfg(feature = "cloud")]
     cloud_id: Option<String>,
+}
+
+/// The live [`Sandbox`](crate::sandbox::Sandbox) binding whose config a
+/// successful local apply updates.
+#[cfg(feature = "local")]
+#[derive(Clone)]
+pub(super) struct ConfigRefresh {
+    pub(super) identity: SandboxIdentity,
+    pub(super) binding: Arc<crate::sandbox::state::SandboxBinding>,
 }
 
 /// Fluent builder for one declarative secret spec inside a modification
@@ -72,9 +85,22 @@ impl SandboxModificationBuilder {
             name: name.into(),
             patch: SandboxModificationPatch::default(),
             policy: ModificationPolicy::NoRestart,
+            #[cfg(feature = "local")]
+            refresh: None,
             #[cfg(feature = "cloud")]
             cloud_id: None,
         }
+    }
+
+    /// Update `binding`'s retained session config once a local apply persists it.
+    #[cfg(feature = "local")]
+    pub(crate) fn refreshing(
+        mut self,
+        identity: SandboxIdentity,
+        binding: Arc<crate::sandbox::state::SandboxBinding>,
+    ) -> Self {
+        self.refresh = Some(ConfigRefresh { identity, binding });
+        self
     }
 
     /// Bind the builder to the sandbox it was taken from, so a Cloud request
@@ -124,13 +150,15 @@ impl SandboxModificationBuilder {
         self
     }
 
-    /// Set an environment variable for future execs.
+    /// Set an environment variable for future execs. On a running sandbox it
+    /// applies live to commands started afterwards.
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.patch.env.push(EnvVar::new(key, value));
         self
     }
 
-    /// Remove an environment variable.
+    /// Remove an environment variable. On a running sandbox it applies live
+    /// when the guest agent can drop it from new commands.
     pub fn remove_env(mut self, key: impl Into<String>) -> Self {
         self.patch.env_remove.push(key.into());
         self
@@ -149,8 +177,41 @@ impl SandboxModificationBuilder {
     }
 
     /// Set the working directory for future execs.
+    ///
+    /// The path must be absolute, as at create. When the change reaches a
+    /// running sandbox now (live, or under `restart`), it must also be a
+    /// directory in the guest, checked before anything is saved or the
+    /// sandbox stops.
     pub fn workdir(mut self, path: impl Into<String>) -> Self {
         self.patch.workdir = Some(path.into());
+        self
+    }
+
+    /// Add a volume mount, or replace the mount already at its guest path.
+    ///
+    /// Mounts are fixed when the VM boots, so a running sandbox needs
+    /// [`next_start`](Self::next_start) or [`restart`](Self::restart).
+    /// Sandbox-owned volumes cannot be added here: they are created with the
+    /// sandbox. A named volume must already exist, so a mount that carries
+    /// creation settings such as a quota is a conflict. The local backend resolves
+    /// relative host paths against the working directory when planning or applying begins.
+    ///
+    /// ```ignore
+    /// sandbox.modify()
+    ///     .mount(MountBuilder::new("/opt/apps").bind("/host/apps").readonly().build()?)
+    ///     .next_start()
+    ///     .apply()
+    ///     .await?;
+    /// ```
+    pub fn mount(mut self, mount: VolumeMount) -> Self {
+        self.patch.mounts.push(mount);
+        self
+    }
+
+    /// Remove the mount at a guest path. Sandbox-owned volumes cannot be
+    /// removed, since that would delete their data.
+    pub fn remove_mount(mut self, guest: impl Into<String>) -> Self {
+        self.patch.mounts_remove.push(guest.into());
         self
     }
 
@@ -256,11 +317,13 @@ impl SandboxModificationBuilder {
     /// live label changes are saved with it. For
     /// stopped sandboxes or `next_start` requests, changes persist for the next
     /// start. When the policy is `restart`, the existing stop/start lifecycle
-    /// path makes restart-required changes active. Live secret rotation,
-    /// removal, and allowed-host updates go through the runtime control
-    /// socket; the durable config records host-side source references for
-    /// source-based specs and persists the value for value-based specs (the
-    /// same at-rest property as create's `secret_env`).
+    /// path makes restart-required changes active; if that start fails, the
+    /// previous saved config is restored and tried when it differs and the
+    /// sandbox still has the expected state. `apply` returns an error. Live secret rotation, removal, and allowed-host updates go
+    /// through the runtime control socket; the durable config records
+    /// host-side source references for source-based specs and persists the
+    /// value for value-based specs (the same at-rest property as create's
+    /// `secret_env`).
     ///
     /// Configuring a secret that requires TLS identity on a sandbox with
     /// interception off also turns interception on. That is planned as a

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -94,6 +95,52 @@ func TestRestoreConnectionLimitsPreserveExplicitZero(t *testing.T) {
 				t.Fatalf("connection limits lost or unexpected aliases emitted: %s", encoded)
 			}
 		})
+	}
+}
+
+func TestRestoreNetworkMatchesFlatOptions(t *testing.T) {
+	tcp, udp := uint(8), uint(0)
+	var flat, scoped RestoreConfig
+	for _, option := range []RestoreOption{
+		WithRestoreNetworkPolicy(NetworkPolicy.None()), WithRestoreMaxTCPConnections(tcp),
+		WithRestoreMaxUDPConnections(udp), WithRestoreNetwork(RestoreNetworkOptions{}),
+	} {
+		option(&flat)
+	}
+	WithRestoreNetwork(RestoreNetworkOptions{
+		Policy: NetworkPolicy.None(), MaxTCPConnections: &tcp, MaxUDPConnections: &udp,
+	})(&scoped)
+	if !reflect.DeepEqual(flat, scoped) {
+		t.Fatalf("scoped network = %#v, want %#v", scoped, flat)
+	}
+}
+
+func TestRestoreDNSRebindProtectionReachesFFI(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		var config RestoreConfig
+		WithRestoreNetwork(RestoreNetworkOptions{DNSRebindProtection: &enabled})(&config)
+		if err := validateRestoreConfig(config); err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := json.Marshal(buildFFIRestoreOptions("baseline", config))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(encoded, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got["dns_rebind_protection"] != enabled {
+			t.Fatalf("dns_rebind_protection lost: %s", encoded)
+		}
+	}
+
+	encoded, err := json.Marshal(buildFFIRestoreOptions("baseline", RestoreConfig{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "dns_rebind_protection") {
+		t.Fatalf("unset DNS rebind protection reached the wire: %s", encoded)
 	}
 }
 
@@ -473,9 +520,17 @@ func TestRestoreProxyKeepsDestinationCredentialReference(t *testing.T) {
 	var config RestoreConfig
 	WithRestoreProxy(SOCKS5Proxy("127.0.0.1:1080").Credentials("destination", SecretSourceEnv("DEST_PROXY_PASSWORD")))(&config)
 	proxy := buildFFIRestoreOptions("saved", config).Proxy
-	if proxy == nil || proxy.Protocol != "socks5" || proxy.Username == nil || *proxy.Username != "destination" || proxy.PasswordSource == nil || proxy.PasswordSource.Var != "DEST_PROXY_PASSWORD" {
+	if proxy == nil || proxy.Protocol != "socks5" || proxy.Username == nil || *proxy.Username != "destination" || proxy.PasswordSource == nil || proxy.PasswordSource.Kind != "env" || proxy.PasswordSource.Var != "DEST_PROXY_PASSWORD" {
 		t.Fatal("destination proxy or unresolved credential source was lost")
 	}
+
+	var storeConfig RestoreConfig
+	WithRestoreProxy(HTTPConnectProxy("127.0.0.1:8080").Credentials("destination", SecretSourceStore("proxy/restore")))(&storeConfig)
+	storeProxy := buildFFIRestoreOptions("saved", storeConfig).Proxy
+	if storeProxy == nil || storeProxy.Protocol != "http_connect" || storeProxy.Username == nil || *storeProxy.Username != "destination" || storeProxy.PasswordSource == nil || storeProxy.PasswordSource.Kind != "store" || storeProxy.PasswordSource.Reference != "proxy/restore" {
+		t.Fatal("destination HTTP CONNECT store credential reference was lost")
+	}
+
 	if buildFFIRestoreOptions("saved", RestoreConfig{}).Proxy != nil {
 		t.Fatal("omitted destination proxy must remain absent")
 	}

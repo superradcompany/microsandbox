@@ -6,6 +6,8 @@
 #[cfg(doctest)]
 mod api_boundary;
 mod error;
+mod host_file;
+mod secret_store;
 #[cfg(test)]
 mod test_support;
 #[cfg(any(feature = "local", feature = "cloud"))]
@@ -48,7 +50,7 @@ pub use context::{
     ContextInfo, ContextKind, ContextSelectionSource, Profile, ProfileKind, SandboxInner,
     SandboxOps, SandboxRecordCloudState, SandboxRecordInner, SandboxRemoteState, Sandboxes,
     ServiceOps, Snapshots, VolumeInner, VolumeOps, VolumeRemoteState, Volumes, configured_context,
-    default_local_context, resolve_default_backend,
+    default_local_context, resolve_context, resolve_default_backend,
 };
 /// Previous name for [`ComputeType`].
 #[deprecated(note = "use ComputeType instead")]
@@ -110,6 +112,7 @@ pub use sandbox::{
     SandboxMetricsReport, SandboxMetricsState, all_sandbox_metrics, all_sandbox_metrics_local,
     all_sandbox_metrics_reports_local, sandbox_metrics_report_local,
 };
+pub use secret_store::HostSecretStore;
 pub use service::{
     Service, ServiceBuilder, ServiceListBuilder, ServicePage, ServiceStatus, ServiceTarget,
     ServiceUpdate,

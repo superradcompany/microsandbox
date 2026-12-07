@@ -40,6 +40,12 @@ Keep `Sandbox.builder`, `Sandbox::builder`, `Sandbox.create`, and Go's `CreateSa
 
 Replace global backend setters and scoped overrides with an explicit `RemoteContext` or custom `LocalContext`. Builders and returned resources retain that destination. See [context selection](/operations/backends#sdk-contexts) for complete language examples. TypeScript and Python collections are synchronous properties (`context.sandboxes`); Rust and Go use methods (`context.sandboxes()` and `context.Sandboxes()`). Ruby uses ordinary method access. Use the selected context’s collections to keep related operations on the same provider.
 
+### Inspect and retain configured selection
+
+Replace removed backend-info getters with the [configured-context resolver](/sdk/overview#capture-the-configured-destination). Inspect metadata on the returned context, then use its collections to keep operations on the same destination even when the saved profile changes. This does not restore mutable global backend setters.
+
+`ContextSelectionSource` now includes `Managed` (`"managed"` in serialized metadata) when managed configuration chooses the destination. Rust applications with exhaustive matches on this enum must add that arm. Saved user profile selection continues to report `ActiveProfile` (`"active_profile"`).
+
 ### Use the returned resource directly
 
 `get` and `list` do not start a stopped sandbox. Execution, filesystem and SSH operations prepare the receiver when needed. `ensure_running` explicitly performs that same preparation and returns no new owning object. `get_running` combines lookup and preparation without creating a missing resource.
@@ -168,6 +174,10 @@ Job log filters accept `stdout`, `stderr`, `output` and `stdin_error`. An unreco
 
 For these SDKs, maximum lifetime and idle limits must be non-negative whole seconds. Choose the intended whole-second limit explicitly when migrating fractional values. Omission and explicit zero retain their operation-specific meanings.
 
+### Metrics streams end when a sandbox stops
+
+A streaming metrics subscription no longer surfaces a stopped sandbox as a per-interval error. Previously each tick returned a `"not running; metrics are unavailable"` error; the stream now ends once the sandbox stops, after any snapshots already produced. Go `MetricsStreamHandle.Recv` returns `(nil, nil)`, TypeScript `metricsStream.recv()` returns `null`, Python `async for` raises `StopAsyncIteration`, and the Rust stream completes. Open a fresh stream after a restart; an ended stream does not follow the new run.
+
 ## Update snapshot workflows
 
 `Snapshot` now represents a history; `Checkpoint` represents one immutable capture. Use snapshot collections for histories and checkpoint collections for individual captures. Existing checkpoint IDs still identify the same artifacts.
@@ -254,9 +264,40 @@ A package download size differs from its installed size. Include the platform na
 
 Use `remote.NewContext(path, apiKey)` with `MSB_API_URL` or the hosted default; `remote.NewContextWithURL(path, url, apiKey)` selects an explicit endpoint. The path selects the native library, not the remote service.
 
+## Images loaded from local archives
+
+If you loaded an image from a local archive before v0.8.2, creating a new sandbox from that image after upgrading can fail with `Not authorized`. Older releases did not record how the image entered the cache, so Microsandbox checks the registry before using the cached image. Existing sandboxes can still restart from their pinned disks.
+
+Use these steps for an image you originally loaded from a local archive. The CLI commands operate on the default local image cache.
+
+1. Reload the original archive if you still have it.
+
+   ```bash
+   msb image load -i my-app.tar
+   ```
+
+   If the archive is gone and the complete image is still cached, save the cached image and load the new archive.
+
+   ```bash
+   msb image save -o recovered.tar my-app:latest
+   msb image load -i recovered.tar
+   ```
+
+2. Start a new sandbox from the reloaded tag with registry pulls disabled.
+
+   ```bash
+   msb run --pull never my-app:latest
+   ```
+
+Replace `my-app:latest` with the image's actual name and tag. Leave explicit registry credentials unset when creating a sandbox from the reloaded image.
+
+Saving and reloading can change the image digest. New sandboxes can use the reloaded tag. References pinned to the old digest still require the original image.
+
 ## Existing local storage
 
 The protected storage layout was introduced in v0.7.12. It is not a new v0.8 migration. If an older sandbox cannot start because its storage needs attention, use [Sandbox storage migration](/migrations/v0.7#sandbox-storage-migration). Do not recreate the sandbox or remove migration records to bypass a refusal.
+
+When using a release with mount modification, remove or replace the last saved mount of an active named directory volume with a restart, or stop the sandbox before editing it. On Windows, follow the same rule for named disk volumes. Older tools use saved configuration to check whether a volume is in use. Retaining the saved mount until the guest stops protects the volume during a mixed-version upgrade.
 
 ## Returning to an older release
 

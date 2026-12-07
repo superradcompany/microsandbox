@@ -130,6 +130,7 @@ typedef char *(*msb_sandbox_stop_gracefully_fn)(uint64_t cancel_id, uint64_t han
 typedef char *(*msb_sandbox_request_stop_fn)(uint64_t cancel_id, uint64_t handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_restore_warnings_fn)(uint64_t cancel_id, uint64_t handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_pause_fn)(uint64_t cancel_id, uint64_t handle, uint8_t *buf, size_t buf_len);
+typedef bool (*msb_sandbox_modify_mounts_supported_fn)(void);
 typedef char *(*msb_sandbox_pause_with_guest_flush_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *expected_id, const char *policy, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_branch_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *child, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_branch_with_options_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *child, bool record_integrity, uint8_t *buf, size_t buf_len);
@@ -571,6 +572,12 @@ void provider_call_msb_snapshot_object_close(msb_library *library, uint64_t hand
     if (library->ptr_msb_snapshot_object_close) library->ptr_msb_snapshot_object_close(handle);
 }
 void call_msb_snapshot_object_close(uint64_t handle) { provider_call_msb_snapshot_object_close(&default_library, handle); }
+
+bool provider_has_modify_mounts(msb_library *library) {
+    if (!library->handle) return false;
+    msb_sandbox_modify_mounts_supported_fn supported = (msb_sandbox_modify_mounts_supported_fn)dlsym(library->handle, "msb_sandbox_modify_mounts_supported");
+    return supported != NULL && supported();
+}
 
 // Loader errors are owned by the selected table until copied by its caller.
 
@@ -2312,8 +2319,9 @@ type OutboundProxyOptions struct {
 
 // SecretSourceOptions is the JSON representation of a host-side secret source.
 type SecretSourceOptions struct {
-	Kind string `json:"kind"`
-	Var  string `json:"var,omitempty"`
+	Kind      string `json:"kind"`
+	Var       string `json:"var,omitempty"`
+	Reference string `json:"reference,omitempty"`
 }
 
 // PortBindingOptions publishes a host port on a specific host bind address.
@@ -4041,7 +4049,12 @@ func (s *Sandbox) MetricsStream(ctx context.Context, intervalMs uint64) (*Metric
 }
 
 // Recv blocks until the next metrics snapshot is available or the context is cancelled.
-// Returns nil when the stream has ended (the sandbox exited).
+//
+// Stopping the sandbox ends the stream: Recv returns (nil, nil) once the
+// sandbox stops, after any snapshot buffered while it was still running. A
+// restarted sandbox needs a fresh stream from Sandbox.MetricsStream.
+//
+// Calling Recv after Close reports an invalid-handle error.
 func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 	if err := h.lib().ensureLoaded(); err != nil {
 		return nil, err
@@ -7541,4 +7554,12 @@ func (library *Library) RequireSecretPolicyModification() error {
 		return fmt.Errorf("secret policy modification requires an updated native library")
 	}
 	return nil
+}
+
+// ModifyMountsSupported reports whether the native library applies mount changes.
+func (library *Library) ModifyMountsSupported() (bool, error) {
+	if err := library.ensureLoaded(); err != nil {
+		return false, err
+	}
+	return bool(C.provider_has_modify_mounts(library.table)), nil
 }

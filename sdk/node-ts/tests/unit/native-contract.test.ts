@@ -97,7 +97,7 @@ describe("native Sandbox lifecycle contract", () => {
     for (const value of [0, -0, 1, Number.MAX_SAFE_INTEGER]) {
       expect(builder.maxDurationSeconds(value).idleTimeoutSeconds(value)).toBe(builder);
     }
-    for (const method of ["image", "network", "foregroundCommand", "backgroundCommand", "replace", "create"]) {
+    for (const method of ["image", "foregroundCommand", "backgroundCommand", "replace", "create"]) {
       expect((builder as unknown as Record<string, unknown>)[method], method).toBeUndefined();
     }
   });

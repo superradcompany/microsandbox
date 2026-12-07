@@ -11,6 +11,7 @@ from typing import Any, Literal
 from microsandbox.inspection import SandboxConfigInspection
 from microsandbox.jobs import JobEvent, JobExit, JobInfo, JobLogEntry, JobOutputSource, JobPage
 from microsandbox.types import (
+    ContextInfo,
     ContextKind,
     CpuPlacement,
     DeploymentProfile,
@@ -42,6 +43,7 @@ from microsandbox.types import (
     RegistryAuth,
     ResizeOperation,
     ResourceResizeStatus,
+    RestoreNetwork,
     Rlimit,
     RootDiskConfig,
     SandboxInfo,
@@ -179,6 +181,7 @@ class Sandbox:
         init: str | InitConfig | Mapping[str, Any] | None = None,
         hostname: str | None = None,
         network_policy: NetworkPolicy | None = None,
+        network: RestoreNetwork | None = None,
         pull_policy: PullPolicy | None = None,
         proxy: OutboundProxy | None = None,
         max_connections: int | None = None,
@@ -223,6 +226,7 @@ class Sandbox:
         init: str | InitConfig | Mapping[str, Any] | None = None,
         hostname: str | None = None,
         network_policy: NetworkPolicy | None = None,
+        network: RestoreNetwork | None = None,
         pull_policy: PullPolicy | None = None,
         proxy: OutboundProxy | None = None,
         max_connections: int | None = None,
@@ -548,6 +552,8 @@ class Sandbox:
         workdir: str | None = None,
         secrets: Mapping[str, SecretModifySpec] | None = None,
         secrets_rm: builtins.list[str] | None = None,
+        mounts: Mapping[str, MountConfig] | None = None,
+        mounts_rm: builtins.list[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
         ports_rm: Sequence[PortEndpoint] | None = None,
         policy: ModificationPolicy | None = None,
@@ -568,6 +574,8 @@ class Sandbox:
         workdir: str | None = None,
         secrets: Mapping[str, SecretModifySpec] | None = None,
         secrets_rm: builtins.list[str] | None = None,
+        mounts: Mapping[str, MountConfig] | None = None,
+        mounts_rm: builtins.list[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
         ports_rm: Sequence[PortEndpoint] | None = None,
         policy: ModificationPolicy | None = None,
@@ -1628,10 +1636,14 @@ class SnapshotRemoveResult:
 
 async def diagnose_storage(config_json: str, selection_json: str) -> str: ...
 
+def configured_context() -> Context: ...
+
 class Context:
     def __new__(cls, options_json: str, base: Context | None = None) -> Context: ...
     @property
     def kind(self) -> ContextKind: ...
+    @property
+    def info(self) -> ContextInfo: ...
     @property
     def sandboxes(self) -> Sandboxes: ...
     @property

@@ -19,7 +19,7 @@ import (
 
 // TestFsMkdirCreatesParents verifies Mkdir creates intermediate directories.
 func TestFsMkdirCreatesParents(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -37,7 +37,7 @@ func TestFsMkdirCreatesParents(t *testing.T) {
 
 // TestFsCopy verifies a guest-side copy.
 func TestFsCopy(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -58,7 +58,7 @@ func TestFsCopy(t *testing.T) {
 
 // TestFsRename verifies a guest-side rename.
 func TestFsRename(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -83,7 +83,7 @@ func TestFsRename(t *testing.T) {
 // TestFsRemoveSingleFileAndRemoveDirRecursive covers both deletion
 // helpers in one go.
 func TestFsRemoveSingleFileAndRemoveDirRecursive(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -113,7 +113,7 @@ func TestFsRemoveSingleFileAndRemoveDirRecursive(t *testing.T) {
 
 // TestFsExistsTrueAndFalse verifies both branches of Exists.
 func TestFsExistsTrueAndFalse(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -135,7 +135,7 @@ func TestFsExistsTrueAndFalse(t *testing.T) {
 
 // TestFsCopyFromHostAndCopyToHost verifies a roundtrip via host-side files.
 func TestFsCopyFromHostAndCopyToHost(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -174,7 +174,7 @@ func TestFsCopyFromHostAndCopyToHost(t *testing.T) {
 // 1-MiB-buffer ceiling. We seed a ~3 MiB file inside the guest and rely on
 // SandboxFSOps.Read to silently fall back to streaming.
 func TestFsReadAutoFallbackOnLargeFile(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -211,7 +211,7 @@ func TestFsReadAutoFallbackOnLargeFile(t *testing.T) {
 
 // TestFsReadStreamCollect drains a guest file via the streaming API.
 func TestFsReadStreamCollect(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -245,7 +245,7 @@ func TestFsReadStreamCollect(t *testing.T) {
 // io.WriterTo behaviour change: WriteTo must not close the receiver, so a
 // subsequent Close() succeeds.
 func TestFsReadStreamWriteToDoesNotAutoClose(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -278,7 +278,7 @@ func TestFsReadStreamWriteToDoesNotAutoClose(t *testing.T) {
 // TestFsReadStreamCopyToContextCancellation verifies CopyTo honours ctx
 // cancellation and returns ctx.Err() promptly.
 func TestFsReadStreamCopyToContextCancellation(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	outerCtx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -308,7 +308,7 @@ func TestFsReadStreamCopyToContextCancellation(t *testing.T) {
 // TestFsWriteStreamRoundtrip writes a multi-chunk file via FsWriteStream
 // and verifies the guest sees all bytes.
 func TestFsWriteStreamRoundtrip(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -339,7 +339,7 @@ func TestFsWriteStreamRoundtrip(t *testing.T) {
 // TestFsStatModTime verifies that Stat populates ModTime to a real
 // timestamp (within a sane window).
 func TestFsStatModTime(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -362,7 +362,7 @@ func TestFsStatModTime(t *testing.T) {
 // TestFsListEntryFields verifies that List entries carry path, kind and
 // size for files vs directories.
 func TestFsListEntryFields(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -397,7 +397,7 @@ func TestFsListEntryFields(t *testing.T) {
 // missing file returns a typed *Error with kind=Filesystem (the runtime
 // surfaces guest fs failures under that umbrella).
 func TestFsReadOnNonexistentReturnsTypedError(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 

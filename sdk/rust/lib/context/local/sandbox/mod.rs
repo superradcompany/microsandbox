@@ -53,6 +53,7 @@ use crate::db::entity::{
 use crate::logs::{BootError, LogEntry, LogOptions, LogStreamOptions};
 use crate::runtime::SpawnMode;
 use crate::runtime::protected_state::StoragePreparation;
+use crate::runtime::spawn::DiskReservations;
 use crate::sandbox::metrics::SandboxMetrics;
 use crate::sandbox::{
     RootfsSource, Sandbox, SandboxConfig, SandboxListBuilder, SandboxRecord, SandboxStatus,
@@ -65,6 +66,18 @@ use crate::sandbox::{
 
 /// Maximum time to wait when connecting to the agent for lifecycle shutdown.
 const AGENT_SHUTDOWN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+//--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+/// Reservations and configuration selected by a restart-backed modification.
+#[derive(Default)]
+pub(crate) struct SandboxStartOptions<'a> {
+    pub(crate) transition_timeout: Option<Duration>,
+    pub(crate) disk_reservations: DiskReservations,
+    pub(crate) expected_config: Option<&'a str>,
+}
 
 //--------------------------------------------------------------------------------------------------
 // Methods: Lifecycle
@@ -84,17 +97,58 @@ impl LocalContext {
         expected_id: Option<i32>,
         mode: SpawnMode,
     ) -> MicrosandboxResult<Sandbox> {
+        self.start_sandbox_with_options(
+            backend,
+            name,
+            expected_id,
+            mode,
+            SandboxStartOptions::default(),
+        )
+        .await
+    }
+
+    /// [`Self::start_sandbox`] for a caller that already holds host resources.
+    ///
+    /// A modify restart supplies the saved configuration it validated and the disk locks
+    /// reserved for that configuration. Only acquisition of transition ownership is bounded.
+    pub(crate) async fn start_sandbox_with_options(
+        &self,
+        backend: Arc<dyn Context>,
+        name: &str,
+        expected_id: Option<i32>,
+        mode: SpawnMode,
+        options: SandboxStartOptions<'_>,
+    ) -> MicrosandboxResult<Sandbox> {
+        let SandboxStartOptions {
+            transition_timeout,
+            disk_reservations,
+            expected_config,
+        } = options;
         tracing::debug!(sandbox = name, ?mode, "start_local: loading record");
         // Serialize the state decision and launcher-to-runtime handoff by name. The database CAS
         // below remains the authoritative start claim; this guard also protects deterministic
         // host resources that are outside SQLite.
-        let _transition_guard =
-            Self::acquire_sandbox_transition_guard(&self.config().run_dir(), name).await?;
+        let _transition_guard = Self::acquire_sandbox_transition_guard_with_timeout(
+            &self.config().run_dir(),
+            name,
+            transition_timeout,
+        )
+        .await?;
         let pools = self.db().await?;
-        self.recover_replacement(name, None).await?;
+        if expected_config.is_some() {
+            // A modify restart can hold named-volume locks that recovery needs.
+            if Self::has_pending_replacement(pools.read(), name).await? {
+                return Err(crate::MicrosandboxError::ControlStateChanged);
+            }
+        } else {
+            self.recover_replacement(name, None).await?;
+        }
         let write_db = pools.write();
         let model = self.load_sandbox_record_reconciled(pools, name).await?;
         ensure_local_identity(name, expected_id, model.id)?;
+        if expected_config.is_some_and(|expected| model.config != expected) {
+            return Err(crate::MicrosandboxError::ControlStateChanged);
+        }
         tracing::debug!(sandbox = name, status = ?model.status, "start_local: current status");
 
         if model.status == SandboxStatus::Running || model.status == SandboxStatus::Draining {
@@ -147,6 +201,9 @@ impl LocalContext {
         let current = load_sandbox_record(pools.read(), name).await?;
         if current.id != model.id {
             return Err(sandbox_replaced(name, model.id, current.id));
+        }
+        if expected_config.is_some_and(|expected| current.config != expected) {
+            return Err(crate::MicrosandboxError::ControlStateChanged);
         }
         if !matches!(
             current.status,
@@ -231,10 +288,9 @@ impl LocalContext {
         validate_labels(&config.spec.labels)?;
         validate_volume_mounts(&mut config.spec.mounts)?;
         self.validate_start_state(&config, &self.sandboxes_dir().join(name))?;
-        // Claim the start atomically even though cooperative callers are serialized above. This
-        // keeps the database state machine authoritative if another version or code path does not
-        // participate in the host lock.
-        if !Self::compare_and_set_sandbox_status(
+        // Claim the start for the configuration we prepared. A stopped edit can save a new
+        // configuration while we hold the transition guard, up until this claim succeeds.
+        if !Self::compare_and_set_sandbox_status_with_config(
             write_db,
             model.id,
             &[
@@ -243,12 +299,16 @@ impl LocalContext {
                 SandboxStatus::Crashed,
             ],
             SandboxStatus::Starting,
+            Some(&model.config),
         )
         .await?
         {
             let current = load_sandbox_record(pools.read(), name).await?;
             if current.id != model.id {
                 return Err(sandbox_replaced(name, model.id, current.id));
+            }
+            if current.config != model.config {
+                return Err(crate::MicrosandboxError::ControlStateChanged);
             }
             return Err(crate::MicrosandboxError::SandboxStillRunning(format!(
                 "cannot start sandbox {name:?}: another lifecycle transition changed status to {:?}",
@@ -265,7 +325,7 @@ impl LocalContext {
             let storage = CreationStorage::acquire(self, name)?;
             self.prepare_sandbox_launch(&config, &storage, StoragePreparation::Existing)
                 .await?;
-            self.create_sandbox_inner(config, model.id, mode, lifecycle_guard)
+            self.create_sandbox_inner(config, model.id, mode, lifecycle_guard, disk_reservations)
                 .await
         }
         .await;
@@ -369,9 +429,11 @@ impl LocalContext {
     async fn kill_sandbox(&self, name: &str, expected_id: Option<i32>) -> MicrosandboxResult<()> {
         let _transition =
             Self::acquire_sandbox_transition_guard(&self.config().run_dir(), name).await?;
-        let (model, pid) = self
+        let (model, run) = self
             .sandbox_handle_state_owned(name, expected_id, true)
             .await?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let pid = run.and_then(|run| run.pid);
         if !matches!(
             model.status,
             SandboxStatus::Starting | SandboxStatus::Running | SandboxStatus::Draining
@@ -383,7 +445,10 @@ impl LocalContext {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let all_dead = {
             let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            if let Some(departing) = self.signal_runtime(&model, pid, libc::SIGKILL).await? {
+            if let Some(departing) = self
+                .signal_runtime(&model, run.as_ref(), libc::SIGKILL)
+                .await?
+            {
                 tokio::time::timeout_at(exit_deadline, async {
                     while !departing.has_exited()? {
                         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -399,7 +464,42 @@ impl LocalContext {
             }
             true
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        let all_dead = {
+            let captured = pid
+                .map(crate::runtime::ownership::RuntimeProcess::capture)
+                .transpose()?
+                .flatten();
+            let signaled_pid = captured
+                .as_ref()
+                .filter(|process| process.alive().unwrap_or(false))
+                .map(|process| process.pid());
+            if let Some(pid) = signaled_pid {
+                if let Err(error) = Self::kill_pid(pid)
+                    && captured
+                        .as_ref()
+                        .is_some_and(|process| process.alive().unwrap_or(true))
+                {
+                    return Err(error);
+                }
+                let timeout = Duration::from_secs(5);
+                let start = std::time::Instant::now();
+                let poll_interval = Duration::from_millis(50);
+                while start.elapsed() < timeout {
+                    if captured
+                        .as_ref()
+                        .is_none_or(|process| !process.alive().unwrap_or(true))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(poll_interval).await;
+                }
+            }
+            captured
+                .as_ref()
+                .is_none_or(|process| !process.alive().unwrap_or(true))
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let all_dead = {
             let signaled_pid = pid.filter(|p| Self::pid_is_alive(*p));
             if let Some(pid) = signaled_pid {
@@ -451,6 +551,10 @@ impl LocalContext {
             {
                 tracing::warn!(sandbox = %name, error = %e, "failed to update sandbox status after kill");
             }
+            // Release sandbox transition ownership before scheduling memory reclamation
+            // so force-stop and `msb remove --force` reclaim orphaned branch RAM files.
+            drop(_transition);
+            self.schedule_stopped_storage_cleanup(name);
         }
 
         Ok(())
@@ -464,9 +568,11 @@ impl LocalContext {
     async fn drain_sandbox(&self, name: &str, expected_id: Option<i32>) -> MicrosandboxResult<()> {
         let _transition =
             Self::acquire_sandbox_transition_guard(&self.config().run_dir(), name).await?;
-        let (model, pid) = self
+        let (model, run) = self
             .sandbox_handle_state_owned(name, expected_id, true)
             .await?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let pid = run.and_then(|run| run.pid);
         if model.status != SandboxStatus::Running && model.status != SandboxStatus::Draining {
             return Ok(());
         }
@@ -505,7 +611,7 @@ impl LocalContext {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             if self
-                .signal_runtime(&model, pid, libc::SIGUSR1)
+                .signal_runtime(&model, run.as_ref(), libc::SIGUSR1)
                 .await?
                 .is_some()
             {
@@ -538,8 +644,10 @@ impl LocalContext {
         name: &str,
         expected_id: Option<i32>,
     ) -> MicrosandboxResult<(sandbox_entity::Model, Option<i32>)> {
-        self.sandbox_handle_state_owned(name, expected_id, false)
-            .await
+        let (model, run) = self
+            .sandbox_handle_state_owned(name, expected_id, false)
+            .await?;
+        Ok((model, run.and_then(|run| run.pid)))
     }
 
     async fn sandbox_handle_state_owned(
@@ -547,7 +655,7 @@ impl LocalContext {
         name: &str,
         expected_id: Option<i32>,
         transition_owned: bool,
-    ) -> MicrosandboxResult<(sandbox_entity::Model, Option<i32>)> {
+    ) -> MicrosandboxResult<(sandbox_entity::Model, Option<run_entity::Model>)> {
         let pools = self.db().await?;
         let model = microsandbox_db::catalog::sandbox_query(pools.read())
             .await?
@@ -564,8 +672,10 @@ impl LocalContext {
         )
         .await?;
         let run = Self::load_active_run(pools.read(), model.id).await?;
-        let pid = Self::pid_from_run(run.as_ref());
-        Ok((model, pid))
+        Ok((
+            model,
+            run.filter(|run| run.pid.is_some_and(Self::pid_is_alive)),
+        ))
     }
 
     /// Load one filtered page of local DB rows + their active PIDs.
@@ -699,18 +809,27 @@ impl LocalContext {
             )
             && let Some(ref digest_str) = config.manifest_digest
         {
-            let cache_dir = self.cache_dir();
-            if let Ok(cache) = GlobalCache::new(&cache_dir)
-                && let Ok(digest) = digest_str.parse::<Digest>()
-            {
-                let vmdk_path = cache.vmdk_path(&digest);
-                if !vmdk_path.exists() {
-                    return Err(crate::MicrosandboxError::Custom(format!(
-                        "sandbox '{}' cannot start: VMDK missing: {}",
-                        config.spec.name,
-                        vmdk_path.display()
-                    )));
-                }
+            let cache_dir = self.resolve_image_cache_dir(config.image_cache_dir.as_deref())?;
+            let cache = GlobalCache::new(&cache_dir).map_err(|error| {
+                crate::MicrosandboxError::Custom(format!(
+                    "sandbox '{}' cannot start: image cache unavailable at {}: {error}",
+                    config.spec.name,
+                    cache_dir.display()
+                ))
+            })?;
+            let digest = digest_str.parse::<Digest>().map_err(|error| {
+                crate::MicrosandboxError::Custom(format!(
+                    "sandbox '{}' cannot start: invalid manifest digest '{digest_str}': {error}",
+                    config.spec.name
+                ))
+            })?;
+            let vmdk_path = cache.vmdk_path(&digest);
+            if !vmdk_path.exists() {
+                return Err(crate::MicrosandboxError::Custom(format!(
+                    "sandbox '{}' cannot start: VMDK missing: {}",
+                    config.spec.name,
+                    vmdk_path.display()
+                )));
             }
         }
 
@@ -1055,7 +1174,7 @@ impl LocalContext {
         terminal_status: SandboxStatus,
         reason: run_entity::TerminationReason,
     ) -> MicrosandboxResult<()> {
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             let now = chrono::Utc::now().naive_utc();
 
             if let Some(run_id) = run_id {
@@ -1101,18 +1220,31 @@ impl LocalContext {
         expected: &[SandboxStatus],
         status: SandboxStatus,
     ) -> MicrosandboxResult<bool> {
-        let result = sandbox_entity::Entity::update_many()
+        Self::compare_and_set_sandbox_status_with_config(db, sandbox_id, expected, status, None)
+            .await
+    }
+
+    /// Move between lifecycle states, optionally requiring the saved config to match.
+    async fn compare_and_set_sandbox_status_with_config(
+        db: &DbWriteConnection,
+        sandbox_id: i32,
+        expected: &[SandboxStatus],
+        status: SandboxStatus,
+        config: Option<&str>,
+    ) -> MicrosandboxResult<bool> {
+        let mut update = sandbox_entity::Entity::update_many()
             .col_expr(sandbox_entity::Column::Status, Expr::value(status))
             .col_expr(
                 sandbox_entity::Column::UpdatedAt,
                 Expr::value(chrono::Utc::now().naive_utc()),
             )
             .filter(sandbox_entity::Column::Id.eq(sandbox_id))
-            .filter(sandbox_entity::Column::Status.is_in(expected.iter().copied()))
-            .exec(db)
-            .await?;
+            .filter(sandbox_entity::Column::Status.is_in(expected.iter().copied()));
+        if let Some(config) = config {
+            update = update.filter(sandbox_entity::Column::Config.eq(config));
+        }
 
-        Ok(result.rows_affected == 1)
+        Ok(update.exec(db).await?.rows_affected == 1)
     }
 
     /// Update the sandbox status in the database without requiring a source state.
@@ -1121,7 +1253,7 @@ impl LocalContext {
         sandbox_id: i32,
         status: SandboxStatus,
     ) -> MicrosandboxResult<()> {
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             let mut update = sandbox_entity::Entity::update_many()
                 .col_expr(sandbox_entity::Column::Status, Expr::value(status))
                 .col_expr(
@@ -1641,14 +1773,17 @@ mod tests {
     #[cfg(unix)]
     use std::process::Command;
     use std::sync::Arc;
-    #[cfg(unix)]
     use std::time::Duration;
 
     use futures::StreamExt;
+    use microsandbox_db::DbWriteConnection;
     use microsandbox_db::entity::run as run_entity;
     use microsandbox_db::pool::DbPools;
     use microsandbox_migration::{Migrator, MigratorTrait};
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+    use sea_orm::{
+        ColumnTrait, EntityTrait, QueryFilter, Set, SqliteTransactionMode, TransactionOptions,
+        TransactionTrait,
+    };
     use tempfile::tempdir;
 
     use super::{SpawnMode, sandbox_entity};
@@ -1992,6 +2127,19 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(
+            !LocalContext::compare_and_set_sandbox_status_with_config(
+                pools.write(),
+                sandbox_id,
+                &[SandboxStatus::Stopped],
+                SandboxStatus::Starting,
+                Some("{}"),
+            )
+            .await
+            .unwrap(),
+            "the stale configuration cannot claim a start"
+        );
+
         let claim = || {
             LocalContext::compare_and_set_sandbox_status(
                 pools.write(),
@@ -2109,10 +2257,31 @@ mod tests {
             std::fs::remove_file(&socket).unwrap();
         }
 
-        let (recovered, _) = backend
-            .sandbox_handle_state("abandoned", Some(id))
+        let other_writer = DbWriteConnection::open(
+            &home.path().join("db/msb.db"),
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let writer_lock = other_writer
+            .inner()
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
             .await
             .unwrap();
+        let recover = backend.sandbox_handle_state("abandoned", Some(id));
+        tokio::pin!(recover);
+
+        // Hold the writer longer than the retry backoff but within SQLite's busy timeout.
+        if let Ok(result) = tokio::time::timeout(Duration::from_secs(2), &mut recover).await {
+            panic!("recovery completed while the catalog writer was held: {result:?}");
+        }
+        writer_lock.commit().await.unwrap();
+
+        let (recovered, _) = recover.await.unwrap();
         assert_eq!(recovered.status, SandboxStatus::Crashed);
         let persisted: SandboxConfig = serde_json::from_str(&recovered.config).unwrap();
         assert!(LocalContext::validate_completed_restore(&persisted).is_err());
@@ -2271,12 +2440,15 @@ mod tests {
             .unwrap();
         assert_eq!(run.status, run_entity::RunStatus::Terminated);
         assert!(run.terminated_at.is_some());
-        let guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+        backend.finish_stopped_memory_cleanup().await;
+        // A concurrent child can briefly inherit the lock descriptor before exec.
+        let guard = crate::runtime::acquire_sandbox_lifecycle_guard(
             &backend.config().run_dir(),
             "kill-start",
+            Duration::from_secs(5),
         )
-        .unwrap()
-        .unwrap();
+        .await
+        .expect("acquire lifecycle lock to read retained configuration after kill");
         let selected = microsandbox_runtime::retention::select_stopped_configuration(
             pools.write(),
             &directory,

@@ -503,7 +503,7 @@ for _, e := range entries {
 
 </Accordion>
 
-Read persisted output from the sandbox's `exec.log`. Backed by an on-disk file, so it works for running and stopped sandboxes alike without guest-agent protocol traffic. The default sources are stdout and stderr; add `LogSourceOutput` for PTY-merged output or `LogSourceSystem` for runtime and kernel diagnostics. The same method exists on [`Sandbox`](#sandbox) for callers that don't want to start the sandbox first.
+Read captured sandbox logs. For local sandboxes, this works while running or stopped without contacting the guest agent. See [Logs](/sandboxes/logs) for sources and files. The default sources are stdout and stderr; add `LogSourceOutput` for PTY-merged output or `LogSourceSystem` for runtime and kernel diagnostics. The same method exists on [`Sandbox`](#sandbox) for callers that don't want to start the sandbox first.
 
 <p className="msb-label">Parameters</p>
 
@@ -692,11 +692,13 @@ _, err = sb.Modify(ctx, m.ModifyOptions{
 
 Plan or apply a configuration change. The returned plan labels each change `"live"`, `"next start"`, `"requires restart"`, or `"unsupported"`.
 
+After a successful apply, this sandbox object uses the config the running VM now uses for later execs, the same config a new connect loads. A change saved for the next start is not included until a restart. A change made elsewhere, such as `msb modify` in another process, reaches it only after you connect again.
+
 `CPUs` and `MemoryMiB` resize live within the [`WithMaxCPUs`](#withmaxcpus) / [`WithMaxMemory`](#withmaxmemory) ceilings; raising a ceiling requires a restart.
 
 `RootDiskSizeMiB` grows owned managed and flat ext4 roots live, including checkpoint-backed roots, tmpfs root disks can change in either direction on the next boot, and user-supplied disk images are rejected.
 
-Env and workdir changes affect future execs only. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
+Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
 Secret specs are keyed by stable secret name. Each `SecretModifySpec` selects at most one source (`Env`, `Value`, or `Store`) and may also set `Placeholder`, `AllowedHosts`, and the settings listed under [`SecretModifySpec`](#secretmodifyspec); omitting a source updates only the other supplied fields. Plans expose only safe references and metadata; raw secret values never appear in a plan. Removal is explicit through `SecretsRemove`.
 
@@ -838,7 +840,7 @@ for {
 
 </Accordion>
 
-Start a streaming metrics subscription that delivers a [`Metrics`](#metrics) snapshot every `interval`. Sub-millisecond precision is rounded up; a zero or negative value uses the runtime minimum (~1 ms). Close the returned [`*MetricsStreamHandle`](#metricsstreamhandle) when done.
+Start a streaming metrics subscription that delivers a [`Metrics`](#metrics) snapshot every `interval`. Sub-millisecond precision is rounded up; a zero or negative value uses the runtime minimum (~1 ms). The stream ends once the sandbox stops, after any snapshots buffered while it was running; a restarted sandbox needs a fresh subscription. Close the returned [`*MetricsStreamHandle`](#metricsstreamhandle) when done.
 
 <p className="msb-label">Parameters</p>
 
@@ -2454,7 +2456,7 @@ Live metrics subscription. Call `Close` to release Rust-side resources.
 Recv(ctx)
 ```
 
-Block until the next snapshot arrives. Returns `(nil, nil)` when the stream ends (sandbox exited)
+Block until the next snapshot arrives. Stopping the sandbox ends the stream: `Recv` returns `(nil, nil)` once the sandbox stops, after any snapshots buffered while it was running. A restarted sandbox needs a fresh stream from [`MetricsStream()`](#sb-metricsstream). After `Close` the handle is invalid.
 
 <p className="msb-label">Returns</p>
 
@@ -2617,7 +2619,7 @@ Desired root disk size in MiB. Managed and flat OCI disks are grow-only; applies
 
 `map[string]string`
 
-Environment variables to set for future execs
+Environment variables to set for new commands
 
 #### <span className="msb-hn">EnvRemove</span>
 
@@ -2641,7 +2643,7 @@ Label keys to remove
 
 `string`
 
-Working directory for future execs
+Working directory for new commands; must be an absolute path
 
 #### <span className="msb-hn">Secrets</span>
 
@@ -2666,6 +2668,18 @@ Add/update published mappings; other endpoints stay unchanged
 `[]PortEndpoint`
 
 Remove host endpoints (`Bind`, `HostPort`, `Protocol`); loopback TCP by default
+
+#### <span className="msb-hn">Mounts</span>
+
+`map[string]MountConfig`
+
+Mounts to add keyed by guest path; replaces a mount at the same path. Named volumes must already exist, so creation settings such as a quota are rejected, as are owned mounts. Applies on restart or next start
+
+#### <span className="msb-hn">MountsRemove</span>
+
+`[]string`
+
+Guest paths whose mounts are removed; applies on restart or next start
 
 #### <span className="msb-hn">Policy</span>
 
@@ -2698,7 +2712,7 @@ Desired state for one secret. `Env`, `Value`, and `Store` are mutually exclusive
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>Store</code><span className="msb-type">string</span></div>
-    <div className="msb-param-desc">Reserved for a host-side secret store reference; currently unsupported.</div>
+    <div className="msb-param-desc">OS credential-store reference to resolve when applying the modification.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>Placeholder</code><span className="msb-type">string</span></div>

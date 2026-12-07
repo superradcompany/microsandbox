@@ -70,7 +70,7 @@ impl LocalContext {
             ));
         }
         let pools = self.db().await?;
-        if storage_token(pools.write(), name).await?.is_some() {
+        if Self::has_pending_replacement(pools.read(), name).await? {
             let file = super::open_transition_lock(&self.config().run_dir(), name).await?;
             if !microsandbox_utils::process_lock::try_lock_exclusive(&file)? {
                 return Err(MicrosandboxError::Runtime(format!(
@@ -80,6 +80,14 @@ impl LocalContext {
             self.recover_replacement(name, None).await?;
         }
         Ok(())
+    }
+
+    /// Whether a replacement still owns the name, including before it parks the original row.
+    pub(crate) async fn has_pending_replacement(
+        db: &impl ConnectionTrait,
+        name: &str,
+    ) -> MicrosandboxResult<bool> {
+        Ok(storage_token(db, name).await?.is_some())
     }
 
     /// Caller owns the name transition. An attempt token prevents a returning
@@ -124,15 +132,14 @@ impl LocalContext {
                 )));
             }
             let run_dir = self.config().run_dir();
-            let pid = match current {
-                Some(id) => Self::load_latest_run(pools.read(), id)
-                    .await?
-                    .and_then(|run| run.pid),
+            let run = match current {
+                Some(id) => Self::load_latest_run(pools.read(), id).await?,
                 None => None,
             };
+            let pid = run.as_ref().and_then(|run| run.pid);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let departing = super::super::process_exit::RuntimeExit::capture(
-                pid,
+            let departing = super::super::signals::capture_run_exit(
+                run.as_ref(),
                 &microsandbox_runtime::ipc::lifecycle_lock_path(&run_dir, name),
             )?;
             let _runtime =
@@ -269,7 +276,10 @@ async fn lookup(db: &DbWriteConnection, name: &str) -> MicrosandboxResult<Option
     .transpose()
 }
 
-async fn storage_token(db: &DbWriteConnection, name: &str) -> MicrosandboxResult<Option<String>> {
+async fn storage_token(
+    db: &impl ConnectionTrait,
+    name: &str,
+) -> MicrosandboxResult<Option<String>> {
     if !microsandbox_db::catalog::has_table(db, "sandbox_replacement_storage").await? {
         return Ok(None);
     }
