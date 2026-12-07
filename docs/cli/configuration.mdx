@@ -272,6 +272,7 @@ network:
     query_timeout: "5s"
   tls:
     enabled: true
+    intercepted_ports: [443, 8442]
     bypass: ["*.internal.example"]
     verify_upstream: true
     block_quic: true
@@ -281,7 +282,11 @@ network:
 ```
 </CodeGroup>
 
-A non-empty `allow` list implies deny-by-default egress. `strict` defaults to `true` and requires hostname-based allow rules to use an inspectable request authority. Plain HTTP exposes that authority in `Host`; HTTPS only exposes it when TLS interception is enabled and not bypassed. Without that visibility, strict mode denies HTTPS that would otherwise be allowed only by a hostname rule. Set `strict: false` to opt out. Top-level `ports` is shorthand for `network.ports`; when both are present, the lists are combined and duplicate host ports are rejected.
+A non-empty `allow` list implies deny-by-default egress. `strict` defaults to `true` and requires microsandbox to inspect the request authority when the policy allows a request by hostname. Plain HTTP exposes it in the `Host` header. Strict mode denies HTTPS in this case if TLS interception is disabled on the destination port or bypassed for the hostname. Set `strict: false` to opt out.
+
+When TLS interception is enabled, `network.tls.intercepted_ports` defaults to `[443]`. A custom list replaces the default. Include `443` if you also need to intercept standard HTTPS. On the CLI, pass `--tls-intercept-port` once per port.
+
+Top-level `ports` is shorthand for `network.ports`. When both are present, microsandbox combines the lists and rejects duplicate host ports.
 
 Set `proxy` to an `http://IP:PORT`, `socks4://IP:PORT`, or `socks5://IP:PORT` URL. Authenticated proxies use an object:
 
