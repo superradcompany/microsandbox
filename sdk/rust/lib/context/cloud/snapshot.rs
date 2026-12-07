@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use microsandbox_types::snapshot::{cloud_manifest, legacy::project_cloud_descriptor};
 use microsandbox_types::{
-    CloudAppendGroupCheckpointRequest, CloudCheckpointRemoveResult,
-    CloudCreateSnapshotGroupRequest, CloudCreateSnapshotRequest, CloudHeadUpdate,
-    CloudHeadUpdateReason, CloudPaginated, CloudSetGroupHeadRequest, CloudSnapshot,
-    CloudSnapshotDetails, CloudSnapshotGroupInfo, CloudSnapshotGroupRemoveResult,
-    CloudSnapshotGroupSummary, CloudSnapshotLocation, CloudSnapshotOperation,
-    CloudSnapshotOperationStatus, CloudSnapshotSourceStatus, CloudSnapshotSpec,
+    CloudCheckpointRemoveResult, CloudCreateSnapshotRequest, CloudHeadUpdate,
+    CloudHeadUpdateReason, CloudPaginated, CloudSnapshot, CloudSnapshotDetails,
+    CloudSnapshotGroupInfo, CloudSnapshotGroupMode, CloudSnapshotGroupRemoveResult,
+    CloudSnapshotGroupSummary, CloudSnapshotGroupTarget, CloudSnapshotLocation,
+    CloudSnapshotOperation, CloudSnapshotOperationStatus, CloudSnapshotSourceStatus,
+    CloudSnapshotSpec, CloudUpdateSnapshotGroupRequest,
 };
 use serde::Serialize;
 
@@ -47,6 +47,13 @@ struct SnapshotListQuery<'a> {
     limit: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     cursor: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct SnapshotGroupQuery<'a> {
+    group: &'a str,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -127,8 +134,8 @@ impl SnapshotOps for RemoteContext {
             let update = self
                 .set_snapshot_group_head(
                     group,
-                    &CloudSetGroupHeadRequest {
-                        member: member.map(ToOwned::to_owned),
+                    &CloudUpdateSnapshotGroupRequest {
+                        head: member.map(ToOwned::to_owned),
                     },
                 )
                 .await?;
@@ -216,15 +223,21 @@ impl SnapshotOps for RemoteContext {
                 MicrosandboxError::InvalidConfig("snapshot group name is required".into())
             })?;
             let sandbox_id = cloud_sandbox_id(&source_id)?.to_string();
-            let checkpoint_name = (!config.name.is_empty()).then_some(config.name);
-            let request = CloudCreateSnapshotGroupRequest {
-                name: group,
-                sandbox_id,
-                checkpoint_name,
-                labels: config.labels.into_iter().collect(),
-                record_integrity: config.record_integrity,
+            let request = CloudCreateSnapshotRequest::Disk {
+                snapshot: CloudSnapshotSpec {
+                    sandbox_id: Some(sandbox_id),
+                    name: config.name,
+                    group: Some(CloudSnapshotGroupTarget {
+                        name: group,
+                        mode: CloudSnapshotGroupMode::Create,
+                    }),
+                    dest_dir: None,
+                    labels: config.labels.into_iter().collect(),
+                    force: false,
+                    record_integrity: config.record_integrity,
+                },
             };
-            let operation = self.create_snapshot_group(&request).await?;
+            let operation = self.create_snapshot(&request).await?;
             let (snapshot, head_update) = self.wait_for_snapshot_with_head(operation).await?;
             snapshot_from_cloud(backend, snapshot, head_update)
         })
@@ -254,14 +267,21 @@ impl SnapshotOps for RemoteContext {
                         .await?
                 }
             };
-            let checkpoint_name = (!config.name.is_empty()).then_some(config.name);
-            let request = CloudAppendGroupCheckpointRequest {
-                sandbox_id: explicit_sandbox_id,
-                checkpoint_name,
-                labels: config.labels.into_iter().collect(),
-                record_integrity: config.record_integrity,
+            let request = CloudCreateSnapshotRequest::Disk {
+                snapshot: CloudSnapshotSpec {
+                    sandbox_id: explicit_sandbox_id,
+                    name: config.name,
+                    group: Some(CloudSnapshotGroupTarget {
+                        name: group,
+                        mode: CloudSnapshotGroupMode::Append,
+                    }),
+                    dest_dir: None,
+                    labels: config.labels.into_iter().collect(),
+                    force: false,
+                    record_integrity: config.record_integrity,
+                },
             };
-            let operation = self.append_group_checkpoint(&group, &request).await?;
+            let operation = self.create_snapshot(&request).await?;
             let (snapshot, head_update) = self.wait_for_snapshot_with_head(operation).await?;
             snapshot_from_cloud(backend, snapshot, head_update)
         })
@@ -286,8 +306,8 @@ impl SnapshotOps for RemoteContext {
             let update = self
                 .set_snapshot_group_head(
                     group,
-                    &CloudSetGroupHeadRequest {
-                        member: Some(id.as_str().to_string()),
+                    &CloudUpdateSnapshotGroupRequest {
+                        head: Some(id.as_str().to_string()),
                     },
                 )
                 .await?;
@@ -309,8 +329,8 @@ impl SnapshotOps for RemoteContext {
                 let update = self
                     .set_snapshot_group_head(
                         group,
-                        &CloudSetGroupHeadRequest {
-                            member: Some(member.to_string()),
+                        &CloudUpdateSnapshotGroupRequest {
+                            head: Some(member.to_string()),
                         },
                     )
                     .await?;
@@ -639,41 +659,6 @@ impl RemoteContext {
         }
     }
 
-    async fn create_snapshot_group(
-        &self,
-        request: &CloudCreateSnapshotGroupRequest,
-    ) -> MicrosandboxResult<CloudSnapshotOperation> {
-        let url = format!("{}/v1/snapshot-groups", self.inner.url);
-        let response = self
-            .request(reqwest::Method::POST, &url)
-            .json(request)
-            .send()
-            .await
-            .map_err(|error| cloud_io_error("POST /v1/snapshot-groups", error))?;
-        decode_json(response, "POST /v1/snapshot-groups").await
-    }
-
-    async fn append_group_checkpoint(
-        &self,
-        group: &str,
-        request: &CloudAppendGroupCheckpointRequest,
-    ) -> MicrosandboxResult<CloudSnapshotOperation> {
-        let url = format!(
-            "{}/v1/snapshot-groups/{}/checkpoints",
-            self.inner.url,
-            urlencoding(group)
-        );
-        let response = self
-            .request(reqwest::Method::POST, &url)
-            .json(request)
-            .send()
-            .await
-            .map_err(|error| {
-                cloud_io_error("POST /v1/snapshot-groups/:group/checkpoints", error)
-            })?;
-        decode_json(response, "POST /v1/snapshot-groups/:group/checkpoints").await
-    }
-
     async fn get_snapshot_group(&self, group: &str) -> MicrosandboxResult<CloudSnapshotGroupInfo> {
         let url = format!(
             "{}/v1/snapshot-groups/{}",
@@ -697,6 +682,7 @@ impl RemoteContext {
             let query = SnapshotListQuery {
                 limit: SNAPSHOT_LIST_PAGE_SIZE,
                 cursor: cursor.as_deref(),
+                group: None,
             };
             let response = self
                 .request(reqwest::Method::GET, &url)
@@ -723,25 +709,20 @@ impl RemoteContext {
         let mut cursor: Option<String> = None;
 
         loop {
-            let url = format!(
-                "{}/v1/snapshot-groups/{}/checkpoints",
-                self.inner.url,
-                urlencoding(group)
-            );
+            let url = format!("{}/v1/snapshots", self.inner.url);
             let query = SnapshotListQuery {
                 limit: SNAPSHOT_LIST_PAGE_SIZE,
                 cursor: cursor.as_deref(),
+                group: Some(group),
             };
             let response = self
                 .request(reqwest::Method::GET, &url)
                 .query(&query)
                 .send()
                 .await
-                .map_err(|error| {
-                    cloud_io_error("GET /v1/snapshot-groups/:group/checkpoints", error)
-                })?;
+                .map_err(|error| cloud_io_error("GET /v1/snapshots?group=:group", error))?;
             let page: CloudPaginated<CloudSnapshot> =
-                decode_json(response, "GET /v1/snapshot-groups/:group/checkpoints").await?;
+                decode_json(response, "GET /v1/snapshots?group=:group").await?;
             members.extend(page.data);
 
             let Some(next) = page.next_cursor else {
@@ -757,32 +738,28 @@ impl RemoteContext {
         member: &str,
     ) -> MicrosandboxResult<CloudSnapshot> {
         let url = format!(
-            "{}/v1/snapshot-groups/{}/checkpoints/{}",
+            "{}/v1/snapshots/by-name/{}",
             self.inner.url,
-            urlencoding(group),
             urlencoding(member)
         );
         let response = self
             .request(reqwest::Method::GET, &url)
+            .query(&SnapshotGroupQuery { group })
             .send()
             .await
             .map_err(|error| {
-                cloud_io_error("GET /v1/snapshot-groups/:group/checkpoints/:member", error)
+                cloud_io_error("GET /v1/snapshots/by-name/:member?group=:group", error)
             })?;
-        decode_json(
-            response,
-            "GET /v1/snapshot-groups/:group/checkpoints/:member",
-        )
-        .await
+        decode_json(response, "GET /v1/snapshots/by-name/:member?group=:group").await
     }
 
     async fn set_snapshot_group_head(
         &self,
         group: &str,
-        request: &CloudSetGroupHeadRequest,
+        request: &CloudUpdateSnapshotGroupRequest,
     ) -> MicrosandboxResult<CloudHeadUpdate> {
         let url = format!(
-            "{}/v1/snapshot-groups/{}/head",
+            "{}/v1/snapshot-groups/{}",
             self.inner.url,
             urlencoding(group)
         );
@@ -791,8 +768,8 @@ impl RemoteContext {
             .json(request)
             .send()
             .await
-            .map_err(|error| cloud_io_error("PATCH /v1/snapshot-groups/:group/head", error))?;
-        decode_json(response, "PATCH /v1/snapshot-groups/:group/head").await
+            .map_err(|error| cloud_io_error("PATCH /v1/snapshot-groups/:group", error))?;
+        decode_json(response, "PATCH /v1/snapshot-groups/:group").await
     }
 
     async fn delete_snapshot_group(
@@ -818,24 +795,21 @@ impl RemoteContext {
         member: &str,
     ) -> MicrosandboxResult<CloudCheckpointRemoveResult> {
         let url = format!(
-            "{}/v1/snapshot-groups/{}/checkpoints/{}",
+            "{}/v1/snapshots/by-name/{}",
             self.inner.url,
-            urlencoding(group),
             urlencoding(member)
         );
         let response = self
             .request(reqwest::Method::DELETE, &url)
+            .query(&SnapshotGroupQuery { group })
             .send()
             .await
             .map_err(|error| {
-                cloud_io_error(
-                    "DELETE /v1/snapshot-groups/:group/checkpoints/:member",
-                    error,
-                )
+                cloud_io_error("DELETE /v1/snapshots/by-name/:member?group=:group", error)
             })?;
         decode_json(
             response,
-            "DELETE /v1/snapshot-groups/:group/checkpoints/:member",
+            "DELETE /v1/snapshots/by-name/:member?group=:group",
         )
         .await
     }
@@ -908,6 +882,7 @@ impl RemoteContext {
             let query = SnapshotListQuery {
                 limit: SNAPSHOT_LIST_PAGE_SIZE,
                 cursor: cursor.as_deref(),
+                group: None,
             };
             let response = self
                 .request(reqwest::Method::GET, &url)
@@ -1044,8 +1019,9 @@ fn cloud_snapshot_request(
     config: SnapshotConfig,
 ) -> CloudCreateSnapshotRequest {
     let snapshot = CloudSnapshotSpec {
-        sandbox_id,
+        sandbox_id: Some(sandbox_id),
         name: config.name,
+        group: None,
         dest_dir: config.dest_dir,
         labels: config.labels.into_iter().collect::<BTreeMap<_, _>>(),
         force: config.force,
@@ -1750,6 +1726,7 @@ mod tests {
             changed: true,
         };
         let remove_ckpt = CloudCheckpointRemoveResult {
+            message: Some("Snapshot deleted".into()),
             id: snap_id.clone(),
             head_update: Some(clear_update.clone()),
             warnings: Vec::new(),
@@ -1757,7 +1734,7 @@ mod tests {
 
         let responses = vec![
             (
-                "POST /v1/snapshot-groups HTTP/1.1",
+                "POST /v1/snapshots HTTP/1.1",
                 "202 Accepted",
                 serde_json::to_string(&create_op).unwrap(),
             ),
@@ -1767,12 +1744,12 @@ mod tests {
                 serde_json::to_string(&group_info).unwrap(),
             ),
             (
-                "PATCH /v1/snapshot-groups/app/head HTTP/1.1",
+                "PATCH /v1/snapshot-groups/app HTTP/1.1",
                 "200 OK",
                 serde_json::to_string(&clear_update).unwrap(),
             ),
             (
-                "DELETE /v1/snapshot-groups/app/checkpoints/00000000-0000-0000-0000-000000000101 HTTP/1.1",
+                "DELETE /v1/snapshots/by-name/00000000-0000-0000-0000-000000000101?group=app HTTP/1.1",
                 "200 OK",
                 serde_json::to_string(&remove_ckpt).unwrap(),
             ),

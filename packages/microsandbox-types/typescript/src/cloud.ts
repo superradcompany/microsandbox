@@ -889,12 +889,20 @@ export type CloudCreateSnapshotRequest = {
   "kind": "disk";
   /**
    * Immutable identifier of the sandbox to capture.
+   *
+   * Required for standalone snapshots, host-volume snapshots, and `group.mode = "create"`.
+   * Optional for `group.mode = "append"` (uses the group's bound source sandbox when omitted;
+   * must match that binding when provided).
    */
-  sandbox_id: string;
+  sandbox_id?: string | null;
   /**
-   * Snapshot name.
+   * Snapshot name (optional when `group` is set; server generates one when empty or omitted).
    */
   name: string;
+  /**
+   * Optional snapshot group target for creating a group or appending a checkpoint.
+   */
+  group?: CloudSnapshotGroupTarget | null;
   /**
    * Directory on a mounted host volume to write the artifact into. `None`
    * stores the snapshot in managed snapshot storage.
@@ -917,12 +925,20 @@ export type CloudCreateSnapshotRequest = {
 export type CloudSnapshotSpec = {
   /**
    * Immutable identifier of the sandbox to capture.
+   *
+   * Required for standalone snapshots, host-volume snapshots, and `group.mode = "create"`.
+   * Optional for `group.mode = "append"` (uses the group's bound source sandbox when omitted;
+   * must match that binding when provided).
    */
-  sandbox_id: string;
+  sandbox_id?: string | null;
   /**
-   * Snapshot name.
+   * Snapshot name (optional when `group` is set; server generates one when empty or omitted).
    */
   name: string;
+  /**
+   * Optional snapshot group target for creating a group or appending a checkpoint.
+   */
+  group?: CloudSnapshotGroupTarget | null;
   /**
    * Directory on a mounted host volume to write the artifact into. `None`
    * stores the snapshot in managed snapshot storage.
@@ -941,6 +957,19 @@ export type CloudSnapshotSpec = {
    */
   record_integrity?: boolean;
 };
+
+export type CloudSnapshotGroupTarget = {
+  /**
+   * Snapshot group name (for `create`) or group name/UUID (for `append`).
+   */
+  name: string;
+  /**
+   * Whether to create a new group or append a checkpoint to an existing group.
+   */
+  mode: CloudSnapshotGroupMode;
+};
+
+export type CloudSnapshotGroupMode = "create" | "append";
 
 export type CloudSnapshot = {
   "kind": "disk";
@@ -1090,53 +1119,11 @@ export type CloudSnapshotOperationStatus =
 
 export type CloudSnapshotKind = "disk";
 
-export type CloudCreateSnapshotGroupRequest = {
-  /**
-   * Organization-unique name for the new snapshot group.
-   */
-  name: string;
-  /**
-   * Immutable identifier of the sandbox bound to this group.
-   */
-  sandbox_id: string;
-  /**
-   * Optional group-local name for the initial checkpoint.
-   */
-  checkpoint_name?: string | null;
-  /**
-   * User-defined labels stored on the initial checkpoint.
-   */
-  labels?: { [key in string]: string };
-  /**
-   * Record payload integrity metadata during capture.
-   */
-  record_integrity?: boolean;
-};
-
-export type CloudAppendGroupCheckpointRequest = {
-  /**
-   * Optional expected source sandbox identifier; must match the group's binding if provided.
-   */
-  sandbox_id?: string | null;
-  /**
-   * Optional group-local name for the new checkpoint.
-   */
-  checkpoint_name?: string | null;
-  /**
-   * User-defined labels stored on the new checkpoint.
-   */
-  labels?: { [key in string]: string };
-  /**
-   * Record payload integrity metadata during capture.
-   */
-  record_integrity?: boolean;
-};
-
-export type CloudSetGroupHeadRequest = {
+export type CloudUpdateSnapshotGroupRequest = {
   /**
    * Group member selector (name, UUID, or `snap_...`), or `None` to clear head selection.
    */
-  member: string | null;
+  head: string | null;
 };
 
 export type CloudSnapshotGroupSummary = {
@@ -1291,11 +1278,15 @@ export type CloudSnapshotGroupRemoveResult = {
 
 export type CloudCheckpointRemoveResult = {
   /**
+   * Human-readable status message for backward compatibility with legacy delete callers.
+   */
+  message?: string | null;
+  /**
    * Stable checkpoint ID (`snap_...`) removed by this operation.
    */
   id: string;
   /**
-   * Group head decision committed atomically with removal.
+   * Group head decision committed atomically with removal, when deleting a group member.
    */
   head_update: CloudHeadUpdate | null;
   /**

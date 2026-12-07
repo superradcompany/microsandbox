@@ -23,15 +23,47 @@ pub enum CloudSnapshotKind {
     Disk,
 }
 
+/// Mode for targeting a named snapshot group on `POST /v1/snapshots`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudSnapshotGroupMode {
+    /// Create a new snapshot group bound to `sandbox_id` and capture its initial checkpoint.
+    Create,
+    /// Append a new checkpoint to an existing snapshot group using its bound source sandbox.
+    Append,
+}
+
+/// Optional group target attached to a `POST /v1/snapshots` capture request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CloudSnapshotGroupTarget {
+    /// Snapshot group name (for `create`) or group name/UUID (for `append`).
+    pub name: String,
+    /// Whether to create a new group or append a checkpoint to an existing group.
+    pub mode: CloudSnapshotGroupMode,
+}
+
 /// Settings shared by every cloud snapshot capture kind.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CloudSnapshotSpec {
     /// Immutable identifier of the sandbox to capture.
-    pub sandbox_id: String,
-    /// Snapshot name.
+    ///
+    /// Required for standalone snapshots, host-volume snapshots, and `group.mode = "create"`.
+    /// Optional for `group.mode = "append"` (uses the group's bound source sandbox when omitted;
+    /// must match that binding when provided).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
+    /// Snapshot name (optional when `group` is set; server generates one when empty or omitted).
+    #[serde(default)]
     pub name: String,
+    /// Optional snapshot group target for creating a group or appending a checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<CloudSnapshotGroupTarget>,
     /// Directory on a mounted host volume to write the artifact into. `None`
     /// stores the snapshot in managed snapshot storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,53 +343,14 @@ pub struct CloudSnapshotGroupInfo {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Request body to create a new cloud snapshot group with its initial checkpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Request body to update a cloud snapshot group's metadata (such as selected head).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct CloudCreateSnapshotGroupRequest {
-    /// Organization-unique name for the new snapshot group.
-    pub name: String,
-    /// Immutable identifier of the sandbox bound to this group.
-    pub sandbox_id: String,
-    /// Optional group-local name for the initial checkpoint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint_name: Option<String>,
-    /// User-defined labels stored on the initial checkpoint.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub labels: BTreeMap<String, String>,
-    /// Record payload integrity metadata during capture.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub record_integrity: bool,
-}
-
-/// Request body to append a checkpoint to an existing cloud snapshot group.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct CloudAppendGroupCheckpointRequest {
-    /// Optional expected source sandbox identifier; must match the group's binding if provided.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_id: Option<String>,
-    /// Optional group-local name for the new checkpoint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint_name: Option<String>,
-    /// User-defined labels stored on the new checkpoint.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub labels: BTreeMap<String, String>,
-    /// Record payload integrity metadata during capture.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub record_integrity: bool,
-}
-
-/// Request body to select or clear a cloud snapshot group's head.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct CloudSetGroupHeadRequest {
+pub struct CloudUpdateSnapshotGroupRequest {
     /// Group member selector (name, UUID, or `snap_...`), or `None` to clear head selection.
     #[serde(default)]
-    pub member: Option<String>,
+    pub head: Option<String>,
 }
 
 /// Response body returned when removing an entire cloud snapshot group.
@@ -376,14 +369,17 @@ pub struct CloudSnapshotGroupRemoveResult {
     pub warnings: Vec<String>,
 }
 
-/// Response body returned when removing one checkpoint from a cloud snapshot group.
+/// Response body returned when removing one managed snapshot or group checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CloudCheckpointRemoveResult {
+    /// Human-readable status message for backward compatibility with legacy delete callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     /// Stable checkpoint ID (`snap_...`) removed by this operation.
     pub id: String,
-    /// Group head decision committed atomically with removal.
+    /// Group head decision committed atomically with removal, when deleting a group member.
     #[serde(default)]
     pub head_update: Option<CloudHeadUpdate>,
     /// Non-fatal cleanup notes, if any.

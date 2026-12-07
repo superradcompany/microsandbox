@@ -912,8 +912,9 @@ fn in_flight_snapshot_operation_defaults_result_fields() {
 fn create_snapshot_request_serializes_approved_shape() {
     let request = CloudCreateSnapshotRequest::Disk {
         snapshot: CloudSnapshotSpec {
-            sandbox_id: "00000000-0000-0000-0000-000000000002".into(),
+            sandbox_id: Some("00000000-0000-0000-0000-000000000002".into()),
             name: "post-setup".into(),
+            group: None,
             dest_dir: Some("/mnt/snapshots".into()),
             labels: BTreeMap::from([("owner".into(), "alice".into())]),
             force: true,
@@ -946,7 +947,10 @@ fn create_snapshot_request_requires_sandbox_and_name_and_defaults_the_rest() {
 
     assert_eq!(request.kind(), CloudSnapshotKind::Disk);
     let request = request.snapshot_spec();
-    assert_eq!(request.sandbox_id, "00000000-0000-0000-0000-000000000002");
+    assert_eq!(
+        request.sandbox_id.as_deref(),
+        Some("00000000-0000-0000-0000-000000000002")
+    );
     assert_eq!(request.name, "post-setup");
     assert!(request.dest_dir.is_none());
     assert!(request.labels.is_empty());
@@ -966,17 +970,21 @@ fn create_snapshot_request_requires_sandbox_and_name_and_defaults_the_rest() {
         })
     );
 
-    let missing_sandbox = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
+    let omitted_sandbox = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
         "kind": "disk",
         "name": "post-setup",
-    }));
-    assert!(missing_sandbox.is_err());
+        "group": { "name": "app", "mode": "append" },
+    }))
+    .unwrap();
+    assert!(omitted_sandbox.snapshot_spec().sandbox_id.is_none());
 
-    let missing_name = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
+    let omitted_name = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
         "kind": "disk",
         "sandbox_id": "00000000-0000-0000-0000-000000000002",
-    }));
-    assert!(missing_name.is_err());
+        "group": { "name": "app", "mode": "create" },
+    }))
+    .unwrap();
+    assert!(omitted_name.snapshot_spec().name.is_empty());
 
     let missing_kind = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
         "sandbox_id": "00000000-0000-0000-0000-000000000002",
@@ -996,8 +1004,9 @@ fn create_snapshot_request_requires_sandbox_and_name_and_defaults_the_rest() {
         "kind": "disk",
         "source_sandbox": "00000000-0000-0000-0000-000000000002",
         "name": "post-setup",
-    }));
-    assert!(legacy_source.is_err());
+    }))
+    .unwrap();
+    assert!(legacy_source.snapshot_spec().sandbox_id.is_none());
 }
 
 #[test]
@@ -1241,17 +1250,31 @@ fn typed_cloud_create_ignores_fields_from_inactive_sources_without_falling_back(
 
 #[test]
 fn cloud_snapshot_group_wire_types_round_trip() {
-    let create = CloudCreateSnapshotGroupRequest {
-        name: "app-history".into(),
-        sandbox_id: "00000000-0000-0000-0000-000000000010".into(),
-        checkpoint_name: Some("v1".into()),
-        labels: BTreeMap::from([("env".into(), "staging".into())]),
-        record_integrity: false,
+    let create = CloudCreateSnapshotRequest::Disk {
+        snapshot: CloudSnapshotSpec {
+            sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
+            name: "v1".into(),
+            group: Some(CloudSnapshotGroupTarget {
+                name: "app-history".into(),
+                mode: CloudSnapshotGroupMode::Create,
+            }),
+            dest_dir: None,
+            labels: BTreeMap::from([("env".into(), "staging".into())]),
+            force: false,
+            record_integrity: false,
+        },
     };
-    let round_tripped: CloudCreateSnapshotGroupRequest =
+    let round_tripped: CloudCreateSnapshotRequest =
         serde_json::from_value(serde_json::to_value(&create).unwrap()).unwrap();
-    assert_eq!(round_tripped.name, "app-history");
-    assert_eq!(round_tripped.checkpoint_name.as_deref(), Some("v1"));
+    let spec = round_tripped.snapshot_spec();
+    assert_eq!(spec.name, "v1");
+    assert_eq!(
+        spec.group,
+        Some(CloudSnapshotGroupTarget {
+            name: "app-history".into(),
+            mode: CloudSnapshotGroupMode::Create,
+        })
+    );
 
     let head = CloudHeadUpdate {
         group: "app-history".into(),
@@ -1299,13 +1322,36 @@ fn cloud_snapshot_group_wire_types_round_trip() {
         missing_source
     );
 
-    let append = CloudAppendGroupCheckpointRequest {
-        sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
-        checkpoint_name: Some("after-migrate".into()),
-        labels: Default::default(),
-        record_integrity: false,
+    let append = CloudCreateSnapshotRequest::Disk {
+        snapshot: CloudSnapshotSpec {
+            sandbox_id: None,
+            name: "after-migrate".into(),
+            group: Some(CloudSnapshotGroupTarget {
+                name: "app-history".into(),
+                mode: CloudSnapshotGroupMode::Append,
+            }),
+            dest_dir: None,
+            labels: Default::default(),
+            force: false,
+            record_integrity: false,
+        },
     };
     let append_json = serde_json::to_value(&append).unwrap();
-    assert_eq!(append_json["checkpoint_name"], "after-migrate");
-    assert!(append_json.get("name").is_none());
+    assert_eq!(append_json["name"], "after-migrate");
+    assert_eq!(append_json["group"]["name"], "app-history");
+    assert_eq!(append_json["group"]["mode"], "append");
+    assert!(append_json.get("sandbox_id").is_none());
+
+    let patch_head = CloudUpdateSnapshotGroupRequest {
+        head: Some("after-migrate".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&patch_head).unwrap(),
+        serde_json::json!({ "head": "after-migrate" })
+    );
+    let clear_head = CloudUpdateSnapshotGroupRequest { head: None };
+    assert_eq!(
+        serde_json::to_value(&clear_head).unwrap(),
+        serde_json::json!({ "head": null })
+    );
 }
