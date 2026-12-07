@@ -938,25 +938,31 @@ an `UnsupportedError` before restore starts.
 ## Remote context compute selection
 
 The SDK exposes `ComputeType`; `CloudComputeType` remains a deprecated SDK
-re-export for existing callers. The shared HTTP contract type and its serialized
-values are unchanged.
+re-export for existing callers. The canonical serialized compute types are
+`shared` and `performance`; readers and language bindings still accept
+`standard` as an alias for `performance` and emit `performance` on the wire.
+In Rust, `ComputeType::Standard` remains a deprecated associated constant for
+qualified expressions and patterns. `use ComputeType::Standard` imports must
+switch to `Performance`.
 
 Remote contexts optionally capture `ComputeType` for new sandbox creates
-and snapshot restores. The HTTP create body sends `compute: {"type": "standard"}`
-or `compute: {"type": "shared"}` beside the nested `spec`. Unset contexts omit
-`compute`, preserving the server default. Derivation retains the captured choice
-unless explicitly overridden. Existing sandboxes, local launch contracts, saved
-sandbox configuration, catalogs, and snapshot formats are unchanged.
+and snapshot restores. The HTTP create body sends `compute: {"type": "shared"}`
+or `compute: {"type": "performance"}` beside the nested `spec`. Unset contexts
+omit `compute` to use the server default. `CloudCompute` and `CloudComputeType`
+no longer implement `Default`, so `compute: {}` fails `CloudCompute`
+deserialization. Derivation retains the captured choice unless explicitly
+overridden. Existing sandboxes, local launch contracts, saved sandbox
+configuration, catalogs, and snapshot formats are unchanged.
 
 This uses #2058's nested create contract, already supported by the Cloud request
-reader alongside previous flat requests. Servers that only accept flat requests
-cannot accept this candidate's nested create body; deploy the matching server
-first. There is no retry with a flat request or silently omitted compute choice.
-Binding JSON accepts only `standard` and `shared` and rejects compute options on
-local contexts. Older native bindings reject the new `computeType` option as an
-unknown field rather than dropping it. Local SDK/runtime compatibility is
-unaffected by this option; historical runtime validation is separate from the
-HTTP request tests.
+reader alongside previous flat requests. Servers that do not recognize
+`performance` reject explicit `performance` requests, including requests built
+from the legacy `standard` alias. Deploy the matching server first. There is no retry with a flat request or silently
+omitted compute choice. Binding JSON accepts `shared`, `performance`, and the
+legacy `standard` alias, and rejects compute options on local contexts. Older
+native bindings reject the new `computeType` option as an unknown field rather
+than dropping it. Local SDK/runtime compatibility is unaffected by this option;
+historical runtime validation is separate from the HTTP request tests.
 
 ## Remote destination naming
 
