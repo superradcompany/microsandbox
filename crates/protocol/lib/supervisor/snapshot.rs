@@ -31,6 +31,19 @@ pub struct SnapshotCaptureOptions {
     pub full: bool,
 }
 
+/// Group admission mode for a supervised snapshot capture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotCaptureMode {
+    /// Legacy create-or-append semantics (`SnapshotOps::create`).
+    #[default]
+    Legacy,
+    /// Create a brand-new named snapshot group, rejecting existing groups (`SnapshotOps::create_group`).
+    NewGroup,
+    /// Append a checkpoint to an already-existing group, rejecting missing groups (`SnapshotOps::checkpoint`).
+    ExistingGroup,
+}
+
 /// Head outcome reported by a supervised snapshot capture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotHeadUpdate {
@@ -75,6 +88,14 @@ pub enum SnapshotHeadUpdateReason {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl SnapshotCaptureMode {
+    /// Return true for the default legacy mode so wire serialization stays unchanged for older peers.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+}
 
 impl SnapshotCaptureOptions {
     /// Validate host path syntax without touching storage or reserving a sandbox.

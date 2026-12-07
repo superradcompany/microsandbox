@@ -758,9 +758,9 @@ pub struct CreateSnapshotIntent {
     pub sandbox: SandboxLocator,
     /// Capture and publication choices owned by the supervisor request contract.
     pub options: SnapshotCaptureOptions,
-    /// Require creating a brand-new snapshot group, rejecting collisions instead of appending.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub create_new_group: bool,
+    /// Group admission mode: legacy create-or-append, brand-new group, or existing group only.
+    #[serde(default, skip_serializing_if = "super::SnapshotCaptureMode::is_legacy")]
+    pub capture_mode: super::SnapshotCaptureMode,
 }
 
 /// Terminal result of publishing a supervised local snapshot.

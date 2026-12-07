@@ -288,22 +288,15 @@ impl SnapshotOps for LocalContext {
             {
                 if let Some(group_name) = config.group.as_deref() {
                     group::validate_group_name(group_name)?;
-                    let root = config
-                        .dest_dir
-                        .clone()
-                        .unwrap_or_else(|| self.snapshots_dir());
-                    if root
-                        .join(group_name)
-                        .join(group::GROUP_FILENAME)
-                        .try_exists()?
-                    {
-                        return Err(MicrosandboxError::SnapshotAlreadyExists(
-                            group_name.to_owned(),
-                        ));
-                    }
                 }
-                return crate::supervisor::create_snapshot(backend, self, sandbox, config, true)
-                    .await;
+                return crate::supervisor::create_snapshot(
+                    backend,
+                    self,
+                    sandbox,
+                    config,
+                    microsandbox_protocol::supervisor::SnapshotCaptureMode::NewGroup,
+                )
+                .await;
             }
             from_artifact(
                 backend,
@@ -469,8 +462,14 @@ impl SnapshotOps for LocalContext {
             if let Some(sandbox) =
                 crate::supervisor::supervised_locator(self, &config.source_sandbox, None).await?
             {
-                return crate::supervisor::create_snapshot(backend, self, sandbox, config, false)
-                    .await;
+                return crate::supervisor::create_snapshot(
+                    backend,
+                    self,
+                    sandbox,
+                    config,
+                    microsandbox_protocol::supervisor::SnapshotCaptureMode::ExistingGroup,
+                )
+                .await;
             }
             from_artifact(backend, create::create_checkpoint(self, config).await?)
         })
@@ -486,8 +485,14 @@ impl SnapshotOps for LocalContext {
             if let Some(sandbox) =
                 crate::supervisor::supervised_locator(self, &config.source_sandbox, None).await?
             {
-                return crate::supervisor::create_snapshot(backend, self, sandbox, config, false)
-                    .await;
+                return crate::supervisor::create_snapshot(
+                    backend,
+                    self,
+                    sandbox,
+                    config,
+                    microsandbox_protocol::supervisor::SnapshotCaptureMode::Legacy,
+                )
+                .await;
             }
             from_artifact(backend, create::create_snapshot(self, config).await?)
         })
@@ -508,8 +513,14 @@ impl SnapshotOps for LocalContext {
             )
             .await?
             {
-                return crate::supervisor::create_snapshot(backend, self, sandbox, config, false)
-                    .await;
+                return crate::supervisor::create_snapshot(
+                    backend,
+                    self,
+                    sandbox,
+                    config,
+                    microsandbox_protocol::supervisor::SnapshotCaptureMode::Legacy,
+                )
+                .await;
             }
             from_artifact(
                 backend,

@@ -139,34 +139,35 @@ Confirm that three matching executables live in the same bin directory (default 
   <Step title="Run the supervisor as a systemd --user service">
     Running `msb supervisor serve` under a `systemd --user` service gives it a clean delegated cgroup v2 subtree, keeps VMs alive across supervisor restarts, and raises the file-descriptor ceiling above SSH's default `1024`.
 
-    Create a tiny launcher script that satisfies Linux cgroup v2's *no-internal-process* rule (moving the supervisor process into a `svc/` child cgroup so sibling `jails/` can enable `memory`, `pids`, `cpu`, and `io` controllers):
+    Create a tiny launcher script that satisfies Linux cgroup v2's *no-internal-process* rule (moving the supervisor process into a `svc/` child cgroup so sibling `jails/` can enable `memory`, `pids`, `cpu`, and `io` controllers). Bake the resolved absolute `msb` path into the script because `systemd --user` services do not load your login shell `PATH`, and pass `--info` so startup and jail readiness diagnostics are recorded in the systemd journal:
 
     <CodeGroup>
     ```bash Shell
     mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
+    MSB_BIN="$(readlink -f "$(command -v msb)")"
 
-    cat > "$HOME/.local/bin/msb-supervisor-launch" <<'EOF'
+    cat > "$HOME/.local/bin/msb-supervisor-launch" <<EOF
     #!/usr/bin/env bash
     set -euo pipefail
 
-    CGROUP_REL="$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)"
-    UNIT_CG="/sys/fs/cgroup${CGROUP_REL}"
+    CGROUP_REL="\$(awk -F: '\$1 == "0" { print \$3 }' /proc/self/cgroup)"
+    UNIT_CG="/sys/fs/cgroup\${CGROUP_REL}"
 
-    mkdir -p "${UNIT_CG}/svc" "${UNIT_CG}/jails"
-    chmod 700 "${UNIT_CG}/svc" "${UNIT_CG}/jails"
+    mkdir -p "\${UNIT_CG}/svc" "\${UNIT_CG}/jails"
+    chmod 700 "\${UNIT_CG}/svc" "\${UNIT_CG}/jails"
 
     # Move this shell (and soon msb supervisor) into svc/ before enabling controllers.
-    echo $$ > "${UNIT_CG}/svc/cgroup.procs"
+    echo \$\$ > "\${UNIT_CG}/svc/cgroup.procs"
 
     # Enable every available delegated controller needed by jailed runs.
     for ctrl in memory pids cpu io; do
-      if grep -qw "$ctrl" "${UNIT_CG}/cgroup.controllers"; then
-        echo "+${ctrl}" > "${UNIT_CG}/cgroup.subtree_control" 2>/dev/null || true
-        echo "+${ctrl}" > "${UNIT_CG}/jails/cgroup.subtree_control" 2>/dev/null || true
+      if grep -qw "\$ctrl" "\${UNIT_CG}/cgroup.controllers"; then
+        echo "+\${ctrl}" > "\${UNIT_CG}/cgroup.subtree_control" 2>/dev/null || true
+        echo "+\${ctrl}" > "\${UNIT_CG}/jails/cgroup.subtree_control" 2>/dev/null || true
       fi
     done
 
-    exec "$(command -v msb)" supervisor serve --launch-profile service-managed
+    exec "${MSB_BIN}" --info supervisor serve --launch-profile service-managed
     EOF
     chmod 700 "$HOME/.local/bin/msb-supervisor-launch"
     ```
@@ -215,7 +216,7 @@ Confirm that three matching executables live in the same bin directory (default 
   </Step>
 
   <Step title="Verify readiness and run your first jailed sandbox">
-    Confirm `msb doctor` and `msb supervisor status` both report `linux-jail-v1` ready:
+    Run `msb doctor` for preliminary config/path checks, then confirm live readiness with `msb supervisor status`:
 
     <CodeGroup>
     ```bash Shell
@@ -224,7 +225,7 @@ Confirm that three matching executables live in the same bin directory (default 
     ```
     </CodeGroup>
 
-    You should see `Isolation profiles: none, linux-jail-v1` in `msb supervisor status`.
+    You should see `Isolation profiles: none, linux-jail-v1` in `msb supervisor status`. If `linux-jail-v1` is not listed, inspect the service journal with `journalctl --user -u msb-supervisor.service -n 50 --no-pager`.
 
     Launch a jailed sandbox and run a command inside it:
 
@@ -281,7 +282,7 @@ Two deliberate differences to know upfront:
 
 | Error or symptom | Cause | How to fix |
 | --- | --- | --- |
-| `unsupported_isolation_profile: ...` | The supervisor could not validate `linux-jail-v1` (the exact reason appears after the colon). | Run `msb doctor`, check `msb supervisor status`, and inspect `~/.microsandbox/run/supervisor.log`. |
+| `unsupported_isolation_profile: ...` | The supervisor could not validate `linux-jail-v1` (the exact reason appears after the colon). | Run `msb doctor` and `msb supervisor status`, then inspect `journalctl --user -u msb-supervisor.service -n 50 --no-pager` (or `~/.microsandbox/run/supervisor.log` when using `msb supervisor start`). |
 | `OpenFiles: configured max ... exceeds process RLIMIT_NOFILE ceiling 1024` | The supervisor inherited a `1024` file-descriptor limit (common over SSH). | Add `LimitNOFILE=65536` to `msb-supervisor.service` and restart it. |
 | `immutable launcher bundle: ... Operation not supported` (`EOPNOTSUPP`) | `bundle_directory` is on a filesystem without `fs-verity` enabled. | Mount an ext4 filesystem created with `mkfs.ext4 -O verity` and point `bundle_directory` there (Step 1). |
 | `delegated namespace entry probe: ... Permission denied` or `jailer readiness child did not complete` | Ubuntu 24.04 AppArmor blocked unprivileged `userns` on `msb`, or the supervisor is not running inside the delegated cgroup. | Install `/etc/apparmor.d/msb` targeting your `msb` binary (Step 2) and run the supervisor via `msb-supervisor.service` with `Delegate=yes` (Step 4). |

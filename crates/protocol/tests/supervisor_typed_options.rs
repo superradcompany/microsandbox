@@ -131,8 +131,8 @@ fn destination_validation_does_not_resolve_or_touch_the_filesystem() {
 #[test]
 fn snapshot_create_extensions_stay_backward_compatible_on_wire() {
     use microsandbox_protocol::supervisor::{
-        CreateSnapshotIntent, CreateSnapshotResult, SandboxLocator, SnapshotHeadUpdate,
-        SnapshotHeadUpdateReason,
+        CreateSnapshotIntent, CreateSnapshotResult, SandboxLocator, SnapshotCaptureMode,
+        SnapshotHeadUpdate, SnapshotHeadUpdateReason,
     };
 
     let options: SnapshotCaptureOptions =
@@ -143,20 +143,25 @@ fn snapshot_create_extensions_stay_backward_compatible_on_wire() {
     });
     let decoded: CreateSnapshotIntent =
         wire::decode_record(&wire::encode(&legacy_intent).unwrap()).unwrap();
-    assert!(!decoded.create_new_group);
-    // False is omitted on wire so legacy peers receive unchanged keys.
+    assert_eq!(decoded.capture_mode, SnapshotCaptureMode::Legacy);
+    // Legacy mode is omitted on wire so legacy peers receive unchanged keys.
     let reencoded: serde_json::Value =
         wire::decode_record(&wire::encode(&decoded).unwrap()).unwrap();
-    assert!(reencoded.get("create_new_group").is_none());
+    assert!(reencoded.get("capture_mode").is_none());
 
-    let new_group_intent = CreateSnapshotIntent {
-        sandbox: SandboxLocator::Name { name: "box".into() },
-        options,
-        create_new_group: true,
-    };
-    let roundtrip: CreateSnapshotIntent =
-        wire::decode_record(&wire::encode(&new_group_intent).unwrap()).unwrap();
-    assert!(roundtrip.create_new_group);
+    for mode in [
+        SnapshotCaptureMode::NewGroup,
+        SnapshotCaptureMode::ExistingGroup,
+    ] {
+        let intent = CreateSnapshotIntent {
+            sandbox: SandboxLocator::Name { name: "box".into() },
+            options: options.clone(),
+            capture_mode: mode,
+        };
+        let roundtrip: CreateSnapshotIntent =
+            wire::decode_record(&wire::encode(&intent).unwrap()).unwrap();
+        assert_eq!(roundtrip.capture_mode, mode);
+    }
 
     let legacy_result = json!({"artifact_path": "/tmp/snap"});
     let decoded_result: CreateSnapshotResult =

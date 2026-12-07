@@ -14,8 +14,9 @@ use microsandbox_protocol::{
         ForkSandboxIntent, ForkSandboxOptions, ForkSandboxResult, InputRequirement,
         LocalControlMode, ModifySandboxIntent, Mutation, ResidentStateIntent, RestartSandboxIntent,
         RestoreSnapshotIntent, RetryClass, RuntimeBootId, SafeAction, SandboxActionIntent,
-        SandboxLocator, SnapshotHeadUpdate, SnapshotHeadUpdateReason, StartSandboxIntent,
-        SupervisorError, TouchSandboxIntent, TouchSandboxResult, VersionedDocument,
+        SandboxLocator, SnapshotCaptureMode, SnapshotHeadUpdate, SnapshotHeadUpdateReason,
+        StartSandboxIntent, SupervisorError, TouchSandboxIntent, TouchSandboxResult,
+        VersionedDocument,
     },
     wire,
 };
@@ -1208,30 +1209,42 @@ impl BackendEffectExecutor {
                     request.intent.options,
                     operation.sandbox_name.clone(),
                 )?;
-                let snapshot = if request.intent.create_new_group {
-                    let source_id = self
-                        .backend
-                        .sandbox_ops()
-                        .get(self.backend.clone(), &operation.sandbox_name)
+                let snapshot = match request.intent.capture_mode {
+                    SnapshotCaptureMode::NewGroup => {
+                        let source_id = self
+                            .backend
+                            .sandbox_ops()
+                            .get(self.backend.clone(), &operation.sandbox_name)
+                            .await?
+                            .id();
+                        self.run_snapshot_capture(
+                            operation,
+                            self.backend.snapshot_ops().create_group(
+                                self.backend.clone(),
+                                config,
+                                source_id,
+                            ),
+                        )
                         .await?
-                        .id();
-                    self.run_snapshot_capture(
-                        operation,
-                        self.backend.snapshot_ops().create_group(
-                            self.backend.clone(),
-                            config,
-                            source_id,
-                        ),
-                    )
-                    .await?
-                } else {
-                    self.run_snapshot_capture(
-                        operation,
-                        self.backend
-                            .snapshot_ops()
-                            .create(self.backend.clone(), config),
-                    )
-                    .await?
+                    }
+                    SnapshotCaptureMode::ExistingGroup => {
+                        self.run_snapshot_capture(
+                            operation,
+                            self.backend
+                                .snapshot_ops()
+                                .checkpoint(self.backend.clone(), config),
+                        )
+                        .await?
+                    }
+                    SnapshotCaptureMode::Legacy => {
+                        self.run_snapshot_capture(
+                            operation,
+                            self.backend
+                                .snapshot_ops()
+                                .create(self.backend.clone(), config),
+                        )
+                        .await?
+                    }
                 };
                 let artifact_path = match snapshot.reference() {
                     microsandbox::snapshot::SnapshotReference::Path(path) => path,

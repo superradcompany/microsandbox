@@ -169,7 +169,8 @@ export type SnapshotHeadUpdateReason =
 export type SnapshotHeadUpdate = {
   group: string; previous?: string; head?: string; reason: SnapshotHeadUpdateReason; changed: boolean;
 };
-export type CreateSnapshotIntent = { sandbox: SandboxLocator; options: SnapshotCaptureOptions; create_new_group?: boolean };
+export type SnapshotCaptureMode = "legacy" | "new_group" | "existing_group";
+export type CreateSnapshotIntent = { sandbox: SandboxLocator; options: SnapshotCaptureOptions; capture_mode?: SnapshotCaptureMode };
 export type CreateSnapshotResult = { artifact_path: string; head_update?: SnapshotHeadUpdate };
 export type CreateSnapshotArchiveIntent = { sandbox: SandboxLocator; options: SnapshotCaptureOptions; output_path: string; plain_tar: boolean };
 export type CreateSnapshotArchiveResult = { artifact_path: string; descriptor_digest: string; manifest: VersionedDocument; labels: Readonly<Record<string, string>> };

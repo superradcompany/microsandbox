@@ -192,9 +192,9 @@ pub(super) fn supervisor_jailer_checks(config: &GlobalConfig) -> Vec<Check> {
     }
 
     if blockers.is_empty() {
-        checks.push(Check::pass(
+        checks.push(Check::info(
             "Linux jail",
-            "linux-jail-v1 prerequisites ready",
+            "preliminary config, binaries, and cgroup_parent checks passed (confirm live fs-verity/userns readiness with `msb supervisor status`)",
         ));
     } else {
         checks.push(Check::warn("Linux jail", &blockers.join("; ")));

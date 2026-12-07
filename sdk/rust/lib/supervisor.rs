@@ -21,9 +21,9 @@ use microsandbox_protocol::supervisor::{
     ModifySandboxIntent, Mutation, MutationSubmission, OperationAccepted, OperationLifecycle,
     ResidentStateIntent, RestartSandboxIntent, RestoreSnapshotIntent, RuntimeBootId,
     SandboxActionIntent, SandboxCreateOptions, SandboxLineageId, SandboxLocator,
-    SensitiveRegistryAuth, SnapshotHeadUpdate, SnapshotHeadUpdateReason, StartSandboxIntent,
-    SupervisorRequestId, TouchSandboxIntent, TouchSandboxResult, TransientInput,
-    TransientInputDelivery, VersionedDocument, WatchOperationRequest,
+    SensitiveRegistryAuth, SnapshotCaptureMode, SnapshotHeadUpdate, SnapshotHeadUpdateReason,
+    StartSandboxIntent, SupervisorRequestId, TouchSandboxIntent, TouchSandboxResult,
+    TransientInput, TransientInputDelivery, VersionedDocument, WatchOperationRequest,
 };
 use microsandbox_supervisor_client::{
     ClientError, CompactSandbox, CreateSandbox, CreateSnapshot, CreateSnapshotArchive,
@@ -60,6 +60,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 const START_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_OPERATION_RECONNECTS: usize = 3;
 const TRANSIENT_ENV_SECRETS_FEATURE: &str = "transient_env_secrets";
+const SNAPSHOT_GROUP_MODES_FEATURE: &str = "snapshot_group_modes";
 
 tokio::task_local! {
     static EFFECT_SCOPE: EffectScope;
@@ -944,19 +945,26 @@ pub(crate) async fn create_snapshot(
     local: &LocalBackend,
     sandbox: SandboxLocator,
     config: crate::snapshot::SnapshotConfig,
-    create_new_group: bool,
+    capture_mode: SnapshotCaptureMode,
 ) -> MicrosandboxResult<crate::snapshot::Checkpoint> {
     let source = config.source_sandbox.clone();
-    let fallback_group = config.group.clone().unwrap_or_else(|| source.clone());
     let options = payload::snapshot_capture_options(config)?;
     let client = resolve(local, SupervisorStartPolicy::Autostart).await?;
+    if !capture_mode.is_legacy() {
+        require_host_feature(
+            &client,
+            SNAPSHOT_GROUP_MODES_FEATURE,
+            "the running supervisor does not support supervised named snapshot groups or checkpoints; restart or upgrade the supervisor",
+        )
+        .await?;
+    }
     let request = CreateSnapshot(Mutation {
         supervisor_request_id: new_request_id(),
         expected_catalog_revision: None,
         intent: CreateSnapshotIntent {
             sandbox,
             options,
-            create_new_group,
+            capture_mode,
         },
     });
     let (client, accepted) = admit_replayable_operation(local, client, &request).await?;
@@ -976,32 +984,15 @@ pub(crate) async fn create_snapshot(
             crate::snapshot::SnapshotReference::path(result.artifact_path),
         )
         .await?;
-    let head_update = match result.head_update {
-        Some(update) => from_wire_head_update(update),
-        None => {
-            // Older supervisors omit head_update on CreateSnapshotResult. Preserve group-creation
-            // and checkpoint ergonomics without fabricating a wrong reason for an existing group.
-            let id = checkpoint.id().to_owned();
-            if create_new_group {
-                crate::snapshot::HeadUpdate {
-                    group: fallback_group,
-                    previous: None,
-                    head: Some(id),
-                    reason: crate::snapshot::HeadUpdateReason::Initialized,
-                    changed: true,
-                }
-            } else {
-                crate::snapshot::HeadUpdate {
-                    group: checkpoint.group().unwrap_or(&fallback_group).to_owned(),
-                    previous: None,
-                    head: Some(id),
-                    reason: crate::snapshot::HeadUpdateReason::FastForwarded,
-                    changed: true,
-                }
-            }
+    match result.head_update {
+        Some(update) => checkpoint.set_head_update(from_wire_head_update(update)),
+        None if !capture_mode.is_legacy() => {
+            return Err(MicrosandboxError::Runtime(
+                "supervised snapshot did not report its group head update".into(),
+            ));
         }
-    };
-    checkpoint.set_head_update(head_update);
+        None => {}
+    }
     Ok(checkpoint)
 }
 
@@ -1633,6 +1624,19 @@ fn take_create_transient_inputs(
 async fn require_transient_env_secrets_capability(
     client: &SupervisorClient,
 ) -> MicrosandboxResult<()> {
+    require_host_feature(
+        client,
+        TRANSIENT_ENV_SECRETS_FEATURE,
+        "the running supervisor does not support forwarding caller environment secrets; restart or upgrade the supervisor",
+    )
+    .await
+}
+
+async fn require_host_feature(
+    client: &SupervisorClient,
+    feature: &str,
+    message: &str,
+) -> MicrosandboxResult<()> {
     let capabilities = client
         .request_typed(&GetSupervisorCapabilities)
         .await
@@ -1640,14 +1644,11 @@ async fn require_transient_env_secrets_capability(
     if capabilities
         .host_features
         .iter()
-        .any(|feature| feature == TRANSIENT_ENV_SECRETS_FEATURE)
+        .any(|advertised| advertised == feature)
     {
         return Ok(());
     }
-    Err(MicrosandboxError::InvalidConfig(
-        "the running supervisor does not support forwarding caller environment secrets; restart or upgrade the supervisor"
-            .into(),
-    ))
+    Err(MicrosandboxError::InvalidConfig(message.into()))
 }
 
 fn from_wire_head_update(update: SnapshotHeadUpdate) -> crate::snapshot::HeadUpdate {

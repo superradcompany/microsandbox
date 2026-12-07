@@ -1973,7 +1973,10 @@ fn capabilities(store: &SupervisorStore) -> SupervisorCapabilities {
         .map(str::to_owned)
         .collect(),
         isolation_profiles: profiles,
-        host_features: vec!["transient_env_secrets".into()],
+        host_features: vec![
+            "transient_env_secrets".into(),
+            "snapshot_group_modes".into(),
+        ],
         sandbox_spec_generation: 1,
         operation_result_generation: 1,
     }

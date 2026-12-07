@@ -36,7 +36,7 @@ msb supervisor stop            # Stop cleanly once no sandboxes or pending opera
 ```
 </CodeGroup>
 
-Supervisor logs are written to `<MSB_HOME>/run/supervisor.log`. For production Linux hosts — especially when enabling `linux-jail-v1` — run `msb supervisor serve --launch-profile service-managed` under `systemd --user` with `KillMode=process`.
+Background supervisors started via `msb supervisor start` or autostart write logs to `<MSB_HOME>/run/supervisor.log`. For production Linux hosts — especially when enabling `linux-jail-v1` — run `msb --info supervisor serve --launch-profile service-managed` under `systemd --user` with `KillMode=process` and inspect logs with `journalctl --user -u msb-supervisor.service`.
 
 ## Request Linux host confinement
 
