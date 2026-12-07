@@ -77,6 +77,17 @@ pub async fn run(
                 println!("{name}");
             }
         }
+        Ok(Err(e @ microsandbox::MicrosandboxError::SandboxAlreadyExists(_))) => {
+            display.finish();
+            // The SDK message names the builder method; give the CLI flag too.
+            ui::error_with_lines(
+                &e.to_string(),
+                &[ui::ErrorLine::Hint(&format!(
+                    "rerun with --replace to recreate '{name}'"
+                ))],
+            );
+            return Err(ui::AlreadyRenderedError.into());
+        }
         Ok(Err(e)) => {
             display.finish();
             return Err(e.into());
