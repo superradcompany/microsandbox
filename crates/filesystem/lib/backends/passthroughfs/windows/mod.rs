@@ -257,13 +257,21 @@ impl PassthroughFs {
 //--------------------------------------------------------------------------------------------------
 
 fn validate_component(name: &CStr) -> io::Result<&str> {
+    let component = validate_guest_component(name)?;
+    if component.contains(':') {
+        return Err(linux_error(LINUX_EPERM));
+    }
+
+    Ok(component)
+}
+
+fn validate_guest_component(name: &CStr) -> io::Result<&str> {
     let component = name.to_str().map_err(|_| linux_error(LINUX_EINVAL))?;
     if component.is_empty()
         || component == "."
         || component == ".."
         || component.contains('/')
         || component.contains('\\')
-        || component.contains(':')
         || is_reserved_name(component)
     {
         return Err(linux_error(LINUX_EPERM));

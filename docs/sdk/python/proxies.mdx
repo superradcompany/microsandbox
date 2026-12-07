@@ -48,11 +48,11 @@ The SOCKS4 `user_id` must contain 1–255 bytes and no null byte. It identifies 
 credentials(username: str, password: SecretSource) -> OutboundProxy
 ```
 
-Return a SOCKS5 or HTTP CONNECT proxy with username/password authentication. Pass `SecretSource.env("SOCKS5_PASSWORD")` or `SecretSource.env("HTTP_CONNECT_PASSWORD")` as `password`. Calling this method on a SOCKS4 proxy raises `ValueError`.
+Return a SOCKS5 or HTTP CONNECT proxy with username/password authentication. Pass `SecretSource.env("SOCKS5_PASSWORD")`, `SecretSource.env("HTTP_CONNECT_PASSWORD")`, or `SecretSource.store("proxy/production")` as `password`. Calling this method on a SOCKS4 proxy raises `ValueError`.
 
 HTTP CONNECT accepts an empty username for token-only authentication. A non-empty username must not contain `:` or control characters.
 
-The host environment variable is read once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `config_json` and the database contain the source reference but never the resolved password. For SOCKS5, the username and resolved password must each contain 1–255 bytes.
+The source is resolved once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `config_json` and the database contain the source reference but never the resolved password. For SOCKS5, the username and resolved password must each contain 1–255 bytes.
 
 ## SecretSource
 
@@ -63,3 +63,11 @@ SecretSource.env(variable: str) -> SecretSource
 ```
 
 Create a host environment-variable reference for a SOCKS5 or HTTP CONNECT password. Import `SecretSource` from `microsandbox`.
+
+### store()
+
+```python
+SecretSource.store(reference: str) -> SecretSource
+```
+
+Create an OS credential-store reference for a SOCKS5 or HTTP CONNECT password. Populate it with `msb secret set REFERENCE` before starting the sandbox.

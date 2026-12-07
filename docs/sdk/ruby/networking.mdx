@@ -252,3 +252,29 @@ Read a secret from a host environment variable. Ruby exposes this source for pro
     <div className="msb-param-desc">Environment-backed secret source.</div>
   </div>
 </div>
+
+#### <span className="msb-recv">Microsandbox::SecretSource.</span><span className="msb-hn">store()</span>
+
+```ruby
+Microsandbox::SecretSource.store(reference) # => SecretSource
+```
+
+Read a secret from the current host user's OS credential store. Populate the entry with `msb secret set REFERENCE` before starting the sandbox. Ruby exposes this source for SOCKS5 and HTTP CONNECT proxy authentication.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>reference</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Non-empty secret-store reference name.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">SecretSource</span></div>
+    <div className="msb-param-desc">Credential-store-backed secret source.</div>
+  </div>
+</div>

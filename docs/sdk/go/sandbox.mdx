@@ -503,7 +503,7 @@ for _, e := range entries {
 
 </Accordion>
 
-Read persisted output from the sandbox's `exec.log`. Backed by an on-disk file, so it works for running and stopped sandboxes alike without guest-agent protocol traffic. The default sources are stdout and stderr; add `LogSourceOutput` for PTY-merged output or `LogSourceSystem` for runtime and kernel diagnostics. The same method exists on [`Sandbox`](#sandbox) for callers that don't want to start the sandbox first.
+Read captured sandbox logs. For local sandboxes, this works while running or stopped without contacting the guest agent. See [Logs](/sandboxes/logs) for sources and files. The default sources are stdout and stderr; add `LogSourceOutput` for PTY-merged output or `LogSourceSystem` for runtime and kernel diagnostics. The same method exists on [`Sandbox`](#sandbox) for callers that don't want to start the sandbox first.
 
 <p className="msb-label">Parameters</p>
 
@@ -2669,6 +2669,18 @@ Add/update published mappings; other endpoints stay unchanged
 
 Remove host endpoints (`Bind`, `HostPort`, `Protocol`); loopback TCP by default
 
+#### <span className="msb-hn">Mounts</span>
+
+`map[string]MountConfig`
+
+Mounts to add keyed by guest path; replaces a mount at the same path. Named volumes must already exist, so creation settings such as a quota are rejected, as are owned mounts. Applies on restart or next start
+
+#### <span className="msb-hn">MountsRemove</span>
+
+`[]string`
+
+Guest paths whose mounts are removed; applies on restart or next start
+
 #### <span className="msb-hn">Policy</span>
 
 `ModificationPolicy`
@@ -2700,7 +2712,7 @@ Desired state for one secret. `Env`, `Value`, and `Store` are mutually exclusive
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>Store</code><span className="msb-type">string</span></div>
-    <div className="msb-param-desc">Reserved for a host-side secret store reference; currently unsupported.</div>
+    <div className="msb-param-desc">OS credential-store reference to resolve when applying the modification.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>Placeholder</code><span className="msb-type">string</span></div>

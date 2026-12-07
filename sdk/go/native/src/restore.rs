@@ -41,6 +41,7 @@ pub(super) struct RestoreOptions {
     #[serde(alias = "max_connections")]
     max_tcp_connections: Option<usize>,
     max_udp_connections: Option<usize>,
+    dns_rebind_protection: Option<bool>,
     #[serde(default)]
     disable_network: bool,
     security_profile: Option<String>,
@@ -158,23 +159,15 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
         builder = builder.pull_policy(super::parse_pull_policy(policy)?);
     }
     if let Some(proxy) = opts.proxy.clone() {
-        if proxy.protocol != "socks5"
-            && (proxy.username.is_some() || proxy.password_source.is_some())
-        {
-            return Err(FfiError::invalid_argument(
-                "credentials are only supported for SOCKS5 proxies",
-            ));
-        }
-        if let Some(source) = &proxy.password_source
-            && source.kind != "env"
-        {
-            return Err(FfiError::invalid_argument(format!(
-                "unsupported SOCKS5 password source {:?}; only env is supported",
-                source.kind
-            )));
-        }
+        let credentials = super::proxy_credentials(&proxy)?;
         builder = match proxy.protocol.as_str() {
-            "http_connect" => builder.proxy(move |p| p.http_connect(proxy.address)),
+            "http_connect" => builder.proxy(move |p| {
+                let proxy_builder = p.http_connect(proxy.address);
+                match credentials {
+                    Some((username, password)) => proxy_builder.credentials(username, password),
+                    None => proxy_builder,
+                }
+            }),
             "socks4" => builder.proxy(move |p| {
                 let proxy_builder = p.socks4(proxy.address);
                 match proxy.user_id {
@@ -184,19 +177,9 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
             }),
             "socks5" => builder.proxy(move |p| {
                 let proxy_builder = p.socks5(proxy.address);
-                match (proxy.username, proxy.password_source) {
-                    (Some(username), Some(password)) if password.kind == "env" => proxy_builder
-                        .credentials(
-                            username,
-                            microsandbox::sandbox::SecretSource::env(
-                                password.var.unwrap_or_default(),
-                            ),
-                        ),
-                    (None, None) => proxy_builder,
-                    _ => proxy_builder.credentials(
-                        String::new(),
-                        microsandbox::sandbox::SecretSource::env(String::new()),
-                    ),
+                match credentials {
+                    Some((username, password)) => proxy_builder.credentials(username, password),
+                    None => proxy_builder,
                 }
             }),
             protocol => {
@@ -214,6 +197,9 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
     }
     if let Some(count) = opts.max_udp_connections {
         builder = builder.max_udp_connections(count);
+    }
+    if let Some(enabled) = opts.dns_rebind_protection {
+        builder = builder.network(|network| network.dns_rebind_protection(enabled));
     }
     if opts.disable_network {
         builder = builder.disable_network();
@@ -506,6 +492,21 @@ mod tests {
     }
 
     #[test]
+    fn restore_dns_rebind_protection_is_optional_and_reaches_the_builder() {
+        let omitted: RestoreOptions =
+            serde_json::from_value(serde_json::json!({"snapshot": "saved"})).unwrap();
+        assert_eq!(omitted.dns_rebind_protection, None);
+
+        let options: RestoreOptions = serde_json::from_value(serde_json::json!({
+            "snapshot": "saved",
+            "dns_rebind_protection": false,
+        }))
+        .unwrap();
+        assert_eq!(options.dns_rebind_protection, Some(false));
+        assert!(builder("destination".into(), &options).is_ok());
+    }
+
+    #[test]
     fn restore_accept_queue_size_is_optional_and_reaches_the_builder() {
         let omitted: RestoreOptions =
             serde_json::from_value(serde_json::json!({"snapshot": "saved"})).unwrap();
@@ -553,5 +554,37 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn restore_proxy_supports_store_credentials_for_socks5_and_http_connect() {
+        for protocol in ["socks5", "http_connect"] {
+            let options: RestoreOptions = serde_json::from_value(serde_json::json!({
+                "snapshot": "saved",
+                "proxy": {
+                    "protocol": protocol,
+                    "address": "127.0.0.1:1080",
+                    "username": "proxy-user",
+                    "password_source": {"kind": "store", "reference": "proxy/restore"}
+                }
+            }))
+            .unwrap();
+            assert!(
+                builder("destination".into(), &options).is_ok(),
+                "{protocol}"
+            );
+        }
+
+        let socks4_with_creds: RestoreOptions = serde_json::from_value(serde_json::json!({
+            "snapshot": "saved",
+            "proxy": {
+                "protocol": "socks4",
+                "address": "127.0.0.1:1080",
+                "username": "proxy-user",
+                "password_source": {"kind": "store", "reference": "proxy/restore"}
+            }
+        }))
+        .unwrap();
+        assert!(builder("destination".into(), &socks4_with_creds).is_err());
     }
 }

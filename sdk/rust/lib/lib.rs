@@ -7,6 +7,7 @@
 mod api_boundary;
 mod error;
 mod host_file;
+mod secret_store;
 #[cfg(test)]
 mod test_support;
 #[cfg(any(feature = "local", feature = "cloud"))]
@@ -111,6 +112,7 @@ pub use sandbox::{
     SandboxMetricsReport, SandboxMetricsState, all_sandbox_metrics, all_sandbox_metrics_local,
     all_sandbox_metrics_reports_local, sandbox_metrics_report_local,
 };
+pub use secret_store::HostSecretStore;
 pub use service::{
     Service, ServiceBuilder, ServiceListBuilder, ServicePage, ServiceStatus, ServiceTarget,
     ServiceUpdate,
