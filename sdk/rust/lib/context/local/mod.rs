@@ -36,6 +36,7 @@ pub use snapshot::archive::fuzz_unpack_local_snapshot_archive;
 pub use snapshot::downgrade as snapshot_downgrade;
 
 pub(crate) use control::ControlSession;
+pub(crate) use sandbox::SandboxStartOptions;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -1750,7 +1751,7 @@ mod tests {
             context
                 .sandboxes()
                 .builder(name)
-                .image("alpine:3.21")
+                .image("ghcr.io/superradcompany/ci/alpine")
                 .cpus(8)
                 .memory(768u32)
                 .workdir("/")

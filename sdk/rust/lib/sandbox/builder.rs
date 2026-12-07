@@ -1373,9 +1373,7 @@ impl SandboxBuilder {
     /// `.secret(|s| s.source(..))` when the value can be referenced instead.
     /// Downstream behavior is identical either way: the guest sees only the
     /// placeholder, the proxy injects the value for allowed hosts, and
-    /// in-memory copies are zeroized. When a host-side secret store lands,
-    /// this method will import the value and store a reference — same
-    /// signature, no more raw value at rest.
+    /// in-memory copies are zeroized.
     #[cfg(feature = "net")]
     pub fn secret_env(
         self,
@@ -2460,6 +2458,34 @@ impl SandboxBuilder {
             return Err(err);
         }
 
+        Self::validate_contents(sandbox)?;
+
+        // Reject any two DiskImage mounts pointing at the same host file.
+        // Each virtio-blk device caches independently on the host, so any
+        // mix of writable+writable, writable+read-only, or even two
+        // read-only mounts of the same image will diverge from the
+        // kernel's view (RW invalidates the RO cache; RO+RO doubles the
+        // page-cache footprint with no benefit). Compare against the
+        // canonical path so symlinks and `./` prefixes don't bypass the
+        // check.
+        let mut seen: Vec<PathBuf> = Vec::new();
+        for mount in &sandbox.spec.mounts {
+            if let VolumeMount::DiskImage { host, .. } = mount {
+                let canonical = std::fs::canonicalize(host).map_err(|e| {
+                    crate::MicrosandboxError::InvalidConfig(format!(
+                        "disk image host path does not exist: {} ({e})",
+                        host.display()
+                    ))
+                })?;
+                super::validation::reject_duplicate_disk_path(&mut seen, &canonical)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Validate configuration values without inspecting host resources.
+    pub(super) fn validate_contents(sandbox: &mut SandboxConfig) -> MicrosandboxResult<()> {
         if sandbox.resumed_from_full_snapshot {
             let mut boot = sandbox.restore_boot_overrides;
             boot.new_command |= !matches!(sandbox.launch_intent, super::config::LaunchIntent::None);
@@ -2612,33 +2638,6 @@ impl SandboxBuilder {
             .map_err(|err| {
                 crate::MicrosandboxError::InvalidConfig(format!("invalid network secrets: {err}"))
             })?;
-
-        // Reject any two DiskImage mounts pointing at the same host file.
-        // Each virtio-blk device caches independently on the host, so any
-        // mix of writable+writable, writable+read-only, or even two
-        // read-only mounts of the same image will diverge from the
-        // kernel's view (RW invalidates the RO cache; RO+RO doubles the
-        // page-cache footprint with no benefit). Compare against the
-        // canonical path so symlinks and `./` prefixes don't bypass the
-        // check.
-        let mut seen: Vec<PathBuf> = Vec::new();
-        for mount in &sandbox.spec.mounts {
-            if let VolumeMount::DiskImage { host, .. } = mount {
-                let canonical = std::fs::canonicalize(host).map_err(|e| {
-                    crate::MicrosandboxError::InvalidConfig(format!(
-                        "disk image host path does not exist: {} ({e})",
-                        host.display()
-                    ))
-                })?;
-                if seen.contains(&canonical) {
-                    return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                        "disk-image volumes cannot share the same host path: {}",
-                        canonical.display()
-                    )));
-                }
-                seen.push(canonical);
-            }
-        }
 
         Ok(())
     }
@@ -3710,6 +3709,32 @@ mod tests {
                 }
             );
             assert_eq!(rebuilt.spec.network.ports.len(), 1);
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn restore_dns_rebind_protection_survives_restore_preparation() {
+        let backend = BackendConfig::new(Default::default(), Default::default());
+        for (restore, expected) in [
+            (crate::Sandbox::restore("saved").name("child"), true),
+            (
+                crate::Sandbox::restore("saved")
+                    .name("child")
+                    .network(|network| network.dns_rebind_protection(false)),
+                false,
+            ),
+        ] {
+            // Preparation starts from the caller's options, as `resolve_restore` does.
+            let mut prepared = SandboxBuilder::new("child")
+                .image("alpine")
+                .config
+                .into_config();
+            prepared.spec.network = restore.inner.config.clone().into_config().spec.network;
+            let restored =
+                finish_prepared_restore(prepared, restore.inner.config, &backend).unwrap();
+            let dns = restored.local_network_config().unwrap().dns;
+            assert_eq!(dns.rebind_protection, expected);
         }
     }
 

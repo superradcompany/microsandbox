@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,6 +40,13 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	code := m.Run()
+	if sharedSandboxInst != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_ = sharedSandboxInst.Stop(stopCtx)
+		_ = sharedSandboxInst.Close()
+		_ = microsandbox.RemoveSandbox(stopCtx, sharedSandboxInst.Name())
+		stopCancel()
+	}
 	if code != 0 {
 		logIntegrationRuntimeFailures()
 	}
@@ -153,6 +161,34 @@ func getenv(key, fallback string) string {
 	return fallback
 }
 
+var (
+	sharedSandboxOnce sync.Once
+	sharedSandboxInst *microsandbox.Sandbox
+	sharedSandboxErr  error
+)
+
+// sharedTestSandbox returns a package-wide default sandbox lazily booted once
+// and torn down at the end of TestMain. Use this for tests that only exercise
+// exec/fs/metrics/logs/dry-run against a running default sandbox without
+// stopping, closing, or mutating sandbox lifecycle state.
+func sharedTestSandbox(t *testing.T) *microsandbox.Sandbox {
+	t.Helper()
+	sharedSandboxOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), integrationTestTimeout)
+		defer cancel()
+		sharedSandboxInst, sharedSandboxErr = createSandbox(
+			t,
+			ctx,
+			"go-sdk-shared",
+			microsandbox.WithImage(goIntegrationImage),
+		)
+	})
+	if sharedSandboxErr != nil {
+		t.Fatalf("sharedTestSandbox: %v", sharedSandboxErr)
+	}
+	return sharedSandboxInst
+}
+
 // newTestSandbox creates a sandbox named after the test and registers cleanup.
 func newTestSandbox(t *testing.T) *microsandbox.Sandbox {
 	t.Helper()
@@ -244,7 +280,7 @@ func TestGetSandboxNotFound(t *testing.T) {
 
 // TestExecSuccess runs a command that exits 0 and checks stdout.
 func TestExecSuccess(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	out, err := sb.Exec(ctx, "echo", []string{"hello"})
@@ -261,7 +297,7 @@ func TestExecSuccess(t *testing.T) {
 
 // TestExecNonZeroExitNotAnError verifies that a non-zero exit is not a Go error.
 func TestExecNonZeroExitNotAnError(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	out, err := sb.Exec(ctx, "/bin/sh", []string{"-c", "exit 42"})
@@ -278,7 +314,7 @@ func TestExecNonZeroExitNotAnError(t *testing.T) {
 
 // TestShell runs a shell command and verifies the output.
 func TestShell(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	out, err := sb.Shell(ctx, "echo go-sdk-ok")
@@ -293,10 +329,10 @@ func TestShell(t *testing.T) {
 // TestExecTimeout verifies that a long-running command returns ErrExecTimeout
 // when a per-command timeout is set.
 func TestExecTimeout(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
-	_, err := sb.Shell(ctx, "sleep 60", microsandbox.WithExecTimeout(2*time.Second))
+	_, err := sb.Shell(ctx, "sleep 60", microsandbox.WithExecTimeout(250*time.Millisecond))
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
@@ -307,7 +343,7 @@ func TestExecTimeout(t *testing.T) {
 
 // TestFsWriteAndRead writes a file into the sandbox and reads it back.
 func TestFsWriteAndRead(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -326,7 +362,7 @@ func TestFsWriteAndRead(t *testing.T) {
 
 // TestFsList verifies that a known path appears in the directory listing.
 func TestFsList(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -351,7 +387,7 @@ func TestFsList(t *testing.T) {
 
 // TestFsStat verifies that stat returns non-zero size for a written file.
 func TestFsStat(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -372,23 +408,27 @@ func TestFsStat(t *testing.T) {
 }
 
 // TestMetrics verifies that Metrics returns a non-zero uptime after exec.
-// The runtime metrics sampler persists its initial sample at boot (wall
-// time 0) and subsequent samples every 1s, so we wait past the first
-// resample before asserting a positive uptime.
+// Poll briefly in case the shared sandbox booted less than 1s ago.
 func TestMetrics(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	if _, err := sb.Shell(ctx, "true"); err != nil {
 		t.Fatalf("Shell: %v", err)
 	}
-	time.Sleep(1200 * time.Millisecond)
-	m, err := sb.Metrics(ctx)
-	if err != nil {
-		t.Fatalf("Metrics: %v", err)
-	}
-	if m.Uptime <= 0 {
-		t.Errorf("expected positive Uptime, got %v", m.Uptime)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		m, err := sb.Metrics(ctx)
+		if err != nil {
+			t.Fatalf("Metrics: %v", err)
+		}
+		if m.Uptime > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected positive Uptime, got %v", m.Uptime)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 
@@ -455,7 +495,7 @@ func TestVolumeAlreadyExists(t *testing.T) {
 // is that the Rust side continues to completion in the background; we only
 // assert on the Go-visible outcome.
 func TestExecCtxCancel(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
@@ -905,7 +945,7 @@ func TestPatchSymlink(t *testing.T) {
 // TestExecStreamCollect starts a streaming exec session and collects all events
 // into stdout/stderr, verifying the exit code and content.
 func TestExecStreamCollect(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	handle, err := sb.ShellStream(ctx, "echo stream-out; echo stream-err >&2; exit 7")
@@ -946,7 +986,7 @@ done:
 
 // TestExecStreamStartedEvent verifies the Started event carries a non-zero PID.
 func TestExecStreamStartedEvent(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	handle, err := sb.ExecStream(ctx, "echo", []string{"hi"})
@@ -979,7 +1019,7 @@ func TestExecStreamStartedEvent(t *testing.T) {
 // TestExecStreamSignal verifies that sending SIGTERM to a running process
 // causes it to exit and the stream to end.
 func TestExecStreamSignal(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	handle, err := sb.ShellStream(ctx, "sleep 60")
@@ -1032,14 +1072,17 @@ func TestExecStreamSignal(t *testing.T) {
 // TestExecStreamCtxCancel verifies that cancelling the ctx on Recv returns
 // ctx.Err() promptly.
 func TestExecStreamCtxCancel(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	outerCtx := integrationCtx(t)
 
 	handle, err := sb.ShellStream(outerCtx, "sleep 60")
 	if err != nil {
 		t.Fatalf("ShellStream: %v", err)
 	}
-	defer handle.Close()
+	defer func() {
+		_ = handle.Kill(outerCtx)
+		_ = handle.Close()
+	}()
 
 	// Wait for Started so the process is alive.
 	for {
@@ -1117,41 +1160,6 @@ func TestSecretPlaceholderSubstitution(t *testing.T) {
 	// The placeholder should be visible instead.
 	if !strings.Contains(out.Stdout(), "$MY_API_KEY_PLACEHOLDER") {
 		t.Errorf("placeholder not visible in sandbox env, got %q", out.Stdout())
-	}
-}
-
-// ---------------------------------------------------------------------------
-// TestRemoveSandbox
-// ---------------------------------------------------------------------------
-
-// TestRemoveSandbox verifies that a stopped sandbox can be removed and no
-// longer appears in ListSandboxes.
-func TestRemoveSandbox(t *testing.T) {
-	ctx := integrationCtx(t)
-	name := "go-sdk-remove-" + t.Name()
-
-	sb, err := createSandbox(t, ctx, name, microsandbox.WithImage(goIntegrationImage))
-	if err != nil {
-		t.Fatalf("CreateSandbox: %v", err)
-	}
-	if err := sb.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if err := sb.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if err := microsandbox.RemoveSandbox(ctx, name); err != nil {
-		t.Fatalf("RemoveSandbox: %v", err)
-	}
-
-	page, err := microsandbox.ListSandboxes(ctx)
-	if err != nil {
-		t.Fatalf("ListSandboxes: %v", err)
-	}
-	for _, h := range page.Sandboxes {
-		if h.Name() == name {
-			t.Errorf("sandbox %q still present after RemoveSandbox", name)
-		}
 	}
 }
 

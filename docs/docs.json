@@ -223,6 +223,7 @@
               "cli/storage-commands",
               "cli/image-commands",
               "cli/registry-commands",
+              "cli/secret-commands",
               "cli/management"
             ]
           }

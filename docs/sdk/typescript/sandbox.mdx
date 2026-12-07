@@ -445,7 +445,7 @@ const recent = await handle.logs({
 
 </Accordion>
 
-Read captured output from the sandbox's `exec.log`. Backed by an on-disk JSON Lines file the runtime writes via the relay tap. Works on running and stopped sandboxes alike - there is no protocol traffic. Reading logs does not start the sandbox.
+Read captured sandbox logs. For local sandboxes, this works while running or stopped without starting the sandbox or contacting the guest agent. See [Logs](/sandboxes/logs) for sources and files.
 
 The default sources are `"stdout"`, `"stderr"`, and `"output"` (PTY-merged). Pass `"system"` to also include synthetic lifecycle markers and runtime/kernel diagnostic lines, or `"all"` for every source.
 
@@ -486,7 +486,7 @@ for await (const e of stream) {
 
 </Accordion>
 
-Stream captured output as it appears, with optional follow. Backed by the same on-disk `exec.log` as [`logs()`](#sandbox-logs), but yields entries lazily. Pass `{ follow: true }` to keep the stream open past current EOF and pick up new entries as they are written; otherwise the stream drains the current contents and ends. Each yielded [`LogEntry`](#logentry) carries an opaque `cursor` that can be passed back via [`LogStreamOptions.fromCursor`](#logstreamoptions) to resume.
+Stream captured entries from the same [log sources](/sandboxes/logs#sources) as [`logs()`](#sandbox-logs). Pass `{ follow: true }` to keep the stream open past current EOF and pick up new entries as they are written; otherwise the stream drains the current contents and ends. Each yielded [`LogEntry`](#logentry) carries an opaque `cursor` that can be passed back via [`LogStreamOptions.fromCursor`](#logstreamoptions) to resume.
 
 <p className="msb-label">Parameters</p>
 
@@ -744,7 +744,7 @@ for await (const snapshot of stream) {
 
 </Accordion>
 
-Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports both `recv()` and `for await...of`.
+Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports both `recv()` and `for await...of`. The stream ends once the sandbox stops, after yielding any snapshots already produced; a restarted sandbox needs a new `metricsStream` call.
 
 <p className="msb-label">Parameters</p>
 
@@ -2353,7 +2353,7 @@ Async stream for receiving periodic metrics snapshots. Implements `AsyncDisposab
 recv()
 ```
 
-Receive the next snapshot. Returns `null` when the stream ends.
+Receive the next snapshot. Returns `null` once the sandbox stops, after any snapshots already produced.
 
 <p className="msb-label">Returns</p>
 
@@ -2680,6 +2680,18 @@ Desired secret specs keyed by stable secret name
 
 Secret names to remove explicitly
 
+#### <span className="msb-hn">mounts</span>
+
+`VolumeMount[]`
+
+Mounts to add, built with `MountBuilder`; replaces a mount at the same guest path. Named volumes must already exist, so creation settings such as a quota are rejected, as are owned mounts. Applies on restart or next start
+
+#### <span className="msb-hn">mountsRemove</span>
+
+`string[]`
+
+Guest paths whose mounts are removed; applies on restart or next start
+
 #### <span className="msb-hn">policy</span>
 
 `"no_restart" \| "next_start" \| "restart"`
@@ -2711,7 +2723,7 @@ Desired state for one secret. `env`, `value`, and `store` are mutually exclusive
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>store</code><span className="msb-type">string</span></div>
-    <div className="msb-param-desc">Reserved for a host-side secret store reference; currently unsupported.</div>
+    <div className="msb-param-desc">OS credential-store reference to resolve when applying the modification.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>placeholder</code><span className="msb-type">string</span></div>

@@ -325,11 +325,11 @@ mod tests {
             outcome.is_ok(),
             "{label} send.next() HUNG > 20s (no per-request timeout); elapsed {el:?}"
         );
-        // Configured timeout is 2s; honoring it lands well under 4s. The old
+        // Configured timeout is 500ms; honoring it lands well under 2s. The old
         // `Client::new` default (5s) would blow this bound.
         assert!(
-            el < Duration::from_secs(4),
-            "{label} did not honor the 2s query_timeout (elapsed {el:?}); \
+            el < Duration::from_secs(2),
+            "{label} did not honor the 500ms query_timeout (elapsed {el:?}); \
              likely fell back to hickory's 5s default"
         );
         let _ = addr;
@@ -338,14 +338,22 @@ mod tests {
     #[tokio::test]
     async fn tcp_upstream_honors_query_timeout() {
         let addr = blackhole_tcp().await;
-        assert_upstream_honors_timeout("TCP", addr, build_tcp_client(addr, Duration::from_secs(2)))
-            .await;
+        assert_upstream_honors_timeout(
+            "TCP",
+            addr,
+            build_tcp_client(addr, Duration::from_millis(500)),
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn udp_upstream_honors_query_timeout() {
         let addr = blackhole_udp().await;
-        assert_upstream_honors_timeout("UDP", addr, build_udp_client(addr, Duration::from_secs(2)))
-            .await;
+        assert_upstream_honors_timeout(
+            "UDP",
+            addr,
+            build_udp_client(addr, Duration::from_millis(500)),
+        )
+        .await;
     }
 }
