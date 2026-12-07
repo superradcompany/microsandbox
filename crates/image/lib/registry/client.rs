@@ -170,6 +170,27 @@ impl Registry {
             .map(|cached| (cached.result, cached.metadata)))
     }
 
+    /// Resolve a pull directly from the on-disk cache, permitting entries with restricted
+    /// (`authenticated` / `unknown`) provenance **only** when `reference` is pinned by digest.
+    ///
+    /// Callers must use this only on single-tenant hosts with explicit trust enabled or inside
+    /// an isolated per-tenant cache directory. Mutable tag references, `force: true`, and
+    /// `PullPolicy::Always` never admit restricted entries.
+    pub fn pull_cached_allow_restricted(
+        cache: &GlobalCache,
+        reference: &oci_client::Reference,
+        options: &PullOptions,
+    ) -> ImageResult<Option<(PullResult, CachedImageMetadata)>> {
+        Ok(resolve_cached_pull_result_for_platform(
+            cache,
+            reference,
+            options,
+            &Platform::host_linux(),
+            true,
+        )?
+        .map(|cached| (cached.result, cached.metadata)))
+    }
+
     /// Resolve a cached image without blocking the async executor on a deletion lease.
     ///
     /// Like [`Self::pull_cached`], protection after return requires a retained operation scope.
@@ -184,6 +205,22 @@ impl Registry {
         tokio::task::spawn_blocking(move || Self::pull_cached(&cache, &reference, &options))
             .await
             .map_err(|error| ImageError::Io(io::Error::other(error)))?
+    }
+
+    /// Async counterpart to [`Self::pull_cached_allow_restricted`].
+    pub async fn pull_cached_allow_restricted_async(
+        cache: &GlobalCache,
+        reference: &oci_client::Reference,
+        options: &PullOptions,
+    ) -> ImageResult<Option<(PullResult, CachedImageMetadata)>> {
+        let cache = cache.clone();
+        let reference = reference.clone();
+        let options = options.clone();
+        tokio::task::spawn_blocking(move || {
+            Self::pull_cached_allow_restricted(&cache, &reference, &options)
+        })
+        .await
+        .map_err(|error| ImageError::Io(io::Error::other(error)))?
     }
 
     /// Resolve a pull from any complete cached image metadata matching a manifest digest.
@@ -1765,7 +1802,13 @@ fn resolve_cached_pull_result(
     reference: &oci_client::Reference,
     options: &PullOptions,
 ) -> ImageResult<Option<CachedPullInfo>> {
-    resolve_cached_pull_result_for_platform(cache, reference, options, &Platform::host_linux())
+    resolve_cached_pull_result_for_platform(
+        cache,
+        reference,
+        options,
+        &Platform::host_linux(),
+        false,
+    )
 }
 
 fn resolve_cached_pull_result_for_platform(
@@ -1773,6 +1816,7 @@ fn resolve_cached_pull_result_for_platform(
     reference: &oci_client::Reference,
     options: &PullOptions,
     platform: &Platform,
+    allow_restricted_provenance: bool,
 ) -> ImageResult<Option<CachedPullInfo>> {
     if options.force || options.pull_policy == PullPolicy::Always {
         return Ok(None);
@@ -1781,7 +1825,8 @@ fn resolve_cached_pull_result_for_platform(
     let Some(metadata) = cache.read_image_entry(reference)? else {
         return Ok(None);
     };
-    if !metadata.pull_auth.allows_unauthenticated_cache_hit() {
+    let allow_restricted = allow_restricted_provenance && reference.digest().is_some();
+    if !allow_restricted && !metadata.pull_auth.allows_unauthenticated_cache_hit() {
         return Ok(None);
     }
     let metadata = metadata.metadata;
@@ -3491,6 +3536,104 @@ mod tests {
             other_auth_registry.pull(&reference, &never).await,
             Err(ImageError::NotCached { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn test_allow_restricted_cache_admits_digest_pinned_only() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+
+        let digest_ref: oci_client::Reference =
+            "ghcr.io/acme/secret@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                .parse()
+                .unwrap();
+        let digest_meta = write_cached_image_fixture(&cache, &digest_ref, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &digest_ref,
+                &digest_meta,
+                CacheAuthProvenance::Authenticated,
+            )
+            .await
+            .unwrap();
+
+        let tag_ref: oci_client::Reference = "ghcr.io/acme/secret:v1".parse().unwrap();
+        let tag_meta = write_cached_image_fixture(&cache, &tag_ref, &[true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &tag_ref,
+                &tag_meta,
+                CacheAuthProvenance::Authenticated,
+            )
+            .await
+            .unwrap();
+
+        // Default pull_cached still rejects digest-pinned authenticated entries.
+        let default_if_missing = PullOptions::default();
+        assert!(
+            super::Registry::pull_cached(&cache, &digest_ref, &default_if_missing)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::Registry::pull_cached_async(&cache, &digest_ref, &default_if_missing)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Opt-in pull_cached_allow_restricted admits digest-pinned entries under IfMissing and Never.
+        for policy in [PullPolicy::IfMissing, PullPolicy::Never] {
+            let opts = PullOptions {
+                pull_policy: policy,
+                ..Default::default()
+            };
+            let hit_sync =
+                super::Registry::pull_cached_allow_restricted(&cache, &digest_ref, &opts).unwrap();
+            assert!(
+                hit_sync.is_some(),
+                "digest-pinned authenticated entry should hit sync restricted cache under {policy:?}"
+            );
+            let hit =
+                super::Registry::pull_cached_allow_restricted_async(&cache, &digest_ref, &opts)
+                    .await
+                    .unwrap();
+            assert!(
+                hit.is_some(),
+                "digest-pinned authenticated entry should hit async restricted cache under {policy:?}"
+            );
+
+            // Mutable tag reference must still be rejected even via restricted cache entry point.
+            assert!(
+                super::Registry::pull_cached_allow_restricted_async(&cache, &tag_ref, &opts)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "tag-only authenticated entry must never bypass auth check"
+            );
+        }
+
+        // PullPolicy::Always and force=true still bypass cache.
+        let always = PullOptions {
+            pull_policy: PullPolicy::Always,
+            ..Default::default()
+        };
+        assert!(
+            super::Registry::pull_cached_allow_restricted_async(&cache, &digest_ref, &always)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let forced = PullOptions {
+            force: true,
+            ..Default::default()
+        };
+        assert!(
+            super::Registry::pull_cached_allow_restricted_async(&cache, &digest_ref, &forced)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

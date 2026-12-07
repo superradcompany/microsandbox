@@ -1003,6 +1003,7 @@ mod tests {
             },
             "registries": {
                 "ca_certs": "/configured/ca.pem",
+                "trust_authenticated_cache": true,
                 "hosts": {"registry.example": {
                     "auth": {
                         "username": "employee",

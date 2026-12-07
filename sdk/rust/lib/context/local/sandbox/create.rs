@@ -1755,8 +1755,11 @@ impl LocalContext {
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<ResolvedOciImage> {
         let Some(pinned_digest) = expected_snapshot_manifest_digest else {
+            let using_default_cache = self.is_default_image_cache_dir(image_cache_dir);
             let cache_dir = self.resolve_image_cache_dir(image_cache_dir)?;
             let cache = GlobalCache::new_async(&cache_dir).await?.operation();
+            let allow_restricted_cache =
+                !using_default_cache || self.config().registries.trust_authenticated_cache;
             let (pull_result, metadata) = self
                 .pull_oci_image(
                     &cache,
@@ -1764,6 +1767,7 @@ impl LocalContext {
                     pull_policy,
                     registry_overrides,
                     materialization,
+                    allow_restricted_cache,
                     progress,
                 )
                 .await?;
@@ -1824,7 +1828,9 @@ impl LocalContext {
             .auth
             .as_ref()
             .is_some_and(|auth| !matches!(auth, microsandbox_image::RegistryAuth::Anonymous));
-        let allow_restricted_cache = owns_cached_image || (!using_default_cache && !explicit_auth);
+        let allow_restricted_cache = owns_cached_image
+            || ((!using_default_cache || self.config().registries.trust_authenticated_cache)
+                && !explicit_auth);
         // Explicit Always revalidates the immutable registry reference even when
         // metadata is cached. On a shared cache, digest lookup only accepts entries
         // whose provenance allows unauthenticated hits; restricted entries are
@@ -1888,7 +1894,8 @@ impl LocalContext {
                     .build()?;
             let (pull_result, metadata) = registry
                 .pull_snapshot_metadata_with_metadata(&pinned_ref)
-                .await?;
+                .await
+                .map_err(|err| Self::map_snapshot_base_pull_error(pinned_digest, err.into()))?;
             return Ok(ResolvedOciImage {
                 cache_operation: cache,
                 pull_result,
@@ -1899,26 +1906,18 @@ impl LocalContext {
 
         // Pull by digest, never by the mutable source tag, when the exact
         // snapshot base is absent from the local cache.
-        let (pull_result, metadata) = match self
+        let (pull_result, metadata) = self
             .pull_oci_image(
                 &cache,
                 &pinned_reference,
                 pull_policy,
                 registry_overrides,
                 RootfsMaterialization::Layered,
+                false,
                 progress,
             )
             .await
-        {
-            Ok(result) => result,
-            Err(err) => {
-                return Err(MicrosandboxError::SnapshotIntegrity(format!(
-                    "snapshot base image {pinned_digest} no longer available in registry \
-                     (it may have been garbage-collected upstream); this snapshot \
-                     cannot be restored losslessly: {err}"
-                )));
-            }
-        };
+            .map_err(|err| Self::map_snapshot_base_pull_error(pinned_digest, err))?;
 
         Ok(ResolvedOciImage {
             cache_operation: cache,
@@ -1926,6 +1925,26 @@ impl LocalContext {
             metadata_reference: pinned_reference,
             metadata,
         })
+    }
+
+    /// Map definitive registry absence of a snapshot's pinned base image to
+    /// [`MicrosandboxError::SnapshotIntegrity`], while preserving config, auth,
+    /// and transport errors verbatim so callers can distinguish transient failures.
+    fn map_snapshot_base_pull_error(
+        pinned_digest: &str,
+        err: MicrosandboxError,
+    ) -> MicrosandboxError {
+        if matches!(
+            &err,
+            MicrosandboxError::Image(img_err) if img_err.is_registry_artifact_missing()
+        ) {
+            return MicrosandboxError::SnapshotIntegrity(format!(
+                "snapshot base image {pinned_digest} no longer available in registry \
+                 (it may have been garbage-collected upstream); this snapshot \
+                 cannot be restored losslessly: {err}"
+            ));
+        }
+        err
     }
 
     /// Build an immutable OCI reference using a captured manifest digest.
@@ -1982,6 +2001,7 @@ impl LocalContext {
     /// 5. Anonymous fallback
     ///
     /// The caller must consume the matching progress handle when a sender is supplied.
+    #[allow(clippy::too_many_arguments)]
     async fn pull_oci_image(
         &self,
         cache: &GlobalCache,
@@ -1989,10 +2009,15 @@ impl LocalContext {
         pull_policy: PullPolicy,
         registry_overrides: RegistryOptions,
         materialization: RootfsMaterialization,
+        allow_restricted_cache: bool,
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<(PullResult, CachedImageMetadata)> {
         let platform = microsandbox_image::Platform::host_linux();
         let image_ref = crate::sandbox::validation::parse_image_reference(reference)?;
+        let explicit_auth = registry_overrides
+            .auth
+            .as_ref()
+            .is_some_and(|auth| !matches!(auth, microsandbox_image::RegistryAuth::Anonymous));
         let options = PullOptions {
             pull_policy: Self::image_pull_policy(pull_policy),
             materialization,
@@ -2002,15 +2027,15 @@ impl LocalContext {
         // Warm public/anonymous runs spend most of their time outside the guest,
         // so avoid constructing the registry client when an unauthenticated image
         // is already complete in the selected cache. Skip this fast path whenever
-        // explicit credentials are supplied; `pull_cached_async` also refuses any
-        // cached entry that was pulled with authentication.
-        let explicit_auth = registry_overrides
-            .auth
-            .as_ref()
-            .is_some_and(|auth| !matches!(auth, microsandbox_image::RegistryAuth::Anonymous));
+        // explicit credentials are supplied; `pull_cached_async` refuses cached
+        // entries pulled with authentication unless `allow_restricted_cache` is
+        // enabled for a digest-pinned reference.
         if !explicit_auth
-            && let Some((result, metadata)) =
+            && let Some((result, metadata)) = if allow_restricted_cache {
+                Registry::pull_cached_allow_restricted_async(cache, &image_ref, &options).await?
+            } else {
                 Registry::pull_cached_async(cache, &image_ref, &options).await?
+            }
         {
             Self::emit_cached_pull_progress(progress.as_ref(), reference, &metadata);
             return Ok((result, metadata));
@@ -5994,5 +6019,278 @@ esac
                 "expected strict_host_files rejection, got: {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn trust_authenticated_cache_allows_offline_digest_create_and_restore_and_preserves_error_cause()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let (private_addr, _requests, private_server) =
+            start_mock_oci_registry(Some("Basic dGVuYW50LWE6c2VjcmV0LWE=")).await;
+        let tag_ref = format!("{private_addr}/acme/secret:v1");
+
+        // Configure host with an unset password_env to mirror #2200's short-lived token scenario.
+        let unset_env = "MSB_TEST_2200_UNSET_REGISTRY_TOKEN";
+        let private_host = private_addr.to_string();
+        let default_cfg_path = temp.path().join("default-config.json");
+        std::fs::write(
+            &default_cfg_path,
+            serde_json::json!({
+                "registries": {
+                    "hosts": {
+                        &private_host: {
+                            "insecure": true,
+                            "auth": {
+                                "username": "tenant-a",
+                                "password_env": unset_env
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let trusted_cfg_path = temp.path().join("trusted-config.json");
+        std::fs::write(
+            &trusted_cfg_path,
+            serde_json::json!({
+                "registries": {
+                    "trust_authenticated_cache": true,
+                    "hosts": {
+                        &private_host: {
+                            "insecure": true,
+                            "auth": {
+                                "username": "tenant-a",
+                                "password_env": unset_env
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let default_local = crate::test_support::local_backend_builder(temp.path())
+            .config_path(&default_cfg_path)
+            .build()
+            .unwrap();
+        let trusted_local = crate::test_support::local_backend_builder(temp.path())
+            .config_path(&trusted_cfg_path)
+            .build()
+            .unwrap();
+
+        // 1. Pull both tag and digest-pinned references into the shared cache with valid auth.
+        let initial_tag = default_local
+            .resolve_oci_image_for_create(
+                &tag_ref,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(RegistryAuth::Basic {
+                        username: "tenant-a".into(),
+                        password: "secret-a".into(),
+                    }),
+                    insecure: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+        let digest = initial_tag.pull_result.manifest_digest.to_string();
+        let digest_ref = format!("{private_addr}/acme/secret@{digest}");
+
+        let initial_digest = default_local
+            .resolve_oci_image_for_create(
+                &digest_ref,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(RegistryAuth::Basic {
+                        username: "tenant-a".into(),
+                        password: "secret-a".into(),
+                    }),
+                    insecure: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            initial_digest.pull_result.manifest_digest.to_string(),
+            digest
+        );
+
+        // Also seed an isolated cache with the digest-pinned authenticated image.
+        let isolated_cache = temp.path().join("isolated-cache");
+        let _isolated_pull = default_local
+            .resolve_oci_image_for_create(
+                &digest_ref,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(RegistryAuth::Basic {
+                        username: "tenant-a".into(),
+                        password: "secret-a".into(),
+                    }),
+                    insecure: true,
+                    ..Default::default()
+                },
+                Some(&isolated_cache),
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Take registry completely offline.
+        private_server.abort();
+
+        // 2. Default config (trust_authenticated_cache = false) must keep rejecting shared cache,
+        //    AND snapshot restore must surface InvalidConfig (missing env var) rather than
+        //    claiming the image was garbage-collected upstream (SnapshotIntegrity).
+        let restore_missing_env = default_local
+            .resolve_snapshot_oci_image(
+                &digest_ref,
+                &digest,
+                PullPolicy::IfMissing,
+                RegistryOptions::default(),
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .err()
+            .expect("expected error for missing password_env");
+        assert!(
+            matches!(restore_missing_env, MicrosandboxError::InvalidConfig(_)),
+            "expected InvalidConfig for missing password_env, got: {restore_missing_env:?}"
+        );
+
+        // With explicit auth and unreachable registry, snapshot restore must surface Image(Registry)
+        // rather than SnapshotIntegrity ("no longer available in registry").
+        let restore_unreachable = default_local
+            .resolve_snapshot_oci_image(
+                &digest_ref,
+                &digest,
+                PullPolicy::IfMissing,
+                RegistryOptions {
+                    auth: Some(RegistryAuth::Basic {
+                        username: "tenant-a".into(),
+                        password: "secret-a".into(),
+                    }),
+                    insecure: true,
+                    ..Default::default()
+                },
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .err()
+            .expect("expected error for unreachable registry");
+        assert!(
+            matches!(restore_unreachable, MicrosandboxError::Image(_)),
+            "expected Image error for unreachable registry, got: {restore_unreachable:?}"
+        );
+
+        // 3. Trusted single-tenant config allows offline digest-pinned create & snapshot restore
+        //    under both IfMissing and Never without credentials or a reachable registry.
+        for policy in [PullPolicy::IfMissing, PullPolicy::Never] {
+            let created = trusted_local
+                .resolve_oci_image_for_create(
+                    &digest_ref,
+                    policy,
+                    RegistryOptions::default(),
+                    None,
+                    None,
+                    false,
+                    RootfsMaterialization::Layered,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(created.pull_result.cached);
+            assert_eq!(created.pull_result.manifest_digest.to_string(), digest);
+
+            let restored = trusted_local
+                .resolve_snapshot_oci_image(
+                    &digest_ref,
+                    &digest,
+                    policy,
+                    RegistryOptions::default(),
+                    None,
+                    false,
+                    RootfsMaterialization::Layered,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(restored.pull_result.cached);
+            assert_eq!(restored.pull_result.manifest_digest.to_string(), digest);
+        }
+
+        // 4. Tag-only reference must STILL not reuse authenticated cache even when trusted.
+        let tag_err = trusted_local
+            .resolve_oci_image_for_create(
+                &tag_ref,
+                PullPolicy::Never,
+                RegistryOptions::default(),
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await;
+        assert!(
+            tag_err.is_err(),
+            "tag-only reference must still require auth even with trust_authenticated_cache"
+        );
+
+        // 5. PullPolicy::Always must still bypass the cache even for digest-pinned refs.
+        let always_err = trusted_local
+            .resolve_oci_image_for_create(
+                &digest_ref,
+                PullPolicy::Always,
+                RegistryOptions::default(),
+                None,
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await;
+        assert!(always_err.is_err());
+
+        // 6. Isolated image_cache_dir also allows offline digest-pinned create without
+        //    enabling global trust_authenticated_cache.
+        let iso_created = default_local
+            .resolve_oci_image_for_create(
+                &digest_ref,
+                PullPolicy::Never,
+                RegistryOptions::default(),
+                Some(&isolated_cache),
+                None,
+                false,
+                RootfsMaterialization::Layered,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(iso_created.pull_result.cached);
+        assert_eq!(iso_created.pull_result.manifest_digest.to_string(), digest);
     }
 }
