@@ -2818,4 +2818,608 @@ mod tests {
             Action::Allow
         );
     }
+
+    async fn spawn_mock_a_dns(
+        returned: Ipv4Addr,
+    ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let query = Message::from_bytes(&buf[..len]).unwrap();
+                let mut response = make_response(&query);
+                response.add_answer(Record::from_rdata(
+                    query.queries[0].name().clone(),
+                    60,
+                    RData::A(A::from(returned)),
+                ));
+                socket
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        (addr, hits, task)
+    }
+
+    async fn wait_for_hostname_expiry(shared: &SharedState, ip: IpAddr, hostname: &str) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.any_resolved_hostname(ip, |name| name == hostname) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shared.cleanup_resolved_hostnames();
+    }
+
+    #[tokio::test]
+    async fn plain_http_authority_revalidates_expired_dns_binding() {
+        use crate::engine::secrets::handler::SecretsHandler;
+        use crate::secrets::config::{SecretViolationAction, SecretsConfig};
+
+        let ip = Ipv4Addr::new(93, 184, 216, 34);
+        let dst = SocketAddr::new(IpAddr::V4(ip), 80);
+        let (upstream, hits, server) = spawn_mock_a_dns(ip).await;
+
+        let mut forwarder = forwarder_over(&[upstream]).await;
+        let inner = Arc::get_mut(&mut forwarder).unwrap();
+        let policy = Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap());
+        inner.network_policy = policy.clone();
+        inner.config = Arc::new(NormalizedDnsConfig {
+            rebind_protection: true,
+            nameservers: Vec::new(),
+            query_timeout: Duration::from_millis(300),
+        });
+        let (_tx, handle) = watch::channel(Some(forwarder.clone()));
+
+        assert!(forwarder.shared.cache_resolved_hostname(
+            "example.com",
+            ResolvedHostnameFamily::Ipv4,
+            [dst.ip()],
+            Duration::from_millis(20),
+        ));
+
+        let mut handler = SecretsHandler::new_plain_http_policy(
+            &SecretsConfig::default(),
+            "example.com",
+            dst,
+            policy.clone(),
+            forwarder.shared.clone(),
+        )
+        .with_require_http(true);
+
+        let req1 = b"GET /one HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        assert_eq!(
+            handler
+                .substitute_async(req1, &handle)
+                .await
+                .unwrap()
+                .as_ref(),
+            req1
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "live binding needs no DNS");
+
+        // Expire the binding; sync substitute fails, async revalidates via DNS.
+        wait_for_hostname_expiry(&forwarder.shared, dst.ip(), "example.com").await;
+        let req2 = b"GET /two HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut sync_check = SecretsHandler::new_plain_http_policy(
+            &SecretsConfig::default(),
+            "example.com",
+            dst,
+            policy.clone(),
+            forwarder.shared.clone(),
+        )
+        .with_require_http(true);
+        assert_eq!(
+            sync_check.substitute(req2),
+            Err(SecretViolationAction::Block)
+        );
+
+        assert_eq!(
+            handler
+                .substitute_async(req2, &handle)
+                .await
+                .unwrap()
+                .as_ref(),
+            req2
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "expired binding revalidated"
+        );
+
+        // Freshly revalidated binding serves subsequent keep-alive requests without extra DNS.
+        let req3 = b"GET /three HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        assert_eq!(
+            handler
+                .substitute_async(req3, &handle)
+                .await
+                .unwrap()
+                .as_ref(),
+            req3
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Disallowed host on the same keep-alive connection is rejected with 0 DNS lookups.
+        let bad_req = b"GET /four HTTP/1.1\r\nHost: evil.example\r\n\r\n";
+        assert_eq!(
+            handler.substitute_async(bad_req, &handle).await,
+            Err(SecretViolationAction::Block)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Plain HTTP/2 (:authority) also revalidates after expiry on a fresh cache state.
+        let mut h2_forwarder = forwarder_over(&[upstream]).await;
+        let h2_inner = Arc::get_mut(&mut h2_forwarder).unwrap();
+        h2_inner.network_policy = policy.clone();
+        h2_inner.config = Arc::new(NormalizedDnsConfig {
+            rebind_protection: true,
+            nameservers: Vec::new(),
+            query_timeout: Duration::from_millis(300),
+        });
+        let (_h2_tx, h2_handle) = watch::channel(Some(h2_forwarder.clone()));
+        assert!(h2_forwarder.shared.cache_resolved_hostname(
+            "example.com",
+            ResolvedHostnameFamily::Ipv4,
+            [dst.ip()],
+            Duration::from_millis(20),
+        ));
+        wait_for_hostname_expiry(&h2_forwarder.shared, dst.ip(), "example.com").await;
+
+        let mut h2_handler = SecretsHandler::new_plain_http_policy(
+            &SecretsConfig::default(),
+            "",
+            dst,
+            policy,
+            h2_forwarder.shared.clone(),
+        )
+        .with_require_http(true);
+        let authority = b"example.com";
+        let mut hpack = vec![0x82, 0x86, 0x84, 0x41, authority.len() as u8];
+        hpack.extend_from_slice(authority);
+        let mut h2_req = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        // Empty SETTINGS frame (kind=0x4, flags=0, stream=0).
+        h2_req.extend_from_slice(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0]);
+        // HEADERS frame (kind=0x1, flags=END_STREAM|END_HEADERS=0x5, stream=1).
+        h2_req.extend_from_slice(&(hpack.len() as u32).to_be_bytes()[1..]);
+        h2_req.extend_from_slice(&[0x1, 0x5, 0, 0, 0, 1]);
+        h2_req.extend_from_slice(&hpack);
+
+        assert!(
+            h2_handler
+                .substitute_async(&h2_req, &h2_handle)
+                .await
+                .is_ok()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plain_http_authority_revalidation_respects_rebind_changed_ip_and_secret_pin() {
+        use crate::engine::secrets::handler::SecretsHandler;
+        use crate::secrets::config::{
+            HostPattern, SecretEntry, SecretViolationAction, SecretsConfig,
+        };
+        use zeroize::Zeroizing;
+
+        // Case 1: DNS rebind to a private IP is blocked when rebind_protection is enabled.
+        let private_ip = Ipv4Addr::new(10, 0, 0, 1);
+        let private_dst = SocketAddr::new(IpAddr::V4(private_ip), 80);
+        let (rebind_upstream, rebind_hits, rebind_server) = spawn_mock_a_dns(private_ip).await;
+        let mut rebind_fwd = forwarder_over(&[rebind_upstream]).await;
+        let inner = Arc::get_mut(&mut rebind_fwd).unwrap();
+        let policy = Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap());
+        inner.network_policy = policy.clone();
+        inner.config = Arc::new(NormalizedDnsConfig {
+            rebind_protection: true,
+            nameservers: Vec::new(),
+            query_timeout: Duration::from_millis(300),
+        });
+        let (_tx, rebind_handle) = watch::channel(Some(rebind_fwd.clone()));
+        let mut handler = SecretsHandler::new_plain_http_policy(
+            &SecretsConfig::default(),
+            "example.com",
+            private_dst,
+            policy,
+            rebind_fwd.shared.clone(),
+        )
+        .with_require_http(true);
+        assert_eq!(
+            handler
+                .substitute_async(
+                    b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                    &rebind_handle
+                )
+                .await,
+            Err(SecretViolationAction::Block)
+        );
+        assert!(rebind_hits.load(Ordering::SeqCst) >= 1);
+        rebind_server.abort();
+
+        // Case 2: Changed IP after TTL expiry is denied.
+        let old_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let new_ip = Ipv4Addr::new(93, 184, 216, 35);
+        let old_dst = SocketAddr::new(IpAddr::V4(old_ip), 80);
+        let (changed_upstream, changed_hits, changed_server) = spawn_mock_a_dns(new_ip).await;
+        let mut changed_fwd = forwarder_over(&[changed_upstream]).await;
+        let inner = Arc::get_mut(&mut changed_fwd).unwrap();
+        let both_policy = Arc::new(
+            NetworkPolicy::none()
+                .allow_domain("example.com")
+                .unwrap()
+                .allow_domain("other.example")
+                .unwrap(),
+        );
+        inner.network_policy = both_policy.clone();
+        inner.config = Arc::new(NormalizedDnsConfig {
+            rebind_protection: true,
+            nameservers: Vec::new(),
+            query_timeout: Duration::from_millis(300),
+        });
+        let (_tx, changed_handle) = watch::channel(Some(changed_fwd.clone()));
+        let mut handler = SecretsHandler::new_plain_http_policy(
+            &SecretsConfig::default(),
+            "example.com",
+            old_dst,
+            both_policy.clone(),
+            changed_fwd.shared.clone(),
+        )
+        .with_require_http(true);
+        assert_eq!(
+            handler
+                .substitute_async(
+                    b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                    &changed_handle
+                )
+                .await,
+            Err(SecretViolationAction::Block)
+        );
+        assert_eq!(changed_hits.load(Ordering::SeqCst), 1);
+
+        // Case 3: Host-scoped secret pinning still blocks switching to another allowed domain
+        // before attempting any DNS revalidation.
+        let secrets = SecretsConfig {
+            secrets: vec![SecretEntry {
+                env_var: "API_KEY".into(),
+                placeholder: "$MSB_API_KEY".into(),
+                value: Zeroizing::new("real-secret".into()),
+                source: None,
+                allowed_hosts: vec![HostPattern::Exact("example.com".into())],
+                passthrough_hosts: Vec::new(),
+                substitution: Default::default(),
+                require_tls_identity: false,
+                violation_action: None,
+            }],
+            ..Default::default()
+        };
+        let mut pinned = SecretsHandler::new_plain_http_policy(
+            &secrets,
+            "example.com",
+            old_dst,
+            both_policy,
+            changed_fwd.shared.clone(),
+        );
+        assert_eq!(
+            pinned
+                .substitute_async(
+                    b"GET / HTTP/1.1\r\nHost: other.example\r\n\r\n",
+                    &changed_handle
+                )
+                .await,
+            Err(SecretViolationAction::Block)
+        );
+        assert_eq!(
+            changed_hits.load(Ordering::SeqCst),
+            1,
+            "secret host pin must reject before DNS lookup"
+        );
+        changed_server.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_proxy_plain_http_revalidates_keep_alive_and_new_connection_after_ttl_expiry() {
+        use crate::engine::tcp::connection::ProxyConnectState;
+        use crate::engine::tcp::proxy::TcpProxy;
+        use crate::engine::tcp::upstream::UpstreamTcpTarget;
+        use crate::secrets::config::SecretsConfig;
+        use bytes::Bytes;
+        use microsandbox_types::HttpConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+
+        let (upstream_dns, hits, dns_server) = spawn_mock_a_dns(Ipv4Addr::LOCALHOST).await;
+
+        let mut forwarder = forwarder_over(&[upstream_dns]).await;
+        let inner = Arc::get_mut(&mut forwarder).unwrap();
+        let policy = Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap());
+        inner.network_policy = policy.clone();
+        inner.config = Arc::new(NormalizedDnsConfig {
+            rebind_protection: false,
+            nameservers: Vec::new(),
+            query_timeout: Duration::from_millis(300),
+        });
+        let (_tx, dns_handle) = watch::channel(Some(forwarder.clone()));
+
+        // Subtest A: Reused keep-alive connection after DNS TTL expires.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = listener.local_addr().unwrap();
+        let sink = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Wait for first request and send a keep-alive 200 response.
+            let n = stream.read(&mut buf).await.unwrap();
+            received.extend_from_slice(&buf[..n]);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            // Read second request after DNS expiry until EOF.
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+
+        assert!(forwarder.shared.cache_resolved_hostname(
+            "example.com",
+            ResolvedHostnameFamily::Ipv4,
+            [sink_addr.ip()],
+            Duration::from_secs(60),
+        ));
+
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
+        let (to_tx, mut to_rx) = mpsc::channel::<Bytes>(8);
+        let proxy = tokio::spawn(
+            TcpProxy::new(
+                None,
+                sink_addr,
+                UpstreamTcpTarget::direct(sink_addr),
+                from_rx,
+                to_tx,
+                forwarder.shared.clone(),
+                policy.clone(),
+                Arc::new(SecretsConfig::default()),
+                None,
+                true,
+                Arc::new(ProxyConnectState::new()),
+                None,
+                dns_handle.clone(),
+            )
+            .run(),
+        );
+
+        let req1 = b"GET /one HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let req2 = b"GET /two HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        from_tx.send(Bytes::from_static(req1)).await.unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(2), to_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(resp.starts_with(b"HTTP/1.1 200 OK"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Replace the 60s seed with a short TTL and let it expire cleanly so
+        // Request 1 above is never raced by scheduler jitter.
+        forwarder
+            .shared
+            .clear_resolved_hostname("example.com", ResolvedHostnameFamily::Ipv4);
+        assert!(forwarder.shared.cache_resolved_hostname(
+            "example.com",
+            ResolvedHostnameFamily::Ipv4,
+            [sink_addr.ip()],
+            Duration::from_millis(20),
+        ));
+        wait_for_hostname_expiry(&forwarder.shared, sink_addr.ip(), "example.com").await;
+        from_tx.send(Bytes::from_static(req2)).await.unwrap();
+        drop(from_tx);
+
+        tokio::time::timeout(Duration::from_secs(2), proxy)
+            .await
+            .unwrap()
+            .unwrap();
+        let wire = tokio::time::timeout(Duration::from_secs(2), sink)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = req1.to_vec();
+        expected.extend_from_slice(req2);
+        assert_eq!(wire, expected);
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+
+        // Subtest B: Brand-new plain-HTTP connection opened after DNS TTL expired (fragmented headers).
+        let mut forwarder2 = forwarder_over(&[upstream_dns]).await;
+        let inner2 = Arc::get_mut(&mut forwarder2).unwrap();
+        inner2.network_policy = policy.clone();
+        inner2.config = Arc::new(NormalizedDnsConfig {
+            rebind_protection: false,
+            nameservers: Vec::new(),
+            query_timeout: Duration::from_millis(300),
+        });
+        let (_tx2, dns_handle2) = watch::channel(Some(forwarder2.clone()));
+        let hits_before_new_conn = hits.load(Ordering::SeqCst);
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr2 = listener2.local_addr().unwrap();
+        let sink2 = tokio::spawn(async move {
+            let (mut stream, _) = listener2.accept().await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+
+        let (from_tx2, from_rx2) = mpsc::channel::<Bytes>(8);
+        let (to_tx2, _to_rx2) = mpsc::channel::<Bytes>(8);
+        from_tx2
+            .send(Bytes::from_static(b"GET /pkg.deb"))
+            .await
+            .unwrap();
+        from_tx2
+            .send(Bytes::from_static(
+                b" HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            ))
+            .await
+            .unwrap();
+        drop(from_tx2);
+
+        TcpProxy::new(
+            None,
+            sink_addr2,
+            UpstreamTcpTarget::direct(sink_addr2),
+            from_rx2,
+            to_tx2,
+            forwarder2.shared.clone(),
+            policy.clone(),
+            Arc::new(SecretsConfig::default()),
+            None,
+            true,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            dns_handle2,
+        )
+        .run()
+        .await;
+
+        let wire2 = tokio::time::timeout(Duration::from_secs(2), sink2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire2, b"GET /pkg.deb HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        assert!(hits.load(Ordering::SeqCst) > hits_before_new_conn);
+
+        // Subtest C: New connection with disallowed Host after expiry is denied with 403 and 0 DNS hits.
+        let mut forwarder3 = forwarder_over(&[upstream_dns]).await;
+        let inner3 = Arc::get_mut(&mut forwarder3).unwrap();
+        inner3.network_policy = policy.clone();
+        inner3.config = Arc::new(NormalizedDnsConfig {
+            rebind_protection: false,
+            nameservers: Vec::new(),
+            query_timeout: Duration::from_millis(300),
+        });
+        let (_tx3, dns_handle3) = watch::channel(Some(forwarder3.clone()));
+        forwarder3.shared.set_http_config(HttpConfig {
+            deny_response: true,
+            ..Default::default()
+        });
+        let hits_before_deny = hits.load(Ordering::SeqCst);
+
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr3 = listener3.local_addr().unwrap();
+        let (from_tx3, from_rx3) = mpsc::channel::<Bytes>(8);
+        let (to_tx3, mut to_rx3) = mpsc::channel::<Bytes>(8);
+        from_tx3
+            .send(Bytes::from_static(
+                b"GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+            ))
+            .await
+            .unwrap();
+        drop(from_tx3);
+
+        TcpProxy::new(
+            None,
+            sink_addr3,
+            UpstreamTcpTarget::direct(sink_addr3),
+            from_rx3,
+            to_tx3,
+            forwarder3.shared.clone(),
+            policy.clone(),
+            Arc::new(SecretsConfig::default()),
+            None,
+            true,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            dns_handle3,
+        )
+        .run()
+        .await;
+
+        let deny_resp = to_rx3.recv().await.unwrap();
+        assert!(deny_resp.starts_with(b"HTTP/1.1 403 Forbidden"));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            hits_before_deny,
+            "disallowed host must not query upstream DNS"
+        );
+        drop(listener3);
+
+        // Subtest D: New connection after expiry with fragmented chunks crossing
+        // the 16 KiB peek threshold forwards the entire body without truncation.
+        let mut forwarder4 = forwarder_over(&[upstream_dns]).await;
+        let inner4 = Arc::get_mut(&mut forwarder4).unwrap();
+        inner4.network_policy = policy.clone();
+        inner4.config = Arc::new(NormalizedDnsConfig {
+            rebind_protection: false,
+            nameservers: Vec::new(),
+            query_timeout: Duration::from_millis(300),
+        });
+        let (_tx4, dns_handle4) = watch::channel(Some(forwarder4.clone()));
+
+        let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr4 = listener4.local_addr().unwrap();
+        let sink4 = tokio::spawn(async move {
+            let (mut stream, _) = listener4.accept().await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+
+        let headers =
+            b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 16319\r\n\r\n";
+        let mut full_request = Vec::with_capacity(headers.len() + 16319);
+        full_request.extend_from_slice(headers);
+        full_request.resize(headers.len() + 16319, b'A');
+        assert_eq!(full_request.len(), 2 + 16384);
+
+        let (from_tx4, from_rx4) = mpsc::channel::<Bytes>(8);
+        let (to_tx4, _to_rx4) = mpsc::channel::<Bytes>(8);
+        from_tx4
+            .send(Bytes::copy_from_slice(&full_request[..2]))
+            .await
+            .unwrap();
+        from_tx4
+            .send(Bytes::copy_from_slice(&full_request[2..]))
+            .await
+            .unwrap();
+        drop(from_tx4);
+
+        TcpProxy::new(
+            None,
+            sink_addr4,
+            UpstreamTcpTarget::direct(sink_addr4),
+            from_rx4,
+            to_tx4,
+            forwarder4.shared.clone(),
+            policy,
+            Arc::new(SecretsConfig::default()),
+            None,
+            true,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            dns_handle4,
+        )
+        .run()
+        .await;
+
+        let wire4 = tokio::time::timeout(Duration::from_secs(2), sink4)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wire4.len(),
+            full_request.len(),
+            "first flight crossing 16 KiB must not lose trailing body bytes"
+        );
+        assert_eq!(wire4, full_request);
+
+        dns_server.abort();
+    }
 }

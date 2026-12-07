@@ -6,8 +6,11 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use httlib_hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
@@ -16,6 +19,7 @@ use percent_encoding::percent_decode;
 use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
 use super::hpack::check_header_block;
+use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
@@ -789,6 +793,31 @@ impl SecretsHandler {
         &mut self,
         data: &'a [u8],
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
+        let mut fut = pin!(self.substitute_inner(data, None));
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(result) => result,
+            Poll::Pending => {
+                unreachable!("sync substitute with dns_forwarder = None must never yield Pending")
+            }
+        }
+    }
+
+    /// Async counterpart to [`Self::substitute`] that revalidates expired DNS
+    /// hostname bindings on the plain-HTTP policy authority path via `dns_forwarder`.
+    pub(crate) async fn substitute_async<'a>(
+        &mut self,
+        data: &'a [u8],
+        dns_forwarder: &DnsForwarderHandle,
+    ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
+        self.substitute_inner(data, Some(dns_forwarder)).await
+    }
+
+    async fn substitute_inner<'a>(
+        &mut self,
+        data: &'a [u8],
+        dns_forwarder: Option<&DnsForwarderHandle>,
+    ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         if self.placeholder_limit_exceeded {
             tracing::error!(
                 "secret configuration rejected: placeholder exceeds {} bytes",
@@ -810,23 +839,31 @@ impl SecretsHandler {
         }
 
         if self.http2_state.is_some() {
-            return self.substitute_http2(data);
+            return self.substitute_http2(data, dns_forwarder).await;
         }
 
         // Body bytes cannot start a new protocol, even when they resemble an
         // HTTP/2 preface. Consume them according to the established framing.
         match std::mem::replace(&mut self.http_state, HttpState::AwaitingHeaders) {
             HttpState::BufferingBody { remaining } => {
-                return self.substitute_buffered_body(data, remaining);
+                return self
+                    .substitute_buffered_body(data, remaining, dns_forwarder)
+                    .await;
             }
             HttpState::InBody { remaining } => {
-                return self.substitute_body_chunk(data, remaining);
+                return self
+                    .substitute_body_chunk(data, remaining, dns_forwarder)
+                    .await;
             }
             HttpState::InChunkedBody { state } => {
-                return self.substitute_chunked_body_chunk(data, state);
+                return self
+                    .substitute_chunked_body_chunk(data, state, dns_forwarder)
+                    .await;
             }
             HttpState::InChunkedRewriteBody { state } => {
-                return self.substitute_chunked_rewrite_body_chunk(data, state);
+                return self
+                    .substitute_chunked_rewrite_body_chunk(data, state, dns_forwarder)
+                    .await;
             }
             HttpState::AwaitingHeaders => {}
         }
@@ -837,7 +874,7 @@ impl SecretsHandler {
                     return Err(SecretViolationAction::Block);
                 }
                 self.http2_state = Some(Http2State::default());
-                return self.substitute_http2(data);
+                return self.substitute_http2(data, dns_forwarder).await;
             }
             if is_http2_preface_prefix(data) {
                 self.http_pending.extend_from_slice(data);
@@ -853,7 +890,7 @@ impl SecretsHandler {
                 }
                 self.http_pending.clear();
                 self.http2_state = Some(Http2State::default());
-                return self.substitute_http2(&pending_prefix);
+                return self.substitute_http2(&pending_prefix, dns_forwarder).await;
             }
             if is_http2_preface_prefix(&pending_prefix) {
                 self.http_pending = pending_prefix;
@@ -884,7 +921,10 @@ impl SecretsHandler {
             }
 
             let pending = std::mem::take(&mut self.http_pending);
-            let output = self.substitute_headers(&pending)?.into_owned();
+            let output = self
+                .substitute_headers(&pending, dns_forwarder)
+                .await?
+                .into_owned();
             return Ok(Cow::Owned(output));
         }
 
@@ -903,7 +943,7 @@ impl SecretsHandler {
             return Ok(Cow::Owned(Vec::new()));
         }
 
-        self.substitute_headers(data)
+        self.substitute_headers(data, dns_forwarder).await
     }
 
     /// Build a secret-policy denial only for the first recognized HTTP/1 request.
@@ -973,29 +1013,32 @@ impl SecretsHandler {
         update_tail_buffer(&mut self.prev_tail, data, tail_len.max(base_len));
     }
 
-    fn substitute_http2<'a>(
+    async fn substitute_http2<'a>(
         &mut self,
         data: &[u8],
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         let mut state = self.http2_state.take().unwrap_or_default();
-        let output = state.process(self, data)?;
+        let output = state.process(self, data, dns_forwarder).await?;
         self.http2_state = Some(state);
         Ok(Cow::Owned(output))
     }
 
-    fn substitute_headers<'a>(
+    async fn substitute_headers<'a>(
         &mut self,
         data: &'a [u8],
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         self.http1_requests = self.http1_requests.saturating_add(1);
         self.http1_response_allowed =
             self.http1_requests == 1 && classify_http_request(data) == Some(true);
-        self.substitute_ready(data)
+        self.substitute_ready(data, dns_forwarder).await
     }
 
-    fn substitute_ready<'a>(
+    async fn substitute_ready<'a>(
         &mut self,
         data: &'a [u8],
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         // Split raw bytes at the header boundary BEFORE converting to owned strings.
         // This avoids position shifts from from_utf8_lossy replacement chars.
@@ -1049,7 +1092,9 @@ impl SecretsHandler {
             let request_summary = http1_request_summary(header_text.as_ref());
             if let Some(validator) = self.http_authority.as_ref() {
                 match parse_http_request_metadata(header_bytes)? {
-                    Some(metadata) => validate_http1_authority(&metadata, validator)?,
+                    Some(metadata) => {
+                        validate_http1_authority(&metadata, validator, dns_forwarder).await?
+                    }
                     None if self.strict_upgrade.is_some() => {
                         return Err(SecretViolationAction::Block);
                     }
@@ -1067,12 +1112,15 @@ impl SecretsHandler {
                 if let Some(tracker) = &mut self.strict_upgrade {
                     tracker.record_request(&header_text);
                 }
-                return self.substitute_chunked_ready(
-                    data,
-                    header_bytes,
-                    after_headers,
-                    header_text.as_ref(),
-                );
+                return self
+                    .substitute_chunked_ready(
+                        data,
+                        header_bytes,
+                        after_headers,
+                        header_text.as_ref(),
+                        dns_forwarder,
+                    )
+                    .await;
             }
 
             let framing = next_state_after_headers(header_text.as_ref(), after_headers)?;
@@ -1143,7 +1191,9 @@ impl SecretsHandler {
         if self.eligible_for_substitution.is_empty() {
             // No substitution needed; pass this request through and let the
             // recursive call handle the spillover (if any).
-            return self.append_pipelined_spillover(data, this_request, spillover);
+            return self
+                .append_pipelined_spillover(data, this_request, spillover, dns_forwarder)
+                .await;
         }
 
         // Start with borrowed bytes; allocate only when a substitution is needed.
@@ -1184,7 +1234,9 @@ impl SecretsHandler {
         // No header or body replacement was produced. Forward this request
         // unchanged and recurse on the spillover.
         if !header_changed && !body_changed {
-            return self.append_pipelined_spillover(data, this_request, spillover);
+            return self
+                .append_pipelined_spillover(data, this_request, spillover, dns_forwarder)
+                .await;
         }
 
         let header_len = header_str
@@ -1213,16 +1265,17 @@ impl SecretsHandler {
         output.extend_from_slice(body_bytes_out);
 
         if !spillover.is_empty() {
-            let next_out = self.substitute(spillover)?;
+            let next_out = Box::pin(self.substitute_inner(spillover, dns_forwarder)).await?;
             output.extend_from_slice(next_out.as_ref());
         }
         Ok(Cow::Owned(output))
     }
 
-    fn substitute_buffered_body<'a>(
+    async fn substitute_buffered_body<'a>(
         &mut self,
         data: &'a [u8],
         remaining: usize,
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         let take = remaining.min(data.len());
         self.http_pending.extend_from_slice(&data[..take]);
@@ -1236,10 +1289,12 @@ impl SecretsHandler {
 
         self.http_state = HttpState::AwaitingHeaders;
         let request = std::mem::take(&mut self.http_pending);
-        let mut output = self.substitute_ready(&request)?.into_owned();
+        let mut output = Box::pin(self.substitute_ready(&request, dns_forwarder))
+            .await?
+            .into_owned();
 
         if data.len() > take {
-            let spillover = self.substitute(&data[take..])?;
+            let spillover = Box::pin(self.substitute_inner(&data[take..], dns_forwarder)).await?;
             output.extend_from_slice(spillover.as_ref());
         }
 
@@ -1247,19 +1302,20 @@ impl SecretsHandler {
     }
 
     /// Forward `this_request` (an unchanged subslice of `parent`) and
-    /// recursively `substitute()` the `spillover` (the start of a
+    /// recursively `substitute_inner()` the `spillover` (the start of a
     /// pipelined next request). When both halves pass through unchanged,
     /// returns `Cow::Borrowed(parent)` for zero-copy.
-    fn append_pipelined_spillover<'a>(
+    async fn append_pipelined_spillover<'a>(
         &mut self,
         parent: &'a [u8],
         this_request: &'a [u8],
         spillover: &'a [u8],
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         if spillover.is_empty() {
             return Ok(Cow::Borrowed(parent));
         }
-        let next_out = self.substitute(spillover)?;
+        let next_out = Box::pin(self.substitute_inner(spillover, dns_forwarder)).await?;
         if let Cow::Borrowed(b) = &next_out
             && std::ptr::eq(b.as_ptr(), spillover.as_ptr())
             && b.len() == spillover.len()
@@ -1277,15 +1333,23 @@ impl SecretsHandler {
     }
 
     /// Handle a chunked request whose headers are complete in `parent`.
-    fn substitute_chunked_ready<'a>(
+    async fn substitute_chunked_ready<'a>(
         &mut self,
         parent: &'a [u8],
         header_bytes: &'a [u8],
         after_headers: &'a [u8],
         headers: &str,
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         if self.needs_body_substitution() && !has_non_identity_content_encoding(headers) {
-            return self.substitute_chunked_rewrite_ready(header_bytes, after_headers, headers);
+            return self
+                .substitute_chunked_rewrite_ready(
+                    header_bytes,
+                    after_headers,
+                    headers,
+                    dns_forwarder,
+                )
+                .await;
         }
 
         // Chunked parsing below owns every post-header byte. Scan the complete
@@ -1321,21 +1385,23 @@ impl SecretsHandler {
             output.extend_from_slice(headers.as_bytes());
             output.extend_from_slice(body_part);
             if !spillover.is_empty() {
-                let next_out = self.substitute(spillover)?;
+                let next_out = Box::pin(self.substitute_inner(spillover, dns_forwarder)).await?;
                 output.extend_from_slice(next_out.as_ref());
             }
             return Ok(Cow::Owned(output));
         }
 
-        self.append_pipelined_spillover(parent, this_request, spillover)
+        self.append_pipelined_spillover(parent, this_request, spillover, dns_forwarder)
+            .await
     }
 
     /// Handle a chunked request that needs body substitution.
-    fn substitute_chunked_rewrite_ready<'a>(
+    async fn substitute_chunked_rewrite_ready<'a>(
         &mut self,
         header_bytes: &'a [u8],
         after_headers: &'a [u8],
         headers: &str,
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         // Keep request headers and chunked framing in separate detector
         // domains. The parser events below scan payload and metadata exactly
@@ -1380,7 +1446,7 @@ impl SecretsHandler {
         output.extend_from_slice(&rewrite.output);
 
         if !spillover.is_empty() {
-            let next_out = self.substitute(spillover)?;
+            let next_out = Box::pin(self.substitute_inner(spillover, dns_forwarder)).await?;
             output.extend_from_slice(next_out.as_ref());
         }
 
@@ -1391,15 +1457,16 @@ impl SecretsHandler {
     /// body (no headers present at the start). The body bytes are
     /// forwarded as-is after a violation scan. If the body ends inside
     /// this chunk and the remaining bytes are a pipelined next request,
-    /// they are recursively dispatched through `substitute()` so their
+    /// they are recursively dispatched through `substitute_inner()` so their
     /// headers are substituted and their violations are detected.
     ///
     /// Body substitution across chunks is unsupported (would require
     /// rewriting Content-Length in already-forwarded headers).
-    fn substitute_body_chunk<'a>(
+    async fn substitute_body_chunk<'a>(
         &mut self,
         data: &'a [u8],
         remaining: usize,
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         // Determine where this request's body ends inside the chunk.
         //
@@ -1443,14 +1510,16 @@ impl SecretsHandler {
             }
         };
 
-        self.append_pipelined_spillover(data, body_part, spillover)
+        self.append_pipelined_spillover(data, body_part, spillover, dns_forwarder)
+            .await
     }
 
     /// Handle continuation bytes for a chunked request body.
-    fn substitute_chunked_body_chunk<'a>(
+    async fn substitute_chunked_body_chunk<'a>(
         &mut self,
         data: &'a [u8],
         mut state: ChunkedBodyState,
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         let body_end = self.consume_chunked_body_with_violation_detection(&mut state, data)?;
         let (body_part, spillover) = match body_end {
@@ -1465,15 +1534,17 @@ impl SecretsHandler {
             HttpState::InChunkedBody { state }
         };
 
-        self.append_pipelined_spillover(data, body_part, spillover)
+        self.append_pipelined_spillover(data, body_part, spillover, dns_forwarder)
+            .await
     }
 
     /// Handle continuation bytes for a chunked request body that is being
     /// decoded and re-encoded for body substitution.
-    fn substitute_chunked_rewrite_body_chunk<'a>(
+    async fn substitute_chunked_rewrite_body_chunk<'a>(
         &mut self,
         data: &'a [u8],
         mut state: ChunkedRewriteState,
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
         let rewrite = self.rewrite_chunked_body_part(&mut state, data)?;
         let spillover = match rewrite.body_end {
@@ -1490,7 +1561,7 @@ impl SecretsHandler {
 
         let mut output = rewrite.output;
         if !spillover.is_empty() {
-            let next_out = self.substitute(spillover)?;
+            let next_out = Box::pin(self.substitute_inner(spillover, dns_forwarder)).await?;
             output.extend_from_slice(next_out.as_ref());
         }
 
@@ -1901,10 +1972,11 @@ impl SecretsHandler {
 }
 
 impl Http2State {
-    fn process(
+    async fn process(
         &mut self,
         handler: &mut SecretsHandler,
         data: &[u8],
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<Vec<u8>, SecretViolationAction> {
         self.buffer.extend_from_slice(data);
         let mut output = Vec::new();
@@ -1937,17 +2009,19 @@ impl Http2State {
 
             let frame = self.buffer[..full_len].to_vec();
             self.buffer.drain(..full_len);
-            self.process_frame(handler, &frame, &mut output)?;
+            self.process_frame(handler, &frame, &mut output, dns_forwarder)
+                .await?;
         }
 
         Ok(output)
     }
 
-    fn process_frame(
+    async fn process_frame(
         &mut self,
         handler: &mut SecretsHandler,
         raw: &[u8],
         output: &mut Vec<u8>,
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<(), SecretViolationAction> {
         let frame = parse_http2_frame(raw)?;
 
@@ -1956,8 +2030,14 @@ impl Http2State {
         }
 
         match frame.kind {
-            HTTP2_FRAME_HEADERS => self.process_headers_frame(handler, frame, output),
-            HTTP2_FRAME_CONTINUATION => self.process_continuation_frame(handler, frame, output),
+            HTTP2_FRAME_HEADERS => {
+                self.process_headers_frame(handler, frame, output, dns_forwarder)
+                    .await
+            }
+            HTTP2_FRAME_CONTINUATION => {
+                self.process_continuation_frame(handler, frame, output, dns_forwarder)
+                    .await
+            }
             HTTP2_FRAME_DATA => self.process_data_frame(handler, frame, output),
             HTTP2_FRAME_PUSH_PROMISE => Err(SecretViolationAction::Block),
             _ => {
@@ -1967,11 +2047,12 @@ impl Http2State {
         }
     }
 
-    fn process_headers_frame(
+    async fn process_headers_frame(
         &mut self,
         handler: &mut SecretsHandler,
         frame: Http2Frame<'_>,
         output: &mut Vec<u8>,
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<(), SecretViolationAction> {
         if frame.stream_id == 0 || frame.stream_id.is_multiple_of(2) || self.header_block.is_some()
         {
@@ -1990,18 +2071,20 @@ impl Http2State {
         };
 
         if frame.flags & HTTP2_FLAG_END_HEADERS != 0 {
-            self.finish_header_block(handler, block, output)
+            self.finish_header_block(handler, block, output, dns_forwarder)
+                .await
         } else {
             self.header_block = Some(block);
             Ok(())
         }
     }
 
-    fn process_continuation_frame(
+    async fn process_continuation_frame(
         &mut self,
         handler: &mut SecretsHandler,
         frame: Http2Frame<'_>,
         output: &mut Vec<u8>,
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<(), SecretViolationAction> {
         let Some(mut block) = self.header_block.take() else {
             return Err(SecretViolationAction::Block);
@@ -2016,7 +2099,8 @@ impl Http2State {
         }
 
         if frame.flags & HTTP2_FLAG_END_HEADERS != 0 {
-            self.finish_header_block(handler, block, output)
+            self.finish_header_block(handler, block, output, dns_forwarder)
+                .await
         } else {
             self.header_block = Some(block);
             Ok(())
@@ -2070,11 +2154,12 @@ impl Http2State {
         Ok(())
     }
 
-    fn finish_header_block(
+    async fn finish_header_block(
         &mut self,
         handler: &mut SecretsHandler,
         block: Http2HeaderBlock,
         output: &mut Vec<u8>,
+        dns_forwarder: Option<&DnsForwarderHandle>,
     ) -> Result<(), SecretViolationAction> {
         let mut headers = self.decode_headers(&block.block)?;
         let is_initial_request = !self.open_request_streams.contains(&block.stream_id);
@@ -2095,7 +2180,8 @@ impl Http2State {
         }
 
         if let Some(validator) = handler.http_authority.as_ref() {
-            validate_http2_authority(&headers, validator, is_initial_request)?;
+            validate_http2_authority(&headers, validator, is_initial_request, dns_forwarder)
+                .await?;
         }
 
         let detection_bytes = http2_header_detection_bytes(&headers);
@@ -2360,9 +2446,10 @@ fn append_http2_frame(
     Ok(())
 }
 
-fn validate_http1_authority(
+async fn validate_http1_authority(
     metadata: &HttpRequestMetadata,
     validator: &HttpAuthorityValidator,
+    dns_forwarder: Option<&DnsForwarderHandle>,
 ) -> Result<(), SecretViolationAction> {
     if metadata.host_headers.len() != 1 {
         return Err(SecretViolationAction::Block);
@@ -2373,16 +2460,17 @@ fn validate_http1_authority(
         .iter()
         .chain(metadata.target_authority.iter())
     {
-        validate_authority(authority, validator)?;
+        validate_authority(authority, validator, dns_forwarder).await?;
     }
 
     Ok(())
 }
 
-fn validate_http2_authority(
+async fn validate_http2_authority(
     headers: &[(Vec<u8>, Vec<u8>)],
     validator: &HttpAuthorityValidator,
     require_authority: bool,
+    dns_forwarder: Option<&DnsForwarderHandle>,
 ) -> Result<(), SecretViolationAction> {
     let mut authority_count = 0usize;
 
@@ -2390,10 +2478,10 @@ fn validate_http2_authority(
         if name.eq_ignore_ascii_case(b":authority") {
             authority_count += 1;
             let authority = String::from_utf8_lossy(value);
-            validate_authority(authority.as_ref(), validator)?;
+            validate_authority(authority.as_ref(), validator, dns_forwarder).await?;
         } else if name.eq_ignore_ascii_case(b"host") {
             let host = String::from_utf8_lossy(value);
-            validate_authority(host.as_ref(), validator)?;
+            validate_authority(host.as_ref(), validator, dns_forwarder).await?;
         }
     }
 
@@ -2404,9 +2492,10 @@ fn validate_http2_authority(
     Ok(())
 }
 
-fn validate_authority(
+async fn validate_authority(
     authority: &str,
     validator: &HttpAuthorityValidator,
+    dns_forwarder: Option<&DnsForwarderHandle>,
 ) -> Result<(), SecretViolationAction> {
     match validator {
         HttpAuthorityValidator::Sni(sni) => authority_matches_sni(authority, sni)
@@ -2431,12 +2520,26 @@ fn validate_authority(
             };
             let hostname = hostname.to_ascii_lowercase();
             let authority_dst = SocketAddr::new(guest_dst.ip(), guest_dst.port());
-            match network_policy.evaluate_egress_with_source(
-                authority_dst,
-                Protocol::Tcp,
-                shared,
-                HostnameSource::Sni(&hostname),
-            ) {
+            let evaluation = match dns_forwarder {
+                Some(forwarder) => {
+                    network_policy
+                        .evaluate_tcp_egress(
+                            authority_dst,
+                            shared,
+                            HostnameSource::Sni(&hostname),
+                            forwarder,
+                        )
+                        .await
+                        .0
+                }
+                None => network_policy.evaluate_egress_with_source(
+                    authority_dst,
+                    Protocol::Tcp,
+                    shared,
+                    HostnameSource::Sni(&hostname),
+                ),
+            };
+            match evaluation {
                 EgressEvaluation::Allow => Ok(()),
                 EgressEvaluation::Deny | EgressEvaluation::DeferUntilHostname => {
                     Err(SecretViolationAction::Block)

@@ -253,10 +253,42 @@ impl TcpProxy {
                 Some(name) => HostnameSource::Sni(name),
                 None => HostnameSource::CacheOnly,
             };
+            let mut source_label = source.label();
 
-            let (evaluation, allowed_by_hostname) = network_policy
+            let (mut evaluation, mut allowed_by_hostname) = network_policy
                 .evaluate_tcp_egress(guest_dst, &shared, source, &dns_forwarder)
                 .await;
+
+            // Plain-HTTP connections do not carry TLS SNI, so once the cached
+            // DNS binding expires the initial CacheOnly check denies. If the
+            // guest already sent an HTTP/1.x request, finish buffering its
+            // headers and revalidate the unique Host authority through DNS
+            // before denying, matching the SNI path (#2067).
+            if matches!(evaluation, EgressEvaluation::Deny)
+                && sni.is_none()
+                && !initial_buf.is_empty()
+                && initial_buf.first() != Some(&0x16)
+                && classify_http_request(&initial_buf) != Some(false)
+            {
+                initial_buf = peek_for_http_request(
+                    &mut from_smoltcp,
+                    initial_buf,
+                    PEEK_BUF_SIZE,
+                    PEEK_BUDGET.saturating_sub(peek_started.elapsed()),
+                )
+                .await;
+                if let Some(host) = extract_unique_http_host(&initial_buf) {
+                    source_label = "http-host";
+                    (evaluation, allowed_by_hostname) = network_policy
+                        .evaluate_tcp_egress(
+                            guest_dst,
+                            &shared,
+                            HostnameSource::Sni(&host),
+                            &dns_forwarder,
+                        )
+                        .await;
+                }
+            }
 
             match evaluation {
                 EgressEvaluation::Allow => {
@@ -276,7 +308,7 @@ impl TcpProxy {
                 EgressEvaluation::Deny => {
                     tracing::debug!(
                         dst = %guest_dst,
-                        source = source.label(),
+                        source = source_label,
                         "TCP egress denied by domain policy",
                     );
                     if shared.http_deny_response_enabled() {
@@ -483,7 +515,7 @@ impl TcpProxy {
         // Replay the buffered first flight — run through secrets handler first.
         if !initial_buf.is_empty() {
             let out: Cow<[u8]> = match secrets_handler.as_mut() {
-                Some(h) => match h.substitute(&initial_buf) {
+                Some(h) => match h.substitute_async(&initial_buf, &dns_forwarder).await {
                     // Borrow the input when nothing was substituted; only a chunk
                     // that actually carries a placeholder is reallocated.
                     Ok(cow) => cow,
@@ -558,7 +590,7 @@ impl TcpProxy {
                             // No handler (no secrets / TLS) is the common path: forward
                             // the chunk borrowed, with no per-chunk allocation or copy.
                             let out: Cow<[u8]> = match secrets_handler.as_mut() {
-                                Some(h) => match h.substitute(&bytes) {
+                                Some(h) => match h.substitute_async(&bytes, &dns_forwarder).await {
                                     Ok(cow) => cow,
                                     Err(action) => {
                                         if matches!(action, SecretViolationAction::BlockAndTerminate)
@@ -1157,6 +1189,43 @@ fn denied_host_label(sni: Option<&str>, buf: &[u8], guest_dst: SocketAddr) -> St
     guest_dst.ip().to_string()
 }
 
+/// Extract a canonical hostname from a complete HTTP/1.x request block only
+/// when it contains a single unambiguous `Host:` header.
+fn extract_unique_http_host(buf: &[u8]) -> Option<String> {
+    if buf.first() == Some(&0x16) {
+        return None;
+    }
+    let mut headers = vec![httparse::EMPTY_HEADER; (buf.len() / 4).max(16)];
+    let mut req = httparse::Request::new(&mut headers);
+    let httparse::Status::Complete(_) = req.parse(buf).ok()? else {
+        return None;
+    };
+    let mut found: Option<&str> = None;
+    for header in req.headers.iter() {
+        if header.name.eq_ignore_ascii_case("host") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(std::str::from_utf8(header.value).ok()?);
+        }
+    }
+    let raw = found?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        let (addr, _port) = rest.split_once(']')?;
+        addr
+    } else {
+        match raw.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host,
+            _ => raw,
+        }
+    };
+    let canonical = host.trim_end_matches('.').to_ascii_lowercase();
+    (!canonical.is_empty()).then_some(canonical)
+}
+
 /// Extract the `Host:` header value from an already-buffered HTTP header block.
 ///
 /// Returns `None` if:
@@ -1284,21 +1353,21 @@ async fn classify_first_flight(
     })
 }
 
-/// Buffer a denied plaintext first flight through its HTTP headers, or until
-/// the shared peek budget/cap is exhausted.
+/// Buffer a plaintext first flight through its HTTP headers, or until at least
+/// `max` bytes have been buffered or the shared peek budget is exhausted.
 ///
 /// Unlike [`peek_for_sni`], this does not return on the first non-TLS chunk:
 /// a request method may be split across chunks (`GE` then `T / ...`). It stops
-/// once the headers are complete so the denial can include the Host header,
-/// or immediately for a conclusively non-HTTP prefix. No upstream connection
-/// exists on this path.
+/// once the headers are complete, or immediately for a conclusively non-HTTP
+/// prefix. Already-received chunks are appended verbatim without truncation so
+/// the caller can replay the buffer upstream if DNS revalidation allows the
+/// connection.
 pub(crate) async fn peek_for_http_request(
     rx: &mut mpsc::Receiver<Bytes>,
     mut buf: Vec<u8>,
     max: usize,
     budget: Duration,
 ) -> Vec<u8> {
-    buf.truncate(max);
     let timeout_fut = tokio::time::sleep(budget);
     tokio::pin!(timeout_fut);
 
@@ -1320,10 +1389,7 @@ pub(crate) async fn peek_for_http_request(
             biased;
             _ = &mut timeout_fut => break,
             data = rx.recv() => match data {
-                Some(bytes) => {
-                    let remaining = max - buf.len();
-                    buf.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
-                }
+                Some(bytes) => buf.extend_from_slice(&bytes),
                 None => break,
             }
         }
@@ -1695,13 +1761,28 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn denied_http_peek_bounds_incomplete_requests() {
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.send(Bytes::from_static(b"GET /an-overlong-request"))
+        let (tx, mut rx) = mpsc::channel(2);
+        tx.send(Bytes::from_static(b"GET /an-")).await.unwrap();
+        tx.send(Bytes::from_static(b"overlong-request"))
             .await
             .unwrap();
         let buf = peek_for_http_request(&mut rx, Vec::new(), 8, PEEK_BUDGET).await;
-        assert_eq!(buf.len(), 8);
+        assert_eq!(buf, b"GET /an-");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Bytes::from_static(b"overlong-request")
+        );
         assert!(!first_flight_is_http(&buf));
+
+        // An already-received chunk that crosses `max` must not be truncated so
+        // replayable first flights never lose trailing body bytes.
+        let (tx2, mut rx2) = mpsc::channel(1);
+        tx2.send(Bytes::from_static(b"ST / HTTP/1.1\r\n\r\nbody"))
+            .await
+            .unwrap();
+        let buf = peek_for_http_request(&mut rx2, b"PO".to_vec(), 8, PEEK_BUDGET).await;
+        assert_eq!(buf, b"POST / HTTP/1.1\r\n\r\nbody");
+
         let buf = peek_for_http_request(
             &mut rx,
             b"GE".to_vec(),
