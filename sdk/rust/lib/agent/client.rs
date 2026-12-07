@@ -139,6 +139,7 @@ impl AgentClient {
         )
         .await
         .map(Self::from_transport)
+        .map_err(explain_connect_error)
     }
 
     /// Resolve a sandbox name to its agent socket path and connect.
