@@ -152,7 +152,23 @@ mod tests {
             .write_atomic(log_dir.path())
             .unwrap();
         channel.release();
-        assert_eq!(reader.read(&mut bytes).unwrap(), 0);
+        // `tokio::fs::File` executes writes on Tokio's blocking pool, whose threads are detached
+        // on `Runtime::drop`. Poll briefly for EOF once any in-flight write releases its cloned
+        // writer descriptor.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match reader.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("expected EOF after channel release: {error}"),
+            }
+        }
         let saved = BootError::read(log_dir.path()).unwrap().unwrap();
         assert_eq!(saved.message, error.to_string());
         assert_eq!(saved.stage, BootErrorStage::Mount);
