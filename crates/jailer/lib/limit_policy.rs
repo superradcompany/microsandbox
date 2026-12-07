@@ -46,10 +46,12 @@ pub enum ResolvedJailLimit {
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum JailLimitError {
     /// The policy is inconsistent or the launcher cannot enforce its advertised range.
-    #[error("{limit:?}: host range or default cannot be enforced")]
+    #[error("{limit:?}: {detail}")]
     InvalidPolicy {
         /// Resource whose policy must be corrected.
         limit: JailLimit,
+        /// Actionable explanation of why the configured range cannot be enforced.
+        detail: String,
     },
     /// No automatic clamping: admission must return this rejection.
     #[error("{limit}: requested {requested}; permitted range {min}..={max}")]
@@ -95,12 +97,35 @@ impl JailLimitRule {
             JailLimit::CpuWeight => (1, 10_000),
         };
         let min = self.min.unwrap_or(floor);
-        if min < floor
-            || min > self.default
-            || self.default > self.max
-            || u64::from(self.max) > ceiling
-        {
-            return Err(JailLimitError::InvalidPolicy { limit });
+        if min < floor {
+            return Err(JailLimitError::InvalidPolicy {
+                limit,
+                detail: format!(
+                    "configured min {min} is below the minimum supported floor {floor}"
+                ),
+            });
+        }
+        if min > self.default || self.default > self.max {
+            return Err(JailLimitError::InvalidPolicy {
+                limit,
+                detail: format!(
+                    "configured bounds min={min}, default={}, max={} must satisfy min <= default <= max",
+                    self.default, self.max
+                ),
+            });
+        }
+        if u64::from(self.max) > ceiling {
+            let detail = match limit {
+                JailLimit::OpenFiles => format!(
+                    "configured max {} exceeds process RLIMIT_NOFILE ceiling {ceiling} (raise LimitNOFILE= in the supervisor service or ulimit -n)",
+                    self.max
+                ),
+                _ => format!(
+                    "configured max {} exceeds maximum supported ceiling {ceiling}",
+                    self.max
+                ),
+            };
+            return Err(JailLimitError::InvalidPolicy { limit, detail });
         }
         match requested {
             Some(n) if !(min..=self.max).contains(&n) => Err(JailLimitError::OutsideRange {
@@ -166,10 +191,12 @@ mod tests {
             r.resolve(JailLimit::OpenFiles, Some(1023), 8192),
             Err(JailLimitError::OutsideRange { min: 1024, .. })
         ));
-        assert!(matches!(
-            r.resolve(JailLimit::OpenFiles, None, 4096),
-            Err(JailLimitError::InvalidPolicy { .. })
-        ));
+        let error = r.resolve(JailLimit::OpenFiles, None, 4096).unwrap_err();
+        assert!(matches!(error, JailLimitError::InvalidPolicy { .. }));
+        assert!(
+            error.to_string().contains("RLIMIT_NOFILE ceiling 4096"),
+            "{error}"
+        );
     }
 
     #[test]

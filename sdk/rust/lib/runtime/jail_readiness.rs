@@ -308,7 +308,20 @@ fn prepare(local: LocalContext) -> io::Result<SupervisorJailerReadiness> {
     validate_limits(policy)?;
     // Admission checks the actual launcher domain (both namespace roles) and the pinned,
     // role-matched executable pair. Each launch independently requires its own boot receipt.
-    let parent = super::jail::open_resource(&policy.cgroup_parent, false, false)?;
+    let parent = super::jail::open_resource(&policy.cgroup_parent, false, false).map_err(|err| {
+        let hint = if err.kind() == io::ErrorKind::NotFound {
+            " (verify the delegated cgroup directory exists and the supervisor runs inside that systemd unit)"
+        } else {
+            ""
+        };
+        io::Error::new(
+            err.kind(),
+            format!(
+                "cgroup_parent '{}': {err}{hint}",
+                policy.cgroup_parent.display()
+            ),
+        )
+    })?;
     validate_parent(&parent, requires_cpu_controller(policy))?;
     let runtime = crate::setup::resolve_runtime(config).map_err(io::Error::other)?;
     let agent =
@@ -330,9 +343,18 @@ fn prepare(local: LocalContext) -> io::Result<SupervisorJailerReadiness> {
     )
     .map_err(|err| io::Error::new(err.kind(), format!("immutable launcher bundle: {err}")))?;
     probe_delegation(&parent, policy, &bundle.stage1).map_err(|err| {
+        let message = err.to_string();
+        let hint = if err.kind() == io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+            || message.contains("jailer readiness child did not complete")
+        {
+            " (on Ubuntu 24.04+, install an AppArmor profile granting userns to msb and ensure the supervisor runs in a systemd service with Delegate=yes)"
+        } else {
+            ""
+        };
         io::Error::new(
             err.kind(),
-            format!("delegated namespace entry probe: {err}"),
+            format!("delegated namespace entry probe: {err}{hint}"),
         )
     })?;
     Ok(SupervisorJailerReadiness {

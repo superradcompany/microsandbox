@@ -53,7 +53,10 @@ use microsandbox_metrics::{MetricsRegistry, ReserveSlot, SlotReservation};
 #[cfg(feature = "net")]
 use microsandbox_network::{
     ResolvedNetworkConfig,
-    config::{EnvNetworkSecretResolver, MultiTenantConfig},
+    config::{
+        EnvNetworkSecretResolver, MultiTenantConfig, NetworkSecretResolveError,
+        NetworkSecretResolver,
+    },
 };
 use microsandbox_protocol::{
     bootstrap::{
@@ -180,6 +183,9 @@ struct DiskLockRequest {
     label: String,
     volume_name: Option<String>,
 }
+
+#[cfg(feature = "net")]
+struct SupervisorEnvNetworkSecretResolver;
 
 /// How the sandbox process should behave relative to the creating process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -392,7 +398,7 @@ impl LocalContext {
                 launch_contract::select_http_deny_response(&resolved_runtime.msb_path, config)
                     .await?;
             network
-                .resolve(&EnvNetworkSecretResolver)
+                .resolve(&SupervisorEnvNetworkSecretResolver)
                 .map_err(|error| MicrosandboxError::InvalidConfig(error.to_string()))?
         };
         #[cfg(feature = "net")]
@@ -1447,6 +1453,21 @@ impl StdioInheritGuard {
         }
 
         Ok(guard)
+    }
+}
+
+#[cfg(feature = "net")]
+impl NetworkSecretResolver for SupervisorEnvNetworkSecretResolver {
+    fn resolve(
+        &self,
+        source: &microsandbox_types::SecretSource,
+    ) -> Result<zeroize::Zeroizing<String>, NetworkSecretResolveError> {
+        if let microsandbox_types::SecretSource::Env { var } = source
+            && let Some(value) = crate::supervisor::lookup_transient_env_secret(var)
+        {
+            return Ok(value);
+        }
+        EnvNetworkSecretResolver.resolve(source)
     }
 }
 

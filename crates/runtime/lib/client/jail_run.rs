@@ -120,8 +120,22 @@ impl JailRunRecord {
     }
 
     /// Recursive task emptiness, not a claim that exported memory backings have disappeared.
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> io::Result<bool> {
         group_empty(&self.open_group()?)
+    }
+
+    /// Recursive task emptiness when the caller has already verified that the committed runtime
+    /// (and broker, if any) exited, or that startup failed before process commit.
+    ///
+    /// A vanished directory inside a verified cgroup-v2 mount (`CGROUP2_MAGIC`) proves kernel
+    /// `cgroup_rmdir` succeeded, which Linux refuses with `EBUSY` while any task or descendant
+    /// cgroup remains in that subtree. Missing paths outside cgroup-v2 still fail closed.
+    pub(crate) fn is_empty_or_removed(&self) -> io::Result<bool> {
+        match self.open_group_if_present()? {
+            Some(group) => group_empty(&group),
+            None => Ok(true),
+        }
     }
 
     /// A caller that already verified durable terminal reconciliation may observe an already
@@ -134,20 +148,14 @@ impl JailRunRecord {
         }
     }
 
-    /// Terminate this exact confined subtree without signaling a potentially recycled PID.
-    pub(crate) fn kill(&self) -> io::Result<()> {
-        let group = self.open_group()?;
-        if group_empty(&group)? {
-            return Ok(());
-        }
-        let mut control = open_control(&group, c"cgroup.kill", libc::O_WRONLY)?;
-        if control.write(b"1")? != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "short cgroup.kill write",
-            ));
-        }
-        Ok(())
+    /// Terminate this exact confined subtree when its cgroup still exists, returning whether the
+    /// cgroup was present. Missing paths outside a verified cgroup-v2 mount still fail closed.
+    pub(crate) fn kill_if_present(&self) -> io::Result<bool> {
+        let Some(group) = self.open_group_if_present()? else {
+            return Ok(false);
+        };
+        kill_group(&group)?;
+        Ok(true)
     }
 
     /// Called only after durable terminal reconciliation. Missing directories are idempotent
@@ -183,19 +191,16 @@ impl JailRunRecord {
 
     fn open_group(&self) -> io::Result<File> {
         let file = open_directory(&self.cgroup_path, self.cgroup_dev, self.cgroup_ino)?;
-        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        // SAFETY: stat is a correctly-sized writable output for the live directory descriptor.
-        if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        #[allow(clippy::unnecessary_cast)]
-        let kind = unsafe { stat.assume_init() }.f_type as u64;
-        if kind != CGROUP2_MAGIC || read_control(&file, c"cgroup.type")?.trim() != "domain" {
+        if !is_cgroup2(&file)? || read_control(&file, c"cgroup.type")?.trim() != "domain" {
             return Err(invalid(
                 "jail ownership directory is not a cgroup-v2 domain",
             ));
         }
         Ok(file)
+    }
+
+    fn open_group_if_present(&self) -> io::Result<Option<File>> {
+        open_cgroup_directory_if_present(&self.cgroup_path, self.cgroup_dev, self.cgroup_ino)
     }
 
     fn open_staging(&self) -> io::Result<File> {
@@ -259,6 +264,78 @@ fn open_directory(path: &Path, dev: u64, ino: u64) -> io::Result<File> {
         ));
     }
     Ok(directory)
+}
+
+fn open_cgroup_directory_if_present(path: &Path, dev: u64, ino: u64) -> io::Result<Option<File>> {
+    validate_path(path)?;
+    let mut directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open("/")?;
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let name = std::ffi::CString::new(name.as_encoded_bytes())
+            .map_err(|_| invalid("jail ownership path contains NUL"))?;
+        // SAFETY: each single component is opened relative to a retained directory. NOFOLLOW
+        // rejects intermediate as well as final symlink replacement.
+        let raw = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if raw < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::NotFound && is_cgroup2(&directory)? {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        directory = unsafe { File::from_raw_fd(raw) };
+    }
+    let metadata = directory.metadata()?;
+    if (metadata.dev(), metadata.ino()) != (dev, ino)
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(invalid(
+            "jail ownership directory identity or permissions changed",
+        ));
+    }
+    if !is_cgroup2(&directory)? || read_control(&directory, c"cgroup.type")?.trim() != "domain" {
+        return Err(invalid(
+            "jail ownership directory is not a cgroup-v2 domain",
+        ));
+    }
+    Ok(Some(directory))
+}
+
+fn is_cgroup2(directory: &File) -> io::Result<bool> {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: stat is a correctly-sized writable output for the live directory descriptor.
+    if unsafe { libc::fstatfs(directory.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let kind = unsafe { stat.assume_init() }.f_type as u64;
+    Ok(kind == CGROUP2_MAGIC)
+}
+
+fn kill_group(group: &File) -> io::Result<()> {
+    if group_empty(group)? {
+        return Ok(());
+    }
+    let mut control = open_control(group, c"cgroup.kill", libc::O_WRONLY)?;
+    if control.write(b"1")? != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short cgroup.kill write",
+        ));
+    }
+    Ok(())
 }
 
 fn open_control(directory: &File, name: &CStr, flags: i32) -> io::Result<File> {
@@ -389,6 +466,58 @@ mod tests {
             "ordinary directories cannot attest cgroup emptiness"
         );
         assert!(record.is_empty().is_err());
+        assert!(record.is_empty_or_removed().is_err());
+        assert!(record.kill_if_present().is_err());
+
+        // Removing an ordinary directory must never masquerade as cgroup-v2 subtree removal.
+        std::fs::remove_dir(&leaf).unwrap();
+        assert_eq!(
+            record.is_empty_or_removed().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            record.kill_if_present().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn removed_cgroup2_leaf_is_recognized_only_under_real_cgroup2() {
+        let root = Path::new("/sys/fs/cgroup");
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(root)
+        else {
+            return;
+        };
+        if !is_cgroup2(&file).unwrap_or(false) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().canonicalize().unwrap();
+        let staging_meta = std::fs::metadata(&staging).unwrap();
+        let record = JailRunRecord {
+            prepared_limits: None,
+            plan_digest: [1; 32],
+            bundle_digest: [2; 32],
+            runtime_policy_digest: [3; 32],
+            bootstrap_policy_digest: [4; 32],
+            cgroup_path: root.join("msb-nonexistent-session.scope/msb-run-vanished"),
+            cgroup_dev: file.metadata().unwrap().dev(),
+            cgroup_ino: 12345,
+            staging_path: staging,
+            broker_staging: None,
+            staging_dev: staging_meta.dev(),
+            staging_ino: staging_meta.ino(),
+        };
+        assert_eq!(
+            record.is_empty().unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "strict is_empty must continue rejecting vanished leaves"
+        );
+        assert!(record.is_empty_or_removed().unwrap());
+        assert!(!record.kill_if_present().unwrap());
     }
 
     #[test]

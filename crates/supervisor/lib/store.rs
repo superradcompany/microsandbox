@@ -493,10 +493,11 @@ impl SupervisorStore {
             durable.mutation.intent.create_options.jail_limits,
         )?;
         if !durable.validate()
-            || durable
-                .input_requirements
-                .iter()
-                .any(|r| !matches!(r, InputRequirement::RegistryAuth { .. }))
+            || !validate_create_input_requirements(
+                &durable.input_requirements,
+                &durable.mutation.intent.spec,
+                false,
+            )
         {
             return Err(SupervisorServiceError::InvalidRequest(
                 "create mutation or transient input requirements are invalid".into(),
@@ -613,10 +614,11 @@ impl SupervisorStore {
             durable.mutation.intent.create_options.jail_limits,
         )?;
         if !durable.validate()
-            || durable
-                .input_requirements
-                .iter()
-                .any(|r| !matches!(r, InputRequirement::RegistryAuth { .. }))
+            || !validate_create_input_requirements(
+                &durable.input_requirements,
+                &durable.mutation.intent.options,
+                true,
+            )
         {
             return Err(SupervisorServiceError::InvalidRequest(
                 "restore mutation or transient input requirements are invalid".into(),
@@ -1120,7 +1122,12 @@ impl SupervisorStore {
             let Some(secret) = patch.secrets.get((slot_id.0 - 1) as usize) else {
                 return Err(invalid());
             };
-            if secret.name.is_empty() || secret.source.is_some() {
+            let valid_source = match &secret.source {
+                None => true,
+                Some(microsandbox_types::SecretSource::Env { var }) => !var.is_empty(),
+                Some(microsandbox_types::SecretSource::Store { .. }) => false,
+            };
+            if secret.name.is_empty() || !valid_source {
                 return Err(invalid());
             }
         }
@@ -3179,6 +3186,44 @@ async fn persist_replacement(
         ))
         .await?;
     Ok(())
+}
+
+fn validate_create_input_requirements(
+    requirements: &[InputRequirement],
+    document: &microsandbox_protocol::supervisor::VersionedDocument,
+    restoring: bool,
+) -> bool {
+    let mut has_inline_secret = false;
+    let mut registry_auth_count = 0usize;
+    for requirement in requirements {
+        match requirement {
+            InputRequirement::RegistryAuth { slot_id, .. } => {
+                registry_auth_count += 1;
+                if registry_auth_count > 1 || slot_id.0 != 1 {
+                    return false;
+                }
+            }
+            InputRequirement::InlineSecret { slot_id } => {
+                if slot_id.0 < 2 {
+                    return false;
+                }
+                has_inline_secret = true;
+            }
+        }
+    }
+    if !has_inline_secret {
+        return true;
+    }
+    let Ok(config) = microsandbox::supervisor_construction_config(document, restoring) else {
+        return false;
+    };
+    let vars = microsandbox::collect_supervised_env_secret_vars(&config);
+    requirements.iter().all(|requirement| match requirement {
+        InputRequirement::RegistryAuth { .. } => true,
+        InputRequirement::InlineSecret { slot_id } => {
+            slot_id.0 >= 2 && ((slot_id.0 - 2) as usize) < vars.len()
+        }
+    })
 }
 
 async fn persist_acceptance(

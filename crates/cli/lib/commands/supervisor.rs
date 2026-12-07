@@ -15,8 +15,8 @@ use microsandbox_supervisor::{
     supervisor_socket_path,
 };
 use microsandbox_supervisor_client::{
-    ClientError, ErrorKind, GetSupervisorStatus, StopSupervisor, SupervisorClient,
-    SupervisorClientConfig,
+    ClientError, ErrorKind, GetSupervisorCapabilities, GetSupervisorStatus, StopSupervisor,
+    SupervisorClient, SupervisorClientConfig,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -194,7 +194,17 @@ async fn start(backend: &LocalContext) -> anyhow::Result<()> {
                 println!("Supervisor is already running");
                 return Ok(());
             }
-            anyhow::bail!("supervisor exited during startup with {status}");
+            let log_path = run_dir.join("supervisor.log");
+            if let Some(tail) = read_log_tail(&log_path, 12) {
+                anyhow::bail!(
+                    "supervisor exited during startup with {status}\n--- {} ---\n{tail}",
+                    log_path.display()
+                );
+            }
+            anyhow::bail!(
+                "supervisor exited during startup with {status} (check {})",
+                log_path.display()
+            );
         }
         if Instant::now() >= deadline {
             anyhow::bail!("timed out waiting for the supervisor endpoint");
@@ -204,11 +214,36 @@ async fn start(backend: &LocalContext) -> anyhow::Result<()> {
 }
 
 async fn status(backend: &LocalContext, json: bool) -> anyhow::Result<()> {
-    let client = connect(backend).await?;
+    let client = match connect_client(backend).await? {
+        Ok(client) => client,
+        Err(error) if autostartable_connection_failure(error.kind) => {
+            if json {
+                let stopped = serde_json::json!({
+                    "running": false,
+                    "status": "stopped",
+                });
+                println!("{}", serde_json::to_string_pretty(&stopped)?);
+            } else {
+                println!("Supervisor: stopped");
+                println!("Enabled in config: {}", backend.config().supervisor.enabled);
+                println!(
+                    "Linux jail configured: {}",
+                    if backend.config().supervisor.jailer.is_some() {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                );
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let status = client.request_typed(&GetSupervisorStatus).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&status)?);
     } else {
+        let capabilities = client.request_typed(&GetSupervisorCapabilities).await.ok();
         println!("Supervisor: running");
         println!("Launch profile: {:?}", status.launch_profile);
         println!("Catalog revision: {}", status.catalog_revision);
@@ -219,6 +254,25 @@ async fn status(backend: &LocalContext, json: bool) -> anyhow::Result<()> {
             status.obligations.non_terminal_operations
         );
         println!("Shutdown eligible: {}", status.shutdown_eligible);
+        if let Some(caps) = capabilities {
+            println!("Isolation profiles: {}", caps.isolation_profiles.join(", "));
+            if backend.config().supervisor.jailer.is_some()
+                && !caps
+                    .isolation_profiles
+                    .iter()
+                    .any(|profile| profile == "linux-jail-v1")
+            {
+                let log_path = backend
+                    .config()
+                    .home()
+                    .join(microsandbox_utils::RUN_SUBDIR)
+                    .join("supervisor.log");
+                println!(
+                    "Note: supervisor.jailer is configured, but linux-jail-v1 is not ready (run 'msb doctor' or check {})",
+                    log_path.display()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -277,6 +331,19 @@ async fn connect_client(
             )
         },
     )?))
+}
+
+fn read_log_tail(path: &std::path::Path, max_lines: usize) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join("\n"))
 }
 
 fn autostartable_connection_failure(kind: ErrorKind) -> bool {

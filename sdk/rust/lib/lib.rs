@@ -59,11 +59,14 @@ pub use supervisor::{
 #[cfg(feature = "local")]
 #[doc(hidden)]
 pub use supervisor::{
-    snapshot_capture_config as supervised_snapshot_capture_config, with_snapshot_sealer,
+    collect_supervised_env_secret_vars, env_secret_slot_id, supervisor_construction_config,
+    supervisor_construction_document, with_transient_env_secrets,
 };
 #[cfg(feature = "local")]
 #[doc(hidden)]
-pub use supervisor::{supervisor_construction_config, supervisor_construction_document};
+pub use supervisor::{
+    snapshot_capture_config as supervised_snapshot_capture_config, with_snapshot_sealer,
+};
 pub mod volume;
 
 pub use agent::{

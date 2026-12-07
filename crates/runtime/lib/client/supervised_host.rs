@@ -108,6 +108,7 @@ pub struct HostRunWitness {
 /// Unlike legacy lifecycle-FD probing, this works after the runtime becomes nondumpable.
 pub struct HostRunExit {
     process: Option<OwnedFd>,
+    broker: Option<OwnedFd>,
     jail: Option<JailRunRecord>,
     previous_host_boot: bool,
 }
@@ -639,12 +640,17 @@ impl HostRecord {
         if !process.exited()? {
             return Ok(false);
         }
+        if let Some(broker) = &self.broker
+            && !broker.exited()?
+        {
+            return Ok(false);
+        }
         if process.host_boot != host_boot()? {
             return Ok(true);
         }
         self.jail
             .as_ref()
-            .map_or(Ok(true), |jail| Ok(jail.is_empty()?))
+            .map_or(Ok(true), |jail| Ok(jail.is_empty_or_removed()?))
     }
 }
 
@@ -652,26 +658,22 @@ impl HostRunExit {
     /// Completion includes the whole thread group and recursive cgroup task emptiness.
     /// This does not release the independently accounted branch-memory backing objects.
     pub fn has_exited(&self) -> io::Result<bool> {
-        if let Some(process) = &self.process {
-            let mut wait = libc::pollfd {
-                fd: process.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut wait, 1, 0) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if wait.revents & libc::POLLNVAL != 0 {
-                return Err(io::Error::other("invalid supervised process handle"));
-            }
-            if wait.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
-                return Ok(false);
-            }
+        if let Some(process) = &self.process
+            && !pidfd_exited(process)?
+        {
+            return Ok(false);
+        }
+        if let Some(broker) = &self.broker
+            && !pidfd_exited(broker)?
+        {
+            return Ok(false);
         }
         if self.previous_host_boot {
             return Ok(true);
         }
-        self.jail.as_ref().map_or(Ok(true), JailRunRecord::is_empty)
+        self.jail
+            .as_ref()
+            .map_or(Ok(true), JailRunRecord::is_empty_or_removed)
     }
 
     /// Kill only the retained process or its recorded cgroup, never a numeric-PID lookup.
@@ -680,7 +682,16 @@ impl HostRunExit {
             return Ok(());
         }
         if let Some(jail) = &self.jail {
-            return jail.kill();
+            if jail.kill_if_present()? {
+                return Ok(());
+            }
+            // The cgroup subtree was already removed from cgroupfs v2; defensively kill any
+            // pinned process/broker pidfd before returning cleanly.
+            self.signal_runtime(libc::SIGKILL)?;
+            if let Some(broker) = &self.broker {
+                pidfd_signal(broker, libc::SIGKILL)?;
+            }
+            return Ok(());
         }
         self.signal_runtime(libc::SIGKILL).map(|_| ())
     }
@@ -691,23 +702,7 @@ impl HostRunExit {
             return Ok(false);
         }
         if let Some(process) = &self.process {
-            if unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    process.as_raw_fd(),
-                    signal,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0,
-                )
-            } < 0
-            {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
-                }
-                return Ok(false);
-            }
-            return Ok(true);
+            return pidfd_signal(process, signal);
         }
         Ok(false)
     }
@@ -979,25 +974,21 @@ pub async fn capture_host_exit(
     let process = if previous_host_boot {
         None
     } else {
-        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, identity.pid as libc::pid_t, 0) };
-        if raw < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error.into());
-            }
-            None
-        } else {
-            let process = unsafe { OwnedFd::from_raw_fd(raw as i32) };
-            match process_start(identity.pid)? {
-                Some(birth) if birth == identity.start_ticks => Some(process),
-                Some(_) => None, // A recycled PID is not this run and must never be signaled.
-                None if identity.exited()? => None,
-                None => return Err(invalid("supervised process birth disappeared while live")),
-            }
-        }
+        open_process_fd(identity)?
+    };
+    let broker = if previous_host_boot {
+        None
+    } else {
+        record
+            .broker
+            .as_ref()
+            .map(open_process_fd)
+            .transpose()?
+            .flatten()
     };
     Ok(Some(HostRunExit {
         process,
+        broker,
         jail: record.jail,
         previous_host_boot,
     }))
@@ -1237,8 +1228,8 @@ async fn abort_orphaned_jail(db: &DbWriteConnection, record: &HostRecord) -> Run
     }
     // The durable PID commit strictly precedes GO. A process in this exact still-pending
     // group cannot have been admitted to execute a VM; termination is startup rollback.
-    jail.kill()?;
-    Ok(jail.is_empty()?)
+    let _ = jail.kill_if_present()?;
+    Ok(jail.is_empty_or_removed()?)
 }
 
 /// Complete an exited run while the caller already holds lifecycle exclusion. SDK stop/remove
@@ -1503,10 +1494,11 @@ async fn cleanup_pending_endpoints(
 
 async fn retire(db: &DbWriteConnection, record: &HostRecord, pending: bool) -> RuntimeResult<()> {
     // In particular, a supervisor crash between clone and process-identity commit can leave
-    // an unactivated child in a nominally pending run. Empty cgroup proof is still mandatory.
+    // an unactivated child in a nominally pending run. Empty or kernel-removed cgroup proof
+    // is still mandatory.
     if let Some(jail) = &record.jail {
         let owner = record.process.as_ref().unwrap_or(&record.launcher);
-        if owner.host_boot == host_boot()? && !jail.is_empty()? {
+        if owner.host_boot == host_boot()? && !jail.is_empty_or_removed()? {
             return Err(invalid("jailed runtime still owns its cgroup"));
         }
     }
@@ -1758,6 +1750,59 @@ fn register(boot: [u8; 16]) -> RuntimeResult<Registration> {
         return Err(invalid("host service is already registered or at capacity"));
     }
     Ok(Registration(boot))
+}
+
+fn open_process_fd(identity: &ProcessIdentity) -> RuntimeResult<Option<OwnedFd>> {
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, identity.pid as libc::pid_t, 0) };
+    if raw < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error.into());
+        }
+        return Ok(None);
+    }
+    let process = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    match process_start(identity.pid)? {
+        Some(birth) if birth == identity.start_ticks => Ok(Some(process)),
+        Some(_) => Ok(None), // A recycled PID is not this run and must never be signaled.
+        None if identity.exited()? => Ok(None),
+        None => Err(invalid("supervised process birth disappeared while live")),
+    }
+}
+
+fn pidfd_exited(process: &OwnedFd) -> io::Result<bool> {
+    let mut wait = libc::pollfd {
+        fd: process.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut wait, 1, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if wait.revents & libc::POLLNVAL != 0 {
+        return Err(io::Error::other("invalid supervised process handle"));
+    }
+    Ok(wait.revents & (libc::POLLIN | libc::POLLHUP) != 0)
+}
+
+fn pidfd_signal(process: &OwnedFd, signal: libc::c_int) -> io::Result<bool> {
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            process.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    } < 0
+    {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn process_start(pid: u32) -> RuntimeResult<Option<u64>> {
@@ -2275,5 +2320,143 @@ mod tests {
         assert!(!agent.exists());
         assert!(staged[0].exists());
         assert!(staged[1].exists());
+    }
+
+    #[tokio::test]
+    async fn vanished_cgroup2_leaf_retires_exited_jailed_run_without_wedging() {
+        let cgroup_root = Path::new("/sys/fs/cgroup");
+        let Ok(root_file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(cgroup_root)
+        else {
+            return;
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        if unsafe { libc::fstatfs(root_file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let kind = unsafe { stat.assume_init() }.f_type as u64;
+        if kind != 0x6367_7270 {
+            return;
+        }
+
+        let (directory, db, host) = fixture().await;
+        let identity = identity();
+        let runtime = directory.path().join("runtime");
+        crate::checkpoint::layout::initialize_new(&runtime).unwrap();
+        let receipts = crate::runtime_capability::runtime_state_directory(
+            &runtime,
+            &identity.runtime_boot_id,
+            true,
+        )
+        .unwrap();
+        File::create(receipts.join("runtime.journal")).unwrap();
+        let endpoint = directory.path().join("agent.sock");
+        let mut prepared = PreparedHostRun::prepare(
+            db.clone(),
+            1,
+            "owned",
+            identity,
+            &host,
+            geometry(),
+            &[],
+            None,
+            512 << 20,
+            &runtime,
+            &endpoint,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let staging = directory.path().canonicalize().unwrap().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::set_permissions(
+            &staging,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
+        let staging_meta = std::fs::metadata(&staging).unwrap();
+
+        let mut dead_process = ProcessIdentity::capture(std::process::id()).unwrap();
+        // Advance birth ticks so the process identity is proven exited on the current host boot.
+        dead_process.start_ticks = dead_process.start_ticks.wrapping_add(1);
+
+        let mut durable = prepared.record.clone();
+        durable.process = Some(dead_process.clone());
+        durable.endpoints = Some([(0, 0), (0, 0)]);
+        durable.jail = Some(JailRunRecord {
+            prepared_limits: None,
+            plan_digest: [1; 32],
+            bundle_digest: [2; 32],
+            runtime_policy_digest: [3; 32],
+            bootstrap_policy_digest: [4; 32],
+            cgroup_path: cgroup_root.join("msb-vanished-session.scope/msb-run-dead"),
+            cgroup_dev: root_file.metadata().unwrap().dev(),
+            cgroup_ino: 999_999,
+            staging_path: staging.clone(),
+            broker_staging: None,
+            staging_dev: staging_meta.dev(),
+            staging_ino: staging_meta.ino(),
+        });
+
+        db.execute_raw(statement(
+            "UPDATE supervisor_run SET process_identity = ?, jail_plan_digest = ?, runtime_bundle_digest = ? WHERE run_id = ?",
+            vec![
+                encode_record(&durable).unwrap().into(),
+                vec![1u8; 32].into(),
+                vec![2u8; 32].into(),
+                prepared.run_id().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        db.execute_raw(statement(
+            "UPDATE run SET pid = ? WHERE id = ?",
+            vec![(dead_process.pid as i32).into(), prepared.run_id().into()],
+        ))
+        .await
+        .unwrap();
+        prepared.armed = false;
+
+        let exiting = capture_host_exit(
+            &db,
+            1,
+            "owned",
+            Some(prepared.run_id()),
+            Some(dead_process.pid as i32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(exiting.has_exited().unwrap());
+        exiting.kill().unwrap();
+
+        let guard = crate::ipc::acquire_lifecycle_guard(&host.run_dir, "owned").unwrap();
+        reconcile_host_run_owned(&db, 1, &guard).await.unwrap();
+        assert_eq!(
+            run::Entity::find_by_id(prepared.run_id())
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            run::RunStatus::Terminated
+        );
+        assert_eq!(
+            sandbox::Entity::find_by_id(1)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            sandbox::SandboxStatus::Crashed
+        );
+        assert!(
+            !staging.exists(),
+            "terminal cleanup must retire the empty staging inode"
+        );
     }
 }

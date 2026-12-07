@@ -264,6 +264,16 @@ fn runtime_section(config: MicrosandboxResult<BackendConfig>) -> (Section, Vec<P
         section.checks.push(root_clone_check(&base));
     }
 
+    #[cfg(unix)]
+    if let Some(check) = home_ancestor_safety_check(&base) {
+        section.checks.push(check);
+    }
+
+    #[cfg(target_os = "linux")]
+    section
+        .checks
+        .extend(super::linux::supervisor_jailer_checks(config));
+
     (section, problems)
 }
 
@@ -376,6 +386,32 @@ fn concise_io_error(error: &io::Error) -> &'static str {
         io::ErrorKind::StorageFull => "storage is full",
         _ => "probe failed",
     }
+}
+
+/// Warn when `MSB_HOME` sits under a group- or world-writable ancestor (such as `/tmp`),
+/// which supervised and jailed launches refuse for socket and state safety.
+#[cfg(unix)]
+fn home_ancestor_safety_check(base: &Path) -> Option<Check> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = std::fs::canonicalize(base).ok()?;
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if let Ok(meta) = std::fs::metadata(dir)
+            && dir != Path::new("/")
+            && (meta.mode() & 0o022 != 0)
+        {
+            return Some(Check::warn(
+                "Home safety",
+                &format!(
+                    "ancestor {} is group/world-writable — supervised and jailed modes reject paths under shared directories",
+                    dir.display()
+                ),
+            ));
+        }
+        current = dir.parent();
+    }
+    None
 }
 
 fn resolve_msb_runtime_file(config: &GlobalConfig) -> Result<PathBuf, String> {

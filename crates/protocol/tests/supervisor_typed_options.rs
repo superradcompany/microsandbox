@@ -127,3 +127,54 @@ fn destination_validation_does_not_resolve_or_touch_the_filesystem() {
     options.dest_dir = Some(absolute.to_str().unwrap().into());
     assert!(options.validate());
 }
+
+#[test]
+fn snapshot_create_extensions_stay_backward_compatible_on_wire() {
+    use microsandbox_protocol::supervisor::{
+        CreateSnapshotIntent, CreateSnapshotResult, SandboxLocator, SnapshotHeadUpdate,
+        SnapshotHeadUpdateReason,
+    };
+
+    let options: SnapshotCaptureOptions =
+        wire::decode_record(&fixture("snapshot_capture")).unwrap();
+    let legacy_intent = json!({
+        "sandbox": {"kind": "name", "name": "box"},
+        "options": options,
+    });
+    let decoded: CreateSnapshotIntent =
+        wire::decode_record(&wire::encode(&legacy_intent).unwrap()).unwrap();
+    assert!(!decoded.create_new_group);
+    // False is omitted on wire so legacy peers receive unchanged keys.
+    let reencoded: serde_json::Value =
+        wire::decode_record(&wire::encode(&decoded).unwrap()).unwrap();
+    assert!(reencoded.get("create_new_group").is_none());
+
+    let new_group_intent = CreateSnapshotIntent {
+        sandbox: SandboxLocator::Name { name: "box".into() },
+        options,
+        create_new_group: true,
+    };
+    let roundtrip: CreateSnapshotIntent =
+        wire::decode_record(&wire::encode(&new_group_intent).unwrap()).unwrap();
+    assert!(roundtrip.create_new_group);
+
+    let legacy_result = json!({"artifact_path": "/tmp/snap"});
+    let decoded_result: CreateSnapshotResult =
+        wire::decode_record(&wire::encode(&legacy_result).unwrap()).unwrap();
+    assert_eq!(decoded_result.artifact_path, "/tmp/snap");
+    assert!(decoded_result.head_update.is_none());
+
+    let enriched = CreateSnapshotResult {
+        artifact_path: "/tmp/snap".into(),
+        head_update: Some(SnapshotHeadUpdate {
+            group: "nightly".into(),
+            previous: None,
+            head: Some("snap-1".into()),
+            reason: SnapshotHeadUpdateReason::Initialized,
+            changed: true,
+        }),
+    };
+    let roundtrip_result: CreateSnapshotResult =
+        wire::decode_record(&wire::encode(&enriched).unwrap()).unwrap();
+    assert_eq!(roundtrip_result, enriched);
+}

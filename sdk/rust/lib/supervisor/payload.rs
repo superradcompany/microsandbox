@@ -1,10 +1,12 @@
 //! Explicit mappings between SDK operation inputs and supervisor-owned wire contracts.
 
+use std::collections::BTreeSet;
+
 use microsandbox_protocol::supervisor::{
-    InitialWorkload, OriginalCommand, RestoreConstruction, RestoreResourceChoices, RestoreSource,
-    SandboxConstruction, SnapshotCaptureOptions, VersionedDocument,
+    InitialWorkload, InputSlotId, OriginalCommand, RestoreConstruction, RestoreResourceChoices,
+    RestoreSource, SandboxConstruction, SnapshotCaptureOptions, VersionedDocument,
 };
-use microsandbox_types::SnapshotSpec;
+use microsandbox_types::{OutboundProxy, SecretSource, SnapshotSpec};
 
 use crate::sandbox::config::{LaunchIntent, SnapshotRestoreMode};
 use crate::snapshot::SnapshotReference;
@@ -250,6 +252,73 @@ pub fn snapshot_capture_config(
     })
 }
 
+/// Collect every host environment variable referenced by secret sources or proxy credentials
+/// in deterministic sorted order so client, store admission, and executor agree on slot IDs.
+#[doc(hidden)]
+pub fn collect_supervised_env_secret_vars(config: &SandboxConfig) -> Vec<String> {
+    fn record_source(vars: &mut BTreeSet<String>, source: &SecretSource) {
+        if let SecretSource::Env { var } = source
+            && !var.is_empty()
+        {
+            vars.insert(var.clone());
+        }
+    }
+    fn record_proxy(vars: &mut BTreeSet<String>, proxy: &OutboundProxy) {
+        match proxy {
+            OutboundProxy::HttpConnect {
+                credentials: Some(credentials),
+                ..
+            } => record_source(vars, &credentials.password),
+            OutboundProxy::Socks5 {
+                credentials: Some(credentials),
+                ..
+            } => record_source(vars, &credentials.password),
+            _ => {}
+        }
+    }
+
+    let mut vars = BTreeSet::new();
+    if let Some(secrets) = &config.spec.network.secrets {
+        for entry in &secrets.secrets {
+            if let Some(source) = &entry.source {
+                record_source(&mut vars, source);
+            }
+        }
+    }
+    if let Some(proxy) = &config.spec.network.outbound_proxy {
+        record_proxy(&mut vars, proxy);
+    }
+    if let Some(caller) = &config.caller_config_overrides {
+        if let Some(secrets) = &caller.spec.network.secrets
+            && let Some(entries) = secrets.get_secrets()
+        {
+            for entry in entries {
+                if let Some(source) = &entry.source {
+                    record_source(&mut vars, source);
+                }
+            }
+        }
+        if let Some(Some(proxy)) = &caller.spec.network.outbound_proxy {
+            record_proxy(&mut vars, proxy);
+        }
+    }
+
+    vars.into_iter().collect()
+}
+
+/// Map a zero-based index in [`collect_supervised_env_secret_vars`] to its transient slot ID.
+///
+/// Slot `1` remains reserved for optional `RegistryAuth` so combined requirements stay strictly
+/// ordered and non-overlapping.
+#[doc(hidden)]
+pub fn env_secret_slot_id(index: usize) -> MicrosandboxResult<InputSlotId> {
+    let slot = index
+        .checked_add(2)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| MicrosandboxError::InvalidConfig("too many secret entries".into()))?;
+    Ok(InputSlotId(slot))
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -383,5 +452,68 @@ mod tests {
         let mut wire = snapshot_capture_options(config()).unwrap();
         wire.dest_dir = Some("relative-store".into());
         assert!(snapshot_capture_config(wire, "source".into()).is_err());
+    }
+
+    #[test]
+    fn env_secret_vars_collect_deduplicated_sorted_slots_starting_after_registry_auth() {
+        use microsandbox_types::{
+            HttpConnectCredentials, SecretEntry, SecretsConfig, Socks5Credentials,
+        };
+
+        let mut config = SandboxConfig::default();
+        config.spec.network.secrets = Some(SecretsConfig {
+            secrets: vec![
+                SecretEntry {
+                    env_var: "B_KEY".into(),
+                    value: zeroize::Zeroizing::new(String::new()),
+                    source: Some(SecretSource::Env {
+                        var: "Z_VAR".into(),
+                    }),
+                    placeholder: "$MSB_B_KEY".into(),
+                    allowed_hosts: Vec::new(),
+                    substitution: Default::default(),
+                    passthrough_hosts: Vec::new(),
+                    violation_action: None,
+                    require_tls_identity: true,
+                },
+                SecretEntry {
+                    env_var: "INLINE_KEY".into(),
+                    value: zeroize::Zeroizing::new("inline".into()),
+                    source: None,
+                    placeholder: "$MSB_INLINE_KEY".into(),
+                    allowed_hosts: Vec::new(),
+                    substitution: Default::default(),
+                    passthrough_hosts: Vec::new(),
+                    violation_action: None,
+                    require_tls_identity: true,
+                },
+            ],
+            ..Default::default()
+        });
+        config.spec.network.outbound_proxy = Some(OutboundProxy::Socks5 {
+            address: "127.0.0.1:1080".into(),
+            credentials: Some(Socks5Credentials {
+                username: "u".into(),
+                password: SecretSource::Env {
+                    var: "A_PROXY_PASS".into(),
+                },
+            }),
+        });
+        let mut caller = SandboxConfigPatch::default();
+        caller.spec.network.outbound_proxy = Some(Some(OutboundProxy::HttpConnect {
+            address: "127.0.0.1:3128".into(),
+            credentials: Some(HttpConnectCredentials {
+                username: "u".into(),
+                password: SecretSource::Env {
+                    var: "Z_VAR".into(),
+                },
+            }),
+        }));
+        config.caller_config_overrides = Some(Box::new(caller));
+
+        let vars = collect_supervised_env_secret_vars(&config);
+        assert_eq!(vars, vec!["A_PROXY_PASS", "Z_VAR"]);
+        assert_eq!(env_secret_slot_id(0).unwrap(), InputSlotId(2));
+        assert_eq!(env_secret_slot_id(1).unwrap(), InputSlotId(3));
     }
 }

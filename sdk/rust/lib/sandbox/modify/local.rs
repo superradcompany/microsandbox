@@ -1533,6 +1533,10 @@ fn resolve_secret_source_value(
 ) -> MicrosandboxResult<String> {
     match source {
         Some(SecretSource::Env { var }) => {
+            #[cfg(feature = "local")]
+            if let Some(value) = crate::supervisor::lookup_transient_env_secret(var) {
+                return Ok(value.as_str().to_owned());
+            }
             let value = std::env::var(var).map_err(|_| {
                 crate::MicrosandboxError::InvalidConfig(format!(
                     "secret {name}: host environment variable {var} is not set"

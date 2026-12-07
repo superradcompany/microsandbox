@@ -3,6 +3,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
+    collections::BTreeMap,
     fs::OpenOptions,
     process::Stdio,
     sync::{
@@ -20,17 +21,17 @@ use microsandbox_protocol::supervisor::{
     ModifySandboxIntent, Mutation, MutationSubmission, OperationAccepted, OperationLifecycle,
     ResidentStateIntent, RestartSandboxIntent, RestoreSnapshotIntent, RuntimeBootId,
     SandboxActionIntent, SandboxCreateOptions, SandboxLineageId, SandboxLocator,
-    SensitiveRegistryAuth, StartSandboxIntent, SupervisorRequestId, TouchSandboxIntent,
-    TouchSandboxResult, TransientInput, TransientInputDelivery, VersionedDocument,
-    WatchOperationRequest,
+    SensitiveRegistryAuth, SnapshotHeadUpdate, SnapshotHeadUpdateReason, StartSandboxIntent,
+    SupervisorRequestId, TouchSandboxIntent, TouchSandboxResult, TransientInput,
+    TransientInputDelivery, VersionedDocument, WatchOperationRequest,
 };
 use microsandbox_supervisor_client::{
     ClientError, CompactSandbox, CreateSandbox, CreateSnapshot, CreateSnapshotArchive,
-    DrainSandbox, ErrorKind, ForkSandbox, GetOperation, KillSandbox, ModifySandbox,
-    OperationSelector, PauseSandbox, RemoveSandbox, Request, RestartSandbox, RestoreSnapshot,
-    ResumeSandbox, StartSandbox, StopSandbox, SupervisorClient, SupervisorClientConfig,
-    SupervisorClientError, SupervisorProtocol, TouchSandbox, WatchOperation,
-    decode_operation_event, decode_operation_watch_end,
+    DrainSandbox, ErrorKind, ForkSandbox, GetOperation, GetSupervisorCapabilities, KillSandbox,
+    ModifySandbox, OperationSelector, PauseSandbox, RemoveSandbox, Request, RestartSandbox,
+    RestoreSnapshot, ResumeSandbox, StartSandbox, StopSandbox, SupervisorClient,
+    SupervisorClientConfig, SupervisorClientError, SupervisorProtocol, TouchSandbox,
+    WatchOperation, decode_operation_event, decode_operation_watch_end,
 };
 use rand::Rng;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -45,7 +46,8 @@ use crate::{
 mod payload;
 mod snapshot_publication;
 pub use payload::{
-    snapshot_capture_config, supervisor_construction_config, supervisor_construction_document,
+    collect_supervised_env_secret_vars, env_secret_slot_id, snapshot_capture_config,
+    supervisor_construction_config, supervisor_construction_document,
 };
 pub use snapshot_publication::with_snapshot_sealer;
 pub(crate) use snapshot_publication::{seal_before_publication, verify_local_snapshot_bindings};
@@ -57,9 +59,11 @@ pub(crate) use snapshot_publication::{seal_before_publication, verify_local_snap
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const START_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_OPERATION_RECONNECTS: usize = 3;
+const TRANSIENT_ENV_SECRETS_FEATURE: &str = "transient_env_secrets";
 
 tokio::task_local! {
     static EFFECT_SCOPE: EffectScope;
+    static TRANSIENT_ENV_SECRETS: BTreeMap<String, zeroize::Zeroizing<String>>;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -179,7 +183,11 @@ pub(crate) async fn create(
     let name = config.spec.name.clone();
     let creation_progress = config.creation_progress.clone();
     let create_options = take_create_options(&mut config, mode.jail_limits);
-    let (input_requirements, transient_inputs) = take_registry_auth(&mut config)?;
+    let (input_requirements, transient_inputs, has_env_secrets) =
+        take_create_transient_inputs(&mut config)?;
+    if has_env_secrets {
+        require_transient_env_secrets_capability(&client).await?;
+    }
     let request = MutationSubmission {
         durable: DurableMutation {
             mutation: Mutation {
@@ -230,7 +238,11 @@ pub(crate) async fn restore(
     let name = config.spec.name.clone();
     let creation_progress = config.creation_progress.clone();
     let create_options = take_create_options(&mut config, mode.jail_limits);
-    let (input_requirements, transient_inputs) = take_registry_auth(&mut config)?;
+    let (input_requirements, transient_inputs, has_env_secrets) =
+        take_create_transient_inputs(&mut config)?;
+    if has_env_secrets {
+        require_transient_env_secrets_capability(&client).await?;
+    }
     let submission = RestoreSnapshot(MutationSubmission {
         durable: DurableMutation {
             mutation: Mutation {
@@ -330,6 +342,28 @@ pub async fn with_effect_scope_for_isolation<F: std::future::Future>(
             future,
         )
         .await
+}
+
+/// Scope caller-delivered environment secrets to one bounded supervisor effect attempt.
+///
+/// The map lives only in task-local memory for the duration of the effect and is zeroized on
+/// drop; values never enter SQLite, process-wide `std::env`, or durable configuration records.
+#[doc(hidden)]
+pub async fn with_transient_env_secrets<F: std::future::Future>(
+    secrets: BTreeMap<String, zeroize::Zeroizing<String>>,
+    future: F,
+) -> F::Output {
+    if secrets.is_empty() {
+        return future.await;
+    }
+    TRANSIENT_ENV_SECRETS.scope(secrets, future).await
+}
+
+pub(crate) fn lookup_transient_env_secret(var: &str) -> Option<zeroize::Zeroizing<String>> {
+    TRANSIENT_ENV_SECRETS
+        .try_with(|secrets| secrets.get(var).cloned())
+        .ok()
+        .flatten()
 }
 
 /// Return the lineage owned by the active supervisor effect, when there is one.
@@ -792,19 +826,46 @@ pub(crate) async fn modify(
     let client = resolve(local, start_policy).await?;
     let mut requirements = Vec::new();
     let mut inputs = Vec::new();
+    let mut has_env_secrets = false;
     for (index, secret) in patch.secrets.iter_mut().enumerate() {
-        if secret.value.is_empty() {
-            continue;
-        }
         let slot_id = InputSlotId(
             u32::try_from(index + 1)
                 .map_err(|_| MicrosandboxError::InvalidConfig("too many secret entries".into()))?,
         );
-        requirements.push(InputRequirement::InlineSecret { slot_id });
-        inputs.push(TransientInput::InlineSecret {
-            slot_id,
-            value: std::mem::take(&mut secret.value),
-        });
+        if !secret.value.is_empty() {
+            requirements.push(InputRequirement::InlineSecret { slot_id });
+            inputs.push(TransientInput::InlineSecret {
+                slot_id,
+                value: std::mem::take(&mut secret.value),
+            });
+        } else if let Some(microsandbox_types::SecretSource::Env { var }) = &secret.source {
+            match std::env::var(var) {
+                Ok(value) if !value.is_empty() => {
+                    requirements.push(InputRequirement::InlineSecret { slot_id });
+                    inputs.push(TransientInput::InlineSecret {
+                        slot_id,
+                        value: zeroize::Zeroizing::new(value),
+                    });
+                    has_env_secrets = true;
+                }
+                Ok(_) => {
+                    return Err(MicrosandboxError::InvalidConfig(format!(
+                        "secret {}: host environment variable {var} is empty",
+                        secret.name
+                    )));
+                }
+                Err(std::env::VarError::NotPresent) => {}
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(MicrosandboxError::InvalidConfig(format!(
+                        "secret {}: host environment variable {var} is not valid UTF-8",
+                        secret.name
+                    )));
+                }
+            }
+        }
+    }
+    if has_env_secrets {
+        require_transient_env_secrets_capability(&client).await?;
     }
     let request = ModifySandbox(MutationSubmission {
         durable: DurableMutation {
@@ -883,14 +944,20 @@ pub(crate) async fn create_snapshot(
     local: &LocalBackend,
     sandbox: SandboxLocator,
     config: crate::snapshot::SnapshotConfig,
+    create_new_group: bool,
 ) -> MicrosandboxResult<crate::snapshot::Checkpoint> {
     let source = config.source_sandbox.clone();
+    let fallback_group = config.group.clone().unwrap_or_else(|| source.clone());
     let options = payload::snapshot_capture_options(config)?;
     let client = resolve(local, SupervisorStartPolicy::Autostart).await?;
     let request = CreateSnapshot(Mutation {
         supervisor_request_id: new_request_id(),
         expected_catalog_revision: None,
-        intent: CreateSnapshotIntent { sandbox, options },
+        intent: CreateSnapshotIntent {
+            sandbox,
+            options,
+            create_new_group,
+        },
     });
     let (client, accepted) = admit_replayable_operation(local, client, &request).await?;
     let result = wait_for_operation(local, client, accepted.operation_id, &source, "snapshot")
@@ -902,13 +969,40 @@ pub(crate) async fn create_snapshot(
         .map_err(|_| {
             MicrosandboxError::Runtime("supervised snapshot returned an invalid result".into())
         })?;
-    backend
+    let mut checkpoint = backend
         .snapshot_ops()
         .open(
             backend.clone(),
             crate::snapshot::SnapshotReference::path(result.artifact_path),
         )
-        .await
+        .await?;
+    let head_update = match result.head_update {
+        Some(update) => from_wire_head_update(update),
+        None => {
+            // Older supervisors omit head_update on CreateSnapshotResult. Preserve group-creation
+            // and checkpoint ergonomics without fabricating a wrong reason for an existing group.
+            let id = checkpoint.id().to_owned();
+            if create_new_group {
+                crate::snapshot::HeadUpdate {
+                    group: fallback_group,
+                    previous: None,
+                    head: Some(id),
+                    reason: crate::snapshot::HeadUpdateReason::Initialized,
+                    changed: true,
+                }
+            } else {
+                crate::snapshot::HeadUpdate {
+                    group: checkpoint.group().unwrap_or(&fallback_group).to_owned(),
+                    previous: None,
+                    head: Some(id),
+                    reason: crate::snapshot::HeadUpdateReason::FastForwarded,
+                    changed: true,
+                }
+            }
+        }
+    };
+    checkpoint.set_head_update(head_update);
+    Ok(checkpoint)
 }
 
 pub(crate) async fn create_snapshot_archive(
@@ -1243,9 +1337,18 @@ where
             Err(SupervisorClientError::Peer { error, .. })
                 if error.code == "unsupported_isolation_profile" =>
             {
-                return Err(MicrosandboxError::InvalidConfig(
-                    "unsupported_isolation_profile: supervisor cannot enforce the requested host isolation".into(),
-                ));
+                let diagnostic: String = error
+                    .message
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(512)
+                    .collect();
+                let message = if diagnostic.is_empty() {
+                    "unsupported_isolation_profile: supervisor cannot enforce the requested host isolation".into()
+                } else {
+                    format!("unsupported_isolation_profile: {diagnostic}")
+                };
+                return Err(MicrosandboxError::InvalidConfig(message));
             }
             Err(error) => {
                 // Peer rejections and malformed local/remote payloads are conclusive. Only a
@@ -1336,9 +1439,23 @@ async fn resolve(
                     start_policy,
                 });
             }
-            return Err(MicrosandboxError::Runtime(format!(
-                "supervisor exited during autostart with {status}"
-            )));
+            let log_path = backend
+                .config()
+                .home()
+                .join(microsandbox_utils::RUN_SUBDIR)
+                .join("supervisor.log");
+            let detail = read_log_tail(&log_path, 12);
+            let message = match detail {
+                Some(tail) => format!(
+                    "supervisor exited during autostart with {status}\n--- {} ---\n{tail}",
+                    log_path.display()
+                ),
+                None => format!(
+                    "supervisor exited during autostart with {status} (check {})",
+                    log_path.display()
+                ),
+            };
+            return Err(MicrosandboxError::Runtime(message));
         }
         if Instant::now() >= deadline {
             return Err(MicrosandboxError::Runtime(
@@ -1471,6 +1588,106 @@ fn supervisor_endpoint(home: &std::path::Path) -> std::path::PathBuf {
 
 fn new_request_id() -> SupervisorRequestId {
     SupervisorRequestId(uuid_v7_bytes())
+}
+
+fn take_create_transient_inputs(
+    config: &mut SandboxConfig,
+) -> MicrosandboxResult<(Vec<InputRequirement>, Option<TransientInputDelivery>, bool)> {
+    let (mut requirements, delivery) = take_registry_auth(config)?;
+    let mut inputs = delivery.map(|d| d.inputs).unwrap_or_default();
+    let mut has_env_secrets = false;
+    for (index, var) in payload::collect_supervised_env_secret_vars(config)
+        .into_iter()
+        .enumerate()
+    {
+        match std::env::var(&var) {
+            Ok(value) if !value.is_empty() => {
+                let slot_id = payload::env_secret_slot_id(index)?;
+                requirements.push(InputRequirement::InlineSecret { slot_id });
+                inputs.push(TransientInput::InlineSecret {
+                    slot_id,
+                    value: zeroize::Zeroizing::new(value),
+                });
+                has_env_secrets = true;
+            }
+            Ok(_) => {
+                return Err(MicrosandboxError::InvalidConfig(format!(
+                    "host environment variable {var} is empty"
+                )));
+            }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(MicrosandboxError::InvalidConfig(format!(
+                    "host environment variable {var} is not valid UTF-8"
+                )));
+            }
+        }
+    }
+    let delivery = (!inputs.is_empty()).then(|| TransientInputDelivery {
+        input_delivery_id: InputDeliveryId(random_bytes()),
+        inputs,
+    });
+    Ok((requirements, delivery, has_env_secrets))
+}
+
+async fn require_transient_env_secrets_capability(
+    client: &SupervisorClient,
+) -> MicrosandboxResult<()> {
+    let capabilities = client
+        .request_typed(&GetSupervisorCapabilities)
+        .await
+        .map_err(client_error)?;
+    if capabilities
+        .host_features
+        .iter()
+        .any(|feature| feature == TRANSIENT_ENV_SECRETS_FEATURE)
+    {
+        return Ok(());
+    }
+    Err(MicrosandboxError::InvalidConfig(
+        "the running supervisor does not support forwarding caller environment secrets; restart or upgrade the supervisor"
+            .into(),
+    ))
+}
+
+fn from_wire_head_update(update: SnapshotHeadUpdate) -> crate::snapshot::HeadUpdate {
+    let reason = match update.reason {
+        SnapshotHeadUpdateReason::Initialized => crate::snapshot::HeadUpdateReason::Initialized,
+        SnapshotHeadUpdateReason::FastForwarded => crate::snapshot::HeadUpdateReason::FastForwarded,
+        SnapshotHeadUpdateReason::Selected => crate::snapshot::HeadUpdateReason::Selected,
+        SnapshotHeadUpdateReason::Unchanged => crate::snapshot::HeadUpdateReason::Unchanged,
+        SnapshotHeadUpdateReason::Diverged => crate::snapshot::HeadUpdateReason::Diverged,
+        SnapshotHeadUpdateReason::UnknownAncestry => {
+            crate::snapshot::HeadUpdateReason::UnknownAncestry
+        }
+        SnapshotHeadUpdateReason::AmbiguousCandidates => {
+            crate::snapshot::HeadUpdateReason::AmbiguousCandidates
+        }
+        SnapshotHeadUpdateReason::Cleared => crate::snapshot::HeadUpdateReason::Cleared,
+        SnapshotHeadUpdateReason::ParentSelected => {
+            crate::snapshot::HeadUpdateReason::ParentSelected
+        }
+    };
+    crate::snapshot::HeadUpdate {
+        group: update.group,
+        previous: update.previous,
+        head: update.head,
+        reason,
+        changed: update.changed,
+    }
+}
+
+fn read_log_tail(path: &std::path::Path, max_lines: usize) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join("\n"))
 }
 
 fn take_registry_auth(

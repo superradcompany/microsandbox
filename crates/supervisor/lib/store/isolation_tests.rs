@@ -216,6 +216,133 @@ async fn inline_rotation_only_lives_in_the_borrowed_slot() {
 }
 
 #[tokio::test]
+async fn env_secret_transient_inputs_work_on_create_and_modify_without_persisting_values() {
+    use microsandbox_protocol::supervisor::{
+        CreateSandboxIntent, DurableMutation, InputDeliveryId, InputRequirement, InputSlotId,
+        ModifySandboxIntent, OperationLifecycle, SandboxCreateOptions, SandboxLineageId,
+        SandboxLocator, TransientInput, TransientInputDelivery, VersionedDocument,
+    };
+    use microsandbox_types::{SecretEntry, SecretSource, SecretsConfig};
+
+    const SENTINEL: &str = "caller-env-secret-never-in-sqlite";
+    let (_dir, store) = store().await;
+
+    let mut config = microsandbox::SandboxConfig::default();
+    config.spec.name = "env-secret-box".into();
+    config.spec.network.secrets = Some(SecretsConfig {
+        secrets: vec![SecretEntry {
+            env_var: "API_KEY".into(),
+            value: zeroize::Zeroizing::new(String::new()),
+            source: Some(SecretSource::Env {
+                var: "API_KEY".into(),
+            }),
+            placeholder: "$MSB_API_KEY".into(),
+            allowed_hosts: Vec::new(),
+            substitution: Default::default(),
+            passthrough_hosts: Vec::new(),
+            violation_action: None,
+            require_tls_identity: true,
+        }],
+        ..Default::default()
+    });
+    let spec = microsandbox::supervisor_construction_document(&config, None).unwrap();
+    let slot_id = microsandbox::env_secret_slot_id(0).unwrap();
+    assert_eq!(slot_id, InputSlotId(2));
+
+    let valid_create = DurableMutation {
+        mutation: mutation(CreateSandboxIntent {
+            sandbox_lineage_id: SandboxLineageId([0x41; 16]),
+            name: "env-secret-box".into(),
+            spec: spec.clone(),
+            create_options: SandboxCreateOptions::default(),
+            isolation_profile: "none".into(),
+        }),
+        input_requirements: vec![InputRequirement::InlineSecret { slot_id }],
+    };
+    let accepted = store.accept_create(&valid_create).await.unwrap().operation;
+    assert_eq!(accepted.lifecycle, OperationLifecycle::Blocked);
+
+    // Out-of-range env secret slot must be rejected before admission.
+    let invalid_slot = DurableMutation {
+        mutation: mutation(CreateSandboxIntent {
+            sandbox_lineage_id: SandboxLineageId([0x42; 16]),
+            name: "env-secret-invalid".into(),
+            spec,
+            create_options: SandboxCreateOptions::default(),
+            isolation_profile: "none".into(),
+        }),
+        input_requirements: vec![InputRequirement::InlineSecret {
+            slot_id: InputSlotId(3),
+        }],
+    };
+    assert!(matches!(
+        store.accept_create(&invalid_slot).await,
+        Err(SupervisorServiceError::InvalidRequest(_))
+    ));
+
+    // Env-backed secret modification accepts an InlineSecret lease while keeping source intact.
+    let mut patch = microsandbox_types::SandboxModificationPatch::default();
+    patch
+        .secrets
+        .push(microsandbox_types::SecretModificationPatch {
+            name: "API_KEY".into(),
+            source: Some(SecretSource::Env {
+                var: "API_KEY".into(),
+            }),
+            ..Default::default()
+        });
+    let modify = DurableMutation {
+        mutation: mutation(ModifySandboxIntent {
+            sandbox: SandboxLocator::Name {
+                name: "env-secret-box".into(),
+            },
+            track_resize: false,
+            apply_policy: microsandbox_types::ModificationPolicy::NoRestart,
+            patch: VersionedDocument {
+                schema_generation: 1,
+                cbor: wire::encode(&patch).unwrap(),
+            },
+        }),
+        input_requirements: vec![InputRequirement::InlineSecret {
+            slot_id: InputSlotId(1),
+        }],
+    };
+    let mod_op = store.accept_modify(&modify).await.unwrap().operation;
+    assert_eq!(mod_op.lifecycle, OperationLifecycle::Blocked);
+
+    let leases = crate::TransientInputLeases::default();
+    leases
+        .attach(
+            accepted.operation_id,
+            &valid_create.input_requirements,
+            TransientInputDelivery {
+                input_delivery_id: InputDeliveryId([7; 16]),
+                inputs: vec![TransientInput::InlineSecret {
+                    slot_id,
+                    value: SENTINEL.to_owned().into(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let borrowed = leases
+        .borrow(accepted.operation_id, &valid_create.input_requirements)
+        .await
+        .unwrap();
+    assert_eq!(borrowed.inline_secret(slot_id).unwrap().as_str(), SENTINEL);
+
+    let rows = store.read.query_all_raw(statement("SELECT canonical_intent AS bytes FROM supervisor_operation UNION ALL SELECT response_body_or_error FROM supervisor_request_replay UNION ALL SELECT body FROM supervisor_catalog_event UNION ALL SELECT non_secret_constraints FROM supervisor_input_requirement", vec![])).await.unwrap();
+    for row in rows {
+        let bytes: Vec<u8> = row.try_get("", "bytes").unwrap();
+        assert!(
+            !bytes
+                .windows(SENTINEL.len())
+                .any(|part| part == SENTINEL.as_bytes())
+        );
+    }
+}
+
+#[tokio::test]
 async fn inspect_does_not_copy_an_old_receipt_onto_a_new_boot() {
     use microsandbox_protocol::supervisor::JailLimitRequest;
     let (_dir, store) = store().await;

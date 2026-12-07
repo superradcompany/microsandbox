@@ -173,6 +173,7 @@ async fn typed_snapshot_paths_are_rejected_over_socket_before_catalog_admission(
             intent: CreateSnapshotIntent {
                 sandbox: sandbox.clone(),
                 options: invalid,
+                create_new_group: false,
             },
         }))
         .await
@@ -202,6 +203,7 @@ async fn typed_snapshot_paths_are_rejected_over_socket_before_catalog_admission(
             intent: CreateSnapshotIntent {
                 sandbox,
                 options: options(),
+                create_new_group: false,
             },
         }))
         .await

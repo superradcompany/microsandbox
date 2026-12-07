@@ -31,6 +31,47 @@ pub struct SnapshotCaptureOptions {
     pub full: bool,
 }
 
+/// Head outcome reported by a supervised snapshot capture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotHeadUpdate {
+    /// Local snapshot group name.
+    pub group: String,
+    /// Previously selected stable snapshot ID, when the group had a head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+    /// Stable snapshot ID selected after capture, or none for a cleared head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Explanation for advancing or retaining the selected head.
+    pub reason: SnapshotHeadUpdateReason,
+    /// Whether the selected head changed.
+    pub changed: bool,
+}
+
+/// Reason a supervised snapshot capture advanced or retained the group head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotHeadUpdateReason {
+    /// The first candidate initialized an empty group.
+    Initialized,
+    /// The candidate is a proven descendant of the current head.
+    FastForwarded,
+    /// The caller explicitly selected an installed member.
+    Selected,
+    /// The candidate was already selected, or the caller only read the head.
+    Unchanged,
+    /// The candidate is not a descendant of the current head.
+    Diverged,
+    /// Missing history prevents proving that the candidate descends from the head.
+    UnknownAncestry,
+    /// Supplied archive heads have multiple tips that known ancestry cannot order.
+    AmbiguousCandidates,
+    /// The caller explicitly cleared the selected head.
+    Cleared,
+    /// Removing the head selected its surviving recorded same-group parent.
+    ParentSelected,
+}
+
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------

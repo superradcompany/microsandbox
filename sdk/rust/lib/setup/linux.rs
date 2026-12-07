@@ -7,10 +7,12 @@
 
 use std::ffi::CStr;
 use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use super::host::{Check, Fix, FixCommand, Problem, Section};
+use crate::config::GlobalConfig;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -123,6 +125,153 @@ pub(super) fn host_section() -> (Section, Vec<Problem>) {
     }
 
     (section(checks), problems)
+}
+
+/// Non-blocking Linux supervisor and `linux-jail-v1` prerequisite checks for `msb doctor`.
+///
+/// Direct mode remains healthy when `supervisor.jailer` is unconfigured; configured jail
+/// prerequisites report actionable warnings instead of mutating host state.
+pub(super) fn supervisor_jailer_checks(config: &GlobalConfig) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let Some(policy) = config.supervisor.jailer.as_ref() else {
+        checks.push(Check::info(
+            "Linux jail",
+            "not configured (add supervisor.jailer in config.json to enable linux-jail-v1)",
+        ));
+        return checks;
+    };
+
+    let mut blockers = Vec::new();
+
+    // 1. Companion executables: msb-jailer and msb-jail-runtime.
+    let stage1 = policy.executable.clone().or_else(|| {
+        super::resolve_runtime(config)
+            .ok()
+            .map(|rt| rt.msb_path.with_file_name("msb-jailer"))
+    });
+    match stage1 {
+        Some(path) if path.is_file() => {
+            let jail_runtime = path.with_file_name("msb-jail-runtime");
+            if !jail_runtime.is_file() {
+                blockers.push(format!("missing {}", jail_runtime.display()));
+            }
+        }
+        Some(path) => blockers.push(format!("missing {}", path.display())),
+        None => blockers.push("could not locate msb-jailer executable".to_string()),
+    }
+
+    // 2. Process RLIMIT_NOFILE ceiling vs configured max_open_files.max.
+    let mut rlim = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, rlim.as_mut_ptr()) } == 0 {
+        let ceiling = unsafe { rlim.assume_init() }.rlim_max;
+        if u64::from(policy.limits.max_open_files.max) > ceiling {
+            blockers.push(format!(
+                "max_open_files.max ({}) exceeds current RLIMIT_NOFILE ({ceiling}) — set LimitNOFILE= in systemd or raise ulimit -n",
+                policy.limits.max_open_files.max
+            ));
+        }
+    }
+
+    // 3. Delegated cgroup v2 parent and required subtree controllers.
+    if let Err(reason) = check_cgroup_parent(&policy.cgroup_parent, policy) {
+        blockers.push(reason);
+    }
+
+    // 4. Bundle directory accessibility.
+    let bundle_dir = policy
+        .bundle_directory
+        .clone()
+        .unwrap_or_else(|| config.home().join("bundles/jailer"));
+    if let Some(existing) = nearest_existing_ancestor(&bundle_dir)
+        && !existing.is_dir()
+    {
+        blockers.push(format!(
+            "bundle_directory {} is not a directory",
+            bundle_dir.display()
+        ));
+    }
+
+    if blockers.is_empty() {
+        checks.push(Check::pass(
+            "Linux jail",
+            "linux-jail-v1 prerequisites ready",
+        ));
+    } else {
+        checks.push(Check::warn("Linux jail", &blockers.join("; ")));
+    }
+
+    // 5. Ubuntu 24.04+ AppArmor unprivileged user namespace restriction advisory.
+    if std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .ok()
+        .is_some_and(|value| value.trim() == "1")
+    {
+        checks.push(Check::info(
+            "AppArmor userns",
+            "restricted (ensure an AppArmor profile grants userns to msb)",
+        ));
+    }
+
+    checks
+}
+
+fn check_cgroup_parent(path: &Path, policy: &crate::config::JailerConfig) -> Result<(), String> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("cgroup_parent '{}': {err}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("cgroup_parent '{}': {err}", path.display()))?;
+    let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
+        return Err(format!("cgroup_parent '{}': statfs failed", path.display()));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let magic = unsafe { fs.assume_init() }.f_type as u64;
+    if magic != 0x6367_7270 || !meta.is_dir() {
+        return Err(format!(
+            "cgroup_parent '{}' is not a cgroup v2 directory",
+            path.display()
+        ));
+    }
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "cgroup_parent '{}' must be owned by your user without group/world write bits",
+            path.display()
+        ));
+    }
+    let controllers =
+        std::fs::read_to_string(path.join("cgroup.subtree_control")).map_err(|err| {
+            format!(
+                "cgroup_parent '{}': cannot read cgroup.subtree_control: {err}",
+                path.display()
+            )
+        })?;
+    let has = |name: &str| controllers.split_whitespace().any(|c| c == name);
+    if !has("memory") || !has("pids") {
+        return Err(format!(
+            "cgroup_parent '{}' needs 'memory' and 'pids' in cgroup.subtree_control",
+            path.display()
+        ));
+    }
+    if (policy.limits.cpu_weight.is_some() || policy.limits.cpu_quota_millicores.is_some())
+        && !has("cpu")
+    {
+        return Err(format!(
+            "cgroup_parent '{}' needs 'cpu' in cgroup.subtree_control for configured CPU limits",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if dir.exists() {
+            return Some(dir);
+        }
+        current = dir.parent();
+    }
+    None
 }
 
 fn section(checks: Vec<Check>) -> Section {

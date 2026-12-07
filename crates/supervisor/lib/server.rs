@@ -219,7 +219,8 @@ impl SupervisorServer {
             let mut store = SupervisorStore::from_pools(pools);
             if local.config().supervisor.jailer.is_some() {
                 // Socket discovery must not depend on hashing a cold immutable bundle.
-                let (publisher, proof) = tokio::sync::watch::channel(None);
+                let (publisher, proof) =
+                    tokio::sync::watch::channel(crate::isolation::JailProbeState::Pending);
                 let backend = backend.clone();
                 tokio::spawn(async move {
                     match backend
@@ -229,11 +230,21 @@ impl SupervisorServer {
                         .await
                     {
                         Ok(Some(proof)) => {
-                            publisher.send_replace(Some(Arc::new(proof)));
+                            publisher.send_replace(crate::isolation::JailProbeState::Ready(
+                                Arc::new(proof),
+                            ));
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            publisher.send_replace(crate::isolation::JailProbeState::Failed(
+                                "linux-jail-v1 requires supervisor.jailer to be configured in config.json"
+                                    .into(),
+                            ));
+                        }
                         Err(error) => {
-                            tracing::warn!(%error, "linux-jail-v1 unavailable; jailed requests will be refused")
+                            let reason = error.to_string();
+                            tracing::warn!(%error, "linux-jail-v1 unavailable; jailed requests will be refused");
+                            publisher
+                                .send_replace(crate::isolation::JailProbeState::Failed(reason));
                         }
                     }
                 });
@@ -1962,7 +1973,7 @@ fn capabilities(store: &SupervisorStore) -> SupervisorCapabilities {
         .map(str::to_owned)
         .collect(),
         isolation_profiles: profiles,
-        host_features: Vec::new(),
+        host_features: vec!["transient_env_secrets".into()],
         sandbox_spec_generation: 1,
         operation_result_generation: 1,
     }
