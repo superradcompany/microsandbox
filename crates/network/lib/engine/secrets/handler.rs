@@ -212,10 +212,11 @@ enum ChunkedPhase {
     TrailerLine,
 }
 
-/// DNS-pinned destination identity for a proxied connection.
+/// Evidence used to verify the destination of a proxied connection.
 struct SecretHostIdentity<'a> {
     guest_ip: IpAddr,
     shared: &'a SharedState,
+    allow_ip_literal: bool,
 }
 
 /// Authority rule applied to inspected HTTP metadata.
@@ -554,7 +555,11 @@ impl SecretsHandler {
             config,
             sni,
             true,
-            Some(SecretHostIdentity { guest_ip, shared }),
+            Some(SecretHostIdentity {
+                guest_ip,
+                shared,
+                allow_ip_literal: false,
+            }),
             Some(HttpAuthorityValidator::Sni(sni.to_string())),
             false,
         )
@@ -578,7 +583,8 @@ impl SecretsHandler {
     /// Create a handler for a plain-HTTP (non-TLS) connection.
     ///
     /// Only substitutes secrets that have opted in with `require_tls_identity(false)`.
-    /// Host matching and DNS-cache binding are still enforced.
+    /// An exact IP literal must match the guest destination IP. Named hosts
+    /// still require a DNS-cache binding or a verified host alias.
     pub fn new_plain_http(
         config: &SecretsConfig,
         host: &str,
@@ -589,7 +595,11 @@ impl SecretsHandler {
             config,
             host,
             false,
-            Some(SecretHostIdentity { guest_ip, shared }),
+            Some(SecretHostIdentity {
+                guest_ip,
+                shared,
+                allow_ip_literal: true,
+            }),
             Some(HttpAuthorityValidator::Sni(host.to_string())),
             false,
         )
@@ -606,6 +616,7 @@ impl SecretsHandler {
         let identity = (!host.is_empty()).then_some(SecretHostIdentity {
             guest_ip: guest_dst.ip(),
             shared: shared.as_ref(),
+            allow_ip_literal: true,
         });
         Self::new_inner(
             config,
@@ -2805,25 +2816,22 @@ fn host_pattern_allowed(
         return true;
     };
 
+    // An exact address is its own identity. DNS evidence cannot override it.
+    if identity.allow_ip_literal && matches!(pattern, HostPattern::Exact(_)) {
+        let host = sni
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(sni);
+
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return normalize_ip_addr(ip) == normalize_ip_addr(identity.guest_ip);
+        }
+    }
+
     host_alias_matches(pattern, sni, identity)
-        || ip_literal_matches(pattern, sni, identity)
         || identity
             .shared
             .any_resolved_hostname(identity.guest_ip, |hostname| pattern.matches(hostname))
-}
-
-fn ip_literal_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIdentity<'_>) -> bool {
-    if !matches!(pattern, HostPattern::Exact(_)) {
-        return false;
-    }
-
-    let host = sni
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(sni);
-
-    host.parse::<IpAddr>()
-        .is_ok_and(|ip| normalize_ip_addr(ip) == normalize_ip_addr(identity.guest_ip))
 }
 
 fn host_alias_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIdentity<'_>) -> bool {
@@ -5376,15 +5384,15 @@ mod tests {
         secret.require_tls_identity = false;
         let config = make_config(vec![secret]);
         let shared = SharedState::new(4);
-        let spoofed_dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-        let mut handler =
-            SecretsHandler::new_plain_http(&config, "192.168.1.10", spoofed_dst, &shared);
+        let other_ip = Ipv4Addr::new(192, 0, 2, 10);
+        cache_host(&shared, "192.168.1.10", other_ip);
 
+        let mut handler =
+            SecretsHandler::new_plain_http(&config, "192.168.1.10", other_ip.into(), &shared);
         let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: 192.168.1.10\r\n\r\n";
-        assert_eq!(
-            handler.substitute(input).unwrap_err(),
-            SecretViolationAction::Block
-        );
+        let result = handler.substitute(input);
+
+        assert_eq!(result.unwrap_err(), SecretViolationAction::Block);
     }
 
     #[test]
@@ -6219,6 +6227,29 @@ mod tests {
             String::from_utf8(output.into_owned())
                 .unwrap()
                 .contains("real-secret")
+        );
+    }
+
+    #[test]
+    fn tls_intercepted_ip_literal_still_requires_dns_pin_for_secret() {
+        let host = "192.0.2.10";
+        let ip = Ipv4Addr::new(192, 0, 2, 10);
+        let shared = SharedState::new(16);
+        let config = make_config(vec![make_secret("$KEY", "real-secret", host)]);
+        let input = b"GET / HTTP/1.1\r\nHost: 192.0.2.10\r\nAuthorization: Bearer $KEY\r\n\r\n";
+
+        let mut handler = SecretsHandler::new_tls_intercepted(&config, host, ip.into(), &shared);
+        let result = handler.substitute(input);
+
+        assert_eq!(result.unwrap_err(), SecretViolationAction::Block);
+
+        cache_host(&shared, host, ip);
+        let mut handler = SecretsHandler::new_tls_intercepted(&config, host, ip.into(), &shared);
+        let output = handler.substitute(input).unwrap();
+
+        assert_eq!(
+            output.as_ref(),
+            b"GET / HTTP/1.1\r\nHost: 192.0.2.10\r\nAuthorization: Bearer real-secret\r\n\r\n"
         );
     }
 
