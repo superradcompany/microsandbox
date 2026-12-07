@@ -5299,6 +5299,7 @@ mod tests {
                     security_profile: Default::default(),
                     default_cwd: None,
                     default_env: Vec::new(),
+                    secret_env_keys: None,
                 },
                 workload: crate::workload::tests::fake_latch(),
                 heartbeat: heartbeat::HeartbeatControl::default(),
