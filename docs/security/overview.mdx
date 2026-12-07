@@ -36,6 +36,8 @@ Before any configuration, a sandbox already gives you:
 - **A network that can't pivot inward.** The public internet is reachable, but private ranges, loopback, link-local, cloud metadata, and your host are all denied. Inbound traffic only reaches the ports you publish.
 - **Secrets that stay on the host.** Credentials you bind never enter the VM. The guest only ever sees a meaningless placeholder.
 
+On Linux, you can also add an optional second boundary around the host VMM process itself using the [Jailer](/operations/jailer) (`linux-jail-v1`), which confines each sandbox's host process inside private namespaces, a default-kill `seccomp` filter, per-run cgroup v2 limits, and an `fs-verity`-measured runtime bundle.
+
 <Note>
 One default surprises people: workloads run as **root inside the guest**. That is in-guest root, contained by the VM boundary. It is not a privilege on your host, and you can drop it. See [Isolation boundary](/security/isolation#in-guest-privilege) and [Hardening](/security/hardening).
 </Note>
@@ -65,6 +67,7 @@ Being candid about the edges is more useful than a long list of features. Here i
 - Pick a network policy that matches your threat model. The default is sensible, but high-stakes workloads often want deny-by-default.
 - Drop in-guest privileges when the workload doesn't need root.
 - Pin images you trust, and mount only what's needed, read-only where possible.
+- On Linux multi-tenant or high-risk hosts, opt into the [Jailer](/operations/jailer) (`linux-jail-v1`) for host-process defense-in-depth.
 - Keep the host that runs sandboxes secure. It is the trusted anchor for everything above.
 
 ## How the model is enforced

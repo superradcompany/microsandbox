@@ -1,5 +1,5 @@
 ---
-title: Local supervisor
+title: Supervisor
 description: Understand supervised lifecycle ownership, startup, routing, recovery, and direct mode
 icon: "tower-control"
 ---
@@ -12,7 +12,7 @@ Direct mode remains the default daemonless lifecycle owner for newly created loc
 | --- | --- | --- | --- |
 | **Direct** (default) | Omit mode flags (or pass `--direct`) | Simplest daemonless lifecycle; caller owns the VM process directly | None |
 | **Supervised** | `--supervised` | Durable lifecycle ownership, crash recovery, surviving VMs across CLI/SDK exits | None (autostarts on demand) |
-| **Supervised + Linux Jail** | `--supervised --isolation-profile linux-jail-v1` | Kernel-enforced host confinement (namespaces, seccomp, cgroup v2, `fs-verity`) around the VM process | One-time Linux setup ([setup guide](/operations/linux-jail)) |
+| **Supervised + Jailer** | `--supervised --isolation-profile linux-jail-v1` | Kernel-enforced host confinement (namespaces, seccomp, cgroup v2, `fs-verity`) around the VM process | One-time Linux setup ([Jailer guide](/operations/jailer)) |
 
 Existing catalog rows remain direct-owned, and a stopped sandbox changes owner only through an explicit legal mode transition (`msb start --supervised` or `msb start --direct`). Microsandbox never silently falls back from supervised to direct mode.
 
@@ -45,7 +45,7 @@ Supervised ownership does not by itself jail the VM process. To isolate the host
 - **CLI:** `--supervised --isolation-profile linux-jail-v1`
 - **Rust SDK:** `.mode(|m| m.supervised().linux_jail_v1())`
 
-<Card title="Linux host jail setup guide" icon="shield-halved" href="/operations/linux-jail">
+<Card title="Jailer setup guide (Linux)" icon="shield-halved" href="/operations/jailer">
   Follow the step-by-step Ubuntu 24.04 / systemd setup guide for `fs-verity`, AppArmor `userns`, `config.json`, `systemd --user`, and troubleshooting.
 </Card>
 
