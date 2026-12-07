@@ -1,9 +1,11 @@
 """Exercise release artifact collisions, project routing and publication retries."""
 
+from email.parser import BytesParser
 import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +13,12 @@ from urllib.error import HTTPError
 import zipfile
 
 from scripts.ci import python_release as release
+
+PYTHON_SCRIPTS = Path(__file__).resolve().parents[2] / "sdk/python/scripts"
+if str(PYTHON_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(PYTHON_SCRIPTS))
+import rewrite_full_wheel  # noqa: E402
+import stage_distributions  # noqa: E402
 
 
 PLATFORMS = {
@@ -123,6 +131,47 @@ class CollectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be empty"):
             release.collect(self.source, self.out)
 
+    def test_prerelease_pep440_collection_succeeds_and_rejects_hyphenated_versions(self):
+        rc_source = self.root / "rc-download"
+        rc_out = self.root / "rc-wheels"
+        for target, platform in PLATFORMS.items():
+            directory = rc_source / f"python-sdk-{target}"
+            for package in release.PACKAGES:
+                wheel(
+                    directory,
+                    package,
+                    "any" if package == release.CORE else platform,
+                    version="0.9.0rc1",
+                    payload=target.encode(),
+                )
+        names = release.collect(rc_source, rc_out)
+        self.assertEqual(len(names), 16)
+        self.assertIn("microsandbox_core-0.9.0rc1-py3-none-any.whl", names)
+
+        bad_source = self.root / "bad-download"
+        for target, platform in PLATFORMS.items():
+            directory = bad_source / f"python-sdk-{target}"
+            for package in release.PACKAGES:
+                ver = "0.9.0-rc.1" if (target == "windows-x86_64" and package == "microsandbox-local") else "0.9.0rc1"
+                wheel(
+                    directory,
+                    package,
+                    "any" if package == release.CORE else platform,
+                    version=ver,
+                    payload=target.encode(),
+                )
+        with self.assertRaisesRegex(ValueError, "invalid PEP 427 wheel filename"):
+            release.collect(bad_source, self.root / "bad-wheels")
+
+    def test_cross_package_version_mismatch_fails_before_copy(self):
+        for target, platform in PLATFORMS.items():
+            local_wheel, = (self.source / f"python-sdk-{target}").glob("microsandbox_local-*")
+            local_wheel.unlink()
+            wheel(local_wheel.parent, "microsandbox-local", platform, "0.8.1")
+        with self.assertRaisesRegex(ValueError, "mixed versions across packages"):
+            release.collect(self.source, self.out)
+        self.assertFalse(self.out.exists())
+
 
 class PublicationTests(unittest.TestCase):
     def setUp(self):
@@ -199,6 +248,111 @@ class PublicationTests(unittest.TestCase):
         with patch.object(release, "urlopen", side_effect=HTTPError("url", 403, "forbidden", {}, None)):
             with self.assertRaises(HTTPError):
                 release.wait_for_index(release.CORE, version, wheels)
+
+
+class StagingVersionTests(unittest.TestCase):
+    def test_cargo_to_pep440_converts_supported_versions(self):
+        cases = {
+            "0.9.0": "0.9.0",
+            "0.9.0-rc.1": "0.9.0rc1",
+            "0.9.0-rc1": "0.9.0rc1",
+            "0.9.0-rc": "0.9.0rc0",
+            "0.9.0-c.2": "0.9.0rc2",
+            "0.9.0-pre.3": "0.9.0rc3",
+            "0.9.0-preview.4": "0.9.0rc4",
+            "0.9.0-alpha.1": "0.9.0a1",
+            "0.9.0-a.2": "0.9.0a2",
+            "0.9.0-alpha": "0.9.0a0",
+            "0.9.0-beta.1": "0.9.0b1",
+            "0.9.0-b.2": "0.9.0b2",
+            "0.9.0-dev.5": "0.9.0.dev5",
+            "0.9.0-dev": "0.9.0.dev0",
+            "0.9.0-post.1": "0.9.0.post1",
+            "0.9.0-rev.2": "0.9.0.post2",
+            "0.9.0-rc.1.dev.2": "0.9.0rc1.dev2",
+            "0.9.0-alpha.1-post.2-dev.3": "0.9.0a1.post2.dev3",
+            "0.9.0-rc.1+meta-02": "0.9.0rc1+meta.2",
+        }
+        for cargo_version, expected in cases.items():
+            with self.subTest(cargo_version=cargo_version):
+                self.assertEqual(stage_distributions.cargo_to_pep440(cargo_version), expected)
+
+    def test_cargo_to_pep440_rejects_unsupported_versions(self):
+        invalid = [
+            "not-a-version",
+            "0.9",
+            "0.9.0-",
+            "0.9.0-1",
+            "0.9.0-foo.1",
+            "0.9.0-.rc.1",
+            "0.9.0-rc..1",
+            "0.9.0-rc.1-",
+            "0.9.0-post.1.alpha.2",
+            "0.9.0-dev.1.rc.2",
+            "0.9.0-rc.1+",
+            "0.9.0+bad..meta",
+        ]
+        for bad in invalid:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    stage_distributions.cargo_to_pep440(bad)
+
+    def test_staged_and_rewritten_wheels_use_pep440_while_runtime_keeps_cargo_version(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            cargo_rc = "0.9.0-rc.1"
+            pep440_rc = stage_distributions.cargo_to_pep440(cargo_rc)
+            self.assertEqual(pep440_rc, "0.9.0rc1")
+
+            core_whl = stage_distributions.wheel(
+                out,
+                "microsandbox-core",
+                stage_distributions.core_files(),
+                version=cargo_rc,
+            )
+            self.assertEqual(core_whl.name, "microsandbox_core-0.9.0rc1-py3-none-any.whl")
+            self.assertEqual(release.inspect_wheel(core_whl), ("microsandbox-core", "0.9.0rc1"))
+            with zipfile.ZipFile(core_whl) as archive:
+                schema = archive.read("microsandbox_core/_schema.py").decode()
+                self.assertIn(f"VERSION = {stage_distributions.VERSION!r}", schema)
+
+            local_whl = stage_distributions.wheel(
+                out,
+                "microsandbox-local",
+                {"microsandbox_local/__init__.py": b""},
+                tag="cp310-abi3-linux_aarch64",
+                dependencies=(f"microsandbox-core=={pep440_rc}",),
+                version=cargo_rc,
+            )
+            self.assertEqual(local_whl.name, "microsandbox_local-0.9.0rc1-cp310-abi3-linux_aarch64.whl")
+            self.assertEqual(release.inspect_wheel(local_whl), ("microsandbox-local", "0.9.0rc1"))
+            with zipfile.ZipFile(local_whl) as archive:
+                meta = BytesParser().parsebytes(
+                    archive.read("microsandbox_local-0.9.0rc1.dist-info/METADATA")
+                )
+                self.assertEqual(meta.get("Version"), "0.9.0rc1")
+                self.assertEqual(meta.get_all("Requires-Dist"), ["microsandbox-core==0.9.0rc1"])
+
+            full_whl = out / "microsandbox-0.9.0rc1-cp310-abi3-manylinux_2_28_aarch64.whl"
+            with zipfile.ZipFile(full_whl, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(
+                    "microsandbox-0.9.0rc1.dist-info/METADATA",
+                    "Metadata-Version: 2.3\nName: microsandbox\nVersion: 0.9.0rc1\n\n",
+                )
+                archive.writestr("microsandbox-0.9.0rc1.dist-info/RECORD", "")
+                archive.writestr("microsandbox/__init__.py", "# placeholder\n")
+            rewrite_full_wheel.rewrite(full_whl, version=cargo_rc)
+            self.assertEqual(release.inspect_wheel(full_whl), ("microsandbox", "0.9.0rc1"))
+            with zipfile.ZipFile(full_whl) as archive:
+                meta = BytesParser().parsebytes(
+                    archive.read("microsandbox-0.9.0rc1.dist-info/METADATA")
+                )
+                self.assertEqual(meta.get_all("Requires-Dist"), ["microsandbox-core==0.9.0rc1"])
+                init_src = archive.read("microsandbox/__init__.py").decode()
+                self.assertIn(
+                    f"_register('microsandbox._microsandbox', {stage_distributions.VERSION!r})",
+                    init_src,
+                )
 
 
 if __name__ == "__main__":
