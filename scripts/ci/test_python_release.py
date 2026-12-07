@@ -1,5 +1,6 @@
 """Exercise release artifact collisions, project routing and publication retries."""
 
+from contextlib import redirect_stdout
 from email.parser import BytesParser
 import io
 import json
@@ -298,61 +299,106 @@ class StagingVersionTests(unittest.TestCase):
                     stage_distributions.cargo_to_pep440(bad)
 
     def test_staged_and_rewritten_wheels_use_pep440_while_runtime_keeps_cargo_version(self):
+        cargo_rc = "0.9.0-rc.1"
+        pep440_rc = stage_distributions.cargo_to_pep440(cargo_rc)
+        self.assertEqual(pep440_rc, "0.9.0rc1")
+
         with tempfile.TemporaryDirectory() as temporary:
-            out = Path(temporary)
-            cargo_rc = "0.9.0-rc.1"
-            pep440_rc = stage_distributions.cargo_to_pep440(cargo_rc)
-            self.assertEqual(pep440_rc, "0.9.0rc1")
+            root = Path(temporary)
+            out = root / "out"
+            local_so = root / "liblocal.so"
+            remote_so = root / "libremote.so"
+            full_so = root / "libfull.so"
+            for artifact in (local_so, remote_so, full_so):
+                artifact.write_bytes(b"native-bytes")
+            runtime_dir = root / "runtime"
+            (runtime_dir / "bin").mkdir(parents=True)
+            (runtime_dir / "lib").mkdir(parents=True)
+            (runtime_dir / "bin" / "msb").write_bytes(b"msb-bin")
+            (runtime_dir / "lib" / "libkrunfw.so.5").write_bytes(b"krunfw-lib")
 
-            core_whl = stage_distributions.wheel(
-                out,
-                "microsandbox-core",
-                stage_distributions.core_files(),
-                version=cargo_rc,
-            )
-            self.assertEqual(core_whl.name, "microsandbox_core-0.9.0rc1-py3-none-any.whl")
-            self.assertEqual(release.inspect_wheel(core_whl), ("microsandbox-core", "0.9.0rc1"))
-            with zipfile.ZipFile(core_whl) as archive:
-                schema = archive.read("microsandbox_core/_schema.py").decode()
-                self.assertIn(f"VERSION = {stage_distributions.VERSION!r}", schema)
+            with (
+                patch.object(stage_distributions, "VERSION", cargo_rc),
+                patch.object(stage_distributions, "WHEEL_VERSION", pep440_rc),
+                patch.object(rewrite_full_wheel, "WHEEL_VERSION", pep440_rc),
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "stage_distributions.py",
+                        "--out",
+                        str(out),
+                        "--platform",
+                        "linux_aarch64",
+                        "--local-binding",
+                        str(local_so),
+                        "--remote-binding",
+                        str(remote_so),
+                        "--full-binding",
+                        str(full_so),
+                        "--full-runtime-dir",
+                        str(runtime_dir),
+                    ],
+                ),
+            ):
+                with redirect_stdout(io.StringIO()):
+                    stage_distributions.main()
 
-            local_whl = stage_distributions.wheel(
-                out,
-                "microsandbox-local",
-                {"microsandbox_local/__init__.py": b""},
-                tag="cp310-abi3-linux_aarch64",
-                dependencies=(f"microsandbox-core=={pep440_rc}",),
-                version=cargo_rc,
-            )
-            self.assertEqual(local_whl.name, "microsandbox_local-0.9.0rc1-cp310-abi3-linux_aarch64.whl")
-            self.assertEqual(release.inspect_wheel(local_whl), ("microsandbox-local", "0.9.0rc1"))
-            with zipfile.ZipFile(local_whl) as archive:
-                meta = BytesParser().parsebytes(
-                    archive.read("microsandbox_local-0.9.0rc1.dist-info/METADATA")
-                )
-                self.assertEqual(meta.get("Version"), "0.9.0rc1")
-                self.assertEqual(meta.get_all("Requires-Dist"), ["microsandbox-core==0.9.0rc1"])
+                core_whl = out / "microsandbox_core-0.9.0rc1-py3-none-any.whl"
+                self.assertEqual(release.inspect_wheel(core_whl), ("microsandbox-core", "0.9.0rc1"))
+                with zipfile.ZipFile(core_whl) as archive:
+                    schema = archive.read("microsandbox_core/_schema.py").decode()
+                    self.assertIn("VERSION = '0.9.0-rc.1'", schema)
 
-            full_whl = out / "microsandbox-0.9.0rc1-cp310-abi3-manylinux_2_28_aarch64.whl"
-            with zipfile.ZipFile(full_whl, "w", zipfile.ZIP_DEFLATED) as archive:
-                archive.writestr(
-                    "microsandbox-0.9.0rc1.dist-info/METADATA",
-                    "Metadata-Version: 2.3\nName: microsandbox\nVersion: 0.9.0rc1\n\n",
+                for kind in ("local", "remote"):
+                    provider_whl = out / f"microsandbox_{kind}-0.9.0rc1-cp310-abi3-linux_aarch64.whl"
+                    self.assertEqual(
+                        release.inspect_wheel(provider_whl), (f"microsandbox-{kind}", "0.9.0rc1")
+                    )
+                    with zipfile.ZipFile(provider_whl) as archive:
+                        meta = BytesParser().parsebytes(
+                            archive.read(f"microsandbox_{kind}-0.9.0rc1.dist-info/METADATA")
+                        )
+                        self.assertEqual(meta.get("Version"), "0.9.0rc1")
+                        self.assertEqual(
+                            meta.get_all("Requires-Dist"), ["microsandbox-core==0.9.0rc1"]
+                        )
+                        init_src = archive.read(f"microsandbox_{kind}/__init__.py").decode()
+                        self.assertIn(
+                            f"_register({kind!r}, 'microsandbox_{kind}._microsandbox_{kind}', '0.9.0-rc.1')",
+                            init_src,
+                        )
+
+                staged_full = out / "microsandbox-0.9.0rc1-cp310-abi3-linux_aarch64.whl"
+                self.assertEqual(release.inspect_wheel(staged_full), ("microsandbox", "0.9.0rc1"))
+                with zipfile.ZipFile(staged_full) as archive:
+                    meta = BytesParser().parsebytes(
+                        archive.read("microsandbox-0.9.0rc1.dist-info/METADATA")
+                    )
+                    self.assertEqual(meta.get("Version"), "0.9.0rc1")
+                    self.assertEqual(meta.get_all("Requires-Dist"), ["microsandbox-core==0.9.0rc1"])
+                    init_src = archive.read("microsandbox/__init__.py").decode()
+                    self.assertIn("_register('microsandbox._microsandbox', '0.9.0-rc.1')", init_src)
+
+                rewritten_full = root / "microsandbox-0.9.0rc1-cp310-abi3-manylinux_2_28_aarch64.whl"
+                with zipfile.ZipFile(rewritten_full, "w", zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(
+                        "microsandbox-0.9.0rc1.dist-info/METADATA",
+                        "Metadata-Version: 2.3\nName: microsandbox\nVersion: 0.9.0rc1\n\n",
+                    )
+                    archive.writestr("microsandbox-0.9.0rc1.dist-info/RECORD", "")
+                    archive.writestr("microsandbox/__init__.py", "# placeholder\n")
+                rewrite_full_wheel.rewrite(rewritten_full)
+                self.assertEqual(
+                    release.inspect_wheel(rewritten_full), ("microsandbox", "0.9.0rc1")
                 )
-                archive.writestr("microsandbox-0.9.0rc1.dist-info/RECORD", "")
-                archive.writestr("microsandbox/__init__.py", "# placeholder\n")
-            rewrite_full_wheel.rewrite(full_whl, version=cargo_rc)
-            self.assertEqual(release.inspect_wheel(full_whl), ("microsandbox", "0.9.0rc1"))
-            with zipfile.ZipFile(full_whl) as archive:
-                meta = BytesParser().parsebytes(
-                    archive.read("microsandbox-0.9.0rc1.dist-info/METADATA")
-                )
-                self.assertEqual(meta.get_all("Requires-Dist"), ["microsandbox-core==0.9.0rc1"])
-                init_src = archive.read("microsandbox/__init__.py").decode()
-                self.assertIn(
-                    f"_register('microsandbox._microsandbox', {stage_distributions.VERSION!r})",
-                    init_src,
-                )
+                with zipfile.ZipFile(rewritten_full) as archive:
+                    meta = BytesParser().parsebytes(
+                        archive.read("microsandbox-0.9.0rc1.dist-info/METADATA")
+                    )
+                    self.assertEqual(meta.get_all("Requires-Dist"), ["microsandbox-core==0.9.0rc1"])
+                    init_src = archive.read("microsandbox/__init__.py").decode()
+                    self.assertIn("_register('microsandbox._microsandbox', '0.9.0-rc.1')", init_src)
 
 
 if __name__ == "__main__":
