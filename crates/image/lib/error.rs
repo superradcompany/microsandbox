@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use oci_client::errors::{OciDistributionError, OciErrorCode};
+
 use crate::platform::{Arch, Os};
 
 //--------------------------------------------------------------------------------------------------
@@ -87,13 +89,15 @@ pub enum ImageError {
     Io(#[from] std::io::Error),
 }
 
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
 impl ImageError {
     /// Returns `true` when the registry definitively reported the requested manifest,
     /// repository, or blob as absent (rather than an auth, config, platform-mismatch,
     /// or transport failure).
     pub fn is_registry_artifact_missing(&self) -> bool {
-        use oci_client::errors::{OciDistributionError, OciErrorCode};
-
         match self {
             Self::Registry(OciDistributionError::ServerError { code: 404, .. }) => true,
             Self::Registry(OciDistributionError::RegistryError { envelope, .. }) => {
@@ -119,6 +123,10 @@ impl ImageError {
 
 /// Result type for image operations.
 pub type ImageResult<T> = Result<T, ImageError>;
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
