@@ -18,8 +18,11 @@
 //!   JSON Lines, captured stdout / stderr / pty output written by
 //!   the runtime relay tap. Rotates at 10 MiB per file, retains up
 //!   to four historical files on disk (~40 MiB ceiling).
-//! - `runtime.log`: plain text, runtime diagnostics. Only read when
-//!   `System` is in the requested sources. Does not rotate.
+//! - `runtime.log` + rotated siblings (`runtime.log.1` ...
+//!   `runtime.log.4`): plain text, runtime diagnostics. Only read
+//!   when `System` is in the requested sources. On Linux and macOS
+//!   it rotates at 10 MiB per file and retains up to four
+//!   historical files; on Windows the runtime appends to one file.
 //! - `kernel.log`: plain text, guest kernel console. Only read when
 //!   `System` is in the requested sources. Does not rotate.
 //!
@@ -119,7 +122,11 @@ const LOG_FILES: &[LogFileConfig] = &[
     LogFileConfig {
         filename: "runtime.log",
         format: LogFileFormat::Text,
-        max_rotation_index: 0,
+        // Only Unix runtimes rotate runtime.log. Elsewhere the runtime
+        // appends to one file, and `FileHandle::generation_of_meta`
+        // hashes the file length, so every append would look like a
+        // rotation the walker cannot place.
+        max_rotation_index: if cfg!(unix) { 4 } else { 0 },
         produces: &[LogSource::System],
     },
     LogFileConfig {
@@ -181,7 +188,7 @@ pub(crate) fn log_dir_for_local(local: &LocalContext, name: &str) -> PathBuf {
 /// stream's per-source ordering doesn't match snapshot's "filter after sort"
 /// contract.
 pub async fn read_logs(name: &str, opts: &LogOptions) -> MicrosandboxResult<Vec<LogEntry>> {
-    let backend = crate::context::configured_context();
+    let backend = crate::context::configured_context_async().await;
     backend
         .sandbox_ops()
         .logs(backend.clone(), name, opts)
@@ -194,7 +201,7 @@ pub async fn read_logs(name: &str, opts: &LogOptions) -> MicrosandboxResult<Vec<
 /// satisfy a requested filter return a typed [`MicrosandboxError::Unsupported`]
 /// error.
 pub async fn follow_logs(name: &str, opts: &LogOptions) -> MicrosandboxResult<LogStream> {
-    let backend = crate::context::configured_context();
+    let backend = crate::context::configured_context_async().await;
     backend
         .sandbox_ops()
         .follow_logs(backend.clone(), name, opts)
@@ -207,7 +214,7 @@ pub async fn follow_logs(name: &str, opts: &LogOptions) -> MicrosandboxResult<Lo
 /// [`MicrosandboxError::BootStart`] during create/start. The cloud backend
 /// currently returns `None` because its API has no boot-error concept yet.
 pub async fn boot_error(name: &str) -> MicrosandboxResult<Option<BootError>> {
-    let backend = crate::context::configured_context();
+    let backend = crate::context::configured_context_async().await;
     backend
         .sandbox_ops()
         .boot_error(backend.clone(), name)
