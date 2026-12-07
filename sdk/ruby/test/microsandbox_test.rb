@@ -28,7 +28,7 @@ class MicrosandboxTest < Test::Unit::TestCase
   ].freeze
 
   def test_version_is_available
-    assert_match(/\A\d+\.\d+\.\d+\z/, Microsandbox.version)
+    assert_match(/\A\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\z/, Microsandbox.version)
   end
 
   def test_installation_probe_returns_boolean

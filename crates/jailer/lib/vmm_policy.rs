@@ -13,6 +13,13 @@ use kvm_bindings::*;
 use crate::{ArgumentCondition, SeccompFilter, SyscallRule};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Linux UAPI `_IOW(0x94, 9, int)` (`FICLONE`), identical on x86_64 and aarch64 glibc/musl.
+const FICLONE: u64 = 0x4004_9409;
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
@@ -370,6 +377,10 @@ fn vmm_rules(scoped_unix: bool) -> Vec<SyscallRule> {
         // imago probes sector size even on an ordinary disk image (which answers ENOTTY).
         // Do not admit the block ioctl family or any write/resize command.
         libc::BLKSSZGET as u64,
+        // Live snapshot/checkpoint rollover and passthroughfs copy paths attempt whole-file
+        // reflinks (`ioctl(dst, FICLONE, src)`) on already-admitted private files before
+        // falling back to sparse copies (`copy_file_range` is already admitted above).
+        FICLONE,
         libc::FIONREAD as u64,
         libc::FIONBIO as u64,
         libc::TCGETS as u64,

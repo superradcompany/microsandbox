@@ -459,7 +459,13 @@ fn vmm_policy_denies_escape_syscalls_and_uninspectable_clone_flags() {
         );
     }
     #[allow(clippy::unnecessary_cast)] // libc uses different ioctl types on musl/glibc.
-    let forbidden_ioctls = [libc::TIOCSTI as u64, 0xaeff, 0xae00 | (1 << 32)];
+    let forbidden_ioctls = [
+        libc::TIOCSTI as u64,
+        0xaeff,
+        0xae00 | (1 << 32),
+        0x4004_9409 | (1 << 32),
+        0x4020_940d, // FICLONERANGE takes a pointer and is host-only.
+    ];
     for request in forbidden_ioctls {
         assert_eq!(
             evaluate(
@@ -477,6 +483,15 @@ fn vmm_policy_denies_escape_syscalls_and_uninspectable_clone_flags() {
             arch,
             libc::SYS_ioctl as u32,
             [0, 0xae00, 0, 0, 0, 0]
+        ),
+        ALLOW
+    );
+    assert_eq!(
+        evaluate(
+            &filter,
+            arch,
+            libc::SYS_ioctl as u32,
+            [0, 0x4004_9409, 0, 0, 0, 0]
         ),
         ALLOW
     );

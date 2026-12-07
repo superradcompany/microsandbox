@@ -186,6 +186,28 @@ msb create python --name worker --user 1000:1000 --security restricted
 
 The restricted profile is incompatible with workloads that need those capabilities, such as `sudo` or Docker-in-Docker. See [Isolation boundary](/security/isolation#in-guest-privilege) for the SDK forms.
 
+## Confine the VMM process on Linux
+
+For multi-tenant hosts or high-risk untrusted workloads on Linux, pair the microVM boundary with the [Jailer](/operations/jailer) (`linux-jail-v1`). It isolates the host VMM process itself inside private namespaces, a minimal `pivot_root`, default-kill `seccomp`, per-run cgroup v2 limits, and `fs-verity`-verified binaries:
+
+<CodeGroup>
+```rust Rust
+use microsandbox::Sandbox;
+
+let sb = Sandbox::builder("worker")
+    .image("python")
+    .mode(|m| m.supervised().require_running().linux_jail_v1())
+    .create()
+    .await?;
+```
+
+```bash CLI
+msb create python --name worker --supervised --require-running --isolation-profile linux-jail-v1
+```
+</CodeGroup>
+
+The jailer requires one-time Linux host setup (`fs-verity`, delegated cgroup v2 via `systemd --user`, and an AppArmor `userns` profile on Ubuntu 24.04+). Note that TLS interception and `--secret` substitution are disabled under `linux-jail-v1` so signing CA keys never enter a confined VMM process; use ordinary `--supervised` (profile `none`) or direct mode for credential-injecting workloads. See the [Jailer guide](/operations/jailer).
+
 ## Mount least privilege
 
 - Mount only the directories a workload actually needs.
@@ -211,13 +233,13 @@ The restricted profile is incompatible with workloads that need those capabiliti
 
 ## Choosing a posture
 
-| Use case | Network | In-guest privilege | Storage |
-|---|---|---|---|
-| Trusted internal tool | Default public egress | Root is fine | Mounts as needed |
-| Untrusted code / AI agent with internet | Default, or deny-by-default allowlist | Non-root + restricted | Read-only mounts |
-| Multi-tenant / per-user | Deny-by-default allowlist | Non-root + restricted | No shared writable volumes, one sandbox per tenant |
-| Credential-handling egress | Deny-by-default + TLS inspection | Non-root + restricted | Minimal and read-only, with narrow secret allow lists |
-| Fully offline / compute-only | `--no-net` | Non-root + restricted | Read-only or none |
+| Use case | Network | In-guest privilege | Host confinement (Linux) | Storage |
+|---|---|---|---|---|
+| Trusted internal tool | Default public egress | Root is fine | Optional | Mounts as needed |
+| Untrusted code / AI agent with internet | Default, or deny-by-default allowlist | Non-root + restricted | Recommended (`linux-jail-v1`) | Read-only mounts |
+| Multi-tenant / per-user | Deny-by-default allowlist | Non-root + restricted | Recommended (`linux-jail-v1`) | No shared writable volumes, one sandbox per tenant |
+| Credential-handling egress | Deny-by-default + TLS inspection | Non-root + restricted | Ordinary `--supervised` or direct (TLS CA keys stay out of jailed VMMs) | Minimal and read-only, with narrow secret allow lists |
+| Fully offline / compute-only | `--no-net` | Non-root + restricted | Recommended (`linux-jail-v1`) | Read-only or none |
 
 ## Where hardening stops
 

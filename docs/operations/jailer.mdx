@@ -1,0 +1,291 @@
+---
+title: Jailer
+description: Step-by-step guide to running microsandboxes inside kernel-enforced Linux jails (linux-jail-v1)
+icon: "shield-halved"
+---
+
+Every microsandbox already isolates guest code inside a hardware KVM microVM. Adding **`linux-jail-v1`** adds a second, host-side boundary around the VMM process itself on Linux:
+
+- **Private namespaces** (user, mount, PID, IPC, UTS, cgroup) with a read-only rootfs and `pivot_root`
+- **Strict seccomp syscall filters** for both bootstrap and steady-state VM execution
+- **Cgroup v2 resource ceilings** for memory, tasks, CPU, and optional disk read limits
+- **Kernel `fs-verity` integrity** locking the launcher and runtime executables against tampering
+
+## Which mode should I pick?
+
+| Mode | How to use it | Host setup required | Best for |
+| --- | --- | --- | --- |
+| **Direct** (default) | `msb create ...` | None (only `/dev/kvm`) | Local development, scripts, single-command runs |
+| **Supervised** | `msb create --supervised ...` | None — `msb supervisor` starts automatically | Long-lived sandboxes, crash recovery, concurrent lifecycle management |
+| **Supervised + Linux Jail** | `msb create --supervised --isolation-profile linux-jail-v1 ...` | One-time Linux setup below | Multi-tenant hosts and defense-in-depth around untrusted workloads |
+
+<Note>
+  `linux-jail-v1` is **Linux-only** and requires the local supervisor. If any host prerequisite is missing, the supervisor refuses the request with `unsupported_isolation_profile` and explains which check failed — it never silently falls back to an unjailed launch.
+</Note>
+
+## Before you start
+
+Check your base installation and KVM access first:
+
+<CodeGroup>
+```bash Shell
+msb doctor
+```
+</CodeGroup>
+
+Confirm that three matching executables live in the same bin directory (default `~/.local/bin` or `~/.microsandbox/bin`):
+
+- `msb`
+- `msb-jailer`
+- `msb-jail-runtime`
+
+<Warning>
+  Keep `MSB_HOME` (default `~/.microsandbox`) inside a private directory owned by your user. Supervised and jailed launches reject homes beneath shared, group-writable, or world-writable directories such as `/tmp`.
+</Warning>
+
+## Step-by-step setup (Ubuntu 24.04 / systemd Linux)
+
+<Steps>
+  <Step title="Prepare fs-verity bundle storage">
+    `msb-jailer` locks its immutable launcher bundle with Linux **fs-verity**, so the `bundle_directory` must live on a filesystem that supports `fs-verity` (ext4 with the `verity` feature, or btrfs/f2fs with verity support).
+
+    First check whether your home filesystem already has `verity` enabled:
+
+    <CodeGroup>
+    ```bash Shell
+    sudo tune2fs -l "$(findmnt -no SOURCE "$HOME")" | grep -i verity
+    ```
+    </CodeGroup>
+
+    - **If `verity` appears in `Filesystem features`:** you are ready — omit `bundle_directory` to use the default `~/.microsandbox/bundles/jailer`.
+    - **If `verity` is not enabled** (common on cloud Ubuntu images): create a small dedicated ext4 image with `-O verity` and mount it for your bundle directory:
+
+    <CodeGroup>
+    ```bash Shell
+    # 1. Create a 512 MiB ext4 filesystem with fs-verity enabled
+    mkdir -p "$HOME/.microsandbox" "$HOME/.microsandbox/verity-bundles"
+    truncate -s 512M "$HOME/.microsandbox/jail-bundles.img"
+    mkfs.ext4 -F -O verity "$HOME/.microsandbox/jail-bundles.img"
+
+    # 2. Mount it and make it private to your user
+    sudo mount -o loop "$HOME/.microsandbox/jail-bundles.img" "$HOME/.microsandbox/verity-bundles"
+    sudo chown "$USER:$USER" "$HOME/.microsandbox/verity-bundles"
+    chmod 700 "$HOME/.microsandbox/verity-bundles"
+    ```
+    </CodeGroup>
+
+    To keep that mount across reboots, add a matching line to `/etc/fstab`:
+
+    ```text
+    /home/<user>/.microsandbox/jail-bundles.img /home/<user>/.microsandbox/verity-bundles ext4 loop,defaults 0 2
+    ```
+  </Step>
+
+  <Step title="Allow user namespaces for msb (Ubuntu 24.04+)">
+    Ubuntu 24.04 enables `kernel.apparmor_restrict_unprivileged_userns=1` by default, which blocks unprivileged binaries from creating user namespaces unless they have an AppArmor profile. Because `msb` creates the initial user namespace before handing off to `msb-jailer`, the AppArmor profile must target your `msb` binary.
+
+    Check whether your host restricts user namespaces:
+
+    <CodeGroup>
+    ```bash Shell
+    cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0
+    ```
+    </CodeGroup>
+
+    If this prints `1`, install a narrow AppArmor profile granting `userns` to `msb` (using the resolved path from `readlink -f "$(command -v msb)"`):
+
+    <CodeGroup>
+    ```bash Shell
+    MSB_BIN="$(readlink -f "$(command -v msb)")"
+    sudo tee /etc/apparmor.d/msb >/dev/null <<EOF
+    abi <abi/4.0>,
+    include <tunables/global>
+
+    profile msb "${MSB_BIN}" flags=(unconfined) {
+      userns,
+    }
+    EOF
+    sudo apparmor_parser -r /etc/apparmor.d/msb
+    ```
+    </CodeGroup>
+  </Step>
+
+  <Step title="Configure supervisor.jailer in config.json">
+    Add the `supervisor.jailer` block to `~/.microsandbox/config.json`. Replace `<uid>` with your numeric user ID (`id -u`), and remove `bundle_directory` if your default `~/.microsandbox` filesystem already supports `fs-verity`:
+
+    <CodeGroup>
+    ```json ~/.microsandbox/config.json
+    {
+      "supervisor": {
+        "enabled": true,
+        "jailer": {
+          "cgroup_parent": "/sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.service/app.slice/msb-supervisor.service/jails",
+          "bundle_directory": "/home/<user>/.microsandbox/verity-bundles",
+          "memory_overhead_mib": 768,
+          "limits": {
+            "runtime_scratch_mib": { "min": 16, "default": 96, "max": 256 },
+            "max_tasks": { "min": 32, "default": 256, "max": 512 },
+            "max_open_files": { "min": 1024, "default": 4096, "max": 8192 }
+          }
+        }
+      }
+    }
+    ```
+    </CodeGroup>
+
+    Every `limits` rule accepts `min` (optional), `default` (applied when a sandbox omits an override), and `max` (hard ceiling enforced at admission). See [Global configuration — `supervisor.jailer`](/configuration#supervisor-jailer) for optional CPU and disk-read rate limits.
+  </Step>
+
+  <Step title="Run the supervisor as a systemd --user service">
+    Running `msb supervisor serve` under a `systemd --user` service gives it a clean delegated cgroup v2 subtree, keeps VMs alive across supervisor restarts, and raises the file-descriptor ceiling above SSH's default `1024`.
+
+    Create a tiny launcher script that satisfies Linux cgroup v2's *no-internal-process* rule (moving the supervisor process into a `svc/` child cgroup so sibling `jails/` can enable `memory`, `pids`, `cpu`, and `io` controllers). Bake the resolved absolute `msb` path into the script because `systemd --user` services do not load your login shell `PATH`, and pass `--info` so startup and jail readiness diagnostics are recorded in the systemd journal:
+
+    <CodeGroup>
+    ```bash Shell
+    mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
+    MSB_BIN="$(readlink -f "$(command -v msb)")"
+
+    cat > "$HOME/.local/bin/msb-supervisor-launch" <<EOF
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    CGROUP_REL="\$(awk -F: '\$1 == "0" { print \$3 }' /proc/self/cgroup)"
+    UNIT_CG="/sys/fs/cgroup\${CGROUP_REL}"
+
+    mkdir -p "\${UNIT_CG}/svc" "\${UNIT_CG}/jails"
+    chmod 700 "\${UNIT_CG}/svc" "\${UNIT_CG}/jails"
+
+    # Move this shell (and soon msb supervisor) into svc/ before enabling controllers.
+    echo \$\$ > "\${UNIT_CG}/svc/cgroup.procs"
+
+    # Enable every available delegated controller needed by jailed runs.
+    for ctrl in memory pids cpu io; do
+      if grep -qw "\$ctrl" "\${UNIT_CG}/cgroup.controllers"; then
+        echo "+\${ctrl}" > "\${UNIT_CG}/cgroup.subtree_control" 2>/dev/null || true
+        echo "+\${ctrl}" > "\${UNIT_CG}/jails/cgroup.subtree_control" 2>/dev/null || true
+      fi
+    done
+
+    exec "${MSB_BIN}" --info supervisor serve --launch-profile service-managed
+    EOF
+    chmod 700 "$HOME/.local/bin/msb-supervisor-launch"
+    ```
+    </CodeGroup>
+
+    Now create `~/.config/systemd/user/msb-supervisor.service`:
+
+    <CodeGroup>
+    ```ini ~/.config/systemd/user/msb-supervisor.service
+    [Unit]
+    Description=Microsandbox Local Supervisor
+    After=default.target
+
+    [Service]
+    Type=simple
+    ExecStart=%h/.local/bin/msb-supervisor-launch
+    Delegate=yes
+    KillMode=process
+    LimitNOFILE=65536
+    Restart=on-failure
+    RestartSec=2
+
+    [Install]
+    WantedBy=default.target
+    ```
+    </CodeGroup>
+
+    Why those four service settings matter:
+
+    | Setting | What it does |
+    | --- | --- |
+    | `Delegate=yes` | Gives the supervisor ownership of its cgroup v2 subtree so it can create per-sandbox leaf cgroups with `memory`, `pids`, `cpu`, and `io` limits. |
+    | `KillMode=process` | Ensures restarting or stopping the supervisor service does **not** kill already-running microVMs. |
+    | `LimitNOFILE=65536` | Raises the supervisor's `RLIMIT_NOFILE` ceiling above Ubuntu's default `1024` so `max_open_files.max` (e.g., `8192`) can be enforced. |
+    | `loginctl enable-linger` | Keeps your `user@<uid>.service` session (and your jailed sandboxes' cgroups) alive after you disconnect from SSH. |
+
+    Enable lingering, start the service, and check its status:
+
+    <CodeGroup>
+    ```bash Shell
+    sudo loginctl enable-linger "$USER"
+    systemctl --user daemon-reload
+    systemctl --user enable --now msb-supervisor.service
+    ```
+    </CodeGroup>
+  </Step>
+
+  <Step title="Verify readiness and run your first jailed sandbox">
+    Run `msb doctor` for preliminary config/path checks, then confirm live readiness with `msb supervisor status`:
+
+    <CodeGroup>
+    ```bash Shell
+    msb doctor
+    msb supervisor status
+    ```
+    </CodeGroup>
+
+    You should see `Isolation profiles: none, linux-jail-v1` in `msb supervisor status`. If `linux-jail-v1` is not listed, inspect the service journal with `journalctl --user -u msb-supervisor.service -n 50 --no-pager`.
+
+    Launch a jailed sandbox and run a command inside it:
+
+    <CodeGroup>
+    ```bash Shell
+    msb create --name jail-demo --supervised --isolation-profile linux-jail-v1 alpine
+    msb exec jail-demo -- uname -a
+    msb stop jail-demo
+    msb remove jail-demo
+    ```
+    </CodeGroup>
+  </Step>
+</Steps>
+
+## Requesting `linux-jail-v1`
+
+You can opt into `linux-jail-v1` through the CLI or the Rust SDK (with optional per-sandbox limit overrides bounded by `supervisor.jailer.limits` in `config.json`):
+
+<Tabs>
+  <Tab title="CLI">
+    ```bash
+    msb create \
+      --name jail-demo \
+      --supervised \
+      --require-running \
+      --isolation-profile linux-jail-v1 \
+      alpine
+    ```
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use microsandbox::Sandbox;
+
+    let sandbox = Sandbox::builder("jail-demo")
+        .image("alpine")
+        .mode(|m| m.supervised().require_running().linux_jail_v1())
+        .create()
+        .await?;
+    ```
+  </Tab>
+</Tabs>
+
+## What works and current limitations
+
+Jailed sandboxes support the full local feature set: `exec`, file copy/transfer, named/bind/disk mounts, outbound networking, DNS, outbound proxy, live CPU/memory/disk resize, `pause`/`resume`, named snapshot groups & checkpoints, `restore`, `fork`, `restart`, and supervisor crash recovery.
+
+Two deliberate differences to know upfront:
+
+- **TLS interception and `--secret` injection are disabled under `linux-jail-v1`.** Signing CA private keys are not allowed inside the confined VMM process. If a workload needs TLS secret substitution, run it in ordinary `--supervised` mode (isolation profile `none`) or direct mode.
+- **Environment-backed secrets (`--secret ENV@HOST`) under supervised mode.** On `create`, `restore`, and `modify`, the CLI/SDK forwards matching variables from your caller shell to the supervisor over in-memory transient leases (values are never written to SQLite). If you later stop and restart a supervised sandbox managed by a persistent `systemd` service, provide persistent secret variables in the service's `EnvironmentFile=` or rotate them with `msb modify --secret ENV@HOST`.
+
+## Troubleshooting
+
+| Error or symptom | Cause | How to fix |
+| --- | --- | --- |
+| `unsupported_isolation_profile: ...` | The supervisor could not validate `linux-jail-v1` (the exact reason appears after the colon). | Run `msb doctor` and `msb supervisor status`, then inspect `journalctl --user -u msb-supervisor.service -n 50 --no-pager` (or `~/.microsandbox/run/supervisor.log` when using `msb supervisor start`). |
+| `OpenFiles: configured max ... exceeds process RLIMIT_NOFILE ceiling 1024` | The supervisor inherited a `1024` file-descriptor limit (common over SSH). | Add `LimitNOFILE=65536` to `msb-supervisor.service` and restart it. |
+| `immutable launcher bundle: ... Operation not supported` (`EOPNOTSUPP`) | `bundle_directory` is on a filesystem without `fs-verity` enabled. | Mount an ext4 filesystem created with `mkfs.ext4 -O verity` and point `bundle_directory` there (Step 1). |
+| `delegated namespace entry probe: ... Permission denied` or `jailer readiness child did not complete` | Ubuntu 24.04 AppArmor blocked unprivileged `userns` on `msb`, or the supervisor is not running inside the delegated cgroup. | Install `/etc/apparmor.d/msb` targeting your `msb` binary (Step 2) and run the supervisor via `msb-supervisor.service` with `Delegate=yes` (Step 4). |
+| `cgroup_parent '...': No such file or directory` | The delegated cgroup directory does not exist yet or the path has the wrong UID. | Confirm `id -u` matches `config.json` and `systemctl --user status msb-supervisor.service` is active. |
+| `catalog ancestor ... permits path substitution` | `MSB_HOME` sits inside a group- or world-writable directory (such as `/tmp`). | Use a private directory inside `$HOME` (for example `~/.microsandbox`) with `chmod 700`. |
+| `TLS interception is not yet supported under linux-jail-v1` | The sandbox enabled TLS interception or `--secret` injection inside a jailed profile. | Remove TLS interception / `--secret`, or run that sandbox in ordinary `--supervised` mode. |

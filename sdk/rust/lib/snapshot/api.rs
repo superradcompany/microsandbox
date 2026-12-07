@@ -218,6 +218,11 @@ impl Checkpoint {
         self.reference.clone()
     }
 
+    #[cfg(feature = "local")]
+    pub(crate) fn set_head_update(&mut self, update: HeadUpdate) {
+        self.head_update = Some(update);
+    }
+
     /// Digest of the source artifact descriptor (`sha256:hex`).
     ///
     /// Cloud artifacts retain their wire descriptor digest; hashing the normalized

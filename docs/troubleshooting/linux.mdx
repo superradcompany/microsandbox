@@ -74,13 +74,15 @@ nix-ld only affects executables started by the system loader, such as `msb`. The
 
 ## Quick checks
 
-Start with the doctor command for the local setup checks:
+Start with the doctor command for the local setup checks (including optional Linux jail prerequisites when `supervisor.jailer` is configured):
 
 <CodeGroup>
 ```bash Shell
 msb doctor
 ```
 </CodeGroup>
+
+If you are setting up or debugging `linux-jail-v1` (AppArmor user namespaces on Ubuntu 24.04+, `fs-verity` bundle storage, `LimitNOFILE`, or delegated cgroup v2 controllers), see the step-by-step [Jailer guide](/operations/jailer) and its [troubleshooting table](/operations/jailer#troubleshooting).
 
 If sandbox startup still fails with a KVM-related error, check the KVM module and device:
 

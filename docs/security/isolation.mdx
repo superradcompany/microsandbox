@@ -25,6 +25,17 @@ The per-sandbox process runs as the **same user that launched it**. It does not 
 
 A sandbox therefore grants the guest no ambient host privilege. The guest runs under a normal, unprivileged host process, fenced off by the hypervisor.
 
+## Host-process confinement (Linux jailer)
+
+On Linux, opting into `--supervised --isolation-profile linux-jail-v1` adds a second kernel-enforced boundary around the VMM host process itself, shrinking what a compromised VMM process could reach even if a guest escaped the VM:
+
+- **Private namespaces and root filesystem.** The stage-1 `msb-jailer` helper enters private user, mount, PID, IPC, and UTS namespaces and calls `pivot_root` into a minimal root that projects only the sandbox's explicitly granted file descriptors and directories.
+- **Strict syscall and socket filtering.** A compiled, default-kill (`SECCOMP_RET_KILL_PROCESS`) `seccomp` allowlist blocks process creation, `execve`, `sendmsg` descriptor passing, and namespace changes; Landlock scopes abstract Unix sockets.
+- **Per-run resource ceilings.** Each jailed sandbox runs inside its own delegated cgroup v2 leaf (`memory`, `pids`, `cpu`, and `io`) with bounded `rlimit` ceilings such as `RLIMIT_NOFILE`.
+- **Immutable binaries and zero capabilities.** The runtime bundle is measured with `fs-verity`, and the VMM runs with zero Linux capabilities, `PR_SET_NO_NEW_PRIVS`, and `PR_SET_DUMPABLE=0`.
+
+If any prerequisite is missing, the supervisor refuses the launch closed with `unsupported_isolation_profile` rather than falling back to an unjailed process. See the [Jailer guide](/operations/jailer) for setup and configuration.
+
 ## The device attack surface
 
 The guest can touch the host only through paravirtual (virtio) devices. That fixed list *is* the host-facing attack surface:
@@ -131,4 +142,4 @@ vCPU count and memory are capped at VM creation and enforced by the VMM, so a gu
 
 ## Where this boundary ends
 
-The model trusts the hypervisor, the CPU's virtualization extensions, and the small VMM and device implementation to hold the line. A bug that lets a guest break out of the VM into its host process, a VMM or hypervisor escape, is the one class this boundary cannot defend against from the inside. It is exactly the class we most want [reported](https://github.com/superradcompany/microsandbox/security/advisories/new).
+The model trusts the hypervisor, the CPU's virtualization extensions, and the small VMM and device implementation to hold the line. A bug that lets a guest break out of the VM into its host process, a VMM or hypervisor escape, is the one class the VM boundary alone cannot stop from the inside. On Linux, the optional [Jailer](/operations/jailer) (`linux-jail-v1`) adds a second layer around the VMM process to contain post-escape host access, though the hypervisor remains the primary boundary. VMM and hypervisor escapes are the exact class we most want [reported](https://github.com/superradcompany/microsandbox/security/advisories/new).

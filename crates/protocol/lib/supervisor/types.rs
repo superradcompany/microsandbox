@@ -758,6 +758,9 @@ pub struct CreateSnapshotIntent {
     pub sandbox: SandboxLocator,
     /// Capture and publication choices owned by the supervisor request contract.
     pub options: SnapshotCaptureOptions,
+    /// Group admission mode: legacy create-or-append, brand-new group, or existing group only.
+    #[serde(default, skip_serializing_if = "super::SnapshotCaptureMode::is_legacy")]
+    pub capture_mode: super::SnapshotCaptureMode,
 }
 
 /// Terminal result of publishing a supervised local snapshot.
@@ -765,6 +768,9 @@ pub struct CreateSnapshotIntent {
 pub struct CreateSnapshotResult {
     /// Canonical local artifact path understood by the local snapshot backend.
     pub artifact_path: String,
+    /// Head outcome recorded by the snapshot capture, when emitted by the supervisor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_update: Option<super::SnapshotHeadUpdate>,
 }
 
 /// Direct archive capture bound to supervised lineage state.

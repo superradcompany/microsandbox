@@ -1,6 +1,6 @@
 //! Durable sandbox-keyed reconciliation and external-effect execution.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use futures::future::BoxFuture;
 use microsandbox::{
@@ -11,11 +11,12 @@ use microsandbox_protocol::{
     supervisor::{
         CompactSandboxIntent, CreateSandboxIntent, CreateSnapshotArchiveIntent,
         CreateSnapshotArchiveResult, CreateSnapshotIntent, CreateSnapshotResult, ForkChildResult,
-        ForkSandboxIntent, ForkSandboxOptions, ForkSandboxResult, LocalControlMode,
-        ModifySandboxIntent, Mutation, ResidentStateIntent, RestartSandboxIntent,
+        ForkSandboxIntent, ForkSandboxOptions, ForkSandboxResult, InputRequirement,
+        LocalControlMode, ModifySandboxIntent, Mutation, ResidentStateIntent, RestartSandboxIntent,
         RestoreSnapshotIntent, RetryClass, RuntimeBootId, SafeAction, SandboxActionIntent,
-        SandboxLocator, StartSandboxIntent, SupervisorError, TouchSandboxIntent,
-        TouchSandboxResult, VersionedDocument,
+        SandboxLocator, SnapshotCaptureMode, SnapshotHeadUpdate, SnapshotHeadUpdateReason,
+        StartSandboxIntent, SupervisorError, TouchSandboxIntent, TouchSandboxResult,
+        VersionedDocument,
     },
     wire,
 };
@@ -964,7 +965,13 @@ impl BackendEffectExecutor {
                         password: auth.password.to_string(),
                     });
                 }
-                let sandbox = self.create_detached_with_progress(config, progress).await?;
+                let env_secrets =
+                    borrow_create_env_secrets(&config, &operation.input_requirements, inputs)?;
+                let sandbox = microsandbox::with_transient_env_secrets(
+                    env_secrets,
+                    self.create_detached_with_progress(config, progress),
+                )
+                .await?;
                 // A supervised handle never owns lifecycle through its caller. The detached
                 // runtime remains under supervisor reconciliation after this temporary handle.
                 drop(sandbox);
@@ -987,7 +994,13 @@ impl BackendEffectExecutor {
                     ));
                 }
                 config.spec.name = operation.sandbox_name.clone();
-                let sandbox = self.create_detached_with_progress(config, progress).await?;
+                let env_secrets =
+                    borrow_create_env_secrets(&config, &operation.input_requirements, inputs)?;
+                let sandbox = microsandbox::with_transient_env_secrets(
+                    env_secrets,
+                    self.create_detached_with_progress(config, progress),
+                )
+                .await?;
                 drop(sandbox);
                 Ok(empty_result())
             }
@@ -1102,11 +1115,9 @@ impl BackendEffectExecutor {
                 let request: Mutation<ModifySandboxIntent> = decode(&operation.canonical_intent)?;
                 let mut patch: microsandbox_types::SandboxModificationPatch =
                     decode(&request.intent.patch.cbor)?;
+                let mut env_secrets = BTreeMap::new();
                 for requirement in &operation.input_requirements {
-                    let microsandbox_protocol::supervisor::InputRequirement::InlineSecret {
-                        slot_id,
-                    } = requirement
-                    else {
+                    let InputRequirement::InlineSecret { slot_id } = requirement else {
                         return Err(microsandbox::MicrosandboxError::InvalidConfig(
                             "invalid modify input kind".into(),
                         ));
@@ -1120,36 +1131,47 @@ impl BackendEffectExecutor {
                                 "invalid modify input slot".into(),
                             )
                         })?;
-                    entry.value = inputs
-                        .inline_secret(*slot_id)
-                        .ok_or_else(|| {
-                            microsandbox::MicrosandboxError::InvalidConfig(
-                                "missing inline secret lease".into(),
-                            )
-                        })?
-                        .clone();
+                    let leased = inputs.inline_secret(*slot_id).ok_or_else(|| {
+                        microsandbox::MicrosandboxError::InvalidConfig(
+                            "missing inline secret lease".into(),
+                        )
+                    })?;
+                    match &entry.source {
+                        None => entry.value = leased.clone(),
+                        Some(microsandbox_types::SecretSource::Env { var }) if !var.is_empty() => {
+                            env_secrets.insert(var.clone(), leased.clone());
+                        }
+                        _ => {
+                            return Err(microsandbox::MicrosandboxError::InvalidConfig(
+                                "invalid modify secret source".into(),
+                            ));
+                        }
+                    }
                 }
                 let policy = request.intent.apply_policy;
-                let mut builder = self
-                    .backend
-                    .sandbox_ops()
-                    .get(self.backend.clone(), &operation.sandbox_name)
-                    .await?
-                    .modify()
-                    .with_patch(patch);
-                builder = match policy {
-                    microsandbox::ModificationPolicy::NoRestart => builder,
-                    microsandbox::ModificationPolicy::NextStart => builder.next_start(),
-                    microsandbox::ModificationPolicy::Restart => builder.restart(),
-                };
-                let result = if request.intent.track_resize {
-                    builder.apply_with_resize_tracking().await?
-                } else {
-                    microsandbox::sandbox::SandboxModificationResult {
-                        plan: builder.apply().await?,
-                        resize_operations: None,
+                let result = microsandbox::with_transient_env_secrets(env_secrets, async {
+                    let mut builder = self
+                        .backend
+                        .sandbox_ops()
+                        .get(self.backend.clone(), &operation.sandbox_name)
+                        .await?
+                        .modify()
+                        .with_patch(patch);
+                    builder = match policy {
+                        microsandbox::ModificationPolicy::NoRestart => builder,
+                        microsandbox::ModificationPolicy::NextStart => builder.next_start(),
+                        microsandbox::ModificationPolicy::Restart => builder.restart(),
+                    };
+                    if request.intent.track_resize {
+                        builder.apply_with_resize_tracking().await
+                    } else {
+                        Ok(microsandbox::sandbox::SandboxModificationResult {
+                            plan: builder.apply().await?,
+                            resize_operations: None,
+                        })
                     }
-                };
+                })
+                .await?;
                 encode_result(&result)
             }
             "sandbox.compact" => {
@@ -1187,14 +1209,43 @@ impl BackendEffectExecutor {
                     request.intent.options,
                     operation.sandbox_name.clone(),
                 )?;
-                let snapshot = self
-                    .run_snapshot_capture(
-                        operation,
-                        self.backend
-                            .snapshot_ops()
-                            .create(self.backend.clone(), config),
-                    )
-                    .await?;
+                let snapshot = match request.intent.capture_mode {
+                    SnapshotCaptureMode::NewGroup => {
+                        let source_id = self
+                            .backend
+                            .sandbox_ops()
+                            .get(self.backend.clone(), &operation.sandbox_name)
+                            .await?
+                            .id();
+                        self.run_snapshot_capture(
+                            operation,
+                            self.backend.snapshot_ops().create_group(
+                                self.backend.clone(),
+                                config,
+                                source_id,
+                            ),
+                        )
+                        .await?
+                    }
+                    SnapshotCaptureMode::ExistingGroup => {
+                        self.run_snapshot_capture(
+                            operation,
+                            self.backend
+                                .snapshot_ops()
+                                .checkpoint(self.backend.clone(), config),
+                        )
+                        .await?
+                    }
+                    SnapshotCaptureMode::Legacy => {
+                        self.run_snapshot_capture(
+                            operation,
+                            self.backend
+                                .snapshot_ops()
+                                .create(self.backend.clone(), config),
+                        )
+                        .await?
+                    }
+                };
                 let artifact_path = match snapshot.reference() {
                     microsandbox::snapshot::SnapshotReference::Path(path) => path,
                     _ => {
@@ -1203,7 +1254,11 @@ impl BackendEffectExecutor {
                         ));
                     }
                 };
-                encode_result(&CreateSnapshotResult { artifact_path })
+                let head_update = snapshot.head_update().cloned().map(to_wire_head_update);
+                encode_result(&CreateSnapshotResult {
+                    artifact_path,
+                    head_update,
+                })
             }
             "snapshot.create_archive" => {
                 let request: Mutation<CreateSnapshotArchiveIntent> =
@@ -1233,6 +1288,59 @@ impl BackendEffectExecutor {
                 "supervisor effect {kind} is not implemented"
             ))),
         }
+    }
+}
+
+fn borrow_create_env_secrets(
+    config: &SandboxConfig,
+    requirements: &[InputRequirement],
+    inputs: &BorrowedTransientInputs,
+) -> microsandbox::MicrosandboxResult<BTreeMap<String, zeroize::Zeroizing<String>>> {
+    let vars = microsandbox::collect_supervised_env_secret_vars(config);
+    let mut resolved = BTreeMap::new();
+    for requirement in requirements {
+        let InputRequirement::InlineSecret { slot_id } = requirement else {
+            continue;
+        };
+        let var = slot_id
+            .0
+            .checked_sub(2)
+            .and_then(|index| vars.get(index as usize))
+            .ok_or_else(|| {
+                microsandbox::MicrosandboxError::InvalidConfig(
+                    "invalid transient env secret slot".into(),
+                )
+            })?;
+        let value = inputs.inline_secret(*slot_id).ok_or_else(|| {
+            microsandbox::MicrosandboxError::InvalidConfig("missing transient secret lease".into())
+        })?;
+        resolved.insert(var.clone(), value.clone());
+    }
+    Ok(resolved)
+}
+
+fn to_wire_head_update(update: microsandbox::HeadUpdate) -> SnapshotHeadUpdate {
+    let reason = match update.reason {
+        microsandbox::HeadUpdateReason::Initialized => SnapshotHeadUpdateReason::Initialized,
+        microsandbox::HeadUpdateReason::FastForwarded => SnapshotHeadUpdateReason::FastForwarded,
+        microsandbox::HeadUpdateReason::Selected => SnapshotHeadUpdateReason::Selected,
+        microsandbox::HeadUpdateReason::Unchanged => SnapshotHeadUpdateReason::Unchanged,
+        microsandbox::HeadUpdateReason::Diverged => SnapshotHeadUpdateReason::Diverged,
+        microsandbox::HeadUpdateReason::UnknownAncestry => {
+            SnapshotHeadUpdateReason::UnknownAncestry
+        }
+        microsandbox::HeadUpdateReason::AmbiguousCandidates => {
+            SnapshotHeadUpdateReason::AmbiguousCandidates
+        }
+        microsandbox::HeadUpdateReason::Cleared => SnapshotHeadUpdateReason::Cleared,
+        microsandbox::HeadUpdateReason::ParentSelected => SnapshotHeadUpdateReason::ParentSelected,
+    };
+    SnapshotHeadUpdate {
+        group: update.group,
+        previous: update.previous,
+        head: update.head,
+        reason,
+        changed: update.changed,
     }
 }
 

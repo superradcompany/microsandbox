@@ -667,6 +667,31 @@ fn render_performance_advisories(diagnosis: &microsandbox::setup::Diagnosis) {
                     ),
                 ],
             ),
+            "Home safety" => ui::warn_with_lines(
+                "MSB_HOME is under a group- or world-writable directory",
+                &[
+                    ui::ErrorLine::Hint(
+                        "direct mode may work, but supervised and jailed launches reject paths under shared directories like /tmp",
+                    ),
+                    ui::ErrorLine::Hint(
+                        "set MSB_HOME to a directory inside your private home directory (for example ~/.microsandbox)",
+                    ),
+                ],
+            ),
+            "Linux jail" => ui::warn_with_lines(
+                "linux-jail-v1 prerequisites are incomplete",
+                &[
+                    ui::ErrorLine::Hint(
+                        "ordinary direct and supervised sandboxes still work, but --isolation-profile linux-jail-v1 will be refused",
+                    ),
+                    ui::ErrorLine::Hint(
+                        "run the supervisor inside a systemd --user service with Delegate=yes, KillMode=process, and LimitNOFILE=65536",
+                    ),
+                    ui::ErrorLine::Hint(
+                        "check 'msb supervisor status' and <MSB_HOME>/run/supervisor.log for details",
+                    ),
+                ],
+            ),
             _ => {}
         }
     }

@@ -45,6 +45,13 @@ impl SandboxId {
         Self(format!("local:{db_id}"))
     }
 
+    #[cfg(feature = "local")]
+    pub(crate) fn local_db_id(&self) -> Option<i32> {
+        self.0
+            .strip_prefix("local:")
+            .and_then(|value| value.parse().ok())
+    }
+
     pub(crate) fn cloud(id: &str) -> Self {
         Self(format!("cloud:{id}"))
     }

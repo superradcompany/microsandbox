@@ -279,6 +279,25 @@ impl SnapshotOps for LocalContext {
     ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
         Box::pin(async move {
             config.dest_dir = config.dest_dir.map(std::path::absolute).transpose()?;
+            if let Some(sandbox) = crate::supervisor::supervised_locator(
+                self,
+                &config.source_sandbox,
+                source_id.local_db_id(),
+            )
+            .await?
+            {
+                if let Some(group_name) = config.group.as_deref() {
+                    group::validate_group_name(group_name)?;
+                }
+                return crate::supervisor::create_snapshot(
+                    backend,
+                    self,
+                    sandbox,
+                    config,
+                    microsandbox_protocol::supervisor::SnapshotCaptureMode::NewGroup,
+                )
+                .await;
+            }
             from_artifact(
                 backend,
                 create::create_group(self, config, source_id).await?,
@@ -426,12 +445,32 @@ impl SnapshotOps for LocalContext {
         mut config: SnapshotConfig,
     ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
         Box::pin(async move {
+            config.dest_dir = config.dest_dir.map(std::path::absolute).transpose()?;
+            let root = config
+                .dest_dir
+                .clone()
+                .unwrap_or_else(|| self.snapshots_dir());
+            let (group, source) = group::capture_source(
+                self,
+                &root,
+                config.group.as_deref(),
+                (!config.source_sandbox.is_empty()).then_some(config.source_sandbox.as_str()),
+            )
+            .await?;
+            config.group = Some(group);
+            config.source_sandbox = source;
             if let Some(sandbox) =
                 crate::supervisor::supervised_locator(self, &config.source_sandbox, None).await?
             {
-                return crate::supervisor::create_snapshot(backend, self, sandbox, config).await;
+                return crate::supervisor::create_snapshot(
+                    backend,
+                    self,
+                    sandbox,
+                    config,
+                    microsandbox_protocol::supervisor::SnapshotCaptureMode::ExistingGroup,
+                )
+                .await;
             }
-            config.dest_dir = config.dest_dir.map(std::path::absolute).transpose()?;
             from_artifact(backend, create::create_checkpoint(self, config).await?)
         })
     }
@@ -443,6 +482,18 @@ impl SnapshotOps for LocalContext {
     ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
         Box::pin(async move {
             config.dest_dir = config.dest_dir.map(std::path::absolute).transpose()?;
+            if let Some(sandbox) =
+                crate::supervisor::supervised_locator(self, &config.source_sandbox, None).await?
+            {
+                return crate::supervisor::create_snapshot(
+                    backend,
+                    self,
+                    sandbox,
+                    config,
+                    microsandbox_protocol::supervisor::SnapshotCaptureMode::Legacy,
+                )
+                .await;
+            }
             from_artifact(backend, create::create_snapshot(self, config).await?)
         })
     }
@@ -455,6 +506,22 @@ impl SnapshotOps for LocalContext {
     ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
         Box::pin(async move {
             config.dest_dir = config.dest_dir.map(std::path::absolute).transpose()?;
+            if let Some(sandbox) = crate::supervisor::supervised_locator(
+                self,
+                &config.source_sandbox,
+                expected.local_db_id(),
+            )
+            .await?
+            {
+                return crate::supervisor::create_snapshot(
+                    backend,
+                    self,
+                    sandbox,
+                    config,
+                    microsandbox_protocol::supervisor::SnapshotCaptureMode::Legacy,
+                )
+                .await;
+            }
             from_artifact(
                 backend,
                 create::create_snapshot_expected(self, config, Some(expected)).await?,
