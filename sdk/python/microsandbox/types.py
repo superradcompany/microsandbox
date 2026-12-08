@@ -94,8 +94,15 @@ class SandboxInfo(TypedDict):
 
 
 class ComputeType(StrEnum):
-    STANDARD = "standard"
     SHARED = "shared"
+    PERFORMANCE = "performance"
+    STANDARD = "performance"
+
+    @classmethod
+    def _missing_(cls, value: object) -> ComputeType | None:
+        if value == "standard":
+            return cls.PERFORMANCE
+        return None
 
 
 class ServiceStatus(StrEnum):

@@ -563,17 +563,36 @@ impl RemoteContext {
         decode_json(resp, "DELETE /v1/volumes/:id").await
     }
 
-    /// Resolve a named volume. The cloud addresses volumes by id, so the SDK's
-    /// name-based calls list and match on the user-facing name.
+    /// `DELETE /v1/volumes/by-name/:name`.
+    pub(in crate::context) async fn delete_volume_by_name(
+        &self,
+        name: &str,
+    ) -> MicrosandboxResult<CloudMessageResponse> {
+        let path = format!("/v1/volumes/by-name/{}", urlencoding(name));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("DELETE {path}");
+        let resp = self
+            .request(Method::DELETE, &url)
+            .send()
+            .await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
+    }
+
+    /// `GET /v1/volumes/by-name/:name`.
     pub(in crate::context) async fn find_volume(
         &self,
         name: &str,
     ) -> MicrosandboxResult<CloudVolume> {
-        let volumes = self.list_volumes().await?;
-        volumes
-            .into_iter()
-            .find(|volume| volume.name.as_deref() == Some(name))
-            .ok_or_else(|| MicrosandboxError::VolumeNotFound(name.to_string()))
+        let path = format!("/v1/volumes/by-name/{}", urlencoding(name));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("GET {path}");
+        let resp = self
+            .request(Method::GET, &url)
+            .send()
+            .await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
     }
 
     /// Send a volume filesystem request and preserve the streaming response.

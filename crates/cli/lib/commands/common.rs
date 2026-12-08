@@ -692,9 +692,9 @@ pub struct SandboxOpts {
     #[arg(long)]
     pub tls_intercept: bool,
 
-    /// TCP port to apply TLS interception on (default: 443).
+    /// TCP port to apply TLS interception on (default: 443). Can be specified multiple times.
     #[cfg(feature = "net")]
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub tls_intercept_port: Vec<u16>,
 
     /// Skip TLS interception for this domain (e.g. *.internal.com).
@@ -3899,6 +3899,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn tls_intercept_port_accepts_repeated_ports_and_rejects_zero() {
+        let matches = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from([
+                "test",
+                "--tls-intercept-port",
+                "443",
+                "--tls-intercept-port",
+                "8442",
+            ])
+            .unwrap();
+        let opts = SandboxOpts::from_arg_matches(&matches).unwrap();
+        assert_eq!(opts.tls_intercept_port, vec![443, 8442]);
+
+        let err = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from(["test", "--tls-intercept-port", "0"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]

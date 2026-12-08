@@ -1372,3 +1372,29 @@ fn cloud_snapshot_group_wire_types_round_trip() {
             .is_err()
     );
 }
+
+#[test]
+fn cloud_compute_type_uses_performance_and_accepts_legacy_standard_alias() {
+    let shared: CloudCompute = serde_json::from_str(r#"{"type":"shared"}"#).unwrap();
+    assert_eq!(shared.compute_type, CloudComputeType::Shared);
+    assert_eq!(
+        serde_json::to_value(shared).unwrap(),
+        serde_json::json!({"type": "shared"})
+    );
+
+    for raw in [r#"{"type":"performance"}"#, r#"{"type":"standard"}"#] {
+        let compute: CloudCompute = serde_json::from_str(raw).unwrap();
+        assert_eq!(compute.compute_type, CloudComputeType::Performance);
+        assert_eq!(
+            serde_json::to_value(compute).unwrap(),
+            serde_json::json!({"type": "performance"})
+        );
+    }
+
+    #[allow(deprecated)]
+    let legacy = CloudComputeType::Standard;
+    assert_eq!(legacy, CloudComputeType::Performance);
+
+    assert!(serde_json::from_str::<CloudCompute>("{}").is_err());
+    assert!(serde_json::from_str::<CloudCompute>(r#"{"type":"turbo"}"#).is_err());
+}

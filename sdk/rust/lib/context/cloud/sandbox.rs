@@ -1257,7 +1257,7 @@ mod tests {
   "slug": "spec-decode-abc123",
   "status": "running",
   "compute": {
-    "type": "standard"
+    "type": "performance"
   },
   "status_reason": null,
   "ephemeral": false,
@@ -2172,7 +2172,12 @@ mod tests {
         .unwrap();
         let retained =
             crate::context::derive_remote_from_options_json(source.as_ref(), "{}").unwrap();
-        let standard = crate::context::derive_remote_from_options_json(
+        let performance = crate::context::derive_remote_from_options_json(
+            retained.as_ref(),
+            r#"{"computeType":"performance"}"#,
+        )
+        .unwrap();
+        let legacy_alias = crate::context::derive_remote_from_options_json(
             retained.as_ref(),
             r#"{"computeType":"standard"}"#,
         )
@@ -2181,7 +2186,8 @@ mod tests {
         for (context, expected) in [
             (&source, "shared"),
             (&retained, "shared"),
-            (&standard, "standard"),
+            (&performance, "performance"),
+            (&legacy_alias, "performance"),
         ] {
             for config in [
                 base_cloud_config(),
