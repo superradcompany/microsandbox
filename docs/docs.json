@@ -435,6 +435,7 @@
             "group": "Releases",
             "icon": "tag",
             "pages": [
+              "changelog/v0.9.0-rc.2",
               "changelog/v0.8.4",
               "changelog/v0.8.3",
               "changelog/v0.8.2",
