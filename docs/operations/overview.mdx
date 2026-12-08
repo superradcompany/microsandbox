@@ -11,6 +11,7 @@ On macOS (Apple Silicon) or Linux with KVM, use Node.js 22 or later to try the R
 
 ```bash
 rc_home=$(mktemp -d "$HOME/.msb-rc.XXXXXX") &&
+  env -u MSB_PATH -u MSB_LIBKRUNFW_PATH \
   MSB_HOME="$rc_home" \
   MSB_CONFIG_PATH="$rc_home/config.json" \
   npx -y microsandbox@0.9.0-rc.2 --local run alpine \
