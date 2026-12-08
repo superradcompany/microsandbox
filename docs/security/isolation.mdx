@@ -25,6 +25,8 @@ The per-sandbox process runs as the **same user that launched it**. It does not 
 
 A sandbox therefore grants the guest no ambient host privilege. The guest runs under a normal, unprivileged host process, fenced off by the hypervisor.
 
+On Linux, Microsandbox `v0.9.0-rc.2` adds an optional boundary around the host VM process using private namespaces, syscall filters, and per-sandbox cgroups. See [Jailer](/operations/jailer) for setup and limits.
+
 ## The device attack surface
 
 The guest can touch the host only through paravirtual (virtio) devices. That fixed list *is* the host-facing attack surface:

@@ -1,0 +1,172 @@
+---
+title: Supervisor
+description: Understand supervised lifecycle ownership, startup, routing, recovery, and direct mode
+icon: "tower-control"
+---
+
+<Note>
+  This guide describes the local supervisor in Microsandbox `v0.9.0-rc.2`. See [Install an exact version](/getting-started/versions#install-an-exact-version) to try that release.
+</Note>
+
+Direct mode remains the default daemonless lifecycle owner for newly created local sandboxes. Opting into the local supervisor delegates durable lifecycle ownership to a home-scoped `msb supervisor` process that is built into the `msb` binary and starts on demand—you do not need to install or configure a separate daemon to get started.
+
+## At a glance: choosing a local mode
+
+| Mode | How to select it | What it gives you | Setup needed |
+| --- | --- | --- | --- |
+| **Direct** (default) | Omit mode flags (or pass `--direct`) | Simplest daemonless lifecycle; caller owns the VM process directly | None |
+| **Supervised** | `--supervised` | Durable lifecycle ownership, crash recovery, surviving VMs across CLI/SDK exits | None (autostarts on demand) |
+| **Supervised + Jailer** | `--supervised --isolation-profile linux-jail-v1` | Kernel-enforced host confinement (namespaces, seccomp, cgroup v2, `fs-verity`) around the VM process | One-time Linux setup ([Jailer guide](/operations/jailer)) |
+
+Existing catalog rows remain direct-owned, and a stopped sandbox changes owner only through an explicit legal mode transition (`msb start --supervised` or `msb start --direct`). Microsandbox never silently falls back from supervised to direct mode.
+
+## How startup works
+
+The default `Autostart` policy first connects to the home-derived `supervisor.sock`. If no ready supervisor exists, the SDK starts `msb supervisor serve`, races safely through the home singleton lock, validates the supervisor handshake and home identity, and retries the connection. Concurrent callers converge on the same process.
+
+`RequireRunning` performs the same authenticated connection and handshake but returns an error instead of starting a process. Direct mode never resolves or starts a supervisor.
+
+An autostarted supervisor exits after an idle grace period only when it has no active runtimes, non-terminal operations, transient-input leases, cleanup obligations, or unresolved effect authority. An explicitly started supervisor remains until an accepted `msb supervisor stop` or process termination.
+
+## Managing the supervisor
+
+You can inspect, start, or stop the home supervisor manually at any time:
+
+<CodeGroup>
+```bash Shell
+msb supervisor status          # Check whether it is running, active sandboxes, and isolation profiles
+msb supervisor start           # Start explicitly in the background (stays up until stopped)
+msb supervisor stop            # Stop cleanly once no sandboxes or pending operations remain
+```
+</CodeGroup>
+
+Background supervisors started via `msb supervisor start` or autostart write logs to `<MSB_HOME>/run/supervisor.log`. For production Linux hosts — especially when enabling `linux-jail-v1` — run `msb --info supervisor serve --launch-profile service-managed` under `systemd --user` with `KillMode=process` and inspect logs with `journalctl --user -u msb-supervisor.service`.
+
+## Request Linux host confinement
+
+Supervised ownership does not by itself jail the VM process. To isolate the host VMM process inside Linux namespaces, seccomp filters, cgroup v2 limits, and `fs-verity`, opt into `linux-jail-v1` on create or restore:
+
+- **CLI:** `--supervised --isolation-profile linux-jail-v1`
+- **Rust SDK:** `.mode(|m| m.supervised().linux_jail_v1())`
+
+<Card title="Jailer setup guide (Linux)" icon="shield-halved" href="/operations/jailer">
+  Follow the step-by-step Ubuntu 24.04 / systemd setup guide for `fs-verity`, AppArmor `userns`, `config.json`, `systemd --user`, and troubleshooting.
+</Card>
+
+The supervisor validates host prerequisites before reserving a name or accepting work. If a prerequisite is missing or misconfigured, the request fails closed with `unsupported_isolation_profile` and reports the underlying reason — it never silently retries with `none`. Run `msb doctor` and `msb supervisor status` to verify readiness.
+
+## Ownership and socket routing
+
+The three local sockets have separate jobs:
+
+| Endpoint | Owner | Traffic |
+|---|---|---|
+| `supervisor.sock` | One home supervisor | Lifecycle intent, catalog queries, durable operation status, watches, retries, cancellation, and transient-input attachment |
+| `control.sock` | One sandbox runtime | Typed runtime control used by the supervisor for resident-state and mobility effects |
+| `agent.sock` | One sandbox runtime | Exec, attach, guest files, sessions, SSH bridges, and guest events |
+
+Lifecycle routing through the supervisor does not proxy the guest data plane. After create or connect, SDKs continue to use the sandbox's authoritative `agent.sock` directly. This keeps exec and file-transfer latency independent of the supervisor while preserving a single durable lifecycle owner.
+
+## Operation coverage
+
+Supervised mode targets full behavioral feature parity with direct local mode. Parity does not mean every byte crosses `supervisor.sock`; it means every operation keeps the correct authority and lifecycle semantics.
+
+| Public surface | Supervised path | Durability and ownership |
+|---|---|---|
+| Create, start, stop, drain, kill, restart, remove | `supervisor.sock` mutation | Accepted before effects; exact request replay; sandbox-keyed reconciliation |
+| Pause and resume | `supervisor.sock` mutation, then typed `control.sock` effect | Runtime boot and revision fenced; resident result journaled |
+| Modify and disk growth | `supervisor.sock` mutation, then existing local/control implementation | Desired generation and terminal result persisted |
+| Fork and branch | `supervisor.sock` mutation | Parent lineage and child identities are reserved before effects |
+| Compact | `supervisor.sock` mutation | Serialized with other mutations for the same lineage |
+| Snapshot create and archive | `supervisor.sock` mutation | Source lineage remains authoritative through publication |
+| Snapshot restore | `supervisor.sock` mutation | New lineage and create plan are durable before materialization |
+| Inspect and list through ordinary SDK/CLI APIs | Shared local catalog read | Read-only access stays local; lazy direct-runtime repair is disabled for supervisor-owned rows |
+| Supervisor inspect/list, operation lookup, catalog watch | `supervisor.sock` query or watch | Reads the supervisor projection and retained catalog revisions |
+| Exec, attach, guest files, sessions, SSH, guest events | Direct `agent.sock` | Sandbox runtime remains the authoritative data plane |
+| Metrics and logs | Existing runtime/shared-state paths | Observation does not mutate lifecycle ownership |
+| Image, registry, and named-volume administration | Existing home-level APIs | These are home resources, not sandbox lifecycle operations; sandbox-owned effects remain serialized by the supervisor |
+
+The Rust, TypeScript, Python, Go, and Ruby SDK surfaces default to direct mode and allow opting into supervised mode per sandbox. The supervisor wire protocol has both Rust and TypeScript clients; language SDKs may continue to bind through their native layer without changing the wire contract.
+
+## Crash and retry model
+
+The supervisor stores accepted intent, request replay, operation state, effect state, runtime identity, catalog events, and cleanup obligations in the existing `msb.db`. A mutation is accepted durably before its external effect begins.
+
+Supervised launches retain the protected-storage launch checks. Only `guest-state/` is exported as `/.msb`; runtime journals and projections live in the separate host-only `supervised-runs/<boot-id>/` directory and reach the runtime through pre-opened descriptors. A runtime missing protected-storage or supervision capabilities is refused, with no insecure fallback. Fenced snapshot and fork control requests retain the extended capture timeout.
+
+If the supervisor exits, running microVMs continue. The next supervisor instance recovers prepared work, inspects issued work instead of blindly replaying it, consumes persisted effect receipts and runtime journals where available, and marks an outcome uncertain when it cannot prove what happened. The client can reconnect and look up the original request or operation identity.
+
+The supervisor also monitors each active runtime's process-lifetime ownership lock. It acquires both the sandbox-name transition lock and lifecycle lock before projecting an unexpected exit, then rechecks the exact supervisor run, database run, sandbox row, lineage, ownership mode, and absence of an in-flight lifecycle operation in one transaction. A stale observation therefore cannot terminate a replacement boot. Unexpected exits mark the run terminal, clear active runtime fields and network allocation, publish a catalog event, and durably enqueue exact-lineage cleanup for ephemeral sandboxes.
+
+Registry credentials, caller-forwarded `--secret ENV@HOST` values (on create, restore, and modify), and other transient host authority never enter SQLite. A crash while an operation needs those inputs leaves the durable operation blocked. Resubmitting the same request reattaches the in-memory input lease to the existing operation. For a stopped supervised sandbox that uses `--secret ENV@HOST` under a persistent `systemd` supervisor, either supply persistent variables via the service's `EnvironmentFile=` or rotate them with `msb modify --secret ENV@HOST`.
+
+Terminal supervised ephemeral sandboxes are not self-deleted by their runtime. Runtime termination atomically creates a durable supervisor cleanup obligation. Cleanup is exact-lineage checked, retryable after process or filesystem failure, and releases the name only after the sandbox row is proven absent and a deletion tombstone is recorded.
+
+Dropping a watch or SDK handle is not remote cancellation. A dropped watch retains its negotiated capacity until its terminal frame is drained, and dropping a sandbox handle leaves a supervisor-owned sandbox running.
+
+## Capacity limits
+
+Each supervisor connection negotiates up to 1,024 concurrent in-flight requests and up to 256 watches. Watches consume both limits. The correlation ID may use any nonzero `u32`; the limits bound active work, not the ID namespace. The supervisor also applies process-wide limits to connections, requests, watches, queued response bytes, retained events, and transient inputs so many clients cannot multiply per-connection ceilings without bound.
+
+When a client has no watch capacity, it rejects the watch locally before sending bytes. The server may negotiate lower effective limits.
+
+## Select direct mode
+
+### Disable supervision globally
+
+Set this in your global `config.json` (not sandbox YAML):
+
+```json
+{"supervisor":{"enabled":false}}
+```
+
+Or set `MSB_SUPERVISOR_ENABLED=false` before constructing an SDK backend or invoking the CLI. The environment accepts exactly `true` or `false` and overrides the user file; administrator-managed configuration takes precedence over both. The setting defaults to `true` and applies only to the local backend.
+
+When disabled, omitted create and restore modes select direct mode. Explicit supervised mode—including `require_running`—fails; it cannot override the global disable. Rust returns `SupervisorDisabled`; the language bindings use their existing invalid-configuration error category with the same explanation. Updated SDK clients refuse supervisor connection, autostart, reconnect, and replay, and `msb supervisor start` and `serve` refuse startup. Explicit direct mode remains available when supervision is enabled.
+
+This is captured policy, not a live service kill switch. Existing backend instances retain their settings, and already-running supervisors and sandboxes keep their ownership. Lifecycle requests for an existing supervised sandbox fail while disabled rather than accessing it through the direct lifecycle path. Read-only observation and direct guest-agent traffic remain available. `msb supervisor status` and safe `msb supervisor stop` remain available for administration; stop still refuses outstanding obligations.
+
+Before opting out permanently, finish supervised lifecycle work while enabled, then safely stop the supervisor. Disabling the setting does not transfer existing sandbox ownership or bypass storage and launch protections. Older clients do not enforce this setting; it is not a security boundary against an arbitrary socket client or another executable.
+
+### Select a mode per sandbox
+
+Use direct mode when the caller must own the runtime process, when embedding forbids a background home process, or for diagnostics that intentionally exercise the original daemonless lifecycle. In Rust:
+
+```rust
+let sandbox = Sandbox::builder("worker")
+    .mode(|mode| mode.direct())
+    .create()
+    .await?;
+```
+
+Use `.mode(|mode| mode.supervised().require_running())` when process management belongs to an external service manager and SDK autostart is not allowed.
+
+The same ownership choice applies to restore. For example, `msb restore SNAPSHOT --name worker --supervised` opts into supervisor autostart, `--supervised --require-running` refuses to autostart, and omitting both (or passing `--direct`) keeps restore daemonless.
+
+## Qualification matrix
+
+The mode surface is kept consistent wherever a language exposes the corresponding operation. A dash means that SDK did not expose a dedicated restore surface at the merge base; it does not mean restore bypasses supervision.
+
+| Public surface | CLI | Rust | TypeScript | Python | Go | Ruby |
+|---|---:|---:|---:|---:|---:|---:|
+| Create defaults to direct mode | Yes | Yes | Yes | Yes | Yes | Yes |
+| Create can opt into supervised autostart | Yes | Yes | Yes | Yes | Yes | Yes |
+| Create can require a running supervisor | Yes | Yes | Yes | Yes | Yes | Yes |
+| Restore defaults to direct mode | Yes | Yes | Yes | Yes | Yes | — |
+| Restore can opt into supervised autostart | Yes | Yes | Yes | Yes | Yes | — |
+| Restore can require a running supervisor | Yes | Yes | Yes | Yes | Yes | — |
+
+Feature parity is qualified by authority path rather than by forcing every operation through one socket:
+
+| Operation family | Authoritative path | Qualification invariant |
+|---|---|---|
+| Create, restore, start, stop, drain, kill, restart, remove | `supervisor.sock` | Durable acceptance and exact replay precede external effects |
+| Modify, pause, resume, touch, compact | `supervisor.sock` then `control.sock` where resident control is required | Runtime boot, request identity, and revision fences reject stale effects |
+| Snapshot capture/archive and fork/batch fork | `supervisor.sock` | Source lineage is serialized and destination identities are reserved before publication |
+| Exec, attach, SSH, guest files, sessions, guest events | `agent.sock` | Bulk data stays direct while endpoint discovery remains lifecycle-fenced |
+| Inspect, list, wait, ping, logs, metrics | Existing read/observation path | Reads do not repair or mutate supervisor-owned lifecycle rows |
+| Image, registry, volume, offline snapshot administration | Existing home-level path | Operations remain outside lifecycle admission unless they mutate a supervised lineage |
+| Supervisor crash and runtime crash recovery | SQLite ledger, runtime journal, lifecycle locks | Issued effects are inspected, never blindly replayed; stale monitors cannot terminate replacement boots |
+| Private registry input | `supervisor.sock` transient delivery plus in-memory lease | Credentials never enter SQLite and lost leases re-block the durable operation |
+
+The repository gates this contract with the Rust supervisor/store/reconciler suites, Rust and TypeScript protocol-client contract fixtures, CLI mode parsing tests, native language binding tests, the full Go suite, workspace checks, and platform integration jobs. Tests that bind Unix sockets must run with ordinary local socket permissions; a restricted test sandbox may reject the bind before protocol code runs.

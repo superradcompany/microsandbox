@@ -1,0 +1,22 @@
+---
+title: Operations
+description: Choose how to run local sandboxes and find host configuration, monitoring, and troubleshooting guides.
+icon: "gauge"
+---
+
+## Choose a local sandbox mode
+
+| Mode | When to use it |
+| --- | --- |
+| **Direct** (default) | Run local sandboxes without a background supervisor. See [Sandbox lifecycle](/sandboxes/lifecycle). |
+| **Supervised** | Keep sandboxes running across client exits and recover lifecycle operations after a supervisor restart. See [Supervisor](/operations/supervisor). |
+| **Supervised with the Linux jailer** | Add a host-side isolation boundary around each VM process. See [Jailer](/operations/jailer) for Linux host setup. |
+
+This documentation covers the supervisor and jailer as shipped in `v0.9.0-rc.2`. See [Install an exact version](/getting-started/versions#install-an-exact-version) to try that release.
+
+## Configure and monitor the host
+
+- [Configuration](/operations/configuration) explains how file, environment, CLI, and SDK settings combine.
+- [Metrics](/observability/msb-metrics) covers live CPU and memory usage.
+- [Optimization](/sandboxes/optimization) covers startup time and resource usage.
+- Troubleshoot local hosts on [Linux](/troubleshooting/linux), [macOS](/troubleshooting/macos), or [Windows](/troubleshooting/windows).
