@@ -71,13 +71,13 @@
             ]
           },
           {
-            "group": "Deep dive",
-            "icon": "gauge",
+            "group": "Operations",
+            "icon": "server",
             "pages": [
               "operations/overview",
-              "operations/configuration",
               "operations/supervisor",
               "operations/jailer",
+              "operations/configuration",
               "observability/msb-metrics",
               "sandboxes/optimization"
             ]

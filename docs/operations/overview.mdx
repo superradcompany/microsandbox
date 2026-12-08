@@ -1,8 +1,21 @@
 ---
 title: Operations
-description: Choose how to run local sandboxes and find host configuration, monitoring, and troubleshooting guides.
-icon: "gauge"
+sidebarTitle: Overview
+description: Try the Microsandbox v0.9 release candidate and learn when to use direct mode, the supervisor, or the Linux jailer.
+icon: "compass"
 ---
+
+## Try `v0.9.0-rc.2`
+
+With Node.js 22 or later on macOS (Apple Silicon) or Linux with KVM, run a command in a fresh local microVM. This uses the CLI bundled with the npm package and a separate `MSB_HOME`, so your regular sandbox data and CLI shortcuts stay in place.
+
+```bash
+rc_home="$(mktemp -d "$HOME/.microsandbox-rc.XXXXXX")" &&
+  MSB_HOME="$rc_home" MSB_CONFIG_PATH="$rc_home/config.json" MSB_BACKEND=local \
+    npx --yes microsandbox@0.9.0-rc.2 run alpine -- /bin/echo "Hello from a microVM"
+```
+
+The command prints `Hello from a microVM`. Microsandbox removes the sandbox when the command exits and keeps its image cache in the new directory. For the standalone CLI or Windows installation, see [Install an exact version](/getting-started/versions#install-an-exact-version). For the additional Linux binaries and host setup needed for `linux-jail-v1`, follow the [Jailer guide](/operations/jailer).
 
 ## Choose a local sandbox mode
 
@@ -12,7 +25,7 @@ icon: "gauge"
 | **Supervised** | Keep sandboxes running across client exits and recover lifecycle operations after a supervisor restart. See [Supervisor](/operations/supervisor). |
 | **Supervised with the Linux jailer** | Add a host-side isolation boundary around each VM process. See [Jailer](/operations/jailer) for Linux host setup. |
 
-This documentation covers the supervisor and jailer as shipped in `v0.9.0-rc.2`. See [Install an exact version](/getting-started/versions#install-an-exact-version) to try that release.
+The Supervisor and Jailer guides cover the features as shipped in `v0.9.0-rc.2`.
 
 ## Configure and monitor the host
 
