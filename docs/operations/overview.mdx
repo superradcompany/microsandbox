@@ -7,12 +7,14 @@ icon: "compass"
 
 ## Try `v0.9.0-rc.2`
 
-With Node.js 22 or later on macOS (Apple Silicon) or Linux with KVM, run a command in a fresh local microVM. This uses the CLI bundled with the npm package and a separate `MSB_HOME`, so your regular sandbox data and CLI shortcuts stay in place.
+On macOS (Apple Silicon) or Linux with KVM, use Node.js 22 or later to try the RC in a separate home. Your usual sandbox data and CLI shortcuts stay in place.
 
 ```bash
-rc_home="$(mktemp -d "$HOME/.microsandbox-rc.XXXXXX")" &&
-  MSB_HOME="$rc_home" MSB_CONFIG_PATH="$rc_home/config.json" MSB_BACKEND=local \
-    npx --yes microsandbox@0.9.0-rc.2 run alpine -- /bin/echo "Hello from a microVM"
+rc_home=$(mktemp -d "$HOME/.msb-rc.XXXXXX") &&
+  MSB_HOME="$rc_home" \
+  MSB_CONFIG_PATH="$rc_home/config.json" \
+  npx -y microsandbox@0.9.0-rc.2 --local run alpine \
+    -- echo "Hello from a microVM"
 ```
 
 The command prints `Hello from a microVM`. Microsandbox removes the sandbox when the command exits and keeps its image cache in the new directory. For the standalone CLI or Windows installation, see [Install an exact version](/getting-started/versions#install-an-exact-version). For the additional Linux binaries and host setup needed for `linux-jail-v1`, follow the [Jailer guide](/operations/jailer).
