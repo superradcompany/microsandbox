@@ -1,0 +1,30 @@
+---
+title: Service audit events
+description: Filter Service changes in your organization audit log and read their payloads
+icon: "list"
+---
+
+Use the `event_type` filter to find Service changes in your [organization audit log](/cloud/audit-logs). For example, find newly created Services with this request.
+
+```bash
+curl 'https://api.microsandbox.dev/v1/events?event_type=service_created' \
+  -H "Authorization: Bearer $MSB_API_KEY"
+```
+
+## Event types
+
+Each event has category `audit`. The `payload` includes `org_id` and the fields below. Sandbox references use IDs.
+
+| Event type | When it occurs | Additional payload fields |
+| --- | --- | --- |
+| `service_created` | A Service is created. | `slug`, `sandbox_id`, `port` |
+| `service_rotated` | A Service is pointed at a new target. | `slug`, `from_sandbox_id`, `to_sandbox_id`, `port` |
+| `service_disabled` | A Service is disabled, including when its sandbox stops or fails. | `slug`, `sandbox_id` |
+| `service_enabled` | A Service is enabled on its existing target. | `slug`, `sandbox_id` |
+| `service_deleted` | A Service is removed and its slug is released. | `slug`, `sandbox_id` |
+
+For `service_rotated`, `from_sandbox_id` is `null` when the Service had no target. For `service_enabled` and `service_disabled`, `sandbox_id` can be `null` if the target sandbox was deleted during the change. For `service_deleted`, `sandbox_id` is `null` when the Service was detached.
+
+Each committed Service change records one event. A change that is already in effect records no event. Removing a target sandbox detaches its Service without recording a `service_*` event.
+
+See [List audit events](/api-reference/endpoints/audit-events/list-audit-events) for time filters, pagination, and the response fields shared by all events.

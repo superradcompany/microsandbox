@@ -254,6 +254,7 @@
             "pages": [
               "api-reference/overview",
               "api-reference/service-gateway-errors",
+              "api-reference/service-audit-events",
               {
                 "group": "API keys",
                 "icon": "key",
