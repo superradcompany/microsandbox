@@ -1,0 +1,23 @@
+---
+title: Service gateway errors
+description: Look up error responses returned by the managed cloud Service gateway
+icon: "circle-exclamation"
+---
+
+Use this reference when a request to a [Service's public HTTPS URL](/sandboxes/services) returns an error from Microsandbox. See also [REST API errors](/api-reference/overview#errors) and [handling Service changes](/sdk/errors#service-changes).
+
+## Error responses
+
+When Microsandbox answers instead of your application, the response has an `x-msb-error` header. Microsandbox removes this header from your application's responses, so it always means Microsandbox answered. The body is JSON with the same code in `error.code`, or an HTML page when the client asks for `text/html`.
+
+| Status | `x-msb-error` | Meaning | What to do |
+|--------|---------------|---------|------------|
+| `404` | `not_found` | The Service does not exist, or is disabled or detached. | Check the URL. Enable the Service or set a target. |
+| `429` | `service_busy_inflight` | The target sandbox has too many requests in progress. | Retry with backoff, or use additional Services targeting other sandboxes. |
+| `431` | `request_header_too_large` | The request headers are too large. | Send fewer or smaller headers. |
+| `502` | `port_closed` | Nothing is listening on the target port. | Start your application on that port. |
+| `502` | `guest_closed` | Your application closed the connection or sent an invalid HTTP response. | Check your application's logs. |
+| `503` | `no_target` | The target sandbox was removed. | Set a new target. |
+| `503` | `sandbox_not_running` | The target sandbox is not running. | Start the sandbox, then enable the Service. |
+| `503` | `service_unavailable` | Microsandbox cannot serve the request right now. | Retry. If `Retry-After` is set, wait that many seconds first. |
+| `504` | `upstream_timeout` | The target port did not accept the connection within 10 seconds. | Retry. If it persists, check that your application is running and not overloaded. |

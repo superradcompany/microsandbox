@@ -5,26 +5,163 @@ keywords: ["sandbox services", "public URL", "expose port", "microsandbox cloud"
 icon: "globe"
 ---
 
-A Service gives a port on a [managed cloud](/cloud/overview) sandbox a public HTTPS URL. The URL stays the same when you point the Service at another sandbox or port. For a local sandbox, use [port mapping](/networking/overview#port-mapping) to reach the application from your host.
+A Service gives a port on a managed cloud sandbox a public HTTPS URL. The URL stays the same when you move the Service to another sandbox or port.
+
+To reach an application in a local sandbox from your host, use [port mapping](/networking/overview#port-mapping).
 
 ## Create a Service
 
-[Connect to managed cloud](/cloud/connect), start your target sandbox, and run your application on port `8080` inside it.
+[Connect to managed cloud](/cloud/connect) and start your application in a running sandbox. In this example, the sandbox is named `my-sandbox` and the application listens on port `8080` at `0.0.0.0` or `127.0.0.1`.
 
-```bash
-msb service create my-app --target my-sandbox:8080
+<CodeGroup>
+```typescript TypeScript
+import { Service } from "microsandbox";
+
+const svc = await Service.builder("my-app").target("my-sandbox", 8080).create();
+console.log(svc.url);
 ```
 
-Anyone with the URL can reach your application. Add authentication in your application when needed.
+```rust Rust
+use microsandbox::Service;
 
-<span id="move-disable-or-enable-a-service" />
+let svc = Service::builder("my-app")
+    .target("my-sandbox", 8080)
+    .create()
+    .await?;
+println!("{}", svc.url());
+```
+
+```python Python
+from microsandbox import Service, ServiceTarget
+
+svc = await Service.create("my-app", target=ServiceTarget("my-sandbox", 8080))
+print(svc.url)
+```
+
+```go Go
+svc, err := m.CreateService(ctx, "my-app", m.ServiceTarget{
+    Sandbox: "my-sandbox",
+    Port:    8080,
+})
+if err != nil {
+    return err
+}
+fmt.Println(svc.URL())
+```
+
+```ruby Ruby
+target = Microsandbox::ServiceTarget.new("my-sandbox", 8080)
+svc = Microsandbox::Service.create("my-app", target: target)
+puts svc.url
+```
+
+```bash CLI
+msb service create my-app --target my-sandbox:8080
+```
+</CodeGroup>
+
+Open the returned HTTPS URL to check that your application responds. If you see a browser notice on the Free plan, continue through it to reach your application.
+
+The slug (`my-app` in this example) becomes part of the URL. Use 3–63 lowercase letters, digits, and single hyphens. Start and end with a letter or digit. Repeating a create with the same slug and target returns the existing Service while it is enabled.
+
+Service URLs are public. Add authentication in your application if access should be restricted.
+
+## Move, disable, or enable a Service
+
+A Service is `enabled`, `disabled`, or `detached` (it has no target). Disabling keeps the target. Enabling the Service, or setting a target, turns it back on; the target sandbox must be running.
+
+<CodeGroup>
+```typescript TypeScript
+let svc = await Service.get("my-app");
+svc = await svc.update({ target: { sandbox: "new-sandbox", port: 8080 } });
+svc = await svc.disable();
+svc = await svc.enable();
+```
+
+```rust Rust
+let svc = Service::get("my-app").await?;
+let svc = svc.update(|u| u.target("new-sandbox", 8080)).await?;
+let svc = svc.disable().await?;
+let svc = svc.enable().await?;
+```
+
+```python Python
+svc = await Service.get("my-app")
+svc = await svc.update(target=ServiceTarget("new-sandbox", 8080))
+svc = await svc.disable()
+svc = await svc.enable()
+```
+
+```go Go
+svc, err := m.GetService(ctx, "my-app")
+if err != nil {
+    return err
+}
+if svc, err = svc.Update(ctx, m.ServiceTarget{Sandbox: "new-sandbox", Port: 8080}); err != nil {
+    return err
+}
+if svc, err = svc.Disable(ctx); err != nil {
+    return err
+}
+if svc, err = svc.Enable(ctx); err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+svc = Microsandbox::Service.get("my-app")
+svc = svc.update(target: Microsandbox::ServiceTarget.new("new-sandbox", 8080))
+svc = svc.disable
+svc = svc.enable
+```
+
+```bash CLI
+msb service update my-app --target new-sandbox:8080
+msb service disable my-app
+msb service enable my-app
+```
+</CodeGroup>
+
+Set a new target to enable a detached Service.
+
+If the target sandbox stops or fails, an enabled Service is disabled automatically and keeps its target. It stays disabled when the sandbox starts again until you enable it or set a new target. If the target sandbox is removed, the Service becomes detached and keeps its slug.
+
+## Inspect, list, or remove a Service
+
 <span id="get-a-service" />
+
+Inspect a Service by slug to see its URL, status, target, and timestamps. SDK Service objects reflect the state when they were fetched. Refresh the object to get a current copy.
+
 <span id="list-services" />
+
+Lists include disabled and detached Services in slug order. Filter by sandbox to see its Services. SDK lists use cursor pagination. The CLI lists all matching Services.
+
+```bash
+msb service inspect my-app
+msb service ls --sandbox my-sandbox
+```
+
 <span id="remove-a-service" />
+
+Run `msb service remove my-app` to remove the Service and release its slug. See the [CLI reference](/cli/service-commands) and the SDK references for [TypeScript](/sdk/typescript/services), [Rust](/sdk/rust/services), [Python](/sdk/python/services), [Go](/sdk/go/services), and [Ruby](/sdk/ruby/services) for options and signatures.
+
+## Troubleshoot a Service
+
 <span id="when-a-change-fails" />
-<span id="handle-requests" />
+
+If a command times out while changing a Service, inspect it before retrying. The change may already have taken effect. See [handling Service changes](/sdk/errors#service-changes) for SDK and CLI errors.
+
 <span id="error-responses" />
-<span id="audit-events" />
+
+If the public URL fails, check that the Service is enabled, the sandbox is running, and the application is listening on the target port. An `x-msb-error` response header means Microsandbox returned the error. Look up the code in [Service gateway errors](/api-reference/service-gateway-errors).
+
+## Cloud details
+
+<span id="handle-requests" />
 <span id="limits" />
 
-See the [Managed Cloud Services guide](/cloud/services) for SDK examples, target changes, request handling, troubleshooting, audit events, and limits.
+See [Service networking](/cloud/services) for supported protocols, request forwarding, and quotas.
+
+<span id="audit-events" />
+
+See [Audit logs](/cloud/audit-logs) to review changes in your organization.

@@ -237,9 +237,15 @@
             "pages": [
               "cloud/overview",
               "cloud/connect",
-              "cloud/services",
               "cloud/pricing",
               "cloud/limitations"
+            ]
+          },
+          {
+            "group": "Cloud features",
+            "pages": [
+              "cloud/services",
+              "cloud/audit-logs"
             ]
           },
           {
@@ -247,6 +253,7 @@
             "icon": "book-open",
             "pages": [
               "api-reference/overview",
+              "api-reference/service-gateway-errors",
               {
                 "group": "API keys",
                 "icon": "key",
