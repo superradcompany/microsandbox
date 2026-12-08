@@ -1294,6 +1294,7 @@ fn cloud_snapshot_group_wire_types_round_trip() {
         head_name: Some("initial".into()),
         head_snapshot_id: Some("00000000-0000-0000-0000-000000000030".into()),
         checkpoint_count: 1,
+        storage_bytes: Some(1_048_576),
         source: Some(CloudSnapshotSourceBinding {
             sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
             recorded_name: "web-1".into(),
@@ -1307,6 +1308,7 @@ fn cloud_snapshot_group_wire_types_round_trip() {
         serde_json::from_value(serde_json::to_value(&info).unwrap()).unwrap();
     assert_eq!(info_rt.name, "app-history");
     assert_eq!(info_rt.head_name.as_deref(), Some("initial"));
+    assert_eq!(info_rt.storage_bytes, Some(1_048_576));
     assert_eq!(info_rt.source, info.source);
 
     let missing_source = CloudSnapshotSourceBinding {

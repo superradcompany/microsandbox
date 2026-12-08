@@ -1739,6 +1739,7 @@ mod tests {
             head_name: Some("v1".into()),
             head_snapshot_id: Some("00000000-0000-0000-0000-000000000101".into()),
             checkpoint_count: 1,
+            storage_bytes: Some(512),
             source: Some(microsandbox_types::CloudSnapshotSourceBinding {
                 sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
                 recorded_name: "web-1".into(),
@@ -1904,6 +1905,7 @@ mod tests {
             head_name: None,
             head_snapshot_id: None,
             checkpoint_count: 0,
+            storage_bytes: Some(0),
             source: Some(microsandbox_types::CloudSnapshotSourceBinding {
                 sandbox_id: None,
                 recorded_name: "web-1".into(),
@@ -2060,6 +2062,7 @@ mod tests {
             head_snapshot_id: Some(head_uuid.into()),
             head_name: Some("v2".into()),
             checkpoint_count: 2,
+            storage_bytes: Some(1024),
             source: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -2071,6 +2074,7 @@ mod tests {
             head_snapshot_id: None,
             head_name: None,
             checkpoint_count: 1,
+            storage_bytes: Some(512),
             source: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),

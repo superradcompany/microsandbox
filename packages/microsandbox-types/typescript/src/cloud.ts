@@ -1152,6 +1152,10 @@ export type CloudSnapshotGroupInfo = {
    */
   checkpoint_count: number;
   /**
+   * Deduplicated compressed bytes stored across this group's retained checkpoints.
+   */
+  storage_bytes?: number;
+  /**
    * Bound source sandbox metadata, when recorded.
    */
   source: CloudSnapshotSourceBinding | null;

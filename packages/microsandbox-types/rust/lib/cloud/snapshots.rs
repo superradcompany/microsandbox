@@ -301,6 +301,10 @@ pub struct CloudSnapshotGroupInfo {
     pub head_snapshot_id: Option<String>,
     /// Number of retained checkpoints in this group.
     pub checkpoint_count: u64,
+    /// Deduplicated compressed bytes stored across this group's retained checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub storage_bytes: Option<u64>,
     /// Bound source sandbox metadata, when recorded.
     #[serde(default)]
     pub source: Option<CloudSnapshotSourceBinding>,
