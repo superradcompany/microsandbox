@@ -37,6 +37,7 @@ enum LabelUpdateProtocol {
     Delta {
         caller_overrides: bool,
         exec_defaults: bool,
+        guest_exec_defaults: bool,
     },
 }
 
@@ -57,6 +58,16 @@ impl LabelUpdateOwner {
             self.protocol,
             LabelUpdateProtocol::Delta {
                 exec_defaults: true,
+                ..
+            }
+        )
+    }
+    pub(crate) fn supports_guest_exec_defaults(&self) -> bool {
+        matches!(
+            self.protocol,
+            LabelUpdateProtocol::Delta {
+                exec_defaults: true,
+                guest_exec_defaults: true,
                 ..
             }
         )
@@ -87,11 +98,13 @@ impl ControlSession {
                 config_delta,
                 caller_overrides_delta,
                 exec_defaults,
+                guest_exec_defaults,
             }) if !runtime_boot_id.is_empty() && runtime_boot_id.len() <= 128 => {
                 let protocol = if config_delta {
                     LabelUpdateProtocol::Delta {
                         caller_overrides: caller_overrides_delta,
                         exec_defaults,
+                        guest_exec_defaults,
                     }
                 } else {
                     LabelUpdateProtocol::Full

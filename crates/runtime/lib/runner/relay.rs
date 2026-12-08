@@ -288,6 +288,7 @@ struct ControlAdmission {
 #[derive(Clone)]
 pub(crate) struct ControlWriter {
     command_bindings: Option<Arc<DeferredCommandBindings>>,
+    exec_defaults_pending: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) exec_controls: Arc<ExecControlRegistry>,
     /// Sandbox-wide execution admission, accounting, and pending stdin routing.
     execution_tracker: Arc<ExecutionTracker>,
@@ -781,6 +782,7 @@ impl ControlWriter {
         Self {
             tx,
             command_bindings: None,
+            exec_defaults_pending: Arc::default(),
             exec_controls: Arc::new(ExecControlRegistry::default()),
             execution_tracker: Arc::new(ExecutionTracker::default()),
             data_bytes: Arc::new(Semaphore::new(AGENT_WRITE_DATA_BYTES)),
@@ -2056,6 +2058,8 @@ impl AgentRelay {
         // Bounded channel for client reader tasks to send frames to the ring writer.
         // Backpressure prevents unbounded memory growth from client floods.
         let (mut agent_tx, agent_rx) = ControlWriter::new();
+        agent_tx.exec_defaults_pending =
+            Arc::clone(&self.shared.workload_control.exec_defaults_pending);
         agent_tx
             .command_bindings
             .clone_from(&self.idle_state.command_bindings);
@@ -4962,6 +4966,24 @@ async fn client_reader_task(
         };
 
         let inspected_type = inspected.and_then(|envelope| envelope.message_type);
+        // Only the runtime's catalog transaction may change shared guest defaults.
+        if inspected_type == Some(MessageType::ExecDefaultsUpdate) {
+            let error = CoreError {
+                kind: microsandbox_protocol::core::CoreErrorKind::InvalidSession,
+                message: "update exec defaults through runtime control".into(),
+                offending_type: Some(MessageType::ExecDefaultsUpdate.as_str().into()),
+                init_failure: None,
+                workload_failure: None,
+            };
+            let Ok(response) = Message::with_payload(MessageType::CoreError, frame.id, &error)
+            else {
+                break;
+            };
+            if queue_client_rejection(&write_tx, &write_budget, &response).is_err() {
+                break;
+            }
+            continue;
+        }
         let decoded_message = if needs_client_payload_decode(inspected_type) {
             decode_frame(frame.data.as_ref()).ok()
         } else {
@@ -4977,15 +4999,24 @@ async fn client_reader_task(
         if is_session_start && agent_tx.command_bindings.is_some() && message_type.is_none() {
             break;
         }
-        // A suspended guest cannot reject new work itself. Existing stream data keeps the
-        // bounded transport path; this does not touch guest slot ownership or bulk state.
-        if is_session_start && resident_paused.load(Ordering::Acquire) {
+        // A suspended guest cannot reject new work itself. While new defaults
+        // are settling, only new executions wait behind the configuration boundary.
+        let blocked = if is_session_start && resident_paused.load(Ordering::Acquire) {
             if message_type.is_none() {
                 break;
             }
+            Some("sandbox is paused; resume it before starting guest work")
+        } else if message_type == Some(MessageType::ExecRequest)
+            && agent_tx.exec_defaults_pending.load(Ordering::Acquire)
+        {
+            Some("sandbox exec defaults are being updated; retry the command")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
             let error = CoreError {
                 kind: microsandbox_protocol::core::CoreErrorKind::InvalidSession,
-                message: "sandbox is paused; resume it before starting guest work".into(),
+                message: reason.into(),
                 offending_type: None,
                 init_failure: None,
                 workload_failure: None,
@@ -9369,6 +9400,7 @@ mod tests {
                 init_observation: None,
                 restore_tcp_reset_version: Some(1),
                 freeze_resources_version: None,
+                private_exec_defaults: false,
                 public: Ready {
                     boot_time_ns: 11,
                     init_time_ns: 22,

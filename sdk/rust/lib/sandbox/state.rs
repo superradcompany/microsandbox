@@ -84,6 +84,20 @@ impl RuntimeSession {
         }
     }
 
+    #[cfg(feature = "local")]
+    pub(super) fn with_config(&self, config: SandboxConfig) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            config,
+            #[cfg(feature = "cloud")]
+            cloud_confirmed_running: AtomicBool::new(
+                self.cloud_confirmed_running.load(Ordering::Acquire),
+            ),
+            #[cfg(feature = "cloud")]
+            agents: Arc::clone(&self.agents),
+        }
+    }
+
     pub(crate) fn shell(&self) -> String {
         self.config
             .spec
@@ -187,16 +201,7 @@ impl SandboxBinding {
                 SandboxInner::Local(local) if local.run_id == session_run_id
             )
         {
-            *current = Some(Arc::new(RuntimeSession {
-                inner: session.inner.clone(),
-                config,
-                #[cfg(feature = "cloud")]
-                cloud_confirmed_running: AtomicBool::new(
-                    session.cloud_confirmed_running.load(Ordering::Acquire),
-                ),
-                #[cfg(feature = "cloud")]
-                agents: Arc::clone(&session.agents),
-            }));
+            *current = Some(Arc::new(session.with_config(config)));
         }
     }
 }

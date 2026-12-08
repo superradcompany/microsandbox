@@ -78,6 +78,12 @@ pub struct ExecDefaultsUpdateRequest {
     /// Optional new default working directory used when an [`ExecRequest`] omits `cwd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Clear the sandbox's working directory default, using the agent's inherited directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_cwd: bool,
+    /// Check the delta and guest readiness without making it live.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub validate_only: bool,
 }
 
 /// Confirmation payload for `core.exec.defaults.updated` in generation 13.
@@ -379,6 +385,7 @@ mod tests {
             env_set: vec!["MODE=prod".into()],
             env_remove: vec!["LEGACY".into()],
             cwd: Some("/app".into()),
+            ..Default::default()
         };
         let mut bytes = Vec::new();
         ciborium::into_writer(&request, &mut bytes).unwrap();

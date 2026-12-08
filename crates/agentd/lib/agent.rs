@@ -179,6 +179,7 @@ struct AgentState {
 #[derive(Default)]
 struct LiveExecDefaults {
     default_cwd: Option<String>,
+    clear_cwd: bool,
     env_overrides: BTreeMap<String, String>,
     removed_env: BTreeSet<String>,
 }
@@ -337,10 +338,17 @@ impl LiveExecDefaults {
                 return Err("env_remove keys must be non-empty and contain no '=' or NUL".into());
             }
         }
+        if request.clear_cwd && request.cwd.is_some() {
+            return Err("cwd cannot be set and cleared in the same update".into());
+        }
         if let Some(ref cwd) = request.cwd
             && (cwd.is_empty() || !cwd.starts_with('/') || cwd.contains('\0'))
         {
             return Err("cwd must be an absolute path without NUL bytes".into());
+        }
+
+        if request.validate_only {
+            return Ok(());
         }
 
         let agentd_owned = tls::installed_env_keys();
@@ -354,14 +362,15 @@ impl LiveExecDefaults {
             self.removed_env.remove(&key);
             self.env_overrides.insert(key, value);
         }
-        if let Some(cwd) = request.cwd {
-            self.default_cwd = Some(cwd);
+        if request.clear_cwd || request.cwd.is_some() {
+            self.default_cwd = request.cwd;
+            self.clear_cwd = request.clear_cwd;
         }
         Ok(())
     }
 
     fn prepare_exec(&self, config: &AgentdConfig, req: &mut ExecRequest) -> Vec<String> {
-        if req.cwd.is_none() {
+        if req.cwd.is_none() && !self.clear_cwd {
             req.cwd = self
                 .default_cwd
                 .clone()
@@ -661,6 +670,7 @@ pub async fn run(
             init_observation: boot_console.init_observation,
             restore_tcp_reset_version: crate::network_reset::supported().then_some(1),
             freeze_resources_version: Some(1),
+            private_exec_defaults: true,
         },
     )
     .map_err(|e| AgentdError::ExecSession(format!("encode ready: {e}")))?;
@@ -3736,7 +3746,9 @@ fn private_lifecycle_message(message: &Message) -> bool {
     message.id == u32::MAX
         && matches!(
             message.t,
-            MessageType::WorkloadFreeze | MessageType::WorkloadThaw
+            MessageType::WorkloadFreeze
+                | MessageType::WorkloadThaw
+                | MessageType::ExecDefaultsUpdate
         )
         && message.flags == message.t.flags()
 }
@@ -7529,6 +7541,7 @@ mod tests {
                     env_set: vec!["GOOD=1".into(), "MISSING_EQUALS".into()],
                     env_remove: vec!["OLD".into()],
                     cwd: Some("/next".into()),
+                    ..Default::default()
                 })
                 .is_err()
         );
@@ -7542,6 +7555,7 @@ mod tests {
                 env_set: vec!["MODE=prod".into()],
                 env_remove: vec!["LEGACY".into(), "PATH".into()],
                 cwd: Some("/workspace".into()),
+                ..Default::default()
             })
             .unwrap();
 
@@ -7571,6 +7585,7 @@ mod tests {
                 env_set: vec!["LEGACY=restored".into()],
                 env_remove: Vec::new(),
                 cwd: None,
+                ..Default::default()
             })
             .unwrap();
         assert!(!defaults.removed_env.contains("LEGACY"));
@@ -7637,6 +7652,7 @@ mod tests {
                 env_set: vec!["MODE=prod".into()],
                 env_remove: vec!["OLD".into()],
                 cwd: Some("/srv".into()),
+                ..Default::default()
             },
         )
         .unwrap();

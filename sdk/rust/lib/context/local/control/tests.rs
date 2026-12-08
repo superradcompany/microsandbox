@@ -311,6 +311,7 @@ mod unix {
                                             runtime_boot_id: "labels-boot".into(),
                                             config_delta: mode >= 5,
                                             caller_overrides_delta: false,
+                                            guest_exec_defaults: false,
                                             exec_defaults: mode == 9,
                                         },
                                     )
