@@ -3422,4 +3422,240 @@ mod tests {
 
         dns_server.abort();
     }
+
+    #[tokio::test]
+    async fn tcp_proxy_plain_http_revalidates_expired_binding_with_fragmented_headers_over_16kib() {
+        use crate::engine::tcp::connection::ProxyConnectState;
+        use crate::engine::tcp::proxy::TcpProxy;
+        use crate::engine::tcp::upstream::UpstreamTcpTarget;
+        use crate::secrets::config::SecretsConfig;
+        use bytes::Bytes;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+
+        let (upstream_dns, hits, dns_server) = spawn_mock_a_dns(Ipv4Addr::LOCALHOST).await;
+
+        let mut forwarder = forwarder_over(&[upstream_dns]).await;
+        let inner = Arc::get_mut(&mut forwarder).unwrap();
+        let policy = Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap());
+        inner.network_policy = policy.clone();
+        inner.config = Arc::new(NormalizedDnsConfig {
+            rebind_protection: false,
+            nameservers: Vec::new(),
+            query_timeout: Duration::from_millis(300),
+        });
+        let (_tx, dns_handle) = watch::channel(Some(forwarder.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = listener.local_addr().unwrap();
+        let sink = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+
+        // Build a valid HTTP/1.1 header block crossing 16 KiB (~20 KiB) and send in 4 KiB chunks.
+        let mut request = b"GET /large-headers HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+        let pad_val = "v".repeat(1024);
+        for i in 0..20 {
+            request.extend_from_slice(format!("X-Pad-{i:02}: {pad_val}\r\n").as_bytes());
+        }
+        request.extend_from_slice(b"\r\n");
+        assert!(request.len() > 20 * 1024 && request.len() < 64 * 1024);
+
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(16);
+        let (to_tx, _to_rx) = mpsc::channel::<Bytes>(8);
+        for chunk in request.chunks(4096) {
+            from_tx.send(Bytes::copy_from_slice(chunk)).await.unwrap();
+        }
+        drop(from_tx);
+
+        TcpProxy::new(
+            None,
+            sink_addr,
+            UpstreamTcpTarget::direct(sink_addr),
+            from_rx,
+            to_tx,
+            forwarder.shared.clone(),
+            policy,
+            Arc::new(SecretsConfig::default()),
+            None,
+            true,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            dns_handle,
+        )
+        .run()
+        .await;
+
+        let wire = tokio::time::timeout(Duration::from_secs(2), sink)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire, request);
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+
+        dns_server.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_proxy_plain_http_streams_server_replies_while_dns_revalidation_is_pending() {
+        use crate::engine::tcp::connection::ProxyConnectState;
+        use crate::engine::tcp::proxy::TcpProxy;
+        use crate::engine::tcp::upstream::UpstreamTcpTarget;
+        use crate::secrets::config::SecretsConfig;
+        use bytes::Bytes;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::{Notify, mpsc};
+
+        // Gated mock DNS server: signals when the revalidation query arrives, then
+        // holds the DNS reply until the test releases it.
+        let dns_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_dns = dns_socket.local_addr().unwrap();
+        let dns_started = Arc::new(Notify::new());
+        let release_dns = Arc::new(Notify::new());
+        let dns_started_task = dns_started.clone();
+        let release_dns_task = release_dns.clone();
+        let dns_server = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (len, peer) = dns_socket.recv_from(&mut buf).await.unwrap();
+                dns_started_task.notify_one();
+                release_dns_task.notified().await;
+                let query = Message::from_bytes(&buf[..len]).unwrap();
+                let mut response = make_response(&query);
+                response.add_answer(Record::from_rdata(
+                    query.queries[0].name().clone(),
+                    60,
+                    RData::A(A::from(Ipv4Addr::LOCALHOST)),
+                ));
+                dns_socket
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut forwarder = forwarder_over(&[upstream_dns]).await;
+        let inner = Arc::get_mut(&mut forwarder).unwrap();
+        let policy = Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap());
+        inner.network_policy = policy.clone();
+        inner.config = Arc::new(NormalizedDnsConfig {
+            rebind_protection: false,
+            nameservers: Vec::new(),
+            query_timeout: Duration::from_secs(5),
+        });
+        let (_tx, dns_handle) = watch::channel(Some(forwarder.clone()));
+
+        let req1_received = Arc::new(Notify::new());
+        let send_reply1 = Arc::new(Notify::new());
+        let req1_received_task = req1_received.clone();
+        let send_reply1_task = send_reply1.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = listener.local_addr().unwrap();
+        let sink = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            received.extend_from_slice(&buf[..n]);
+            req1_received_task.notify_one();
+
+            // Wait until req2 is blocked in DNS revalidation, then send req1's reply.
+            send_reply1_task.notified().await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nreply")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+
+        assert!(forwarder.shared.cache_resolved_hostname(
+            "example.com",
+            ResolvedHostnameFamily::Ipv4,
+            [sink_addr.ip()],
+            Duration::from_secs(60),
+        ));
+
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
+        let (to_tx, mut to_rx) = mpsc::channel::<Bytes>(8);
+        let proxy = tokio::spawn(
+            TcpProxy::new(
+                None,
+                sink_addr,
+                UpstreamTcpTarget::direct(sink_addr),
+                from_rx,
+                to_tx,
+                forwarder.shared.clone(),
+                policy,
+                Arc::new(SecretsConfig::default()),
+                None,
+                true,
+                Arc::new(ProxyConnectState::new()),
+                None,
+                dns_handle,
+            )
+            .run(),
+        );
+
+        let req1 = b"GET /one HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let req2 = b"GET /two HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        from_tx.send(Bytes::from_static(req1)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), req1_received.notified())
+            .await
+            .unwrap();
+
+        // Expire the DNS cache entry, then send req2 so the relay enters async DNS revalidation.
+        forwarder
+            .shared
+            .clear_resolved_hostname("example.com", ResolvedHostnameFamily::Ipv4);
+        assert!(forwarder.shared.cache_resolved_hostname(
+            "example.com",
+            ResolvedHostnameFamily::Ipv4,
+            [sink_addr.ip()],
+            Duration::from_millis(20),
+        ));
+        wait_for_hostname_expiry(&forwarder.shared, sink_addr.ip(), "example.com").await;
+
+        from_tx.send(Bytes::from_static(req2)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), dns_started.notified())
+            .await
+            .unwrap();
+
+        // Trigger req1's upstream reply while DNS for req2 is still blocked.
+        send_reply1.notify_one();
+        let resp = tokio::time::timeout(Duration::from_secs(1), to_rx.recv())
+            .await
+            .expect("server reply for earlier request must not stall behind pending DNS")
+            .unwrap();
+        assert_eq!(
+            &resp[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nreply"
+        );
+
+        // Now release DNS and verify req2 is forwarded cleanly.
+        release_dns.notify_one();
+        drop(from_tx);
+
+        tokio::time::timeout(Duration::from_secs(2), proxy)
+            .await
+            .unwrap()
+            .unwrap();
+        let wire = tokio::time::timeout(Duration::from_secs(2), sink)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = req1.to_vec();
+        expected.extend_from_slice(req2);
+        assert_eq!(wire, expected);
+
+        dns_server.abort();
+    }
 }

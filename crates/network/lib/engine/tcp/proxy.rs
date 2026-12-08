@@ -48,6 +48,10 @@ const CONNECT_RESP_LIMIT: usize = 8192;
 /// Max bytes to buffer while peeking for the ClientHello's SNI.
 pub(crate) const PEEK_BUF_SIZE: usize = 16384;
 
+/// Max bytes to buffer when revalidating a plain-HTTP `Host` header after
+/// DNS cache expiry, matching `SecretsHandler`'s 64 KiB HTTP header limit.
+const HTTP_HOST_REVALIDATION_MAX_BYTES: usize = 64 * 1024;
+
 /// Upper bound on time spent buffering the first flight before
 /// falling back to a cache-only egress decision.
 pub(crate) const PEEK_BUDGET: Duration = Duration::from_secs(5);
@@ -273,7 +277,7 @@ impl TcpProxy {
                 initial_buf = peek_for_http_request(
                     &mut from_smoltcp,
                     initial_buf,
-                    PEEK_BUF_SIZE,
+                    HTTP_HOST_REVALIDATION_MAX_BYTES,
                     PEEK_BUDGET.saturating_sub(peek_started.elapsed()),
                 )
                 .await;
@@ -589,25 +593,79 @@ impl TcpProxy {
                             }
                             // No handler (no secrets / TLS) is the common path: forward
                             // the chunk borrowed, with no per-chunk allocation or copy.
+                            // While an async DNS revalidation is pending inside
+                            // `substitute_async`, keep draining server -> guest replies
+                            // so earlier pipelined HTTP/1 requests or other HTTP/2
+                            // streams are not stalled behind DNS.
+                            let mut relay_closed = false;
                             let out: Cow<[u8]> = match secrets_handler.as_mut() {
-                                Some(h) => match h.substitute_async(&bytes, &dns_forwarder).await {
-                                    Ok(cow) => cow,
-                                    Err(action) => {
-                                        if matches!(action, SecretViolationAction::BlockAndTerminate)
-                                        {
-                                            shared.trigger_termination();
-                                        } else if shared.secret_deny_response_enabled()
-                                            && !upstream_response_started
-                                            && let Some(response) = h.http1_violation_response(shared.secret_deny_message())
-                                        {
-                                            let _ = to_smoltcp.send(Bytes::from(response)).await;
-                                            shared.proxy_wake.wake();
+                                Some(h) => {
+                                    let mut pending_observations: Vec<Bytes> = Vec::new();
+                                    let mut pending_observation_bytes = 0usize;
+                                    let sub_res = {
+                                        let sub_fut = h.substitute_async(&bytes, &dns_forwarder);
+                                        tokio::pin!(sub_fut);
+                                        loop {
+                                            tokio::select! {
+                                                res = &mut sub_fut => break Some(res),
+                                                server_res = server_rx.read(&mut server_buf) => {
+                                                    match server_res {
+                                                        Ok(0) => {
+                                                            relay_closed = true;
+                                                            break None;
+                                                        }
+                                                        Ok(n) => {
+                                                            upstream_response_started = true;
+                                                            late_connect_state = None;
+                                                            let chunk = Bytes::copy_from_slice(&server_buf[..n]);
+                                                            if pending_observation_bytes < HTTP_HOST_REVALIDATION_MAX_BYTES {
+                                                                pending_observation_bytes += chunk.len();
+                                                                pending_observations.push(chunk.clone());
+                                                            }
+                                                            if to_smoltcp.send(chunk).await.is_err() {
+                                                                relay_closed = true;
+                                                                break None;
+                                                            }
+                                                            shared.proxy_wake.wake();
+                                                        }
+                                                        Err(e) => {
+                                                            tracing::debug!(dst = %connect_dst, error = %e, "read from server failed");
+                                                            relay_closed = true;
+                                                            break None;
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
-                                        break;
+                                    };
+                                    for chunk in pending_observations {
+                                        h.observe_upstream(&chunk);
                                     }
-                                },
+                                    let Some(sub_res) = sub_res else {
+                                        break;
+                                    };
+                                    match sub_res {
+                                        Ok(cow) => cow,
+                                        Err(action) => {
+                                            if matches!(action, SecretViolationAction::BlockAndTerminate)
+                                            {
+                                                shared.trigger_termination();
+                                            } else if shared.secret_deny_response_enabled()
+                                                && !upstream_response_started
+                                                && let Some(response) = h.http1_violation_response(shared.secret_deny_message())
+                                            {
+                                                let _ = to_smoltcp.send(Bytes::from(response)).await;
+                                                shared.proxy_wake.wake();
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
                                 None => Cow::Borrowed(&bytes),
                             };
+                            if relay_closed {
+                                break;
+                            }
                             if !out.is_empty() {
                                 if let Err(e) = server_tx.write_all(&out).await {
                                     tracing::debug!(dst = %connect_dst, error = %e, "write to server failed");
