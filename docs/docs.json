@@ -237,6 +237,7 @@
             "pages": [
               "cloud/overview",
               "cloud/connect",
+              "cloud/services",
               "cloud/pricing",
               "cloud/limitations"
             ]
