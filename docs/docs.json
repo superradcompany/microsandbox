@@ -240,15 +240,10 @@
             "pages": [
               "cloud/overview",
               "cloud/connect",
+              "cloud/services",
+              "cloud/audit-logs",
               "cloud/pricing",
               "cloud/limitations"
-            ]
-          },
-          {
-            "group": "Cloud features",
-            "pages": [
-              "cloud/services",
-              "cloud/audit-logs"
             ]
           },
           {
@@ -256,8 +251,6 @@
             "icon": "book-open",
             "pages": [
               "api-reference/overview",
-              "api-reference/service-gateway-errors",
-              "api-reference/service-audit-events",
               {
                 "group": "API keys",
                 "icon": "key",
@@ -274,6 +267,15 @@
                   "source": "/api-reference/openapi.personal.json",
                   "directory": "api-reference/personal"
                 },
+                "expanded": false
+              },
+              {
+                "group": "Services",
+                "icon": "globe",
+                "pages": [
+                  "api-reference/service-gateway-errors",
+                  "api-reference/service-audit-events"
+                ],
                 "expanded": false
               }
             ],
