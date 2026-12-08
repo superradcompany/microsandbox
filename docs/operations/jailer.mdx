@@ -4,6 +4,8 @@ description: Set up the Linux jailer and run a sandbox with host-process confine
 icon: "shield-halved"
 ---
 
+<Tooltip tip="The jailer runs on a local Linux host with KVM and the supervisor."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
 Use `linux-jail-v1` to add a Linux isolation boundary around the process that runs each microVM. The local supervisor checks host readiness before accepting work. It returns `unsupported_isolation_profile` if it cannot enforce the profile.
 
 <Note>
@@ -12,11 +14,11 @@ Use `linux-jail-v1` to add a Linux isolation boundary around the process that ru
 
 ## Run a jailed sandbox
 
-Once you've [set up the Linux host](#set-up-the-linux-host), select the jailer when you create or restore the sandbox. The examples require the supervisor service to be running.
+Once you've [set up the Linux host](#set-up-the-linux-host), select the jailer when you create or restore the sandbox. The examples require the supervisor service to be running. If your CLI is configured for the cloud, [switch to the local backend](/cloud/connect#switch-back) first.
 
 <CodeGroup>
 ```bash CLI
-msb --local create --name jail-demo \
+msb create --name jail-demo \
   --supervised --require-running \
   --isolation-profile linux-jail-v1 alpine
 ```
@@ -35,9 +37,9 @@ let sandbox = Sandbox::builder("jail-demo")
 Run a command inside the sandbox, then clean it up:
 
 ```bash
-msb --local exec jail-demo -- uname -a
-msb --local stop jail-demo
-msb --local remove jail-demo
+msb exec jail-demo -- uname -a
+msb stop jail-demo
+msb remove jail-demo
 ```
 
 ## Set up the Linux host
@@ -102,7 +104,7 @@ Keep your Microsandbox home under a private directory owned by your user. The su
   </Step>
 
   <Step title="Configure the jailer">
-    Check `MSB_BACKEND=local msb supervisor status` before editing the configuration. If a background supervisor is already running for this home, let its workloads and pending operations finish, stop any remaining supervised sandboxes, then run `MSB_BACKEND=local msb supervisor stop`. The existing process holds the home lock until it exits.
+    Check `msb supervisor status` before editing the configuration. If a background supervisor is already running for this home, let its workloads and pending operations finish, stop any remaining supervised sandboxes, then run `msb supervisor stop`. The existing process holds the home lock until it exits.
 
     Add the following settings to `~/.microsandbox/config.json`. Replace both occurrences of `<uid>` with the output of `id -u`, and replace `<user>` with your username. Include `bundle_directory` if you mounted a dedicated filesystem. Omit it when using the default bundle directory.
 
@@ -197,7 +199,7 @@ Keep your Microsandbox home under a private directory owned by your user. The su
   <Step title="Check that the jailer is ready">
     ```bash
     msb doctor
-    MSB_BACKEND=local msb supervisor status
+    msb supervisor status
     ```
 
     When status shows `Isolation profiles: none, linux-jail-v1`, [run a jailed sandbox](#run-a-jailed-sandbox). If `linux-jail-v1` is missing, see [Troubleshooting](#troubleshooting).
@@ -220,7 +222,7 @@ TLS interception and `--secret` substitution are unavailable with `linux-jail-v1
 
 ## Troubleshooting
 
-Start with `msb doctor` and `MSB_BACKEND=local msb supervisor status`. When the supervisor refuses an isolation profile, check the service journal for the reason:
+Start with `msb doctor` and `msb supervisor status`. When the supervisor refuses an isolation profile, check the service journal for the reason:
 
 ```bash
 journalctl --user -u msb-supervisor.service -n 50 --no-pager

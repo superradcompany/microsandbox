@@ -4,6 +4,8 @@ description: Keep local sandboxes running across client exits and manage their l
 icon: "tower-control"
 ---
 
+<Tooltip tip="The local supervisor manages sandboxes on this machine."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
 Use the local supervisor when a sandbox should keep running after your CLI or SDK client exits. Microsandbox starts one supervisor per local home when you first request supervised mode.
 
 <Note>
@@ -12,9 +14,11 @@ Use the local supervisor when a sandbox should keep running after your CLI or SD
 
 ## Create a supervised sandbox
 
+If your CLI is configured for the cloud, [switch to the local backend](/cloud/connect#switch-back) before running these commands.
+
 <CodeGroup>
 ```bash CLI
-msb --local create --name supervised-demo --supervised alpine
+msb create --name supervised-demo --supervised alpine
 ```
 
 ```typescript TypeScript
@@ -69,20 +73,18 @@ sandbox = Microsandbox::Sandbox.builder("supervised-demo")
 Connect to the sandbox from a later invocation. When you're done, stop and remove it:
 
 ```bash
-msb --local exec supervised-demo -- echo "Still running"
-msb --local stop supervised-demo
-msb --local remove supervised-demo
+msb exec supervised-demo -- echo "Still running"
+msb stop supervised-demo
+msb remove supervised-demo
 ```
 
 New local sandboxes use direct mode by default. You can select supervised mode on create with any of the examples above. The CLI and Rust, TypeScript, Python, and Go SDKs also expose supervised restore. The Ruby example uses the SDK from the RC.2 source.
 
 <Accordion title="Restore with supervision">
-  Use `msb --local restore SNAPSHOT --name restored-demo --supervised` to start a supervised sandbox from a snapshot. Add `--require-running` when a service manager starts the supervisor. Omit the ownership flags to restore in direct mode, or pass `--direct` to choose that mode explicitly.
+  Use `msb restore SNAPSHOT --name restored-demo --supervised` to start a supervised sandbox from a snapshot. Add `--require-running` when a service manager starts the supervisor. Omit the ownership flags to restore in direct mode, or pass `--direct` to choose that mode explicitly.
 </Accordion>
 
 ## Manage the supervisor
-
-Supervisor commands use the configured backend. If your CLI defaults to the cloud, set `MSB_BACKEND=local` for these commands.
 
 ```bash
 msb supervisor status
