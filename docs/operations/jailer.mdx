@@ -14,7 +14,7 @@ Use `linux-jail-v1` to add a Linux isolation boundary around the process that ru
 
 ## Run a jailed sandbox
 
-Once you've [set up the Linux host](#set-up-the-linux-host), select the jailer when you create or restore the sandbox. The examples require the supervisor service to be running. If your CLI is configured for the cloud, [switch to the local backend](/cloud/connect#switch-back) first.
+Once you've [set up the Linux host](#set-up-the-linux-host), select the jailer when you create or restore the sandbox. The examples require the supervisor service to be running.
 
 <CodeGroup>
 ```bash CLI
@@ -43,6 +43,8 @@ msb remove jail-demo
 ```
 
 ## Set up the Linux host
+
+The setup steps require a local backend. If your CLI normally uses the cloud, [switch back to local](/cloud/connect#switch-back) first. If an administrator has selected a managed remote profile, use a host configured for [local supervisor commands](/operations/supervisor#create-a-supervised-sandbox).
 
 The steps below use Ubuntu 24.04, systemd, and the default Microsandbox home at `~/.microsandbox`. Run `msb doctor` first to check KVM access. The Linux CLI bundle installs `msb`, `msb-jailer`, and `msb-jail-runtime` together in `~/.microsandbox/bin`. If you use a custom install, use its absolute `msb` path in the AppArmor profile and systemd unit below.
 

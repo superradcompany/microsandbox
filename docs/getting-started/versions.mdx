@@ -42,6 +42,25 @@ finally { Remove-Item Env:MSB_INSTALL_CHANNEL }
 ```
 </CodeGroup>
 
+### Try a release candidate in a separate home
+
+<Tooltip tip="Runs the sandbox on your machine, even when your CLI usually uses the cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+On macOS (Apple Silicon) or Linux with KVM, use Node.js 22 or later to try `v0.9.0-rc.2` in a separate home. Your usual sandbox data and CLI shortcuts stay in place.
+
+```bash
+rc_home=$(mktemp -d "$HOME/.msb-rc.XXXXXX") &&
+  env -u MSB_PATH -u MSB_LIBKRUNFW_PATH \
+  MSB_HOME="$rc_home" \
+  MSB_CONFIG_PATH="$rc_home/config.json" \
+  npx -y microsandbox@0.9.0-rc.2 --local run alpine \
+    -- echo "Hello from a microVM"
+```
+
+The command prints `Hello from a microVM`. Microsandbox removes the sandbox when the command exits and keeps its image cache in the new directory.
+
+To keep a sandbox running across client exits, see [Supervisor](/operations/supervisor). To add Linux host-process isolation, follow the [Jailer guide](/operations/jailer), which covers the standalone CLI bundle and the required host setup.
+
 ## Selection behavior
 
 Both installers accept `MSB_INSTALL_CHANNEL` and `MSB_INSTALL_VERSION`. Flags override the corresponding environment variable. Do not combine a channel and an exact version. The RC channel selects the highest published `X.Y.Z-rc.N` version, ignores drafts and other prereleases, and excludes candidates at or below a published stable version. If no active candidate exists, or its platform bundle is missing, installation fails without falling back to stable. Exact version selection can still install an older candidate.

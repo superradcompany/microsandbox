@@ -1,40 +1,42 @@
 ---
 title: Operations
 sidebarTitle: Overview
-description: Try the Microsandbox v0.9 release candidate and learn when to use direct mode, the supervisor, or the Linux jailer.
+description: Configure, monitor, and tune local Microsandbox hosts and choose how sandboxes run.
 icon: "compass"
 ---
 
-## Try `v0.9.0-rc.2`
+Use these guides to configure and maintain Microsandbox on your own hosts. Run your first sandbox with the [Quickstart](/getting-started/quickstart), or see [Versions](/getting-started/versions) to try a release candidate.
 
-<Tooltip tip="Runs the sandbox on your machine, even when your CLI usually uses the cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+## Configure and monitor hosts
 
-On macOS (Apple Silicon) or Linux with KVM, use Node.js 22 or later to try the RC in a separate home. Your usual sandbox data and CLI shortcuts stay in place.
+<CardGroup cols={3}>
+  <Card title="Configuration" icon="sliders" href="/operations/configuration">
+    Set host defaults and see which settings take precedence.
+  </Card>
+  <Card title="Observability" icon="gauge" href="/observability/msb-metrics">
+    Export sandbox CPU, memory, disk, and network metrics to OpenTelemetry.
+  </Card>
+  <Card title="Performance" icon="bolt" href="/sandboxes/optimization">
+    Measure your workload and tune storage, CPU placement, and memory.
+  </Card>
+</CardGroup>
 
-```bash
-rc_home=$(mktemp -d "$HOME/.msb-rc.XXXXXX") &&
-  env -u MSB_PATH -u MSB_LIBKRUNFW_PATH \
-  MSB_HOME="$rc_home" \
-  MSB_CONFIG_PATH="$rc_home/config.json" \
-  npx -y microsandbox@0.9.0-rc.2 --local run alpine \
-    -- echo "Hello from a microVM"
-```
+## Choose how sandboxes run
 
-The command prints `Hello from a microVM`. Microsandbox removes the sandbox when the command exits and keeps its image cache in the new directory. For the standalone CLI or Windows installation, see [Install an exact version](/getting-started/versions#install-an-exact-version). For the additional Linux binaries and host setup needed for `linux-jail-v1`, follow the [Jailer guide](/operations/jailer).
+Local sandboxes use direct mode by default. Opt into supervision for long-lived workloads or add the Linux jailer when you need an extra boundary around each VM process.
 
-## Choose a local sandbox mode
+<CardGroup cols={3}>
+  <Card title="Sandbox lifecycle" icon="box" href="/sandboxes/lifecycle">
+    Create, stop, restart, and remove sandboxes in direct mode.
+  </Card>
+  <Card title="Supervisor" icon="tower-control" href="/operations/supervisor">
+    Keep sandboxes running across client exits and recover work after a supervisor restart.
+  </Card>
+  <Card title="Jailer" icon="shield-halved" href="/operations/jailer">
+    Set up host-process confinement for supervised sandboxes on Linux.
+  </Card>
+</CardGroup>
 
-| Mode | When to use it |
-| --- | --- |
-| **Direct** (default) | Run local sandboxes without a background supervisor. See [Sandbox lifecycle](/sandboxes/lifecycle). |
-| **Supervised** | Keep sandboxes running across client exits and recover lifecycle operations after a supervisor restart. See [Supervisor](/operations/supervisor). |
-| **Supervised with the Linux jailer** | Add a host-side isolation boundary around each VM process. See [Jailer](/operations/jailer) for Linux host setup. |
+## Troubleshoot a host
 
-The Supervisor and Jailer guides cover the features as shipped in `v0.9.0-rc.2`.
-
-## Configure and monitor the host
-
-- [Configuration](/operations/configuration) explains how file, environment, CLI, and SDK settings combine.
-- [Metrics](/observability/msb-metrics) covers live CPU and memory usage.
-- [Optimization](/sandboxes/optimization) covers startup time and resource usage.
-- Troubleshoot local hosts on [Linux](/troubleshooting/linux), [macOS](/troubleshooting/macos), or [Windows](/troubleshooting/windows).
+Run `msb doctor` to check host capabilities and runtime setup. For platform-specific fixes, see [Linux](/troubleshooting/linux), [macOS](/troubleshooting/macos), or [Windows](/troubleshooting/windows). To investigate a running sandbox, see [Logs](/sandboxes/logs).
