@@ -4,7 +4,7 @@ description: Save files or running workloads and restore them into new sandboxes
 icon: "code-branch"
 ---
 
-<Tooltip tip="Cloud supports disk snapshots from stopped persistent sandboxes and disk restore. Full snapshots, forking, groups, and local archives are not yet available on cloud."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Cloud supports disk snapshot groups, live disk capture on persistent sandboxes, and disk restore. Full snapshots, forking, and local archives are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 Save a prepared sandbox and reuse it as a starting point. A `Snapshot` is a history of immutable checkpoints. Spawn from the group to use its current head, or select a `Checkpoint` to start from that exact capture. Each child gets its own sandbox. On the CLI, use `msb create --from-snapshot` or `msb run --from-snapshot`.
 
@@ -44,7 +44,7 @@ Older runtimes that cannot enforce disabled nesting require an upgrade. On Intel
 
 ## Disk snapshots
 
-Use disk snapshots for installed dependencies, prepared workspaces, and saved files. The walkthrough uses a local snapshot group. On cloud, capture a stopped persistent sandbox and use the individual checkpoint. See [guest flushing](#guest-flushing) for how microsandbox handles pending writes.
+Use disk snapshots for installed dependencies, prepared workspaces, and saved files. Both local and persistent cloud sandboxes support disk snapshot groups. See [guest flushing](#guest-flushing) for how microsandbox handles pending writes.
 
 <Steps>
 <Step title="Prepare">
@@ -889,7 +889,7 @@ External files deleted while still open, and special files, can prevent capture.
 
 ## Manage snapshots
 
-These operations apply to disk and full snapshots. Cloud supports basic disk snapshot management; groups, archives, verification, and disk maintenance below are local-only.
+These operations apply to disk and full snapshots. Cloud supports disk snapshot groups and checkpoint management; archives, verification, and disk maintenance below are local-only.
 
 ### Restore progress
 
