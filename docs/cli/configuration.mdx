@@ -223,6 +223,22 @@ mounts:
 
 All mount kinds accept `readonly`, `noexec`, `nosuid`, and `nodev`. `stat_virtualization`, `host_permissions`, and paired `uid`/`gid` apply only to bind and directory-backed named mounts. Ownership changes only the guest fallback for files without a per-file stat override; it does not change host inode ownership. Duplicate guest targets are rejected.
 
+Every `target` must be an absolute guest path, such as `/root/project`. microsandbox does not expand `~`.
+
+Named mounts in a Sandboxfile do not accept `kind`, `size`, or `quota`. To mount a disk-backed named volume, create it first with [`msb volume create`](/cli/volume-commands#msb-volume-create), then reference it by name:
+
+<CodeGroup>
+```bash Shell
+msb volume create docker-data --kind disk --size 20G
+```
+
+```yaml YAML
+mounts:
+  - named: docker-data
+    target: "/var/lib/docker"
+```
+</CodeGroup>
+
 ### Rootfs patches
 
 Patch files run first in listed order, followed by inline patches:
