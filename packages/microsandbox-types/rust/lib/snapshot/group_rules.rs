@@ -1,5 +1,4 @@
-//! Shared snapshot group and member naming rules enforced identically by both
-//! local runtime histories and cloud snapshot groups.
+//! Naming rules for snapshot groups and members, shared by the local and cloud backends.
 
 use super::SnapshotId;
 
@@ -19,7 +18,7 @@ pub const MAX_SNAPSHOT_NAME_BYTES: usize = 128;
 /// Enforces portable ASCII naming across Unix, Windows, CLI selectors, and cloud
 /// HTTP routes: `1..=128` ASCII letters, digits, `-`, `_`, or `.`, starting with
 /// an ASCII letter or digit, not ending with `.`, and not using reserved Windows
-/// device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+/// device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`).
 pub fn validate_snapshot_selector_name(name: &str, kind: &str) -> Result<(), String> {
     let first = name.as_bytes().first().copied();
     if name.len() > MAX_SNAPSHOT_NAME_BYTES
@@ -30,7 +29,7 @@ pub fn validate_snapshot_selector_name(name: &str, kind: &str) -> Result<(), Str
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
     {
         return Err(format!(
-            "invalid {kind} '{name}': use 1–{MAX_SNAPSHOT_NAME_BYTES} ASCII letters, digits, '-', '_' or '.', start with a letter or digit, and do not end with '.'"
+            "invalid {kind} '{name}': use 1 to {MAX_SNAPSHOT_NAME_BYTES} ASCII letters, digits, '-', '_' or '.', start with a letter or digit, and do not end with '.'"
         ));
     }
 
@@ -72,6 +71,18 @@ pub fn validate_snapshot_group_name(name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Parse a qualified `group:member` selector if both parts satisfy selector naming rules.
+pub fn parse_snapshot_group_member(selector: &str) -> Option<(&str, &str)> {
+    let (group, member) = selector.split_once(':')?;
+    if validate_snapshot_group_name(group).is_ok()
+        && validate_snapshot_selector_name(member, "snapshot selector").is_ok()
+    {
+        Some((group, member))
+    } else {
+        None
+    }
 }
 
 //--------------------------------------------------------------------------------------------------

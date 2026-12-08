@@ -11,9 +11,9 @@ use microsandbox_types::{
     CloudCheckpointRemoveResult, CloudCreateSnapshotRequest, CloudHeadUpdate,
     CloudHeadUpdateReason, CloudPaginated, CloudSnapshot, CloudSnapshotDetails,
     CloudSnapshotGroupInfo, CloudSnapshotGroupMode, CloudSnapshotGroupRemoveResult,
-    CloudSnapshotGroupSummary, CloudSnapshotGroupTarget, CloudSnapshotLocation,
-    CloudSnapshotOperation, CloudSnapshotOperationStatus, CloudSnapshotSourceStatus,
-    CloudSnapshotSpec, CloudUpdateSnapshotGroupRequest,
+    CloudSnapshotGroupTarget, CloudSnapshotLocation, CloudSnapshotOperation,
+    CloudSnapshotOperationStatus, CloudSnapshotSourceStatus, CloudSnapshotSpec,
+    CloudUpdateSnapshotGroupRequest,
 };
 use serde::Serialize;
 
@@ -89,9 +89,6 @@ impl SnapshotOps for RemoteContext {
         options: CheckpointRemoveOptions,
     ) -> BoxFuture<'a, MicrosandboxResult<CheckpointRemoveResult>> {
         Box::pin(async move {
-            // Cloud snapshots reference immutable object-storage layers that are refcounted
-            // server-side, so removing any checkpoint never blocks on or breaks dependent
-            // checkpoints; `force` therefore has the same safe deletion semantics as default.
             let CheckpointRemoveOptions { force: _ } = options;
 
             if let Some(group) = checkpoint.group() {
@@ -322,12 +319,14 @@ impl SnapshotOps for RemoteContext {
         selector: &'a str,
     ) -> BoxFuture<'a, MicrosandboxResult<HeadUpdate>> {
         Box::pin(async move {
-            if let Some((group, member)) = selector.split_once(':') {
-                if group.is_empty() || member.is_empty() || member.contains(':') {
+            if selector.contains(':') {
+                let Some((group, member)) =
+                    microsandbox_types::snapshot::parse_snapshot_group_member(selector)
+                else {
                     return Err(MicrosandboxError::InvalidConfig(format!(
                         "invalid snapshot head selector: {selector}"
                     )));
-                }
+                };
                 let update = self
                     .set_snapshot_group_head(
                         group,
@@ -355,17 +354,7 @@ impl SnapshotOps for RemoteContext {
         config: SnapshotConfig,
     ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
         Box::pin(async move {
-            if config.guest_flush != microsandbox_types::GuestFlush::Auto {
-                return Err(MicrosandboxError::local_only(Operation::SnapshotOps));
-            }
-            if config.full {
-                return Err(MicrosandboxError::unsupported(
-                    Operation::SnapshotOps,
-                    UnsupportedReason::NotAvailable(
-                        "full snapshots are not supported by the cloud backend".into(),
-                    ),
-                ));
-            }
+            validate_cloud_disk_capture(&config)?;
 
             if config.group.is_some() {
                 return Err(MicrosandboxError::local_only(Operation::SnapshotOps));
@@ -387,17 +376,7 @@ impl SnapshotOps for RemoteContext {
         expected: &'a crate::sandbox::SandboxId,
     ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
         Box::pin(async move {
-            if config.guest_flush != microsandbox_types::GuestFlush::Auto {
-                return Err(MicrosandboxError::local_only(Operation::SnapshotOps));
-            }
-            if config.full {
-                return Err(MicrosandboxError::unsupported(
-                    Operation::SnapshotOps,
-                    UnsupportedReason::NotAvailable(
-                        "full snapshots are not supported by the cloud backend".into(),
-                    ),
-                ));
-            }
+            validate_cloud_disk_capture(&config)?;
 
             if config.group.is_some() {
                 return Err(MicrosandboxError::local_only(Operation::SnapshotOps));
@@ -508,7 +487,7 @@ impl SnapshotOps for RemoteContext {
         reference: SnapshotReference,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
         Box::pin(async move {
-            config.snapshot_reference = Some(reference);
+            config.snapshot_reference = Some(self.resolve_restore_reference(reference).await?);
             Ok(())
         })
     }
@@ -675,7 +654,7 @@ impl RemoteContext {
         decode_json(response, "GET /v1/snapshot-groups/:group").await
     }
 
-    async fn list_all_snapshot_groups(&self) -> MicrosandboxResult<Vec<CloudSnapshotGroupSummary>> {
+    async fn list_all_snapshot_groups(&self) -> MicrosandboxResult<Vec<CloudSnapshotGroupInfo>> {
         let mut groups = Vec::new();
         let mut cursor: Option<String> = None;
 
@@ -692,7 +671,7 @@ impl RemoteContext {
                 .send()
                 .await
                 .map_err(|error| cloud_io_error("GET /v1/snapshot-groups", error))?;
-            let page: CloudPaginated<CloudSnapshotGroupSummary> =
+            let page: CloudPaginated<CloudSnapshotGroupInfo> =
                 decode_json(response, "GET /v1/snapshot-groups").await?;
             groups.extend(page.data);
 
@@ -845,11 +824,57 @@ impl RemoteContext {
         }
     }
 
+    pub(super) async fn resolve_restore_reference(
+        &self,
+        reference: SnapshotReference,
+    ) -> MicrosandboxResult<SnapshotReference> {
+        let SnapshotReference::Auto(selector) = reference else {
+            return Ok(reference);
+        };
+        if looks_like_path(&selector)
+            || looks_like_uuid(&selector)
+            || SnapshotId::new(&selector).is_ok()
+        {
+            return Ok(SnapshotReference::Auto(selector));
+        }
+        if let Some((group, member)) =
+            microsandbox_types::snapshot::parse_snapshot_group_member(&selector)
+        {
+            let snapshot = self.get_group_checkpoint(group, member).await?;
+            return Ok(reference_from_cloud_location(
+                snapshot.into_details().location,
+            ));
+        }
+        if microsandbox_types::snapshot::validate_snapshot_group_name(&selector).is_ok() {
+            match self.get_snapshot_group(&selector).await {
+                Ok(info) => return Ok(SnapshotReference::Id(head_snapshot_uuid(&info)?)),
+                Err(error) if is_snapshot_not_found(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(SnapshotReference::Auto(selector))
+    }
+
     async fn find_snapshot(&self, identifier: &str) -> MicrosandboxResult<CloudSnapshot> {
+        if let Some((group, member)) =
+            microsandbox_types::snapshot::parse_snapshot_group_member(identifier)
+        {
+            return self.get_group_checkpoint(group, member).await;
+        }
         if looks_like_uuid(identifier) {
             match self.find_snapshot_by_id(identifier).await {
                 Err(error) if is_snapshot_not_found(&error) => {}
                 result => return result,
+            }
+        }
+        if microsandbox_types::snapshot::validate_snapshot_group_name(identifier).is_ok() {
+            match self.get_snapshot_group(identifier).await {
+                Ok(info) => {
+                    let head_id = head_snapshot_uuid(&info)?;
+                    return self.find_snapshot_by_id(&head_id).await;
+                }
+                Err(error) if is_snapshot_not_found(&error) => {}
+                Err(error) => return Err(error),
             }
         }
         self.find_snapshot_by_name(identifier).await
@@ -1051,7 +1076,7 @@ pub(super) fn cloud_reference(
     }
 }
 
-fn validate_cloud_group_capture(config: &SnapshotConfig) -> MicrosandboxResult<()> {
+fn validate_cloud_disk_capture(config: &SnapshotConfig) -> MicrosandboxResult<()> {
     if config.guest_flush != microsandbox_types::GuestFlush::Auto {
         return Err(MicrosandboxError::local_only(Operation::SnapshotOps));
     }
@@ -1063,15 +1088,29 @@ fn validate_cloud_group_capture(config: &SnapshotConfig) -> MicrosandboxResult<(
             ),
         ));
     }
+    Ok(())
+}
+
+fn validate_cloud_group_capture(config: &SnapshotConfig) -> MicrosandboxResult<()> {
+    validate_cloud_disk_capture(config)?;
     if config.dest_dir.is_some() {
         return Err(MicrosandboxError::unsupported(
             Operation::SnapshotOps,
             UnsupportedReason::NotAvailable(
-                "snapshot groups are stored in managed cloud storage and do not accept a destination directory".into(),
+                "snapshot groups do not support a destination directory".into(),
             ),
         ));
     }
     Ok(())
+}
+
+fn head_snapshot_uuid(info: &CloudSnapshotGroupInfo) -> MicrosandboxResult<String> {
+    info.head_snapshot_id.clone().ok_or_else(|| {
+        MicrosandboxError::InvalidConfig(format!(
+            "snapshot group '{}' has no selected head",
+            info.name
+        ))
+    })
 }
 
 fn cloud_group_name(reference: &SnapshotReference) -> MicrosandboxResult<&str> {
@@ -1899,7 +1938,6 @@ mod tests {
             .to_string();
         assert_ne!(id_a, id_b);
 
-        // Arrange so server returns the lexicographically larger ID first (e.g. newest-first).
         let ((hi_id, hi_digest, hi_wire), (lo_id, lo_digest, lo_wire)) = if id_a > id_b {
             ((id_a, digest_a, wire_a), (id_b, digest_b, wire_b))
         } else {
@@ -1985,5 +2023,173 @@ mod tests {
         assert_eq!(members.len(), 2);
         assert_eq!(members[0].id(), lo_id);
         assert_eq!(members[1].id(), hi_id);
+    }
+
+    #[tokio::test]
+    async fn restore_and_lookup_resolve_group_head_and_group_member_selectors() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let wire = wire_manifest();
+        let digest = wire.digest().unwrap();
+        let head_uuid = "00000000-0000-0000-0000-000000000301";
+        let member_uuid = "00000000-0000-0000-0000-000000000302";
+        let head_id = microsandbox_types::snapshot::legacy::snapshot_id(&digest)
+            .unwrap()
+            .to_string();
+
+        let member_snap = CloudSnapshot::Disk {
+            snapshot: CloudSnapshotDetails {
+                name: "v1".into(),
+                location: CloudSnapshotLocation::Managed {
+                    id: member_uuid.into(),
+                },
+                sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
+                group: Some("app".into()),
+                parent_digest: None,
+                digest: digest.clone(),
+                size_bytes: 512,
+                manifest: wire.clone(),
+                labels: BTreeMap::new(),
+                created_at: chrono::Utc::now(),
+            },
+        };
+        let group_with_head = CloudSnapshotGroupInfo {
+            id: "00000000-0000-0000-0000-000000000401".into(),
+            name: "app".into(),
+            head: Some(head_id),
+            head_snapshot_id: Some(head_uuid.into()),
+            head_name: Some("v2".into()),
+            checkpoint_count: 2,
+            source: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let headless_group = CloudSnapshotGroupInfo {
+            id: "00000000-0000-0000-0000-000000000402".into(),
+            name: "headless".into(),
+            head: None,
+            head_snapshot_id: None,
+            head_name: None,
+            checkpoint_count: 1,
+            source: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+
+        let member_body = serde_json::to_string(&member_snap).unwrap();
+        let group_body = serde_json::to_string(&group_with_head).unwrap();
+        let headless_body = serde_json::to_string(&headless_group).unwrap();
+        let not_found_body = r#"{"error":"not_found","message":"not found"}"#.to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = crate::test_support::cloud_backend(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "test-key",
+        )
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..7 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut req_line = String::new();
+                stream.read_line(&mut req_line).await.unwrap();
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let (status, body) = match req_line.trim_end() {
+                    "GET /v1/snapshot-groups/app HTTP/1.1" => ("200 OK", group_body.as_str()),
+                    "GET /v1/snapshots/00000000-0000-0000-0000-000000000301 HTTP/1.1" => {
+                        ("200 OK", member_body.as_str())
+                    }
+                    "GET /v1/snapshots/by-name/v1?group=app HTTP/1.1" => {
+                        ("200 OK", member_body.as_str())
+                    }
+                    "GET /v1/snapshot-groups/headless HTTP/1.1" => {
+                        ("200 OK", headless_body.as_str())
+                    }
+                    "GET /v1/snapshot-groups/legacy-snap HTTP/1.1" => {
+                        ("404 Not Found", not_found_body.as_str())
+                    }
+                    other => panic!("unexpected request: {other}"),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        assert_eq!(
+            remote
+                .resolve_restore_reference(SnapshotReference::auto("app"))
+                .await
+                .unwrap(),
+            SnapshotReference::id(head_uuid)
+        );
+        assert_eq!(
+            remote
+                .resolve_restore_reference(SnapshotReference::auto("app:v1"))
+                .await
+                .unwrap(),
+            SnapshotReference::id(member_uuid)
+        );
+        let headless_err = remote
+            .resolve_restore_reference(SnapshotReference::auto("headless"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(headless_err, MicrosandboxError::InvalidConfig(ref m) if m.contains("no selected head")),
+            "expected headless group error, got {headless_err:?}"
+        );
+        assert_eq!(
+            remote
+                .resolve_restore_reference(SnapshotReference::auto("legacy-snap"))
+                .await
+                .unwrap(),
+            SnapshotReference::auto("legacy-snap")
+        );
+        let found_head = remote.find_snapshot("app").await.unwrap();
+        assert_eq!(
+            found_head.details().location,
+            CloudSnapshotLocation::Managed {
+                id: member_uuid.into(),
+            }
+        );
+        let found = remote.find_snapshot("app:v1").await.unwrap();
+        assert_eq!(
+            found.details().location,
+            CloudSnapshotLocation::Managed {
+                id: member_uuid.into(),
+            }
+        );
+        assert_eq!(
+            remote
+                .resolve_restore_reference(SnapshotReference::auto("dir/snap"))
+                .await
+                .unwrap(),
+            SnapshotReference::auto("dir/snap")
+        );
+        assert_eq!(
+            remote
+                .resolve_restore_reference(SnapshotReference::auto(head_uuid))
+                .await
+                .unwrap(),
+            SnapshotReference::auto(head_uuid)
+        );
+        assert_eq!(
+            remote
+                .resolve_restore_reference(SnapshotReference::auto(digest.clone()))
+                .await
+                .unwrap(),
+            SnapshotReference::auto(digest)
+        );
+
+        server.await.unwrap();
     }
 }

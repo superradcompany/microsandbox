@@ -898,7 +898,7 @@ export type CloudCreateSnapshotRequest = {
   /**
    * Snapshot name (optional when `group` is set; server generates one when empty or omitted).
    */
-  name: string;
+  name?: string;
   /**
    * Optional snapshot group target for creating a group or appending a checkpoint.
    */
@@ -934,7 +934,7 @@ export type CloudSnapshotSpec = {
   /**
    * Snapshot name (optional when `group` is set; server generates one when empty or omitted).
    */
-  name: string;
+  name?: string;
   /**
    * Optional snapshot group target for creating a group or appending a checkpoint.
    */
@@ -1121,48 +1121,9 @@ export type CloudSnapshotKind = "disk";
 
 export type CloudUpdateSnapshotGroupRequest = {
   /**
-   * Group member selector (name, UUID, or `snap_...`), or `None` to clear head selection.
+   * Group member selector (name, UUID, or `snap_...`), or `null` to clear head selection.
    */
   head: string | null;
-};
-
-export type CloudSnapshotGroupSummary = {
-  /**
-   * Server-side snapshot group identifier.
-   */
-  id: string;
-  /**
-   * Organization-unique group name.
-   */
-  name: string;
-  /**
-   * Selected head's stable checkpoint ID (`snap_...`), or `None` when headless.
-   */
-  head: string | null;
-  /**
-   * Selected head's group-local checkpoint name, or `None` when headless.
-   */
-  head_name: string | null;
-  /**
-   * Server-side UUID of the selected head snapshot, or `None` when headless.
-   */
-  head_snapshot_id: string | null;
-  /**
-   * Number of retained checkpoints in this group.
-   */
-  checkpoint_count: number;
-  /**
-   * Bound source sandbox metadata, when recorded.
-   */
-  source: CloudSnapshotSourceBinding | null;
-  /**
-   * Creation timestamp.
-   */
-  created_at: string;
-  /**
-   * Last modification timestamp.
-   */
-  updated_at: string;
 };
 
 export type CloudSnapshotGroupInfo = {
@@ -1278,7 +1239,7 @@ export type CloudSnapshotGroupRemoveResult = {
 
 export type CloudCheckpointRemoveResult = {
   /**
-   * Human-readable status message for backward compatibility with legacy delete callers.
+   * Human-readable status message.
    */
   message?: string | null;
   /**

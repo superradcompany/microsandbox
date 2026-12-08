@@ -5,7 +5,7 @@ description: Create snapshots, fork sandboxes, and restore snapshots with the Ru
 keywords: ["Rust SDK", "Rust snapshots", "microsandbox snapshots"]
 ---
 
-<Tooltip tip="Cloud supports disk capture from stopped persistent sandboxes, lookup, listing, removal, and restore. Live capture, full snapshots, groups, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Cloud supports disk snapshot groups, live disk capture on persistent sandboxes, lookup, listing, removal, and restore. Full snapshots, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 Manage local snapshot groups and immutable checkpoints. See the [snapshot guide](/sandboxes/snapshots) for workflows, cloud support and migration.
 
@@ -75,7 +75,7 @@ Open an existing local history directory, including groups captured or imported 
 async fn get(name: impl AsRef<str>) -> MicrosandboxResult<Self>
 ```
 
-Open a named history, including a group with no selected head. Groups are local-only; cloud group operations return unsupported.
+Open a named history, including a group with no selected head. Supported on both local and cloud backends.
 
 #### <span className="msb-recv">Snapshot::</span><span className="msb-hn">list()</span>
 

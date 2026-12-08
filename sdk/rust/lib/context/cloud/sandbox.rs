@@ -241,6 +241,10 @@ impl RemoteContext {
             names.insert(name.clone());
         }
 
+        if let Some(reference) = config.snapshot_reference.take() {
+            config.snapshot_reference = Some(self.resolve_restore_reference(reference).await?);
+        }
+
         // Validate the whole request before provisioning anything. Only the default
         // ensure-exists behavior is resolved here; the wire and retained config use
         // plain named mounts, while the local backend keeps its inline-create path.

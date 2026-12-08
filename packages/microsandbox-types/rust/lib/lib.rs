@@ -55,10 +55,10 @@ pub use cloud::{
     CloudSecretPlannedChange, CloudSecretSource, CloudSecretValue, CloudSecretsConfig,
     CloudService, CloudServiceStatus, CloudServiceTarget, CloudSnapshot, CloudSnapshotDetails,
     CloudSnapshotGroupInfo, CloudSnapshotGroupMode, CloudSnapshotGroupRemoveResult,
-    CloudSnapshotGroupSummary, CloudSnapshotGroupTarget, CloudSnapshotKind, CloudSnapshotLocation,
-    CloudSnapshotOperation, CloudSnapshotOperationStatus, CloudSnapshotSourceBinding,
-    CloudSnapshotSourceStatus, CloudSnapshotSpec, CloudUpdateServiceRequest,
-    CloudUpdateSnapshotGroupRequest, CloudViolationAction, CloudVolumeMount,
+    CloudSnapshotGroupTarget, CloudSnapshotKind, CloudSnapshotLocation, CloudSnapshotOperation,
+    CloudSnapshotOperationStatus, CloudSnapshotSourceBinding, CloudSnapshotSourceStatus,
+    CloudSnapshotSpec, CloudUpdateServiceRequest, CloudUpdateSnapshotGroupRequest,
+    CloudViolationAction, CloudVolumeMount,
 };
 #[doc(hidden)]
 pub use command::{CommandResolutionError, ResolvedCommand, resolve_default_command};

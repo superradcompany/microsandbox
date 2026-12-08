@@ -55,10 +55,10 @@ pub use services::{
 pub use snapshots::{
     CloudCheckpointRemoveResult, CloudCreateSnapshotRequest, CloudHeadUpdate,
     CloudHeadUpdateReason, CloudSnapshot, CloudSnapshotDetails, CloudSnapshotGroupInfo,
-    CloudSnapshotGroupMode, CloudSnapshotGroupRemoveResult, CloudSnapshotGroupSummary,
-    CloudSnapshotGroupTarget, CloudSnapshotKind, CloudSnapshotLocation, CloudSnapshotOperation,
-    CloudSnapshotOperationStatus, CloudSnapshotSourceBinding, CloudSnapshotSourceStatus,
-    CloudSnapshotSpec, CloudUpdateSnapshotGroupRequest,
+    CloudSnapshotGroupMode, CloudSnapshotGroupRemoveResult, CloudSnapshotGroupTarget,
+    CloudSnapshotKind, CloudSnapshotLocation, CloudSnapshotOperation, CloudSnapshotOperationStatus,
+    CloudSnapshotSourceBinding, CloudSnapshotSourceStatus, CloudSnapshotSpec,
+    CloudUpdateSnapshotGroupRequest,
 };
 pub use specs::{
     CloudDiskImageFormat, CloudNetworkSpec, CloudPatch, CloudPullPolicy, CloudRlimit,

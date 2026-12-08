@@ -29,13 +29,13 @@ use crate::{
     CloudSecretPlannedChange, CloudSecretSource, CloudSecretValue, CloudSecretsConfig,
     CloudService, CloudServiceStatus, CloudServiceTarget, CloudSnapshot, CloudSnapshotDetails,
     CloudSnapshotGroupInfo, CloudSnapshotGroupMode, CloudSnapshotGroupRemoveResult,
-    CloudSnapshotGroupSummary, CloudSnapshotGroupTarget, CloudSnapshotKind, CloudSnapshotLocation,
-    CloudSnapshotOperation, CloudSnapshotOperationStatus, CloudSnapshotSourceBinding,
-    CloudSnapshotSourceStatus, CloudSnapshotSpec, CloudUpdateServiceRequest,
-    CloudUpdateSnapshotGroupRequest, CloudViolationAction, CloudVolumeMount, Destination,
-    DestinationGroup, Direction, EnvVar, HandoffInit, HostPermissions, ModificationPolicy,
-    MountOptions, NetworkPolicy, OwnedVolumeStorage, PortRange, Protocol, Rule, SandboxLogLevel,
-    SandboxPolicy, SecretSubstitution, SecurityProfile, StatVirtualization,
+    CloudSnapshotGroupTarget, CloudSnapshotKind, CloudSnapshotLocation, CloudSnapshotOperation,
+    CloudSnapshotOperationStatus, CloudSnapshotSourceBinding, CloudSnapshotSourceStatus,
+    CloudSnapshotSpec, CloudUpdateServiceRequest, CloudUpdateSnapshotGroupRequest,
+    CloudViolationAction, CloudVolumeMount, Destination, DestinationGroup, Direction, EnvVar,
+    HandoffInit, HostPermissions, ModificationPolicy, MountOptions, NetworkPolicy,
+    OwnedVolumeStorage, PortRange, Protocol, Rule, SandboxLogLevel, SandboxPolicy,
+    SecretSubstitution, SecurityProfile, StatVirtualization,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -238,7 +238,6 @@ pub fn cloud_declarations() -> Vec<String> {
         CloudSnapshotOperationStatus::decl(&cfg),
         CloudSnapshotKind::decl(&cfg),
         CloudUpdateSnapshotGroupRequest::decl(&cfg),
-        CloudSnapshotGroupSummary::decl(&cfg),
         CloudSnapshotGroupInfo::decl(&cfg),
         CloudSnapshotSourceBinding::decl(&cfg),
         CloudSnapshotSourceStatus::decl(&cfg),

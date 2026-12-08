@@ -1349,9 +1349,26 @@ fn cloud_snapshot_group_wire_types_round_trip() {
         serde_json::to_value(&patch_head).unwrap(),
         serde_json::json!({ "head": "after-migrate" })
     );
+    assert_eq!(
+        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"head":"after-migrate"}"#)
+            .unwrap(),
+        patch_head
+    );
     let clear_head = CloudUpdateSnapshotGroupRequest { head: None };
     assert_eq!(
         serde_json::to_value(&clear_head).unwrap(),
         serde_json::json!({ "head": null })
+    );
+    assert_eq!(
+        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"head":null}"#).unwrap(),
+        clear_head
+    );
+    assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{}"#).is_err());
+    assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"foo":1}"#).is_err());
+    assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"haed":"v1"}"#).is_err());
+    assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"[]"#).is_err());
+    assert!(
+        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"head":"v1","head":"v2"}"#)
+            .is_err()
     );
 }
