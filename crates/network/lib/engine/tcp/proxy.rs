@@ -1182,13 +1182,29 @@ fn extract_http_host(buf: &[u8]) -> Option<String> {
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("host"))
         .and_then(|h| std::str::from_utf8(h.value).ok())
-        .map(|v| {
-            let host = v.trim();
-            // Strip port suffix.
-            host.rsplit_once(':')
-                .map(|(h, _)| h)
-                .unwrap_or(host)
-                .to_ascii_lowercase()
+        .and_then(|v| {
+            let host = v.trim().trim_end_matches('.');
+
+            if let Some(rest) = host.strip_prefix('[') {
+                let (ipv6, after) = rest.split_once(']')?;
+
+                if after.is_empty()
+                    || after
+                        .strip_prefix(':')
+                        .is_some_and(|port| port.parse::<u16>().is_ok())
+                {
+                    return Some(ipv6.trim_end_matches('.').to_ascii_lowercase());
+                }
+
+                return None;
+            }
+
+            let stripped = match host.rsplit_once(':') {
+                Some((h, port)) if !h.contains(':') && port.parse::<u16>().is_ok() => h,
+                _ => host,
+            };
+
+            Some(stripped.trim_end_matches('.').to_ascii_lowercase())
         })
         .filter(|h| !h.is_empty())
 }
@@ -2117,6 +2133,72 @@ mod tests {
     fn extract_http_host_strips_port() {
         let buf = b"POST /api HTTP/1.1\r\nHost: api.company.com:8080\r\n\r\n";
         assert_eq!(extract_http_host(buf), Some("api.company.com".into()));
+    }
+
+    #[test]
+    fn extract_http_host_ipv6_bracketed() {
+        let buf = b"GET / HTTP/1.1\r\nHost: [2001:db8::1]\r\n\r\n";
+        assert_eq!(extract_http_host(buf), Some("2001:db8::1".into()));
+
+        let buf_with_port = b"GET / HTTP/1.1\r\nHost: [2001:db8::1]:80\r\n\r\n";
+        assert_eq!(extract_http_host(buf_with_port), Some("2001:db8::1".into()));
+    }
+
+    #[test]
+    fn extract_http_host_ipv6_substitutes_plain_http_secret() {
+        let mut secret = SecretEntry {
+            env_var: "KEY".into(),
+            value: zeroize::Zeroizing::new("real-secret".into()),
+            source: None,
+            placeholder: "$KEY".into(),
+            allowed_hosts: vec![HostPattern::Exact("2001:db8::1".into())],
+            substitution: SecretSubstitution::default(),
+            passthrough_hosts: Vec::new(),
+            violation_action: None,
+            require_tls_identity: false,
+        };
+        let config = SecretsConfig {
+            secrets: vec![secret.clone()],
+            passthrough_hosts: None,
+            violation_action: SecretViolationAction::Block,
+        };
+        let shared = SharedState::new(4);
+        let guest_ip: IpAddr = "2001:db8::1".parse().unwrap();
+
+        for req in [
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: [2001:db8::1]\r\n\r\n"
+                .as_slice(),
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: [2001:db8::1]:80\r\n\r\n"
+                .as_slice(),
+        ] {
+            let host = extract_http_host(req).unwrap();
+            let mut handler = SecretsHandler::new_plain_http(&config, &host, guest_ip, &shared);
+            let out = handler.substitute(req).unwrap();
+            assert!(
+                String::from_utf8_lossy(out.as_ref()).contains("Authorization: Bearer real-secret")
+            );
+        }
+
+        secret.allowed_hosts = vec![HostPattern::Exact("192.168.1.10".into())];
+        let ipv4_config = SecretsConfig {
+            secrets: vec![secret],
+            passthrough_hosts: None,
+            violation_action: SecretViolationAction::Block,
+        };
+        let ipv4_req =
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: 192.168.1.10:8080\r\n\r\n";
+        let ipv4_host = extract_http_host(ipv4_req).unwrap();
+        let mut ipv4_handler = SecretsHandler::new_plain_http(
+            &ipv4_config,
+            &ipv4_host,
+            "192.168.1.10".parse().unwrap(),
+            &shared,
+        );
+        let ipv4_out = ipv4_handler.substitute(ipv4_req).unwrap();
+        assert_eq!(
+            ipv4_out.as_ref(),
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: 192.168.1.10:8080\r\n\r\n"
+        );
     }
 
     #[test]
