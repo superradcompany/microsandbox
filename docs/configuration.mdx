@@ -157,6 +157,7 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `paths` | [reference](#paths) | Path overrides for binaries and directories |
 | `sandbox_defaults` | [reference](#sandbox_defaults) | Defaults applied to new sandboxes, subject to backend support |
 | `runtime` | [reference](#runtime) | Host runtime performance policy |
+| `supervisor` | [reference](#supervisor) | Local supervisor and Linux jailer settings in `v0.9.0-rc.2` |
 | `registries` | [reference](#registries) | Container registry authentication |
 | `ssh` | [reference](#ssh) | Host-side SSH session defaults |
 | `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
@@ -164,6 +165,61 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `active_profile` | `null` | Default [backend profile](#profiles) name |
 | `allowed_backends` | `null` | Permitted backends: `["local"]`, `["remote"]`, or both; `null` allows both and an empty list is invalid |
 | `profiles` | [reference](#profiles) | Named [backend profiles](/cloud/connect#profiles) |
+
+## `supervisor`
+
+These settings apply to the local backend in Microsandbox `v0.9.0-rc.2`. See [Supervisor](/operations/supervisor).
+
+<Tooltip tip="Configures the local home supervisor and optional Linux host jail; managed cloud uses its own control plane."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `true` | Enable or disable local supervision for newly constructed CLI/SDK backends |
+| `jailer` | `null` | Optional Linux host confinement policy (`linux-jail-v1`). See [`supervisor.jailer`](#supervisor-jailer) |
+
+Set `"supervisor": {"enabled": false}` to disable local supervision for newly constructed CLI/SDK backends. New local sandboxes already default to direct ownership, and disabling supervision causes explicit supervised requests to fail instead of overriding the host policy. The default is `true`.
+
+`MSB_SUPERVISOR_ENABLED=true|false` overrides the user file and programmatic backend defaults. Administrator-managed `supervisor.enabled` takes precedence over the environment. Invalid environment values fail configuration resolution unless a managed value shadows them. This setting does not affect cloud backends or retroactively stop existing supervisors.
+
+Existing supervised sandbox ownership is preserved, and its lifecycle operations require supervision to be re-enabled. Status and safe supervisor shutdown remain available. See [Disable supervision globally](/operations/supervisor#disable-supervision-globally) for the complete behavior and transition guidance.
+
+### `supervisor.jailer`
+
+Configures host prerequisites and resource guardrails for `--isolation-profile linux-jail-v1` on Linux. Omitting this object keeps ordinary supervised mode (`none`) working while refusing `linux-jail-v1` requests. For a complete walkthrough (including `fs-verity`, AppArmor, and `systemd --user`), see the [Jailer guide](/operations/jailer).
+
+<CodeGroup>
+```json JSON
+{
+  "supervisor": {
+    "enabled": true,
+    "jailer": {
+      "cgroup_parent": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/msb-supervisor.service/jails",
+      "bundle_directory": "/home/ubuntu/.microsandbox/verity-bundles",
+      "memory_overhead_mib": 768,
+      "limits": {
+        "runtime_scratch_mib": { "min": 16, "default": 96, "max": 256 },
+        "max_tasks": { "min": 32, "default": 256, "max": 512 },
+        "max_open_files": { "min": 1024, "default": 4096, "max": 8192 }
+      }
+    }
+  }
+}
+```
+</CodeGroup>
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `cgroup_parent` | Yes | Path to an owner-controlled, delegated cgroup v2 directory with `memory` and `pids` enabled in `cgroup.subtree_control` (plus `cpu` if CPU limits are configured, and `io` if disk read caps are configured) |
+| `bundle_directory` | No | Directory on an `fs-verity`-capable filesystem where immutable launcher bundles are stored. Defaults to `{home}/bundles/jailer` |
+| `executable` | No | Explicit path to the matching `msb-jailer` executable (`msb-jail-runtime` must live in the same directory). Defaults to the sibling of `paths.msb` |
+| `memory_overhead_mib` | Yes | Finite host memory allowance (MiB) added above each sandbox's `max_memory_mib` to compute its cgroup `memory.max` |
+| `limits.runtime_scratch_mib` | Yes | `{ min?, default, max }` capacity in MiB for each jailed runtime's private writable `/tmp` mount (floor `1`) |
+| `limits.max_tasks` | Yes | `{ min?, default, max }` limit on processes and threads inside each run's cgroup (`pids.max`, floor `1`) |
+| `limits.max_open_files` | Yes | `{ min?, default, max }` per-process `RLIMIT_NOFILE` limit (floor `1024`; `max` cannot exceed the supervisor process's inherited `RLIMIT_NOFILE`, so set `LimitNOFILE=65536` in systemd) |
+| `limits.cpu_quota_millicores` | No | Optional `{ min?, default, max }` host CPU quota in thousandths of a CPU (`1000` = 1 core). Requires `cpu` in `cgroup.subtree_control` |
+| `limits.cpu_weight` | No | Optional `{ min?, default, max }` relative cgroup v2 CPU weight (`1..=10000`). Requires `cpu` in `cgroup.subtree_control` |
+| `limits.disk_read_bytes_per_sec` | No | Optional `{ min?, default?, max }` cgroup v2 disk read bandwidth cap in bytes/sec. Requires `io` in `cgroup.subtree_control` |
+| `limits.disk_read_iops` | No | Optional `{ min?, default?, max }` cgroup v2 disk read IOPS cap. Requires `io` in `cgroup.subtree_control` |
 
 ## `deployment_profile`
 
