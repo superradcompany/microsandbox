@@ -1019,3 +1019,9 @@ New clients and runtimes negotiate `configuration_freeze_resources` before reque
 Snapshot import options accept an optional `maximum_disk_bytes`. The caller chooses the limit; the SDK supplies no default. It counts logical extracted payload and metadata bytes, archive dependencies, sparse holes, and extra installed copies of shared layers. Each declared file-disk capacity must also fit the same limit. Existing parser bounds remain unchanged. Restore and launch preparation remain unlimited. No archive, catalog, or runtime wire format changes.
 
 The released group-based API and legacy `LoadOpts` entry points remain available. Language bindings pass the limit through their existing options. Node and Go reject older native providers before dispatch when a requested limit cannot be enforced; Python and Ruby reject the new keyword on older bindings.
+
+## Remote snapshot groups and restore disk sizing
+
+Remote snapshot requests add optional `group` on `CloudSnapshotSpec`, optional `sandbox_id` for group appends, optional `disk_size_mib` on `CloudDiskSnapshotResources`, and `/snapshot-groups` endpoints. Flat captures still send `sandbox_id` and omit `group`. Default restores omit `disk_size_mib`. Older servers keep handling both unchanged.
+
+Group operations and explicit restore `disk_size_mib` require a supporting server. Older servers reject unknown routes, `group`, `disk_size_mib`, or a missing `sandbox_id` with HTTP `4xx` errors. Clients do not fall back to flat captures or drop `disk_size_mib`. New response fields (`group`, `parent_digest`, `storage_bytes`, `head_update`) default to absent against older servers. Local snapshot catalogs, archives, launch contracts, and guest protocols do not change.
