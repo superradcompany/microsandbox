@@ -1107,6 +1107,30 @@ func TestFFIWireShape_HTTPConnectCredentials(t *testing.T) {
 	}
 }
 
+func TestFFIWireShape_HTTPConnectStoreCredentials(t *testing.T) {
+	got := marshalCreateOptions(t,
+		WithImage("alpine"),
+		WithProxy(HTTPConnectProxy("127.0.0.1:3128").Credentials("sandbox", SecretSourceStore("proxy/http"))),
+	)
+	proxy := mustField(t, got, "proxy").(map[string]any)
+	passwordSource, ok := proxy["password_source"].(map[string]any)
+	if proxy["protocol"] != "http_connect" || !ok || passwordSource["kind"] != "store" || passwordSource["reference"] != "proxy/http" {
+		t.Fatalf("HTTP CONNECT proxy store credentials = %#v", proxy)
+	}
+}
+
+func TestFFIWireShape_SOCKS5StoreCredentials(t *testing.T) {
+	got := marshalCreateOptions(t,
+		WithImage("alpine"),
+		WithProxy(SOCKS5Proxy("127.0.0.1:1080").Credentials("sandbox", SecretSourceStore("proxy/production"))),
+	)
+	proxy := mustField(t, got, "proxy").(map[string]any)
+	passwordSource, ok := proxy["password_source"].(map[string]any)
+	if !ok || passwordSource["kind"] != "store" || passwordSource["reference"] != "proxy/production" {
+		t.Fatalf("proxy store credentials = %#v", proxy)
+	}
+}
+
 // The Rust side relies on serde(default), so zero-valued Go scalar fields must
 // not reach the wire. Explicit optional values use pointers when zero is valid
 // on the wire for validation.

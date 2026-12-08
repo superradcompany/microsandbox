@@ -68,11 +68,11 @@ Construct a SOCKS5 proxy at `IP:port` for [`WithProxy`](#m-withproxy).
 func (p *OutboundProxy) Credentials(username string, password SecretSource) *OutboundProxy
 ```
 
-Return a copy configured with SOCKS5 or HTTP CONNECT username/password authentication. Call this on a value returned by [`SOCKS5Proxy`](#m-socks5proxy) or [`HTTPConnectProxy`](#m-httpconnectproxy) and pass `SecretSourceEnv("SOCKS5_PASSWORD")` or `SecretSourceEnv("HTTP_CONNECT_PASSWORD")` as `password`.
+Return a copy configured with SOCKS5 or HTTP CONNECT username/password authentication. Call this on a value returned by [`SOCKS5Proxy`](#m-socks5proxy) or [`HTTPConnectProxy`](#m-httpconnectproxy) and pass `SecretSourceEnv("SOCKS5_PASSWORD")`, `SecretSourceEnv("HTTP_CONNECT_PASSWORD")`, or `SecretSourceStore("proxy/production")` as `password`.
 
 HTTP CONNECT accepts an empty username for token-only authentication. A non-empty username must not contain `:` or control characters.
 
-The host environment variable is read once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `ConfigJSON()` and the database contain the source reference but never the resolved password. For SOCKS5, the username and resolved password must each contain 1–255 bytes.
+The source is resolved once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `ConfigJSON()` and the database contain the source reference but never the resolved password. For SOCKS5, the username and resolved password must each contain 1–255 bytes.
 
 ### <span className="msb-recv">m.</span><span className="msb-hn" id="m-secretsourceenv">SecretSourceEnv()</span>
 
@@ -82,13 +82,21 @@ func SecretSourceEnv(variable string) SecretSource
 
 Create a host environment-variable reference for a SOCKS5 or HTTP CONNECT password.
 
+### <span className="msb-recv">m.</span><span className="msb-hn" id="m-secretsourcestore">SecretSourceStore()</span>
+
+```go
+func SecretSourceStore(reference string) SecretSource
+```
+
+Create an OS credential-store reference for a SOCKS5 or HTTP CONNECT password. Populate it with `msb secret set REFERENCE` before starting the sandbox.
+
 ## OutboundProxy
 
 Opaque outbound proxy configuration constructed with a protocol-specific function. Pass it to [`WithProxy`](#m-withproxy).
 
 ## SecretSource
 
-Opaque host-side secret source constructed with [`SecretSourceEnv`](#m-secretsourceenv). Durable configuration contains this source reference, not the resolved password.
+Opaque host-side secret source constructed with [`SecretSourceEnv`](#m-secretsourceenv) or [`SecretSourceStore`](#m-secretsourcestore). Durable configuration contains this source reference, not the resolved password.
 
 ## SOCKS4ProxyOptions
 

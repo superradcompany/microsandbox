@@ -94,8 +94,15 @@ class SandboxInfo(TypedDict):
 
 
 class ComputeType(StrEnum):
-    STANDARD = "standard"
     SHARED = "shared"
+    PERFORMANCE = "performance"
+    STANDARD = "performance"
+
+    @classmethod
+    def _missing_(cls, value: object) -> ComputeType | None:
+        if value == "standard":
+            return cls.PERFORMANCE
+        return None
 
 
 class ServiceStatus(StrEnum):
@@ -1760,22 +1767,34 @@ class PortBinding:
 class SecretSource:
     """Host-side source for secret material."""
 
-    kind: Literal["env"]
-    var: str
+    kind: Literal["env", "store"]
+    var: str | None = None
+    reference: str | None = None
 
     def __post_init__(self) -> None:
-        if self.kind != "env":
-            raise ValueError("only environment-backed secret sources are supported")
-        if not self.var:
-            raise ValueError("secret source environment variable must not be empty")
+        if self.kind == "env":
+            if not self.var or self.reference is not None:
+                raise ValueError("environment secret source requires only var")
+        elif self.kind == "store":
+            if not self.reference or self.var is not None:
+                raise ValueError("store secret source requires only reference")
+        else:
+            raise ValueError(f"unsupported secret source kind: {self.kind!r}")
 
     @classmethod
     def env(cls, variable: str) -> SecretSource:
         """Resolve the secret from this host environment variable."""
         return cls(kind="env", var=variable)
 
+    @classmethod
+    def store(cls, reference: str) -> SecretSource:
+        """Resolve the secret from this host secret-store reference."""
+        return cls(kind="store", reference=reference)
+
     def _to_dict(self) -> dict:
-        return {"kind": self.kind, "var": self.var}
+        if self.kind == "env":
+            return {"kind": self.kind, "var": self.var}
+        return {"kind": self.kind, "reference": self.reference}
 
 
 @dataclass(frozen=True, slots=True)

@@ -1373,9 +1373,7 @@ impl SandboxBuilder {
     /// `.secret(|s| s.source(..))` when the value can be referenced instead.
     /// Downstream behavior is identical either way: the guest sees only the
     /// placeholder, the proxy injects the value for allowed hosts, and
-    /// in-memory copies are zeroized. When a host-side secret store lands,
-    /// this method will import the value and store a reference — same
-    /// signature, no more raw value at rest.
+    /// in-memory copies are zeroized.
     #[cfg(feature = "net")]
     pub fn secret_env(
         self,

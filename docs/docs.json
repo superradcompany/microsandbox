@@ -223,6 +223,7 @@
               "cli/storage-commands",
               "cli/image-commands",
               "cli/registry-commands",
+              "cli/secret-commands",
               "cli/management"
             ]
           }
@@ -542,7 +543,7 @@
     },
     {
       "source": "/cloud/compute-types",
-      "destination": "/cloud/pricing#standard-or-shared"
+      "destination": "/cloud/pricing#shared-or-performance"
     },
     {
       "source": "/cloud/supported-features",

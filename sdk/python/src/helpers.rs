@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use microsandbox::sandbox::{
-    CpuPlacement, DeploymentProfile, NetworkPolicy, Patch, PullPolicy, SandboxBuilder,
-    SecretSource, SecurityProfile, TransparentHugePagePolicy,
+    CpuPlacement, DeploymentProfile, MountBuilder, NetworkPolicy, Patch, PullPolicy,
+    SandboxBuilder, SecretSource, SecurityProfile, TransparentHugePagePolicy, VolumeMount,
 };
-use microsandbox::{LogLevel, RegistryAuth, SnapshotReference};
+use microsandbox::{LogLevel, MicrosandboxError, RegistryAuth, SnapshotReference};
 use microsandbox_network::dns::Nameserver;
 use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
 use pyo3::prelude::*;
@@ -67,15 +68,17 @@ const KNOWN_CREATE_KWARGS: &[&str] = &[
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Shared parsing vocabulary; restore applies its own resource authorization rules.
-pub(crate) trait ResourceBuilder: Sized {
+/// Anything `apply_mount` can add a volume to.
+pub(crate) trait VolumeBuilder: Sized {
     fn volume(
         self,
         guest: impl Into<String>,
-        configure: impl FnOnce(
-            microsandbox::sandbox::MountBuilder,
-        ) -> microsandbox::sandbox::MountBuilder,
+        configure: impl FnOnce(MountBuilder) -> MountBuilder,
     ) -> Self;
+}
+
+/// Shared parsing vocabulary; restore applies its own resource authorization rules.
+pub(crate) trait ResourceBuilder: VolumeBuilder {
     fn port(self, host: u16, guest: u16) -> Self;
     fn port_bind(self, bind: std::net::IpAddr, host: u16, guest: u16) -> Self;
     fn port_udp_bind(self, bind: std::net::IpAddr, host: u16, guest: u16) -> Self;
@@ -106,6 +109,13 @@ struct RootDiskSpec {
     format: Option<microsandbox::sandbox::DiskImageFormat>,
     fstype: Option<String>,
     clone: Option<microsandbox::sandbox::FlatClone>,
+}
+
+/// Collects built mounts for a modification patch.
+#[derive(Default)]
+struct MountPatchBuilder {
+    mounts: Vec<VolumeMount>,
+    error: Option<MicrosandboxError>,
 }
 
 /// Identifies whether port entries came directly from the public kwarg or
@@ -171,6 +181,23 @@ impl ProxyDestination for microsandbox::sandbox::RestoreBuilder {
         configure: impl FnOnce(OutboundProxyBuilder) -> P,
     ) -> Self {
         microsandbox::sandbox::RestoreBuilder::proxy(self, configure)
+    }
+}
+
+impl VolumeBuilder for MountPatchBuilder {
+    fn volume(
+        mut self,
+        guest: impl Into<String>,
+        configure: impl FnOnce(MountBuilder) -> MountBuilder,
+    ) -> Self {
+        match configure(MountBuilder::new(guest)).build() {
+            Ok(mount) => self.mounts.push(mount),
+            Err(error) => {
+                self.error.get_or_insert(error);
+            }
+        }
+
+        self
     }
 }
 
@@ -1233,6 +1260,90 @@ fn extract_root_disk(image_obj: &Bound<'_, PyAny>) -> PyResult<Option<RootDiskSp
 // Functions: Mount
 //--------------------------------------------------------------------------------------------------
 
+/// Convert the `mounts=` kwarg of `modify()` into mounts, sorted by guest
+/// path for deterministic patch (and plan) ordering. A local backend anchors
+/// relative `bind` and `disk` paths here, before the modification runs in the
+/// background, so a later working-directory change does not retarget them.
+pub(crate) fn parse_mount_patches(
+    mounts: Option<&Bound<'_, PyAny>>,
+    local: bool,
+) -> PyResult<Vec<VolumeMount>> {
+    let Some(mounts) = mounts.filter(|mounts| !mounts.is_none()) else {
+        return Ok(Vec::new());
+    };
+
+    let mut entries = Vec::new();
+    for (guest, config) in require_mapping_dict(mounts, "mounts")?.iter() {
+        let mount = config_dict(&config, "MountConfig")?;
+        let guest = guest.extract::<String>()?;
+        reject_omitted_mount_settings(&guest, &config, &mount)?;
+        if local {
+            anchor_local_host_paths(&mount)?;
+        }
+        entries.push((guest, mount));
+    }
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    let mut builder = MountPatchBuilder::default();
+    for (guest, mount) in entries {
+        reject_named_volume_settings(&guest, &mount)?;
+        builder = apply_mount(builder, guest, &mount)?;
+    }
+
+    match builder.error {
+        Some(error) => Err(crate::error::to_py_err(error)),
+        None => Ok(builder.mounts),
+    }
+}
+
+/// Refuse source and backing settings the serializer skips for the selected mount kind.
+fn reject_omitted_mount_settings(
+    guest: &str,
+    config: &Bound<'_, PyAny>,
+    mount: &Bound<'_, PyDict>,
+) -> PyResult<()> {
+    for field in [
+        "bind",
+        "named",
+        "named_mode",
+        "named_kind",
+        "quota_mib",
+        "size_mib",
+        "disk",
+        "format",
+        "fstype",
+    ] {
+        if !mount.contains(field)? && !config.getattr(field)?.is_none() {
+            let kind = config.getattr("kind")?.extract::<String>()?;
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "mount {guest:?}: {field} is not valid for {kind} mounts"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse named-volume creation settings in `modify()`. Modify never provisions volumes,
+/// and the shared builder drops these settings for existing volumes, so they would be lost.
+fn reject_named_volume_settings(guest: &str, mount: &Bound<'_, PyDict>) -> PyResult<()> {
+    if extract_opt::<String>(mount, "named")?.is_none() {
+        return Ok(());
+    }
+
+    let mode = extract_opt::<String>(mount, "named_mode")?;
+    let kind = extract_opt::<String>(mount, "named_kind")?;
+    let configures = mode.as_deref() == Some("create")
+        || kind.as_deref() == Some("disk")
+        || extract_opt::<u32>(mount, "size_mib")?.is_some()
+        || extract_opt::<u32>(mount, "quota_mib")?.is_some();
+    if configures {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "mount {guest:?}: modify does not create or configure named volumes; create the volume first"
+        )));
+    }
+    Ok(())
+}
+
 /// Copy a fork's `Mapping[str, MountConfig]` into one owned dict per guest path.
 /// A local backend anchors relative `bind` and `disk` paths here, so later changes
 /// to the mapping or the working directory do not affect the fork.
@@ -1248,21 +1359,28 @@ pub(crate) fn prepare_fork_volumes(
         .map(|(guest, mount)| {
             let mount = config_dict(&mount, "MountConfig")?;
             if local {
-                for key in ["bind", "disk"] {
-                    if let Some(path) = extract_opt::<String>(&mount, key)? {
-                        let path = std::path::absolute(path)?;
-                        let path = path.to_str().ok_or_else(|| {
-                            pyo3::exceptions::PyValueError::new_err(format!(
-                                "cannot encode {key} host path as UTF-8"
-                            ))
-                        })?;
-                        mount.set_item(key, path)?;
-                    }
-                }
+                anchor_local_host_paths(&mount)?;
             }
             Ok((guest.extract()?, mount.unbind()))
         })
         .collect()
+}
+
+/// Make a mount config's relative `bind` and `disk` host paths absolute against
+/// the current working directory.
+fn anchor_local_host_paths(mount: &Bound<'_, PyDict>) -> PyResult<()> {
+    for key in ["bind", "disk"] {
+        if let Some(path) = extract_opt::<String>(mount, key)? {
+            let path = std::path::absolute(path)?;
+            let path = path.to_str().ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "cannot encode {key} host path as UTF-8"
+                ))
+            })?;
+            mount.set_item(key, path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Apply the mounts from [`prepare_fork_volumes`] to a fork builder.
@@ -1278,7 +1396,7 @@ pub(crate) fn apply_fork_volumes<B: ResourceBuilder>(
     })
 }
 
-fn apply_mount<B: ResourceBuilder>(
+fn apply_mount<B: VolumeBuilder>(
     builder: B,
     guest_path: String,
     mount: &Bound<'_, PyDict>,
@@ -2397,15 +2515,17 @@ fn parse_proxy_credentials(proxy: &Bound<'_, PyDict>) -> PyResult<Option<(String
 
     let source = require_mapping_dict(&password, "proxy password source")?;
     let kind = extract_required::<String>(&source, "kind")?;
-    if kind != "env" {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unsupported proxy password source {kind:?}; only env is supported"
-        )));
-    }
+    let password = match kind.as_str() {
+        "env" => SecretSource::env(extract_required::<String>(&source, "var")?),
+        "store" => SecretSource::store(extract_required::<String>(&source, "reference")?),
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported proxy password source {kind:?}; expected env or store"
+            )));
+        }
+    };
 
-    let var = extract_required::<String>(&source, "var")?;
-
-    Ok(Some((username, SecretSource::env(var))))
+    Ok(Some((username, password)))
 }
 
 /// Serialize one concrete public SDK configuration object.
@@ -2468,7 +2588,7 @@ fn parse_registry_ca_certs(kwargs: &Bound<'_, PyDict>) -> PyResult<Vec<Vec<u8>>>
             certs.push(data.as_bytes().to_vec());
         } else if let Ok(data) = entry.cast::<PyByteArray>() {
             certs.push(data.to_vec());
-        } else if let Ok(path) = entry.extract::<std::path::PathBuf>() {
+        } else if let Ok(path) = entry.extract::<PathBuf>() {
             let data = std::fs::read(&path).map_err(|e| {
                 pyo3::exceptions::PyOSError::new_err(format!(
                     "failed to read registry_ca_certs entry `{}`: {e}",
@@ -2746,7 +2866,7 @@ fn extract_required<'py, T: for<'a> FromPyObject<'a, 'py, Error = PyErr>>(
 
 macro_rules! resource_builder {
     ($builder:ty) => {
-        impl ResourceBuilder for $builder {
+        impl VolumeBuilder for $builder {
             fn volume(
                 self,
                 guest: impl Into<String>,
@@ -2756,6 +2876,8 @@ macro_rules! resource_builder {
             ) -> Self {
                 self.volume(guest, configure)
             }
+        }
+        impl ResourceBuilder for $builder {
             fn port(self, host: u16, guest: u16) -> Self {
                 self.port(host, guest)
             }
@@ -2794,6 +2916,15 @@ pub(crate) mod tests {
 
     /// Load `microsandbox.types` without importing the native extension.
     fn volumes(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+        mount_configs(
+            py,
+            "{'/data': MountConfig(kind=MountKind.DISK, disk='./seed.img')}",
+        )
+    }
+
+    /// Evaluate `mounts`, a Python mapping of guest paths to mount configs, with
+    /// `microsandbox.types` loaded without importing the native extension.
+    fn mount_configs<'py>(py: Python<'py>, mounts: &str) -> PyResult<Bound<'py, PyDict>> {
         let package = concat!(env!("CARGO_MANIFEST_DIR"), "/microsandbox");
         let code = format!(
             "import sys, types\n\
@@ -2801,11 +2932,21 @@ pub(crate) mod tests {
              package.__path__ = [{package:?}]\n\
              sys.modules['microsandbox'] = package\n\
              from microsandbox.types import MountConfig, MountKind\n\
-             volumes = {{'/data': MountConfig(kind=MountKind.DISK, disk='./seed.img')}}\n"
+             volumes = {mounts}\n"
         );
         let globals = PyDict::new(py);
         py.run(&CString::new(code)?, Some(&globals), None)?;
         Ok(globals.get_item("volumes")?.unwrap().cast_into()?)
+    }
+
+    /// Parse `mounts`, written as for [`mount_configs`], as the `mounts=` kwarg of `modify()`.
+    fn modify_mounts(mounts: &str, local: bool) -> PyResult<Vec<VolumeMount>> {
+        let _guard = PYTHON_TYPES_LOCK.lock().unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            let mounts = mount_configs(py, mounts)?;
+            parse_mount_patches(Some(mounts.as_any()), local)
+        })
     }
 
     #[test]
@@ -2862,6 +3003,118 @@ pub(crate) mod tests {
             assert_eq!(disk_of(py, &local), anchored.to_string_lossy());
             assert_eq!(disk_of(py, &remote), "./seed.img");
         });
+    }
+
+    #[test]
+    fn mount_configs_parse_into_modify_mounts() {
+        let mounts = modify_mounts(
+            "{\n\
+             '/scratch': MountConfig(kind=MountKind.TMPFS, size_mib=64, noexec=True),\n\
+             '/code': MountConfig(kind=MountKind.BIND, bind='/srv/code', readonly=True,\n\
+             override_uid=1000, override_gid=1000),\n\
+             '/data': MountConfig(kind=MountKind.NAMED, named='shared'),\n\
+             '/disk': MountConfig(kind=MountKind.DISK, disk='/srv/data.qcow2', fstype='ext4'),\n\
+             }",
+            true,
+        )
+        .unwrap();
+
+        let json = serde_json::to_value(&mounts).unwrap();
+        let guests: Vec<_> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| &m["guest"])
+            .collect();
+
+        assert_eq!(guests, ["/code", "/data", "/disk", "/scratch"]);
+        assert_eq!(json[0]["type"], "Bind");
+        assert_eq!(json[0]["host"], "/srv/code");
+        assert_eq!(json[0]["options"]["readonly"], true);
+        assert_eq!(json[0]["options"]["override_uid"], 1000);
+        assert_eq!(json[1]["type"], "Named");
+        assert_eq!(json[1]["name"], "shared");
+        assert_eq!(json[2]["type"], "DiskImage");
+        assert_eq!(json[2]["format"], "Qcow2");
+        assert_eq!(json[2]["fstype"], "ext4");
+        assert_eq!(json[3]["type"], "Tmpfs");
+        assert_eq!(json[3]["size_mib"], 64);
+        assert_eq!(json[3]["options"]["noexec"], true);
+    }
+
+    #[test]
+    fn local_modify_mounts_anchor_relative_host_paths_when_parsed() {
+        let hosts = |local| -> Vec<PathBuf> {
+            let mounts = modify_mounts(
+                "{'/code': MountConfig(kind=MountKind.BIND, bind='code'),\n\
+                 '/disk': MountConfig(kind=MountKind.DISK, disk='data.raw')}",
+                local,
+            )
+            .unwrap();
+
+            mounts
+                .into_iter()
+                .map(|mount| match mount {
+                    VolumeMount::Bind { host, .. } | VolumeMount::DiskImage { host, .. } => host,
+                    _ => panic!("expected a bind or disk mount"),
+                })
+                .collect()
+        };
+        let cwd = std::env::current_dir().unwrap();
+
+        // The modification runs later on a background task; the paths must not depend
+        // on the working directory at that point.
+        assert_eq!(hosts(true), [cwd.join("code"), cwd.join("data.raw")]);
+        // Remote backends resolve host paths on their own side.
+        assert_eq!(
+            hosts(false),
+            [PathBuf::from("code"), PathBuf::from("data.raw")]
+        );
+    }
+
+    #[test]
+    fn modify_mounts_refuse_named_volume_settings() {
+        for setting in ["size_mib=64", "quota_mib=64"] {
+            let mounts =
+                format!("{{'/data': MountConfig(kind=MountKind.NAMED, named='data', {setting})}}");
+
+            let error = modify_mounts(&mounts, true).unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("modify does not create or configure named volumes"),
+                "{setting}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn modify_mounts_refuse_options_omitted_by_the_selected_mount_kind() {
+        for (mount, field) in [
+            ("kind=MountKind.TMPFS, quota_mib=64", "quota_mib"),
+            ("kind=MountKind.BIND, bind='/host', size_mib=64", "size_mib"),
+            (
+                "kind=MountKind.DISK, disk='image.raw', bind='/host'",
+                "bind",
+            ),
+        ] {
+            let mounts = format!("{{'/data': MountConfig({mount})}}");
+
+            let error = modify_mounts(&mounts, true).unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("mount \"/data\": {field} is not valid")),
+                "{mount}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_dicts_are_not_accepted_as_modify_mounts() {
+        assert!(modify_mounts("{'/scratch': {}}", true).is_err());
     }
 
     #[test]

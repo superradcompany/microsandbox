@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+#[cfg(feature = "net")]
+use clap::ArgGroup;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
 #[cfg(feature = "net")]
@@ -144,6 +146,21 @@ pub struct SandboxConfigSources {
 
 /// Common sandbox configuration flags shared between `msb run` and `msb create`.
 #[derive(Debug, Default, Args)]
+#[cfg_attr(
+    feature = "net",
+    command(
+        group(
+            ArgGroup::new("socks5_password_source")
+                .args(["socks5_password_env", "socks5_password_store"])
+                .multiple(false)
+        ),
+        group(
+            ArgGroup::new("http_connect_password_source")
+                .args(["http_connect_password_env", "http_connect_password_store"])
+                .multiple(false)
+        )
+    )
+)]
 pub struct SandboxOpts {
     /// Sparse root and scoped configuration inputs.
     #[command(flatten)]
@@ -616,7 +633,7 @@ pub struct SandboxOpts {
     #[arg(
         long,
         value_name = "USERNAME",
-        requires_all = ["proxy", "socks5_password_env"]
+        requires_all = ["proxy", "socks5_password_source"]
     )]
     pub socks5_username: Option<String>,
 
@@ -625,16 +642,27 @@ pub struct SandboxOpts {
     #[arg(
         long,
         value_name = "ENV_VAR",
-        requires_all = ["proxy", "socks5_username"]
+        requires_all = ["proxy", "socks5_username"],
+        conflicts_with = "socks5_password_store"
     )]
     pub socks5_password_env: Option<String>,
+
+    /// Host secret-store reference containing the SOCKS5 password.
+    #[cfg(feature = "net")]
+    #[arg(
+        long,
+        value_name = "REFERENCE",
+        requires_all = ["proxy", "socks5_username"],
+        conflicts_with = "socks5_password_env"
+    )]
+    pub socks5_password_store: Option<String>,
 
     /// Username for HTTP CONNECT proxy authentication.
     #[cfg(feature = "net")]
     #[arg(
         long,
         value_name = "USERNAME",
-        requires_all = ["proxy", "http_connect_password_env"]
+        requires_all = ["proxy", "http_connect_password_source"]
     )]
     pub http_connect_username: Option<String>,
 
@@ -643,9 +671,20 @@ pub struct SandboxOpts {
     #[arg(
         long,
         value_name = "ENV_VAR",
-        requires_all = ["proxy", "http_connect_username"]
+        requires_all = ["proxy", "http_connect_username"],
+        conflicts_with = "http_connect_password_store"
     )]
     pub http_connect_password_env: Option<String>,
+
+    /// Host secret-store reference containing the HTTP CONNECT proxy password.
+    #[cfg(feature = "net")]
+    #[arg(
+        long,
+        value_name = "REFERENCE",
+        requires_all = ["proxy", "http_connect_username"],
+        conflicts_with = "http_connect_password_env"
+    )]
+    pub http_connect_password_store: Option<String>,
 
     // --- TLS interception ---
     /// Intercept and inspect HTTPS traffic via a built-in TLS proxy.
@@ -653,9 +692,9 @@ pub struct SandboxOpts {
     #[arg(long)]
     pub tls_intercept: bool,
 
-    /// TCP port to apply TLS interception on (default: 443).
+    /// TCP port to apply TLS interception on (default: 443). Can be specified multiple times.
     #[cfg(feature = "net")]
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub tls_intercept_port: Vec<u16>,
 
     /// Skip TLS interception for this domain (e.g. *.internal.com).
@@ -795,8 +834,10 @@ impl SandboxOpts {
             if self.socks4_user_id.is_some()
                 || self.socks5_username.is_some()
                 || self.socks5_password_env.is_some()
+                || self.socks5_password_store.is_some()
                 || self.http_connect_username.is_some()
                 || self.http_connect_password_env.is_some()
+                || self.http_connect_password_store.is_some()
             {
                 anyhow::bail!("proxy authentication flags require --proxy");
             }
@@ -808,6 +849,7 @@ impl SandboxOpts {
                 if self.socks4_user_id.is_some()
                     || self.socks5_username.is_some()
                     || self.socks5_password_env.is_some()
+                    || self.socks5_password_store.is_some()
                 {
                     anyhow::bail!(
                         "SOCKS authentication flags cannot be used with an http:// proxy"
@@ -818,35 +860,48 @@ impl SandboxOpts {
                 let proxy = match (
                     self.http_connect_username.as_deref(),
                     self.http_connect_password_env.as_deref(),
+                    self.http_connect_password_store.as_deref(),
                 ) {
-                    (Some(username), Some(password_env)) => {
+                    (Some(username), Some(password_env), None) => {
                         proxy.credentials(username, microsandbox::SecretSource::env(password_env))
                     }
-                    (Some(_), None) => {
+                    (Some(username), None, Some(reference)) => {
+                        proxy.credentials(username, microsandbox::SecretSource::store(reference))
+                    }
+                    (Some(_), None, None) => {
                         anyhow::bail!(
-                            "--http-connect-username requires --http-connect-password-env"
+                            "--http-connect-username requires --http-connect-password-env or --http-connect-password-store"
                         )
                     }
-                    (None, Some(_)) => {
+                    (None, Some(_), None) => {
                         anyhow::bail!(
                             "--http-connect-password-env requires --http-connect-username"
                         )
                     }
-                    (None, None) => proxy,
+                    (None, None, Some(_)) => {
+                        anyhow::bail!(
+                            "--http-connect-password-store requires --http-connect-username"
+                        )
+                    }
+                    (None, None, None) => proxy,
+                    (_, Some(_), Some(_)) => anyhow::bail!(
+                        "--http-connect-password-env and --http-connect-password-store are mutually exclusive"
+                    ),
                 };
                 Ok(Some(proxy.build()?))
             }
             OutboundProxy::Socks4 { address, .. } => {
-                if self.socks5_username.is_some() || self.socks5_password_env.is_some() {
-                    anyhow::bail!(
-                        "--socks5-username and --socks5-password-env require a socks5:// proxy"
-                    );
-                }
-                if self.http_connect_username.is_some() || self.http_connect_password_env.is_some()
+                if self.socks5_username.is_some()
+                    || self.socks5_password_env.is_some()
+                    || self.socks5_password_store.is_some()
                 {
-                    anyhow::bail!(
-                        "--http-connect-username and --http-connect-password-env require an http:// proxy"
-                    );
+                    anyhow::bail!("SOCKS5 authentication flags require a socks5:// proxy");
+                }
+                if self.http_connect_username.is_some()
+                    || self.http_connect_password_env.is_some()
+                    || self.http_connect_password_store.is_some()
+                {
+                    anyhow::bail!("HTTP CONNECT authentication flags require an http:// proxy");
                 }
 
                 let proxy = OutboundProxyBuilder::new().socks4(address.to_string());
@@ -860,28 +915,40 @@ impl SandboxOpts {
                 if self.socks4_user_id.is_some() {
                     anyhow::bail!("--socks4-user-id requires a socks4:// proxy");
                 }
-                if self.http_connect_username.is_some() || self.http_connect_password_env.is_some()
+                if self.http_connect_username.is_some()
+                    || self.http_connect_password_env.is_some()
+                    || self.http_connect_password_store.is_some()
                 {
-                    anyhow::bail!(
-                        "--http-connect-username and --http-connect-password-env require an http:// proxy"
-                    );
+                    anyhow::bail!("HTTP CONNECT authentication flags require an http:// proxy");
                 }
 
                 let proxy = OutboundProxyBuilder::new().socks5(address.to_string());
                 let proxy = match (
                     self.socks5_username.as_deref(),
                     self.socks5_password_env.as_deref(),
+                    self.socks5_password_store.as_deref(),
                 ) {
-                    (Some(username), Some(password_env)) => {
+                    (Some(username), Some(password_env), None) => {
                         proxy.credentials(username, microsandbox::SecretSource::env(password_env))
                     }
-                    (Some(_), None) => {
-                        anyhow::bail!("--socks5-username requires --socks5-password-env")
+                    (Some(username), None, Some(reference)) => {
+                        proxy.credentials(username, microsandbox::SecretSource::store(reference))
                     }
-                    (None, Some(_)) => {
+                    (Some(_), None, None) => {
+                        anyhow::bail!(
+                            "--socks5-username requires --socks5-password-env or --socks5-password-store"
+                        )
+                    }
+                    (None, Some(_), None) => {
                         anyhow::bail!("--socks5-password-env requires --socks5-username")
                     }
-                    (None, None) => proxy,
+                    (None, None, Some(_)) => {
+                        anyhow::bail!("--socks5-password-store requires --socks5-username")
+                    }
+                    (None, None, None) => proxy,
+                    (_, Some(_), Some(_)) => anyhow::bail!(
+                        "--socks5-password-env and --socks5-password-store are mutually exclusive"
+                    ),
                 };
                 Ok(Some(proxy.build()?))
             }
@@ -1223,8 +1290,10 @@ impl SandboxOpts {
             || self.socks4_user_id.is_some()
             || self.socks5_username.is_some()
             || self.socks5_password_env.is_some()
+            || self.socks5_password_store.is_some()
             || self.http_connect_username.is_some()
             || self.http_connect_password_env.is_some()
+            || self.http_connect_password_store.is_some()
             || self.tls_intercept
             || !self.tls_intercept_port.is_empty()
             || !self.tls_bypass.is_empty()
@@ -1995,27 +2064,18 @@ pub fn apply_volume(builder: SandboxBuilder, spec: &str) -> anyhow::Result<Sandb
         let (guest, mount) = parse_restore_volume(spec)?;
         return Ok(builder.snapshot_volume(guest, |_| mount));
     }
-    let parsed = parse_volume_mount_spec(spec)?;
-    let is_path = microsandbox_utils::looks_like_local_path_text(parsed.source);
-    let source = parsed.source.to_string();
-    let guest = parsed.guest.to_string();
-    let options = parsed.options;
+    let (guest, mount) = volume_mount(spec)?;
 
     // Keep SDK validation at the existing SandboxBuilder boundary. YAML uses
     // the same configurator below but builds the individual mount immediately.
-    Ok(builder.volume(guest, move |mount| {
-        configure_volume_mount(mount, &source, is_path, options)
-    }))
+    Ok(builder.volume(guest, move |_| mount))
 }
 
-/// Restore-only guest-path shorthand; explicit mappings retain the existing path grammar.
-pub(crate) fn parse_restore_volume(spec: &str) -> anyhow::Result<(String, MountBuilder)> {
-    if spec.starts_with('/') && !spec.contains(':') {
-        return Ok((spec.into(), MountBuilder::new(spec).captured()));
-    }
+/// Parse a `-v/--volume` spec into its guest path and mount builder.
+pub(crate) fn volume_mount(spec: &str) -> anyhow::Result<(String, MountBuilder)> {
     let parsed = parse_volume_mount_spec(spec)?;
-    let guest = parsed.guest.to_string();
     let is_path = microsandbox_utils::looks_like_local_path_text(parsed.source);
+    let guest = parsed.guest.to_string();
     let mount = configure_volume_mount(
         MountBuilder::new(&guest),
         parsed.source,
@@ -2023,6 +2083,14 @@ pub(crate) fn parse_restore_volume(spec: &str) -> anyhow::Result<(String, MountB
         parsed.options,
     );
     Ok((guest, mount))
+}
+
+/// Restore-only guest-path shorthand; explicit mappings retain the existing path grammar.
+pub(crate) fn parse_restore_volume(spec: &str) -> anyhow::Result<(String, MountBuilder)> {
+    if spec.starts_with('/') && !spec.contains(':') {
+        return Ok((spec.into(), MountBuilder::new(spec).captured()));
+    }
+    volume_mount(spec)
 }
 
 /// Parse and materialize a bind mount with the shared `-v/--volume` options.
@@ -3795,8 +3863,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use microsandbox::sandbox::{
-        HostPermissions, MountOptions, Patch, RootfsSource, SandboxConfig, StatVirtualization,
-        VolumeMount,
+        HostPermissions, MountOptions, NamedVolumeMode, Patch, RootfsSource, SandboxConfig,
+        StatVirtualization, VolumeMount,
     };
 
     use super::*;
@@ -3831,6 +3899,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn tls_intercept_port_accepts_repeated_ports_and_rejects_zero() {
+        let matches = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from([
+                "test",
+                "--tls-intercept-port",
+                "443",
+                "--tls-intercept-port",
+                "8442",
+            ])
+            .unwrap();
+        let opts = SandboxOpts::from_arg_matches(&matches).unwrap();
+        assert_eq!(opts.tls_intercept_port, vec![443, 8442]);
+
+        let err = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from(["test", "--tls-intercept-port", "0"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]
@@ -4300,6 +4389,45 @@ mod tests {
 
     #[cfg(feature = "net")]
     #[test]
+    fn outbound_proxy_builds_http_connect_store_credentials() {
+        let opts = SandboxOpts {
+            proxy: Some("http://127.0.0.1:3128".into()),
+            http_connect_username: Some("sandbox".into()),
+            http_connect_password_store: Some("proxy/http".into()),
+            ..Default::default()
+        };
+
+        let proxy = opts.build_outbound_proxy().unwrap().unwrap();
+        let json = serde_json::to_value(proxy).unwrap();
+        assert_eq!(json["protocol"], "http_connect");
+        assert_eq!(json["address"], "127.0.0.1:3128");
+        assert_eq!(json["credentials"]["username"], "sandbox");
+        assert_eq!(json["credentials"]["password"]["kind"], "store");
+        assert_eq!(json["credentials"]["password"]["reference"], "proxy/http");
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn outbound_proxy_builds_socks5_store_credentials() {
+        let opts = SandboxOpts {
+            proxy: Some("socks5://127.0.0.1:1080".into()),
+            socks5_username: Some("sandbox".into()),
+            socks5_password_store: Some("proxy/production".into()),
+            ..Default::default()
+        };
+
+        let proxy = opts.build_outbound_proxy().unwrap().unwrap();
+        let json = serde_json::to_value(proxy).unwrap();
+        assert_eq!(json["credentials"]["username"], "sandbox");
+        assert_eq!(json["credentials"]["password"]["kind"], "store");
+        assert_eq!(
+            json["credentials"]["password"]["reference"],
+            "proxy/production"
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
     fn outbound_proxy_without_credentials_omits_the_wire_field() {
         let opts = SandboxOpts {
             proxy: Some("http://127.0.0.1:3128".into()),
@@ -4314,6 +4442,16 @@ mod tests {
     #[cfg(feature = "net")]
     #[test]
     fn outbound_proxy_rejects_protocol_specific_auth_on_the_wrong_protocol() {
+        for protocol in ["http", "socks4"] {
+            let options = SandboxOpts {
+                proxy: Some(format!("{protocol}://127.0.0.1:1080")),
+                socks5_username: Some("sandbox".into()),
+                socks5_password_store: Some("proxy/production".into()),
+                ..Default::default()
+            };
+            assert!(options.build_outbound_proxy().is_err());
+        }
+
         let socks4 = SandboxOpts {
             proxy: Some("socks4://127.0.0.1:1080".into()),
             socks5_username: Some("sandbox".into()),
@@ -5512,6 +5650,24 @@ mod tests {
             }
             other => panic!("expected named mount, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn volume_mount_named_source_carries_only_the_default_creation_intent() {
+        let (_, plain) = volume_mount("data:/vol").unwrap();
+        let (_, with_quota) = volume_mount("data:/vol:quota=64").unwrap();
+
+        let plain = plain.build().unwrap();
+        let with_quota = with_quota.build().unwrap();
+        let plain_create = plain.named_create().unwrap();
+        let quota_create = with_quota.named_create().unwrap();
+
+        assert_eq!(plain_create.mode, NamedVolumeMode::EnsureExists);
+        assert_eq!(plain_create.kind, VolumeKind::Directory);
+        assert_eq!(plain_create.quota_mib, None);
+        assert_eq!(plain_create.capacity_mib, None);
+        assert!(plain_create.labels.is_empty());
+        assert_eq!(quota_create.quota_mib, Some(64));
     }
 
     #[tokio::test]

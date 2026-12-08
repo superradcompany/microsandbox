@@ -1750,7 +1750,7 @@ export type JsSftpClient = SftpClient
 
 /** A backend-neutral snapshot artifact. */
 export declare class Snapshot {
-  /** Whether this native library enforces import byte limits. */
+  /** Advertise support before an older provider can ignore the requested limit. */
   static supportsImportBudget(): boolean
   /**
    * Consume destination options; the receiver always selects the source and backend.
@@ -2341,8 +2341,8 @@ export interface LoadOpts {
   group?: string
   /** Select the unique imported tip even when it is not a fast-forward. */
   setHead?: boolean
-  /** Maximum logical bytes imported; omit for unlimited. */
-  maximumDiskBytes?: number;
+  /** Maximum logical bytes imported. */
+  maximumDiskBytes?: number
 }
 
 /** One captured log entry from `exec.log`. */
@@ -2667,6 +2667,10 @@ export interface SandboxModifyOptions {
   workdir?: string
   secrets?: Record<string, SecretModifySpec>
   secretsRemove?: Array<string>
+  /** Mounts to add; each replaces any mount already at its guest path. */
+  mounts?: Array<VolumeMount>
+  /** Guest paths of the mounts to remove. */
+  mountsRemove?: Array<string>
   ports?: Array<ModifyPort>
   portsRemove?: Array<ModifyPortEndpoint>
   policy?: string
@@ -2788,10 +2792,12 @@ export interface SecretModifySubstitution {
 
 /** Host-side source for secret material. */
 export interface SecretSourceInput {
-  /** Source kind. Currently only `env` is supported for proxy credentials. */
+  /** Source kind (`env` or `store`). */
   kind: string
   /** Host environment variable name. */
-  var: string
+  var?: string
+  /** Host secret-store reference. */
+  reference?: string
 }
 
 /** Injection sites for a secret value. */
@@ -2858,6 +2864,12 @@ export interface SnapshotCaptureOptions {
   guestFlush?: string
   labels?: Record<string, string>
 }
+
+/**
+ * Report that this native build applies mount changes in `modify`, so the TypeScript layer
+ * can refuse them cleanly when paired with an older native addon.
+ */
+export declare function supportsModifyMounts(): boolean
 
 /** Built snapshot configuration produced by `SnapshotBuilder.build()`. */
 export interface SnapshotConfig {

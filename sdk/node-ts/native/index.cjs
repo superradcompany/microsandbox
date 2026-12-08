@@ -714,5 +714,6 @@ module.exports.setRuntimeMsbPath = nativeBinding.setRuntimeMsbPath
 module.exports.snapshotArchiveCompatibilityTargets = nativeBinding.snapshotArchiveCompatibilityTargets
 module.exports.storagePrune = nativeBinding.storagePrune
 module.exports.storageUsage = nativeBinding.storageUsage
+module.exports.supportsModifyMounts = nativeBinding.supportsModifyMounts
 module.exports.supportsPortModification = nativeBinding.supportsPortModification
 module.exports.supportsSecretPolicyModification = nativeBinding.supportsSecretPolicyModification
