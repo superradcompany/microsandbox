@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Microsandbox Mobile (unkernel + agentd)</title>
+    <style>
+      body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 16px; background: #111; color: #eee; }
+      pre { background: #1c1c1c; padding: 12px; border-radius: 8px; overflow-x: auto; min-height: 180px; }
+      button { padding: 8px 12px; margin-right: 8px; }
+    </style>
+  </head>
+  <body>
+    <h3>Microsandbox Mobile Runtime</h3>
+    <div>
+      <button id="boot">Boot / Resume</button>
+      <button id="exec">Run uname + ls /workspace</button>
+      <button id="suspend">Suspend to OPFS</button>
+    </div>
+    <pre id="out">Idle.</pre>
+    <script type="module" src="./dist/main.js"></script>
+  </body>
+</html>

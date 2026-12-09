@@ -1,0 +1,16 @@
+{
+  "name": "microsandbox-mobile-unkernel-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@microsandbox/unkernel-runtime": "file:../../../packages/unkernel-runtime",
+    "unkernel": "0.3.0-261208-e33fa0c"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
