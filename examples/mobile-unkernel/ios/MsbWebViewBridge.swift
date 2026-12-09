@@ -280,4 +280,140 @@ public final class MsbWebViewBridge: NSObject, WKScriptMessageHandler {
             }
         }
     }
+
+    /// Create a `WKWebViewConfiguration` wired with [`MsbIsolatedSchemeHandler`]
+    /// so `msb-app://localhost/index.html` runs with `crossOriginIsolated === true`,
+    /// unlocking `SharedArrayBuffer` and multi-vCPU (`cpus > 1`) SMP threads.
+    public static func makeIsolatedConfiguration(
+        assetsRoot: URL,
+        scheme: String = "msb-app"
+    ) -> WKWebViewConfiguration {
+        let config = WKWebViewConfiguration()
+        let handler = MsbIsolatedSchemeHandler(assetsRoot: assetsRoot, scheme: scheme)
+        config.setURLSchemeHandler(handler, forURLScheme: scheme)
+        return config
+    }
+}
+
+/// `WKURLSchemeHandler` serving bundled web/Wasm assets with strict COOP/COEP
+/// headers (`Cross-Origin-Opener-Policy: same-origin` +
+/// `Cross-Origin-Embedder-Policy: require-corp`) so iOS `WKWebView` enables
+/// `SharedArrayBuffer` and `unkernel` multi-vCPU worker threads.
+public final class MsbIsolatedSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let assetsRoot: URL
+    private let scheme: String
+
+    public init(assetsRoot: URL, scheme: String = "msb-app") {
+        self.assetsRoot = assetsRoot.standardizedFileURL.resolvingSymlinksInPath()
+        self.scheme = scheme
+        super.init()
+    }
+
+    public func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url else {
+            urlSchemeTask.didFailWithError(URLError(.badURL))
+            return
+        }
+
+        let rawPath = url.path.isEmpty || url.path == "/" ? "/index.html" : url.path
+        let components = rawPath.split(separator: "/").map(String.init)
+        var fileURL = assetsRoot
+        for part in components {
+            guard !part.isEmpty, part != ".", part != "..", !part.contains("\0") else {
+                respondError(task: urlSchemeTask, url: url, statusCode: 400)
+                return
+            }
+            fileURL.appendPathComponent(part)
+        }
+
+        let resolved = fileURL.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPath = assetsRoot.path
+        guard resolved.path == rootPath || resolved.path.hasPrefix(rootPath + "/") else {
+            respondError(task: urlSchemeTask, url: url, statusCode: 403)
+            return
+        }
+
+        guard let data = try? Data(contentsOf: resolved) else {
+            respondError(task: urlSchemeTask, url: url, statusCode: 404)
+            return
+        }
+
+        let mime = mimeType(for: resolved.pathExtension.lowercased())
+        var headers: [String: String] = [
+            "Content-Type": mime,
+            "Accept-Ranges": "bytes",
+            "Cross-Origin-Opener-Policy": "same-origin",
+            "Cross-Origin-Embedder-Policy": "require-corp",
+            "Cross-Origin-Resource-Policy": "same-origin",
+            "Cache-Control": "no-cache",
+        ]
+
+        var statusCode = 200
+        var body = data
+        if let rangeHeader = urlSchemeTask.request.value(forHTTPHeaderField: "Range"),
+           let (start, end) = parseByteRange(rangeHeader, totalLength: data.count) {
+            statusCode = 206
+            body = data.subdata(in: start..<(end + 1))
+            headers["Content-Range"] = "bytes \(start)-\(end)/\(data.count)"
+        }
+        headers["Content-Length"] = String(body.count)
+
+        guard let response = HTTPURLResponse(
+            url: url,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: headers
+        ) else {
+            urlSchemeTask.didFailWithError(URLError(.cannotParseResponse))
+            return
+        }
+        urlSchemeTask.didReceive(response)
+        urlSchemeTask.didReceive(body)
+        urlSchemeTask.didFinish()
+    }
+
+    public func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        // Synchronous local asset reads complete immediately.
+    }
+
+    private func respondError(task: WKURLSchemeTask, url: URL, statusCode: Int) {
+        let headers = [
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cross-Origin-Opener-Policy": "same-origin",
+            "Cross-Origin-Embedder-Policy": "require-corp",
+            "Cross-Origin-Resource-Policy": "same-origin",
+        ]
+        if let response = HTTPURLResponse(
+            url: url,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: headers
+        ) {
+            task.didReceive(response)
+            task.didFinish()
+        } else {
+            task.didFailWithError(URLError(.fileDoesNotExist))
+        }
+    }
+
+    private func parseByteRange(_ header: String, totalLength: Int) -> (Int, Int)? {
+        guard totalLength > 0, header.hasPrefix("bytes=") else { return nil }
+        let spec = header.dropFirst("bytes=".count)
+        let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2, let start = Int(parts[0]) else { return nil }
+        let end = parts[1].isEmpty ? (totalLength - 1) : (Int(parts[1]) ?? (totalLength - 1))
+        guard start >= 0, start <= end, end < totalLength else { return nil }
+        return (start, end)
+    }
+
+    private func mimeType(for ext: String) -> String {
+        switch ext {
+        case "html", "htm": return "text/html; charset=utf-8"
+        case "js", "mjs": return "application/javascript; charset=utf-8"
+        case "wasm": return "application/wasm"
+        case "json": return "application/json; charset=utf-8"
+        case "css": return "text/css; charset=utf-8"
+        default: return "application/octet-stream"
+        }
+    }
 }

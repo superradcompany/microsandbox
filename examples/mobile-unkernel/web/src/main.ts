@@ -97,6 +97,15 @@ let detachLifecycle: (() => void) | null = null;
 let cachedOpts: UnkernelSandboxOptions | null = null;
 let snapshotStore: SnapshotStore | null = null;
 
+/** Choose multi-vCPU SMP + worker mode automatically when COOP/COEP isolation is active. */
+function detectSmpPolicy(): { isolated: boolean; cpus: number; worker: boolean } {
+  const isolated =
+    Boolean(globalThis.crossOriginIsolated) && typeof SharedArrayBuffer !== "undefined";
+  const hw = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 2 : 2;
+  const cpus = isolated ? Math.min(4, Math.max(2, hw)) : 1;
+  return { isolated, cpus, worker: isolated };
+}
+
 async function buildOptions(): Promise<UnkernelSandboxOptions> {
   if (cachedOpts) return cachedOpts;
   const [agentdResp, rootfsResp] = await Promise.all([
@@ -108,16 +117,23 @@ async function buildOptions(): Promise<UnkernelSandboxOptions> {
 
   const nativeTransport = detectNativeTransport();
   const bridge = nativeTransport ? new NativeBridgeClient(nativeTransport) : null;
+  const smp = detectSmpPolicy();
 
   const workspaceShare = bridge
     ? createNativeBridgeShare(bridge, "workspace")
     : new MemoryShare({ "README.txt": "running in pure browser MemoryShare\n" });
+
+  log(
+    `Isolation: crossOriginIsolated=${smp.isolated}, cpus=${smp.cpus}, worker=${smp.worker}`,
+  );
 
   cachedOpts = {
     agentdBytes,
     rootDisk,
     kernel: "./unkernel.wasm",
     memoryMiB: 128,
+    cpus: smp.cpus,
+    worker: smp.worker,
     hostname: "msb-mobile",
     net: bridge ? createNativeBridgeNet(bridge) : undefined,
     mounts: [{ tag: "work", guestPath: "/workspace", share: workspaceShare }],
@@ -173,7 +189,7 @@ document.getElementById("exec")?.addEventListener("click", () => {
     return;
   }
   void activeSandbox
-    .exec("/bin/sh", ["-c", "uname -a; ls -la /workspace"])
+    .exec("/bin/sh", ["-c", "uname -a; nproc; ls -la /workspace"])
     .then((res) => log(`exit=${res.exitCode}\n${res.stdout}${res.stderr}`))
     .catch((err) => log(`Exec error: ${String(err)}`));
 });

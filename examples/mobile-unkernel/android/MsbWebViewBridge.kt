@@ -1,12 +1,17 @@
 package dev.microsandbox.mobile
 
+import android.content.res.AssetManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.RandomAccessFile
 import java.net.Inet4Address
@@ -233,4 +238,79 @@ class MsbWebViewBridge(
             webView.evaluateJavascript("window.__msbNativeReceive($json);", null)
         }
     }
+}
+
+/**
+ * `WebViewClient` serving APK assets over `https://appassets.androidplatform.net/...`
+ * with COOP/COEP/CORP isolation headers so Chromium WebView enables
+ * `crossOriginIsolated`, `SharedArrayBuffer`, and multi-vCPU (`cpus > 1`)
+ * `unkernel` SMP worker threads.
+ *
+ * Wire up on your `WebView`:
+ * ```kotlin
+ * webView.webViewClient = MsbIsolatedWebViewClient(context.assets)
+ * webView.loadUrl("https://appassets.androidplatform.net/index.html")
+ * ```
+ */
+class MsbIsolatedWebViewClient(
+    private val assets: AssetManager,
+    private val assetPrefix: String = "msb-web",
+    private val originHost: String = "appassets.androidplatform.net",
+) : WebViewClient() {
+    override fun shouldInterceptRequest(
+        view: WebView,
+        request: WebResourceRequest,
+    ): WebResourceResponse? {
+        val uri = request.url
+        if (uri.scheme != "https" || uri.host != originHost) {
+            return super.shouldInterceptRequest(view, request)
+        }
+
+        val rawPath = (uri.path ?: "/").let { if (it.isEmpty() || it == "/") "/index.html" else it }
+        val segments = rawPath.split('/').filter { it.isNotEmpty() }
+        if (segments.any { it == "." || it == ".." || it.contains('\u0000') }) {
+            return isolatedError(400, "Bad Request")
+        }
+
+        val assetPath = if (assetPrefix.isEmpty()) {
+            segments.joinToString("/")
+        } else {
+            "$assetPrefix/${segments.joinToString("/")}"
+        }
+        val stream = runCatching { assets.open(assetPath) }.getOrNull()
+            ?: return isolatedError(404, "Not Found")
+
+        val mime = mimeType(assetPath.substringAfterLast('.', "").lowercase())
+        val headers = mapOf(
+            "Cross-Origin-Opener-Policy" to "same-origin",
+            "Cross-Origin-Embedder-Policy" to "require-corp",
+            "Cross-Origin-Resource-Policy" to "same-origin",
+            "Cache-Control" to "no-cache",
+        )
+        return WebResourceResponse(mime, "UTF-8", 200, "OK", headers, stream)
+    }
+
+    private fun isolatedError(status: Int, reason: String): WebResourceResponse =
+        WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            status,
+            reason,
+            mapOf(
+                "Cross-Origin-Opener-Policy" to "same-origin",
+                "Cross-Origin-Embedder-Policy" to "require-corp",
+                "Cross-Origin-Resource-Policy" to "same-origin",
+            ),
+            ByteArrayInputStream(ByteArray(0)),
+        )
+
+    private fun mimeType(ext: String): String =
+        when (ext) {
+            "html", "htm" -> "text/html"
+            "js", "mjs" -> "application/javascript"
+            "wasm" -> "application/wasm"
+            "json" -> "application/json"
+            "css" -> "text/css"
+            else -> "application/octet-stream"
+        }
 }
