@@ -1047,6 +1047,11 @@ fn run(
             db,
             run_db_id,
             startup_progress,
+            cpu_guard,
+            writeback_guard,
+            retention,
+            exec_log_writer,
+            metrics_writer,
         );
     }
 
@@ -3170,6 +3175,11 @@ fn run_unkernel_backend(
     db: DbWriteConnection,
     run_db_id: i32,
     startup_progress: crate::startup_progress::StartupProgressCallback,
+    cpu_guard: Arc<crate::cpu::CpuPlacementGuard>,
+    writeback_guard: Arc<crate::writeback::WritebackPressureGuard>,
+    retention: crate::retention::RetentionJournal,
+    exec_log_writer: Option<Arc<crate::exec_log::LogWriter>>,
+    metrics_writer: Option<microsandbox_metrics::MetricsSlotWriter>,
 ) -> RuntimeResult<std::convert::Infallible> {
     use crate::backend::{UnkernelBackend, UnkernelHostEndpoints};
     use crate::console::AgentConsoleStreamBridge;
@@ -3364,7 +3374,47 @@ fn run_unkernel_backend(
         }
     });
 
-    let worker_result = UnkernelBackend::run_worker(&runner_script, &spec_path);
+    let mut worker_child = UnkernelBackend::spawn_worker(&runner_script, &spec_path)?;
+    let worker_pid = worker_child.id() as libc::pid_t;
+    let signaled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal_flag = Arc::clone(&signaled);
+    let signal_task = tokio_rt.spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+
+        tokio::select! {
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+
+        signal_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: `worker_pid` is our direct child process that has not yet been reaped.
+        unsafe {
+            libc::kill(worker_pid, libc::SIGTERM);
+        }
+    });
+
+    let worker_result = worker_child.wait().map_err(|err| {
+        RuntimeError::Custom(format!(
+            "failed waiting for unkernel worker ({}): {err}",
+            runner_script.display()
+        ))
+    });
+    signal_task.abort();
 
     shared.close();
     if let Some(ref bulk) = bulk_shared {
@@ -3374,39 +3424,106 @@ fn run_unkernel_backend(
     let _ = socket_paths.remove_artifacts();
     let _ = std::fs::remove_dir_all(&staging_dir);
 
-    match worker_result {
-        Ok(status) if status.success() => {
-            tokio_rt.block_on(async {
-                use sea_orm::QueryFilter;
-                use sea_orm::sea_query::Expr;
+    let retention_directory = config
+        .runtime_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| config.runtime_dir.clone());
+    let retention_boot = retention.record().owner.runtime_boot_id.clone();
 
-                let now = chrono::Utc::now().naive_utc();
-                let _ = run_entity::Entity::update_many()
-                    .col_expr(
-                        run_entity::Column::Status,
-                        Expr::value(run_entity::RunStatus::Terminated),
-                    )
-                    .col_expr(
-                        run_entity::Column::TerminationReason,
-                        Expr::value(run_entity::TerminationReason::Completed),
-                    )
-                    .col_expr(run_entity::Column::TerminatedAt, Expr::value(now))
-                    .filter(run_entity::Column::Id.eq(run_db_id))
-                    .exec(&db)
-                    .await;
-            });
+    let exit_code = match &worker_result {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(_) => 1,
+    };
+    let succeeded = worker_result
+        .as_ref()
+        .is_ok_and(|status| status.success() || signaled.load(std::sync::atomic::Ordering::SeqCst));
+    let term_reason = if signaled.load(std::sync::atomic::Ordering::SeqCst) {
+        run_entity::TerminationReason::Signal
+    } else if succeeded {
+        run_entity::TerminationReason::Completed
+    } else {
+        run_entity::TerminationReason::Failed
+    };
+
+    tokio_rt.block_on(async {
+        use microsandbox_db::entity::sandbox as sandbox_entity;
+        use sea_orm::QueryFilter;
+        use sea_orm::sea_query::Expr;
+
+        let now = chrono::Utc::now().naive_utc();
+
+        if let Err(error) = crate::retention::seal_terminal(
+            &db,
+            &retention_directory,
+            config.sandbox_id,
+            run_db_id,
+            Some(&retention_boot),
+            crate::retention::RetentionTerminalOrigin::RuntimeExit,
+        )
+        .await
+        {
+            tracing::warn!(%error, "unkernel terminal configuration evidence unavailable");
+        }
+
+        if let Err(error) = writeback_guard.release(&db).await {
+            tracing::warn!(%error, "release writeback pressure membership at unkernel exit");
+        }
+        if let Err(error) = cpu_guard.release(&db).await {
+            tracing::warn!(%error, "release CPU placement at unkernel exit");
+        }
+
+        let _ = run_entity::Entity::update_many()
+            .col_expr(
+                run_entity::Column::Status,
+                Expr::value(run_entity::RunStatus::Terminated),
+            )
+            .col_expr(
+                run_entity::Column::TerminationReason,
+                Expr::value(term_reason),
+            )
+            .col_expr(run_entity::Column::ExitCode, Expr::value(exit_code))
+            .col_expr(run_entity::Column::TerminatedAt, Expr::value(now))
+            .filter(run_entity::Column::Id.eq(run_db_id))
+            .exec(&db)
+            .await;
+
+        if let Ok(update) = crate::maintenance::terminal_sandbox_update(&db).await {
+            let _ = update
+                .col_expr(
+                    sandbox_entity::Column::Status,
+                    Expr::value(sandbox_entity::SandboxStatus::Stopped),
+                )
+                .col_expr(sandbox_entity::Column::UpdatedAt, Expr::value(now))
+                .filter(sandbox_entity::Column::Id.eq(config.sandbox_id))
+                .exec(&db)
+                .await;
+        }
+
+        let _ = crate::maintenance::cleanup_terminal_ephemeral_sandbox_owned(
+            &db,
+            &config.sandboxes_dir,
+            &config.run_dir,
+            config.sandbox_id,
+        )
+        .await;
+    });
+
+    if let Some(ref writer) = exec_log_writer {
+        writer.write_system("--- sandbox stopped ---");
+    }
+    if let Some(ref writer) = metrics_writer {
+        let _ = writer.clone().release(ReleaseMode::Stale);
+    }
+
+    match worker_result {
+        Ok(status) if status.success() || signaled.load(std::sync::atomic::Ordering::SeqCst) => {
             std::process::exit(0);
         }
-        Ok(status) => {
-            let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
-            Err(RuntimeError::Custom(format!(
-                "unkernel worker exited with status {status}"
-            )))
-        }
-        Err(err) => {
-            let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
-            Err(err)
-        }
+        Ok(status) => Err(RuntimeError::Custom(format!(
+            "unkernel worker exited with status {status}"
+        ))),
+        Err(err) => Err(err),
     }
 }
 

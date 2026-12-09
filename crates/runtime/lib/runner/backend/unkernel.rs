@@ -11,7 +11,7 @@ use std::fs;
 #[cfg(all(unix, feature = "net"))]
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 #[cfg(all(unix, feature = "net"))]
 use std::sync::{Arc, Mutex};
 
@@ -419,28 +419,37 @@ impl UnkernelBackend {
         )))
     }
 
-    /// Spawn the `unkernel` Node host worker for `spec_path` and wait for it to exit.
-    pub fn run_worker(runner_script: &Path, spec_path: &Path) -> RuntimeResult<ExitStatus> {
+    /// Spawn the `unkernel` Node host worker for `spec_path` and return its child handle.
+    pub fn spawn_worker(runner_script: &Path, spec_path: &Path) -> RuntimeResult<Child> {
         let node = env::var(ENV_UNKERNEL_NODE)
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "node".to_owned());
 
-        let status = Command::new(&node)
+        Command::new(&node)
             .arg(runner_script)
             .arg(spec_path)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
-            .status()
+            .spawn()
             .map_err(|err| {
                 RuntimeError::Custom(format!(
                     "failed to launch unkernel worker ({node} {}): {err}",
                     runner_script.display()
                 ))
-            })?;
+            })
+    }
 
-        Ok(status)
+    /// Spawn the `unkernel` Node host worker for `spec_path` and wait for it to exit.
+    pub fn run_worker(runner_script: &Path, spec_path: &Path) -> RuntimeResult<ExitStatus> {
+        let mut child = Self::spawn_worker(runner_script, spec_path)?;
+        child.wait().map_err(|err| {
+            RuntimeError::Custom(format!(
+                "failed waiting for unkernel worker ({}): {err}",
+                runner_script.display()
+            ))
+        })
     }
 }
 

@@ -222,11 +222,31 @@ fn pair_presence(msb: &Path, library: &Path) -> PairPresence {
     }
 }
 
+fn unkernel_backend_selected() -> bool {
+    std::env::var("MSB_VM_BACKEND")
+        .is_ok_and(|value| value.trim() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL)
+}
+
 fn require_pair(
     msb: PathBuf,
     library: Option<PathBuf>,
     origin: RuntimeOrigin,
 ) -> MicrosandboxResult<ResolvedRuntime> {
+    if unkernel_backend_selected() {
+        if msb.is_file() {
+            let libkrunfw_path = library.filter(|path| path.is_file()).unwrap_or_default();
+            return Ok(ResolvedRuntime {
+                msb_path: msb,
+                libkrunfw_path,
+                origin,
+            });
+        }
+        return Err(MicrosandboxError::RuntimeIncomplete(format!(
+            "expected msb executable at {}",
+            msb.display()
+        )));
+    }
+
     let Some(library) = library else {
         return Err(MicrosandboxError::RuntimeIncomplete(format!(
             "{} has no matching libkrunfw",
@@ -293,6 +313,18 @@ fn resolve_runtime_candidates(
             Some(library),
             RuntimeOrigin::Configuration,
         );
+    }
+    if unkernel_backend_selected() && home_runtime.msb_path.is_file() {
+        let libkrunfw_path = if home_runtime.libkrunfw_path.is_file() {
+            home_runtime.libkrunfw_path
+        } else {
+            PathBuf::new()
+        };
+        return Ok(ResolvedRuntime {
+            msb_path: home_runtime.msb_path,
+            libkrunfw_path,
+            origin: home_runtime.origin,
+        });
     }
     match pair_presence(&home_runtime.msb_path, &home_runtime.libkrunfw_path) {
         PairPresence::Complete => return Ok(home_runtime),
