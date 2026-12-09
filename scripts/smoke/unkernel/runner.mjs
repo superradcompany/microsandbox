@@ -256,7 +256,10 @@ async function openSpecDisk(disk) {
 }
 
 async function serveWorkerControl(sockPath, vm, diskRegistry) {
-  await rm(sockPath, { force: true }).catch(() => {});
+  const isWindowsPipe = sockPath.startsWith("\\\\.\\pipe\\");
+  if (!isWindowsPipe) {
+    await rm(sockPath, { force: true }).catch(() => {});
+  }
   const server = createServer((socket) => {
     let buf = "";
     socket.on("data", (chunk) => {
@@ -280,7 +283,9 @@ async function serveWorkerControl(sockPath, vm, diskRegistry) {
   return {
     async close() {
       await new Promise((resolve) => server.close(() => resolve()));
-      await rm(sockPath, { force: true }).catch(() => {});
+      if (!isWindowsPipe) {
+        await rm(sockPath, { force: true }).catch(() => {});
+      }
     },
   };
 }

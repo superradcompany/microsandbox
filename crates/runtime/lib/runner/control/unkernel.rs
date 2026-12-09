@@ -98,6 +98,7 @@ pub(crate) struct UnkernelControlHandler {
     resize_history: Mutex<ResizeHistory>,
     checkpoints_dir: PathBuf,
     worker_control_sock: Option<PathBuf>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     worker_pid: Arc<AtomicU32>,
     paused: Mutex<bool>,
     capture_authority: Option<UnkernelCaptureAuthority>,

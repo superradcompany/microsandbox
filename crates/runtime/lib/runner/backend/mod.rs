@@ -109,7 +109,7 @@ pub fn for_kind(kind: VmBackendKind) -> Box<dyn VmBackend> {
 //--------------------------------------------------------------------------------------------------
 
 pub use libkrun::LibkrunBackend;
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 pub use unkernel::NetFrameStreamBridge;
 pub use unkernel::{
     ENV_UNKERNEL_AGENTD, ENV_UNKERNEL_BIN, ENV_UNKERNEL_NODE, ENV_UNKERNEL_RESTORE,

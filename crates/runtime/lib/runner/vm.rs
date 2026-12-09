@@ -1034,7 +1034,6 @@ fn run(
         );
     }
 
-    #[cfg(unix)]
     if config.backend == crate::backend::VmBackendKind::Unkernel {
         return run_unkernel_backend(
             config,
@@ -3163,18 +3162,28 @@ fn encode_bootstrap_frame(bootstrap: &GuestBootstrap) -> RuntimeResult<Vec<u8>> 
 }
 
 /// Host-side exit handle mirroring `msb_krun::ExitHandle` for an out-of-process `unkernel` worker.
-#[cfg(unix)]
 #[derive(Clone)]
 struct UnkernelExitHandle {
+    #[cfg(unix)]
     worker_pid: libc::pid_t,
+    #[cfg(windows)]
+    worker_control_pipe: PathBuf,
     triggered: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(unix)]
 impl UnkernelExitHandle {
+    #[cfg(unix)]
     fn new(worker_pid: libc::pid_t) -> Self {
         Self {
             worker_pid,
+            triggered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(windows)]
+    fn new(worker_control_pipe: PathBuf) -> Self {
+        Self {
+            worker_control_pipe,
             triggered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -3184,11 +3193,19 @@ impl UnkernelExitHandle {
             .triggered
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            // SAFETY: `worker_pid` is our direct child process and has not yet been reaped.
-            // Send SIGCONT first so a paused worker can process SIGTERM cleanly.
-            unsafe {
-                libc::kill(self.worker_pid, libc::SIGCONT);
-                libc::kill(self.worker_pid, libc::SIGTERM);
+            #[cfg(unix)]
+            {
+                // SAFETY: `worker_pid` is our direct child process and has not yet been reaped.
+                // Send SIGCONT first so a paused worker can process SIGTERM cleanly.
+                unsafe {
+                    libc::kill(self.worker_pid, libc::SIGCONT);
+                    libc::kill(self.worker_pid, libc::SIGTERM);
+                }
+            }
+            #[cfg(windows)]
+            {
+                let _ =
+                    crate::backend::UnkernelBackend::request_worker_stop(&self.worker_control_pipe);
             }
         }
     }
@@ -3200,8 +3217,7 @@ impl UnkernelExitHandle {
 
 /// Run a sandbox using the out-of-process `unkernel` WebAssembly Linux backend,
 /// bridging its `AF_VSOCK` streams directly into [`AgentRelay`] via
-/// [`crate::console::AgentConsoleStreamBridge`].
-#[cfg(unix)]
+/// `AgentConsoleStreamBridge` (Unix) or `AgentConsolePipeBridge` (Windows).
 #[allow(clippy::too_many_arguments)]
 fn run_unkernel_backend(
     mut config: Config,
@@ -3224,6 +3240,9 @@ fn run_unkernel_backend(
     metrics_writer: Option<microsandbox_metrics::MetricsSlotWriter>,
 ) -> RuntimeResult<std::convert::Infallible> {
     use crate::backend::{UnkernelBackend, UnkernelHostEndpoints};
+    #[cfg(windows)]
+    use crate::console::AgentConsolePipeBridge;
+    #[cfg(unix)]
     use crate::console::AgentConsoleStreamBridge;
 
     let staging_dir = config.run_dir.join(format!(
@@ -3240,9 +3259,26 @@ fn run_unkernel_backend(
 
     let agentd_bin = UnkernelBackend::resolve_agentd_bin(&staging_dir)?;
     let worker_launcher = UnkernelBackend::resolve_worker_launcher(config.sandboxes_dir.parent())?;
-    let control_sock = staging_dir.join("control.sock");
-    let bulk_sock = bulk_shared.as_ref().map(|_| staging_dir.join("bulk.sock"));
-    let worker_control_sock = staging_dir.join("worker-control.sock");
+    #[cfg(unix)]
+    let (control_sock, bulk_sock, worker_control_sock) = (
+        staging_dir.join("control.sock"),
+        bulk_shared.as_ref().map(|_| staging_dir.join("bulk.sock")),
+        staging_dir.join("worker-control.sock"),
+    );
+    #[cfg(windows)]
+    let pipe_prefix = {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(&Sha256::digest(staging_dir.to_string_lossy().as_bytes())[..8]);
+        format!(r"\\.\pipe\msb-unkernel-{}-{digest}", std::process::id())
+    };
+    #[cfg(windows)]
+    let (control_sock, bulk_sock, worker_control_sock) = (
+        PathBuf::from(format!("{pipe_prefix}-control")),
+        bulk_shared
+            .as_ref()
+            .map(|_| PathBuf::from(format!("{pipe_prefix}-bulk"))),
+        PathBuf::from(format!("{pipe_prefix}-worker-control")),
+    );
 
     #[cfg(feature = "net")]
     let mut _net_bridge: Option<crate::backend::NetFrameStreamBridge> = None;
@@ -3323,7 +3359,12 @@ fn run_unkernel_backend(
                 config.vm.bootstrap.host_alias = Some(network.guest_host_alias().to_string());
                 add_secret_env(&mut config.vm.bootstrap, network.guest_secret_env());
 
+                #[cfg(unix)]
                 let net_sock = staging_dir.join("net.sock");
+                #[cfg(windows)]
+                let net_sock = PathBuf::from(format!("{pipe_prefix}-net"));
+
+                #[cfg(unix)]
                 let bridge = tokio_rt.block_on(async {
                     let listener = tokio::net::UnixListener::bind(&net_sock).map_err(|err| {
                         RuntimeError::Custom(format!(
@@ -3332,6 +3373,10 @@ fn run_unkernel_backend(
                         ))
                     })?;
                     crate::backend::NetFrameStreamBridge::spawn(listener, net_backend)
+                })?;
+                #[cfg(windows)]
+                let bridge = tokio_rt.block_on(async {
+                    crate::backend::NetFrameStreamBridge::spawn_named_pipe(&net_sock, net_backend)
                 })?;
                 _net_bridge = Some(bridge);
 
@@ -3487,7 +3532,7 @@ fn run_unkernel_backend(
             Arc::clone(&shared_memory_limit_bytes),
             runtime_boot_id,
             checkpoints_dir,
-            Some(worker_control_sock),
+            Some(worker_control_sock.clone()),
             Arc::clone(&worker_pid_atomic),
             Some(capture_authority),
             Some(disk_authority),
@@ -3502,13 +3547,16 @@ fn run_unkernel_backend(
                 "failed to start unkernel control listener at {}: {error}",
                 host_control_sock.display()
             );
-        } else if let Err(error) = socket_paths.publish_legacy_control_link(&host_control_sock)
-            && error.kind() != std::io::ErrorKind::InvalidInput
-        {
-            tracing::warn!(
-                "legacy unkernel control endpoint unavailable for {}: {error}",
-                config.sandbox_name
-            );
+        } else {
+            #[cfg(unix)]
+            if let Err(error) = socket_paths.publish_legacy_control_link(&host_control_sock)
+                && error.kind() != std::io::ErrorKind::InvalidInput
+            {
+                tracing::warn!(
+                    "legacy unkernel control endpoint unavailable for {}: {error}",
+                    config.sandbox_name
+                );
+            }
         }
     }
 
@@ -3517,6 +3565,7 @@ fn run_unkernel_backend(
         relay::push_guest_frame_blocking(&shared, bootstrap_frame)?;
     }
 
+    #[cfg(unix)]
     let (_control_bridge, _bulk_bridge) = tokio_rt.block_on(async {
         let control_listener = tokio::net::UnixListener::bind(&control_sock).map_err(|err| {
             RuntimeError::Custom(format!(
@@ -3542,6 +3591,33 @@ fn run_unkernel_backend(
         Ok::<_, RuntimeError>((control_bridge, bulk_bridge))
     })?;
 
+    #[cfg(windows)]
+    let (_control_bridge, _bulk_bridge) = {
+        let handle = tokio_rt.handle();
+        let control_bridge =
+            AgentConsolePipeBridge::spawn(control_sock.as_os_str(), Arc::clone(&shared), handle)
+                .map_err(|err| {
+                    RuntimeError::Custom(format!(
+                        "bind unkernel control pipe {}: {err}",
+                        control_sock.display()
+                    ))
+                })?;
+        let bulk_bridge = match (&bulk_sock, &bulk_shared) {
+            (Some(path), Some(bulk)) => Some(
+                AgentConsolePipeBridge::spawn(path.as_os_str(), Arc::clone(bulk), handle).map_err(
+                    |err| {
+                        RuntimeError::Custom(format!(
+                            "bind unkernel bulk pipe {}: {err}",
+                            path.display()
+                        ))
+                    },
+                )?,
+            ),
+            _ => None,
+        };
+        (control_bridge, bulk_bridge)
+    };
+
     startup_progress(crate::startup_progress::StartupProgress::phase(
         crate::startup_progress::StartupPhase::Activating,
     ));
@@ -3549,7 +3625,10 @@ fn run_unkernel_backend(
     let mut worker_child = worker_launcher.spawn(&spec_path)?;
     let worker_pid = worker_child.id();
     worker_pid_atomic.store(worker_pid, std::sync::atomic::Ordering::Release);
+    #[cfg(unix)]
     let exit_handle = UnkernelExitHandle::new(worker_pid as libc::pid_t);
+    #[cfg(windows)]
+    let exit_handle = UnkernelExitHandle::new(worker_control_sock);
 
     let unkernel_metrics_spec = match (config.metrics_sample_interval_ms, metrics_writer.clone()) {
         (Some(interval_ms), Some(writer)) => {
@@ -3585,7 +3664,8 @@ fn run_unkernel_backend(
         }));
     }
 
-    // Attached-parent watchdog.
+    // Attached-parent watchdog (Unix pipe fd).
+    #[cfg(unix)]
     if let Some(parent_watchdog) = config.parent_watchdog.take() {
         let watch_shared = Arc::clone(&shared);
         let watch_reason = Arc::clone(&exit_reason);
@@ -3811,30 +3891,37 @@ fn run_unkernel_backend(
         });
     }
 
-    // Forward host SIGTERM / SIGINT cleanly to the unkernel worker.
+    // Forward host termination signals cleanly to the unkernel worker.
     let sig_exit = exit_handle.clone();
     let sig_reason = Arc::clone(&exit_reason);
     let signal_task = tokio_rt.spawn(async move {
-        use tokio::signal::unix::{SignalKind, signal};
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
 
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sigint = signal(SignalKind::interrupt()).ok();
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
 
-        tokio::select! {
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-            _ = async {
-                if let Some(ref mut s) = sigint {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+            tokio::select! {
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+                _ = async {
+                    if let Some(ref mut s) = sigint {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = tokio::signal::ctrl_c().await;
         }
 
         sig_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);

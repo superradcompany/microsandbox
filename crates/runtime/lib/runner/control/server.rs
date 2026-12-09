@@ -94,6 +94,15 @@ pub(crate) fn spawn_control_listener_with_handler(
 /// Serve the existing byte-mode Windows pipe name, including zero-byte probes.
 #[cfg(windows)]
 pub fn spawn_control_listener(pipe_name: PathBuf, context: ControlContext) -> io::Result<()> {
+    spawn_control_listener_with_handler(pipe_name, Arc::new(context))
+}
+
+/// Serve a Windows byte-mode control pipe backed by a custom [`Handler`].
+#[cfg(windows)]
+pub(crate) fn spawn_control_listener_with_handler(
+    pipe_name: PathBuf,
+    handler: Arc<dyn super::handler::Handler>,
+) -> io::Result<()> {
     use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -103,7 +112,7 @@ pub fn spawn_control_listener(pipe_name: PathBuf, context: ControlContext) -> io
         .name("msb-control".into())
         .spawn(move || {
             runtime.block_on(async move {
-                let dispatcher = Dispatcher::new(Arc::new(context));
+                let dispatcher = Dispatcher::new(handler);
                 tokio::spawn(Arc::clone(&dispatcher).run());
                 let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
                 let mut first = true;

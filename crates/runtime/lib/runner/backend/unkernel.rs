@@ -12,7 +12,7 @@ use std::fs;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 use std::sync::{Arc, Mutex};
 
 use microsandbox_protocol::bootstrap::{
@@ -28,14 +28,16 @@ use microsandbox_protocol::{
 };
 use microsandbox_types::{TransparentHugePagePolicy, VsockSocketType};
 use msb_krun::DiskImageFormat;
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 use msb_krun::backends::net::{NetBackend, ReadError};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "net")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(all(unix, feature = "net"))]
-use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, unix::AsyncFd};
+use tokio::io::{Interest, unix::AsyncFd};
 #[cfg(all(unix, feature = "net"))]
 use tokio::net::UnixListener;
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 use tokio::task::JoinHandle;
 
 use super::{VmBackend, VmBackendKind};
@@ -79,11 +81,11 @@ const UNKERNEL_MAX_DISKS: usize = 16;
 const ELF_MACHINE_AARCH64: u16 = 183;
 
 /// Size of the `virtio_net_hdr_v1` prefix prepended by [`NetBackend::read_frame`].
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 const VIRTIO_NET_HDR_LEN: usize = 12;
 
 /// Upper bound on one framed L2 Ethernet packet transferred over `net.sock`.
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 const MAX_ETHERNET_FRAME_BYTES: usize = 65_536;
 
 //--------------------------------------------------------------------------------------------------
@@ -314,13 +316,14 @@ pub struct UnkernelNetSpec {
     pub net_sock: PathBuf,
 }
 
-/// Bidirectional Unix-stream bridge connecting an out-of-process `unkernel`
-/// `kwnet` `NetDevice` to an in-process [`NetBackend`] (`SmoltcpBackend`).
+/// Bidirectional local-stream bridge (Unix socket or Windows named pipe)
+/// connecting an out-of-process `unkernel` `kwnet` `NetDevice` to an in-process
+/// [`NetBackend`] (`SmoltcpBackend`).
 ///
 /// Each Ethernet frame is framed as `[u32 big-endian length][raw L2 frame]`,
 /// stripping `SmoltcpBackend`'s 12-byte `virtio_net_hdr_v1` on RX and passing
 /// `hdr_len = 0` on TX.
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 pub struct NetFrameStreamBridge {
     task: JoinHandle<()>,
 }
@@ -542,38 +545,71 @@ impl UnkernelBackend {
     }
 
     /// Send one newline-delimited JSON control request to the running `unkernel`
-    /// worker over `worker-control.sock` and decode its response.
-    #[cfg(unix)]
+    /// worker over `worker-control.sock` (or Windows named pipe) and decode its response.
     pub fn send_worker_control_request(
         worker_control_sock: &Path,
         request: &serde_json::Value,
     ) -> RuntimeResult<serde_json::Value> {
         use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixStream;
-        use std::time::Duration;
-
-        let mut stream = UnixStream::connect(worker_control_sock).map_err(|err| {
-            RuntimeError::Custom(format!(
-                "connect unkernel worker control socket {}: {err}",
-                worker_control_sock.display()
-            ))
-        })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
         let mut line = serde_json::to_string(request).map_err(|err| {
             RuntimeError::Custom(format!("serialize unkernel worker request: {err}"))
         })?;
         line.push('\n');
-        stream
-            .write_all(line.as_bytes())
-            .map_err(|err| RuntimeError::Custom(format!("write unkernel worker request: {err}")))?;
 
-        let mut reader = BufReader::new(stream);
-        let mut response_line = String::new();
-        reader
-            .read_line(&mut response_line)
-            .map_err(|err| RuntimeError::Custom(format!("read unkernel worker response: {err}")))?;
+        let response_line = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::net::UnixStream;
+                use std::time::Duration;
+
+                let mut stream = UnixStream::connect(worker_control_sock).map_err(|err| {
+                    RuntimeError::Custom(format!(
+                        "connect unkernel worker control socket {}: {err}",
+                        worker_control_sock.display()
+                    ))
+                })?;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                stream.write_all(line.as_bytes()).map_err(|err| {
+                    RuntimeError::Custom(format!("write unkernel worker request: {err}"))
+                })?;
+
+                let mut reader = BufReader::new(stream);
+                let mut resp = String::new();
+                reader.read_line(&mut resp).map_err(|err| {
+                    RuntimeError::Custom(format!("read unkernel worker response: {err}"))
+                })?;
+                resp
+            }
+            #[cfg(windows)]
+            {
+                let mut pipe = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(worker_control_sock)
+                    .map_err(|err| {
+                        RuntimeError::Custom(format!(
+                            "connect unkernel worker control pipe {}: {err}",
+                            worker_control_sock.display()
+                        ))
+                    })?;
+                pipe.write_all(line.as_bytes()).map_err(|err| {
+                    RuntimeError::Custom(format!("write unkernel worker request: {err}"))
+                })?;
+                pipe.flush().map_err(|err| {
+                    RuntimeError::Custom(format!("flush unkernel worker request: {err}"))
+                })?;
+
+                let mut reader = BufReader::new(pipe);
+                let mut resp = String::new();
+                reader.read_line(&mut resp).map_err(|err| {
+                    RuntimeError::Custom(format!("read unkernel worker response: {err}"))
+                })?;
+                resp
+            }
+        };
+
         let value: serde_json::Value =
             serde_json::from_str(response_line.trim()).map_err(|err| {
                 RuntimeError::Custom(format!("decode unkernel worker response: {err}"))
@@ -592,7 +628,6 @@ impl UnkernelBackend {
 
     /// Ask a running `unkernel` worker over `worker_control_sock` to capture an
     /// encoded memory snapshot atomically at `output_path`.
-    #[cfg(unix)]
     pub fn request_worker_snapshot(
         worker_control_sock: &Path,
         output_path: &Path,
@@ -612,7 +647,6 @@ impl UnkernelBackend {
 
     /// Ask a running `unkernel` worker to flush all attached block devices to
     /// durable host storage.
-    #[cfg(unix)]
     pub fn request_worker_flush_disks(worker_control_sock: &Path) -> RuntimeResult<()> {
         let request = serde_json::json!({ "op": "flush_disks" });
         let _ = Self::send_worker_control_request(worker_control_sock, &request)?;
@@ -621,7 +655,6 @@ impl UnkernelBackend {
 
     /// Ask a running `unkernel` worker to atomically swap one attached block
     /// device (`guest_name`, e.g. `"wda"` or `"wdb"`) onto `spec`.
-    #[cfg(unix)]
     pub fn request_worker_rebind_disk(
         worker_control_sock: &Path,
         guest_name: &str,
@@ -637,6 +670,13 @@ impl UnkernelBackend {
             .get("size")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0))
+    }
+
+    /// Ask a running `unkernel` worker to stop cleanly over `worker_control_sock`.
+    pub fn request_worker_stop(worker_control_sock: &Path) -> RuntimeResult<()> {
+        let request = serde_json::json!({ "op": "stop" });
+        let _ = Self::send_worker_control_request(worker_control_sock, &request)?;
+        Ok(())
     }
 
     /// Resolve the host worker launcher according to operator preference:
@@ -677,10 +717,16 @@ impl UnkernelBackend {
             )));
         }
 
+        let worker_bin_name = if cfg!(windows) {
+            "unkernel-worker.exe"
+        } else {
+            "unkernel-worker"
+        };
+
         if let Ok(exe) = env::current_exe()
             && let Some(exe_dir) = exe.parent()
         {
-            let adjacent_bin = exe_dir.join("unkernel-worker");
+            let adjacent_bin = exe_dir.join(worker_bin_name);
             if adjacent_bin.is_file() {
                 return Ok(UnkernelWorkerLauncher::StandaloneBinary(adjacent_bin));
             }
@@ -694,7 +740,7 @@ impl UnkernelBackend {
         }
 
         if let Some(home) = msb_home {
-            let home_bin = home.join("unkernel").join("unkernel-worker");
+            let home_bin = home.join("unkernel").join(worker_bin_name);
             if home_bin.is_file() {
                 return Ok(UnkernelWorkerLauncher::StandaloneBinary(home_bin));
             }
@@ -864,7 +910,85 @@ impl NetFrameStreamBridge {
     }
 }
 
-#[cfg(all(unix, feature = "net"))]
+#[cfg(all(windows, feature = "net"))]
+impl NetFrameStreamBridge {
+    /// Spawn the framed L2 Ethernet bridge on a Windows byte-mode named pipe,
+    /// forwarding packets to and from `backend` until the peer disconnects or
+    /// this handle is dropped.
+    pub fn spawn_named_pipe(
+        pipe_name: &Path,
+        backend: Box<dyn NetBackend + Send>,
+    ) -> RuntimeResult<Self> {
+        use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .pipe_mode(PipeMode::Byte)
+            .create(pipe_name)
+            .map_err(|err| {
+                RuntimeError::Custom(format!(
+                    "create unkernel network pipe {}: {err}",
+                    pipe_name.display()
+                ))
+            })?;
+        let backend = Arc::new(Mutex::new(backend));
+
+        let task = tokio::spawn(async move {
+            if server.connect().await.is_err() {
+                return;
+            }
+            let (mut pipe_rx, mut pipe_tx) = tokio::io::split(server);
+
+            let tx_backend = Arc::clone(&backend);
+            let tx_task = tokio::spawn(async move {
+                let mut len_buf = [0u8; 4];
+                let mut frame = Vec::new();
+                loop {
+                    if pipe_rx.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let frame_len = u32::from_be_bytes(len_buf) as usize;
+                    if frame_len == 0 || frame_len > MAX_ETHERNET_FRAME_BYTES {
+                        tracing::debug!(frame_len, "dropping invalid unkernel TX frame length");
+                        break;
+                    }
+                    frame.resize(frame_len, 0);
+                    if pipe_rx.read_exact(&mut frame).await.is_err() {
+                        break;
+                    }
+                    if let Ok(mut guard) = tx_backend.lock() {
+                        complete_kwnet_tx_checksum(&mut frame);
+                        let _ = guard.write_frame(0, &mut frame);
+                    }
+                }
+            });
+
+            let mut scratch = vec![0u8; VIRTIO_NET_HDR_LEN + MAX_ETHERNET_FRAME_BYTES];
+            let mut batch = Vec::new();
+            'rx: loop {
+                drain_backend_rx(&backend, &mut scratch, &mut batch);
+                if batch.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    continue;
+                }
+                for eth in batch.drain(..) {
+                    let len = (eth.len() as u32).to_be_bytes();
+                    if pipe_tx.write_all(&len).await.is_err()
+                        || pipe_tx.write_all(&eth).await.is_err()
+                    {
+                        break 'rx;
+                    }
+                }
+            }
+
+            tx_task.abort();
+        });
+
+        Ok(Self { task })
+    }
+}
+
+#[cfg(feature = "net")]
 impl Drop for NetFrameStreamBridge {
     fn drop(&mut self) {
         self.task.abort();
@@ -1008,7 +1132,7 @@ fn dup_cloexec(raw_fd: RawFd) -> RuntimeResult<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(duped) })
 }
 
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 fn drain_backend_rx(
     backend: &Mutex<Box<dyn NetBackend + Send>>,
     scratch: &mut [u8],
@@ -1032,7 +1156,7 @@ fn drain_backend_rx(
 /// Complete Linux `CHECKSUM_PARTIAL` L4 checksums left by `unkernel`'s `kwnet`
 /// driver (`NETIF_F_HW_CSUM`) so `smoltcp`'s strict RX checksum validation
 /// accepts guest IPv4 (TCP/UDP) and IPv6 (TCP/UDP/ICMPv6) frames.
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 fn complete_kwnet_tx_checksum(frame: &mut [u8]) {
     if frame.len() < 14 {
         return;
@@ -1045,7 +1169,7 @@ fn complete_kwnet_tx_checksum(frame: &mut [u8]) {
     }
 }
 
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 fn complete_kwnet_ipv4_tx_checksum(frame: &mut [u8]) {
     if frame.len() < 14 + 20 {
         return;
@@ -1099,7 +1223,7 @@ fn complete_kwnet_ipv4_tx_checksum(frame: &mut [u8]) {
     finalize_partial_l4_checksum(frame, l4_start, l4_end, csum_off, proto, pseudo);
 }
 
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 fn complete_kwnet_ipv6_tx_checksum(frame: &mut [u8]) {
     if frame.len() < 14 + 40 {
         return;
@@ -1177,7 +1301,7 @@ fn complete_kwnet_ipv6_tx_checksum(frame: &mut [u8]) {
     finalize_partial_l4_checksum(frame, l4_start, l4_end, csum_off, next_hdr, pseudo);
 }
 
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 fn finalize_partial_l4_checksum(
     frame: &mut [u8],
     l4_start: usize,
@@ -1213,7 +1337,7 @@ fn finalize_partial_l4_checksum(
     frame[csum_off + 1] = bytes[1];
 }
 
-#[cfg(all(unix, feature = "net"))]
+#[cfg(feature = "net")]
 fn fold_internet_checksum(mut sum: u32) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -1516,7 +1640,11 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn minimal_config(dir: &Path) -> Config {
-        let lock_file = fs::File::create(dir.join("lifecycle.lock")).unwrap();
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let lifecycle_guard = crate::ipc::SandboxLifecycleGuard::try_acquire(&run_dir, "demo")
+            .unwrap()
+            .unwrap();
         Config {
             backend: VmBackendKind::Unkernel,
             retention_source: None,
@@ -1529,8 +1657,8 @@ mod tests {
             log_dir: dir.join("logs"),
             runtime_dir: dir.join("runtime"),
             sandboxes_dir: dir.to_path_buf(),
-            run_dir: dir.join("run"),
-            lifecycle_guard: crate::ipc::SandboxLifecycleGuard::from_inherited_file(lock_file),
+            run_dir,
+            lifecycle_guard,
             cpu_lease_dir: dir.join("cpu"),
             writeback_lease_dir: dir.join("wb"),
             block_writeback_pool_bytes: None,
