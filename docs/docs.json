@@ -240,9 +240,9 @@
             "pages": [
               "cloud/overview",
               "cloud/connect",
+              "cloud/pricing",
               "cloud/services",
               "cloud/audit-logs",
-              "cloud/pricing",
               "cloud/limitations"
             ]
           },
