@@ -974,7 +974,7 @@ impl RemoteContext {
                 snapshot.into_details().location,
             ));
         }
-        if microsandbox_types::snapshot::validate_snapshot_group_name(&selector).is_ok() {
+        if microsandbox_types::snapshot::validate_cloud_snapshot_group_name(&selector).is_ok() {
             match self.find_snapshot_by_name(&selector).await {
                 Ok(snapshot) => {
                     return Ok(reference_from_cloud_location(
@@ -1012,8 +1012,10 @@ impl RemoteContext {
             Ok(snapshot) => Ok(snapshot),
             Err(standalone_err)
                 if is_snapshot_not_found(&standalone_err)
-                    && microsandbox_types::snapshot::validate_snapshot_group_name(identifier)
-                        .is_ok() =>
+                    && microsandbox_types::snapshot::validate_cloud_snapshot_group_name(
+                        identifier,
+                    )
+                    .is_ok() =>
             {
                 match self.get_snapshot_group_by_name(identifier).await {
                     Ok(info) => {

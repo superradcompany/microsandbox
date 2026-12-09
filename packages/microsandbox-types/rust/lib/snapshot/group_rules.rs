@@ -57,13 +57,24 @@ fn looks_like_uuid(value: &str) -> bool {
 
 /// Validate a snapshot group member's friendly name (alias).
 ///
-/// Rejects stable `snap_<32-hex>` IDs and UUIDs so aliases can never shadow or
-/// collide with content-derived or cloud checkpoint IDs.
+/// Rejects stable `snap_<32-hex>` IDs so aliases can never shadow content-derived
+/// checkpoint IDs. Local histories allow UUID-shaped names (for example when
+/// higher-level orchestrators use sandbox UUIDs as local group identifiers); cloud
+/// snapshot groups additionally reject UUIDs via [`validate_cloud_snapshot_member_name`].
 pub fn validate_snapshot_member_name(name: &str) -> Result<(), String> {
     validate_snapshot_selector_name(name, "snapshot name")?;
     if SnapshotId::new(name).is_ok() {
         return Err("a snapshot's friendly name must not be a stable snapshot ID".into());
     }
+    Ok(())
+}
+
+/// Validate a cloud snapshot group member's friendly name (alias).
+///
+/// Enforces [`validate_snapshot_member_name`] and additionally rejects UUID-shaped
+/// names so aliases can never collide with cloud snapshot UUIDs.
+pub fn validate_cloud_snapshot_member_name(name: &str) -> Result<(), String> {
+    validate_snapshot_member_name(name)?;
     if looks_like_uuid(name) {
         return Err("a snapshot's friendly name must not be a UUID".into());
     }
@@ -72,15 +83,28 @@ pub fn validate_snapshot_member_name(name: &str) -> Result<(), String> {
 
 /// Validate a snapshot group name.
 ///
-/// Rejects reserved digest prefixes (`sha256`, `sha512`), stable `snap_<32-hex>`
-/// checkpoint IDs, and UUIDs so group names never collide with snapshot
-/// identifier namespaces.
+/// Rejects reserved digest prefixes (`sha256`, `sha512`) and stable `snap_<32-hex>`
+/// checkpoint IDs so group names never collide with snapshot identifier namespaces.
+/// Cloud snapshot groups additionally reject UUIDs via [`validate_cloud_snapshot_group_name`].
 pub fn validate_snapshot_group_name(name: &str) -> Result<(), String> {
     validate_snapshot_selector_name(name, "group")?;
-    if matches!(name, "sha256" | "sha512") || SnapshotId::new(name).is_ok() || looks_like_uuid(name)
-    {
+    if matches!(name, "sha256" | "sha512") || SnapshotId::new(name).is_ok() {
         return Err(format!(
             "invalid group name '{name}': reserved snapshot identifier namespace"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a cloud snapshot group name.
+///
+/// Enforces [`validate_snapshot_group_name`] and additionally rejects UUID-shaped
+/// names so cloud group names never collide with cloud group UUIDs.
+pub fn validate_cloud_snapshot_group_name(name: &str) -> Result<(), String> {
+    validate_snapshot_group_name(name)?;
+    if looks_like_uuid(name) {
+        return Err(format!(
+            "invalid group name '{name}': UUID-shaped names are reserved for snapshot group IDs"
         ));
     }
     Ok(())
@@ -156,8 +180,10 @@ mod tests {
         }
 
         let uuid_name = "11111111-2222-3333-4444-555555555555";
-        assert!(validate_snapshot_group_name(uuid_name).is_err());
-        assert!(validate_snapshot_member_name(uuid_name).is_err());
+        assert!(validate_snapshot_group_name(uuid_name).is_ok());
+        assert!(validate_snapshot_member_name(uuid_name).is_ok());
+        assert!(validate_cloud_snapshot_group_name(uuid_name).is_err());
+        assert!(validate_cloud_snapshot_member_name(uuid_name).is_err());
         assert!(validate_snapshot_selector_name(uuid_name, "checkpoint selector").is_ok());
         assert_eq!(
             parse_snapshot_group_member(&format!("app:{uuid_name}")),
@@ -165,7 +191,7 @@ mod tests {
         );
         assert_eq!(
             parse_snapshot_group_member(&format!("{uuid_name}:v1")),
-            None
+            Some((uuid_name, "v1"))
         );
     }
 }

@@ -163,7 +163,8 @@ pub mod saved_config;
 
 pub use external_mounts::EXTERNAL_MOUNTS_EXTENSION;
 pub use group_rules::{
-    MAX_SNAPSHOT_NAME_BYTES, parse_snapshot_group_member, validate_snapshot_group_name,
+    MAX_SNAPSHOT_NAME_BYTES, parse_snapshot_group_member, validate_cloud_snapshot_group_name,
+    validate_cloud_snapshot_member_name, validate_snapshot_group_name,
     validate_snapshot_member_name, validate_snapshot_selector_name,
 };
 pub use guest_clock::GUEST_CLOCK_EXTENSION;
