@@ -288,6 +288,18 @@ async function handleWorkerControlLine(line, vm, socket) {
   }
 }
 
+async function loadEmbeddedSeaKernel() {
+  try {
+    const sea = await import("node:sea");
+    if (typeof sea.isSea === "function" && sea.isSea()) {
+      return new Uint8Array(sea.getRawAsset("unkernel.wasm"));
+    }
+  } catch {
+    // Running as a normal Node.js script; fall back to unkernel's bundled kernel URL.
+  }
+  return undefined;
+}
+
 async function main() {
   const specPath = process.argv[2];
   if (!specPath) {
@@ -308,8 +320,10 @@ async function main() {
   }
 
   const netDevice = spec.net ? await connectFramedNetDevice(spec.net) : undefined;
+  const embeddedKernel = await loadEmbeddedSeaKernel();
 
   const vm = await createKernel({
+    kernel: embeddedKernel,
     initrd,
     disks,
     net: netDevice,

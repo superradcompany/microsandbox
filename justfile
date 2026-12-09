@@ -84,6 +84,10 @@ _install-dev-deps:
 # Build all binary dependencies (agentd + libkrunfw).
 build-deps: build-agentd build-libkrunfw
 
+# Build a standalone self-contained `unkernel-worker` executable (Node >= 25.5 SEA).
+build-unkernel-worker output="build/unkernel-worker":
+    node scripts/build-unkernel-worker.mjs --output {{ output }}
+
 # Build agentd as a static Linux/musl binary. Requires: musl-tools (apt) or musl-dev (apk).
 [linux]
 build-agentd:
