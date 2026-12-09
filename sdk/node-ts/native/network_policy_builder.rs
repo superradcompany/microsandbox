@@ -16,8 +16,8 @@ use microsandbox_network::policy::{
 /// Mirrors `microsandbox_network::policy::NetworkPolicyBuilder`. All
 /// inputs are recorded eagerly; `.build()` replays them onto the Rust
 /// builder, which lazily parses string IPs/CIDRs/domains and validates
-/// `direction`-set + ICMP-egress-only invariants. The first error is
-/// surfaced from `.build()`.
+/// `direction`-set, ICMP-egress-only, and ICMP-without-ports invariants.
+/// The first error is surfaced from `.build()`.
 #[napi(js_name = "NetworkPolicyBuilder")]
 pub struct JsNetworkPolicyBuilder {
     ops: Vec<TopOp>,

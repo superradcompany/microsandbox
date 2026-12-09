@@ -18,8 +18,8 @@
 //! method call**. They store the raw input along with intent, returning
 //! a chain-friendly reference. At [`NetworkPolicyBuilder::build`] time,
 //! the builder walks the accumulated entries, parses each, validates
-//! invariants (direction set, ICMP-not-in-ingress, port range
-//! ordering), and surfaces the first failure as [`BuildError`].
+//! invariants (direction set, ICMP-not-in-ingress, ICMP without ports,
+//! port range ordering), and surfaces the first failure as [`BuildError`].
 //!
 //! ## State accumulation
 //!
@@ -134,6 +134,15 @@ pub enum BuildError {
         "rule #{rule_index}: ICMP protocols are egress-only; ingress and any-direction rules cannot include icmpv4 or icmpv6"
     )]
     IngressDoesNotSupportIcmp { rule_index: usize },
+
+    /// An ICMP protocol (`icmpv4` / `icmpv6`) appears in a rule that also
+    /// carries a port filter. ICMP has no ports and policy evaluation skips
+    /// port-filtered rules for ICMP traffic, so the ICMP part of the rule
+    /// could never match.
+    #[error(
+        "rule #{rule_index}: ICMP rules do not support ports; drop the port filter or move icmpv4/icmpv6 into a rule without one"
+    )]
+    IcmpDoesNotSupportPorts { rule_index: usize },
 
     /// The fluent declaration is incomplete or used the unrestricted-host shorthand.
     #[error("invalid secret declaration: {0}")]
@@ -301,8 +310,8 @@ impl NetworkPolicyBuilder {
     /// Consume the builder and produce a [`NetworkPolicy`].
     ///
     /// Lazy-parses every `.ip()` / `.cidr()` / `.domain()` /
-    /// `.domain_suffix()` input, validates direction-set and
-    /// ICMP-egress-only invariants, and emits a `tracing::warn!` for
+    /// `.domain_suffix()` input, validates direction-set, ICMP-egress-only,
+    /// and ICMP-without-ports invariants, and emits a `tracing::warn!` for
     /// each shadowed rule pair detected.
     ///
     /// Returns the first [`BuildError`] encountered.
@@ -325,6 +334,15 @@ impl NetworkPolicyBuilder {
                     .any(|p| matches!(p, Protocol::Icmpv4 | Protocol::Icmpv6))
             {
                 return Err(BuildError::IngressDoesNotSupportIcmp { rule_index: idx });
+            }
+
+            if !pending.ports.is_empty()
+                && pending
+                    .protocols
+                    .iter()
+                    .any(|p| matches!(p, Protocol::Icmpv4 | Protocol::Icmpv6))
+            {
+                return Err(BuildError::IcmpDoesNotSupportPorts { rule_index: idx });
             }
 
             rules.push(Rule {
@@ -414,12 +432,13 @@ impl RuleBuilder {
 
     /// Add `Icmpv4` to the protocols set. Egress-only at build-time
     /// (commits will record an [`BuildError::IngressDoesNotSupportIcmp`]
-    /// if direction is `Ingress` or `Any`).
+    /// if direction is `Ingress` or `Any`), and portless (a rule that also
+    /// sets ports fails with [`BuildError::IcmpDoesNotSupportPorts`]).
     pub fn icmpv4(&mut self) -> &mut Self {
         self.add_protocol(Protocol::Icmpv4)
     }
 
-    /// Add `Icmpv6` to the protocols set. Egress-only.
+    /// Add `Icmpv6` to the protocols set. Egress-only and portless.
     pub fn icmpv6(&mut self) -> &mut Self {
         self.add_protocol(Protocol::Icmpv6)
     }
@@ -1101,6 +1120,58 @@ mod tests {
     fn icmp_in_any_direction_rejected_at_build() {
         let result = NetworkPolicy::builder()
             .any(|a| a.icmpv6().allow_public())
+            .build();
+        match result {
+            Err(BuildError::IngressDoesNotSupportIcmp { rule_index: 0 }) => {}
+            other => panic!("expected IngressDoesNotSupportIcmp, got {other:?}"),
+        }
+    }
+
+    /// ICMP has no ports, so an ICMP rule with a port filter could never
+    /// match ICMP traffic. Reject it instead of building a dead rule.
+    #[test]
+    fn icmp_with_ports_rejected_at_build() {
+        let result = NetworkPolicy::builder()
+            .egress(|e| e.icmpv4().port(80).deny_public())
+            .build();
+        match result {
+            Err(BuildError::IcmpDoesNotSupportPorts { rule_index: 0 }) => {}
+            other => panic!("expected IcmpDoesNotSupportPorts, got {other:?}"),
+        }
+
+        let result = NetworkPolicy::builder()
+            .egress(|e| e.tcp().allow_public())
+            .egress(|e| e.icmpv6().port_range(1, 1024).deny().domain("example.com"))
+            .build();
+        match result {
+            Err(BuildError::IcmpDoesNotSupportPorts { rule_index: 1 }) => {}
+            other => panic!("expected IcmpDoesNotSupportPorts, got {other:?}"),
+        }
+
+        // Builder state carries over between rule-adders, so a later ICMP
+        // rule inherits an earlier port filter.
+        let result = NetworkPolicy::builder()
+            .egress(|e| e.tcp().port(443).allow_public().icmpv4().allow_public())
+            .build();
+        match result {
+            Err(BuildError::IcmpDoesNotSupportPorts { rule_index: 1 }) => {}
+            other => panic!("expected IcmpDoesNotSupportPorts, got {other:?}"),
+        }
+    }
+
+    /// Portless ICMP egress rules still build, and ingress ICMP keeps its
+    /// own error even when it also carries ports.
+    #[test]
+    fn icmp_without_ports_still_builds() {
+        let p = NetworkPolicy::builder()
+            .egress(|e| e.icmpv4().icmpv6().allow_public())
+            .build()
+            .unwrap();
+        assert_eq!(p.rules.len(), 1);
+        assert!(p.rules[0].ports.is_empty());
+
+        let result = NetworkPolicy::builder()
+            .ingress(|i| i.icmpv4().port(80).allow_public())
             .build();
         match result {
             Err(BuildError::IngressDoesNotSupportIcmp { rule_index: 0 }) => {}
