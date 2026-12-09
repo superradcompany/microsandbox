@@ -24,6 +24,7 @@ mod dispatch;
 pub(crate) mod host_paths;
 mod metrics_lookup;
 mod sandbox;
+mod secrets;
 #[cfg(test)]
 mod sharing;
 pub(crate) mod snapshot;
@@ -51,10 +52,7 @@ use microsandbox_db::pool::DbPools;
 use microsandbox_migration::schema_metadata;
 use microsandbox_migration::{Migrator, MigratorTrait};
 use microsandbox_types::DeploymentProfile;
-use microsandbox_utils::{
-    SECRETS_SUBDIR,
-    process_lock::{lock_exclusive, open_lock_file, unlock},
-};
+use microsandbox_utils::process_lock::{lock_exclusive, open_lock_file, unlock};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement};
 use tokio::sync::OnceCell;
 
@@ -66,7 +64,7 @@ use crate::config::{
 };
 use crate::context::SnapshotOps;
 use crate::sandbox::patch_sources::PatchStaging;
-use crate::secret_store::{SecretStore, register_runtime_secret_cleaner};
+use crate::secret_store::register_runtime_secret_cleaner;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -335,17 +333,6 @@ impl LocalContext {
     /// Resolved secrets directory.
     pub fn secrets_dir(&self) -> PathBuf {
         self.config().secrets_dir()
-    }
-
-    /// Configured host secret store scoped to `<home>/secrets/`.
-    pub(crate) fn secret_store(&self) -> MicrosandboxResult<SecretStore> {
-        SecretStore::from_env_with_secrets_dir(self.config().home().join(SECRETS_SUBDIR))
-    }
-
-    /// Persistent catalog UUID identifying this local SQLite database.
-    pub(crate) async fn catalog_uuid(&self) -> MicrosandboxResult<String> {
-        let pools = self.db().await?;
-        snapshot::catalog_uuid(pools.write()).await
     }
 
     /// Warn about create-time options only a cloud backend can honor.

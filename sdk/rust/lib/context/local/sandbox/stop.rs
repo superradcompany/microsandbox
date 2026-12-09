@@ -1,13 +1,14 @@
 //! Graceful stop completion for one persisted sandbox and runtime generation.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
+use microsandbox_db::catalog::sandbox_query;
 use microsandbox_runtime::checkpoint::LocalMemory;
 use microsandbox_runtime::ipc::try_acquire_lifecycle_guard;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
@@ -17,6 +18,10 @@ use tokio::sync::watch;
 use crate::context::local::snapshot::deletion::{StoreCleanup, release_store_objects};
 use crate::db::entity::{run, sandbox};
 use crate::sandbox::SandboxStatus;
+use crate::secret_store::managed::{
+    cleanup_managed_refs_for_local, collect_managed_refs_from_json,
+    collect_managed_refs_from_row_jsons,
+};
 use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig};
 
 use super::LocalContext;
@@ -303,6 +308,63 @@ impl LocalContext {
         )
         .await;
         Ok(())
+    }
+
+    /// Best-effort reclaim SDK-managed secrets after a sandbox reaches a terminal state or its
+    /// ephemeral row is deleted (covers both current runtimes and older `msb` binaries).
+    pub(super) async fn reclaim_terminal_managed_secrets(
+        &self,
+        sandbox_id: i32,
+        before_config: &str,
+        before_active_config: Option<&str>,
+        before_caller_overrides: Option<&str>,
+    ) {
+        let before_all = collect_managed_refs_from_row_jsons(
+            Some(before_config),
+            before_active_config,
+            before_caller_overrides,
+        );
+        if before_all.is_empty() {
+            return;
+        }
+
+        let Ok(pools) = self.db().await else {
+            return;
+        };
+        let current = match sandbox_query(pools.read()).await {
+            Ok(query) => query
+                .filter(sandbox::Column::Id.eq(sandbox_id))
+                .one(pools.read())
+                .await
+                .ok(),
+            Err(_) => None,
+        };
+        let stale = match current {
+            // Ephemeral row was removed by runtime teardown.
+            Some(None) => before_all,
+            // Persistent row is now terminal: reclaim any active_config refs superseded by desired config.
+            Some(Some(row)) if !row.status.has_active_runtime_state() => {
+                let Some(active_json) = before_active_config else {
+                    return;
+                };
+                let before_active = collect_managed_refs_from_json(active_json);
+                if before_active.is_empty() {
+                    return;
+                }
+
+                let retained: BTreeSet<String> = collect_managed_refs_from_row_jsons(
+                    Some(&row.config),
+                    row.active_config.as_deref(),
+                    row.caller_config_overrides.as_deref(),
+                )
+                .into_iter()
+                .collect();
+                before_active.difference(&retained).cloned().collect()
+            }
+            _ => return,
+        };
+
+        cleanup_managed_refs_for_local(self, stale).await;
     }
 
     /// Distinguish a genuinely unreachable live runtime from one already in its
