@@ -769,7 +769,6 @@ fn cloud_snapshot_serializes_approved_shape_and_round_trips() {
             },
             sandbox_id: Some("00000000-0000-0000-0000-000000000002".into()),
             group: None,
-            parent_digest: None,
             digest: digest.clone(),
             size_bytes: 4_294_967_296,
             manifest,
@@ -973,10 +972,18 @@ fn create_snapshot_request_requires_sandbox_and_name_and_defaults_the_rest() {
     let omitted_sandbox = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
         "kind": "disk",
         "name": "post-setup",
-        "group": { "name": "app", "mode": "append" },
+        "group": { "mode": "append", "group_id": "00000000-0000-0000-0000-000000000020" },
     }))
     .unwrap();
     assert!(omitted_sandbox.snapshot_spec().sandbox_id.is_none());
+    assert!(
+        serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
+            "kind": "disk",
+            "name": "post-setup",
+            "group": { "mode": "append", "name": "app" },
+        }))
+        .is_err()
+    );
 
     let omitted_name = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
         "kind": "disk",
@@ -1254,9 +1261,8 @@ fn cloud_snapshot_group_wire_types_round_trip() {
         snapshot: CloudSnapshotSpec {
             sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
             name: "v1".into(),
-            group: Some(CloudSnapshotGroupTarget {
+            group: Some(CloudSnapshotGroupTarget::Create {
                 name: "app-history".into(),
-                mode: CloudSnapshotGroupMode::Create,
             }),
             dest_dir: None,
             labels: BTreeMap::from([("env".into(), "staging".into())]),
@@ -1270,16 +1276,17 @@ fn cloud_snapshot_group_wire_types_round_trip() {
     assert_eq!(spec.name, "v1");
     assert_eq!(
         spec.group,
-        Some(CloudSnapshotGroupTarget {
+        Some(CloudSnapshotGroupTarget::Create {
             name: "app-history".into(),
-            mode: CloudSnapshotGroupMode::Create,
         })
     );
 
     let head = CloudHeadUpdate {
+        group_id: "00000000-0000-0000-0000-000000000020".into(),
         group: "app-history".into(),
-        previous: None,
-        head: Some("snap_0123456789abcdef0123456789abcdef".into()),
+        previous_snapshot_id: None,
+        head_snapshot_id: Some("00000000-0000-0000-0000-000000000030".into()),
+        head_name: Some("initial".into()),
         reason: CloudHeadUpdateReason::Initialized,
         changed: true,
     };
@@ -1290,9 +1297,11 @@ fn cloud_snapshot_group_wire_types_round_trip() {
     let info = CloudSnapshotGroupInfo {
         id: "00000000-0000-0000-0000-000000000020".into(),
         name: "app-history".into(),
-        head: head.head,
+        head_snapshot_id: head.head_snapshot_id,
         head_name: Some("initial".into()),
-        head_snapshot_id: Some("00000000-0000-0000-0000-000000000030".into()),
+        head_digest: Some(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        ),
         checkpoint_count: 1,
         storage_bytes: Some(1_048_576),
         source: Some(CloudSnapshotSourceBinding {
@@ -1308,6 +1317,8 @@ fn cloud_snapshot_group_wire_types_round_trip() {
         serde_json::from_value(serde_json::to_value(&info).unwrap()).unwrap();
     assert_eq!(info_rt.name, "app-history");
     assert_eq!(info_rt.head_name.as_deref(), Some("initial"));
+    assert_eq!(info_rt.head_snapshot_id, info.head_snapshot_id);
+    assert_eq!(info_rt.head_digest, info.head_digest);
     assert_eq!(info_rt.storage_bytes, Some(1_048_576));
     assert_eq!(info_rt.source, info.source);
 
@@ -1328,9 +1339,8 @@ fn cloud_snapshot_group_wire_types_round_trip() {
         snapshot: CloudSnapshotSpec {
             sandbox_id: None,
             name: "after-migrate".into(),
-            group: Some(CloudSnapshotGroupTarget {
-                name: "app-history".into(),
-                mode: CloudSnapshotGroupMode::Append,
+            group: Some(CloudSnapshotGroupTarget::Append {
+                group_id: "00000000-0000-0000-0000-000000000020".into(),
             }),
             dest_dir: None,
             labels: Default::default(),
@@ -1340,38 +1350,60 @@ fn cloud_snapshot_group_wire_types_round_trip() {
     };
     let append_json = serde_json::to_value(&append).unwrap();
     assert_eq!(append_json["name"], "after-migrate");
-    assert_eq!(append_json["group"]["name"], "app-history");
+    assert_eq!(
+        append_json["group"]["group_id"],
+        "00000000-0000-0000-0000-000000000020"
+    );
     assert_eq!(append_json["group"]["mode"], "append");
     assert!(append_json.get("sandbox_id").is_none());
+    assert!(
+        serde_json::from_str::<CloudSnapshotGroupTarget>(
+            r#"{"mode":"append","group_id":"00000000-0000-0000-0000-000000000020","name":"extra"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<CloudSnapshotGroupTarget>(
+            r#"{"mode":"create","name":"app","group_id":"00000000-0000-0000-0000-000000000020"}"#
+        )
+        .is_err()
+    );
 
     let patch_head = CloudUpdateSnapshotGroupRequest {
-        head: Some("after-migrate".into()),
+        head_snapshot_id: Some("00000000-0000-0000-0000-000000000031".into()),
     };
     assert_eq!(
         serde_json::to_value(&patch_head).unwrap(),
-        serde_json::json!({ "head": "after-migrate" })
+        serde_json::json!({ "head_snapshot_id": "00000000-0000-0000-0000-000000000031" })
     );
     assert_eq!(
-        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"head":"after-migrate"}"#)
-            .unwrap(),
+        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(
+            r#"{"head_snapshot_id":"00000000-0000-0000-0000-000000000031"}"#
+        )
+        .unwrap(),
         patch_head
     );
-    let clear_head = CloudUpdateSnapshotGroupRequest { head: None };
+    let clear_head = CloudUpdateSnapshotGroupRequest {
+        head_snapshot_id: None,
+    };
     assert_eq!(
         serde_json::to_value(&clear_head).unwrap(),
-        serde_json::json!({ "head": null })
+        serde_json::json!({ "head_snapshot_id": null })
     );
     assert_eq!(
-        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"head":null}"#).unwrap(),
+        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"head_snapshot_id":null}"#)
+            .unwrap(),
         clear_head
     );
     assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{}"#).is_err());
     assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"foo":1}"#).is_err());
-    assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"haed":"v1"}"#).is_err());
+    assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"head":"v1"}"#).is_err());
     assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"[]"#).is_err());
     assert!(
-        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"head":"v1","head":"v2"}"#)
-            .is_err()
+        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(
+            r#"{"head_snapshot_id":"v1","head_snapshot_id":"v2"}"#
+        )
+        .is_err()
     );
 }
 

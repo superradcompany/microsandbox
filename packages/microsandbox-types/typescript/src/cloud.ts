@@ -959,17 +959,18 @@ export type CloudSnapshotSpec = {
 };
 
 export type CloudSnapshotGroupTarget = {
+  "mode": "create";
   /**
-   * Snapshot group name (for `create`) or group name/UUID (for `append`).
+   * Organization-unique name for the new snapshot group.
    */
   name: string;
+} | {
+  "mode": "append";
   /**
-   * Whether to create a new group or append a checkpoint to an existing group.
+   * Immutable server-side UUID of the existing snapshot group.
    */
-  mode: CloudSnapshotGroupMode;
+  group_id: string;
 };
-
-export type CloudSnapshotGroupMode = "create" | "append";
 
 export type CloudSnapshot = {
   "kind": "disk";
@@ -989,10 +990,6 @@ export type CloudSnapshot = {
    * Snapshot group name when this checkpoint belongs to a named group.
    */
   group?: string | null;
-  /**
-   * Parent checkpoint digest when recorded in a snapshot group.
-   */
-  parent_digest?: string | null;
   /**
    * Snapshot identity: the `sha256:` digest of the canonical descriptor.
    */
@@ -1032,10 +1029,6 @@ export type CloudSnapshotDetails = {
    * Snapshot group name when this checkpoint belongs to a named group.
    */
   group?: string | null;
-  /**
-   * Parent checkpoint digest when recorded in a snapshot group.
-   */
-  parent_digest?: string | null;
   /**
    * Snapshot identity: the `sha256:` digest of the canonical descriptor.
    */
@@ -1121,9 +1114,9 @@ export type CloudSnapshotKind = "disk";
 
 export type CloudUpdateSnapshotGroupRequest = {
   /**
-   * Group member selector (name, UUID, or `snap_...`), or `null` to clear head selection.
+   * Server-side UUID of an existing group checkpoint to select as head, or `null` to clear head selection.
    */
-  head: string | null;
+  head_snapshot_id: string | null;
 };
 
 export type CloudSnapshotGroupInfo = {
@@ -1136,17 +1129,17 @@ export type CloudSnapshotGroupInfo = {
    */
   name: string;
   /**
-   * Selected head's stable checkpoint ID (`snap_...`), or `None` when headless.
+   * Server-side UUID of the selected head snapshot, or `None` when headless.
    */
-  head: string | null;
+  head_snapshot_id: string | null;
   /**
    * Selected head's group-local checkpoint name, or `None` when headless.
    */
   head_name: string | null;
   /**
-   * Server-side UUID of the selected head snapshot, or `None` when headless.
+   * Selected head's canonical `sha256:` descriptor digest, or `None` when headless.
    */
-  head_snapshot_id: string | null;
+  head_digest: string | null;
   /**
    * Number of retained checkpoints in this group.
    */
@@ -1192,17 +1185,25 @@ export type CloudSnapshotSourceStatus = "available" | "missing_sandbox";
 
 export type CloudHeadUpdate = {
   /**
+   * Server-side snapshot group UUID.
+   */
+  group_id: string;
+  /**
    * Snapshot group name.
    */
   group: string;
   /**
-   * Previously selected stable checkpoint ID (`snap_...`), if any.
+   * Previously selected head snapshot UUID, if any.
    */
-  previous: string | null;
+  previous_snapshot_id: string | null;
   /**
-   * Selected stable checkpoint ID (`snap_...`) after the operation, if any.
+   * Selected head snapshot UUID after the operation, if any.
    */
-  head: string | null;
+  head_snapshot_id: string | null;
+  /**
+   * Selected head checkpoint name after the operation, if any.
+   */
+  head_name: string | null;
   /**
    * Reason the head changed or stayed unchanged.
    */
@@ -1218,19 +1219,37 @@ export type CloudHeadUpdateReason =
   | "fast_forwarded"
   | "selected"
   | "unchanged"
-  | "diverged"
   | "cleared"
   | "parent_selected";
 
+export type CloudRemovedCheckpoint = {
+  /**
+   * Server-side UUID of the removed checkpoint.
+   */
+  id: string;
+  /**
+   * Group-local checkpoint name.
+   */
+  name: string;
+  /**
+   * Canonical `sha256:` descriptor digest of the removed checkpoint.
+   */
+  digest: string;
+};
+
 export type CloudSnapshotGroupRemoveResult = {
+  /**
+   * Server-side UUID of the removed group.
+   */
+  group_id: string;
   /**
    * Removed group's name.
    */
   group: string;
   /**
-   * Stable checkpoint IDs (`snap_...`) removed with the group.
+   * Checkpoints removed with the group.
    */
-  removed: Array<string>;
+  removed: Array<CloudRemovedCheckpoint>;
   /**
    * Head outcome recorded by this removal.
    */
@@ -1247,9 +1266,13 @@ export type CloudCheckpointRemoveResult = {
    */
   message?: string | null;
   /**
-   * Stable checkpoint ID (`snap_...`) removed by this operation.
+   * Server-side UUID of the removed snapshot.
    */
   id: string;
+  /**
+   * Canonical `sha256:` descriptor digest of the removed snapshot.
+   */
+  digest?: string | null;
   /**
    * Group head decision committed atomically with removal, when deleting a group member.
    */

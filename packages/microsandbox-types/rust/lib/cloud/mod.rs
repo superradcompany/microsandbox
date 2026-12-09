@@ -54,8 +54,8 @@ pub use services::{
 };
 pub use snapshots::{
     CloudCheckpointRemoveResult, CloudCreateSnapshotRequest, CloudHeadUpdate,
-    CloudHeadUpdateReason, CloudSnapshot, CloudSnapshotDetails, CloudSnapshotGroupInfo,
-    CloudSnapshotGroupMode, CloudSnapshotGroupRemoveResult, CloudSnapshotGroupTarget,
+    CloudHeadUpdateReason, CloudRemovedCheckpoint, CloudSnapshot, CloudSnapshotDetails,
+    CloudSnapshotGroupInfo, CloudSnapshotGroupRemoveResult, CloudSnapshotGroupTarget,
     CloudSnapshotKind, CloudSnapshotLocation, CloudSnapshotOperation, CloudSnapshotOperationStatus,
     CloudSnapshotSourceBinding, CloudSnapshotSourceStatus, CloudSnapshotSpec,
     CloudUpdateSnapshotGroupRequest,

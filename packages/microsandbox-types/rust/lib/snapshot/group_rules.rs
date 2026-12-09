@@ -46,26 +46,39 @@ pub fn validate_snapshot_selector_name(name: &str, kind: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Returns true when `value` has the canonical hyphenated UUID shape (`8-4-4-4-12` ASCII hex).
+fn looks_like_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
 /// Validate a snapshot group member's friendly name (alias).
 ///
-/// Rejects stable `snap_<32-hex>` IDs so aliases can never shadow or collide
-/// with content-derived checkpoint IDs.
+/// Rejects stable `snap_<32-hex>` IDs and UUIDs so aliases can never shadow or
+/// collide with content-derived or cloud checkpoint IDs.
 pub fn validate_snapshot_member_name(name: &str) -> Result<(), String> {
     validate_snapshot_selector_name(name, "snapshot name")?;
     if SnapshotId::new(name).is_ok() {
         return Err("a snapshot's friendly name must not be a stable snapshot ID".into());
+    }
+    if looks_like_uuid(name) {
+        return Err("a snapshot's friendly name must not be a UUID".into());
     }
     Ok(())
 }
 
 /// Validate a snapshot group name.
 ///
-/// Rejects reserved digest prefixes (`sha256`, `sha512`) and stable
-/// `snap_<32-hex>` checkpoint IDs so group names never collide with snapshot
+/// Rejects reserved digest prefixes (`sha256`, `sha512`), stable `snap_<32-hex>`
+/// checkpoint IDs, and UUIDs so group names never collide with snapshot
 /// identifier namespaces.
 pub fn validate_snapshot_group_name(name: &str) -> Result<(), String> {
     validate_snapshot_selector_name(name, "group")?;
-    if matches!(name, "sha256" | "sha512") || SnapshotId::new(name).is_ok() {
+    if matches!(name, "sha256" | "sha512") || SnapshotId::new(name).is_ok() || looks_like_uuid(name)
+    {
         return Err(format!(
             "invalid group name '{name}': reserved snapshot identifier namespace"
         ));
@@ -141,5 +154,18 @@ mod tests {
             assert!(validate_snapshot_group_name(reserved).is_err());
             assert!(validate_snapshot_member_name(reserved).is_ok());
         }
+
+        let uuid_name = "11111111-2222-3333-4444-555555555555";
+        assert!(validate_snapshot_group_name(uuid_name).is_err());
+        assert!(validate_snapshot_member_name(uuid_name).is_err());
+        assert!(validate_snapshot_selector_name(uuid_name, "checkpoint selector").is_ok());
+        assert_eq!(
+            parse_snapshot_group_member(&format!("app:{uuid_name}")),
+            Some(("app", uuid_name))
+        );
+        assert_eq!(
+            parse_snapshot_group_member(&format!("{uuid_name}:v1")),
+            None
+        );
     }
 }

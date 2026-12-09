@@ -254,14 +254,14 @@ pub struct SaveOpts {
     pub last_layers: Option<usize>,
 }
 
-/// Outcome of publishing snapshots into a local group or explicitly selecting its head.
+/// Outcome of publishing snapshots into a group or explicitly selecting its head.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeadUpdate {
-    /// Local group name.
+    /// Snapshot group name.
     pub group: String,
-    /// Previously selected stable snapshot ID, if the group had a head.
+    /// Previously selected checkpoint identifier (`snap_...` locally, snapshot UUID on cloud), if the group had a head.
     pub previous: Option<String>,
-    /// Stable snapshot ID selected after the operation, or none for a cleared head.
+    /// Checkpoint identifier selected after the operation (`snap_...` locally, snapshot UUID on cloud), or none for a cleared head.
     pub head: Option<String>,
     /// Explanation for advancing or retaining the selected head.
     pub reason: HeadUpdateReason,
