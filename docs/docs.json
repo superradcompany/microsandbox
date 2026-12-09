@@ -235,17 +235,23 @@
         "tab": "Managed Cloud",
         "groups": [
           {
-            "group": "Managed Cloud",
-            "icon": "cloud",
+            "group": "Get started",
+            "icon": "rocket",
             "pages": [
               "cloud/overview",
               "cloud/connect",
               "cloud/pricing",
-              "cloud/team-access",
-              "cloud/services",
-              "cloud/audit-logs",
-              "cloud/monitoring",
               "cloud/limitations"
+            ]
+          },
+          {
+            "group": "Operate",
+            "icon": "server",
+            "pages": [
+              "cloud/services",
+              "cloud/monitoring",
+              "cloud/team-access",
+              "cloud/audit-logs"
             ]
           },
           {
