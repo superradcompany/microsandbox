@@ -22,10 +22,12 @@ Organization admins and owners can send sandbox metrics to an OpenTelemetry back
 
 When changing the destination URL, enter any authentication headers the new receiver needs. Headers saved for the previous URL are cleared on a URL change unless you supply replacements.
 
+For automation, see [Configure organization metrics export](/api-reference/personal/metrics-export/configure-organization-metrics-export).
+
 ## Subscribe to events
 
 If webhooks are enabled for your organization, open **Access → Webhooks** in the [dashboard](https://dashboard.microsandbox.dev/webhooks). Select **Create endpoint**, enter your HTTPS receiver URL, and choose the events to receive. For example, subscribe to `sandbox.failed` to alert on a sandbox failure or `sandbox.stopped` to trigger cleanup after a sandbox stops.
 
 **View sample** shows the payload for each supported event type. On your receiver, verify the signature against the raw request body using the endpoint signing secret and a Standard Webhooks or Svix library. Deduplicate deliveries by event ID. Confirm that your receiver processes an event after it appears under **Messages**.
 
-Webhook capture starts when you add your first endpoint. To investigate earlier organization actions, use [Audit logs](/cloud/audit-logs).
+Webhook capture starts when you add your first endpoint. To investigate earlier organization actions, use [Audit logs](/cloud/audit-logs). For automation, see [Create a webhook endpoint](/api-reference/personal/webhooks/create-a-webhook-endpoint).

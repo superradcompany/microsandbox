@@ -241,6 +241,7 @@
               "cloud/overview",
               "cloud/connect",
               "cloud/pricing",
+              "cloud/team-access",
               "cloud/services",
               "cloud/audit-logs",
               "cloud/monitoring",
@@ -543,6 +544,14 @@
     ]
   },
   "redirects": [
+    {
+      "source": "/api-reference/personal/sandboxes/suggest-a-sandbox-name",
+      "destination": "/api-reference/personal/sandboxes/suggest-a-sandbox-slug"
+    },
+    {
+      "source": "/api-reference/personal/billing/get-estimated-usage-costs",
+      "destination": "/api-reference/personal/billing/get-the-upcoming-invoice-preview-from-the-billing-provider"
+    },
     {
       "source": "/api-reference/service-gateway-errors",
       "destination": "/api-reference/overview#service-gateway-errors"
