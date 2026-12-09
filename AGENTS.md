@@ -38,6 +38,7 @@ High-level repository layout (not exhaustive). Confirm paths against the checked
 |-- COMPATIBILITY.md
 |-- DEVELOPMENT.md
 |-- Dockerfile.agentd
+|-- GUIDELINES.md
 |-- justfile
 |-- msb-entitlements.plist
 |-- assets/
@@ -215,6 +216,8 @@ For changes affecting persisted data or cross-version communication, read [COMPA
 For path-related changes, test creation in directory A followed by use from directory B, plus relevant symlink, `..`, missing-path, and platform-specific cases. Assert the exact file or directory accessed—not just whether the operation succeeded.
 
 ## Rust Layout And Style
+
+Follow [GUIDELINES.md](GUIDELINES.md) for the full repository coding guidelines (type-owned APIs over loose free functions, early returns, standard traits, naming, comments, structured logging, and cross-language conventions). The layout summary below highlights the structural conventions enforced across Rust crates:
 
 - Most Rust crates use `lib/lib.rs` for library code and `bin/main.rs` for binaries. Keep using those paths for new crate entries unless the surrounding crate already does something different.
 - When adding a new library or binary target, declare the path explicitly in `Cargo.toml`:
