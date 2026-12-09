@@ -871,6 +871,33 @@ impl ControlWriter {
 }
 
 impl GuestFrameMerger {
+    fn handle_command(&mut self, command: MergeCommand) {
+        match command {
+            MergeCommand::Register {
+                incarnation,
+                id,
+                completion,
+            } => {
+                let _ = completion.send(self.register(incarnation, id));
+            }
+            MergeCommand::DropFlow {
+                incarnation,
+                id,
+                completion,
+            } => {
+                self.drop_flow(incarnation, id);
+                let _ = completion.send(());
+            }
+            MergeCommand::DropIncarnation {
+                incarnation,
+                completion,
+            } => {
+                self.drop_incarnation(incarnation);
+                let _ = completion.send(());
+            }
+        }
+    }
+
     /// Register an opening operation before its request can reach agentd.
     fn register(&mut self, incarnation: ClientIncarnation, id: u32) -> RuntimeResult<()> {
         if self.is_retired(incarnation, id) || self.flows.contains_key(&(incarnation, id)) {
@@ -3927,6 +3954,12 @@ async fn ring_reader_task(
     let mut merger = GuestFrameMerger::default();
 
     let outcome = 'reader: loop {
+        // Continuous console output can keep the first select branch ready. Service one
+        // queued command before polling the lanes so registrations and cleanup make progress.
+        if let Ok(command) = command_rx.try_recv() {
+            merger.handle_command(command);
+        }
+
         let lane_event = tokio::select! {
             biased;
             event = control_lane_rx.recv() => {
@@ -3951,24 +3984,9 @@ async fn ring_reader_task(
                     "agent relay: {lane:?} lane failed: {detail}"
                 )));
             }
-            command = command_rx.recv() => {
-                let Some(command) = command else { continue; };
-                match command {
-                    MergeCommand::Register { incarnation, id, completion } => {
-                        let _ = completion.send(merger.register(incarnation, id));
-                        continue;
-                    }
-                    MergeCommand::DropFlow { incarnation, id, completion } => {
-                        merger.drop_flow(incarnation, id);
-                        let _ = completion.send(());
-                        continue;
-                    }
-                    MergeCommand::DropIncarnation { incarnation, completion } => {
-                        merger.drop_incarnation(incarnation);
-                        let _ = completion.send(());
-                        continue;
-                    }
-                }
+            Some(command) = command_rx.recv() => {
+                merger.handle_command(command);
+                continue;
             }
             event = bulk_lane_rx.recv(), if dual_port => {
                 let Some(event) = event else {
@@ -8507,6 +8525,98 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(budget.available_permits(), full_budget);
+    }
+
+    #[tokio::test]
+    async fn new_session_registers_while_guest_output_is_queued() {
+        use microsandbox_protocol::core::WorkloadTransportCredit;
+
+        let output = encoded_message_id(
+            MessageType::ExecStdout,
+            1,
+            &ExecStdout {
+                data: b"output".to_vec(),
+            },
+        );
+        let frame_count = 128;
+        let mut burst = output.repeat(frame_count);
+        burst.extend_from_slice(&encoded_message_id(
+            MessageType::WorkloadTransportCredit,
+            WORKLOAD_CONTROL_ID,
+            &WorkloadTransportCredit::default(),
+        ));
+        let shared = Arc::new(ConsoleSharedState::with_capacity(burst.len()));
+        let bulk_shared = Arc::new(ConsoleSharedState::with_capacity(4096));
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
+        let (disconnect_tx, _disconnect_rx) = watch::channel(false);
+        let clients = Arc::new(Mutex::new(HashMap::from([(
+            0,
+            ClientState {
+                exec_control: None,
+                execution_tracker: Arc::new(ExecutionTracker::default()),
+                incarnation: Some(TEST_INCARNATION),
+                active_sessions: HashSet::from([1]),
+                active_bulk: Arc::new(StdMutex::new(HashMap::new())),
+                completed_bulk_ids: None,
+                write_tx,
+                write_budget: Arc::new(Semaphore::new(CLIENT_OUTPUT_PER_CLIENT_BYTE_CAPACITY)),
+                disconnect_tx,
+                #[cfg(unix)]
+                local_outbound: None,
+            },
+        )])));
+        let (commands, command_rx) = mpsc::channel(1);
+        let clients_guard = clients.lock().await;
+        let reader = tokio::spawn(ring_reader_task(
+            Arc::clone(&shared),
+            Some(bulk_shared),
+            false,
+            command_rx,
+            RingReaderContext {
+                initial: RestoreInput::default(),
+                clients: Arc::clone(&clients),
+                log_writer: None,
+                session_registry: Arc::new(SessionRegistry::default()),
+                pending_disconnects: Arc::new(Mutex::new(HashMap::new())),
+                bulk_writer: None,
+            },
+        ));
+
+        // Hold routing while the lane reader queues the whole burst. Receiving the
+        // following credit update proves that the burst is ready before registration.
+        let credit_received = shared.workload_control.changed.notified();
+        shared.tx_ring.push(burst).unwrap();
+        shared.tx_wake.wake();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            credit_received.await;
+            let (completion, registered) = oneshot::channel();
+            commands
+                .send(MergeCommand::Register {
+                    incarnation: TEST_INCARNATION,
+                    id: 2,
+                    completion,
+                })
+                .await
+                .unwrap();
+            drop(clients_guard);
+            registered.await.unwrap().unwrap();
+        })
+        .await
+        .expect("new session registration stalled");
+
+        assert!(
+            write_rx.len() < frame_count,
+            "new session registration waited for all existing output to drain"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..frame_count {
+                write_rx.recv().await.unwrap();
+            }
+        })
+        .await
+        .expect("queued output stalled after registration");
+        reader.abort();
+        let _ = reader.await;
     }
 
     #[tokio::test]
