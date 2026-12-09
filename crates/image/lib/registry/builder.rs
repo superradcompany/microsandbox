@@ -10,6 +10,7 @@ use crate::{
     cache::GlobalCache,
     error::{ImageError, ImageResult},
     platform::Platform,
+    tree::ResourceLimits,
 };
 
 use super::client::{Registry, resolve_platform_digest};
@@ -25,6 +26,7 @@ pub struct RegistryBuilder {
     pub(super) auth: oci_client::secrets::RegistryAuth,
     pub(super) insecure_registries: Vec<String>,
     pub(super) extra_ca_certs: Vec<Vec<u8>>,
+    pub(super) layer_limits: ResourceLimits,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -40,6 +42,7 @@ impl RegistryBuilder {
             auth: oci_client::secrets::RegistryAuth::Anonymous,
             insecure_registries: Vec::new(),
             extra_ca_certs: Vec::new(),
+            layer_limits: ResourceLimits::default(),
         }
     }
 
@@ -63,6 +66,14 @@ impl RegistryBuilder {
     /// Add PEM-encoded CA root certificates to trust.
     pub fn extra_ca_certs(mut self, certs: Vec<Vec<u8>>) -> Self {
         self.extra_ca_certs = certs;
+        self
+    }
+
+    /// Set the bounds enforced while extracting each layer.
+    ///
+    /// Defaults to [`ResourceLimits::default`].
+    pub fn layer_limits(mut self, limits: ResourceLimits) -> Self {
+        self.layer_limits = limits;
         self
     }
 
@@ -114,6 +125,7 @@ impl RegistryBuilder {
             auth: self.auth,
             platform: self.platform,
             cache: self.cache,
+            layer_limits: self.layer_limits,
         })
     }
 }

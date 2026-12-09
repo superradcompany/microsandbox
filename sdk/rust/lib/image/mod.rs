@@ -498,6 +498,7 @@ impl Image {
             ImageLoadOptions {
                 tags,
                 progress: None,
+                layer_limits: local.config().image_layer_limits(),
             },
             |image| async move {
                 Self::persist(local, &image.reference, image.metadata)

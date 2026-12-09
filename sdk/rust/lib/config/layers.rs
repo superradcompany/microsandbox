@@ -1360,6 +1360,23 @@ mod tests {
     }
 
     #[test]
+    fn image_layer_limits_follow_user_and_managed_layers() {
+        let user: GlobalConfigPatch =
+            serde_json::from_str(r#"{"images":{"max_layer_size_mib":20480}}"#).unwrap();
+        let managed: GlobalConfigPatch =
+            serde_json::from_str(r#"{"images":{"max_layer_size_mib":4096}}"#).unwrap();
+        let backend = BackendConfig::new(user.clone(), GlobalConfigPatch::new())
+            .prepare_for_local_backend(GlobalConfigPatch::new())
+            .unwrap();
+        assert_eq!(backend.resolved_config().images.max_layer_size_mib, 20480);
+        let backend = BackendConfig::new(user, managed)
+            .prepare_for_local_backend(GlobalConfigPatch::new())
+            .unwrap();
+        assert_eq!(backend.resolved_config().images.max_layer_size_mib, 4096);
+        assert_eq!(backend.resolved_config().images.max_layer_entries, 0);
+    }
+
+    #[test]
     fn snapshot_budget_obeys_layers_and_rejects_invalid_values() {
         let user: GlobalConfigPatch =
             serde_json::from_str(r#"{"snapshots":{"max_filesystem_state_mib":16}}"#).unwrap();

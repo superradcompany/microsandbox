@@ -90,6 +90,8 @@ pub struct DataSpool {
     offset: u64,
 }
 
+/// Bounds enforced while ingesting one layer tarball.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceLimits {
     pub max_total_size: u64,
     pub max_file_size: u64,
@@ -348,6 +350,20 @@ impl DirectoryNode {
 impl Default for FileTree {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl ResourceLimits {
+    /// Largest uncompressed tar stream a layer within these limits can need.
+    ///
+    /// Covers the file contents plus a header block and padding per entry and the
+    /// end-of-archive marker. Use this to bound raw layer streams, which carry tar
+    /// framing that does not count toward `max_total_size`.
+    pub fn max_tar_stream_size(&self) -> u64 {
+        const TAR_BLOCK: u64 = 512;
+        self.max_total_size
+            .saturating_add(self.max_entry_count.saturating_mul(2 * TAR_BLOCK))
+            .saturating_add(2 * TAR_BLOCK)
     }
 }
 

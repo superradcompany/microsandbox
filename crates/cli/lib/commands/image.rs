@@ -315,6 +315,7 @@ async fn run_pull_inner(
         .auth(config.auth)
         .extra_ca_certs(config.ca_certs)
         .add_insecure_registries(config.insecure_registries)
+        .layer_limits(backend.config().image_layer_limits())
         .build()?;
 
     let pulled = registry
@@ -748,6 +749,7 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
         ImageLoadOptions {
             tags: args.tag.clone(),
             progress: Some(sender),
+            layer_limits: local.config().image_layer_limits(),
         },
         materialization.image_materialization(),
         |image| async move {

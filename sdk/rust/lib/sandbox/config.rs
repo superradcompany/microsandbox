@@ -3239,6 +3239,7 @@ mod layering_tests {
             ssh: _,
             metrics: _,
             snapshots: _,
+            images: _,
             dns: _,
         } = crate::config::GlobalConfig::default();
         // Every global field is mapped here, excluded below, or handled separately.
@@ -3372,6 +3373,7 @@ mod layering_tests {
             json!({"ssh":{"inactivity_timeout_secs":30}}),
             json!({"metrics":{"capacity":128}}),
             json!({"snapshots":{"max_filesystem_state_mib":64}}),
+            json!({"images":{"max_layer_size_mib":20480}}),
             json!({"dns":{"nameservers":["9.9.9.9"]}}),
             json!({"sandbox_defaults":{"oci":{"root_disk":{"kind":"tmpfs"},"upper_size_mib":null}}}),
         ] {

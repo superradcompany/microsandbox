@@ -1885,6 +1885,7 @@ impl LocalContext {
                     .auth(config.auth)
                     .extra_ca_certs(config.ca_certs)
                     .add_insecure_registries(config.insecure_registries)
+                    .layer_limits(self.config().image_layer_limits())
                     .build()?;
             let (pull_result, metadata) = registry
                 .pull_snapshot_metadata_with_metadata(&pinned_ref)
@@ -2023,6 +2024,7 @@ impl LocalContext {
             .auth(config.auth)
             .extra_ca_certs(config.ca_certs)
             .add_insecure_registries(config.insecure_registries)
+            .layer_limits(self.config().image_layer_limits())
             .build()?;
 
         Ok(registry

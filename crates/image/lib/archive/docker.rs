@@ -18,6 +18,7 @@ use crate::{
     erofs::{ErofsEntryKind, ErofsReader},
     path_bytes::{os_str_bytes, os_string_from_vec, path_bytes},
     tar::Compression,
+    tree::ResourceLimits,
 };
 
 use super::tar_ext::TarBuilderExt;
@@ -51,6 +52,8 @@ pub struct ImageLoadOptions {
     pub tags: Vec<String>,
     /// Optional sink for materialization progress events. `None` stays silent.
     pub progress: Option<crate::progress::PullProgressSender>,
+    /// Bounds enforced while extracting each layer.
+    pub layer_limits: ResourceLimits,
 }
 
 /// Archive format to use when saving images.
@@ -448,7 +451,9 @@ where
                 .lease_paths_async(operation.metadata_paths(&image.metadata)?)
                 .await?;
         }
-        let registry = Registry::new(Platform::host_linux(), operation.clone())?;
+        let registry = Registry::builder(Platform::host_linux(), operation.clone())
+            .layer_limits(options.layer_limits)
+            .build()?;
         registry
             .materialize_cached_rootfs(
                 &reference,
@@ -897,7 +902,13 @@ fn prepare_docker_archive(
         }
 
         if required_layers.contains(&path) {
-            let mut info = extract_layer_blob(&cache, &path, &mut entry, temp_counter)?;
+            let mut info = extract_layer_blob(
+                &cache,
+                &path,
+                &mut entry,
+                temp_counter,
+                archive_layer_max_bytes(&options.layer_limits),
+            )?;
             temp_counter += 1;
             info.path = staged_layers.track(info.digest.clone(), info.path);
             verify_docker_layer_path_digest(&path, &info.digest)?;
@@ -1155,7 +1166,13 @@ fn prepare_oci_archive(
         }
 
         if required_layers.contains(&path) {
-            let mut info = extract_layer_blob(&cache, &path, &mut entry, temp_counter)?;
+            let mut info = extract_layer_blob(
+                &cache,
+                &path,
+                &mut entry,
+                temp_counter,
+                archive_layer_max_bytes(&options.layer_limits),
+            )?;
             temp_counter += 1;
             info.path = staged_layers.track(info.digest.clone(), info.path);
             layers.insert(path, info);
@@ -1564,16 +1581,23 @@ fn create_unique_temp_file(dir: &Path, prefix: &str, suffix: &str) -> ImageResul
     })
 }
 
+/// Largest layer blob accepted from an archive. Never below the built-in bound, and
+/// raised to fit any layer the configured extraction limits admit.
+fn archive_layer_max_bytes(limits: &ResourceLimits) -> u64 {
+    ARCHIVE_LAYER_MAX_BYTES.max(limits.max_tar_stream_size())
+}
+
 fn extract_layer_blob(
     cache: &GlobalCache,
     path: &str,
     entry: &mut tar::Entry<'_, File>,
     counter: u64,
+    max_bytes: u64,
 ) -> ImageResult<LayerBlobInfo> {
     let declared_size = entry.header().size().map_err(ImageError::Io)?;
-    if declared_size > ARCHIVE_LAYER_MAX_BYTES {
+    if declared_size > max_bytes {
         return Err(ImageError::ManifestParse(format!(
-            "archive layer {path} is {declared_size} bytes; max is {ARCHIVE_LAYER_MAX_BYTES}"
+            "archive layer {path} is {declared_size} bytes; max is {max_bytes}"
         )));
     }
 
@@ -1601,9 +1625,9 @@ fn extract_layer_blob(
                     source: e,
                 })?;
             size += read as u64;
-            if size > ARCHIVE_LAYER_MAX_BYTES {
+            if size > max_bytes {
                 return Err(ImageError::ManifestParse(format!(
-                    "archive layer {path} exceeds {ARCHIVE_LAYER_MAX_BYTES} bytes"
+                    "archive layer {path} exceeds {max_bytes} bytes"
                 )));
             }
         }
@@ -2157,6 +2181,24 @@ mod tests {
         for layer in &imported[1].metadata.layers {
             assert!(cache.is_layer_materialized(&layer.diff_id.parse().unwrap()));
         }
+    }
+
+    #[test]
+    fn archive_layer_bound_follows_configured_limits() {
+        let defaults = ResourceLimits::default();
+        assert!(archive_layer_max_bytes(&defaults) >= ARCHIVE_LAYER_MAX_BYTES);
+
+        let lowered = ResourceLimits {
+            max_total_size: 1024,
+            ..defaults
+        };
+        assert_eq!(archive_layer_max_bytes(&lowered), ARCHIVE_LAYER_MAX_BYTES);
+
+        let raised = ResourceLimits {
+            max_total_size: 20 * 1024 * 1024 * 1024,
+            ..defaults
+        };
+        assert!(archive_layer_max_bytes(&raised) > raised.max_total_size);
     }
 
     #[test]
