@@ -23,7 +23,7 @@ With no backend configured, SDK calls also run locally without an API key.
 
 <span id="sdk-contexts" />
 
-Get an API key from the [dashboard](https://dashboard.microsandbox.dev/access/api-keys) and set it in your environment:
+[Sign up for an account](https://microsandbox.dev/signup), then get an API key from the [dashboard](https://dashboard.microsandbox.dev/access/api-keys) and set it in your environment:
 
 ```bash
 export MSB_API_KEY="msb_..."
@@ -34,6 +34,10 @@ Select cloud for CLI commands and SDK calls:
 ```bash
 export MSB_BACKEND=remote
 ```
+
+<Note>
+On the Free plan, set the sandbox to ephemeral as shown in the [quickstart](/getting-started/quickstart), or use `msb run` without `--name`.
+</Note>
 
 Run the same code with either destination:
 
