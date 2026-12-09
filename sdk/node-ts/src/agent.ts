@@ -1,4 +1,5 @@
 import { mapNapiError } from "./internal/error-mapping.js";
+import { validateTimeoutMs } from "./internal/stop.js";
 import {
   napi,
   type NapiAgentClient,
@@ -29,7 +30,10 @@ export interface RawFrame {
 
 /** Options for connecting to an agent relay. */
 export interface AgentConnectOptions {
-  /** Handshake timeout in milliseconds. Defaults to 10_000. */
+  /**
+   * Handshake timeout in milliseconds. Defaults to 10_000. Must be an
+   * integer from 0 to 4294967295; other values reject with `RangeError`.
+   */
   readonly timeoutMs?: number;
 }
 
@@ -60,6 +64,7 @@ export class AgentClient {
     name: string,
     opts?: AgentConnectOptions,
   ): Promise<AgentClient> {
+    if (opts?.timeoutMs != null) validateTimeoutMs(opts.timeoutMs, "connect");
     try {
       const inner = await napi.AgentClient.connectSandbox(name, opts);
       return new AgentClient(inner);
@@ -73,6 +78,7 @@ export class AgentClient {
     path: string,
     opts?: AgentConnectOptions,
   ): Promise<AgentClient> {
+    if (opts?.timeoutMs != null) validateTimeoutMs(opts.timeoutMs, "connect");
     try {
       const inner = await napi.AgentClient.connect(path, opts);
       return new AgentClient(inner);

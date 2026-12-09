@@ -868,7 +868,7 @@ Wait without a built-in timeout until this exact persisted sandbox reaches `stat
 restart(options?: { force?: boolean; timeoutMs?: number; detached?: boolean }): Promise<Sandbox>
 ```
 
-Restart this exact sandbox. Defaults to graceful shutdown, a 10_000 ms timeout, and attached local start. A stopped, crashed, or created sandbox starts directly; `Starting` is observed until it settles. Set `force` to kill, `timeoutMs` to change how long shutdown can take, or `detached` for a local background start.
+Restart this exact sandbox. Defaults to graceful shutdown, a 10_000 ms timeout, and attached local start. A stopped, crashed, or created sandbox starts directly; `Starting` is observed until it settles. Set `force` to kill, `timeoutMs` to change how long shutdown can take, or `detached` for a local background start. `timeoutMs` must be an integer from 0 to 4294967295; other values reject with `RangeError` before calling native.
 
 For a running Cloud sandbox, positive restart timeouts are rounded up to whole seconds and cannot exceed 60 seconds. Larger values fail before the restart request is sent.
 
@@ -878,7 +878,7 @@ For a running Cloud sandbox, positive restart timeouts are rounded up to whole s
 destroy(options?: { force?: boolean; timeoutMs?: number }): Promise<void>
 ```
 
-Stop and remove this exact sandbox. Defaults to graceful shutdown with a 10_000 ms timeout. Identity checks throw `SandboxReplacedError` instead of deleting a replacement that reused the name.
+Stop and remove this exact sandbox. Defaults to graceful shutdown with a 10_000 ms timeout. `timeoutMs` must be an integer from 0 to 4294967295; other values reject with `RangeError` before calling native. Identity checks throw `SandboxReplacedError` instead of deleting a replacement that reused the name.
 
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">stopWithTimeout()</span>
 
