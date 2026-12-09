@@ -11,7 +11,9 @@ This guide installs a pinned Claude Code release inside a Node.js microVM and op
 <Steps>
 <Step title="Start Claude Code">
 
-<Tooltip tip="These examples mount files from your computer. On our managed cloud, use the isolated-copy alternative and omit replace-on-create."><span className="msb-badge-limited">Limited on managed cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Note>
+  On Microsandbox Cloud, this 4 GiB configuration requires a paid plan. The Cloud trial supports up to 1 GiB of RAM and ephemeral sandboxes only. When a trial sandbox stops, Cloud deletes it and its session data.
+</Note>
 
 Replace `./my-project` with the project directory you want Claude Code to work on:
 
@@ -48,7 +50,9 @@ Choose a terminal theme, then follow the sign-in prompts. If Claude Code cannot 
 Anthropic recommends its standalone installer for normal host installations. This guide uses the pinned npm package for a reproducible sandbox setup; the package installs the same platform-native Claude Code binary.
 
 <Tip>
-  For an isolated workspace, or when using our managed cloud, replace `--mount-dir ./my-project:/workspace:rw` with `--copy-dir ./my-project:/workspace`.
+  For an isolated local workspace, replace `--mount-dir ./my-project:/workspace:rw` with `--copy-dir ./my-project:/workspace`.
+
+  On a paid Cloud plan, omit the host mount and `--replace` when creating the sandbox. Upload your project to the running sandbox with [`msb cp`](/cli/sandbox-commands#msb-copy) before launching Claude Code.
 </Tip>
 
 </Step>
@@ -63,7 +67,7 @@ msb exec -t claude-code-demo -- claude
 ```
 </CodeGroup>
 
-The sandbox root disk retains Claude Code's authentication, configuration, and conversation state between sessions.
+In this persistent sandbox, the root disk retains Claude Code's authentication, configuration, and conversation state across stops and starts.
 
 </Step>
 
