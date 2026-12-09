@@ -119,6 +119,12 @@ pub const AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX: &str = "microsandbox.vsock_9p_port
 /// Kernel command-line selector for the `/.msb` runtime share backing on `unkernel` (`9p` or `tmpfs`).
 pub const AGENT_RUNTIME_FS_CMDLINE_PREFIX: &str = "microsandbox.runtime_fs=";
 
+/// Kernel command-line selector for mounting a host directory as `/` over 9P2000.L on `unkernel`.
+pub const AGENT_ROOTFS_SHARE_CMDLINE_PREFIX: &str = "microsandbox.rootfs_share=";
+
+/// Default 9P2000.L share tag exported for a direct host-directory bind rootfs on `unkernel`.
+pub const ROOTFS_SHARE_TAG: &str = "rootfs";
+
 /// Kernel command-line toggle for guest ASLR (`0` or `1`) on backends that benefit from JIT reuse.
 pub const AGENT_ASLR_CMDLINE_PREFIX: &str = "microsandbox.aslr=";
 

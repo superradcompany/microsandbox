@@ -43,7 +43,7 @@ const ASLR_SYSCTL_PATH: &str = "/proc/sys/kernel/randomize_va_space";
 //--------------------------------------------------------------------------------------------------
 
 /// Guest VMM backend for `unkernel` WebAssembly Linux kernels.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct UnkernelBackend {
     config: UnkernelConfig,
 }
@@ -164,6 +164,10 @@ impl GuestBackend for UnkernelBackend {
 
     fn reconnect_control_on_reset(&self) -> bool {
         true
+    }
+
+    fn rootfs_share_tag(&self) -> Option<&str> {
+        self.config.rootfs_share.as_deref()
     }
 
     fn tune_kernel(&self) -> AgentdResult<()> {

@@ -91,11 +91,14 @@ fn main() {
 
     // Phase 1: Synchronous init (mount filesystems, prepare runtime directories).
     let init_start = clock::boottime_ns();
-    if let Err(e) = init::init(boot, backend.as_ref(), || {
+    let host_shares = match init::init(boot, backend.as_ref(), || {
         agent::report_init_context(&port, &mut boot_console, config.user())
     }) {
-        exit_startup_failure(&port, &mut boot_console, "init", &e);
-    }
+        Ok(shares) => shares,
+        Err(e) => {
+            exit_startup_failure(&port, &mut boot_console, "init", &e);
+        }
+    };
     if storage_preview_oci && let Err(error) = microsandbox_agentd::storage_preview::mount_merged()
     {
         exit_startup_failure(
@@ -144,6 +147,7 @@ fn main() {
             init_time_ns,
             &config,
             backend.as_ref(),
+            &host_shares,
             port,
             boot_console,
             bulk_port,

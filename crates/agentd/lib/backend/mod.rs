@@ -17,10 +17,10 @@ use std::time::Duration;
 
 use microsandbox_protocol::{
     AGENT_ASLR_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_PREFIX, AGENT_BACKEND_LIBKRUN,
-    AGENT_BACKEND_UNKERNEL, AGENT_RUNTIME_FS_CMDLINE_PREFIX, AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX,
-    AGENT_VSOCK_9P_PORT_DEFAULT, AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX,
-    AGENT_VSOCK_BULK_PORT_DEFAULT, AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX,
-    AGENT_VSOCK_CONTROL_PORT_DEFAULT,
+    AGENT_BACKEND_UNKERNEL, AGENT_ROOTFS_SHARE_CMDLINE_PREFIX, AGENT_RUNTIME_FS_CMDLINE_PREFIX,
+    AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX, AGENT_VSOCK_9P_PORT_DEFAULT,
+    AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX, AGENT_VSOCK_BULK_PORT_DEFAULT,
+    AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX, AGENT_VSOCK_CONTROL_PORT_DEFAULT,
 };
 use nix::mount::MsFlags;
 
@@ -49,7 +49,7 @@ pub enum RuntimeFsMode {
 }
 
 /// Parsed configuration for [`UnkernelBackend`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnkernelConfig {
     /// Host `AF_VSOCK` port for the primary agent control stream.
     pub control_port: u32,
@@ -65,6 +65,9 @@ pub struct UnkernelConfig {
 
     /// Optional explicit override for `/proc/sys/kernel/randomize_va_space`.
     pub aslr: Option<bool>,
+
+    /// Optional 9P2000.L share tag to mount as `/` (direct host-directory bind rootfs).
+    pub rootfs_share: Option<String>,
 }
 
 /// VMM-specific operations required by `agentd` during boot and runtime.
@@ -104,6 +107,11 @@ pub trait GuestBackend: Send + Sync {
         false
     }
 
+    /// Optional host share tag to mount and pivot into as `/` when no block root is configured.
+    fn rootfs_share_tag(&self) -> Option<&str> {
+        None
+    }
+
     /// Apply optional backend-specific kernel tuning once `/proc` is mounted.
     fn tune_kernel(&self) -> AgentdResult<()> {
         Ok(())
@@ -122,6 +130,7 @@ impl Default for UnkernelConfig {
             p9_port: AGENT_VSOCK_9P_PORT_DEFAULT,
             runtime_fs: RuntimeFsMode::P9Vsock,
             aslr: None,
+            rootfs_share: None,
         }
     }
 }
@@ -191,6 +200,13 @@ pub fn parse_unkernel_config(cmdline: &str) -> AgentdResult<UnkernelConfig> {
                     )));
                 }
             };
+        } else if let Some(raw) = token.strip_prefix(AGENT_ROOTFS_SHARE_CMDLINE_PREFIX) {
+            if raw.is_empty() {
+                return Err(AgentdError::Config(format!(
+                    "{AGENT_ROOTFS_SHARE_CMDLINE_PREFIX} requires a non-empty share tag"
+                )));
+            }
+            config.rootfs_share = Some(raw.to_owned());
         } else if let Some(raw) = token.strip_prefix(AGENT_ASLR_CMDLINE_PREFIX) {
             config.aslr = Some(match raw {
                 "0" => false,

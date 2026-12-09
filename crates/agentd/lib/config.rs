@@ -194,7 +194,7 @@ pub(crate) enum BlockRootUpper {
 }
 
 /// Parsed virtiofs directory volume mount specification.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct DirMountSpec {
     pub tag: String,
     pub guest_path: String,
@@ -205,7 +205,7 @@ pub(crate) struct DirMountSpec {
 }
 
 /// Parsed virtiofs file volume mount specification.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct FileMountSpec {
     pub tag: String,
     pub filename: String,

@@ -69,7 +69,7 @@ use crate::session::{
 };
 use crate::tcp::TcpSession;
 use crate::workload::{WorkloadLatch, WorkloadLatchError};
-use crate::{clock, fs, handoff, heartbeat, tls};
+use crate::{clock, fs, handoff, heartbeat, init, tls};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -493,11 +493,13 @@ impl AgentReadBudget {
 ///
 /// - `boot_time_ns`: `CLOCK_BOOTTIME` at `main()` start (kernel boot duration).
 /// - `init_time_ns`: nanoseconds spent in `init::init()`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     boot_time_ns: u64,
     init_time_ns: u64,
     config: &AgentdConfig,
     backend: &dyn GuestBackend,
+    host_shares: &init::HostShareMounts,
     port_file: File,
     boot_console: BootConsoleState,
     bulk_port: Option<BoundBulkPort>,
@@ -627,6 +629,11 @@ pub async fn run(
     let mut credit_deadline = None;
     let mut last_input_credit = state.input_window.credit()?;
     let mut read_budget = AgentReadBudget::default();
+    let mut reconnect_probe = backend.reconnect_control_on_reset().then(|| {
+        let mut interval = time::interval(Duration::from_millis(100));
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        interval
+    });
 
     // Main loop.
     'agent: loop {
@@ -638,6 +645,7 @@ pub async fn run(
             // becomes eligible again. A partial old record is never abandoned by this release.
             flush_control_port(
                 backend,
+                host_shares,
                 &mut async_port,
                 &mut state,
                 &mut serial_in_buf,
@@ -677,6 +685,7 @@ pub async fn run(
             .await?;
             flush_control_port(
                 backend,
+                host_shares,
                 &mut async_port,
                 &mut state,
                 &mut serial_in_buf,
@@ -694,6 +703,7 @@ pub async fn run(
                 encode_input_credit(credit, &mut serial_out_buf)?;
                 if !flush_control_port(
                     backend,
+                    host_shares,
                     &mut async_port,
                     &mut state,
                     &mut serial_in_buf,
@@ -724,6 +734,30 @@ pub async fn run(
         });
         let has_pending_bulk_admission = pending_bulk_admission.is_some();
         tokio::select! {
+            _ = async {
+                reconnect_probe
+                    .as_mut()
+                    .expect("guarded reconnect probe")
+                    .tick()
+                    .await
+            }, if reconnect_probe.is_some() => {
+                if control_socket_disconnected(async_port.get_ref().as_raw_fd()) {
+                    reconnect_control_port(
+                        backend,
+                        host_shares,
+                        &mut async_port,
+                        &mut state,
+                        &mut serial_in_buf,
+                        &mut serial_out_buf,
+                        &ready_frame,
+                        &mut input_refunds,
+                        &mut last_input_credit,
+                        &mut credit_deadline,
+                    )
+                    .await?;
+                }
+            }
+
             _ = input_refunds.refunded(), if !state.output_parked && credit_deadline.is_none() => {
                 if state.input_window.credit()? != last_input_credit {
                     credit_deadline = Some(time::Instant::now() + Duration::from_millis(5));
@@ -737,6 +771,7 @@ pub async fn run(
                     encode_input_credit(credit, &mut serial_out_buf)?;
                     if !flush_control_port(
                         backend,
+                        host_shares,
                         &mut async_port,
                         &mut state,
                         &mut serial_in_buf,
@@ -759,6 +794,7 @@ pub async fn run(
                     encode_stdin_error(id, &AgentdError::Io(error), &mut serial_out_buf)?;
                     if flush_control_port(
                         backend,
+                        host_shares,
                         &mut async_port,
                         &mut state,
                         &mut serial_in_buf,
@@ -778,6 +814,7 @@ pub async fn run(
                     encode_exec_stdin_ack(id, session, &mut serial_out_buf)?;
                     flush_control_port(
                         backend,
+                        host_shares,
                         &mut async_port,
                         &mut state,
                         &mut serial_in_buf,
@@ -884,6 +921,7 @@ pub async fn run(
                 if !serial_out_buf.is_empty() {
                     flush_control_port(
                         backend,
+                        host_shares,
                         &mut async_port,
                         &mut state,
                         &mut serial_in_buf,
@@ -915,6 +953,7 @@ pub async fn run(
                 if !serial_out_buf.is_empty()
                     && flush_control_port(
                         backend,
+                        host_shares,
                         &mut async_port,
                         &mut state,
                         &mut serial_in_buf,
@@ -931,6 +970,7 @@ pub async fn run(
                 handle_control_write_result(
                     write_bulk_record_async_fd(&async_port, &output.record).await,
                     backend,
+                    host_shares,
                     &mut async_port,
                     &mut state,
                     &mut serial_in_buf,
@@ -1033,6 +1073,7 @@ pub async fn run(
                 if !serial_out_buf.is_empty() {
                     flush_control_port(
                         backend,
+                        host_shares,
                         &mut async_port,
                         &mut state,
                         &mut serial_in_buf,
@@ -1066,6 +1107,7 @@ pub async fn run(
                                 drop(guard);
                                 reconnect_control_port(
                                     backend,
+                                    host_shares,
                                     &mut async_port,
                                     &mut state,
                                     &mut serial_in_buf,
@@ -1268,6 +1310,7 @@ pub async fn run(
                                 drop(guard);
                                 flush_control_port(
                                     backend,
+                                    host_shares,
                                     &mut async_port,
                                     &mut state,
                                     &mut serial_in_buf,
@@ -1302,6 +1345,7 @@ pub async fn run(
                             drop(guard);
                             reconnect_control_port(
                                 backend,
+                                host_shares,
                                 &mut async_port,
                                 &mut state,
                                 &mut serial_in_buf,
@@ -1391,6 +1435,7 @@ pub async fn run(
                         if !serial_out_buf.is_empty()
                             && flush_control_port(
                                 backend,
+                                host_shares,
                                 &mut async_port,
                                 &mut state,
                                 &mut serial_in_buf,
@@ -1408,6 +1453,7 @@ pub async fn run(
                             && handle_control_write_result(
                                 write_all_async_fd(&async_port, &output.frame).await,
                                 backend,
+                                host_shares,
                                 &mut async_port,
                                 &mut state,
                                 &mut serial_in_buf,
@@ -1427,6 +1473,7 @@ pub async fn run(
                         if !serial_out_buf.is_empty()
                             && flush_control_port(
                                 backend,
+                                host_shares,
                                 &mut async_port,
                                 &mut state,
                                 &mut serial_in_buf,
@@ -1443,6 +1490,7 @@ pub async fn run(
                         if handle_control_write_result(
                             write_bulk_record_async_fd(&async_port, &output.record).await,
                             backend,
+                            host_shares,
                             &mut async_port,
                             &mut state,
                             &mut serial_in_buf,
@@ -1463,6 +1511,7 @@ pub async fn run(
                 if !serial_out_buf.is_empty() {
                     flush_control_port(
                         backend,
+                        host_shares,
                         &mut async_port,
                         &mut state,
                         &mut serial_in_buf,
@@ -2001,6 +2050,27 @@ pub fn open_control_port(backend: &dyn GuestBackend) -> AgentdResult<File> {
     backend.open_control_port()
 }
 
+fn control_socket_disconnected(fd: std::os::fd::RawFd) -> bool {
+    let mut byte = [0u8; 1];
+    // SAFETY: Non-blocking peek of 1 byte on an open control socket fd.
+    let rc = unsafe {
+        libc::recv(
+            fd,
+            byte.as_mut_ptr().cast::<libc::c_void>(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if rc == 0 {
+        return true;
+    }
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        return is_control_reset_error(&err);
+    }
+    false
+}
+
 fn is_control_reset_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
@@ -2017,6 +2087,7 @@ fn is_control_reset_error(err: &std::io::Error) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn flush_control_port(
     backend: &dyn GuestBackend,
+    host_shares: &init::HostShareMounts,
     async_port: &mut AsyncFd<File>,
     state: &mut AgentState,
     serial_in_buf: &mut BytesMut,
@@ -2030,6 +2101,7 @@ async fn flush_control_port(
     handle_control_write_result(
         result,
         backend,
+        host_shares,
         async_port,
         state,
         serial_in_buf,
@@ -2046,6 +2118,7 @@ async fn flush_control_port(
 async fn handle_control_write_result(
     result: AgentdResult<()>,
     backend: &dyn GuestBackend,
+    host_shares: &init::HostShareMounts,
     async_port: &mut AsyncFd<File>,
     state: &mut AgentState,
     serial_in_buf: &mut BytesMut,
@@ -2062,6 +2135,7 @@ async fn handle_control_write_result(
         {
             reconnect_control_port(
                 backend,
+                host_shares,
                 async_port,
                 state,
                 serial_in_buf,
@@ -2081,6 +2155,7 @@ async fn handle_control_write_result(
 #[allow(clippy::too_many_arguments)]
 async fn reconnect_control_port(
     backend: &dyn GuestBackend,
+    host_shares: &init::HostShareMounts,
     async_port: &mut AsyncFd<File>,
     state: &mut AgentState,
     serial_in_buf: &mut BytesMut,
@@ -2094,6 +2169,12 @@ async fn reconnect_control_port(
     set_nonblocking(new_file.as_raw_fd())?;
     // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
     let new_port = unsafe { AsyncFd::register(new_file) }.map_err(std::io::Error::from)?;
+
+    // Re-establish /.msb and all 9P host directory/file shares over fresh AF_VSOCK streams
+    // before advertising core.ready to the restored host.
+    if let Err(err) = init::remount_host_shares(backend, host_shares) {
+        eprintln!("agentd: warning: failed to remount host shares after reconnect: {err}");
+    }
 
     serial_in_buf.clear();
     serial_out_buf.clear();

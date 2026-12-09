@@ -1,9 +1,24 @@
 //! PID 1 init: mount filesystems, apply tmpfs mounts, prepare runtime directories.
 
 use crate::backend::GuestBackend;
-use crate::config::{BootParams, SecurityProfile};
+use crate::config::{BootParams, DirMountSpec, FileMountSpec, SecurityProfile};
 use crate::error::AgentdResult;
 use crate::{network, rlimit, tls};
+
+//--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+/// Host-exported 9P/virtiofs directory and single-file mounts applied during init.
+///
+/// Retained so backends whose host share sockets reset across a VM snapshot
+/// restore (such as `unkernel` `kwvsock`) can lazily detach and remount them
+/// seamlessly on reconnect.
+#[derive(Debug, Default, Clone)]
+pub struct HostShareMounts {
+    pub(crate) dir_mounts: Vec<DirMountSpec>,
+    pub(crate) file_mounts: Vec<FileMountSpec>,
+}
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -30,18 +45,24 @@ pub fn init(
     mut params: BootParams,
     backend: &dyn GuestBackend,
     before_user_mounts: impl FnOnce() -> AgentdResult<()>,
-) -> AgentdResult<()> {
+) -> AgentdResult<HostShareMounts> {
     rlimit::apply_baseline(&params.rlimits)?;
     linux::mount_filesystems()?;
     backend.tune_kernel()?;
     linux::mount_runtime(backend)?;
     if let Some(spec) = &params.block_root {
         linux::mount_block_root(backend, spec)?;
+    } else if let Some(tag) = backend.rootfs_share_tag() {
+        linux::mount_share_root(backend, tag)?;
     }
     before_user_mounts()?;
     if params.security_profile == SecurityProfile::Restricted {
         force_restricted_mount_flags(&mut params);
     }
+    let host_shares = HostShareMounts {
+        dir_mounts: params.dir_mounts.clone(),
+        file_mounts: params.file_mounts.clone(),
+    };
     linux::apply_user_mounts(
         backend,
         &params.dir_mounts,
@@ -61,7 +82,16 @@ pub fn init(
     tls::install_host_cas()?;
     linux::ensure_scripts_path_in_profile()?;
     linux::create_run_dir()?;
-    Ok(())
+    Ok(host_shares)
+}
+
+/// Lazily detach and remount `/.msb` plus all host directory and single-file
+/// shares after a VM snapshot restore resets underlying `AF_VSOCK` streams.
+pub fn remount_host_shares(
+    backend: &dyn GuestBackend,
+    shares: &HostShareMounts,
+) -> AgentdResult<()> {
+    linux::remount_host_shares(backend, shares)
 }
 
 fn force_restricted_mount_flags(params: &mut BootParams) {
@@ -281,6 +311,47 @@ mod linux {
             microsandbox_protocol::RUNTIME_FS_TAG,
             microsandbox_protocol::RUNTIME_MOUNT_POINT,
         )
+    }
+
+    /// Lazily detach and remount `/.msb`, host directory shares, and single-file shares.
+    pub fn remount_host_shares(
+        backend: &dyn GuestBackend,
+        shares: &super::HostShareMounts,
+    ) -> AgentdResult<()> {
+        // Detach user shares deepest-first so nested mounts detach cleanly before parents.
+        let mut detach_paths: Vec<(usize, String)> = shares
+            .dir_mounts
+            .iter()
+            .map(|spec| spec.guest_path.as_str())
+            .chain(
+                shares
+                    .file_mounts
+                    .iter()
+                    .map(|spec| spec.guest_path.as_str()),
+            )
+            .filter_map(|path| mount_order_key(path).ok())
+            .collect();
+        detach_paths.sort_by(|left, right| right.cmp(left));
+
+        for (_, path) in detach_paths {
+            let _ = mount::umount2(path.as_str(), MntFlags::MNT_DETACH);
+        }
+
+        let _ = mount::umount2(
+            microsandbox_protocol::RUNTIME_MOUNT_POINT,
+            MntFlags::MNT_DETACH,
+        );
+        mount_runtime(backend)?;
+
+        apply_user_mounts(backend, &shares.dir_mounts, &shares.file_mounts, &[], &[])
+    }
+
+    /// Mounts a host-exported directory share as `/newroot` and pivots into it.
+    pub fn mount_share_root(backend: &dyn GuestBackend, tag: &str) -> AgentdResult<()> {
+        mkdir_ignore_exists("/newroot")?;
+        backend.mount_host_share(tag, "/newroot", MsFlags::empty())?;
+        pivot_to_newroot()?;
+        Ok(())
     }
 
     /// Assembles the root filesystem from the parsed block-root spec.
