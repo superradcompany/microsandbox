@@ -51,9 +51,26 @@ Anthropic recommends its standalone installer for normal host installations. Thi
 
 <Tip>
   For an isolated local workspace, replace `--mount-dir ./my-project:/workspace:rw` with `--copy-dir ./my-project:/workspace`.
-
-  On a paid Cloud plan, omit the host mount and `--replace` when creating the sandbox. Upload your project to the running sandbox with [`msb cp`](/cli/sandbox-commands#msb-copy) before launching Claude Code.
 </Tip>
+
+<Accordion title="Run on a paid Cloud plan">
+After [switching the CLI to Cloud](/cloud/connect#switch-to-cloud), create a sandbox, upload your project, then start Claude Code in the uploaded directory.
+
+<CodeGroup>
+```sh Shell
+msb create --name claude-code-demo --cpus 2 --memory 4G --root-disk 4G node:24-bookworm-slim
+msb cp ./my-project claude-code-demo:/workspace
+msb exec -t --workdir /workspace claude-code-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g @anthropic-ai/claude-code@2.1.235 &&
+  exec claude
+'
+```
+</CodeGroup>
+
+The sandbox keeps running after you exit Claude Code. Follow the cleanup step when you finish.
+</Accordion>
 
 </Step>
 
@@ -66,6 +83,8 @@ After leaving Claude Code, return to the same sandbox and workspace with:
 msb exec -t claude-code-demo -- claude
 ```
 </CodeGroup>
+
+On Cloud, add `--workdir /workspace` before the sandbox name to reopen the uploaded project.
 
 In this persistent sandbox, the root disk retains Claude Code's authentication, configuration, and conversation state across stops and starts.
 
@@ -95,7 +114,7 @@ msb exec claude-code-demo -- sh -lc 'cd /workspace && git status --short && git 
 ```
 </CodeGroup>
 
-If you chose the isolated `--copy-dir` alternative, create a patch inside the sandbox:
+If you uploaded your project to Cloud or used `--copy-dir`, create a patch inside the sandbox:
 
 <CodeGroup>
 ```sh Shell

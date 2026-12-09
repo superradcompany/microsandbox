@@ -49,9 +49,26 @@ The first run downloads the package and may take a couple of minutes. OpenCode s
 
 <Tip>
   For an isolated local workspace, replace `--mount-dir ./my-project:/workspace:rw` with `--copy-dir ./my-project:/workspace`. To try the TUI without a project, use `--mkdir /workspace` instead.
-
-  On a paid Cloud plan, omit the host mount and `--replace` when creating the sandbox. Upload your project to the running sandbox with [`msb cp`](/cli/sandbox-commands#msb-copy) before launching OpenCode.
 </Tip>
+
+<Accordion title="Run on a paid Cloud plan">
+After [switching the CLI to Cloud](/cloud/connect#switch-to-cloud), create a sandbox, upload your project, then start OpenCode in the uploaded directory.
+
+<CodeGroup>
+```sh Shell
+msb create --name opencode-demo --cpus 2 --memory 2G --root-disk 4G node:24-bookworm-slim
+msb cp ./my-project opencode-demo:/workspace
+msb exec -t --workdir /workspace opencode-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g opencode-ai@1.18.4 &&
+  exec opencode
+'
+```
+</CodeGroup>
+
+The sandbox keeps running after you exit OpenCode. Follow the cleanup step when you finish.
+</Accordion>
 
 </Step>
 
@@ -64,6 +81,8 @@ After leaving OpenCode, return to the same sandbox and workspace with:
 msb exec -t opencode-demo -- opencode
 ```
 </CodeGroup>
+
+On Cloud, add `--workdir /workspace` before the sandbox name to reopen the uploaded project.
 
 </Step>
 
@@ -91,7 +110,7 @@ msb exec opencode-demo -- sh -lc 'cd /workspace && git status --short && git dif
 ```
 </CodeGroup>
 
-If you chose the isolated `--copy-dir` alternative, export a patch from the sandbox:
+If you uploaded your project to Cloud or used `--copy-dir`, export a patch from the sandbox:
 
 <CodeGroup>
 ```sh Shell
