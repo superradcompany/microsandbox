@@ -780,10 +780,14 @@ impl SecretsHandler {
         self
     }
 
+    /// Whether upstream bytes can still affect the handler.
+    pub(crate) fn observes_upstream(&self) -> bool {
+        !self.opaque && self.http2_state.is_none() && self.strict_upgrade.is_some()
+    }
+
     /// Only the upstream peer can confirm a WebSocket protocol switch.
     pub(crate) fn observe_upstream(&mut self, data: &[u8]) {
-        if !self.opaque
-            && self.http2_state.is_none()
+        if self.observes_upstream()
             && let Some(tracker) = &mut self.strict_upgrade
         {
             self.opaque = tracker.observe_response(data);

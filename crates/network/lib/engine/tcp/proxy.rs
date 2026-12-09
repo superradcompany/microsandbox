@@ -48,6 +48,10 @@ const CONNECT_RESP_LIMIT: usize = 8192;
 /// Max bytes to buffer while peeking for the ClientHello's SNI.
 pub(crate) const PEEK_BUF_SIZE: usize = 16384;
 
+/// Server bytes that may await `observe_upstream` while a request's DNS check
+/// is pending; beyond it the server is not read until the check completes.
+const PENDING_OBSERVE_LIMIT: usize = 1024 * 1024;
+
 /// Upper bound on time spent buffering the first flight before
 /// falling back to a cache-only egress decision.
 pub(crate) const PEEK_BUDGET: Duration = Duration::from_secs(5);
@@ -580,30 +584,43 @@ impl TcpProxy {
                                     // call, so those reads are observed right after it, in
                                     // order. `substitute` consults upstream state only on
                                     // entry, so deferring them cannot change its decision.
-                                    let mut observed: Vec<Vec<u8>> = Vec::new();
+                                    // Reads are held back, never dropped, once
+                                    // `PENDING_OBSERVE_LIMIT` bytes await observation.
+                                    let tracking = h.observes_upstream();
+                                    let mut observed: Vec<Bytes> = Vec::new();
+                                    let mut observed_bytes = 0;
                                     let result = {
                                         let substituted = h.substitute(&bytes);
                                         tokio::pin!(substituted);
                                         loop {
                                             tokio::select! {
                                                 result = &mut substituted => break Some(result),
-                                                read = server_rx.read(&mut server_buf) => {
-                                                    if let Ok(n @ 1..) = read {
-                                                        observed.push(server_buf[..n].to_vec());
-                                                    }
-                                                    if !relay_server_read(
+                                                // A full guest channel must not stop `substituted`
+                                                // from being polled, so a chunk waits here for room.
+                                                permit = to_smoltcp.reserve(), if pending_to_guest.is_some() => {
+                                                    let (Ok(permit), Some(chunk)) = (permit, pending_to_guest.take()) else {
+                                                        break None;
+                                                    };
+                                                    permit.send(chunk);
+                                                    shared.proxy_wake.wake();
+                                                }
+                                                read = server_rx.read(&mut server_buf),
+                                                    if pending_to_guest.is_none() && observed_bytes < PENDING_OBSERVE_LIMIT =>
+                                                {
+                                                    let Some(chunk) = server_read_chunk(
                                                         read,
                                                         &server_buf,
                                                         connect_dst,
-                                                        &to_smoltcp,
-                                                        &shared,
                                                         &mut upstream_response_started,
                                                         &mut late_connect_state,
-                                                    )
-                                                    .await
-                                                    {
+                                                    ) else {
                                                         break None;
+                                                    };
+                                                    if tracking {
+                                                        observed_bytes += chunk.len();
+                                                        observed.push(chunk.clone());
                                                     }
+                                                    pending_to_guest = Some(chunk);
                                                 }
                                             }
                                         }
@@ -785,38 +802,28 @@ pub fn spawn_tcp_proxy(
     handle.spawn(proxy.run());
 }
 
-/// Forward one server read to the guest. Returns `false` once the relay is over:
-/// the server closed, the read failed, or the guest side is gone.
-async fn relay_server_read(
+/// Turn one server read into the chunk to forward to the guest, noting that the
+/// server has spoken. `None` once the relay is over: the server closed or the
+/// read failed.
+fn server_read_chunk(
     read: io::Result<usize>,
     buf: &[u8],
     connect_dst: SocketAddr,
-    to_smoltcp: &mpsc::Sender<Bytes>,
-    shared: &SharedState,
     upstream_response_started: &mut bool,
     late_connect_state: &mut Option<Arc<TlsState>>,
-) -> bool {
+) -> Option<Bytes> {
     let n = match read {
-        Ok(0) => return false,
+        Ok(0) => return None,
         Ok(n) => n,
         Err(e) => {
             tracing::debug!(dst = %connect_dst, error = %e, "read from server failed");
-            return false;
+            return None;
         }
     };
     *upstream_response_started = true;
     // A server-first byte means this is not an HTTP CONNECT tunnel to a proxy.
     *late_connect_state = None;
-    if to_smoltcp
-        .send(Bytes::copy_from_slice(&buf[..n]))
-        .await
-        .is_err()
-    {
-        return false;
-    }
-    // Wake the poll thread so it writes data to the smoltcp socket.
-    shared.proxy_wake.wake();
-    true
+    Some(Bytes::copy_from_slice(&buf[..n]))
 }
 
 fn first_flight_is_opaque(sni: Option<&str>, initial_buf: &[u8]) -> bool {

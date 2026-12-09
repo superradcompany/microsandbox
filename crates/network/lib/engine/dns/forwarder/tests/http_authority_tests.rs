@@ -273,6 +273,81 @@ async fn assert_denied_after_expiry(chunks: &[&[u8]], close: bool) -> TtlZeroFix
     fixture
 }
 
+/// A `body_len` reply to request 1 followed by the 101 for a pipelined upgrade
+/// request that waits on DNS. Every byte must reach the guest and the upgrade
+/// must be recognised afterwards. `before_dns`: the whole reply is relayed
+/// before DNS answers; larger replies are paused at the observation limit.
+async fn large_reply_then_upgrade_during_pending_dns(body_len: usize, before_dns: bool) {
+    let fixture = TtlZeroFixture::new().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let (request_seen, seen) = oneshot::channel();
+    let (send_reply, reply_gate) = oneshot::channel();
+    let mut big = format!("HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\n\r\n").into_bytes();
+    big.extend(std::iter::repeat_n(b'x', body_len));
+    big.extend_from_slice(WS_ACCEPT);
+    let reply_len = big.len();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = vec![0; REQUEST.len()];
+        stream.read_exact(&mut request).await.unwrap();
+        request_seen.send(()).unwrap();
+        reply_gate.await.unwrap();
+        // The upgrade request is held back by DNS, so this reply precedes it.
+        stream.write_all(&big).await.unwrap();
+        let mut upgrade = vec![0; WS_REQUEST.len()];
+        stream.read_exact(&mut upgrade).await.unwrap();
+        let mut frame = vec![0; 8];
+        stream.read_exact(&mut frame).await.unwrap();
+        frame
+    });
+    let (from_guest, guest_rx) = mpsc::channel(8);
+    let (guest_tx, mut to_guest) = mpsc::channel(8);
+    from_guest.send(Bytes::from_static(REQUEST)).await.unwrap();
+    let relay = proxy(&fixture, target, guest_rx, guest_tx);
+    seen.await.unwrap();
+
+    fixture.expire().await;
+    fixture.delay.store(200, Ordering::SeqCst);
+    from_guest
+        .send(Bytes::from_static(WS_REQUEST))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.hits.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    send_reply.send(()).unwrap();
+    let mut received = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while received < reply_len {
+            received += to_guest.recv().await.unwrap().len();
+        }
+    })
+    .await
+    .unwrap();
+    if before_dns {
+        // The setup query is the only answer sent: the 101 was relayed while the
+        // upgrade request was still waiting on DNS.
+        assert_eq!(fixture.answers.load(Ordering::SeqCst), 1);
+    }
+
+    // Once the upgrade was recognised the flow is opaque, so non-HTTP bytes pass.
+    from_guest
+        .send(Bytes::from_static(b"\x82\x86binary"))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame, b"\x82\x86binary");
+    relay.abort();
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -571,74 +646,12 @@ async fn http_authority_pending_dns_does_not_stall_earlier_reply() {
 
 #[tokio::test]
 async fn http_authority_pending_dns_observes_large_reply_and_later_upgrade() {
-    let fixture = TtlZeroFixture::new().await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target = listener.local_addr().unwrap();
-    let (request_seen, seen) = oneshot::channel();
-    let (send_reply, reply_gate) = oneshot::channel();
-    let mut big = b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n".to_vec();
-    big.extend(std::iter::repeat_n(b'x', 100_000));
-    big.extend_from_slice(WS_ACCEPT);
-    let reply_len = big.len();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = vec![0; REQUEST.len()];
-        stream.read_exact(&mut request).await.unwrap();
-        request_seen.send(()).unwrap();
-        reply_gate.await.unwrap();
-        // The upgrade request is held back by DNS, so this reply precedes it.
-        stream.write_all(&big).await.unwrap();
-        let mut upgrade = vec![0; WS_REQUEST.len()];
-        stream.read_exact(&mut upgrade).await.unwrap();
-        let mut frame = vec![0; 8];
-        stream.read_exact(&mut frame).await.unwrap();
-        frame
-    });
-    let (from_guest, guest_rx) = mpsc::channel(8);
-    let (guest_tx, mut to_guest) = mpsc::channel(8);
-    from_guest.send(Bytes::from_static(REQUEST)).await.unwrap();
-    let relay = proxy(&fixture, target, guest_rx, guest_tx);
-    seen.await.unwrap();
+    large_reply_then_upgrade_during_pending_dns(100_000, true).await;
+}
 
-    // The 100 KB reply to request 1 and the 101 for the pipelined upgrade both
-    // arrive while the upgrade request waits on DNS.
-    fixture.expire().await;
-    fixture.delay.store(200, Ordering::SeqCst);
-    from_guest
-        .send(Bytes::from_static(WS_REQUEST))
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while fixture.hits.load(Ordering::SeqCst) < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    send_reply.send(()).unwrap();
-    let mut received = 0;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while received < reply_len {
-            received += to_guest.recv().await.unwrap().len();
-        }
-    })
-    .await
-    .unwrap();
-    // The setup query is the only answer sent: the 101 was relayed while the
-    // upgrade request was still waiting on DNS.
-    assert_eq!(fixture.answers.load(Ordering::SeqCst), 1);
-
-    // Once the upgrade was recognised the flow is opaque, so non-HTTP bytes pass.
-    from_guest
-        .send(Bytes::from_static(b"\x82\x86binary"))
-        .await
-        .unwrap();
-    let frame = tokio::time::timeout(Duration::from_secs(2), server)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(frame, b"\x82\x86binary");
-    relay.abort();
+#[tokio::test]
+async fn http_authority_pending_dns_observes_reply_beyond_the_observation_limit() {
+    large_reply_then_upgrade_during_pending_dns(3 * 1024 * 1024, false).await;
 }
 
 #[tokio::test]
@@ -721,4 +734,63 @@ async fn http_authority_absolute_form_target_passes_admission_but_is_blocked_aft
     // authority check then rejects the mismatched target before any byte is sent.
     assert_eq!(upstream, Some(Vec::new()));
     assert!(response.is_empty());
+}
+
+#[tokio::test]
+async fn http_authority_pending_dns_completes_while_guest_leaves_reply_unread() {
+    let fixture = TtlZeroFixture::new().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let (request_seen, seen) = oneshot::channel();
+    let (send_reply, reply_gate) = oneshot::channel();
+    let (upload_seen, uploaded) = oneshot::channel();
+    let mut big = b"HTTP/1.1 200 OK\r\nContent-Length: 400000\r\n\r\n".to_vec();
+    big.extend(std::iter::repeat_n(b'x', 400_000));
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = vec![0; REQUEST.len()];
+        stream.read_exact(&mut request).await.unwrap();
+        request_seen.send(()).unwrap();
+        reply_gate.await.unwrap();
+        // Written from its own task so the reply never waits for the upload.
+        let (mut reader, mut writer) = stream.into_split();
+        let writing = tokio::spawn(async move { writer.write_all(&big).await.unwrap() });
+        reader.read_exact(&mut request).await.unwrap();
+        upload_seen.send(()).unwrap();
+        writing.await.unwrap();
+    });
+    let (from_guest, guest_rx) = mpsc::channel(8);
+    // A tiny reply channel fills as soon as the guest stops reading.
+    let (guest_tx, mut to_guest) = mpsc::channel(1);
+    from_guest.send(Bytes::from_static(REQUEST)).await.unwrap();
+    let relay = proxy(&fixture, target, guest_rx, guest_tx);
+    seen.await.unwrap();
+
+    fixture.expire().await;
+    fixture.delay.store(200, Ordering::SeqCst);
+    from_guest.send(Bytes::from_static(REQUEST)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.hits.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    send_reply.send(()).unwrap();
+
+    // The guest reads nothing until its second request has reached the server.
+    tokio::time::timeout(Duration::from_secs(3), uploaded)
+        .await
+        .expect("the pending request was not forwarded after DNS answered")
+        .unwrap();
+    let mut received = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while received < 400_000 {
+            received += to_guest.recv().await.unwrap().len();
+        }
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+    relay.abort();
 }
