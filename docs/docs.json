@@ -548,7 +548,7 @@
     },
     {
       "source": "/api-reference/service-audit-events",
-      "destination": "/cloud/audit-logs#service-audit-events"
+      "destination": "/api-reference/overview#service-audit-events"
     },
     {
       "source": "/getting-started/managed-cloud",

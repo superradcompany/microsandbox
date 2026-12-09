@@ -19,7 +19,15 @@ The actor identifies a user, an API key, an SSH key, or a Microsandbox system pr
 - **Credentials.** API key creation and revocation, and SSH key registration.
 - **Storage and public URLs.** Managed volume changes, snapshot requests, and Service changes.
 
-A stop request records who asked for the sandbox to stop. To see whether it stopped, check **Activity** on the sandbox's dashboard page. For application output, see [Sandbox logs](/sandboxes/logs).
+If a sandbox stopped unexpectedly, start with its **Activity** feed in the dashboard to see what happened and when. If you find a stop request around that time in **Audit Logs**, expand it to see who made the request.
+
+## Get notified about sandbox events
+
+If webhooks are enabled for your organization, open **Access → Webhooks** in the [dashboard](https://dashboard.microsandbox.dev/webhooks). Choose **Create endpoint**, enter your HTTPS receiver URL, and choose from the supported sandbox, credential, and volume events. For example, subscribe to `sandbox.failed` for failure alerts or `sandbox.stopped` for shutdowns. Use **View sample** to inspect the payload and **Messages** to check delivery.
+
+Webhooks start collecting supported events when you add your first endpoint. To retrieve historical audit records, query the audit log below. Use a Standard Webhooks or Svix receiver library and the endpoint signing secret to verify the raw request body. Use the event ID to handle duplicate deliveries.
+
+For CPU and memory usage, use the dashboard or read [sandbox metrics](/api-reference/endpoints/sandboxes/get-sandbox-metrics). For application output, stream [sandbox logs](/sandboxes/logs).
 
 ## Read audit events
 
@@ -37,23 +45,6 @@ Events are returned newest first. Filter by event type and time range. If `has_m
 Admins and owners can also query an organization by slug with a [personal access token](/api-reference/personal/audit-events/list-audit-events).
 
 <span id="event-types" />
-
 <span id="service-audit-events" />
 
-<Accordion title="Service event types and payloads">
-
-Each event has category `audit`. The `payload` includes `org_id` and the fields below. Sandbox references use IDs.
-
-| Event type | When it occurs | Additional payload fields |
-| --- | --- | --- |
-| `service_created` | A Service is created. | `slug`, `sandbox_id`, `port` |
-| `service_rotated` | A Service is pointed at a new target. | `slug`, `from_sandbox_id`, `to_sandbox_id`, `port` |
-| `service_disabled` | A Service is disabled, including when its sandbox stops or fails. | `slug`, `sandbox_id` |
-| `service_enabled` | A Service is enabled on its existing target. | `slug`, `sandbox_id` |
-| `service_deleted` | A Service is removed and its slug is released. | `slug`, `sandbox_id` |
-
-For `service_rotated`, `from_sandbox_id` is `null` when the Service had no target. For `service_enabled` and `service_disabled`, `sandbox_id` can be `null` if the target sandbox was deleted during the change. For `service_deleted`, `sandbox_id` is `null` when the Service was detached.
-
-Each committed Service change records one event. A change that is already in effect records no event. Removing a target sandbox detaches its Service without recording a `service_*` event.
-
-</Accordion>
+See [Audit event details](/api-reference/overview#audit-events) for record fields and event payloads.
