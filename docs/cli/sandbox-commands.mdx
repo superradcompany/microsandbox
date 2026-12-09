@@ -766,7 +766,7 @@ msb exec --user 1000:1000 --rlimit memlock=67108864 devbox -- ./worker
 <Tip>
   The CLI auto-detects whether stdin is a terminal. When interactive, `msb exec` uses `attach` mode (TTY, line editing). When stdin is piped, it forwards input while the command runs and captures output until the command exits. Use `--no-tty` to capture output in non-interactive mode while leaving terminal input untouched.
 
-  On Windows, redirect stdout to capture guest terminal output in a file or pipe while keeping console input active.
+  In attach mode, redirect stdout to a file or pipe to capture guest output while keeping terminal input interactive.
 </Tip>
 
 Use `--stream` for an ongoing conversation with a guest process, such as an ACP agent. It returns output as it arrives instead of waiting for command completion. Piped commands can exit or time out while the host input pipe is still open. Commands that read until EOF, such as `cat`, still need their input closed to finish normally.
