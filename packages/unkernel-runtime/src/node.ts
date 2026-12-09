@@ -243,11 +243,15 @@ export class NodeFdStorage implements RandomAccessStorage {
 
 /** Open a single QCOW2 v2/v3 disk file (optionally backed by an older [`BlockDevice`] layer). */
 export function openQcow2Disk(
-  path: string,
-  opts: { readOnly?: boolean; backing?: BlockDevice } = {},
+  filePath: string,
+  opts: { readOnly?: boolean; backing?: BlockDevice; identity?: string } = {},
 ): Qcow2BlockDevice {
-  const storage = new NodeFdStorage(path, { readOnly: opts.readOnly });
-  return new Qcow2BlockDevice(storage, { readOnly: opts.readOnly, backing: opts.backing });
+  const storage = new NodeFdStorage(filePath, { readOnly: opts.readOnly });
+  return new Qcow2BlockDevice(storage, {
+    readOnly: opts.readOnly,
+    backing: opts.backing,
+    identity: opts.identity ?? `qcow2:${resolve(filePath)}`,
+  });
 }
 
 export interface DiskLayerInput {

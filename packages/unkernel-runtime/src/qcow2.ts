@@ -89,6 +89,8 @@ export interface Qcow2BlockDeviceOptions {
   readOnly?: boolean;
   /** Next-older layer in a multi-layer chain (read when this layer has an unallocated cluster). */
   backing?: BlockDevice;
+  /** Stable disk identity for `unkernel`'s `BlockDevice.snapshotState()`. */
+  identity?: string;
 }
 
 /**
@@ -176,6 +178,9 @@ export class Qcow2BlockDevice implements BlockDevice {
   private readonly l2Cache = new Map<number, BigUint64Array>();
   private readonly backing?: BlockDevice & { close?(): void };
   private nextAllocOffset: number;
+  private readonly snapshotIdentity: string;
+  private writeGen = 0;
+  private dirtySinceSeal = false;
 
   constructor(
     private readonly storage: RandomAccessStorage,
@@ -184,6 +189,7 @@ export class Qcow2BlockDevice implements BlockDevice {
     this.backing = opts.backing;
     this.readOnly = Boolean(opts.readOnly || !storage.writeAt);
     this.flags = this.readOnly ? F_RO : 0;
+    this.snapshotIdentity = opts.identity ?? `qcow2:mem:${storage.size}`;
 
     if (storage.size < 72) {
       throw new Error(`qcow2 image is truncated (${storage.size} bytes)`);
@@ -269,6 +275,10 @@ export class Qcow2BlockDevice implements BlockDevice {
     if (this.readOnly || !this.storage.writeAt) {
       throw new Error("qcow2 block device is read-only");
     }
+    if (!this.dirtySinceSeal) {
+      this.writeGen += 1;
+      this.dirtySinceSeal = true;
+    }
     let cursor = off;
     for (const view of views) {
       this.writeRange(cursor, view);
@@ -278,6 +288,23 @@ export class Qcow2BlockDevice implements BlockDevice {
 
   flush(): void {
     this.storage.flush?.();
+  }
+
+  snapshotState(): { name: string; identity: string; gen: number } {
+    return {
+      name: this.snapshotIdentity,
+      identity: this.snapshotIdentity,
+      gen: this.writeGen,
+    };
+  }
+
+  snapshotSeal(): { state: { name: string; identity: string; gen: number }; done: Promise<void> } {
+    this.flush();
+    this.dirtySinceSeal = false;
+    return {
+      state: this.snapshotState(),
+      done: Promise.resolve(),
+    };
   }
 
   close(): void {

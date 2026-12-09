@@ -725,13 +725,41 @@ impl UnkernelControlHandler {
         }
         drop(paused_guard);
 
-        // Build DiskGenerationManifest for the sealed layers (now read-only).
+        // Materialize sealed layers under `<checkpoint>/layers/<layer_id>.<format>`
+        // (hardlink when on the same filesystem, falling back to fast copy) and
+        // build the canonical `DiskGenerationManifest` expected by the SDK snapshot verifier.
+        let layers_dir = dir.join("layers");
+        if let Err(err) = fs::create_dir_all(&layers_dir) {
+            let msg = format!(
+                "create disk checkpoint layers dir {}: {err}",
+                layers_dir.display()
+            );
+            return Response::error(ControlError::rejected("disk_checkpoint_failed", &msg), msg);
+        }
+
         let mut layer_refs = Vec::with_capacity(current_layers.len());
         let mut prev_id: Option<String> = None;
         for (idx, layer) in current_layers.iter().enumerate() {
-            let layer_id = format!("{checkpoint_id}-layer-{idx}");
-            let file_size = fs::metadata(&layer.path).map(|m| m.len()).unwrap_or(0);
-            let integrity_root = sparse_file_integrity(&layer.path)
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(format!("{checkpoint_id}:{generation}:{idx}").as_bytes());
+            let layer_id = format!("layer_{}", hex::encode(&digest[..16]));
+            let staged_path = layers_dir.join(format!("{layer_id}.{}", layer.format));
+            if let Err(link_err) = fs::hard_link(&layer.path, &staged_path)
+                && let Err(copy_err) =
+                    microsandbox_utils::copy::fast_copy(&layer.path, &staged_path)
+            {
+                let msg = format!(
+                    "stage sealed disk layer {} -> {}: link={link_err}, copy={copy_err}",
+                    layer.path.display(),
+                    staged_path.display()
+                );
+                return Response::error(
+                    ControlError::rejected("disk_checkpoint_failed", &msg),
+                    msg,
+                );
+            }
+            let file_size = fs::metadata(&staged_path).map(|m| m.len()).unwrap_or(0);
+            let integrity_root = sparse_file_integrity(&staged_path)
                 .ok()
                 .map(|digest| digest.root);
             layer_refs.push(DiskLayerRef {
@@ -744,14 +772,21 @@ impl UnkernelControlHandler {
             });
             prev_id = Some(layer_id);
         }
-        let head_id = prev_id.unwrap_or_else(|| format!("{checkpoint_id}-layer-0"));
+        let head_id = prev_id.expect("current_layers is non-empty");
+        // Map unkernel guest disk slot (`wda`/`wdb`) onto Microsandbox's canonical
+        // snapshot device identity (`vda` for flat root, `vdb` for managed OCI upper).
+        let canonical_device_id = match root_guest_name {
+            "wdb" => "vdb".to_owned(),
+            "wda" => "vda".to_owned(),
+            other => other.to_owned(),
+        };
         let disk_manifest = DiskGenerationManifest {
             schema: "microsandbox.disk-generation/1".into(),
             volume_id: format!("unkernel-{root_guest_name}"),
-            device_id: root_guest_name.to_owned(),
+            device_id: canonical_device_id,
             generation,
             layers: layer_refs,
-            head: head_id.clone(),
+            head: head_id,
             pause_generation: generation,
         };
 
@@ -764,7 +799,17 @@ impl UnkernelControlHandler {
             return Response::error(ControlError::rejected("disk_checkpoint_failed", &msg), msg);
         }
 
-        let configuration = match self.capture_configuration_receipt(&checkpoint_id, &head_id) {
+        let config_root = match crate::retention::disk_configuration_root(&disk_manifest) {
+            Ok(root) => root,
+            Err(err) => {
+                let msg = format!("compute disk configuration root: {err}");
+                return Response::error(
+                    ControlError::rejected("disk_checkpoint_failed", &msg),
+                    msg,
+                );
+            }
+        };
+        let configuration = match self.capture_configuration_receipt(&checkpoint_id, &config_root) {
             Ok(receipt) => receipt,
             Err(err) => {
                 return Response::error(
@@ -1315,6 +1360,7 @@ impl Handler for UnkernelControlHandler {
                     json: JsonControlResponse {
                         ok: true,
                         capabilities: Some(caps.generation_one()),
+                        control_protocols: Some(vec!["json".into(), "cbor".into()]),
                         ..Default::default()
                     },
                     framed,
@@ -1521,6 +1567,38 @@ impl Handler for UnkernelControlHandler {
                 })
             }
         }
+    }
+
+    fn handle_json(&self, value: serde_json::Value) -> Vec<u8> {
+        // Advertise the full `RuntimeCapabilities` inventory alongside
+        // `control_protocols: ["json", "cbor"]` on JSON discovery so
+        // `ControlConnection::establish` unlocks framed CBOR gen-2 operations
+        // (live snapshots, checkpoints, branches, pause/resume, compaction, resize).
+        if value.get("op").and_then(serde_json::Value::as_str) == Some("capabilities") {
+            let payload = serde_json::json!({
+                "ok": true,
+                "capabilities": self.runtime_capabilities(),
+                "control_protocols": ["json", "cbor"],
+            });
+            let mut bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            bytes.push(b'\n');
+            return bytes;
+        }
+
+        let response = match serde_json::from_value(value) {
+            Ok(request) => {
+                self.handle(ControlOperation::GenerationOne(request), 1)
+                    .json
+            }
+            Err(_) => JsonControlResponse {
+                ok: false,
+                error: Some("invalid control request".into()),
+                ..Default::default()
+            },
+        };
+        let mut bytes = serde_json::to_vec(&response).unwrap_or_default();
+        bytes.push(b'\n');
+        bytes
     }
 }
 

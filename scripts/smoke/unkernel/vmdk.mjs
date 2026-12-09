@@ -46,11 +46,29 @@ export async function openVmdkExtentDisk(vmdkPath) {
     throw new Error(`VMDK descriptor contains no FLAT extents: ${vmdkPath}`);
   }
 
+  const resolvedPath = resolve(vmdkPath);
+  const snapshotIdentity = `vmdk:${resolvedPath}:${cursor}`;
+
   return {
     size: cursor,
     blockSize: SECTOR_SIZE,
     readOnly: true,
     flags: F_RO,
+
+    snapshotState() {
+      return {
+        name: resolvedPath,
+        identity: snapshotIdentity,
+        gen: 0,
+      };
+    },
+
+    snapshotSeal() {
+      return {
+        state: this.snapshotState(),
+        done: Promise.resolve(),
+      };
+    },
 
     async read(offset, views) {
       const list = Array.isArray(views) ? views : [views];
