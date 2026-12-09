@@ -262,6 +262,17 @@ async fn connect(
     (upstream, response)
 }
 
+async fn assert_denied_after_expiry(chunks: &[&[u8]], close: bool) -> TtlZeroFixture {
+    let fixture = TtlZeroFixture::new().await;
+    fixture.expire().await;
+
+    let (upstream, response) = connect(&fixture, chunks, close).await;
+
+    assert_eq!(upstream, None);
+    assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+    fixture
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -628,17 +639,6 @@ async fn http_authority_pending_dns_observes_large_reply_and_later_upgrade() {
         .unwrap();
     assert_eq!(frame, b"\x82\x86binary");
     relay.abort();
-}
-
-async fn assert_denied_after_expiry(chunks: &[&[u8]], close: bool) -> TtlZeroFixture {
-    let fixture = TtlZeroFixture::new().await;
-    fixture.expire().await;
-
-    let (upstream, response) = connect(&fixture, chunks, close).await;
-
-    assert_eq!(upstream, None);
-    assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
-    fixture
 }
 
 #[tokio::test]
