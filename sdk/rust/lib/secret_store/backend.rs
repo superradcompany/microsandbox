@@ -2,6 +2,7 @@
 
 use std::{
     env::{self, VarError},
+    fmt,
     path::{self, PathBuf},
     str::{self, FromStr},
 };
@@ -153,6 +154,15 @@ impl SecretStore {
         }
     }
 
+    /// Active backend mode (`keyring` or `file`).
+    #[cfg(feature = "local")]
+    pub(crate) fn mode(&self) -> SecretStoreMode {
+        match &self.backend {
+            SecretStoreBackend::Keyring => SecretStoreMode::Keyring,
+            SecretStoreBackend::File(_) => SecretStoreMode::File,
+        }
+    }
+
     /// Returns true when `reference` belongs to the SDK-managed secret namespace.
     pub(crate) fn is_managed_reference(reference: &str) -> bool {
         reference.starts_with(MANAGED_REFERENCE_PREFIX)
@@ -249,6 +259,16 @@ impl SecretStore {
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl fmt::Display for SecretStoreMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Keyring => "keyring",
+            Self::File => "file",
+        };
+        f.write_str(label)
+    }
+}
 
 impl FromStr for SecretStoreMode {
     type Err = MicrosandboxError;

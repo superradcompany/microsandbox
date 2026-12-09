@@ -9,6 +9,14 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use microsandbox::{LocalContext, SandboxConfig};
+use microsandbox_db::entity::sandbox::{self as sandbox_entity, SandboxStatus};
+use microsandbox_types::{
+    HostPattern, SecretEntry, SecretSubstitution, SecretViolationAction, SecretsConfig,
+};
+use sea_orm::{ActiveModelTrait, Set};
+use zeroize::Zeroizing;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -232,4 +240,142 @@ fn file_secret_store_round_trips_rejects_reserved_prefix_and_fails_closed() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(fs::read_dir(&user_dir).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn secret_migrate_cli_supports_dry_run_apply_vacuum_json_and_refuses_cloud() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("runtime");
+    fs::create_dir_all(&home).unwrap();
+
+    let local = LocalContext::builder()
+        .home(&home)
+        .config_path(dir.path().join("config.json"))
+        .build()
+        .unwrap();
+    let pools = local.db().await.unwrap();
+
+    let sentinel = "CLI_MIGRATE_LEGACY_SECRET_SENTINEL";
+    let mut cfg = SandboxConfig::default();
+    cfg.spec.name = "legacy-cli-box".to_string();
+    cfg.spec.network.secrets = Some(SecretsConfig {
+        secrets: vec![SecretEntry {
+            env_var: "API_KEY".to_string(),
+            value: Zeroizing::new(sentinel.to_string()),
+            source: None,
+            placeholder: "$MSB_API_KEY".to_string(),
+            allowed_hosts: vec![HostPattern::Exact("api.example.com".to_string())],
+            substitution: SecretSubstitution::default(),
+            passthrough_hosts: Vec::new(),
+            violation_action: Some(SecretViolationAction::Block),
+            require_tls_identity: true,
+        }],
+        ..Default::default()
+    });
+    sandbox_entity::ActiveModel {
+        name: Set("legacy-cli-box".to_string()),
+        config: Set(serde_json::to_string(&cfg).unwrap()),
+        status: Set(SandboxStatus::Stopped),
+        ..Default::default()
+    }
+    .insert(pools.write())
+    .await
+    .unwrap();
+    drop(local);
+
+    // Dry-run reports eligible count in JSON and never prints the secret value.
+    let dry = command(
+        dir.path(),
+        &["secret", "migrate", "--dry-run", "--format", "json"],
+    )
+    .env("MSB_SECRET_STORE", "file")
+    .output()
+    .unwrap();
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(!dry_stdout.contains(sentinel));
+    assert!(!String::from_utf8_lossy(&dry.stderr).contains(sentinel));
+    let dry_json: serde_json::Value = serde_json::from_str(&dry_stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["sandboxes_migrated"], 1);
+    assert_eq!(dry_json["secrets_migrated"], 1);
+    assert_eq!(dry_json["vacuumed"], false);
+
+    // Apply with --vacuum migrates the row, compacts SQLite, and never prints the secret value.
+    let applied = command(
+        dir.path(),
+        &["secret", "migrate", "--vacuum", "--format", "json"],
+    )
+    .env("MSB_SECRET_STORE", "file")
+    .output()
+    .unwrap();
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let applied_stdout = String::from_utf8_lossy(&applied.stdout);
+    assert!(!applied_stdout.contains(sentinel));
+    assert!(!String::from_utf8_lossy(&applied.stderr).contains(sentinel));
+    let applied_json: serde_json::Value = serde_json::from_str(&applied_stdout).unwrap();
+    assert_eq!(applied_json["dry_run"], false);
+    assert_eq!(applied_json["sandboxes_migrated"], 1);
+    assert_eq!(applied_json["secrets_migrated"], 1);
+    assert_eq!(applied_json["vacuumed"], true);
+
+    let managed_dir = home.join("secrets").join("managed");
+    assert_eq!(fs::read_dir(&managed_dir).unwrap().count(), 1);
+    for filename in ["msb.db", "msb.db-wal"] {
+        let path = home.join("db").join(filename);
+        if path.exists() {
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                !bytes
+                    .windows(sentinel.len())
+                    .any(|window| window == sentinel.as_bytes()),
+                "{filename} retained plaintext secret after --vacuum"
+            );
+        }
+    }
+
+    // Re-running is an idempotent no-op.
+    let rerun = command(dir.path(), &["secret", "migrate", "--format", "json"])
+        .env("MSB_SECRET_STORE", "file")
+        .output()
+        .unwrap();
+    assert!(
+        rerun.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    let rerun_json: serde_json::Value = serde_json::from_slice(&rerun.stdout).unwrap();
+    assert_eq!(rerun_json["sandboxes_migrated"], 0);
+    assert_eq!(rerun_json["sandboxes_unchanged"], 1);
+
+    // Cloud backend refuses `msb secret migrate`.
+    let cloud_config = serde_json::json!({
+        "active_profile": "work",
+        "profiles": {
+            "work": {
+                "kind": "remote",
+                "api_key_ref": "env:MSB_TEST_CLOUD_KEY"
+            }
+        }
+    });
+    fs::write(dir.path().join("config.json"), cloud_config.to_string()).unwrap();
+    let cloud_out = command(dir.path(), &["secret", "migrate"])
+        .env("MSB_TEST_CLOUD_KEY", "test-cloud-token")
+        .env("MSB_SECRET_STORE", "file")
+        .output()
+        .unwrap();
+    assert!(!cloud_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&cloud_out.stderr).contains("local backend"),
+        "expected local-only error, got: {}",
+        String::from_utf8_lossy(&cloud_out.stderr)
+    );
 }

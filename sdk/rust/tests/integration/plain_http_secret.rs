@@ -13,19 +13,29 @@ use std::{
 
 #[cfg(feature = "local")]
 use futures::FutureExt;
-#[cfg(feature = "local")]
-use microsandbox::context::default_local_context;
+#[cfg(all(feature = "local", feature = "keyring"))]
+use keyring::{Entry as KeyringEntry, Error as KeyringError};
 use microsandbox::{NetworkPolicy, Sandbox};
+#[cfg(feature = "local")]
+use microsandbox::{
+    SandboxConfig, SecretMigrationOptions, SecretSource, context::default_local_context,
+};
 #[cfg(feature = "local")]
 use microsandbox_db::entity::sandbox as sandbox_entity;
 #[cfg(feature = "local")]
+use microsandbox_types::{
+    HostPattern, SecretEntry, SecretSubstitution, SecretViolationAction, SecretsConfig,
+};
+#[cfg(feature = "local")]
 use microsandbox_utils::SECRETS_SUBDIR;
 #[cfg(feature = "local")]
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
 use test_utils::msb_test;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+#[cfg(feature = "local")]
+use zeroize::Zeroizing;
 
 // Constants
 
@@ -669,5 +679,181 @@ async fn plain_http_secret_denial_delivers_json_to_guest() {
             auth.is_empty(),
             "rejected authorization reached upstream: {auth}"
         );
+    }
+}
+
+#[cfg(feature = "local")]
+#[msb_test]
+async fn migrated_legacy_literal_secret_boots_substitutes_and_cleans_up() {
+    let legacy_secret = "legacy-pre-086-secret-sentinel";
+    let name = "migrated-legacy-literal-secret";
+
+    let initial = Sandbox::builder(name)
+        .image(ALPINE_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .network(|n| {
+            n.policy(NetworkPolicy::allow_all())
+                .http(|http| http.deny_response(false))
+        })
+        .create()
+        .await
+        .expect("create baseline sandbox");
+    initial.stop().await.expect("stop baseline sandbox");
+    drop(initial);
+
+    let ctx = default_local_context();
+    let local = ctx.as_local().unwrap();
+    let managed_dir = local.config().home().join(SECRETS_SUBDIR).join("managed");
+    let file_mode = env::var("MSB_SECRET_STORE").ok().as_deref() == Some("file");
+    let mut sb: Option<Sandbox> = None;
+    let mut migrated_ref: Option<String> = None;
+
+    let result = AssertUnwindSafe(async {
+        let pools = local.db().await.unwrap();
+        let db_dir = local.config().home().join("db");
+        let row = sandbox_entity::Entity::find()
+            .filter(sandbox_entity::Column::Name.eq(name))
+            .one(pools.read())
+            .await
+            .unwrap()
+            .expect("baseline sandbox row exists");
+
+        // Overwrite the stopped row with a legacy pre-v0.8.6 inline literal secret.
+        let mut legacy_cfg: SandboxConfig = serde_json::from_str(&row.config).unwrap();
+        legacy_cfg.spec.network.secrets = Some(SecretsConfig {
+            secrets: vec![SecretEntry {
+                env_var: "API_KEY".to_string(),
+                value: Zeroizing::new(legacy_secret.to_string()),
+                source: None,
+                placeholder: PLACEHOLDER.to_string(),
+                allowed_hosts: vec![HostPattern::Any],
+                substitution: SecretSubstitution::default(),
+                passthrough_hosts: Vec::new(),
+                violation_action: Some(SecretViolationAction::Block),
+                require_tls_identity: false,
+            }],
+            ..Default::default()
+        });
+        let legacy_json = serde_json::to_string(&legacy_cfg).unwrap();
+        assert!(legacy_json.contains(legacy_secret));
+
+        sandbox_entity::Entity::update_many()
+            .col_expr(sandbox_entity::Column::Config, Expr::value(legacy_json))
+            .col_expr(
+                sandbox_entity::Column::CallerConfigOverrides,
+                Expr::value(Option::<String>::None),
+            )
+            .filter(sandbox_entity::Column::Id.eq(row.id))
+            .exec(pools.write())
+            .await
+            .unwrap();
+
+        let report = local
+            .migrate_secrets(&SecretMigrationOptions {
+                sandbox: Some(name.to_string()),
+                dry_run: false,
+                vacuum: true,
+            })
+            .await
+            .expect("migrate legacy literal secret");
+        assert_eq!(report.sandboxes_migrated, 1);
+        assert_eq!(report.secrets_migrated, 1);
+        assert!(report.vacuumed);
+
+        let migrated_row = sandbox_entity::Entity::find()
+            .filter(sandbox_entity::Column::Id.eq(row.id))
+            .one(pools.read())
+            .await
+            .unwrap()
+            .expect("migrated row exists");
+        assert!(!migrated_row.config.contains(legacy_secret));
+
+        let migrated_cfg: SandboxConfig = serde_json::from_str(&migrated_row.config).unwrap();
+        let entry = &migrated_cfg.spec.network.secrets.as_ref().unwrap().secrets[0];
+        assert!(entry.value.is_empty());
+        let reference = match entry.source.as_ref() {
+            Some(SecretSource::Store { reference }) if reference.starts_with("msb-managed/") => {
+                reference.clone()
+            }
+            other => panic!("expected msb-managed/ reference after migration, got {other:?}"),
+        };
+        migrated_ref = Some(reference);
+
+        for filename in ["msb.db", "msb.db-wal"] {
+            let path = db_dir.join(filename);
+            if path.exists() {
+                let bytes = fs::read(&path).unwrap();
+                assert!(
+                    !bytes
+                        .windows(legacy_secret.len())
+                        .any(|window| window == legacy_secret.as_bytes()),
+                    "{filename} retained legacy secret after migration + vacuum"
+                );
+            }
+        }
+
+        let started = Sandbox::start(name)
+            .await
+            .expect("boot migrated sandbox");
+        sb = Some(started);
+
+        let mut server = HostHttp::start().await.expect("http fixture");
+        let command = format!(
+            r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{}/ 2>/dev/null"#,
+            server.port()
+        );
+        sb.as_ref()
+            .unwrap()
+            .shell(command)
+            .await
+            .expect("request with migrated secret");
+        let auth = server
+            .try_received_auth(Duration::from_secs(5))
+            .await
+            .expect("proxy forwarded request");
+        assert_eq!(auth, format!("Bearer {legacy_secret}"));
+    })
+    .catch_unwind()
+    .await;
+
+    if let Some(running) = sb {
+        teardown(running, name).await;
+    } else {
+        let _ = Sandbox::remove(name).await;
+    }
+
+    if result.is_ok() {
+        if file_mode {
+            let remaining = if managed_dir.exists() {
+                fs::read_dir(&managed_dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| !name.starts_with(".tmp."))
+                    })
+                    .count()
+            } else {
+                0
+            };
+            assert_eq!(remaining, 0);
+        } else {
+            #[cfg(feature = "keyring")]
+            if let Some(reference) = migrated_ref.as_deref() {
+                let entry = KeyringEntry::new("dev.microsandbox.managed-secret", reference)
+                    .expect("construct managed keyring entry");
+                assert!(
+                    matches!(entry.get_password(), Err(KeyringError::NoEntry)),
+                    "expected migrated keyring entry `{reference}` to be removed on sandbox deletion"
+                );
+            }
+        }
+    }
+    if let Err(payload) = result {
+        panic::resume_unwind(payload);
     }
 }

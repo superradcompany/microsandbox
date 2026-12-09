@@ -37,7 +37,7 @@ pub(crate) struct ManagedSecretStore {
 /// Local-context-bound facade for staging, cloning, and cleaning up SDK-managed secrets.
 #[derive(Clone, Copy)]
 pub(crate) struct LocalManagedSecrets<'a> {
-    local: &'a LocalContext,
+    pub(super) local: &'a LocalContext,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -45,6 +45,14 @@ pub(crate) struct LocalManagedSecrets<'a> {
 //--------------------------------------------------------------------------------------------------
 
 impl StagedManagedSecrets {
+    /// Create a staged set armed to roll back `references` in `store` on drop or explicit rollback.
+    pub(super) fn new(store: SecretStore, references: Vec<String>) -> Self {
+        Self {
+            store: Some(store),
+            references,
+        }
+    }
+
     /// Create an empty staged set that performs no store writes or cleanup.
     pub(crate) const fn empty() -> Self {
         Self {
@@ -117,7 +125,7 @@ impl ManagedSecretStore {
         .await;
     }
 
-    fn remove_sync(&self, refs: &[String]) {
+    pub(super) fn remove_sync(&self, refs: &[String]) {
         for reference in refs {
             if !SecretStore::is_managed_reference(reference) {
                 continue;
@@ -500,7 +508,7 @@ fn config_needs_managed_staging(config: &SandboxConfig, is_branch: bool) -> bool
         .is_some_and(|entries| entries.iter().any(|entry| !entry.value.is_empty()))
 }
 
-fn sync_caller_config_override_secrets(config: &mut SandboxConfig) {
+pub(super) fn sync_caller_config_override_secrets(config: &mut SandboxConfig) {
     let normalized_by_env: BTreeMap<&str, &SecretEntry> = config
         .spec
         .network
@@ -542,7 +550,7 @@ fn sync_caller_config_override_secrets(config: &mut SandboxConfig) {
     *secrets_patch = secrets_patch.clone().replace_secrets(updated);
 }
 
-fn existing_owner_uuid(
+pub(super) fn existing_owner_uuid(
     config: &SandboxConfig,
     active: Option<&SandboxConfig>,
     catalog_uuid: &str,
@@ -562,7 +570,11 @@ fn existing_owner_uuid(
     None
 }
 
-fn format_managed_reference(catalog_uuid: &str, owner_uuid: &str, entry_uuid: &str) -> String {
+pub(super) fn format_managed_reference(
+    catalog_uuid: &str,
+    owner_uuid: &str,
+    entry_uuid: &str,
+) -> String {
     format!("{MANAGED_REFERENCE_PREFIX}{catalog_uuid}/{owner_uuid}/{entry_uuid}")
 }
 
@@ -586,7 +598,7 @@ fn parse_managed_owner_uuid<'a>(
     Some(owner)
 }
 
-fn random_uuid_v4() -> String {
+pub(super) fn random_uuid_v4() -> String {
     let mut bytes: [u8; 16] = rand::random();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
