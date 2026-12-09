@@ -151,7 +151,10 @@ impl GuestBackend for UnkernelBackend {
     }
 
     fn supports_ipv6(&self) -> bool {
-        false
+        // Stock `unkernel` builds omit `CONFIG_IPV6`, while custom builds may
+        // enable it. Probe `/proc/net/if_inet6` dynamically rather than
+        // hardcoding a capability guess.
+        Path::new("/proc/net/if_inet6").exists()
     }
 
     fn require_mac_config(&self) -> bool {

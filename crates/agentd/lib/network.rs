@@ -73,14 +73,23 @@ pub(crate) fn apply_network_config(
         return Ok(());
     };
 
-    if cfg.ipv6.is_some() && !backend.supports_ipv6() {
-        return Err(AgentdError::Init(format!(
-            "IPv6 network configuration is not supported by guest backend '{}'",
+    let ipv6 = if cfg.ipv6.is_some() && !backend.supports_ipv6() {
+        if cfg.ipv4.is_none() {
+            return Err(AgentdError::Init(format!(
+                "IPv6-only network configuration is not supported by guest backend '{}' (kernel lacks CONFIG_IPV6)",
+                backend.name()
+            )));
+        }
+        eprintln!(
+            "agentd: skipping IPv6 interface config on backend '{}' (kernel lacks CONFIG_IPV6); continuing with IPv4",
             backend.name()
-        )));
-    }
+        );
+        None
+    } else {
+        cfg.ipv6
+    };
 
-    linux::configure_interface(net, cfg.ipv4, cfg.ipv6, backend.require_mac_config())
+    linux::configure_interface(net, cfg.ipv4, ipv6, backend.require_mac_config())
 }
 
 /// Render the `/etc/hosts` contents.

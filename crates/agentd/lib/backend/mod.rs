@@ -262,7 +262,10 @@ mod tests {
     fn from_cmdline_selects_unkernel_with_defaults() {
         let backend = from_cmdline("console=hvc0 microsandbox.backend=unkernel").unwrap();
         assert_eq!(backend.name(), "unkernel");
-        assert!(!backend.supports_ipv6());
+        assert_eq!(
+            backend.supports_ipv6(),
+            std::path::Path::new("/proc/net/if_inet6").exists()
+        );
         assert!(!backend.require_mac_config());
     }
 

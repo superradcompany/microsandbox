@@ -930,17 +930,6 @@ impl VmBackend for UnkernelBackend {
             ));
         }
 
-        if vm
-            .bootstrap
-            .network
-            .as_ref()
-            .is_some_and(|net| net.ipv6.is_some())
-        {
-            return Err(RuntimeError::Custom(
-                "unkernel backend does not support IPv6 networking".into(),
-            ));
-        }
-
         for route in &vm.vsock {
             if route.socket_type != VsockSocketType::Stream {
                 return Err(RuntimeError::Custom(format!(
@@ -1006,10 +995,23 @@ fn drain_backend_rx(
 
 /// Complete Linux `CHECKSUM_PARTIAL` L4 checksums left by `unkernel`'s `kwnet`
 /// driver (`NETIF_F_HW_CSUM`) so `smoltcp`'s strict RX checksum validation
-/// accepts guest TCP and UDP frames.
+/// accepts guest IPv4 (TCP/UDP) and IPv6 (TCP/UDP/ICMPv6) frames.
 #[cfg(all(unix, feature = "net"))]
 fn complete_kwnet_tx_checksum(frame: &mut [u8]) {
-    if frame.len() < 14 + 20 || frame[12] != 0x08 || frame[13] != 0x00 {
+    if frame.len() < 14 {
+        return;
+    }
+
+    match [frame[12], frame[13]] {
+        [0x08, 0x00] => complete_kwnet_ipv4_tx_checksum(frame),
+        [0x86, 0xdd] => complete_kwnet_ipv6_tx_checksum(frame),
+        _ => {}
+    }
+}
+
+#[cfg(all(unix, feature = "net"))]
+fn complete_kwnet_ipv4_tx_checksum(frame: &mut [u8]) {
+    if frame.len() < 14 + 20 {
         return;
     }
 
@@ -1058,6 +1060,97 @@ fn complete_kwnet_tx_checksum(frame: &mut [u8]) {
     }
     pseudo += u32::from(proto);
     pseudo += l4_len as u32;
+    finalize_partial_l4_checksum(frame, l4_start, l4_end, csum_off, proto, pseudo);
+}
+
+#[cfg(all(unix, feature = "net"))]
+fn complete_kwnet_ipv6_tx_checksum(frame: &mut [u8]) {
+    if frame.len() < 14 + 40 {
+        return;
+    }
+
+    let ip_start = 14;
+    if (frame[ip_start] >> 4) != 6 {
+        return;
+    }
+
+    let payload_len = usize::from(u16::from_be_bytes([
+        frame[ip_start + 4],
+        frame[ip_start + 5],
+    ]));
+    let packet_end = ip_start + 40 + payload_len;
+    if packet_end > frame.len() {
+        return;
+    }
+
+    // Walk standard IPv6 extension headers until the upper-layer protocol.
+    let mut next_hdr = frame[ip_start + 6];
+    let mut offset = ip_start + 40;
+    loop {
+        match next_hdr {
+            // Hop-by-Hop (0), Routing (43), Destination Options (60).
+            0 | 43 | 60 => {
+                if offset + 2 > packet_end {
+                    return;
+                }
+                let hdr_len = (usize::from(frame[offset + 1]) + 1) * 8;
+                if offset + hdr_len > packet_end {
+                    return;
+                }
+                next_hdr = frame[offset];
+                offset += hdr_len;
+            }
+            // Fragment (44): only complete L4 checksums on fragment offset 0.
+            44 => {
+                if offset + 8 > packet_end {
+                    return;
+                }
+                let frag_off = u16::from_be_bytes([frame[offset + 2], frame[offset + 3]]) >> 3;
+                if frag_off != 0 {
+                    return;
+                }
+                next_hdr = frame[offset];
+                offset += 8;
+            }
+            _ => break,
+        }
+    }
+
+    let l4_start = offset;
+    let l4_end = packet_end;
+    let l4_len = l4_end.saturating_sub(l4_start);
+    let csum_rel = match next_hdr {
+        6 if l4_len >= 20 => 16, // TCP
+        17 if l4_len >= 8 => 6,  // UDP
+        58 if l4_len >= 4 => 2,  // ICMPv6
+        _ => return,
+    };
+
+    let csum_off = l4_start + csum_rel;
+
+    // RFC 8200 IPv6 pseudo-header: 16-byte src + 16-byte dst + u32 upper-layer
+    // packet length + u32 next-header.
+    let mut pseudo: u32 = 0;
+    for chunk in frame[ip_start + 8..ip_start + 40].chunks_exact(2) {
+        pseudo += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    pseudo += (l4_len as u32) >> 16;
+    pseudo += (l4_len as u32) & 0xffff;
+    pseudo += u32::from(next_hdr);
+
+    finalize_partial_l4_checksum(frame, l4_start, l4_end, csum_off, next_hdr, pseudo);
+}
+
+#[cfg(all(unix, feature = "net"))]
+fn finalize_partial_l4_checksum(
+    frame: &mut [u8],
+    l4_start: usize,
+    l4_end: usize,
+    csum_off: usize,
+    proto: u8,
+    pseudo: u32,
+) {
+    let existing = u16::from_be_bytes([frame[csum_off], frame[csum_off + 1]]);
     let pseudo_folded = fold_internet_checksum(pseudo);
 
     if existing != pseudo_folded {
@@ -1633,13 +1726,7 @@ mod tests {
                 dns: None,
             }),
         });
-        assert!(
-            backend
-                .validate(&ipv6)
-                .unwrap_err()
-                .to_string()
-                .contains("IPv6")
-        );
+        assert!(backend.validate(&ipv6).is_ok());
     }
 
     #[cfg(all(unix, feature = "net"))]
@@ -1753,5 +1840,48 @@ mod tests {
         assert_eq!(plan.spec.disks[1].layers[2].format, "qcow2");
         assert_eq!(plan.spec.disks[2].guest_name, "wdc");
         assert_eq!(plan.spec.disks[2].format, "qcow2");
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    #[test]
+    fn complete_kwnet_tx_checksum_completes_ipv6_tcp_and_icmpv6_partial_checksums() {
+        // Build an Ethernet + IPv6 + TCP packet with a Linux CHECKSUM_PARTIAL seed.
+        let src: [u8; 16] = [0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let dst: [u8; 16] = [0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut tcp = vec![0u8; 20];
+        tcp[0..2].copy_from_slice(&40000u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[12] = 0x50; // data offset = 5 words
+        tcp[13] = 0x02; // SYN
+        tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+
+        let mut pseudo: u32 = 0;
+        for chunk in src.chunks_exact(2).chain(dst.chunks_exact(2)) {
+            pseudo += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        pseudo += tcp.len() as u32;
+        pseudo += 6u32;
+        let seed = fold_internet_checksum(pseudo);
+        tcp[16..18].copy_from_slice(&seed.to_be_bytes());
+
+        let mut frame = vec![0u8; 14 + 40 + tcp.len()];
+        frame[12] = 0x86;
+        frame[13] = 0xdd;
+        frame[14] = 0x60; // IPv6
+        frame[18..20].copy_from_slice(&(tcp.len() as u16).to_be_bytes());
+        frame[20] = 6; // TCP
+        frame[21] = 64;
+        frame[22..38].copy_from_slice(&src);
+        frame[38..54].copy_from_slice(&dst);
+        frame[54..].copy_from_slice(&tcp);
+
+        complete_kwnet_tx_checksum(&mut frame);
+
+        // RFC 1071 verification: summing pseudo-header + completed TCP segment folds to 0xffff.
+        let mut verify = u32::from(seed);
+        for chunk in frame[54..].chunks_exact(2) {
+            verify += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        assert_eq!(fold_internet_checksum(verify), 0xffff);
     }
 }

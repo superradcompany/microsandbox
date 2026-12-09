@@ -3309,15 +3309,13 @@ fn run_unkernel_backend(
                     }
                 }
 
-                let mut guest_net = network.guest_bootstrap_network();
-                if guest_net.ipv4.is_none() {
+                let guest_net = network.guest_bootstrap_network();
+                if guest_net.ipv4.is_none() && guest_net.ipv6.is_none() {
                     return Err(RuntimeError::Custom(
-                        "unkernel backend requires IPv4 networking (no host IPv4 route available)"
+                        "unkernel backend networking requires at least one IPv4 or IPv6 route"
                             .into(),
                     ));
                 }
-                // `unkernel` builds Linux without CONFIG_IPV6; strip IPv6 addressing cleanly.
-                guest_net.ipv6 = None;
 
                 config.vm.bootstrap.network = Some(guest_net);
                 config.vm.bootstrap.host_alias = Some(network.guest_host_alias().to_string());
