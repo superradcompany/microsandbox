@@ -13,6 +13,8 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use microsandbox_protocol::AGENT_BACKEND_UNKERNEL;
 use microsandbox_protocol::control::*;
@@ -33,6 +35,8 @@ pub(crate) struct UnkernelControlHandler {
     memory_mib: u32,
     checkpoints_dir: PathBuf,
     worker_control_sock: Option<PathBuf>,
+    worker_pid: Arc<AtomicU32>,
+    paused: Mutex<bool>,
     #[cfg(feature = "net")]
     secrets: Option<microsandbox_network::secrets::handle::SecretsHandle>,
 }
@@ -48,6 +52,7 @@ impl UnkernelControlHandler {
         memory_mib: u32,
         checkpoints_dir: PathBuf,
         worker_control_sock: Option<PathBuf>,
+        worker_pid: Arc<AtomicU32>,
         #[cfg(feature = "net")] secrets: Option<
             microsandbox_network::secrets::handle::SecretsHandle,
         >,
@@ -57,6 +62,8 @@ impl UnkernelControlHandler {
             memory_mib,
             checkpoints_dir,
             worker_control_sock,
+            worker_pid,
+            paused: Mutex::new(false),
             #[cfg(feature = "net")]
             secrets,
         }
@@ -86,7 +93,7 @@ impl UnkernelControlHandler {
             optional_disk_integrity: false,
             branch_create: false,
             branch_memfd: false,
-            pause_resume: false,
+            pause_resume: cfg!(unix),
             disk_compact: false,
             disk_compact_owned: false,
             cpu_resize: false,
@@ -157,8 +164,26 @@ impl UnkernelControlHandler {
 
         let memory_path = dir.join(UNKERNEL_CHECKPOINT_MEMORY);
         let stop = matches!(request.intent, CheckpointCaptureIntent::Park);
-        let bytes = match UnkernelBackend::request_worker_snapshot(worker_sock, &memory_path, stop)
-        {
+        let mut paused_guard = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        let was_paused = *paused_guard;
+        if was_paused && let Err(err) = self.signal_worker_cont() {
+            return Response::error(ControlError::rejected("checkpoint_failed", &err), err);
+        }
+
+        let snapshot_result =
+            UnkernelBackend::request_worker_snapshot(worker_sock, &memory_path, stop);
+
+        if was_paused && !stop {
+            if let Err(err) = self.signal_worker_stop() {
+                tracing::warn!(%err, "failed to re-pause unkernel worker after checkpoint");
+                *paused_guard = false;
+            }
+        } else if stop {
+            *paused_guard = false;
+        }
+        drop(paused_guard);
+
+        let bytes = match snapshot_result {
             Ok(bytes) => bytes,
             Err(err) => {
                 let msg = err.to_string();
@@ -207,6 +232,94 @@ impl UnkernelControlHandler {
                 recovery_error: None,
             }),
         }
+    }
+
+    fn pause_response(paused: bool) -> Response {
+        let state = PauseState {
+            paused,
+            recovery_required: false,
+            capture_unavailable: None,
+        };
+        Response {
+            json: JsonControlResponse {
+                ok: true,
+                ..Default::default()
+            },
+            framed: Reply::Pause(state),
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal_worker_stop(&self) -> Result<(), String> {
+        let pid = self.worker_pid.load(Ordering::Acquire);
+        if pid == 0 {
+            return Err("unkernel worker is not running".into());
+        }
+        // SAFETY: `pid` is our direct unkernel worker child process.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+        if rc != 0 {
+            return Err(format!(
+                "SIGSTOP unkernel worker {pid} failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn signal_worker_stop(&self) -> Result<(), String> {
+        Err("live VM pause is only supported on Unix hosts".into())
+    }
+
+    #[cfg(unix)]
+    fn signal_worker_cont(&self) -> Result<(), String> {
+        let pid = self.worker_pid.load(Ordering::Acquire);
+        if pid == 0 {
+            return Err("unkernel worker is not running".into());
+        }
+        // SAFETY: `pid` is our direct unkernel worker child process.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+        if rc != 0 {
+            return Err(format!(
+                "SIGCONT unkernel worker {pid} failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn signal_worker_cont(&self) -> Result<(), String> {
+        Err("live VM resume is only supported on Unix hosts".into())
+    }
+
+    fn handle_pause(&self) -> Response {
+        let mut paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        if *paused {
+            return Self::pause_response(true);
+        }
+        if let Err(err) = self.signal_worker_stop() {
+            return Response::error(ControlError::rejected("pause_failed", &err), err);
+        }
+        *paused = true;
+        Self::pause_response(true)
+    }
+
+    fn handle_resume(&self) -> Response {
+        let mut paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        if !*paused {
+            return Self::pause_response(false);
+        }
+        if let Err(err) = self.signal_worker_cont() {
+            return Response::error(ControlError::rejected("resume_failed", &err), err);
+        }
+        *paused = false;
+        Self::pause_response(false)
+    }
+
+    fn handle_pause_state(&self) -> Response {
+        let paused = *self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        Self::pause_response(paused)
     }
 }
 
@@ -273,20 +386,9 @@ impl Handler for UnkernelControlHandler {
                 }
             }
             ControlOperation::CheckpointCreate(request) => self.handle_checkpoint_create(request),
-            ControlOperation::PauseState => {
-                let state = PauseState {
-                    paused: false,
-                    recovery_required: false,
-                    capture_unavailable: None,
-                };
-                Response {
-                    json: JsonControlResponse {
-                        ok: true,
-                        ..Default::default()
-                    },
-                    framed: Reply::Pause(state),
-                }
-            }
+            ControlOperation::Pause(_) => self.handle_pause(),
+            ControlOperation::Resume => self.handle_resume(),
+            ControlOperation::PauseState => self.handle_pause_state(),
             ControlOperation::GenerationOne(ControlRequest::MemoryTarget { .. })
             | ControlOperation::GenerationOne(ControlRequest::CpuTarget { .. }) => Response::error(
                 ControlError::rejected(
@@ -303,5 +405,65 @@ impl Handler for UnkernelControlHandler {
                 "this control operation is not supported on the unkernel backend",
             ),
         }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn pause_and_resume_toggle_worker_state_idempotently() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let dir = tempfile::tempdir().unwrap();
+        let pid = Arc::new(AtomicU32::new(child.id()));
+        let handler = UnkernelControlHandler::new(
+            2,
+            256,
+            dir.path().to_path_buf(),
+            None,
+            pid,
+            #[cfg(feature = "net")]
+            None,
+        );
+
+        assert!(handler.runtime_capabilities().pause_resume);
+
+        // Initial state: running.
+        match handler.handle(ControlOperation::PauseState, 2).framed {
+            Reply::Pause(state) => assert!(!state.paused),
+            _ => panic!("expected PauseState reply"),
+        }
+
+        // Pause twice (idempotent).
+        for _ in 0..2 {
+            match handler
+                .handle(ControlOperation::Pause(Pause { guest_flush: None }), 2)
+                .framed
+            {
+                Reply::Pause(state) => assert!(state.paused),
+                _ => panic!("expected Pause reply"),
+            }
+        }
+
+        // Resume twice (idempotent).
+        for _ in 0..2 {
+            match handler.handle(ControlOperation::Resume, 2).framed {
+                Reply::Pause(state) => assert!(!state.paused),
+                _ => panic!("expected Resume reply"),
+            }
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

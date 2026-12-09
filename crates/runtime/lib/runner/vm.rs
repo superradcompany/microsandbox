@@ -3185,7 +3185,9 @@ impl UnkernelExitHandle {
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             // SAFETY: `worker_pid` is our direct child process and has not yet been reaped.
+            // Send SIGCONT first so a paused worker can process SIGTERM cleanly.
             unsafe {
+                libc::kill(self.worker_pid, libc::SIGCONT);
                 libc::kill(self.worker_pid, libc::SIGTERM);
             }
         }
@@ -3370,7 +3372,9 @@ fn run_unkernel_backend(
         ))
     })?;
 
-    // Serve the host control socket (capabilities, CPU/memory state, live secrets, unkernel checkpoints).
+    let worker_pid_atomic = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+    // Serve the host control socket (capabilities, CPU/memory state, pause/resume, live secrets, unkernel checkpoints).
     {
         let host_control_sock = crate::control::control_socket_path_for(&config.agent_sock_path);
         let checkpoints_dir = config
@@ -3383,6 +3387,7 @@ fn run_unkernel_backend(
             config.vm.memory_mib,
             checkpoints_dir,
             Some(worker_control_sock),
+            Arc::clone(&worker_pid_atomic),
             #[cfg(feature = "net")]
             network_secrets_handle.clone(),
         ));
@@ -3440,6 +3445,7 @@ fn run_unkernel_backend(
 
     let mut worker_child = worker_launcher.spawn(&spec_path)?;
     let worker_pid = worker_child.id();
+    worker_pid_atomic.store(worker_pid, std::sync::atomic::Ordering::Release);
     let exit_handle = UnkernelExitHandle::new(worker_pid as libc::pid_t);
 
     let unkernel_metrics_spec = match (config.metrics_sample_interval_ms, metrics_writer.clone()) {
