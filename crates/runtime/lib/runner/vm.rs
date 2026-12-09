@@ -1159,9 +1159,15 @@ fn run(
                     .await;
 
                 // Preserve old catalogs while releasing current runtime-owned fields.
+                let superseded_managed_refs =
+                    crate::maintenance::load_superseded_active_managed_refs(
+                        &exit_db,
+                        exit_sandbox_id,
+                    )
+                    .await;
                 match crate::maintenance::terminal_sandbox_update(&exit_db).await {
                     Ok(update) => {
-                        let _ = update
+                        if let Ok(result) = update
                             .col_expr(
                                 sandbox_entity::Column::Status,
                                 Expr::value(sandbox_entity::SandboxStatus::Stopped),
@@ -1169,7 +1175,15 @@ fn run(
                             .col_expr(sandbox_entity::Column::UpdatedAt, Expr::value(now))
                             .filter(sandbox_entity::Column::Id.eq(exit_sandbox_id))
                             .exec(&exit_db)
+                            .await
+                            && result.rows_affected > 0
+                        {
+                            crate::maintenance::cleanup_managed_secrets(
+                                &exit_run_dir,
+                                superseded_managed_refs,
+                            )
                             .await;
+                        }
                     }
                     Err(error) => tracing::warn!(%error, "terminal sandbox update failed"),
                 }

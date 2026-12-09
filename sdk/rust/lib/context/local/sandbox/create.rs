@@ -194,6 +194,8 @@ impl LocalContext {
         if matches!(&image, RootfsSource::Oci(oci) if !oci.reference.is_empty()) {
             Self::validate_rootfs_source(&image)?;
         }
+        // Fail closed on invalid MSB_SECRET_STORE before pulling images or staging restore work.
+        crate::secret_store::backend::SecretStoreMode::from_env()?;
 
         let restoring = options.snapshot_reference.is_some()
             || options.snapshot_archive_source.is_some()
@@ -252,6 +254,11 @@ impl LocalContext {
             resolved_image
                 .as_ref()
                 .map(|image| crate::SandboxConfigPatch::from_image(&image.pull_result.config)),
+        )?;
+        // Reject caller-supplied msb-managed/ references before any restore staging or catalog work.
+        crate::secret_store::managed::validate_config_secret_inputs(
+            &config,
+            config.branch_source.is_some(),
         )?;
         config.apply_rootfs_defaults(&self.config().sandbox_defaults.oci)?;
         super::super::host_paths::resolve_host_paths(&mut config)?;
@@ -484,46 +491,73 @@ impl LocalContext {
         )
         .await?;
         Box::pin(self.recover_replacement(&config.spec.name, None)).await?;
-        if config.replace_existing {
-            self.remove_interrupted_create_for_replacement(db, &config)
-                .await?;
-        }
 
-        let preparation = CreationStorage::acquire(self, &config.spec.name)?;
-        Self::prepare_create_target(
-            db,
-            &config,
-            &sandbox_dir,
-            &self.config().run_dir(),
-            Some(self),
-            attempt,
+        let is_branch = config.branch_source.is_some();
+        let mut staged_secrets = crate::secret_store::managed::stage_config_secrets_for_create(
+            self,
+            &mut config,
+            is_branch,
         )
         .await?;
-        // Hold the existing lifecycle lock across reservation, capture and spawn. Recheck
-        // under the lock so two creates cannot both own the same child staging directory.
-        let lifecycle_guard = crate::runtime::acquire_sandbox_lifecycle_guard(
-            &self.config().run_dir(),
-            &config.spec.name,
-            std::time::Duration::from_secs(5),
-        )
-        .await?;
-        Self::check_create_target(db, &config.spec.name, &sandbox_dir).await?;
 
-        // Persist ownership before any deterministic sandbox path is created. An interrupted
-        // insert can leave a row, but never untracked storage.
-        let mut reserved_config = config.clone_for_persistence();
-        // Persistence strips the captured agent advertisement. Carry its selected policy
-        // to the reservation transaction separately from the legacy configuration JSON.
-        reserved_config.restored_exec_limits = config.retained_exec_limits();
-        let reserved_config_json = serde_json::to_string(&reserved_config)?;
-        let sandbox_id = Self::insert_with_replacement(
-            db.write(),
-            &reserved_config,
-            SandboxStatus::Starting,
-            true,
-            attempt.as_ref().and_then(|a| a.token.as_deref()),
-        )
-        .await?;
+        let reserved = Box::pin(async {
+            if config.replace_existing {
+                self.remove_interrupted_create_for_replacement(db, &config)
+                    .await?;
+            }
+            let preparation = CreationStorage::acquire(self, &config.spec.name)?;
+            Self::prepare_create_target(
+                db,
+                &config,
+                &sandbox_dir,
+                &self.config().run_dir(),
+                Some(self),
+                attempt,
+            )
+            .await?;
+            // Hold the existing lifecycle lock across reservation, capture and spawn. Recheck
+            // under the lock so two creates cannot both own the same child staging directory.
+            let lifecycle_guard = crate::runtime::acquire_sandbox_lifecycle_guard(
+                &self.config().run_dir(),
+                &config.spec.name,
+                std::time::Duration::from_secs(5),
+            )
+            .await?;
+            Self::check_create_target(db, &config.spec.name, &sandbox_dir).await?;
+
+            // Persist ownership before any deterministic sandbox path is created. An interrupted
+            // insert can leave a row, but never untracked storage.
+            let mut reserved_config = config.clone_for_persistence();
+            // Persistence strips the captured agent advertisement. Carry its selected policy
+            // to the reservation transaction separately from the legacy configuration JSON.
+            reserved_config.restored_exec_limits = config.retained_exec_limits();
+            let reserved_config_json = serde_json::to_string(&reserved_config)?;
+            let sandbox_id = Self::insert_with_replacement(
+                db.write(),
+                &reserved_config,
+                SandboxStatus::Starting,
+                true,
+                attempt.as_ref().and_then(|a| a.token.as_deref()),
+            )
+            .await?;
+            Ok::<_, MicrosandboxError>((
+                preparation,
+                lifecycle_guard,
+                reserved_config_json,
+                sandbox_id,
+            ))
+        })
+        .await;
+        let (preparation, lifecycle_guard, reserved_config_json, sandbox_id) = match reserved {
+            Ok(values) => {
+                staged_secrets.disarm();
+                values
+            }
+            Err(error) => {
+                staged_secrets.rollback().await;
+                return Err(error);
+            }
+        };
 
         // Preparation errors are handled only after awaited filesystem work has finished.
         let prepared = {
@@ -1365,6 +1399,17 @@ impl LocalContext {
             )
             .await?;
         } else {
+            let managed_refs = sandbox_entity::Entity::find_by_id(sandbox_id)
+                .one(write_db)
+                .await?
+                .map(|model| {
+                    crate::secret_store::managed::collect_managed_refs_from_row_jsons(
+                        Some(&model.config),
+                        model.active_config.as_deref(),
+                        model.caller_config_overrides.as_deref(),
+                    )
+                })
+                .unwrap_or_default();
             self.rollback_created_named_volumes(created_named_volumes)
                 .await?;
             microsandbox_runtime::checkpoint::remove_sandbox_identity(
@@ -1373,6 +1418,7 @@ impl LocalContext {
             )
             .map_err(MicrosandboxError::Runtime)?;
             Self::delete_sandbox_record(write_db, sandbox_id).await?;
+            crate::secret_store::managed::cleanup_managed_refs_for_local(self, managed_refs).await;
         }
         Ok(())
     }
@@ -2340,7 +2386,20 @@ impl LocalContext {
             sandbox.id,
             run.as_ref().map(|model| model.id),
         )
-        .await
+        .await?;
+
+        if let Some(local) = local {
+            local
+                .reclaim_terminal_managed_secrets(
+                    sandbox.id,
+                    &sandbox.config,
+                    sandbox.active_config.as_deref(),
+                    sandbox.caller_config_overrides.as_deref(),
+                )
+                .await;
+        }
+
+        Ok(())
     }
 
     /// Mark the replaced sandbox row (and its run, when any) stopped.

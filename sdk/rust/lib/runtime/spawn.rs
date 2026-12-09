@@ -366,7 +366,10 @@ impl LocalContext {
             network.http =
                 launch_contract::select_http_deny_response(&resolved_runtime.msb_path, config)
                     .await?;
-            crate::secret_store::resolve_network_config(network).await?
+            let store = crate::secret_store::SecretStore::from_env_with_secrets_dir(
+                global.home().join(microsandbox_utils::SECRETS_SUBDIR),
+            )?;
+            crate::secret_store::resolve_network_config(network, store).await?
         };
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_guest_clock(&resolved_runtime.msb_path, config).await?;

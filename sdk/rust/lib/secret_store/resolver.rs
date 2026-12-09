@@ -1,93 +1,35 @@
-//! Host-side secret storage and source resolution.
+//! Host-side network secret resolution at local sandbox launch and live rotation.
 
-#[cfg(all(feature = "local", feature = "net"))]
 use microsandbox_network::{
     ResolvedNetworkConfig,
     config::{
         EnvNetworkSecretResolver, NetworkConfig, NetworkSecretResolveError, NetworkSecretResolver,
     },
 };
-#[cfg(all(feature = "local", feature = "net"))]
 use microsandbox_types::SecretSource;
-#[cfg(all(feature = "local", feature = "net"))]
 use zeroize::Zeroizing;
 
-use crate::config::keyring::KeyringStore;
+use super::backend::SecretStore;
 use crate::{MicrosandboxError, MicrosandboxResult};
-
-//--------------------------------------------------------------------------------------------------
-// Constants
-//--------------------------------------------------------------------------------------------------
-
-/// Service name for general microsandbox secrets in the OS keyring.
-const SECRET_KEYRING_SERVICE: &str = "dev.microsandbox.secret";
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Host-side secret store backed by the operating system credential store.
-pub struct HostSecretStore;
-
 /// Resolves local secret sources at sandbox launch or modification time.
-#[derive(Debug, Clone, Copy, Default)]
-#[cfg(all(feature = "local", feature = "net"))]
-pub(crate) struct LocalSecretResolver;
+#[derive(Debug, Clone)]
+pub(crate) struct LocalSecretResolver {
+    store: SecretStore,
+}
 
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
 
-impl HostSecretStore {
-    /// Stores a secret value under an opaque reference.
-    pub fn set(reference: &str, value: &str) -> MicrosandboxResult<()> {
-        Self::validate_reference(reference)?;
-        if value.is_empty() {
-            return Err(MicrosandboxError::InvalidConfig(
-                "secret store value must not be empty".to_string(),
-            ));
-        }
-        KeyringStore::new(SECRET_KEYRING_SERVICE)
-            .set(reference, value.as_bytes())
-            .map_err(MicrosandboxError::Custom)
-    }
-
-    /// Removes a secret value. Removing a missing reference succeeds.
-    pub fn remove(reference: &str) -> MicrosandboxResult<()> {
-        Self::validate_reference(reference)?;
-        KeyringStore::new(SECRET_KEYRING_SERVICE)
-            .remove(reference)
-            .map_err(MicrosandboxError::Custom)
-    }
-
-    /// Resolves a stored secret without exposing it through the public API.
-    #[cfg(all(feature = "local", feature = "net"))]
-    pub(crate) fn resolve(reference: &str) -> Result<Zeroizing<String>, String> {
-        Self::validate_reference(reference).map_err(|error| error.to_string())?;
-        let value = KeyringStore::new(SECRET_KEYRING_SERVICE)
-            .get(reference)?
-            .ok_or_else(|| format!("secret store reference `{reference}` was not found"))?;
-        let value = std::str::from_utf8(value.as_slice()).map_err(|_| {
-            format!("secret store reference `{reference}` does not contain valid UTF-8")
-        })?;
-        if value.is_empty() {
-            return Err(format!("secret store reference `{reference}` is empty"));
-        }
-        Ok(Zeroizing::new(value.to_owned()))
-    }
-
-    fn validate_reference(reference: &str) -> MicrosandboxResult<()> {
-        if reference.is_empty() {
-            return Err(MicrosandboxError::InvalidConfig(
-                "secret store reference must not be empty".to_string(),
-            ));
-        }
-        if reference.contains('\0') {
-            return Err(MicrosandboxError::InvalidConfig(
-                "secret store reference must not contain a null byte".to_string(),
-            ));
-        }
-        Ok(())
+impl LocalSecretResolver {
+    /// Creates a resolver backed by `store`.
+    pub(crate) fn new(store: SecretStore) -> Self {
+        Self { store }
     }
 }
 
@@ -95,15 +37,16 @@ impl HostSecretStore {
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(all(feature = "local", feature = "net"))]
-impl microsandbox_network::config::NetworkSecretResolver for LocalSecretResolver {
+impl NetworkSecretResolver for LocalSecretResolver {
     fn resolve(
         &self,
         source: &SecretSource,
     ) -> Result<Zeroizing<String>, NetworkSecretResolveError> {
         match source {
             SecretSource::Env { .. } => EnvNetworkSecretResolver.resolve(source),
-            SecretSource::Store { reference } => HostSecretStore::resolve(reference)
+            SecretSource::Store { reference } => self
+                .store
+                .resolve_reference(reference)
                 .map_err(|message| NetworkSecretResolveError::ResolutionFailed { message }),
         }
     }
@@ -113,34 +56,35 @@ impl microsandbox_network::config::NetworkSecretResolver for LocalSecretResolver
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Resolve network secret sources without blocking async worker threads on OS keyring I/O.
-#[cfg(all(feature = "local", feature = "net"))]
+/// Resolve network secret sources without blocking async worker threads on secret-store I/O.
 pub(crate) async fn resolve_network_config(
     network: NetworkConfig,
+    store: SecretStore,
 ) -> MicrosandboxResult<ResolvedNetworkConfig> {
+    let resolver = LocalSecretResolver::new(store);
     let resolved = if network.uses_store_secret_source() {
-        tokio::task::spawn_blocking(move || network.resolve(&LocalSecretResolver))
+        tokio::task::spawn_blocking(move || network.resolve(&resolver))
             .await
             .map_err(|error| {
                 MicrosandboxError::Runtime(format!("secret resolution task failed: {error}"))
             })?
     } else {
-        network.resolve(&LocalSecretResolver)
+        network.resolve(&resolver)
     };
 
     resolved.map_err(|error| MicrosandboxError::InvalidConfig(error.to_string()))
 }
 
-/// Resolve one secret source, offloading OS keyring lookups to a blocking thread.
-#[cfg(all(feature = "local", feature = "net"))]
+/// Resolve one secret source, offloading secret-store lookups to a blocking thread.
 pub(crate) async fn resolve_secret_source(
     source: &SecretSource,
+    store: SecretStore,
 ) -> Result<Zeroizing<String>, NetworkSecretResolveError> {
     match source {
         SecretSource::Env { .. } => EnvNetworkSecretResolver.resolve(source),
         SecretSource::Store { reference } => {
             let reference = reference.clone();
-            tokio::task::spawn_blocking(move || HostSecretStore::resolve(&reference))
+            tokio::task::spawn_blocking(move || store.resolve_reference(&reference))
                 .await
                 .map_err(|error| NetworkSecretResolveError::ResolutionFailed {
                     message: format!("secret resolution task failed: {error}"),
@@ -156,27 +100,22 @@ pub(crate) async fn resolve_secret_source(
 
 #[cfg(test)]
 mod tests {
-    use super::HostSecretStore;
+    use microsandbox_network::config::NetworkConfig;
+    use microsandbox_types::SecretSource;
+    use serde_json::json;
 
-    #[test]
-    fn rejects_invalid_references_and_empty_values_before_keyring_access() {
-        assert!(HostSecretStore::set("", "value").is_err());
-        assert!(HostSecretStore::set("bad\0reference", "value").is_err());
-        assert!(HostSecretStore::set("valid", "").is_err());
-        assert!(HostSecretStore::remove("").is_err());
-    }
+    use super::{LocalSecretResolver, resolve_network_config, resolve_secret_source};
+    use crate::secret_store::backend::{SecretNamespace, SecretStore};
 
     #[tokio::test(flavor = "current_thread")]
-    #[cfg(all(feature = "local", feature = "net"))]
     async fn async_store_resolution_runs_on_current_thread_runtime_and_validates_references() {
-        use microsandbox_network::config::NetworkConfig;
-        use microsandbox_types::SecretSource;
-        use serde_json::json;
-
-        use super::{resolve_network_config, resolve_secret_source};
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::file(dir.path().join("secrets"));
 
         let invalid = SecretSource::store("bad\0reference");
-        let error = resolve_secret_source(&invalid).await.unwrap_err();
+        let error = resolve_secret_source(&invalid, store.clone())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("null byte"));
 
         let config: NetworkConfig = serde_json::from_value(json!({
@@ -189,18 +128,63 @@ mod tests {
         }))
         .unwrap();
         assert!(config.uses_store_secret_source());
-        let error = resolve_network_config(config).await.unwrap_err();
+        let error = resolve_network_config(config, store).await.unwrap_err();
         assert!(error.to_string().contains("null byte"));
     }
 
     #[test]
-    #[cfg(all(feature = "keyring", feature = "local", feature = "net"))]
+    fn file_backed_store_resolves_user_and_managed_references_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::file(dir.path().join("secrets"));
+        let user_ref = "team/api-key";
+        let managed_ref = "msb-managed/00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002/00000000-0000-4000-8000-000000000003";
+
+        store
+            .set(SecretNamespace::User, user_ref, b"user-secret-value")
+            .unwrap();
+        store
+            .set(
+                SecretNamespace::Managed,
+                managed_ref,
+                b"managed-secret-value",
+            )
+            .unwrap();
+
+        let config: NetworkConfig = serde_json::from_value(json!({
+            "secrets": {"secrets": [
+                {
+                    "env_var": "USER_KEY",
+                    "placeholder": "$MSB_USER_KEY",
+                    "source": {"kind": "store", "reference": user_ref},
+                    "allowed_hosts": [{"exact": "example.com"}]
+                },
+                {
+                    "env_var": "MANAGED_KEY",
+                    "placeholder": "$MSB_MANAGED_KEY",
+                    "source": {"kind": "store", "reference": managed_ref},
+                    "allowed_hosts": [{"exact": "example.com"}]
+                }
+            ]}
+        }))
+        .unwrap();
+
+        let resolved = config.resolve(&LocalSecretResolver::new(store)).unwrap();
+        let launch = serde_json::to_value(&resolved).unwrap();
+        assert_eq!(
+            launch["config"]["secrets"]["secrets"][0]["value"],
+            "user-secret-value"
+        );
+        assert_eq!(
+            launch["config"]["secrets"]["secrets"][1]["value"],
+            "managed-secret-value"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "keyring")]
     #[ignore = "writes disposable credentials to the current user's OS keyring"]
     fn stored_secrets_resolve_for_launch_and_rotation_without_changing_saved_config() {
-        use microsandbox_network::config::NetworkConfig;
-        use serde_json::json;
-
-        use super::LocalSecretResolver;
+        use crate::HostSecretStore;
 
         let dir = tempfile::tempdir().unwrap();
         let reference = format!("test/{}", dir.path().file_name().unwrap().to_string_lossy());
@@ -225,14 +209,23 @@ mod tests {
         }))
         .unwrap();
         let saved = serde_json::to_value(&config).unwrap();
+        let store = SecretStore::from_env().unwrap();
 
-        assert!(config.clone().resolve(&LocalSecretResolver).is_err());
+        assert!(
+            config
+                .clone()
+                .resolve(&LocalSecretResolver::new(store.clone()))
+                .is_err()
+        );
         for value in [
             "disposable-secret-before-rotation",
             "disposable-secret-after-rotation",
         ] {
             HostSecretStore::set(&reference, value).unwrap();
-            let resolved = config.clone().resolve(&LocalSecretResolver).unwrap();
+            let resolved = config
+                .clone()
+                .resolve(&LocalSecretResolver::new(store.clone()))
+                .unwrap();
             let launch = serde_json::to_value(&resolved).unwrap();
             assert_eq!(launch["config"]["secrets"]["secrets"][0]["value"], value);
             assert!(launch["outbound_proxy"].to_string().contains(value));
@@ -244,7 +237,7 @@ mod tests {
         HostSecretStore::remove(&reference).unwrap();
         HostSecretStore::remove(&reference).unwrap();
         let error = config
-            .resolve(&LocalSecretResolver)
+            .resolve(&LocalSecretResolver::new(store))
             .unwrap_err()
             .to_string();
         assert!(error.contains("was not found"));

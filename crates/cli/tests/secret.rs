@@ -140,3 +140,94 @@ fn secret_commands_supply_profile_credentials_without_printing_values() {
         serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap();
     assert_eq!(saved, config);
 }
+
+#[test]
+fn file_secret_store_round_trips_rejects_reserved_prefix_and_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.json"), "invalid config").unwrap();
+
+    // Reserved msb-managed/ prefix is rejected before writing anything.
+    let mut reserved = command(
+        dir.path(),
+        &["secret", "set", "msb-managed/a/b/c", "--value-stdin"],
+    );
+    reserved
+        .env("MSB_SECRET_STORE", "file")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = reserved.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"secret").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("msb-managed/"));
+    assert!(!dir.path().join("runtime").exists());
+
+    // Unknown MSB_SECRET_STORE fails closed.
+    let mut bogus = command(dir.path(), &["secret", "set", "team/key", "--value-stdin"]);
+    bogus
+        .env("MSB_SECRET_STORE", "plaintext")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = bogus.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"secret").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("MSB_SECRET_STORE"));
+
+    // Opt-in file backend stores under $MSB_HOME/secrets/user/ without printing the value.
+    let value = "file-mode-cli-secret-sentinel";
+    let mut child = command(dir.path(), &["secret", "set", "team/key", "--value-stdin"])
+        .env("MSB_SECRET_STORE", "file")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(value.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(value));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(value));
+
+    let user_dir = dir.path().join("runtime").join("secrets").join("user");
+    let entries: Vec<_> = std::fs::read_dir(&user_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(std::fs::read(&entries[0]).unwrap(), value.as_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&user_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let output = command(dir.path(), &["secret", "remove", "team/key"])
+        .env("MSB_SECRET_STORE", "file")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_dir(&user_dir).unwrap().count(), 0);
+}

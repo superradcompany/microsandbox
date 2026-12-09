@@ -294,7 +294,15 @@ impl LocalContext {
             #[cfg(windows)]
             owner,
         )
-        .await
+        .await?;
+        self.reclaim_terminal_managed_secrets(
+            model.id,
+            &model.config,
+            model.active_config.as_deref(),
+            model.caller_config_overrides.as_deref(),
+        )
+        .await;
+        Ok(())
     }
 
     /// Distinguish a genuinely unreachable live runtime from one already in its

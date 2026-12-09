@@ -49,4 +49,5 @@ pub(crate) use restore::{
 
 pub(crate) use archive::save_snapshot_expected;
 pub(crate) use dispatch::{anchor_archive_selector_in, load_group_admitted, load_many_admitted};
+pub(crate) use source::database_uuid as catalog_uuid;
 pub(super) use store::looks_like_path;

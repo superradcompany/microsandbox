@@ -550,6 +550,14 @@ impl LocalContext {
             if let Err(e) = Self::update_sandbox_status(db, model.id, SandboxStatus::Stopped).await
             {
                 tracing::warn!(sandbox = %name, error = %e, "failed to update sandbox status after kill");
+            } else {
+                self.reclaim_terminal_managed_secrets(
+                    model.id,
+                    &model.config,
+                    model.active_config.as_deref(),
+                    model.caller_config_overrides.as_deref(),
+                )
+                .await;
             }
             // Release sandbox transition ownership before scheduling memory reclamation
             // so force-stop and `msb remove --force` reclaim orphaned branch RAM files.
@@ -1008,15 +1016,35 @@ impl LocalContext {
                         &sandbox.name,
                     )?;
                 }
+                let superseded_refs =
+                    crate::secret_store::managed::collect_superseded_active_managed_refs(
+                        &sandbox.config,
+                        sandbox.active_config.as_deref(),
+                        sandbox.caller_config_overrides.as_deref(),
+                    );
                 let (terminal_status, reason) = Self::stale_runtime_terminal_state(sandbox.status);
-                Self::mark_sandbox_runtime_stale(
+                if Self::mark_sandbox_runtime_stale(
                     pools.write(),
                     sandbox.id,
                     None,
                     terminal_status,
                     reason,
                 )
-                .await?;
+                .await?
+                {
+                    let secrets_dir = socket_roots
+                        .and_then(|(run_dir, _)| run_dir.parent())
+                        .map(|home| home.join(microsandbox_utils::SECRETS_SUBDIR))
+                        .unwrap_or_else(|| {
+                            microsandbox_utils::resolve_home()
+                                .join(microsandbox_utils::SECRETS_SUBDIR)
+                        });
+                    crate::secret_store::managed::cleanup_managed_refs_at_secrets_dir(
+                        secrets_dir,
+                        superseded_refs,
+                    )
+                    .await;
+                }
 
                 return microsandbox_db::catalog::sandbox_query(pools.read())
                     .await?
@@ -1067,15 +1095,33 @@ impl LocalContext {
             }
             crate::runtime::remove_socket_artifacts_at(run_dir, sandboxes_dir, &sandbox.name)?;
         }
+        let superseded_refs = crate::secret_store::managed::collect_superseded_active_managed_refs(
+            &sandbox.config,
+            sandbox.active_config.as_deref(),
+            sandbox.caller_config_overrides.as_deref(),
+        );
         let (terminal_status, reason) = Self::stale_runtime_terminal_state(sandbox.status);
-        Self::mark_sandbox_runtime_stale(
+        if Self::mark_sandbox_runtime_stale(
             pools.write(),
             sandbox.id,
             Some(run.id),
             terminal_status,
             reason,
         )
-        .await?;
+        .await?
+        {
+            let secrets_dir = socket_roots
+                .and_then(|(run_dir, _)| run_dir.parent())
+                .map(|home| home.join(microsandbox_utils::SECRETS_SUBDIR))
+                .unwrap_or_else(|| {
+                    microsandbox_utils::resolve_home().join(microsandbox_utils::SECRETS_SUBDIR)
+                });
+            crate::secret_store::managed::cleanup_managed_refs_at_secrets_dir(
+                secrets_dir,
+                superseded_refs,
+            )
+            .await;
+        }
 
         microsandbox_db::catalog::sandbox_query(pools.read())
             .await?
@@ -1166,14 +1212,71 @@ impl LocalContext {
         }
     }
 
+    /// Best-effort reclaim SDK-managed secrets after a sandbox reaches a terminal state or its
+    /// ephemeral row is deleted (covers both current runtimes and older `msb` binaries).
+    pub(super) async fn reclaim_terminal_managed_secrets(
+        &self,
+        sandbox_id: i32,
+        before_config: &str,
+        before_active_config: Option<&str>,
+        before_caller_overrides: Option<&str>,
+    ) {
+        let before_all = crate::secret_store::managed::collect_managed_refs_from_row_jsons(
+            Some(before_config),
+            before_active_config,
+            before_caller_overrides,
+        );
+        if before_all.is_empty() {
+            return;
+        }
+        let Ok(pools) = self.db().await else {
+            return;
+        };
+        let current = match microsandbox_db::catalog::sandbox_query(pools.read()).await {
+            Ok(query) => query
+                .filter(sandbox_entity::Column::Id.eq(sandbox_id))
+                .one(pools.read())
+                .await
+                .ok(),
+            Err(_) => None,
+        };
+        let stale = match current {
+            // Ephemeral row was removed by runtime teardown.
+            Some(None) => before_all,
+            // Persistent row is now terminal: reclaim any active_config refs superseded by desired config.
+            Some(Some(row)) if !row.status.has_active_runtime_state() => {
+                let Some(active_json) = before_active_config else {
+                    return;
+                };
+                let before_active =
+                    crate::secret_store::managed::collect_managed_refs_from_json(active_json);
+                if before_active.is_empty() {
+                    return;
+                }
+                let retained: std::collections::BTreeSet<String> =
+                    crate::secret_store::managed::collect_managed_refs_from_row_jsons(
+                        Some(&row.config),
+                        row.active_config.as_deref(),
+                        row.caller_config_overrides.as_deref(),
+                    )
+                    .into_iter()
+                    .collect();
+                before_active.difference(&retained).cloned().collect()
+            }
+            _ => return,
+        };
+        crate::secret_store::managed::cleanup_managed_refs_for_local(self, stale).await;
+    }
+
     /// Mark a stale sandbox row (and optionally its run) terminal.
+    /// Returns `true` when an active sandbox row was transitioned.
     async fn mark_sandbox_runtime_stale(
         db: &DbWriteConnection,
         sandbox_id: i32,
         run_id: Option<i32>,
         terminal_status: SandboxStatus,
         reason: run_entity::TerminationReason,
-    ) -> MicrosandboxResult<()> {
+    ) -> MicrosandboxResult<bool> {
         db.transaction_immediate(|txn| async move {
             let now = chrono::Utc::now().naive_utc();
 
@@ -1192,7 +1295,7 @@ impl LocalContext {
 
             // Only reconcile an active row. This prevents a concurrent start()
             // from having its newly-terminal or newly-running status overwritten.
-            microsandbox_db::catalog::clear_runtime_fields(
+            let result = microsandbox_db::catalog::clear_runtime_fields(
                 &txn,
                 sandbox_entity::Entity::update_many(),
             )
@@ -1208,7 +1311,7 @@ impl LocalContext {
             .exec(&txn)
             .await?;
 
-            Ok((txn, ()))
+            Ok((txn, result.rows_affected > 0))
         })
         .await
     }

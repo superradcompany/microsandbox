@@ -139,6 +139,7 @@ impl LocalContext {
         selection_source: ContextSelectionSource,
         profile: Option<String>,
     ) -> Self {
+        crate::secret_store::managed::register_runtime_secret_cleaner();
         let mut metrics_registry_names = vec![config.resolved_config().metrics_registry_shm_name()];
         if let Some(legacy) = &config.legacy_metrics_registry
             && !metrics_registry_names.contains(legacy)
@@ -330,6 +331,21 @@ impl LocalContext {
     /// Resolved secrets directory.
     pub fn secrets_dir(&self) -> PathBuf {
         self.config().secrets_dir()
+    }
+
+    /// Configured host secret store scoped to `<home>/secrets/`.
+    pub(crate) fn secret_store(&self) -> MicrosandboxResult<crate::secret_store::SecretStore> {
+        crate::secret_store::SecretStore::from_env_with_secrets_dir(
+            self.config()
+                .home()
+                .join(microsandbox_utils::SECRETS_SUBDIR),
+        )
+    }
+
+    /// Persistent catalog UUID identifying this local SQLite database.
+    pub(crate) async fn catalog_uuid(&self) -> MicrosandboxResult<String> {
+        let pools = self.db().await?;
+        snapshot::catalog_uuid(pools.write()).await
     }
 
     /// Warn about create-time options only a cloud backend can honor.

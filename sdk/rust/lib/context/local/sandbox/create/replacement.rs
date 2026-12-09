@@ -207,13 +207,37 @@ impl LocalContext {
             }
             sync_dir(&root)?;
         }
-        if record.published {
+        let replaced_managed_refs = if record.published {
             microsandbox_runtime::checkpoint::remove_sandbox_identity(
                 &self.config().home(),
                 original,
             )
             .map_err(MicrosandboxError::Runtime)?;
-        }
+            db.query_one_raw(sql(
+                "SELECT config, active_config, caller_config_overrides FROM sandbox WHERE id = ?",
+                [original.into()],
+            ))
+            .await?
+            .map(|row| {
+                let config = row.try_get::<String>("", "config").ok();
+                let active_config = row
+                    .try_get::<Option<String>>("", "active_config")
+                    .ok()
+                    .flatten();
+                let caller_config_overrides = row
+                    .try_get::<Option<String>>("", "caller_config_overrides")
+                    .ok()
+                    .flatten();
+                crate::secret_store::managed::collect_managed_refs_from_row_jsons(
+                    config.as_deref(),
+                    active_config.as_deref(),
+                    caller_config_overrides.as_deref(),
+                )
+            })
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         db.transaction(|txn| {
             let token = &token;
             async move {
@@ -242,6 +266,8 @@ impl LocalContext {
             }
         })
         .await?;
+        crate::secret_store::managed::cleanup_managed_refs_for_local(self, replaced_managed_refs)
+            .await;
         clear_storage(db, &root, name, &token).await?;
         Ok(!record.published)
     }
