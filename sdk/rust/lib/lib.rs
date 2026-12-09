@@ -118,7 +118,8 @@ pub use secret_store::HostSecretStore;
 pub use secret_store::register_runtime_secret_cleaner;
 #[cfg(feature = "local")]
 pub use secret_store::{
-    SandboxSecretMigration, SecretMigrationOptions, SecretMigrationReport, SecretMigrationStatus,
+    LegacySecretInventory, SandboxSecretMigration, SecretMigrationOptions, SecretMigrationReport,
+    SecretMigrationStatus,
 };
 pub use service::{
     Service, ServiceBuilder, ServiceListBuilder, ServicePage, ServiceStatus, ServiceTarget,

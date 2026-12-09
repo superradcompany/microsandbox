@@ -754,13 +754,12 @@ async fn migrated_legacy_literal_secret_boots_substitutes_and_cleans_up() {
             .migrate_secrets(&SecretMigrationOptions {
                 sandbox: Some(name.to_string()),
                 dry_run: false,
-                vacuum: true,
             })
             .await
             .expect("migrate legacy literal secret");
         assert_eq!(report.sandboxes_migrated, 1);
         assert_eq!(report.secrets_migrated, 1);
-        assert!(report.vacuumed);
+        assert!(report.compacted);
 
         let migrated_row = sandbox_entity::Entity::find()
             .filter(sandbox_entity::Column::Id.eq(row.id))

@@ -68,10 +68,6 @@ pub struct SecretMigrateArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Checkpoint the WAL and run SQLite `VACUUM` after migrating to reclaim historical pages.
-    #[arg(long)]
-    pub vacuum: bool,
-
     /// Output a structured report (json).
     #[arg(long, value_name = "FORMAT", value_enum)]
     pub format: Option<OutputFormat>,
@@ -115,7 +111,6 @@ async fn run_migrate(args: SecretMigrateArgs) -> anyhow::Result<()> {
     let options = SecretMigrationOptions {
         sandbox: args.sandbox,
         dry_run: args.dry_run,
-        vacuum: args.vacuum,
     };
 
     let report = local.migrate_secrets(&options).await?;
@@ -197,14 +192,14 @@ fn render_migration_report(report: &SecretMigrationReport) {
         print!("{}", table.render());
     }
 
-    if report.vacuumed {
-        ui::success(
-            "Compacted catalog",
-            "WAL checkpoint and SQLite VACUUM complete",
-        );
-    } else if report.sandboxes_migrated > 0 && !report.dry_run {
-        ui::warn(
-            "Rewriting rows does not erase historical SQLite pages, WAL files, or backups. Stop sandboxes and run `msb secret migrate --vacuum` to compact the local catalog.",
+    if report.compacted {
+        ui::success("Compacted catalog", "historical catalog pages reclaimed");
+    } else if let Some(message) = &report.compaction_message {
+        ui::warn_with_lines(
+            message,
+            &[ui::ErrorLine::Hint(
+                "stop running sandboxes and re-run `msb secret migrate` to finish compacting",
+            )],
         );
     }
 }

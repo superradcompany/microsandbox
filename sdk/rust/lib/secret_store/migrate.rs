@@ -1,10 +1,17 @@
 //! Explicit, resumable migration of legacy plaintext sandbox secrets into the host secret store.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 
 use chrono::Utc;
-use microsandbox_db::{DbReadConnection, DbWriteConnection, entity::sandbox as sandbox_entity};
+use microsandbox_db::{
+    DbReadConnection, DbWriteConnection, catalog, entity::sandbox as sandbox_entity,
+};
 use microsandbox_types::{SecretEntry, SecretSource};
+use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder, Statement,
     sea_query::Expr,
@@ -35,11 +42,16 @@ pub struct SecretMigrationOptions {
 
     /// Inspect eligible sandboxes without writing to the host secret store or SQLite.
     pub dry_run: bool,
+}
 
-    /// Compact the catalog database with `PRAGMA wal_checkpoint(TRUNCATE)` and `VACUUM` afterward.
-    ///
-    /// Ignored when `dry_run` is true.
-    pub vacuum: bool,
+/// Summary of legacy plaintext sandbox secrets found by a read-only local catalog scan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacySecretInventory {
+    /// Number of sandboxes still containing legacy plaintext secrets or stale plaintext overrides.
+    pub sandboxes: usize,
+
+    /// Total distinct legacy plaintext secret entries across those sandboxes.
+    pub secrets: usize,
 }
 
 /// Outcome of migrating legacy literal secrets for a single sandbox row.
@@ -91,8 +103,12 @@ pub struct SecretMigrationReport {
     /// Host secret-store backend selected for migration (`keyring` or `file`).
     pub store_mode: String,
 
-    /// Whether SQLite WAL checkpoint + `VACUUM` ran to completion.
-    pub vacuumed: bool,
+    /// Whether the catalog database was compacted afterward to reclaim historical pages.
+    pub compacted: bool,
+
+    /// Human-readable notice when compaction was deferred (for example while sandboxes are running).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_message: Option<String>,
 
     /// Total sandbox rows inspected.
     pub sandboxes_scanned: usize,
@@ -139,6 +155,77 @@ struct StagedRowUpdate {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
+impl LegacySecretInventory {
+    /// Returns true when no legacy plaintext secrets were found.
+    pub fn is_empty(&self) -> bool {
+        self.sandboxes == 0
+    }
+
+    /// Scan `<home>/db/msb.db` strictly read-only for legacy plaintext sandbox secrets.
+    ///
+    /// Returns an empty inventory without creating files when the catalog does not exist yet.
+    pub async fn scan_home(home: &Path) -> MicrosandboxResult<Self> {
+        let db_path = home.join(DB_SUBDIR).join(DB_FILENAME);
+        if !db_path.exists() {
+            return Ok(Self::default());
+        }
+
+        let timeout = Duration::from_secs(2);
+        let read_db = DbReadConnection::open_read_only(&db_path, timeout, timeout)
+            .await
+            .map_err(|error| MicrosandboxError::Custom(error.to_string()))?;
+
+        if !catalog::has_column(&read_db, "sandbox", "config").await? {
+            return Ok(Self::default());
+        }
+
+        let has_active = catalog::has_column(&read_db, "sandbox", "active_config").await?;
+        let has_overrides =
+            catalog::has_column(&read_db, "sandbox", "caller_config_overrides").await?;
+
+        let sql = format!(
+            "SELECT name, config, {}, {} FROM sandbox ORDER BY name ASC",
+            if has_active { "active_config" } else { "NULL" },
+            if has_overrides {
+                "caller_config_overrides"
+            } else {
+                "NULL"
+            },
+        );
+        let rows = read_db
+            .query_all_raw(Statement::from_string(DbBackend::Sqlite, sql))
+            .await?;
+
+        let mut inventory = Self::default();
+        for row in rows {
+            let name: String = row.try_get_by_index(0)?;
+            let config: String = row.try_get_by_index(1)?;
+            let active_config: Option<String> = row.try_get_by_index(2).ok().flatten();
+            let caller_config_overrides: Option<String> = row.try_get_by_index(3).ok().flatten();
+
+            let model = sandbox_entity::Model {
+                id: 0,
+                name,
+                config,
+                caller_config_overrides,
+                active_config,
+                status: sandbox_entity::SandboxStatus::Stopped,
+                network_slot: None,
+                ephemeral: false,
+                created_at: None,
+                updated_at: None,
+            };
+
+            if let Ok(Some(prepared)) = prepare_row_migration(&model) {
+                inventory.sandboxes += 1;
+                inventory.secrets += prepared.distinct_secret_count;
+            }
+        }
+
+        Ok(inventory)
+    }
+}
+
 impl SecretMigrationReport {
     /// Returns true if any sandbox row failed migration.
     pub fn has_failures(&self) -> bool {
@@ -184,7 +271,8 @@ impl<'a> LocalManagedSecrets<'a> {
         let mut report = SecretMigrationReport {
             dry_run: options.dry_run,
             store_mode,
-            vacuumed: false,
+            compacted: false,
+            compaction_message: None,
             sandboxes_scanned: 0,
             sandboxes_migrated: 0,
             sandboxes_unchanged: 0,
@@ -213,9 +301,11 @@ impl<'a> LocalManagedSecrets<'a> {
             report.record(outcome);
         }
 
-        if options.vacuum && !options.dry_run && !report.has_failures() {
-            vacuum_catalog(pools.write()).await?;
-            report.vacuumed = true;
+        if !options.dry_run && !report.has_failures() {
+            match compact_catalog(pools.write()).await {
+                Ok(()) => report.compacted = true,
+                Err(message) => report.compaction_message = Some(message),
+            }
         }
 
         Ok(report)
@@ -728,15 +818,13 @@ async fn commit_row_cas(
         .await
 }
 
-async fn vacuum_catalog(write_db: &DbWriteConnection) -> MicrosandboxResult<()> {
-    write_db
-        .execute_unprepared("VACUUM")
-        .await
-        .map_err(|error| {
-            MicrosandboxError::Custom(format!(
-                "secret migration committed, but SQLite VACUUM failed (stop running sandboxes and retry with vacuum): {error}"
-            ))
-        })?;
+async fn compact_catalog(write_db: &DbWriteConnection) -> Result<(), String> {
+    write_db.execute_unprepared("VACUUM").await.map_err(|error| {
+        format!(
+            "migrated rows, but could not compact historical catalog pages while the database is busy ({error}); stop running sandboxes and rerun secret migration"
+        )
+    })?;
+
     // Checkpoint after VACUUM so freshly compacted pages flush out of the WAL into `msb.db` and
     // the WAL file is truncated.
     let checkpoint = write_db
@@ -746,19 +834,19 @@ async fn vacuum_catalog(write_db: &DbWriteConnection) -> MicrosandboxResult<()> 
         ))
         .await
         .map_err(|error| {
-            MicrosandboxError::Custom(format!(
-                "secret migration committed, but WAL checkpoint failed (stop running sandboxes and retry with vacuum): {error}"
-            ))
+            format!(
+                "migrated rows, but could not finalize catalog compaction ({error}); stop running sandboxes and rerun secret migration"
+            )
         })?;
     if let Some(row) = checkpoint {
         let busy: i64 = row.try_get_by_index(0).unwrap_or(0);
         let log_frames: i64 = row.try_get_by_index(1).unwrap_or(0);
         let checkpointed: i64 = row.try_get_by_index(2).unwrap_or(0);
         if busy != 0 || checkpointed < log_frames {
-            return Err(MicrosandboxError::Custom(
-                "secret migration committed, but WAL truncation was blocked by an active reader (stop running sandboxes and retry with vacuum)"
+            return Err(
+                "migrated rows, but could not compact historical catalog pages while another process is using the database; stop running sandboxes and rerun secret migration"
                     .to_string(),
-            ));
+            );
         }
     }
 
@@ -781,8 +869,8 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::{
-        SecretMigrationOptions, SecretMigrationStatus, commit_row_cas, prepare_row_migration,
-        stage_and_verify_row,
+        LegacySecretInventory, SecretMigrationOptions, SecretMigrationStatus, commit_row_cas,
+        prepare_row_migration, stage_and_verify_row,
     };
     use crate::{
         context::LocalContext, sandbox::SandboxConfig, secret_store::backend::SecretStore,
@@ -931,12 +1019,54 @@ mod tests {
         let opts = SecretMigrationOptions {
             sandbox: Some("missing".to_string()),
             dry_run: true,
-            vacuum: false,
         };
         assert_eq!(opts.sandbox.as_deref(), Some("missing"));
         assert_ne!(
             SecretMigrationStatus::Skipped,
             SecretMigrationStatus::Migrated
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_inventory_scan_is_read_only_and_counts_legacy_rows() {
+        let empty = tempfile::tempdir().unwrap();
+        let inventory = LegacySecretInventory::scan_home(empty.path())
+            .await
+            .unwrap();
+        assert!(inventory.is_empty());
+        assert!(!empty.path().join("db").exists());
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let local = LocalContext::builder()
+            .home(&home)
+            .config_path(dir.path().join("config.json"))
+            .build()
+            .unwrap();
+        let pools = local.db().await.unwrap();
+
+        let mut config = SandboxConfig::default();
+        config.spec.name = "legacy-box".to_string();
+        config.spec.network.secrets = Some(SecretsConfig {
+            secrets: vec![
+                literal_entry("API_KEY", "secret-one"),
+                literal_entry("OTHER_KEY", "secret-two"),
+            ],
+            ..Default::default()
+        });
+        sandbox_entity::ActiveModel {
+            name: Set("legacy-box".to_string()),
+            config: Set(serde_json::to_string(&config).unwrap()),
+            status: Set(SandboxStatus::Stopped),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+
+        let inventory = LegacySecretInventory::scan_home(&home).await.unwrap();
+        assert_eq!(inventory.sandboxes, 1);
+        assert_eq!(inventory.secrets, 2);
     }
 }

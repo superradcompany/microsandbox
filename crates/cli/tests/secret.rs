@@ -283,6 +283,18 @@ async fn secret_migrate_cli_supports_dry_run_apply_vacuum_json_and_refuses_cloud
     .unwrap();
     drop(local);
 
+    // `msb doctor` warns about legacy plaintext secrets without printing values.
+    let doctor_before = command(dir.path(), &["doctor"]).output().unwrap();
+    let doctor_before_stderr = String::from_utf8_lossy(&doctor_before.stderr);
+    let doctor_before_stdout = String::from_utf8_lossy(&doctor_before.stdout);
+    let doctor_before_combined = format!("{doctor_before_stdout}\n{doctor_before_stderr}");
+    assert!(
+        doctor_before_combined.contains("legacy plaintext secret"),
+        "expected doctor advisory, got:\n{doctor_before_combined}"
+    );
+    assert!(doctor_before_combined.contains("msb secret migrate"));
+    assert!(!doctor_before_combined.contains(sentinel));
+
     // Dry-run reports eligible count in JSON and never prints the secret value.
     let dry = command(
         dir.path(),
@@ -303,16 +315,13 @@ async fn secret_migrate_cli_supports_dry_run_apply_vacuum_json_and_refuses_cloud
     assert_eq!(dry_json["dry_run"], true);
     assert_eq!(dry_json["sandboxes_migrated"], 1);
     assert_eq!(dry_json["secrets_migrated"], 1);
-    assert_eq!(dry_json["vacuumed"], false);
+    assert_eq!(dry_json["compacted"], false);
 
-    // Apply with --vacuum migrates the row, compacts SQLite, and never prints the secret value.
-    let applied = command(
-        dir.path(),
-        &["secret", "migrate", "--vacuum", "--format", "json"],
-    )
-    .env("MSB_SECRET_STORE", "file")
-    .output()
-    .unwrap();
+    // Applying migration automatically compacts the catalog and never prints the secret value.
+    let applied = command(dir.path(), &["secret", "migrate", "--format", "json"])
+        .env("MSB_SECRET_STORE", "file")
+        .output()
+        .unwrap();
     assert!(
         applied.status.success(),
         "{}",
@@ -325,7 +334,7 @@ async fn secret_migrate_cli_supports_dry_run_apply_vacuum_json_and_refuses_cloud
     assert_eq!(applied_json["dry_run"], false);
     assert_eq!(applied_json["sandboxes_migrated"], 1);
     assert_eq!(applied_json["secrets_migrated"], 1);
-    assert_eq!(applied_json["vacuumed"], true);
+    assert_eq!(applied_json["compacted"], true);
 
     let managed_dir = home.join("secrets").join("managed");
     assert_eq!(fs::read_dir(&managed_dir).unwrap().count(), 1);
@@ -337,10 +346,22 @@ async fn secret_migrate_cli_supports_dry_run_apply_vacuum_json_and_refuses_cloud
                 !bytes
                     .windows(sentinel.len())
                     .any(|window| window == sentinel.as_bytes()),
-                "{filename} retained plaintext secret after --vacuum"
+                "{filename} retained plaintext secret after automatic compaction"
             );
         }
     }
+
+    // `msb doctor` no longer warns once legacy secrets are migrated.
+    let doctor_after = command(dir.path(), &["doctor"]).output().unwrap();
+    let doctor_after_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&doctor_after.stdout),
+        String::from_utf8_lossy(&doctor_after.stderr)
+    );
+    assert!(
+        !doctor_after_combined.contains("legacy plaintext secret"),
+        "expected doctor advisory to clear after migration, got:\n{doctor_after_combined}"
+    );
 
     // Re-running is an idempotent no-op.
     let rerun = command(dir.path(), &["secret", "migrate", "--format", "json"])

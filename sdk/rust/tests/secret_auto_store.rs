@@ -662,13 +662,13 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
         .migrate_secrets(&SecretMigrationOptions {
             sandbox: None,
             dry_run: true,
-            vacuum: true,
         })
         .await
         .unwrap();
     assert!(preview.dry_run);
     assert_eq!(preview.store_mode, "file");
-    assert!(!preview.vacuumed);
+    assert!(!preview.compacted);
+    assert!(preview.compaction_message.is_none());
     assert_eq!(preview.sandboxes_scanned, 5);
     assert_eq!(preview.sandboxes_migrated, 3);
     assert_eq!(preview.sandboxes_unchanged, 1);
@@ -681,10 +681,10 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
         .migrate_secrets(&SecretMigrationOptions {
             sandbox: Some("a-legacy-stopped".to_string()),
             dry_run: false,
-            vacuum: false,
         })
         .await
         .unwrap();
+    assert!(single.compacted);
     assert_eq!(single.sandboxes_scanned, 1);
     assert_eq!(single.sandboxes_migrated, 1);
     assert_eq!(single.secrets_migrated, 1);
@@ -708,10 +708,10 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
         .migrate_secrets(&SecretMigrationOptions {
             sandbox: None,
             dry_run: false,
-            vacuum: false,
         })
         .await
         .unwrap();
+    assert!(!full.compacted);
     assert_eq!(full.sandboxes_scanned, 5);
     assert_eq!(full.sandboxes_migrated, 2);
     assert_eq!(full.sandboxes_unchanged, 2);
@@ -744,13 +744,12 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
         .migrate_secrets(&SecretMigrationOptions {
             sandbox: Some("does-not-exist".to_string()),
             dry_run: false,
-            vacuum: false,
         })
         .await
         .unwrap_err();
     assert!(missing_err.to_string().contains("does-not-exist"));
 
-    // Remove the invalid row, run with vacuum=true, and confirm raw msb.db/WAL omit all sentinels.
+    // Remove the invalid row, re-run migration, and confirm automatic compaction omits all sentinels.
     sandbox_entity::Entity::delete_many()
         .filter(sandbox_entity::Column::Name.eq("e-invalid-row"))
         .exec(pools.write())
@@ -760,11 +759,11 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
         .migrate_secrets(&SecretMigrationOptions {
             sandbox: None,
             dry_run: false,
-            vacuum: true,
         })
         .await
         .unwrap();
-    assert!(compacted.vacuumed);
+    assert!(compacted.compacted);
+    assert!(compacted.compaction_message.is_none());
     assert_eq!(compacted.sandboxes_migrated, 0);
     assert_eq!(compacted.sandboxes_unchanged, 4);
     assert_sqlite_files_omit_plaintext(&home, &all_sentinels);

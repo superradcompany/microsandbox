@@ -23,7 +23,8 @@ pub use host::HostSecretStore;
 pub use managed::register_runtime_secret_cleaner;
 #[cfg(feature = "local")]
 pub use migrate::{
-    SandboxSecretMigration, SecretMigrationOptions, SecretMigrationReport, SecretMigrationStatus,
+    LegacySecretInventory, SandboxSecretMigration, SecretMigrationOptions, SecretMigrationReport,
+    SecretMigrationStatus,
 };
 
 #[cfg(feature = "local")]
