@@ -1,0 +1,36 @@
+{
+  "name": "@microsandbox/unkernel-runtime",
+  "version": "0.8.5",
+  "description": "Universal browser, mobile (iOS WKWebView / Android WebView), and Node runtime for Microsandbox agentd on unkernel (Linux-on-WebAssembly)",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@microsandbox/agent-client": "file:../agent-client/typescript",
+    "@microsandbox/protocol-client": "file:../protocol-client/typescript",
+    "cbor-x": "^1.6.0",
+    "unkernel": "0.3.0-261208-e33fa0c"
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.2",
+    "typescript": "^5.6.0"
+  }
+}

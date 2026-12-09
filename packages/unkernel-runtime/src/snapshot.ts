@@ -1,0 +1,106 @@
+// Mobile & browser VM snapshot persistence helpers.
+// Keeps iOS/Android WebView sandboxes under Jetsam memory limits by parking
+// and persisting guest memory to OPFS (or a custom native store) on background.
+
+import type { SnapshotStore } from "./types.js";
+
+/** In-memory [`SnapshotStore`] for tests and ephemeral tab reloads. */
+export class MemorySnapshotStore implements SnapshotStore {
+  private readonly blobs = new Map<string, Uint8Array>();
+
+  async save(id: string, encoded: Uint8Array): Promise<void> {
+    this.blobs.set(id, Uint8Array.from(encoded));
+  }
+
+  async load(id: string): Promise<Uint8Array | null> {
+    const found = this.blobs.get(id);
+    return found ? Uint8Array.from(found) : null;
+  }
+
+  async remove(id: string): Promise<void> {
+    this.blobs.delete(id);
+  }
+}
+
+/**
+ * Browser / mobile WebView [`SnapshotStore`] backed by the Origin Private File
+ * System (`navigator.storage.getDirectory()`).
+ */
+export class OpfsSnapshotStore implements SnapshotStore {
+  constructor(private readonly root: FileSystemDirectoryHandle) {}
+
+  static async open(subdir = "msb-snapshots"): Promise<OpfsSnapshotStore> {
+    const storage = globalThis.navigator?.storage;
+    if (!storage?.getDirectory) {
+      throw new Error("OPFS (navigator.storage.getDirectory) is unavailable in this environment");
+    }
+    const base = await storage.getDirectory();
+    const dir = await base.getDirectoryHandle(subdir, { create: true });
+    return new OpfsSnapshotStore(dir);
+  }
+
+  private filename(id: string): string {
+    return `${id.replace(/[^a-zA-Z0-9._-]/g, "_")}.snap`;
+  }
+
+  async save(id: string, encoded: Uint8Array): Promise<void> {
+    const fh = await this.root.getFileHandle(this.filename(id), { create: true });
+    const writable = await fh.createWritable();
+    await writable.write(new Uint8Array(encoded));
+    await writable.close();
+  }
+
+  async load(id: string): Promise<Uint8Array | null> {
+    try {
+      const fh = await this.root.getFileHandle(this.filename(id));
+      const file = await fh.getFile();
+      return new Uint8Array(await file.arrayBuffer());
+    } catch (err) {
+      if ((err as { name?: string } | null)?.name === "NotFoundError") return null;
+      throw err;
+    }
+  }
+
+  async remove(id: string): Promise<void> {
+    try {
+      await this.root.removeEntry(this.filename(id));
+    } catch (err) {
+      if ((err as { name?: string } | null)?.name === "NotFoundError") return;
+      throw err;
+    }
+  }
+}
+
+/**
+ * Wire mobile/browser background events (`visibilitychange` / `pagehide`) to a
+ * suspend callback so hidden sandboxes release RAM before iOS Jetsam kills the WebView.
+ *
+ * Returns an unsubscribe function.
+ */
+export function attachPageLifecycle(opts: {
+  onBackground: () => void | Promise<void>;
+  onForeground?: () => void | Promise<void>;
+}): () => void {
+  const doc = globalThis.document;
+  const win = globalThis.window;
+  if (!doc || !win) return () => {};
+
+  const onVisibility = () => {
+    if (doc.visibilityState === "hidden") {
+      void opts.onBackground();
+    } else if (doc.visibilityState === "visible") {
+      void opts.onForeground?.();
+    }
+  };
+  const onPageHide = () => {
+    void opts.onBackground();
+  };
+
+  doc.addEventListener("visibilitychange", onVisibility);
+  win.addEventListener("pagehide", onPageHide);
+
+  return () => {
+    doc.removeEventListener("visibilitychange", onVisibility);
+    win.removeEventListener("pagehide", onPageHide);
+  };
+}

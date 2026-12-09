@@ -48,34 +48,40 @@ export async function openVmdkExtentDisk(vmdkPath) {
 
   return {
     size: cursor,
-    sectorSize: SECTOR_SIZE,
+    blockSize: SECTOR_SIZE,
+    readOnly: true,
     flags: F_RO,
 
-    async read(offset, buf) {
-      let remaining = buf.length;
-      let dstPos = 0;
+    async read(offset, views) {
+      const list = Array.isArray(views) ? views : [views];
       let diskPos = offset;
 
-      while (remaining > 0) {
-        const ext = extents.find((e) => diskPos >= e.start && diskPos < e.end);
-        if (!ext) {
-          buf.fill(0, dstPos, dstPos + remaining);
-          return;
+      for (const buf of list) {
+        let remaining = buf.length;
+        let dstPos = 0;
+
+        while (remaining > 0) {
+          const ext = extents.find((e) => diskPos >= e.start && diskPos < e.end);
+          if (!ext) {
+            buf.fill(0, dstPos, dstPos + remaining);
+            diskPos += remaining;
+            break;
+          }
+          const inExtent = diskPos - ext.start;
+          const toRead = Math.min(remaining, ext.end - diskPos);
+          const { bytesRead } = await ext.handle.read(
+            buf,
+            dstPos,
+            toRead,
+            ext.fileOffset + inExtent,
+          );
+          if (bytesRead < toRead) {
+            buf.fill(0, dstPos + bytesRead, dstPos + toRead);
+          }
+          dstPos += toRead;
+          diskPos += toRead;
+          remaining -= toRead;
         }
-        const inExtent = diskPos - ext.start;
-        const toRead = Math.min(remaining, ext.end - diskPos);
-        const { bytesRead } = await ext.handle.read(
-          buf,
-          dstPos,
-          toRead,
-          ext.fileOffset + inExtent,
-        );
-        if (bytesRead < toRead) {
-          buf.fill(0, dstPos + bytesRead, dstPos + toRead);
-        }
-        dstPos += toRead;
-        diskPos += toRead;
-        remaining -= toRead;
       }
     },
 
