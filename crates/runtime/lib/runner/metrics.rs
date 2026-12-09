@@ -133,8 +133,8 @@ pub struct UnkernelMetricsSamplerSpec {
     pub interval_ms: NonZero<u64>,
     /// Configured vCPU ceiling; CPU readings are clamped to `max_cpus * 100`.
     pub max_cpus: u8,
-    /// Configured guest memory limit in bytes.
-    pub memory_limit_bytes: u64,
+    /// Configured guest memory limit in bytes (updated live on soft memory resize).
+    pub memory_limit_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Optional runtime network byte counters.
     pub network_metrics: Option<Box<dyn NetworkMetrics>>,
     /// Host path of the writable upper image, when one exists.
@@ -293,7 +293,7 @@ pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
         &writer,
         None,
         previous.sample,
-        memory_limit_bytes,
+        memory_limit_bytes.load(std::sync::atomic::Ordering::Acquire),
         network_metrics.as_deref(),
         upper_host_path,
     ) {
@@ -357,7 +357,7 @@ pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
             &writer,
             cpu_percent,
             current.sample,
-            memory_limit_bytes,
+            memory_limit_bytes.load(std::sync::atomic::Ordering::Acquire),
             network_metrics.as_deref(),
             upper_host_path,
         ) {

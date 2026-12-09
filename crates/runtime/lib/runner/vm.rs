@@ -3373,6 +3373,10 @@ fn run_unkernel_backend(
     })?;
 
     let worker_pid_atomic = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let shared_memory_limit_bytes = Arc::new(std::sync::atomic::AtomicU64::new(
+        u64::from(config.vm.memory_mib) * 1024 * 1024,
+    ));
+    let runtime_boot_id = retention.record().owner.runtime_boot_id.clone();
     let retention = Arc::new(std::sync::Mutex::new(retention));
 
     // Build configuration-capture evidence from admitted shares and block devices.
@@ -3477,7 +3481,11 @@ fn run_unkernel_backend(
 
         let control_handler = Arc::new(super::control::UnkernelControlHandler::new(
             config.vm.vcpus,
+            config.vm.max_cpus.max(config.vm.vcpus),
             config.vm.memory_mib,
+            config.vm.max_memory_mib.max(config.vm.memory_mib),
+            Arc::clone(&shared_memory_limit_bytes),
+            runtime_boot_id,
             checkpoints_dir,
             Some(worker_control_sock),
             Arc::clone(&worker_pid_atomic),
@@ -3557,7 +3565,7 @@ fn run_unkernel_backend(
                 worker_pid,
                 interval_ms,
                 max_cpus: config.vm.max_cpus.max(config.vm.vcpus),
-                memory_limit_bytes: u64::from(config.vm.memory_mib) * 1024 * 1024,
+                memory_limit_bytes: Arc::clone(&shared_memory_limit_bytes),
                 network_metrics,
                 upper_host_path: oci_upper_host_path(&config.vm),
             })

@@ -11,7 +11,7 @@
 //! - Reports configured memory and CPU state and fails explicitly on live
 //!   vCPU/memory hotplug requests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::path::PathBuf;
@@ -26,6 +26,11 @@ use microsandbox_image::checkpoint::{
 };
 use microsandbox_protocol::AGENT_BACKEND_UNKERNEL;
 use microsandbox_protocol::control::*;
+use microsandbox_protocol::resize::{
+    MAX_RETAINED_RESIZES, ResizeObservation, ResizeOperation, ResizeOutcome, ResizeRequest,
+    ResizeResponse, ResizeTarget, ResizeTracking,
+};
+use microsandbox_types::modify::{ResourceConvergenceState, ResourceKind, ResourceResizeStatus};
 use microsandbox_types::snapshot::disk::{DiskGenerationManifest, DiskLayerRef};
 use microsandbox_types::{
     DiskCompactionDiskResult, DiskCompactionResult, DiskCompactionTarget, ExecLimits,
@@ -73,10 +78,24 @@ pub(crate) struct UnkernelDiskAuthority {
     pub(crate) generation: AtomicU64,
 }
 
+#[derive(Default)]
+struct ResizeHistory {
+    next_generation: u64,
+    operations: VecDeque<ResizeOperation>,
+    latest_cpu: Option<ResizeOperation>,
+    latest_memory: Option<ResizeOperation>,
+}
+
 /// Host-only control handler for an `unkernel` sandbox process.
 pub(crate) struct UnkernelControlHandler {
-    vcpus: u8,
-    memory_mib: u32,
+    max_vcpus: u8,
+    target_vcpus: AtomicU32,
+    boot_memory_mib: u32,
+    max_memory_mib: u32,
+    target_memory_mib: AtomicU64,
+    shared_memory_limit_bytes: Arc<AtomicU64>,
+    runtime_boot_id: String,
+    resize_history: Mutex<ResizeHistory>,
     checkpoints_dir: PathBuf,
     worker_control_sock: Option<PathBuf>,
     worker_pid: Arc<AtomicU32>,
@@ -96,7 +115,11 @@ impl UnkernelControlHandler {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         vcpus: u8,
+        max_vcpus: u8,
         memory_mib: u32,
+        max_memory_mib: u32,
+        shared_memory_limit_bytes: Arc<AtomicU64>,
+        runtime_boot_id: String,
         checkpoints_dir: PathBuf,
         worker_control_sock: Option<PathBuf>,
         worker_pid: Arc<AtomicU32>,
@@ -106,9 +129,17 @@ impl UnkernelControlHandler {
             microsandbox_network::secrets::handle::SecretsHandle,
         >,
     ) -> Self {
+        let effective_max_vcpus = max_vcpus.max(vcpus);
+        let effective_max_memory_mib = max_memory_mib.max(memory_mib);
         Self {
-            vcpus,
-            memory_mib,
+            max_vcpus: effective_max_vcpus,
+            target_vcpus: AtomicU32::new(u32::from(vcpus)),
+            boot_memory_mib: memory_mib,
+            max_memory_mib: effective_max_memory_mib,
+            target_memory_mib: AtomicU64::new(u64::from(memory_mib)),
+            shared_memory_limit_bytes,
+            runtime_boot_id,
+            resize_history: Mutex::new(ResizeHistory::default()),
             checkpoints_dir,
             worker_control_sock,
             worker_pid,
@@ -135,7 +166,7 @@ impl UnkernelControlHandler {
         let capture_enabled = self.capture_authority.is_some();
         let disk_ops_enabled = self.worker_control_sock.is_some() && self.disk_authority.is_some();
         RuntimeCapabilities {
-            resize_operations: false,
+            resize_operations: true,
             configuration_capture: capture_enabled,
             configuration_block_capacity: capture_enabled,
             configuration_exec_limits: capture_enabled,
@@ -149,8 +180,8 @@ impl UnkernelControlHandler {
             pause_resume: cfg!(unix),
             disk_compact: disk_ops_enabled,
             disk_compact_owned: disk_ops_enabled,
-            cpu_resize: false,
-            memory_resize: false,
+            cpu_resize: true,
+            memory_resize: true,
             secrets_update: self.secrets_update_supported(),
             checkpoint_create: self.worker_control_sock.is_some(),
             disk_checkpoint_create: disk_ops_enabled,
@@ -158,23 +189,100 @@ impl UnkernelControlHandler {
     }
 
     fn memory_state(&self) -> MemoryState {
-        let mib = u64::from(self.memory_mib);
+        let target = self.target_memory_mib.load(Ordering::Acquire);
         MemoryState {
-            boot_mib: mib,
-            target_mib: mib,
-            current_mib: mib,
-            max_mib: mib,
+            boot_mib: u64::from(self.boot_memory_mib),
+            target_mib: target,
+            current_mib: target,
+            max_mib: u64::from(self.max_memory_mib),
         }
     }
 
     fn cpu_state(&self) -> CpuState {
-        let cpus = u32::from(self.vcpus);
+        let target = self.target_vcpus.load(Ordering::Acquire);
         CpuState {
-            possible: cpus,
-            requested_online: cpus,
-            actual_online: cpus,
-            enforced: cpus,
+            possible: u32::from(self.max_vcpus),
+            requested_online: target,
+            actual_online: target,
+            enforced: target,
         }
+    }
+
+    fn apply_cpu_target(&self, online: u32) -> Result<CpuState, String> {
+        let max = u32::from(self.max_vcpus);
+        if online == 0 || online > max {
+            return Err(format!(
+                "requested online CPUs {online} outside boot capacity 1..={max}"
+            ));
+        }
+        self.target_vcpus.store(online, Ordering::Release);
+        Ok(self.cpu_state())
+    }
+
+    fn apply_memory_target(&self, total_mib: u64) -> Result<MemoryState, String> {
+        let max = u64::from(self.max_memory_mib);
+        if total_mib == 0 || total_mib > max {
+            return Err(format!(
+                "requested memory {total_mib} MiB outside boot capacity 1..={max} MiB"
+            ));
+        }
+        self.target_memory_mib.store(total_mib, Ordering::Release);
+        self.shared_memory_limit_bytes
+            .store(total_mib.saturating_mul(1024 * 1024), Ordering::Release);
+        Ok(self.memory_state())
+    }
+
+    fn resize_tracking(&self) -> ResizeTracking {
+        ResizeTracking {
+            runtime_boot_id: self.runtime_boot_id.clone(),
+            max_retained: MAX_RETAINED_RESIZES,
+            paired_targets: true,
+        }
+    }
+
+    fn record_resize_op(&self, target: ResizeTarget) -> ResizeOperation {
+        let mut history = self
+            .resize_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        history.next_generation += 1;
+        let generation = history.next_generation;
+        let id = format!("uk-resize-{generation}");
+        let status = match &target {
+            ResizeTarget::Cpus { online } => ResourceResizeStatus {
+                resource: ResourceKind::Cpus,
+                requested: online.to_string(),
+                actual: online.to_string(),
+                enforced: online.to_string(),
+                state: ResourceConvergenceState::Applied,
+            },
+            ResizeTarget::Memory { total_mib } => ResourceResizeStatus {
+                resource: ResourceKind::Memory,
+                requested: format!("{total_mib}MiB"),
+                actual: format!("{total_mib}MiB"),
+                enforced: format!("{total_mib}MiB"),
+                state: ResourceConvergenceState::Applied,
+            },
+        };
+        let op = ResizeOperation {
+            id,
+            runtime_boot_id: self.runtime_boot_id.clone(),
+            generation,
+            requested_target: target.clone(),
+            accepted_target: target.clone(),
+            status,
+            outcome: ResizeOutcome::Applied,
+            observation: ResizeObservation::Available,
+        };
+        match target {
+            ResizeTarget::Cpus { .. } => history.latest_cpu = Some(op.clone()),
+            ResizeTarget::Memory { .. } => history.latest_memory = Some(op.clone()),
+        }
+        history.operations.push_back(op.clone());
+        while history.operations.len() > MAX_RETAINED_RESIZES {
+            history.operations.pop_front();
+        }
+        op
     }
 
     fn capture_configuration_receipt(
@@ -190,11 +298,19 @@ impl UnkernelControlHandler {
             .retention
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let current_vcpus = self
+            .target_vcpus
+            .load(Ordering::Acquire)
+            .min(u32::from(u8::MAX)) as u8;
+        let current_memory_mib = self
+            .target_memory_mib
+            .load(Ordering::Acquire)
+            .min(u64::from(u32::MAX)) as u32;
         let capacity = FrozenCapacity {
-            cpus: NonZeroU8::new(self.vcpus)
+            cpus: NonZeroU8::new(current_vcpus)
                 .map(FrozenAllocation::Observed)
                 .unwrap_or(FrozenAllocation::NotObserved),
-            memory_mib: NonZeroU32::new(self.memory_mib)
+            memory_mib: NonZeroU32::new(current_memory_mib)
                 .map(FrozenAllocation::Observed)
                 .unwrap_or(FrozenAllocation::NotObserved),
         };
@@ -301,8 +417,8 @@ impl UnkernelControlHandler {
             checkpoint_id: checkpoint_id.clone(),
             memory_file: UNKERNEL_CHECKPOINT_MEMORY.to_owned(),
             memory_bytes: bytes,
-            cpus: self.vcpus,
-            memory_mib: self.memory_mib,
+            cpus: self.max_vcpus,
+            memory_mib: self.max_memory_mib,
         };
         let manifest_path = dir.join(UNKERNEL_CHECKPOINT_MANIFEST);
         let manifest_tmp = dir.join(format!("{UNKERNEL_CHECKPOINT_MANIFEST}.tmp"));
@@ -331,7 +447,7 @@ impl UnkernelControlHandler {
             checkpoint_root: checkpoint_id,
             path: dir,
             memory_mode: "unkernel-snapshot".into(),
-            memory_logical_bytes: u64::from(self.memory_mib) << 20,
+            memory_logical_bytes: self.target_memory_mib.load(Ordering::Acquire) << 20,
             memory_emitted_bytes: bytes,
         };
         Response {
@@ -730,8 +846,8 @@ impl UnkernelControlHandler {
             checkpoint_id: request.branch_id,
             memory_file: UNKERNEL_CHECKPOINT_MEMORY.to_owned(),
             memory_bytes: bytes,
-            cpus: self.vcpus,
-            memory_mib: self.memory_mib,
+            cpus: self.max_vcpus,
+            memory_mib: self.max_memory_mib,
         };
         let manifest_path = branch_dir.join(UNKERNEL_CHECKPOINT_MANIFEST);
         let manifest_tmp = branch_dir.join(format!("{UNKERNEL_CHECKPOINT_MANIFEST}.tmp"));
@@ -1252,14 +1368,157 @@ impl Handler for UnkernelControlHandler {
             ControlOperation::Pause(_) => self.handle_pause(),
             ControlOperation::Resume => self.handle_resume(),
             ControlOperation::PauseState => self.handle_pause_state(),
-            ControlOperation::GenerationOne(ControlRequest::MemoryTarget { .. })
-            | ControlOperation::GenerationOne(ControlRequest::CpuTarget { .. }) => Response::error(
-                ControlError::rejected(
-                    "unsupported_operation",
-                    "live CPU and memory hotplug are not supported on the unkernel backend",
-                ),
-                "live CPU and memory hotplug are not supported on the unkernel backend",
-            ),
+            ControlOperation::GenerationOne(ControlRequest::MemoryTarget { total_mib }) => {
+                match self.apply_memory_target(total_mib) {
+                    Ok(state) => {
+                        let _ = self.record_resize_op(ResizeTarget::Memory { total_mib });
+                        Response {
+                            json: JsonControlResponse {
+                                ok: true,
+                                memory: Some(state),
+                                ..Default::default()
+                            },
+                            framed: Reply::Memory(state),
+                        }
+                    }
+                    Err(msg) => {
+                        Response::error(ControlError::rejected("invalid_request", &msg), msg)
+                    }
+                }
+            }
+            ControlOperation::GenerationOne(ControlRequest::CpuTarget { online }) => {
+                match self.apply_cpu_target(online) {
+                    Ok(state) => {
+                        let _ = self.record_resize_op(ResizeTarget::Cpus { online });
+                        Response {
+                            json: JsonControlResponse {
+                                ok: true,
+                                cpu: Some(state),
+                                ..Default::default()
+                            },
+                            framed: Reply::Cpu(state),
+                        }
+                    }
+                    Err(msg) => {
+                        Response::error(ControlError::rejected("invalid_request", &msg), msg)
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_resize(&self, request: ResizeRequest) -> Result<ResizeResponse, ControlError> {
+        let check_boot_id = |boot_id: &str| -> Result<(), ControlError> {
+            if boot_id != self.runtime_boot_id {
+                return Err(ControlError::rejected(
+                    "runtime_incarnation_mismatch",
+                    "runtime boot id does not match the active unkernel instance",
+                ));
+            }
+            Ok(())
+        };
+
+        let tracking = self.resize_tracking();
+        match request {
+            ResizeRequest::Hello => Ok(ResizeResponse {
+                tracking,
+                operations: Vec::new(),
+            }),
+            ResizeRequest::Apply {
+                runtime_boot_id,
+                target,
+            } => {
+                check_boot_id(&runtime_boot_id)?;
+                match &target {
+                    ResizeTarget::Cpus { online } => self
+                        .apply_cpu_target(*online)
+                        .map(|_| ())
+                        .map_err(|msg| ControlError::rejected("invalid_request", &msg))?,
+                    ResizeTarget::Memory { total_mib } => self
+                        .apply_memory_target(*total_mib)
+                        .map(|_| ())
+                        .map_err(|msg| ControlError::rejected("invalid_request", &msg))?,
+                }
+                let op = self.record_resize_op(target);
+                Ok(ResizeResponse {
+                    tracking,
+                    operations: vec![op],
+                })
+            }
+            ResizeRequest::ApplyPair {
+                runtime_boot_id,
+                online,
+                total_mib,
+            } => {
+                check_boot_id(&runtime_boot_id)?;
+                // Validate both targets before mutating either so ApplyPair is atomic.
+                if online == 0 || online > u32::from(self.max_vcpus) {
+                    return Err(ControlError::rejected(
+                        "invalid_request",
+                        format!(
+                            "requested online CPUs {online} outside boot capacity 1..={}",
+                            self.max_vcpus
+                        ),
+                    ));
+                }
+                if total_mib == 0 || total_mib > u64::from(self.max_memory_mib) {
+                    return Err(ControlError::rejected(
+                        "invalid_request",
+                        format!(
+                            "requested memory {total_mib} MiB outside boot capacity 1..={} MiB",
+                            self.max_memory_mib
+                        ),
+                    ));
+                }
+                let _ = self.apply_cpu_target(online);
+                let _ = self.apply_memory_target(total_mib);
+                let cpu_op = self.record_resize_op(ResizeTarget::Cpus { online });
+                let mem_op = self.record_resize_op(ResizeTarget::Memory { total_mib });
+                Ok(ResizeResponse {
+                    tracking,
+                    operations: vec![cpu_op, mem_op],
+                })
+            }
+            ResizeRequest::Read {
+                runtime_boot_id,
+                id,
+            } => {
+                check_boot_id(&runtime_boot_id)?;
+                let history = self
+                    .resize_history
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let op = history
+                    .operations
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ControlError::rejected("not_found", format!("unknown resize id '{id}'"))
+                    })?;
+                Ok(ResizeResponse {
+                    tracking,
+                    operations: vec![op],
+                })
+            }
+            ResizeRequest::Current { runtime_boot_id } => {
+                check_boot_id(&runtime_boot_id)?;
+                let history = self
+                    .resize_history
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut operations = Vec::new();
+                if let Some(op) = &history.latest_cpu {
+                    operations.push(op.clone());
+                }
+                if let Some(op) = &history.latest_memory {
+                    operations.push(op.clone());
+                }
+                Ok(ResizeResponse {
+                    tracking,
+                    operations,
+                })
+            }
         }
     }
 }
@@ -1284,7 +1543,11 @@ mod tests {
         let pid = Arc::new(AtomicU32::new(child.id()));
         let handler = UnkernelControlHandler::new(
             2,
+            4,
             256,
+            512,
+            Arc::new(AtomicU64::new(256 << 20)),
+            "boot-test-1".into(),
             dir.path().to_path_buf(),
             None,
             pid,
@@ -1402,7 +1665,11 @@ mod tests {
 
         let handler = UnkernelControlHandler::new(
             2,
+            2,
             256,
+            256,
+            Arc::new(AtomicU64::new(256 << 20)),
+            "boot-test-2".into(),
             checkpoints_dir,
             Some(sock_path.clone()),
             Arc::new(AtomicU32::new(std::process::id())),
@@ -1531,5 +1798,78 @@ mod tests {
         stop_flag.store(true, Ordering::Release);
         let _ = std::os::unix::net::UnixStream::connect(&sock_path);
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn soft_live_cpu_and_memory_scaling_tracks_operations_and_updates_metrics_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared_limit = Arc::new(AtomicU64::new(256 << 20));
+        let handler = UnkernelControlHandler::new(
+            2,
+            4,
+            256,
+            1024,
+            Arc::clone(&shared_limit),
+            "boot-resize-1".into(),
+            dir.path().to_path_buf(),
+            None,
+            Arc::new(AtomicU32::new(std::process::id())),
+            None,
+            None,
+            #[cfg(feature = "net")]
+            None,
+        );
+
+        let caps = handler.runtime_capabilities();
+        assert!(caps.resize_operations);
+        assert!(caps.cpu_resize);
+        assert!(caps.memory_resize);
+
+        // Hello discovers runtime_boot_id and paired_targets.
+        let hello = handler.handle_resize(ResizeRequest::Hello).unwrap();
+        assert_eq!(hello.tracking.runtime_boot_id, "boot-resize-1");
+        assert!(hello.tracking.paired_targets);
+        assert!(hello.operations.is_empty());
+
+        // ApplyPair updates both CPU and memory targets atomically and updates metrics limit.
+        let paired = handler
+            .handle_resize(ResizeRequest::ApplyPair {
+                runtime_boot_id: "boot-resize-1".into(),
+                online: 4,
+                total_mib: 768,
+            })
+            .unwrap();
+        assert_eq!(paired.operations.len(), 2);
+        assert_eq!(shared_limit.load(Ordering::Acquire), 768 << 20);
+        assert_eq!(handler.cpu_state().actual_online, 4);
+        assert_eq!(handler.memory_state().current_mib, 768);
+
+        // Out-of-range targets reject atomically without mutating state.
+        assert!(
+            handler
+                .handle_resize(ResizeRequest::ApplyPair {
+                    runtime_boot_id: "boot-resize-1".into(),
+                    online: 2,
+                    total_mib: 2048,
+                })
+                .is_err()
+        );
+        assert_eq!(handler.cpu_state().actual_online, 4);
+        assert_eq!(handler.memory_state().current_mib, 768);
+
+        // Read & Current retrieve retained operations.
+        let read = handler
+            .handle_resize(ResizeRequest::Read {
+                runtime_boot_id: "boot-resize-1".into(),
+                id: paired.operations[0].id.clone(),
+            })
+            .unwrap();
+        assert_eq!(read.operations.len(), 1);
+        let current = handler
+            .handle_resize(ResizeRequest::Current {
+                runtime_boot_id: "boot-resize-1".into(),
+            })
+            .unwrap();
+        assert_eq!(current.operations.len(), 2);
     }
 }

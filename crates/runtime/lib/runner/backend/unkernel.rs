@@ -461,11 +461,14 @@ impl UnkernelBackend {
             None => Self::resolve_restore_snapshot(config)?,
         };
 
+        let effective_cpus = config.vm.max_cpus.max(config.vm.vcpus);
+        let effective_memory_mib = config.vm.max_memory_mib.max(config.vm.memory_mib);
+
         let spec = UnkernelLaunchSpec {
             agentd_bin: endpoints.agentd_bin.clone(),
             cmdline: cmdline_parts.join(" "),
-            cpus: config.vm.vcpus,
-            memory_mib: config.vm.memory_mib,
+            cpus: effective_cpus,
+            memory_mib: effective_memory_mib,
             disks,
             shares,
             control_port: AGENT_VSOCK_CONTROL_PORT_DEFAULT,
@@ -894,25 +897,18 @@ impl VmBackend for UnkernelBackend {
             resolve_unkernel_checkpoint_dir(&restore.closure)?;
         }
 
-        if vm.vcpus == 0 || vm.vcpus > UNKERNEL_MAX_CPUS {
+        let effective_max_cpus = vm.max_cpus.max(vm.vcpus);
+        if vm.vcpus == 0 || effective_max_cpus > UNKERNEL_MAX_CPUS {
             return Err(RuntimeError::Custom(format!(
-                "unkernel backend supports 1..={UNKERNEL_MAX_CPUS} vCPUs, got {}",
-                vm.vcpus
-            )));
-        }
-
-        if vm.max_cpus > vm.vcpus {
-            return Err(RuntimeError::Custom(format!(
-                "unkernel backend does not support live CPU hotplug (vcpus={}, max_cpus={})",
+                "unkernel backend supports 1..={UNKERNEL_MAX_CPUS} vCPUs, got vcpus={} max_cpus={}",
                 vm.vcpus, vm.max_cpus
             )));
         }
 
-        if vm.max_memory_mib > vm.memory_mib {
-            return Err(RuntimeError::Custom(format!(
-                "unkernel backend does not support live memory hotplug (memory_mib={}, max_memory_mib={})",
-                vm.memory_mib, vm.max_memory_mib
-            )));
+        if vm.memory_mib == 0 {
+            return Err(RuntimeError::Custom(
+                "unkernel backend requires memory_mib > 0".into(),
+            ));
         }
 
         if vm.thp != TransparentHugePagePolicy::default() {
@@ -1718,25 +1714,27 @@ mod tests {
                 .contains("nested virtualization")
         );
 
-        let mut hotplug_cpu = minimal_config(dir.path());
-        hotplug_cpu.vm.max_cpus = 4;
+        let mut soft_scale_cpu = minimal_config(dir.path());
+        soft_scale_cpu.vm.max_cpus = 4;
+        assert!(backend.validate(&soft_scale_cpu).is_ok());
+        let plan = backend.translate(&soft_scale_cpu, &endpoints()).unwrap();
+        assert_eq!(plan.spec.cpus, 4);
+
+        let mut too_many_cpus = minimal_config(dir.path());
+        too_many_cpus.vm.max_cpus = UNKERNEL_MAX_CPUS + 1;
         assert!(
             backend
-                .validate(&hotplug_cpu)
+                .validate(&too_many_cpus)
                 .unwrap_err()
                 .to_string()
-                .contains("CPU hotplug")
+                .contains("vCPUs")
         );
 
-        let mut hotplug_mem = minimal_config(dir.path());
-        hotplug_mem.vm.max_memory_mib = 1024;
-        assert!(
-            backend
-                .validate(&hotplug_mem)
-                .unwrap_err()
-                .to_string()
-                .contains("memory hotplug")
-        );
+        let mut soft_scale_mem = minimal_config(dir.path());
+        soft_scale_mem.vm.max_memory_mib = 1024;
+        assert!(backend.validate(&soft_scale_mem).is_ok());
+        let mem_plan = backend.translate(&soft_scale_mem, &endpoints()).unwrap();
+        assert_eq!(mem_plan.spec.memory_mib, 1024);
 
         let mut dgram = minimal_config(dir.path());
         dgram.vm.vsock[0].socket_type = VsockSocketType::Dgram;
