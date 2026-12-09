@@ -318,6 +318,9 @@ pub(crate) async fn stage_patch_secrets_for_modify(
                 continue;
             }
             let reference = format_managed_reference(&catalog_uuid, &owner_uuid, &random_uuid_v4());
+            // Track the fresh UUID reference before writing so rollback removes any entry left
+            // behind if `set` fails after publishing (for example on directory sync).
+            guard.references.push(reference.clone());
             let store_ref = guard.store.as_ref().expect("staged guard owns store");
             if let Err(error) =
                 store_ref.set(SecretNamespace::Managed, &reference, spec.value.as_bytes())
@@ -327,7 +330,6 @@ pub(crate) async fn stage_patch_secrets_for_modify(
                     spec.name
                 )));
             }
-            guard.references.push(reference.clone());
             spec.value = Zeroizing::new(String::new());
             spec.source = Some(SecretSource::store(reference));
         }
@@ -559,6 +561,9 @@ fn stage_secret_entries(
                 )));
             }
             let reference = format_managed_reference(catalog_uuid, owner_uuid, &random_uuid_v4());
+            // Track the fresh UUID reference before writing so rollback removes any entry left
+            // behind if `set` fails after publishing (for example on directory sync).
+            staged.push(reference.clone());
             if let Err(error) =
                 store.set(SecretNamespace::Managed, &reference, entry.value.as_bytes())
             {
@@ -568,7 +573,6 @@ fn stage_secret_entries(
                     entry.env_var
                 )));
             }
-            staged.push(reference.clone());
             entry.value = Zeroizing::new(String::new());
             entry.source = Some(SecretSource::store(reference));
         } else if is_branch
@@ -587,6 +591,7 @@ fn stage_secret_entries(
             };
             let child_reference =
                 format_managed_reference(catalog_uuid, owner_uuid, &random_uuid_v4());
+            staged.push(child_reference.clone());
             if let Err(error) =
                 store.set(SecretNamespace::Managed, &child_reference, value.as_bytes())
             {
@@ -596,7 +601,6 @@ fn stage_secret_entries(
                     entry.env_var
                 )));
             }
-            staged.push(child_reference.clone());
             entry.source = Some(SecretSource::store(child_reference));
         }
     }
