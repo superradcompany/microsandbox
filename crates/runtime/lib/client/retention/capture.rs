@@ -151,6 +151,20 @@ impl<'a> ConfigurationCaptureContext<'a> {
         vm: &msb_krun::VmControl,
         frozen: Option<&microsandbox_protocol::resources::ObservedResources>,
     ) -> io::Result<ConfigurationCaptureObservation<'a>> {
+        let capacity = frozen
+            .filter(|_| self.observe_resources)
+            .map(|guest| frozen_capacity(vm, guest));
+        self.observe_with_provider(|id| vm.block_capacity_bytes(id).ok().flatten(), capacity)
+            .await
+    }
+
+    /// Observe live configuration evidence using backend-neutral block capacity
+    /// and frozen resource providers (used by both `libkrun` and `unkernel`).
+    pub(crate) async fn observe_with_provider(
+        &self,
+        block_capacity: impl Fn(&str) -> Option<u64>,
+        capacity: Option<FrozenCapacity>,
+    ) -> io::Result<ConfigurationCaptureObservation<'a>> {
         let selected = self.journal.select_live_configuration(self.db).await?;
         let scripts = ScriptBackingObservation::observe(
             self.runtime_script_root,
@@ -185,7 +199,7 @@ impl<'a> ConfigurationCaptureContext<'a> {
                 if mount.get("type").and_then(serde_json::Value::as_str) == Some("Named")
                     && let Some(path) = mount.get("guest").and_then(serde_json::Value::as_str)
                     && let Some(id) = devices.get(path)
-                    && let Ok(Some(bytes)) = vm.block_capacity_bytes(id)
+                    && let Some(bytes) = block_capacity(id)
                 {
                     storage.record_block(path, bytes);
                 }
@@ -194,9 +208,7 @@ impl<'a> ConfigurationCaptureContext<'a> {
         Ok(ConfigurationCaptureObservation {
             storage,
             exec_limits: self.exec_limits,
-            capacity: frozen
-                .filter(|_| self.observe_resources)
-                .map(|guest| frozen_capacity(vm, guest)),
+            capacity: capacity.filter(|_| self.observe_resources),
             init,
             scripts,
             sandbox_directory,

@@ -11,23 +11,44 @@
 //! - Reports configured memory and CPU state and fails explicitly on live
 //!   vCPU/memory hotplug requests.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use microsandbox_db::DbWriteConnection;
 use microsandbox_protocol::AGENT_BACKEND_UNKERNEL;
 use microsandbox_protocol::control::*;
+use microsandbox_types::ExecLimits;
 
 use super::handler::{Handler, Reply, Response};
 use crate::backend::{
     UNKERNEL_CHECKPOINT_MANIFEST, UNKERNEL_CHECKPOINT_MEMORY, UnkernelBackend,
     UnkernelCheckpointManifest,
 };
+use crate::retention::{
+    ConfigurationCaptureContext, FrozenAllocation, FrozenCapacity, MountedStorageEvidence,
+    RetentionJournal,
+};
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Optional configuration-capture authority for producing SHA-256-bound
+/// private configuration receipts alongside `unkernel` checkpoints.
+pub(crate) struct UnkernelCaptureAuthority {
+    pub(crate) retention: Arc<Mutex<RetentionJournal>>,
+    pub(crate) db: DbWriteConnection,
+    pub(crate) tokio_handle: tokio::runtime::Handle,
+    pub(crate) runtime_script_root: Option<fs::File>,
+    pub(crate) storage: MountedStorageEvidence,
+    pub(crate) block_mounts: BTreeMap<String, String>,
+    pub(crate) disk_paths: BTreeMap<String, PathBuf>,
+    pub(crate) exec_limits: Option<ExecLimits>,
+}
 
 /// Host-only control handler for an `unkernel` sandbox process.
 pub(crate) struct UnkernelControlHandler {
@@ -37,6 +58,7 @@ pub(crate) struct UnkernelControlHandler {
     worker_control_sock: Option<PathBuf>,
     worker_pid: Arc<AtomicU32>,
     paused: Mutex<bool>,
+    capture_authority: Option<UnkernelCaptureAuthority>,
     #[cfg(feature = "net")]
     secrets: Option<microsandbox_network::secrets::handle::SecretsHandle>,
 }
@@ -53,6 +75,7 @@ impl UnkernelControlHandler {
         checkpoints_dir: PathBuf,
         worker_control_sock: Option<PathBuf>,
         worker_pid: Arc<AtomicU32>,
+        capture_authority: Option<UnkernelCaptureAuthority>,
         #[cfg(feature = "net")] secrets: Option<
             microsandbox_network::secrets::handle::SecretsHandle,
         >,
@@ -64,6 +87,7 @@ impl UnkernelControlHandler {
             worker_control_sock,
             worker_pid,
             paused: Mutex::new(false),
+            capture_authority,
             #[cfg(feature = "net")]
             secrets,
         }
@@ -81,13 +105,14 @@ impl UnkernelControlHandler {
     }
 
     fn runtime_capabilities(&self) -> RuntimeCapabilities {
+        let capture_enabled = self.capture_authority.is_some();
         RuntimeCapabilities {
             resize_operations: false,
-            configuration_capture: false,
-            configuration_block_capacity: false,
-            configuration_exec_limits: false,
-            configuration_freeze_resources: false,
-            configuration_storage: false,
+            configuration_capture: capture_enabled,
+            configuration_block_capacity: capture_enabled,
+            configuration_exec_limits: capture_enabled,
+            configuration_freeze_resources: capture_enabled,
+            configuration_storage: capture_enabled,
             root_disk_grow: false,
             guest_flush_policy: false,
             optional_disk_integrity: false,
@@ -122,6 +147,57 @@ impl UnkernelControlHandler {
             actual_online: cpus,
             enforced: cpus,
         }
+    }
+
+    fn capture_configuration_receipt(
+        &self,
+        checkpoint_id: &str,
+        capture_root: &str,
+    ) -> Result<Option<ConfigurationCaptureReceipt>, String> {
+        let Some(authority) = &self.capture_authority else {
+            return Ok(None);
+        };
+
+        let journal = authority
+            .retention
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let capacity = FrozenCapacity {
+            cpus: NonZeroU8::new(self.vcpus)
+                .map(FrozenAllocation::Observed)
+                .unwrap_or(FrozenAllocation::NotObserved),
+            memory_mib: NonZeroU32::new(self.memory_mib)
+                .map(FrozenAllocation::Observed)
+                .unwrap_or(FrozenAllocation::NotObserved),
+        };
+        let ctx = ConfigurationCaptureContext::new(
+            &journal,
+            &authority.db,
+            authority.runtime_script_root.as_ref(),
+            Some(&authority.storage),
+            Some(&authority.block_mounts),
+            authority.exec_limits,
+            true,
+        );
+        let prepared = authority
+            .tokio_handle
+            .block_on(async {
+                let observation = ctx
+                    .observe_with_provider(
+                        |id| {
+                            authority
+                                .disk_paths
+                                .get(id)
+                                .and_then(|path| fs::metadata(path).ok())
+                                .map(|meta| meta.len())
+                        },
+                        Some(capacity),
+                    )
+                    .await?;
+                observation.prepare(checkpoint_id, capture_root).await
+            })
+            .map_err(|err| format!("prepare configuration capture receipt: {err}"))?;
+        Ok(Some(prepared.publish()))
     }
 
     fn handle_checkpoint_create(&self, request: CheckpointCreate) -> Response {
@@ -213,8 +289,16 @@ impl UnkernelControlHandler {
             return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
         }
 
+        let configuration = match self.capture_configuration_receipt(&checkpoint_id, &checkpoint_id)
+        {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                return Response::error(ControlError::rejected("checkpoint_failed", &err), err);
+            }
+        };
+
         let state = CheckpointState {
-            configuration: None,
+            configuration,
             checkpoint_id: checkpoint_id.clone(),
             checkpoint_root: checkpoint_id,
             path: dir,
@@ -432,6 +516,7 @@ mod tests {
             dir.path().to_path_buf(),
             None,
             pid,
+            None,
             #[cfg(feature = "net")]
             None,
         );

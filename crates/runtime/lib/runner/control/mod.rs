@@ -29,7 +29,7 @@ pub use server::spawn_control_listener;
 #[cfg(unix)]
 pub(crate) use server::spawn_control_listener_with_handler;
 #[cfg(unix)]
-pub(crate) use unkernel::UnkernelControlHandler;
+pub(crate) use unkernel::{UnkernelCaptureAuthority, UnkernelControlHandler};
 
 mod executor;
 mod legacy;

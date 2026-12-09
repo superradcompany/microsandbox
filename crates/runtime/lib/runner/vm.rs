@@ -3373,8 +3373,54 @@ fn run_unkernel_backend(
     })?;
 
     let worker_pid_atomic = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let retention = Arc::new(std::sync::Mutex::new(retention));
 
-    // Serve the host control socket (capabilities, CPU/memory state, pause/resume, live secrets, unkernel checkpoints).
+    // Build configuration-capture evidence from admitted shares and block devices.
+    let capture_authority = {
+        let mut fs_inventory = super::storage_observation::MountedFilesystemInventory::default();
+        for share in &plan.spec.shares {
+            match share {
+                crate::backend::UnkernelShareSpec::Directory { tag, .. } => {
+                    fs_inventory.record_available(
+                        tag,
+                        super::storage_observation::MountedFilesystemKind::Directory,
+                        None,
+                    );
+                }
+                crate::backend::UnkernelShareSpec::SingleFile { tag, .. } => {
+                    fs_inventory.record_available(
+                        tag,
+                        super::storage_observation::MountedFilesystemKind::File,
+                        None,
+                    );
+                }
+            }
+        }
+        let storage = fs_inventory.guest_evidence(&plan.bootstrap);
+        let block_mounts =
+            super::storage_observation::managed_block_mounts(&config.vm.disks, &plan.bootstrap);
+        let disk_paths = config
+            .vm
+            .disks
+            .iter()
+            .map(|disk| (disk.id.clone(), disk.host.clone()))
+            .collect();
+        let runtime_script_root = std::fs::File::open(guest_dir.join("scripts")).ok();
+
+        super::control::UnkernelCaptureAuthority {
+            retention: Arc::clone(&retention),
+            db: db.clone(),
+            tokio_handle: tokio_rt.handle().clone(),
+            runtime_script_root,
+            storage,
+            block_mounts,
+            disk_paths,
+            exec_limits: plan.bootstrap.exec_limits,
+        }
+    };
+
+    // Serve the host control socket (capabilities, CPU/memory state, pause/resume, live secrets,
+    // configuration capture, and unkernel checkpoints).
     {
         let host_control_sock = crate::control::control_socket_path_for(&config.agent_sock_path);
         let checkpoints_dir = config
@@ -3388,6 +3434,7 @@ fn run_unkernel_backend(
             checkpoints_dir,
             Some(worker_control_sock),
             Arc::clone(&worker_pid_atomic),
+            Some(capture_authority),
             #[cfg(feature = "net")]
             network_secrets_handle.clone(),
         ));
@@ -3524,10 +3571,20 @@ fn run_unkernel_backend(
     let relay_exit = exit_handle.clone();
     let relay_reason = Arc::clone(&exit_reason);
     let relay_sandbox_name = config.sandbox_name.clone();
+    let relay_retention = Arc::clone(&retention);
+    let relay_retention_source = config.retention_source.clone();
     tokio_rt.spawn(async move {
         let ready = tokio::task::spawn_blocking(move || {
             let mut relay = relay;
             relay.wait_ready()?;
+            let mut journal = relay_retention.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = journal.confirm_start(
+                relay_retention_source.map(|source| source.configuration),
+                Some(microsandbox_protocol::init_observation::InitObservation::Builtin),
+            ) {
+                tracing::warn!(%err, "failed to confirm unkernel activation in retention journal");
+            }
+            drop(journal);
             Ok::<_, RuntimeError>(relay)
         })
         .await;
@@ -3749,7 +3806,13 @@ fn run_unkernel_backend(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| config.runtime_dir.clone());
-    let retention_boot = retention.record().owner.runtime_boot_id.clone();
+    let retention_boot = retention
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record()
+        .owner
+        .runtime_boot_id
+        .clone();
 
     let exit_code = match &worker_result {
         Ok(status) => status
