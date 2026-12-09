@@ -308,7 +308,8 @@ async fn large_reply_then_upgrade_during_pending_dns(body_len: usize, before_dns
     seen.await.unwrap();
 
     fixture.expire().await;
-    fixture.delay.store(200, Ordering::SeqCst);
+    // Well under the upstream client's 300 ms timeout, which fails the check.
+    fixture.delay.store(100, Ordering::SeqCst);
     from_guest
         .send(Bytes::from_static(WS_REQUEST))
         .await
@@ -322,9 +323,15 @@ async fn large_reply_then_upgrade_during_pending_dns(body_len: usize, before_dns
     .unwrap();
     send_reply.send(()).unwrap();
     let mut received = 0;
+    // Bytes that reached the guest before the DNS answer was sent.
+    let mut before_answer = None;
     tokio::time::timeout(Duration::from_secs(5), async {
         while received < reply_len {
-            received += to_guest.recv().await.unwrap().len();
+            let len = to_guest.recv().await.unwrap().len();
+            if before_answer.is_none() && fixture.answers.load(Ordering::SeqCst) > 1 {
+                before_answer = Some(received);
+            }
+            received += len;
         }
     })
     .await
@@ -333,6 +340,10 @@ async fn large_reply_then_upgrade_during_pending_dns(body_len: usize, before_dns
         // The setup query is the only answer sent: the 101 was relayed while the
         // upgrade request was still waiting on DNS.
         assert_eq!(fixture.answers.load(Ordering::SeqCst), 1);
+    } else {
+        // While DNS is held the proxy reads at most `PENDING_OBSERVE_LIMIT`
+        // (1 MiB) plus one 16 KiB read buffer from the server.
+        assert!(before_answer.unwrap_or(received) <= 1024 * 1024 + 16 * 1024);
     }
 
     // Once the upgrade was recognised the flow is opaque, so non-HTTP bytes pass.
