@@ -2181,7 +2181,16 @@ impl LocalContext {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let still_running = match proven_runtime(latest.as_ref(), run_dir, &config.spec.name)? {
                 Some(runtime) => !runtime.has_exited()?,
-                None => false,
+                // Older runtimes can publish Stopped before they exit and hold no lifecycle
+                // lock, whatever the saved status. A live but unproven PID is gone only
+                // when no runtime endpoint still answers.
+                None => {
+                    latest
+                        .as_ref()
+                        .and_then(|run| run.pid)
+                        .is_some_and(Self::pid_is_alive)
+                        && socket_paths.may_be_live().await?
+                }
             };
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let still_running = latest
@@ -5124,6 +5133,70 @@ esac
                 .unwrap()
                 .is_some_and(|row| row.name.starts_with(".msb-retained-"))
         );
+    }
+
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_create_target_force_replace_waits_for_stopped_legacy_runtime() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let pools = open_test_pools(&temp.path().join("test.db")).await;
+        let run_dir = temp.path().join("run");
+        let sandbox_dir = temp.path().join("sandboxes").join("legacy-exiting");
+        fs::create_dir_all(&sandbox_dir).unwrap();
+        let marker = sandbox_dir.join("state");
+        fs::write(&marker, b"runtime state").unwrap();
+
+        // An older runtime publishes Stopped before it exits. It holds no lifecycle
+        // lock, so its live PID cannot be proven, but its endpoint still answers.
+        let config = test_config("legacy-exiting");
+        let sandbox_id = LocalContext::insert_sandbox_record_with_status(
+            pools.write(),
+            &config,
+            SandboxStatus::Stopped,
+        )
+        .await
+        .unwrap();
+        let mut legacy = scopeguard::guard(
+            Command::new("sleep").arg("30").spawn().unwrap(),
+            |mut child| {
+                let _ = child.kill();
+                let _ = child.wait();
+            },
+        );
+        let run = run_entity::ActiveModel {
+            sandbox_id: Set(sandbox_id),
+            pid: Set(Some(legacy.id() as i32)),
+            status: Set(run_entity::RunStatus::Running),
+            ..Default::default()
+        };
+        run_entity::Entity::insert(run)
+            .exec(pools.write())
+            .await
+            .unwrap();
+        let socket = RuntimeSocketPaths::new(&run_dir, "legacy-exiting").legacy_agent;
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let mut forced = test_config("legacy-exiting");
+        forced.replace_existing = true;
+        let error = LocalContext::prepare_create_target(
+            &pools,
+            &forced,
+            &sandbox_dir,
+            &run_dir,
+            None,
+            &mut None,
+        )
+        .await
+        .expect_err("replacement must wait for a live legacy runtime");
+
+        assert!(matches!(
+            error,
+            crate::MicrosandboxError::SandboxStillRunning(_)
+        ));
+        assert!(legacy.try_wait().unwrap().is_none());
+        assert!(socket.exists());
+        assert_eq!(fs::read(&marker).unwrap(), b"runtime state");
     }
 
     #[tokio::test]
