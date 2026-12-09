@@ -21,13 +21,9 @@ The actor identifies a user, an API key, an SSH key, or a Microsandbox system pr
 
 If a sandbox stopped unexpectedly, start with its **Activity** feed in the dashboard to see what happened and when. If you find a stop request around that time in **Audit Logs**, expand it to see who made the request.
 
-## Get notified about sandbox events
+<span id="get-notified-about-sandbox-events" />
 
-If webhooks are enabled for your organization, open **Access → Webhooks** in the [dashboard](https://dashboard.microsandbox.dev/webhooks). Choose **Create endpoint**, enter your HTTPS receiver URL, and choose from the supported sandbox, credential, and volume events. For example, subscribe to `sandbox.failed` for failure alerts or `sandbox.stopped` for shutdowns. Use **View sample** to inspect the payload and **Messages** to check delivery.
-
-Webhooks start collecting supported events when you add your first endpoint. To retrieve historical audit records, query the audit log below. Use a Standard Webhooks or Svix receiver library and the endpoint signing secret to verify the raw request body. Use the event ID to handle duplicate deliveries.
-
-For CPU and memory usage, use the dashboard or read [sandbox metrics](/api-reference/endpoints/sandboxes/get-sandbox-metrics). For application output, stream [sandbox logs](/sandboxes/logs).
+To get alerts or inspect resource usage and application output, see [Monitoring](/cloud/monitoring).
 
 ## Read audit events
 
