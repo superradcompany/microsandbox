@@ -9,7 +9,7 @@ use std::process;
 use microsandbox_protocol::init_observation::InitObservation;
 
 #[cfg(target_os = "linux")]
-use microsandbox_agentd::{AgentdError, BootParams, agent, clock, handoff, init};
+use microsandbox_agentd::{AgentdError, BootParams, agent, backend, clock, handoff, init};
 
 //--------------------------------------------------------------------------------------------------
 // Functions: main
@@ -44,16 +44,23 @@ fn main() {
         ));
     }
 
-    // Mount only what console discovery needs, then receive the typed
-    // bootstrap frame that the host queued before entering the VM.
+    // Mount only what backend detection and control-port discovery need, then
+    // receive the typed bootstrap frame from the host.
     if let Err(e) = init::prepare_bootstrap_console() {
         eprintln!("agentd: early init failed: {e}");
         process::exit(1);
     }
-    let port = match agent::open_serial_port() {
+    let backend = match backend::detect() {
+        Ok(backend) => backend,
+        Err(e) => {
+            eprintln!("agentd: backend detection failed: {e}");
+            process::exit(1);
+        }
+    };
+    let port = match agent::open_control_port(backend.as_ref()) {
         Ok(port) => port,
         Err(e) => {
-            eprintln!("agentd: console open failed: {e}");
+            eprintln!("agentd: control port open failed ({}): {e}", backend.name());
             process::exit(1);
         }
     };
@@ -84,7 +91,7 @@ fn main() {
 
     // Phase 1: Synchronous init (mount filesystems, prepare runtime directories).
     let init_start = clock::boottime_ns();
-    if let Err(e) = init::init(boot, || {
+    if let Err(e) = init::init(boot, backend.as_ref(), || {
         agent::report_init_context(&port, &mut boot_console, config.user())
     }) {
         exit_startup_failure(&port, &mut boot_console, "init", &e);
@@ -124,7 +131,7 @@ fn main() {
         Err(e) => exit_startup_failure(&port, &mut boot_console, "async runtime setup", &e.into()),
     };
 
-    let bulk_port = match agent::open_and_bind_bulk_port() {
+    let bulk_port = match agent::open_and_bind_bulk_port(backend.as_ref()) {
         Ok(port) => port,
         Err(e) => {
             exit_startup_failure(&port, &mut boot_console, "bulk transport binding", &e);

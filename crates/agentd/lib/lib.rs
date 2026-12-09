@@ -21,6 +21,7 @@ mod workload;
 //--------------------------------------------------------------------------------------------------
 
 pub mod agent;
+pub mod backend;
 pub mod clock;
 pub mod fs;
 pub mod handoff;

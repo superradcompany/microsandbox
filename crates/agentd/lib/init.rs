@@ -1,5 +1,6 @@
 //! PID 1 init: mount filesystems, apply tmpfs mounts, prepare runtime directories.
 
+use crate::backend::GuestBackend;
 use crate::config::{BootParams, SecurityProfile};
 use crate::error::AgentdResult;
 use crate::{network, rlimit, tls};
@@ -27,19 +28,22 @@ pub fn prepare_bootstrap_console() -> AgentdResult<()> {
 /// needed after init returns.
 pub fn init(
     mut params: BootParams,
+    backend: &dyn GuestBackend,
     before_user_mounts: impl FnOnce() -> AgentdResult<()>,
 ) -> AgentdResult<()> {
     rlimit::apply_baseline(&params.rlimits)?;
     linux::mount_filesystems()?;
-    linux::mount_runtime()?;
+    backend.tune_kernel()?;
+    linux::mount_runtime(backend)?;
     if let Some(spec) = &params.block_root {
-        linux::mount_block_root(spec)?;
+        linux::mount_block_root(backend, spec)?;
     }
     before_user_mounts()?;
     if params.security_profile == SecurityProfile::Restricted {
         force_restricted_mount_flags(&mut params);
     }
     linux::apply_user_mounts(
+        backend,
         &params.dir_mounts,
         &params.file_mounts,
         &params.disk_mounts,
@@ -52,7 +56,7 @@ pub fn init(
         params.net_ipv6.as_ref().map(|v6| v6.gateway),
     )?;
     linux::ensure_standard_tmp_permissions()?;
-    network::apply_network_config(params.network())?;
+    network::apply_network_config(params.network(), backend)?;
     tls::install_ca_cert()?;
     tls::install_host_cas()?;
     linux::ensure_scripts_path_in_profile()?;
@@ -110,6 +114,7 @@ mod linux {
     use nix::unistd;
     use typed_path::{Utf8Component, Utf8UnixComponent, Utf8UnixPath};
 
+    use crate::backend::GuestBackend;
     use crate::config::{
         BlockRootSpec, BlockRootUpper, DirMountSpec, DiskMountSpec, FileMountSpec, TmpfsSpec,
     };
@@ -159,9 +164,10 @@ mod linux {
         }
     }
 
-    /// Mount the minimum filesystems needed for virtio-console discovery.
+    /// Mount the minimum filesystems needed for backend detection and control-port discovery.
     pub fn mount_bootstrap_filesystems() -> AgentdResult<()> {
         mount_dev()?;
+        mount_proc()?;
         mount_sys()?;
         Ok(())
     }
@@ -169,23 +175,12 @@ mod linux {
     /// Mounts essential Linux filesystems.
     pub fn mount_filesystems() -> AgentdResult<()> {
         mount_dev()?;
-
-        // /proc — proc
-        let nodev_noexec_nosuid =
-            MsFlags::MS_NODEV | MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_RELATIME;
-
-        mkdir_ignore_exists("/proc")?;
-        mount_ignore_busy(
-            Some("proc"),
-            "/proc",
-            Some("proc"),
-            nodev_noexec_nosuid,
-            None::<&str>,
-        )?;
-
+        mount_proc()?;
         mount_sys()?;
 
         // /sys/fs/cgroup — cgroup2
+        let nodev_noexec_nosuid =
+            MsFlags::MS_NODEV | MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_RELATIME;
         mkdir_ignore_exists("/sys/fs/cgroup")?;
         mount_ignore_busy(
             Some("cgroup2"),
@@ -265,6 +260,13 @@ mod linux {
         Ok(())
     }
 
+    fn mount_proc() -> AgentdResult<()> {
+        let flags =
+            MsFlags::MS_NODEV | MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_RELATIME;
+        mkdir_ignore_exists("/proc")?;
+        mount_ignore_busy(Some("proc"), "/proc", Some("proc"), flags, None::<&str>)
+    }
+
     fn mount_sys() -> AgentdResult<()> {
         let flags =
             MsFlags::MS_NODEV | MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_RELATIME;
@@ -272,23 +274,19 @@ mod linux {
         mount_ignore_busy(Some("sysfs"), "/sys", Some("sysfs"), flags, None::<&str>)
     }
 
-    /// Mounts the virtiofs runtime filesystem at the canonical mount point.
-    pub fn mount_runtime() -> AgentdResult<()> {
+    /// Mounts the runtime filesystem at the canonical mount point via the active backend.
+    pub fn mount_runtime(backend: &dyn GuestBackend) -> AgentdResult<()> {
         mkdir_ignore_exists(microsandbox_protocol::RUNTIME_MOUNT_POINT)?;
-        mount_ignore_busy(
-            Some(microsandbox_protocol::RUNTIME_FS_TAG),
+        backend.mount_runtime_fs(
+            microsandbox_protocol::RUNTIME_FS_TAG,
             microsandbox_protocol::RUNTIME_MOUNT_POINT,
-            Some("virtiofs"),
-            MsFlags::empty(),
-            None::<&str>,
-        )?;
-        Ok(())
+        )
     }
 
     /// Assembles the root filesystem from the parsed block-root spec.
     ///
     /// Dispatches on the spec variant, then pivots `/newroot` into `/`.
-    pub fn mount_block_root(spec: &BlockRootSpec) -> AgentdResult<()> {
+    pub fn mount_block_root(backend: &dyn GuestBackend, spec: &BlockRootSpec) -> AgentdResult<()> {
         mkdir_ignore_exists("/newroot")?;
 
         match spec {
@@ -297,7 +295,7 @@ mod linux {
                 crate::root_disk::register("/newroot", device);
             }
             BlockRootSpec::OciErofs { lower, upper } => {
-                mount_oci_erofs(lower, upper)?;
+                mount_oci_erofs(backend, lower, upper)?;
             }
         }
 
@@ -329,7 +327,11 @@ mod linux {
     }
 
     /// Mount merged EROFS lower + writable upper + overlayfs at /newroot.
-    fn mount_oci_erofs(lower_device: &str, upper: &BlockRootUpper) -> AgentdResult<()> {
+    fn mount_oci_erofs(
+        backend: &dyn GuestBackend,
+        lower_device: &str,
+        upper: &BlockRootUpper,
+    ) -> AgentdResult<()> {
         // Mount the EROFS lower device read-only.
         let lower_dir = "/.msb/rootfs/lower";
         mkdir_ignore_exists("/.msb/rootfs")?;
@@ -375,7 +377,9 @@ mod linux {
                 })?;
             }
         }
-        register_upper_metrics(upperfs_dir);
+        if backend.supports_upper_metrics() {
+            register_upper_metrics(upperfs_dir);
+        }
         // The pivot below makes this mount unreachable by path; pin a fd now so poweroff teardown can still remount it read-only.
         crate::teardown::register_upper_fs(upperfs_dir);
 
@@ -533,6 +537,7 @@ mod linux {
 
     /// Applies every user mount in one parent-before-child plan.
     pub fn apply_user_mounts(
+        backend: &dyn GuestBackend,
         dir_specs: &[DirMountSpec],
         file_specs: &[FileMountSpec],
         disk_specs: &[DiskMountSpec],
@@ -560,9 +565,9 @@ mod linux {
         let result = (|| {
             for planned in plan {
                 match planned.mount {
-                    UserMount::Dir(spec) => mount_dir(spec)?,
-                    UserMount::File(spec) => mount_file(spec)?,
-                    UserMount::Disk(spec) => mount_disk(spec, fstypes.as_deref())?,
+                    UserMount::Dir(spec) => mount_dir(backend, spec)?,
+                    UserMount::File(spec) => mount_file(backend, spec)?,
+                    UserMount::Disk(spec) => mount_disk(backend, spec, fstypes.as_deref())?,
                     UserMount::Tmpfs(spec) => mount_tmpfs(spec)?,
                 }
             }
@@ -687,8 +692,8 @@ mod linux {
         })
     }
 
-    /// Mounts a single virtiofs directory share from a parsed spec.
-    fn mount_dir(spec: &DirMountSpec) -> AgentdResult<()> {
+    /// Mounts a single host directory share from a parsed spec.
+    fn mount_dir(backend: &dyn GuestBackend, spec: &DirMountSpec) -> AgentdResult<()> {
         let path = spec.guest_path.as_str();
 
         // Create the mount point directory.
@@ -709,19 +714,7 @@ mod linux {
             flags |= MsFlags::MS_RDONLY;
         }
 
-        mount::mount(
-            Some(spec.tag.as_str()),
-            path,
-            Some("virtiofs"),
-            flags,
-            None::<&str>,
-        )
-        .map_err(|e| {
-            AgentdError::Init(format!(
-                "failed to mount virtiofs tag '{}' at {path}: {e}",
-                spec.tag
-            ))
-        })?;
+        backend.mount_host_share(spec.tag.as_str(), path, flags)?;
 
         Ok(())
     }
@@ -748,8 +741,8 @@ mod linux {
         Ok(())
     }
 
-    /// Mounts a single file from a virtiofs share via bind mount.
-    fn mount_file(spec: &FileMountSpec) -> AgentdResult<()> {
+    /// Mounts a single file from a host share via bind mount.
+    fn mount_file(backend: &dyn GuestBackend, spec: &FileMountSpec) -> AgentdResult<()> {
         let staging_path = format!("{}/{}", microsandbox_protocol::FILE_MOUNTS_DIR, spec.tag);
 
         // 1. Create the staging mount point directory.
@@ -757,7 +750,7 @@ mod linux {
             AgentdError::Init(format!("failed to create staging dir {staging_path}: {e}"))
         })?;
 
-        // 2. Mount the virtiofs share at the staging directory.
+        // 2. Mount the host share at the staging directory.
         let mut flags = MsFlags::MS_RELATIME;
         if spec.nosuid {
             flags |= MsFlags::MS_NOSUID;
@@ -772,19 +765,7 @@ mod linux {
             flags |= MsFlags::MS_RDONLY;
         }
 
-        mount::mount(
-            Some(spec.tag.as_str()),
-            staging_path.as_str(),
-            Some("virtiofs"),
-            flags,
-            None::<&str>,
-        )
-        .map_err(|e| {
-            AgentdError::Init(format!(
-                "failed to mount virtiofs tag '{}' at {staging_path}: {e}",
-                spec.tag
-            ))
-        })?;
+        backend.mount_host_share(spec.tag.as_str(), staging_path.as_str(), flags)?;
 
         let bind_result = (|| {
             // 3. Create parent directories for the guest path.
@@ -875,66 +856,16 @@ mod linux {
         Ok(())
     }
 
-    /// Resolve the block device for a disk-image mount id.
-    ///
-    /// Primary path: `/dev/disk/by-id/virtio-<id>`, which udev/kernel
-    /// create when the VMM sets `virtio_blk_config.serial`.
-    /// Fallback: scan `/sys/block/*/serial` for a match, which works
-    /// even when udev is unavailable or has not yet populated the
-    /// symlink.
-    fn resolve_disk_device(id: &str) -> AgentdResult<String> {
-        use std::{thread::sleep, time::Duration};
-        const RETRIES: u32 = 20;
-        const INTERVAL: Duration = Duration::from_millis(10);
-
-        let by_id = format!("/dev/disk/by-id/virtio-{id}");
-        for attempt in 0..RETRIES {
-            if Path::new(&by_id).exists() {
-                return Ok(by_id);
-            }
-            if let Some(dev) = scan_block_serial(id) {
-                return Ok(dev);
-            }
-            // Skip the sleep after the last check so the failure path
-            // doesn't pay 10ms it can't use.
-            if attempt + 1 < RETRIES {
-                sleep(INTERVAL);
-            }
-        }
-        Err(AgentdError::Init(format!(
-            "disk mount: no block device found for id '{id}' \
-             (checked /dev/disk/by-id/virtio-{id} and /sys/block/*/serial)"
-        )))
-    }
-
-    /// Walk `/sys/block/*` for an entry whose `serial` file matches `id`.
-    fn scan_block_serial(id: &str) -> Option<String> {
-        let entries = fs::read_dir("/sys/block").ok()?;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if !name_str.starts_with("vd") {
-                continue;
-            }
-            let serial_path = entry.path().join("serial");
-            let Ok(serial) = fs::read_to_string(&serial_path) else {
-                continue;
-            };
-            if serial.trim() == id {
-                return Some(format!("/dev/{name_str}"));
-            }
-        }
-        None
-    }
-
-    fn mount_disk(spec: &DiskMountSpec, fstypes: Option<&[String]>) -> AgentdResult<()> {
+    fn mount_disk(
+        backend: &dyn GuestBackend,
+        spec: &DiskMountSpec,
+        fstypes: Option<&[String]>,
+    ) -> AgentdResult<()> {
         let path = spec.guest_path.as_str();
         fs::create_dir_all(path)
             .map_err(|e| AgentdError::Init(format!("disk mount: create dir {path}: {e}")))?;
 
-        let device = resolve_disk_device(&spec.id)?;
+        let device = backend.resolve_disk_device(&spec.id)?;
 
         let mut flags = MsFlags::MS_RELATIME;
         if spec.nosuid {

@@ -89,6 +89,39 @@ pub const AGENT_BULK_PORT_NAME: &str = "agent-bulk";
 #[doc(hidden)]
 pub const AGENT_TRANSPORT_DUAL_PORT_CMDLINE: &str = "microsandbox.agent_transport=dual-port-v1";
 
+/// Kernel command-line key selecting the guest VMM backend (`libkrun` or `unkernel`).
+pub const AGENT_BACKEND_CMDLINE_PREFIX: &str = "microsandbox.backend=";
+
+/// Backend selector value for the default libkrun VMM backend.
+pub const AGENT_BACKEND_LIBKRUN: &str = "libkrun";
+
+/// Backend selector value for the WebAssembly Linux kernel (`unkernel`) backend.
+pub const AGENT_BACKEND_UNKERNEL: &str = "unkernel";
+
+/// Default host `AF_VSOCK` port carrying the primary agent control channel on `unkernel`.
+pub const AGENT_VSOCK_CONTROL_PORT_DEFAULT: u32 = 5000;
+
+/// Default host `AF_VSOCK` port carrying the optional dedicated bulk channel on `unkernel`.
+pub const AGENT_VSOCK_BULK_PORT_DEFAULT: u32 = 5001;
+
+/// Default host `AF_VSOCK` port serving 9P2000.L host shares on `unkernel`.
+pub const AGENT_VSOCK_9P_PORT_DEFAULT: u32 = 564;
+
+/// Kernel command-line override for the `unkernel` control vsock port.
+pub const AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX: &str = "microsandbox.vsock_control_port=";
+
+/// Kernel command-line override for the `unkernel` bulk vsock port.
+pub const AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX: &str = "microsandbox.vsock_bulk_port=";
+
+/// Kernel command-line override for the `unkernel` 9p vsock port.
+pub const AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX: &str = "microsandbox.vsock_9p_port=";
+
+/// Kernel command-line selector for the `/.msb` runtime share backing on `unkernel` (`9p` or `tmpfs`).
+pub const AGENT_RUNTIME_FS_CMDLINE_PREFIX: &str = "microsandbox.runtime_fs=";
+
+/// Kernel command-line toggle for guest ASLR (`0` or `1`) on backends that benefit from JIT reuse.
+pub const AGENT_ASLR_CMDLINE_PREFIX: &str = "microsandbox.aslr=";
+
 /// Virtiofs tag for the runtime filesystem (scripts, heartbeat).
 pub const RUNTIME_FS_TAG: &str = "msb_runtime";
 

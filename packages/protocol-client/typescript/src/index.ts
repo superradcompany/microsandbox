@@ -7,3 +7,4 @@ export * from "./message.js";
 export * from "./stream.js";
 export * from "./client.js";
 export * from "./websocket.js";
+export * from "./webstream.js";

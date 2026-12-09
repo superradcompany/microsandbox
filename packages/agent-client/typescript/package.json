@@ -24,6 +24,10 @@
       "types": "./dist/transports/websocket.d.ts",
       "import": "./dist/transports/websocket.js"
     },
+    "./transports/vsock": {
+      "types": "./dist/transports/vsock.d.ts",
+      "import": "./dist/transports/vsock.js"
+    },
     "./stream": {
       "types": "./dist/stream.d.ts",
       "import": "./dist/stream.js"

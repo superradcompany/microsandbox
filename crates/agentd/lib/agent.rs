@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,11 +56,12 @@ use microsandbox_protocol::transport::{
     validate_relay_client_range as canonical_relay_client_range,
 };
 
+use crate::backend::{GuestBackend, LibkrunBackend};
 use crate::config::{AgentdConfig, scripts_path};
 use crate::error::{AgentdError, AgentdResult};
 use crate::fs::{FsReadSession, FsState, FsStreamSession, FsWriteSession};
 use crate::process::ProcessManager;
-use crate::serial::{AGENT_BULK_PORT_NAME, AGENT_PORT_NAME, InputCharge, InputLane, InputWindow};
+use crate::serial::{InputCharge, InputLane, InputWindow};
 use crate::session::{
     BulkCleanup, BulkFlowKey, BulkOutputCommand, ExecSession, RawActivity, RawSessionCompletion,
     RawSessionOutput, SessionOutput, SessionOutputEnvelope, SessionOutputSender,
@@ -68,7 +69,7 @@ use crate::session::{
 };
 use crate::tcp::TcpSession;
 use crate::workload::{WorkloadLatch, WorkloadLatchError};
-use crate::{clock, fs, handoff, heartbeat, serial, tls};
+use crate::{clock, fs, handoff, heartbeat, tls};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -1732,24 +1733,15 @@ fn bulk_envelope_payload_len(envelope: &SessionOutputEnvelope) -> AgentdResult<u
 }
 
 /// Discover and bind the dedicated bulk port when the internal boot hint requests it.
-pub fn open_and_bind_bulk_port() -> AgentdResult<Option<BoundBulkPort>> {
+pub fn open_and_bind_bulk_port(backend: &dyn GuestBackend) -> AgentdResult<Option<BoundBulkPort>> {
     let cmdline = std::fs::read_to_string("/proc/cmdline")?;
     if !cmdline_requests_dual_port(&cmdline) {
         return Ok(None);
     }
 
-    let deadline = Instant::now() + Duration::from_secs(BULK_BINDING_TIMEOUT_SECS);
-    let port_path = loop {
-        match serial::find_serial_port(AGENT_BULK_PORT_NAME) {
-            Ok(path) => break path,
-            Err(error) if Instant::now() < deadline => {
-                let _ = error;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    let file = OpenOptions::new().read(true).write(true).open(port_path)?;
+    let timeout = Duration::from_secs(BULK_BINDING_TIMEOUT_SECS);
+    let deadline = Instant::now() + timeout;
+    let file = backend.open_bulk_port(timeout)?;
     let fd = file.as_raw_fd();
     set_nonblocking(fd)?;
 
@@ -1767,14 +1759,14 @@ pub fn open_and_bind_bulk_port() -> AgentdResult<Option<BoundBulkPort>> {
     }))
 }
 
+/// Opens the primary agent control channel using the active guest backend.
+pub fn open_control_port(backend: &dyn GuestBackend) -> AgentdResult<File> {
+    backend.open_control_port()
+}
+
 /// Opens the agent virtio-serial port once for early boot handshakes and the agent loop.
 pub fn open_serial_port() -> AgentdResult<File> {
-    // Discover serial port.
-    let port_path = serial::find_serial_port(AGENT_PORT_NAME)?;
-
-    // Open the port once with read+write. Virtio-console multiport devices
-    // only allow a single open; a second open returns EBUSY.
-    Ok(OpenOptions::new().read(true).write(true).open(&port_path)?)
+    LibkrunBackend::new().open_control_port()
 }
 
 /// Receive and validate the first host-to-guest bootstrap frame.

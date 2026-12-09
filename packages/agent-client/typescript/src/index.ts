@@ -6,4 +6,5 @@ export { TransportPacket, type RawFrame } from "./packet.js";
 export { type AgentStream, type RawAgentStream, Stream, RawStream, StreamSender, StreamReceiver, RawStreamSender, RawStreamReceiver } from "./stream.js";
 export type { AgentTransport, ByteTransport, Connector, ConnectContext } from "./transport.js";
 export { WebSocketTransport, WebSocketConnector, type WebSocketLike } from "./transports/websocket.js";
+export { VsockTransport, type VsockStreamLike } from "./transports/vsock.js";
 export { Client, ClientError, type Request, type RequestOptions, type ClientLimits, type Delivery } from "@microsandbox/protocol-client";

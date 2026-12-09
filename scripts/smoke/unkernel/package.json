@@ -1,0 +1,14 @@
+{
+  "name": "microsandbox-unkernel-smoke",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "@microsandbox/agent-client": "file:../../../packages/agent-client/typescript",
+    "@microsandbox/protocol-client": "file:../../../packages/protocol-client/typescript",
+    "cbor-x": "^1.6.0",
+    "unkernel": "0.3.0-261208-e33fa0c"
+  }
+}

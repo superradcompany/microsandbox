@@ -5,8 +5,9 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::backend::GuestBackend;
 use crate::config::NetConfig;
-use crate::error::AgentdResult;
+use crate::error::{AgentdError, AgentdResult};
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -62,14 +63,24 @@ pub(crate) fn apply_hostname(
 /// Returns [`AgentdError::Init`][crate::error::AgentdError::Init] when bringing
 /// up `lo` fails, or any of the interface ioctls / netlink messages for the
 /// main interface fail.
-pub(crate) fn apply_network_config(cfg: NetConfig<'_>) -> AgentdResult<()> {
-    linux::configure_loopback()?;
+pub(crate) fn apply_network_config(
+    cfg: NetConfig<'_>,
+    backend: &dyn GuestBackend,
+) -> AgentdResult<()> {
+    linux::configure_loopback(backend.supports_ipv6())?;
 
     let Some(net) = cfg.net else {
         return Ok(());
     };
 
-    linux::configure_interface(net, cfg.ipv4, cfg.ipv6)
+    if cfg.ipv6.is_some() && !backend.supports_ipv6() {
+        return Err(AgentdError::Init(format!(
+            "IPv6 network configuration is not supported by guest backend '{}'",
+            backend.name()
+        )));
+    }
+
+    linux::configure_interface(net, cfg.ipv4, cfg.ipv6, backend.require_mac_config())
 }
 
 /// Render the `/etc/hosts` contents.
@@ -186,10 +197,11 @@ mod linux {
         net: &NetSpec,
         ipv4: Option<&NetIpv4Spec>,
         ipv6: Option<&NetIpv6Spec>,
+        require_mac: bool,
     ) -> AgentdResult<()> {
         let ifindex = get_ifindex(&net.iface)?;
 
-        set_mac_address(&net.iface, &net.mac)?;
+        set_mac_address(&net.iface, &net.mac, require_mac)?;
         set_mtu(&net.iface, net.mtu)?;
 
         if let Some(v4) = ipv4 {
@@ -214,12 +226,14 @@ mod linux {
     }
 
     /// Brings up the loopback interface and makes sure localhost addresses exist.
-    pub fn configure_loopback() -> AgentdResult<()> {
+    pub fn configure_loopback(supports_ipv6: bool) -> AgentdResult<()> {
         let ifindex = get_ifindex("lo")?;
 
         bring_interface_up("lo")?;
         add_address_v4_if_missing(ifindex, Ipv4Addr::LOCALHOST, 8)?;
-        add_address_v6_if_missing(ifindex, Ipv6Addr::LOCALHOST, 128)?;
+        if supports_ipv6 {
+            add_address_v6_if_missing(ifindex, Ipv6Addr::LOCALHOST, 128)?;
+        }
 
         Ok(())
     }
@@ -247,7 +261,7 @@ mod linux {
     }
 
     /// Sets the MAC address on an interface.
-    fn set_mac_address(ifname: &str, mac: &[u8; 6]) -> AgentdResult<()> {
+    fn set_mac_address(ifname: &str, mac: &[u8; 6], require_mac: bool) -> AgentdResult<()> {
         unsafe {
             let mut ifr: libc::ifreq = mem::zeroed();
             copy_ifname(&mut ifr, ifname)?;
@@ -257,10 +271,19 @@ mod linux {
 
             let sock = socket_fd()?;
             if libc::ioctl(sock, libc::SIOCSIFHWADDR as _, &ifr) < 0 {
+                let err = io::Error::last_os_error();
                 libc::close(sock);
+                if !require_mac
+                    && matches!(
+                        err.raw_os_error(),
+                        Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+                    )
+                {
+                    eprintln!("agentd: skipping MAC configuration on {ifname}: {err}");
+                    return Ok(());
+                }
                 return Err(AgentdError::Init(format!(
-                    "SIOCSIFHWADDR failed for {ifname}: {}",
-                    io::Error::last_os_error()
+                    "SIOCSIFHWADDR failed for {ifname}: {err}"
                 )));
             }
             libc::close(sock);
