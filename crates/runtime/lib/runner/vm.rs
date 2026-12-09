@@ -3247,6 +3247,8 @@ fn run_unkernel_backend(
     #[cfg(feature = "net")]
     let mut network_termination_handle: Option<NetworkTerminationHandle> = None;
     #[cfg(feature = "net")]
+    let mut network_metrics_handle: Option<microsandbox_network::network::MetricsHandle> = None;
+    #[cfg(feature = "net")]
     let mut network_secrets_handle: Option<
         microsandbox_network::secrets::handle::SecretsHandle,
     > = None;
@@ -3275,6 +3277,7 @@ fn run_unkernel_backend(
                 .map_err(|err| RuntimeError::Custom(format!("initialize network: {err}")))?;
 
                 network_termination_handle = Some(network.termination_handle());
+                network_metrics_handle = Some(network.metrics_handle());
                 if !config.vm.network.config().secrets.secrets.is_empty() {
                     network_secrets_handle = Some(network.secrets_handle());
                 }
@@ -3438,7 +3441,30 @@ fn run_unkernel_backend(
     ));
 
     let mut worker_child = worker_launcher.spawn(&spec_path)?;
-    let exit_handle = UnkernelExitHandle::new(worker_child.id() as libc::pid_t);
+    let worker_pid = worker_child.id();
+    let exit_handle = UnkernelExitHandle::new(worker_pid as libc::pid_t);
+
+    let unkernel_metrics_spec = match (config.metrics_sample_interval_ms, metrics_writer.clone()) {
+        (Some(interval_ms), Some(writer)) => {
+            #[cfg(feature = "net")]
+            let network_metrics = network_metrics_handle
+                .map(|handle| Box::new(handle) as Box<dyn crate::metrics::NetworkMetrics>);
+            #[cfg(not(feature = "net"))]
+            let network_metrics: Option<Box<dyn crate::metrics::NetworkMetrics>> = None;
+
+            Some(crate::metrics::UnkernelMetricsSamplerSpec {
+                writer,
+                sandbox_id: config.sandbox_id,
+                worker_pid,
+                interval_ms,
+                max_cpus: config.vm.max_cpus.max(config.vm.vcpus),
+                memory_limit_bytes: u64::from(config.vm.memory_mib) * 1024 * 1024,
+                network_metrics,
+                upper_host_path: oci_upper_host_path(&config.vm),
+            })
+        }
+        _ => None,
+    };
 
     // Network secret-violation termination hook.
     #[cfg(feature = "net")]
@@ -3493,6 +3519,7 @@ fn run_unkernel_backend(
     let relay_log_dir = config.log_dir.clone();
     let relay_exit = exit_handle.clone();
     let relay_reason = Arc::clone(&exit_reason);
+    let relay_sandbox_name = config.sandbox_name.clone();
     tokio_rt.spawn(async move {
         let ready = tokio::task::spawn_blocking(move || {
             let mut relay = relay;
@@ -3503,6 +3530,15 @@ fn run_unkernel_backend(
 
         match ready {
             Ok(Ok(relay)) => {
+                if let Some(spec) = unkernel_metrics_spec {
+                    tracing::debug!(
+                        sandbox = %relay_sandbox_name,
+                        interval_ms = spec.interval_ms.get(),
+                        worker_pid = spec.worker_pid,
+                        "starting unkernel metrics sampler after agent ready"
+                    );
+                    tokio::spawn(crate::metrics::run_unkernel_metrics_sampler(spec));
+                }
                 if let Err(err) = relay.run(shutdown_rx, drain_tx).await {
                     tracing::error!(%err, "unkernel agent relay error");
                     relay_reason.store(

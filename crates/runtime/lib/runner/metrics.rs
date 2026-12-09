@@ -121,6 +121,35 @@ pub struct MetricsSamplerSpec {
     pub upper_host_path: Option<std::path::PathBuf>,
 }
 
+/// Inputs for [`run_unkernel_metrics_sampler`].
+pub struct UnkernelMetricsSamplerSpec {
+    /// Slot writer owning the sandbox's registry slot.
+    pub writer: MetricsSlotWriter,
+    /// Catalog sandbox id, used for diagnostics.
+    pub sandbox_id: i32,
+    /// Worker process id (`unkernel` child) sampled for host CPU, RSS, and disk I/O.
+    pub worker_pid: u32,
+    /// Sampling interval in milliseconds.
+    pub interval_ms: NonZero<u64>,
+    /// Configured vCPU ceiling; CPU readings are clamped to `max_cpus * 100`.
+    pub max_cpus: u8,
+    /// Configured guest memory limit in bytes.
+    pub memory_limit_bytes: u64,
+    /// Optional runtime network byte counters.
+    pub network_metrics: Option<Box<dyn NetworkMetrics>>,
+    /// Host path of the writable upper image, when one exists.
+    pub upper_host_path: Option<std::path::PathBuf>,
+}
+
+/// One host-side resource snapshot of an external `unkernel` worker process.
+#[derive(Debug, Clone, Copy, Default)]
+struct ProcessResourceSample {
+    cpu_time_ns: u64,
+    resident_bytes: Option<u64>,
+    disk_read_bytes: u64,
+    disk_write_bytes: u64,
+}
+
 /// Device allocation and a separately timestamped guest observation. Allocation
 /// is not a substitute for guest-reported usable total.
 #[derive(Default)]
@@ -239,6 +268,280 @@ pub async fn run_metrics_sampler(spec: MetricsSamplerSpec) {
 
         previous = current;
     }
+}
+
+/// Run the background metrics sampler for an `unkernel` sandbox, collecting
+/// host CPU time, resident memory, and disk I/O from the worker child process
+/// alongside `SmoltcpNetwork` counters and upper-image disk usage.
+pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
+    let UnkernelMetricsSamplerSpec {
+        writer,
+        sandbox_id,
+        worker_pid,
+        interval_ms,
+        max_cpus,
+        memory_limit_bytes,
+        network_metrics,
+        upper_host_path,
+    } = spec;
+    let interval = Duration::from_millis(interval_ms.get());
+    let upper_host_path = upper_host_path.as_deref();
+    let mut previous = paired_process_snapshot(worker_pid).await;
+    let mut last_cpu_percent: Option<f32> = None;
+
+    match write_unkernel_sample(
+        &writer,
+        None,
+        previous.sample,
+        memory_limit_bytes,
+        network_metrics.as_deref(),
+        upper_host_path,
+    ) {
+        Ok(()) => {}
+        Err(SampleWriteError::Generation) => {
+            tracing::info!(
+                sandbox_id,
+                worker_pid,
+                "unkernel metrics slot reclaimed before first sample; stopping sampler"
+            );
+            return;
+        }
+        Err(SampleWriteError::Other(err)) => {
+            tracing::warn!(
+                sandbox_id,
+                worker_pid,
+                error = %err,
+                "failed to write initial unkernel sandbox metrics"
+            );
+        }
+    }
+
+    loop {
+        tokio::time::sleep(interval).await;
+
+        let current = paired_process_snapshot(worker_pid).await;
+        if !current.alive {
+            tracing::debug!(
+                sandbox_id,
+                worker_pid,
+                "unkernel worker exited; stopping metrics sampler"
+            );
+            break;
+        }
+
+        let wall_secs = current
+            .at
+            .checked_duration_since(previous.at)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let pairing_skew_secs =
+            (previous.uncertainty.as_secs_f64() + current.uncertainty.as_secs_f64()) / 2.0;
+        let cpu_percent = if pairing_is_reliable(pairing_skew_secs, wall_secs) {
+            let computed = clamp_cpu_percent(
+                cpu_percent_from_vcpu_time(
+                    Some(current.sample.cpu_time_ns),
+                    Some(previous.sample.cpu_time_ns),
+                    wall_secs,
+                ),
+                max_cpus,
+            );
+            if computed.is_some() {
+                last_cpu_percent = computed;
+            }
+            computed
+        } else {
+            last_cpu_percent
+        };
+
+        match write_unkernel_sample(
+            &writer,
+            cpu_percent,
+            current.sample,
+            memory_limit_bytes,
+            network_metrics.as_deref(),
+            upper_host_path,
+        ) {
+            Ok(()) => {}
+            Err(SampleWriteError::Generation) => {
+                tracing::info!(
+                    sandbox_id,
+                    worker_pid,
+                    "unkernel metrics slot reclaimed; stopping sampler"
+                );
+                break;
+            }
+            Err(SampleWriteError::Other(err)) => {
+                tracing::warn!(
+                    sandbox_id,
+                    worker_pid,
+                    error = %err,
+                    "failed to write unkernel sandbox metrics"
+                );
+            }
+        }
+
+        previous = current;
+    }
+}
+
+struct PairedProcessSnapshot {
+    sample: ProcessResourceSample,
+    alive: bool,
+    at: Instant,
+    uncertainty: Duration,
+}
+
+async fn paired_process_snapshot(pid: u32) -> PairedProcessSnapshot {
+    tokio::task::spawn_blocking(move || {
+        let before = Instant::now();
+        let sampled = sample_process_metrics(pid);
+        let after = Instant::now();
+        let uncertainty = after.saturating_duration_since(before);
+        PairedProcessSnapshot {
+            sample: sampled.unwrap_or_default(),
+            alive: sampled.is_some(),
+            at: before + uncertainty / 2,
+            uncertainty,
+        }
+    })
+    .await
+    .expect("unkernel metrics snapshot task panicked")
+}
+
+fn write_unkernel_sample(
+    writer: &MetricsSlotWriter,
+    cpu_percent: Option<f32>,
+    proc_sample: ProcessResourceSample,
+    memory_limit_bytes: u64,
+    network_metrics: Option<&dyn NetworkMetrics>,
+    upper_host_path: Option<&Path>,
+) -> Result<(), SampleWriteError> {
+    let (rx, tx) = match network_metrics {
+        Some(m) => (m.rx_bytes(), m.tx_bytes()),
+        None => (0, 0),
+    };
+    let sample = SampleWrite {
+        sampled_at: chrono::Utc::now(),
+        cpu_percent,
+        vcpu_time_ns: Some(proc_sample.cpu_time_ns),
+        memory_bytes: proc_sample.resident_bytes,
+        memory_available_bytes: None,
+        memory_host_resident_bytes: proc_sample.resident_bytes,
+        memory_limit_bytes: Some(memory_limit_bytes),
+        disk_read_bytes: proc_sample.disk_read_bytes,
+        disk_write_bytes: proc_sample.disk_write_bytes,
+        net_rx_bytes: rx,
+        net_tx_bytes: tx,
+        net_inbound_tcp_rejected: network_metrics.and_then(NetworkMetrics::inbound_tcp_rejected),
+        net_outbound_tcp_rejected: network_metrics.and_then(NetworkMetrics::outbound_tcp_rejected),
+        net_outbound_udp_evicted: network_metrics.and_then(NetworkMetrics::outbound_udp_evicted),
+        upper_used_bytes: None,
+        upper_free_bytes: None,
+        upper_host_allocated_bytes: upper_host_allocated_bytes(upper_host_path),
+    };
+    match writer.write_sample_with_guest_memory(sample, None) {
+        Ok(()) => Ok(()),
+        Err(MetricsError::GenerationMismatch { .. }) => Err(SampleWriteError::Generation),
+        Err(other) => Err(SampleWriteError::Other(other)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sample_process_metrics(pid: u32) -> Option<ProcessResourceSample> {
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    }
+
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V2,
+            (&mut info as *mut libc::rusage_info_v2).cast(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+
+    let mut timebase = MachTimebaseInfo { numer: 1, denom: 1 };
+    unsafe {
+        mach_timebase_info(&mut timebase);
+    }
+    let denom = u128::from(timebase.denom.max(1));
+    let ticks = u128::from(info.ri_user_time).saturating_add(u128::from(info.ri_system_time));
+    let cpu_time_ns = ticks
+        .saturating_mul(u128::from(timebase.numer))
+        .checked_div(denom)
+        .unwrap_or(0)
+        .min(u128::from(u64::MAX)) as u64;
+    let resident_bytes = if info.ri_phys_footprint > 0 {
+        Some(info.ri_phys_footprint)
+    } else if info.ri_resident_size > 0 {
+        Some(info.ri_resident_size)
+    } else {
+        None
+    };
+
+    Some(ProcessResourceSample {
+        cpu_time_ns,
+        resident_bytes,
+        disk_read_bytes: info.ri_diskio_bytesread,
+        disk_write_bytes: info.ri_diskio_byteswritten,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn sample_process_metrics(pid: u32) -> Option<ProcessResourceSample> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(") ")?.1;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // Fields after ") ": 0=state, ..., 11=utime, 12=stime.
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    let cpu_time_ns = u128::from(utime.saturating_add(stime))
+        .saturating_mul(1_000_000_000)
+        .checked_div(u128::from(clk_tck))
+        .unwrap_or(0)
+        .min(u128::from(u64::MAX)) as u64;
+
+    let resident_bytes = std::fs::read_to_string(format!("/proc/{pid}/statm"))
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map(|pages| {
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+            pages.saturating_mul(page_size)
+        });
+
+    let mut disk_read_bytes = 0u64;
+    let mut disk_write_bytes = 0u64;
+    if let Ok(io_text) = std::fs::read_to_string(format!("/proc/{pid}/io")) {
+        for line in io_text.lines() {
+            if let Some(val) = line.strip_prefix("read_bytes:") {
+                disk_read_bytes = val.trim().parse().unwrap_or(0);
+            } else if let Some(val) = line.strip_prefix("write_bytes:") {
+                disk_write_bytes = val.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    Some(ProcessResourceSample {
+        cpu_time_ns,
+        resident_bytes,
+        disk_read_bytes,
+        disk_write_bytes,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn sample_process_metrics(_pid: u32) -> Option<ProcessResourceSample> {
+    Some(ProcessResourceSample::default())
 }
 
 /// A VMM metrics snapshot paired with the wall-clock moment it describes.
@@ -1115,5 +1418,13 @@ mod tests {
 
         assert_ne!(sampled_thread.try_recv().unwrap(), executor_thread);
         assert_eq!(snapshot.metrics.memory.host_resident_bytes, Some(0));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn sample_process_metrics_reports_current_process_resources() {
+        let sample = sample_process_metrics(std::process::id()).expect("current process exists");
+        assert!(sample.resident_bytes.unwrap_or(0) > 0);
+        assert!(sample.cpu_time_ns > 0);
     }
 }
