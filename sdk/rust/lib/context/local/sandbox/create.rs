@@ -48,6 +48,8 @@ use microsandbox_image::{
     PullResult, Reference, Registry, RootfsMaterialization, ext4, tree,
 };
 use microsandbox_runtime::ipc::SandboxSocketPaths;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use microsandbox_runtime::ipc::{lifecycle_lock_path, try_acquire_lifecycle_guard};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Set, Statement,
     sea_query::Expr,
@@ -55,6 +57,8 @@ use sea_orm::{
 use tokio::sync::Mutex;
 
 use super::LocalContext;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::{process_exit::RuntimeExit, signals::capture_run_exit};
 use crate::agent::AgentClient;
 use crate::config::RegistryOptions;
 use crate::context::Context;
@@ -2159,6 +2163,8 @@ impl LocalContext {
                 Self::stop_sandbox_for_replacement(
                     pools,
                     &model,
+                    run_dir,
+                    &socket_paths,
                     config.replace_with_timeout,
                     local,
                 )
@@ -2171,11 +2177,26 @@ impl LocalContext {
                 std::time::Duration::from_secs(5),
             )
             .await?;
-            if Self::load_latest_run(pools.read(), model.id)
-                .await?
+            let latest = Self::load_latest_run(pools.read(), model.id).await?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let still_running = match proven_runtime(latest.as_ref(), run_dir, &config.spec.name)? {
+                Some(runtime) => !runtime.has_exited()?,
+                // Older runtimes can publish Stopped before they exit and hold no lifecycle
+                // lock, whatever the saved status. A live but unproven PID is gone only
+                // when no runtime endpoint still answers.
+                None => {
+                    latest
+                        .as_ref()
+                        .and_then(|run| run.pid)
+                        .is_some_and(Self::pid_is_alive)
+                        && socket_paths.may_be_live().await?
+                }
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let still_running = latest
                 .and_then(|run| run.pid)
-                .is_some_and(Self::pid_is_alive)
-            {
+                .is_some_and(Self::pid_is_alive);
+            if still_running {
                 return Err(MicrosandboxError::SandboxStillRunning(format!(
                     "cannot replace sandbox {:?}: its recorded runtime process is still alive",
                     config.spec.name
@@ -2271,15 +2292,122 @@ impl LocalContext {
     /// Replaces the previous "wait 30s and give up" behavior, which spun
     /// the full timeout when libkrun's SIGTERM handler did a slow
     /// graceful shutdown.
+    ///
+    /// On Linux and macOS only a PID proven to still be the registered runtime
+    /// is signaled: a runtime that crashed before its exit observer ran leaves
+    /// a stale PID which the OS may have reused for an unrelated process.
     async fn stop_sandbox_for_replacement(
         pools: &DbPools,
         sandbox: &sandbox_entity::Model,
+        run_dir: &Path,
+        socket_paths: &SandboxSocketPaths,
         grace: std::time::Duration,
         local: Option<&Self>,
     ) -> MicrosandboxResult<()> {
         let run = Self::load_active_run(pools.read(), sandbox.id).await?;
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Self::stop_proven_runtime_for_replacement(
+            sandbox,
+            run.as_ref(),
+            run_dir,
+            socket_paths,
+            grace,
+            local,
+        )
+        .await?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (run_dir, socket_paths);
+            Self::stop_recorded_pids_for_replacement(sandbox, run.as_ref(), grace, local).await?;
+        }
+
+        Self::mark_sandbox_stopped_for_replacement(
+            pools.write(),
+            sandbox.id,
+            run.as_ref().map(|model| model.id),
+        )
+        .await
+    }
+
+    /// Stop the prior runtime through a handle pinned to its process instance.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn stop_proven_runtime_for_replacement(
+        sandbox: &sandbox_entity::Model,
+        run: Option<&run_entity::Model>,
+        run_dir: &Path,
+        socket_paths: &SandboxSocketPaths,
+        grace: std::time::Duration,
+        local: Option<&Self>,
+    ) -> MicrosandboxResult<()> {
+        let name = &sandbox.name;
+        let Some(runtime) = proven_runtime(run, run_dir, name)? else {
+            // An unproven PID is never signaled. Current runtimes hold the lifecycle
+            // lock for their whole generation, and legacy runtimes own a socket, so
+            // fence both before treating the prior runtime as gone.
+            let uncertain = || {
+                MicrosandboxError::SandboxStillRunning(format!(
+                    "cannot replace sandbox {name:?}: cannot prove runtime ownership"
+                ))
+            };
+            let _owner = try_acquire_lifecycle_guard(run_dir, name)?.ok_or_else(uncertain)?;
+            if socket_paths.may_be_live().await? {
+                return Err(uncertain());
+            }
+            return Ok(());
+        };
+
+        // Polite phase: request shutdown and wait up to `grace` for graceful exit.
+        if !grace.is_zero() {
+            let deadline = tokio::time::Instant::now() + grace;
+            // The guest shutdown handler flushes dirty disks. Sending the host
+            // process SIGTERM first can discard an already returned guest write.
+            let requested = if let Some(local) = local
+                && sandbox.status == SandboxStatus::Running
+            {
+                matches!(
+                    tokio::time::timeout_at(
+                        deadline,
+                        local.request_agent_shutdown(name, sandbox.id)
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
+            } else {
+                false
+            };
+            if !requested {
+                let _ = runtime.send_signal(libc::SIGTERM);
+            }
+            wait_for_runtime_exit(&runtime, deadline).await?;
+        }
+
+        // SIGKILL the same process instance if it is still alive, then prove it
+        // exited before deterministic sockets or storage can be reused.
+        if !runtime.has_exited()?
+            && let Err(error) = runtime.send_signal(libc::SIGKILL)
+            && !runtime.has_exited()?
+        {
+            return Err(error.into());
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        if !wait_for_runtime_exit(&runtime, deadline).await? {
+            return Err(MicrosandboxError::SandboxStillRunning(format!(
+                "cannot replace sandbox {name:?}: runtime did not exit after SIGKILL"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stop the prior runtime by its recorded PID.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    async fn stop_recorded_pids_for_replacement(
+        sandbox: &sandbox_entity::Model,
+        run: Option<&run_entity::Model>,
+        grace: std::time::Duration,
+        local: Option<&Self>,
+    ) -> MicrosandboxResult<()> {
         let pids: Vec<i32> = run
-            .as_ref()
             .and_then(|model| model.pid)
             .filter(|pid| Self::pid_is_alive(*pid))
             .into_iter()
@@ -2334,13 +2462,7 @@ impl LocalContext {
                 )));
             }
         }
-
-        Self::mark_sandbox_stopped_for_replacement(
-            pools.write(),
-            sandbox.id,
-            run.as_ref().map(|model| model.id),
-        )
-        .await
+        Ok(())
     }
 
     /// Mark the replaced sandbox row (and its run, when any) stopped.
@@ -2392,6 +2514,7 @@ impl LocalContext {
     }
 
     /// Poll until every pid has exited or `timeout` elapses.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     async fn wait_for_pids_to_exit(pids: &[i32], timeout: std::time::Duration) {
         let start = std::time::Instant::now();
         let poll_interval = std::time::Duration::from_millis(50);
@@ -2495,8 +2618,18 @@ impl LocalContext {
         if !creation::pending(pools.write(), model.id).await? {
             return Ok(());
         }
-        Self::stop_sandbox_for_replacement(pools, &model, config.replace_with_timeout, None)
-            .await?;
+        let run_dir = self.config().run_dir();
+        let socket_paths =
+            SandboxSocketPaths::in_sandboxes_dir(&run_dir, &self.sandboxes_dir(), &model.name);
+        Self::stop_sandbox_for_replacement(
+            pools,
+            &model,
+            &run_dir,
+            &socket_paths,
+            config.replace_with_timeout,
+            None,
+        )
+        .await?;
         let _lineage =
             crate::snapshot::lineage::lock_source(&self.config().run_dir(), &model.name).await?;
         let _runtime = crate::runtime::acquire_sandbox_lifecycle_guard(
@@ -2842,6 +2975,37 @@ async fn open_transition_lock(run_dir: &Path, name: &str) -> MicrosandboxResult<
 
 fn sandbox_transition_lock_path(run_dir: &Path, name: &str) -> PathBuf {
     microsandbox_runtime::ipc::sandbox_transition_lock_path(run_dir, name)
+}
+
+/// Pin the recorded runtime only when its process still holds the sandbox lifecycle lock.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn proven_runtime(
+    run: Option<&run_entity::Model>,
+    run_dir: &Path,
+    name: &str,
+) -> std::io::Result<Option<RuntimeExit>> {
+    match capture_run_exit(run, &lifecycle_lock_path(run_dir, name)) {
+        // A recycled PID may belong to another user; it is not proven to be the runtime.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
+        result => result,
+    }
+}
+
+/// Poll the pinned runtime until it exits or `deadline` passes; returns whether it exited.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn wait_for_runtime_exit(
+    runtime: &RuntimeExit,
+    deadline: tokio::time::Instant,
+) -> std::io::Result<bool> {
+    loop {
+        if runtime.has_exited()? {
+            return Ok(true);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -4907,8 +5071,140 @@ esac
     }
 
     #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_create_target_force_replace_spares_unrelated_recycled_pid() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("test.db");
+        let pools = open_test_pools(&db_path).await;
+
+        let sandbox_dir = temp.path().join("sandboxes").join("recycled");
+        fs::create_dir_all(&sandbox_dir).unwrap();
+        let config = test_config("recycled");
+        let sandbox_id = LocalContext::insert_sandbox_record(pools.write(), &config)
+            .await
+            .unwrap();
+
+        // The runtime crashed before its exit observer ran, and the OS reused its
+        // PID for an unrelated process of the same user.
+        let mut innocent = scopeguard::guard(
+            Command::new("sleep").arg("30").spawn().unwrap(),
+            |mut child| {
+                let _ = child.kill();
+                let _ = child.wait();
+            },
+        );
+        let innocent_pid = innocent.id() as i32;
+        let run = run_entity::ActiveModel {
+            sandbox_id: Set(sandbox_id),
+            pid: Set(Some(innocent_pid)),
+            status: Set(run_entity::RunStatus::Running),
+            ..Default::default()
+        };
+        run_entity::Entity::insert(run)
+            .exec(pools.write())
+            .await
+            .unwrap();
+
+        let mut forced = test_config("recycled");
+        forced.replace_existing = true;
+        forced.replace_with_timeout = Duration::ZERO;
+
+        let run_dir = temp.path().join("run");
+        LocalContext::prepare_create_target(
+            &pools,
+            &forced,
+            &sandbox_dir,
+            &run_dir,
+            None,
+            &mut None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            innocent.try_wait().unwrap().is_none(),
+            "a PID that is not the proven runtime must not be signaled"
+        );
+        assert!(!sandbox_dir.exists());
+        assert!(
+            sandbox_entity::Entity::find_by_id(sandbox_id)
+                .one(pools.write())
+                .await
+                .unwrap()
+                .is_some_and(|row| row.name.starts_with(".msb-retained-"))
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_create_target_force_replace_waits_for_stopped_legacy_runtime() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let pools = open_test_pools(&temp.path().join("test.db")).await;
+        let run_dir = temp.path().join("run");
+        let sandbox_dir = temp.path().join("sandboxes").join("legacy-exiting");
+        fs::create_dir_all(&sandbox_dir).unwrap();
+        let marker = sandbox_dir.join("state");
+        fs::write(&marker, b"runtime state").unwrap();
+
+        // An older runtime publishes Stopped before it exits. It holds no lifecycle
+        // lock, so its live PID cannot be proven, but its endpoint still answers.
+        let config = test_config("legacy-exiting");
+        let sandbox_id = LocalContext::insert_sandbox_record_with_status(
+            pools.write(),
+            &config,
+            SandboxStatus::Stopped,
+        )
+        .await
+        .unwrap();
+        let mut legacy = scopeguard::guard(
+            Command::new("sleep").arg("30").spawn().unwrap(),
+            |mut child| {
+                let _ = child.kill();
+                let _ = child.wait();
+            },
+        );
+        let run = run_entity::ActiveModel {
+            sandbox_id: Set(sandbox_id),
+            pid: Set(Some(legacy.id() as i32)),
+            status: Set(run_entity::RunStatus::Running),
+            ..Default::default()
+        };
+        run_entity::Entity::insert(run)
+            .exec(pools.write())
+            .await
+            .unwrap();
+        let socket = RuntimeSocketPaths::new(&run_dir, "legacy-exiting").legacy_agent;
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let mut forced = test_config("legacy-exiting");
+        forced.replace_existing = true;
+        let error = LocalContext::prepare_create_target(
+            &pools,
+            &forced,
+            &sandbox_dir,
+            &run_dir,
+            None,
+            &mut None,
+        )
+        .await
+        .expect_err("replacement must wait for a live legacy runtime");
+
+        assert!(matches!(
+            error,
+            crate::MicrosandboxError::SandboxStillRunning(_)
+        ));
+        assert!(legacy.try_wait().unwrap().is_none());
+        assert!(socket.exists());
+        assert_eq!(fs::read(&marker).unwrap(), b"runtime state");
+    }
+
+    #[tokio::test]
     #[cfg(unix)]
     async fn test_prepare_create_target_force_replaces_running_sandbox() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        use std::os::unix::process::CommandExt;
+
         let temp = tempdir().unwrap();
         let db_path = temp.path().join("test.db");
         let pools = open_test_pools(&db_path).await;
@@ -4920,7 +5216,33 @@ esac
             .await
             .unwrap();
 
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        // A real runtime inherits the sandbox lifecycle lock at a reserved
+        // descriptor and keeps it for its whole generation.
+        let run_dir = temp.path().join("run");
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let lifecycle = {
+            let guard =
+                microsandbox_runtime::ipc::acquire_lifecycle_guard(&run_dir, "running").unwrap();
+            let guard_fd = guard.as_raw_fd();
+            unsafe {
+                command.pre_exec(move || {
+                    let copy = libc::fcntl(guard_fd, libc::F_DUPFD_CLOEXEC, 200);
+                    if copy < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::dup2(copy, microsandbox_runtime::vm::LIFECYCLE_LOCK_FD) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            guard
+        };
+        let child = command.spawn().unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        drop(lifecycle); // Only the runtime retains the lifecycle lock after startup.
         let live_pid = child.id() as i32;
         let waiter = std::thread::spawn(move || {
             let mut child = child;
@@ -4940,7 +5262,6 @@ esac
         let mut forced = test_config("running");
         forced.replace_existing = true;
 
-        let run_dir = temp.path().join("run");
         LocalContext::prepare_create_target(
             &pools,
             &forced,

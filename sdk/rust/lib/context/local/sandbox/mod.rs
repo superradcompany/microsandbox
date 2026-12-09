@@ -1341,7 +1341,7 @@ impl LocalContext {
     }
 
     /// Request graceful termination (SIGTERM).
-    #[cfg(unix)]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     fn terminate_pid_gracefully(pid: i32) -> MicrosandboxResult<()> {
         nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(pid),
@@ -1357,7 +1357,7 @@ impl LocalContext {
     }
 
     /// Force-kill a process (SIGKILL).
-    #[cfg(unix)]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     fn kill_pid(pid: i32) -> MicrosandboxResult<()> {
         nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(pid),
