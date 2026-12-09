@@ -354,6 +354,10 @@ impl TcpConnectionTracker {
         let rx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF_SIZE]);
         let tx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUF_SIZE]);
         let mut socket = tcp::Socket::new(rx_buf, tx_buf);
+        // The upstream peer already chose how to batch its writes. Nagle
+        // here would hold a short tail until the guest ACKs the previous
+        // segment, which a delayed ACK postpones by tens of milliseconds.
+        socket.set_nagle_enabled(false);
         if pause_synack {
             socket.pause_synack(true);
         }
@@ -698,6 +702,39 @@ mod tests {
             network
                 .check_drain(|sockets| tracker.relay_data(sockets), &payload, stalled)
                 .await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_data_reaches_guest_before_it_acks_the_previous_chunk() {
+        use crate::tcp::test_support::TestNetwork;
+
+        // Time stays paused, so the guest's delayed ACK never fires.
+        let mut network = TestNetwork::new(true);
+        let mut tracker = TcpConnectionTracker::new(None);
+        assert!(tracker.create_tcp_socket(
+            "10.0.0.1:12345".parse().unwrap(),
+            "10.0.0.2:8099".parse().unwrap(),
+            &mut network.sockets,
+            TcpAcceptMode::AcceptImmediately,
+        ));
+        for _ in 0..16 {
+            network.poll();
+        }
+        let mut connections = tracker.take_new_connections(&mut network.sockets);
+        assert_eq!(connections.len(), 1);
+        let conn = connections.remove(0);
+        conn.proxy_connect.mark_connected();
+
+        for (chunk, received) in [(&b"first"[..], 5), (&b"second"[..], 11)] {
+            conn.to_smoltcp
+                .try_send(Bytes::copy_from_slice(chunk))
+                .unwrap();
+            for _ in 0..16 {
+                tracker.relay_data(&mut network.sockets);
+                network.poll();
+            }
+            assert_eq!(network.guest_recv_queue(), received);
         }
     }
 

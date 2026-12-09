@@ -523,6 +523,10 @@ impl PortPublisher {
             let rx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF_SIZE]);
             let tx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUF_SIZE]);
             let mut socket = tcp::Socket::new(rx_buf, tx_buf);
+            // The host client already chose how to batch its writes. Nagle
+            // here would hold a short tail until the guest ACKs the previous
+            // segment, which a delayed ACK postpones by tens of milliseconds.
+            socket.set_nagle_enabled(false);
 
             // Connect to the guest.
             let remote = IpEndpoint::new(guest_ip.into(), conn.guest_port);
@@ -2423,6 +2427,27 @@ mod tests {
             );
             assert_eq!(h.shared.inbound_tcp_rejected(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn host_write_reaches_guest_before_it_acks_the_previous_one() {
+        let mut h = Harness::new();
+        // Freeze the stack clock so the guest's delayed ACK never fires.
+        h.step_millis = 0;
+        let mut client = h.connect_host().await;
+        h.wait_for_guest_accept().await;
+
+        client.write_all(b"first").await.unwrap();
+        h.run_until("guest to receive the first write", PROMPT_STEPS, |h| {
+            h.guest().recv_queue() == 5
+        })
+        .await;
+
+        client.write_all(b"second").await.unwrap();
+        h.run_until("guest to receive the second write", PROMPT_STEPS, |h| {
+            h.guest().recv_queue() == 11
+        })
+        .await;
     }
 
     /// Regression for #1705: close-delimited HTTP must deliver EOF.
