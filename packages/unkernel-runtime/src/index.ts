@@ -13,6 +13,13 @@ export {
   type MemoryTreeEntry,
   type P9ServerHandle,
 } from "./p9-server.js";
+export {
+  MemoryBlockStorage,
+  Qcow2BlockDevice,
+  createQcow2Image,
+  type Qcow2BlockDeviceOptions,
+  type RandomAccessStorage,
+} from "./qcow2.js";
 export { MemorySnapshotStore, OpfsSnapshotStore, attachPageLifecycle } from "./snapshot.js";
 export {
   NativeBridgeClient,

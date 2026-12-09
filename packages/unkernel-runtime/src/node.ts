@@ -1,12 +1,14 @@
 // Node-specific adapters for `@microsandbox/unkernel-runtime/node`:
 // host filesystem 9P share (`NodeFsShare`) and flat VMDK extent BlockDevice.
 
+import * as fs from "node:fs";
 import { constants as fsConstants } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { F_RO, type BlockDevice } from "unkernel";
+import { F_RO, openDisk, openDistroDisk, type BlockDevice } from "unkernel";
 
 import { LINUX_ERRNO, ShareError } from "./p9-server.js";
+import { Qcow2BlockDevice, type RandomAccessStorage } from "./qcow2.js";
 import type { ShareBackend, ShareDirEntry, ShareFileHandle, ShareStat } from "./types.js";
 
 /**
@@ -184,13 +186,125 @@ const SECTOR_SIZE = 512;
 const EXTENT_RE = /^(RW|RDONLY)\s+(\d+)\s+FLAT\s+"([^"]+)"(?:\s+(\d+))?$/;
 
 /**
+ * Synchronous Node file-descriptor [`RandomAccessStorage`] backing [`Qcow2BlockDevice`].
+ */
+export class NodeFdStorage implements RandomAccessStorage {
+  private readonly fd: number;
+  private length: number;
+  private readonly readOnly: boolean;
+
+  constructor(path: string, opts: { readOnly?: boolean } = {}) {
+    this.readOnly = Boolean(opts.readOnly);
+    this.fd = fs.openSync(path, this.readOnly ? "r" : "r+");
+    this.length = fs.fstatSync(this.fd).size;
+  }
+
+  get size(): number {
+    return this.length;
+  }
+
+  readAt(offset: number, target: Uint8Array): void {
+    let done = 0;
+    while (done < target.length) {
+      const n = fs.readSync(this.fd, target, done, target.length - done, offset + done);
+      if (n === 0) {
+        target.fill(0, done);
+        break;
+      }
+      done += n;
+    }
+  }
+
+  writeAt(offset: number, data: Uint8Array): void {
+    if (this.readOnly) {
+      throw new Error("NodeFdStorage is read-only");
+    }
+    let done = 0;
+    while (done < data.length) {
+      const n = fs.writeSync(this.fd, data, done, data.length - done, offset + done);
+      if (n === 0) throw new Error("short write on NodeFdStorage");
+      done += n;
+    }
+    if (offset + data.length > this.length) {
+      this.length = offset + data.length;
+    }
+  }
+
+  flush(): void {
+    if (!this.readOnly) {
+      fs.fdatasyncSync(this.fd);
+    }
+  }
+
+  close(): void {
+    fs.closeSync(this.fd);
+  }
+}
+
+/** Open a single QCOW2 v2/v3 disk file (optionally backed by an older [`BlockDevice`] layer). */
+export function openQcow2Disk(
+  path: string,
+  opts: { readOnly?: boolean; backing?: BlockDevice } = {},
+): Qcow2BlockDevice {
+  const storage = new NodeFdStorage(path, { readOnly: opts.readOnly });
+  return new Qcow2BlockDevice(storage, { readOnly: opts.readOnly, backing: opts.backing });
+}
+
+export interface DiskLayerInput {
+  path: string;
+  format: string;
+}
+
+/**
+ * Open a single disk or an ordered oldest-to-head multi-layer disk chain
+ * (`raw` / `vmdk` / `qcow2`) as one `unkernel` [`BlockDevice`].
+ */
+export async function openDiskChain(
+  layers: readonly DiskLayerInput[],
+  opts: { readOnly?: boolean } = {},
+): Promise<BlockDevice & { close?(): void }> {
+  if (layers.length === 0) {
+    throw new Error("openDiskChain requires at least one layer");
+  }
+  let current: (BlockDevice & { close?(): void }) | undefined;
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i]!;
+    const isHead = i === layers.length - 1;
+    const readOnly = Boolean(opts.readOnly || !isHead);
+
+    if (layer.format === "qcow2") {
+      current = openQcow2Disk(layer.path, { readOnly, backing: current });
+    } else if (layer.format === "vmdk") {
+      if (i !== 0) {
+        throw new Error(`vmdk layer must be the base layer (index ${i})`);
+      }
+      current = await openVmdkExtentDisk(layer.path);
+    } else {
+      if (i !== 0) {
+        throw new Error(`raw layer must be the base layer (index ${i})`);
+      }
+      if (readOnly) {
+        try {
+          current = await openDistroDisk(layer.path);
+        } catch {
+          current = await openDisk(layer.path, { readOnly: true });
+        }
+      } else {
+        current = await openDisk(layer.path);
+      }
+    }
+  }
+  return current!;
+}
+
+/**
  * Open a Microsandbox OCI EROFS fsmerge `.vmdk` extent descriptor as a
  * read-only `unkernel` [`BlockDevice`] with zero image conversion.
  */
-export async function openVmdkExtentDisk(vmdkPath: string): Promise<BlockDevice & { close(): Promise<void> }> {
+export async function openVmdkExtentDisk(vmdkPath: string): Promise<BlockDevice & { close(): void }> {
   const baseDir = dirname(vmdkPath);
   const text = await fsp.readFile(vmdkPath, "utf8");
-  const extents: Array<{ start: number; end: number; fileOffset: number; handle: fsp.FileHandle }> = [];
+  const extents: Array<{ start: number; end: number; fileOffset: number; fd: number }> = [];
   let cursor = 0;
 
   for (const rawLine of text.split(/\r?\n/)) {
@@ -203,8 +317,8 @@ export async function openVmdkExtentDisk(vmdkPath: string): Promise<BlockDevice 
     const startSector = match[4] ? Number(match[4]) : 0;
     const targetPath = isAbsolute(rawTarget) ? rawTarget : resolve(baseDir, rawTarget);
     const lengthBytes = sectors * SECTOR_SIZE;
-    const handle = await fsp.open(targetPath, "r");
-    extents.push({ start: cursor, end: cursor + lengthBytes, fileOffset: startSector * SECTOR_SIZE, handle });
+    const fd = fs.openSync(targetPath, "r");
+    extents.push({ start: cursor, end: cursor + lengthBytes, fileOffset: startSector * SECTOR_SIZE, fd });
     cursor += lengthBytes;
   }
 
@@ -214,10 +328,8 @@ export async function openVmdkExtentDisk(vmdkPath: string): Promise<BlockDevice 
 
   return {
     size: cursor,
-    blockSize: SECTOR_SIZE,
-    readOnly: true,
     flags: F_RO,
-    async read(offset: number, views: Uint8Array[]): Promise<void> {
+    read(offset: number, views: Uint8Array[]): void {
       let diskPos = offset;
       for (const buf of views) {
         let remaining = buf.length;
@@ -230,7 +342,8 @@ export async function openVmdkExtentDisk(vmdkPath: string): Promise<BlockDevice 
             break;
           }
           const toRead = Math.min(remaining, ext.end - diskPos);
-          const { bytesRead } = await ext.handle.read(
+          const bytesRead = fs.readSync(
+            ext.fd,
             buf,
             dstPos,
             toRead,
@@ -243,11 +356,17 @@ export async function openVmdkExtentDisk(vmdkPath: string): Promise<BlockDevice 
         }
       }
     },
-    async write(): Promise<void> {
+    write(): void {
       throw new Error("VMDK extent disk is read-only");
     },
-    async close(): Promise<void> {
-      await Promise.allSettled(extents.map((e) => e.handle.close()));
+    close(): void {
+      for (const ext of extents) {
+        try {
+          fs.closeSync(ext.fd);
+        } catch {
+          // ignore close errors
+        }
+      }
     },
   };
 }

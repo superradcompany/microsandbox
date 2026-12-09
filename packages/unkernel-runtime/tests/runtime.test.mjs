@@ -6,13 +6,16 @@ import { fileURLToPath } from "node:url";
 
 import { fetchDistro, openDistroDisk } from "unkernel";
 import {
+  MemoryBlockStorage,
   MemoryShare,
   MemorySnapshotStore,
   NativeBridgeClient,
+  Qcow2BlockDevice,
   SingleFileShare,
   UnkernelSandbox,
   createNativeBridgeNet,
   createNativeBridgeShare,
+  createQcow2Image,
 } from "../dist/index.js";
 
 const pkgDir = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -21,10 +24,76 @@ const agentdPath = process.env.MSB_AGENTD_BIN ?? resolve(repoRoot, "build/agentd
 
 describe("@microsandbox/unkernel-runtime", () => {
   it("universal entrypoints contain zero node:* imports (browser / iOS WKWebView safe)", async () => {
-    for (const file of ["index.js", "host.js", "p9-server.js", "initrd.js", "snapshot.js", "bridge.js"]) {
+    for (const file of ["index.js", "host.js", "p9-server.js", "initrd.js", "snapshot.js", "bridge.js", "qcow2.js"]) {
       const src = await readFile(resolve(pkgDir, "dist", file), "utf8");
       assert.doesNotMatch(src, /from\s+["']node:/, `unexpected node: import in dist/${file}`);
     }
+  });
+
+  it("Qcow2BlockDevice supports CoW writes and multi-layer backing chains in pure JS", () => {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const virtualSize = 4 * 65536; // 256 KiB (4 clusters)
+
+    // Layer 0 (raw base): seed cluster 0 and cluster 1.
+    const rawBase = new Uint8Array(virtualSize);
+    rawBase.set(encoder.encode("BASE-CLUSTER-0"), 0);
+    rawBase.set(encoder.encode("BASE-CLUSTER-1"), 65536);
+    const baseDisk = {
+      size: virtualSize,
+      read(off, views) {
+        let cur = off;
+        for (const v of views) {
+          v.set(rawBase.subarray(cur, cur + v.length));
+          cur += v.length;
+        }
+      },
+    };
+
+    // Layer 1 (qcow2 middle overlay): override cluster 1, leave cluster 0 falling through to base.
+    const midStorage = new MemoryBlockStorage();
+    createQcow2Image(midStorage, virtualSize);
+    const midDisk = new Qcow2BlockDevice(midStorage, { backing: baseDisk });
+    midDisk.write(65536, [encoder.encode("MID--CLUSTER-1")]);
+    midDisk.write(2 * 65536 + 100, [encoder.encode("MID-AT-C2")]);
+
+    // Freeze layer 1 and open a fresh read-only instance from its persisted bytes.
+    const midReopened = new Qcow2BlockDevice(new MemoryBlockStorage(midStorage.toBytes()), {
+      readOnly: true,
+      backing: baseDisk,
+    });
+
+    // Layer 2 (qcow2 writable head): write across cluster 1+2 boundary and cluster 3.
+    const headStorage = new MemoryBlockStorage();
+    createQcow2Image(headStorage, virtualSize);
+    const headDisk = new Qcow2BlockDevice(headStorage, { backing: midReopened });
+    headDisk.write(65536 + 5, [encoder.encode("HEAD-1")]);
+    headDisk.write(3 * 65536, [encoder.encode("HEAD-CLUSTER-3")]);
+
+    // Reopen head from persisted bytes and verify full 3-layer reads (scatter-gather too!).
+    const reopenedHead = new Qcow2BlockDevice(new MemoryBlockStorage(headStorage.toBytes()), {
+      readOnly: true,
+      backing: midReopened,
+    });
+
+    const c0 = new Uint8Array(14);
+    reopenedHead.read(0, [c0]);
+    assert.equal(decoder.decode(c0), "BASE-CLUSTER-0");
+
+    // Partial CoW in cluster 1 must preserve prefix "MID--" from layer 1 and overlay "HEAD-1".
+    const c1a = new Uint8Array(5);
+    const c1b = new Uint8Array(6);
+    reopenedHead.read(65536, [c1a, c1b]);
+    assert.equal(decoder.decode(c1a), "MID--");
+    assert.equal(decoder.decode(c1b), "HEAD-1");
+
+    const c2 = new Uint8Array(9);
+    reopenedHead.read(2 * 65536 + 100, [c2]);
+    assert.equal(decoder.decode(c2), "MID-AT-C2");
+
+    const c3 = new Uint8Array(14);
+    reopenedHead.read(3 * 65536, [c3]);
+    assert.equal(decoder.decode(c3), "HEAD-CLUSTER-3");
   });
 
   it("NativeBridgeClient proxies networking and filesystem shares for mobile WebViews", async () => {
@@ -164,7 +233,9 @@ describe("@microsandbox/unkernel-runtime", () => {
       }
       assert.equal(sawHeartbeat, true, "expected /.msb/heartbeat.json in MemoryShare");
 
-      // 4. Mobile background suspend -> SnapshotStore persistence + live resume!
+      // 4. Mobile background suspend -> SnapshotStore persistence + live resume
+      //    with full 9P host share preservation (/.msb, /workspace rw, /etc/app.toml ro)!
+      const hbBefore = JSON.parse(runtimeShare.readText("/heartbeat.json")).heartbeat_seq;
       await sandbox.fs.writeFile("/tmp/survived.txt", "survived-mobile-suspend\n");
       const store = new MemorySnapshotStore();
       const { bytes } = await sandbox.suspend(store, "mobile-bg");
@@ -172,10 +243,30 @@ describe("@microsandbox/unkernel-runtime", () => {
 
       const resumed = await UnkernelSandbox.resume(bootOpts, store, "mobile-bg");
       try {
-        const after = await resumed.exec("/bin/cat", ["/tmp/survived.txt"]);
+        // Guest RAM state + all 9P host mounts survive resume!
+        const after = await resumed.exec("/bin/sh", [
+          "-c",
+          "set -e; cat /tmp/survived.txt; hello.sh; cat /workspace/out.txt; echo resumed-write > /workspace/after-resume.txt; cat /etc/app.toml",
+        ]);
         assert.equal(after.exitCode, 0, `stderr=${after.stderr}`);
-        assert.equal(after.stdout, "survived-mobile-suspend\n");
+        assert.match(after.stdout, /survived-mobile-suspend/);
+        assert.match(after.stdout, /hello-from-memory-msb/);
+        assert.match(after.stdout, /guest-wrote-it/);
+        assert.match(after.stdout, /target = "mobile"/);
+        assert.equal(workShare.readText("/after-resume.txt"), "resumed-write\n");
         assert.equal(await resumed.fs.readText("/tmp/survived.txt"), "survived-mobile-suspend\n");
+
+        // Heartbeat resumes writing fresh pulses into /.msb/heartbeat.json over 9P!
+        let hbAdvanced = false;
+        for (let i = 0; i < 30; i++) {
+          const hb = JSON.parse(runtimeShare.readText("/heartbeat.json"));
+          if (hb.heartbeat_seq > hbBefore) {
+            hbAdvanced = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.equal(hbAdvanced, true, "expected /.msb/heartbeat.json to advance after resume");
 
         const exit = await resumed.shutdown();
         assert.equal(exit.kind, "halt");
