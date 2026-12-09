@@ -55,6 +55,15 @@ impl Drop for SessionGuard {
 /// Spawn the host control listener, supporting old JSON and persistent CBOR.
 #[cfg(unix)]
 pub fn spawn_control_listener(socket_path: PathBuf, context: ControlContext) -> io::Result<()> {
+    spawn_control_listener_with_handler(socket_path, Arc::new(context))
+}
+
+/// Spawn the host control listener backed by a custom [`Handler`].
+#[cfg(unix)]
+pub(crate) fn spawn_control_listener_with_handler(
+    socket_path: PathBuf,
+    handler: Arc<dyn super::handler::Handler>,
+) -> io::Result<()> {
     let _ = std::fs::remove_file(&socket_path);
     let listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
     listener.set_nonblocking(true)?;
@@ -72,7 +81,7 @@ pub fn spawn_control_listener(socket_path: PathBuf, context: ControlContext) -> 
                         return;
                     }
                 };
-                let dispatcher = Dispatcher::new(Arc::new(context));
+                let dispatcher = Dispatcher::new(handler);
                 tokio::spawn(Arc::clone(&dispatcher).run());
                 if let Err(error) = listen_unix(listener, dispatcher).await {
                     tracing::warn!("control: accept failed: {error}");

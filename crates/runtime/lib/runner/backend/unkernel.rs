@@ -20,10 +20,11 @@ use microsandbox_protocol::bootstrap::{
 };
 use microsandbox_protocol::{
     AGENT_ASLR_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_PREFIX, AGENT_BACKEND_UNKERNEL,
-    AGENT_RUNTIME_FS_CMDLINE_PREFIX, AGENT_TRANSPORT_DUAL_PORT_CMDLINE,
-    AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX, AGENT_VSOCK_9P_PORT_DEFAULT,
-    AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX, AGENT_VSOCK_BULK_PORT_DEFAULT,
-    AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX, AGENT_VSOCK_CONTROL_PORT_DEFAULT, RUNTIME_FS_TAG,
+    AGENT_ROOTFS_SHARE_CMDLINE_PREFIX, AGENT_RUNTIME_FS_CMDLINE_PREFIX,
+    AGENT_TRANSPORT_DUAL_PORT_CMDLINE, AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX,
+    AGENT_VSOCK_9P_PORT_DEFAULT, AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX,
+    AGENT_VSOCK_BULK_PORT_DEFAULT, AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX,
+    AGENT_VSOCK_CONTROL_PORT_DEFAULT, ROOTFS_SHARE_TAG, RUNTIME_FS_TAG,
 };
 use microsandbox_types::{TransparentHugePagePolicy, VsockSocketType};
 use msb_krun::DiskImageFormat;
@@ -45,6 +46,10 @@ use crate::{RuntimeError, RuntimeResult};
 // Constants
 //--------------------------------------------------------------------------------------------------
 
+/// Environment override pointing to a standalone bundled `unkernel` worker executable
+/// (for example a Node SEA or Bun single-file executable requiring no external Node).
+pub const ENV_UNKERNEL_BIN: &str = "MSB_UNKERNEL_BIN";
+
 /// Environment override pointing to the `unkernel` Node runner script (`runner.mjs`).
 pub const ENV_UNKERNEL_RUNNER: &str = "MSB_UNKERNEL_RUNNER";
 
@@ -53,6 +58,16 @@ pub const ENV_UNKERNEL_NODE: &str = "MSB_UNKERNEL_NODE";
 
 /// Environment override pointing to a static `aarch64-unknown-linux-musl` `agentd` binary.
 pub const ENV_UNKERNEL_AGENTD: &str = "MSB_AGENTD_BIN";
+
+/// Environment override pointing to an `unkernel` checkpoint directory or
+/// `unkernel-memory.bin` snapshot file to restore instead of cold-booting.
+pub const ENV_UNKERNEL_RESTORE: &str = "MSB_UNKERNEL_RESTORE";
+
+/// Metadata filename written inside an `unkernel` checkpoint directory.
+pub const UNKERNEL_CHECKPOINT_MANIFEST: &str = "unkernel-checkpoint.json";
+
+/// Encoded `unkernel` VM memory snapshot filename inside a checkpoint directory.
+pub const UNKERNEL_CHECKPOINT_MEMORY: &str = "unkernel-memory.bin";
 
 /// Maximum vCPUs supported by `unkernel`'s SMP kernel (`MAX_CPUS`).
 const UNKERNEL_MAX_CPUS: u8 = 16;
@@ -75,6 +90,27 @@ const MAX_ETHERNET_FRAME_BYTES: usize = 65_536;
 // Types
 //--------------------------------------------------------------------------------------------------
 
+/// Resolved host launcher for the out-of-process `unkernel` worker.
+///
+/// Gives operators full control over execution: a standalone bundled executable
+/// (`MSB_UNKERNEL_BIN` or adjacent `unkernel-worker`) with zero Node dependency,
+/// or a Node.js (>= 24) script (`MSB_UNKERNEL_RUNNER`, bundled `unkernel/runner.mjs`,
+/// or the repo development runner).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnkernelWorkerLauncher {
+    /// Standalone executable invoked directly as `<bin> <spec_path>`.
+    StandaloneBinary(PathBuf),
+
+    /// Node.js script invoked as `<node> <script> <spec_path>`.
+    NodeScript {
+        /// Node.js executable name or path (`MSB_UNKERNEL_NODE` or `"node"`).
+        node: String,
+
+        /// Path to `runner.mjs`.
+        script: PathBuf,
+    },
+}
+
 /// Host backend for `unkernel` WebAssembly Linux sandboxes.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnkernelBackend;
@@ -96,6 +132,12 @@ pub struct UnkernelHostEndpoints {
 
     /// Optional L2 Ethernet bridge connecting `kwnet` (`eth0`) to `SmoltcpNetwork`.
     pub net: Option<UnkernelNetSpec>,
+
+    /// Optional Unix socket exposed by `runner.mjs` for host snapshot/stop IPC.
+    pub worker_control_sock: Option<PathBuf>,
+
+    /// Optional explicit `unkernel-memory.bin` snapshot path to restore instead of booting.
+    pub restore_snapshot: Option<PathBuf>,
 }
 
 /// Complete translated launch plan: worker JSON spec + rewritten `GuestBootstrap`.
@@ -153,6 +195,50 @@ pub struct UnkernelLaunchSpec {
     /// Optional L2 Ethernet network device bridged into `SmoltcpNetwork`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<UnkernelNetSpec>,
+
+    /// Optional Unix socket exposed by `runner.mjs` for host snapshot/stop IPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_control_sock: Option<PathBuf>,
+
+    /// Optional encoded `unkernel` snapshot file to restore instead of cold-booting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_snapshot: Option<PathBuf>,
+}
+
+/// On-disk metadata manifest written alongside `unkernel-memory.bin` inside an
+/// `unkernel` checkpoint directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnkernelCheckpointManifest {
+    /// Always `"unkernel"`; distinguishes from `libkrun` checkpoints.
+    pub backend: String,
+
+    /// Format version (`1`).
+    pub version: u32,
+
+    /// Checkpoint identifier.
+    pub checkpoint_id: String,
+
+    /// Relative filename of the encoded `unkernel` memory snapshot (`"unkernel-memory.bin"`).
+    pub memory_file: String,
+
+    /// Size of the encoded memory snapshot in bytes.
+    pub memory_bytes: u64,
+
+    /// Guest vCPU count captured in the snapshot.
+    pub cpus: u8,
+
+    /// Guest memory size in MiB captured in the snapshot.
+    pub memory_mib: u32,
+}
+
+/// One layer in a block device dependency chain (ordered oldest base to active head).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnkernelDiskLayerSpec {
+    /// Absolute host path to this layer image.
+    pub path: PathBuf,
+
+    /// Disk image format (`"raw"`, `"vmdk"`, or `"qcow2"`).
+    pub format: String,
 }
 
 /// One block device entry attached to `unkernel`'s `kwblk` driver.
@@ -161,14 +247,18 @@ pub struct UnkernelDiskSpec {
     /// Guest block device name (`wda`, `wdb`, ...).
     pub guest_name: String,
 
-    /// Absolute host path to the disk image or VMDK descriptor.
+    /// Absolute host path to the active (head) disk image or VMDK descriptor.
     pub path: PathBuf,
 
-    /// Disk format (`"raw"` or `"vmdk"`).
+    /// Disk format (`"raw"`, `"vmdk"`, or `"qcow2"`).
     pub format: String,
 
     /// Whether writes are disallowed.
     pub readonly: bool,
+
+    /// Optional complete ordered oldest-to-head layer chain (for multi-layer `qcow2` overlays).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<UnkernelDiskLayerSpec>,
 }
 
 /// One named host share served over 9P2000.L on `AF_VSOCK`.
@@ -266,21 +356,21 @@ impl UnkernelBackend {
         let mut disk_id_map = HashMap::new();
         for disk in &config.vm.disks {
             let guest_name = kwblk_name(disks.len())?;
-            let format = match disk.format {
-                DiskImageFormat::Raw => "raw",
-                DiskImageFormat::Vmdk => "vmdk",
-                DiskImageFormat::Qcow2 => {
-                    return Err(RuntimeError::Custom(format!(
-                        "unkernel backend does not support qcow2 disk '{}'",
-                        disk.id
-                    )));
-                }
+            let (path, format, layers) = if disk.layers.is_empty() {
+                (
+                    disk.host.clone(),
+                    disk_format_str(disk.format).to_owned(),
+                    Vec::new(),
+                )
+            } else {
+                translate_layer_chain(&disk.layers)?
             };
             disks.push(UnkernelDiskSpec {
                 guest_name: guest_name.clone(),
-                path: disk.host.clone(),
-                format: format.to_owned(),
+                path,
+                format,
                 readonly: disk.readonly,
+                layers,
             });
             disk_id_map.insert(disk.id.clone(), guest_name);
         }
@@ -297,6 +387,20 @@ impl UnkernelBackend {
             host_path: endpoints.guest_dir.clone(),
             readonly: false,
         }];
+
+        // Direct host-directory bind rootfs (`rootfs_path`) is exported as a 9P2000.L share
+        // and pivoted into `/` by `agentd` via `microsandbox.rootfs_share=rootfs`.
+        let rootfs_share_tag = if let Some(rootfs_path) = &config.vm.rootfs_path {
+            shares.push(UnkernelShareSpec::Directory {
+                tag: ROOTFS_SHARE_TAG.to_owned(),
+                host_path: rootfs_path.clone(),
+                readonly: false,
+            });
+            bootstrap.block_root = None;
+            Some(ROOTFS_SHARE_TAG)
+        } else {
+            None
+        };
 
         for spec in &config.vm.mounts {
             let (tag, host_path, readonly) = parse_simple_mount_spec(spec)?;
@@ -328,6 +432,10 @@ impl UnkernelBackend {
             format!("{AGENT_ASLR_CMDLINE_PREFIX}0"),
         ];
 
+        if let Some(tag) = rootfs_share_tag {
+            cmdline_parts.push(format!("{AGENT_ROOTFS_SHARE_CMDLINE_PREFIX}{tag}"));
+        }
+
         let bulk_port = if endpoints.bulk_sock.is_some() {
             cmdline_parts.push(AGENT_TRANSPORT_DUAL_PORT_CMDLINE.to_owned());
             cmdline_parts.push(format!(
@@ -348,6 +456,11 @@ impl UnkernelBackend {
             })
             .collect();
 
+        let restore_snapshot = match endpoints.restore_snapshot.clone() {
+            Some(path) => Some(path),
+            None => Self::resolve_restore_snapshot(config)?,
+        };
+
         let spec = UnkernelLaunchSpec {
             agentd_bin: endpoints.agentd_bin.clone(),
             cmdline: cmdline_parts.join(" "),
@@ -362,6 +475,8 @@ impl UnkernelBackend {
             p9_port: AGENT_VSOCK_9P_PORT_DEFAULT,
             vsock_routes,
             net: endpoints.net.clone(),
+            worker_control_sock: endpoints.worker_control_sock.clone(),
+            restore_snapshot,
         };
 
         Ok(UnkernelLaunchPlan { spec, bootstrap })
@@ -394,14 +509,124 @@ impl UnkernelBackend {
         )))
     }
 
-    /// Resolve the `unkernel` Node runner script (`runner.mjs`) path.
-    pub fn resolve_runner_script() -> RuntimeResult<PathBuf> {
-        if let Ok(explicit) = env::var(ENV_UNKERNEL_RUNNER)
-            && !explicit.trim().is_empty()
+    /// Resolve an `unkernel` memory snapshot path from `config.vm.checkpoint_restore`
+    /// or `MSB_UNKERNEL_RESTORE`.
+    ///
+    /// Rejects `libkrun` checkpoints explicitly so incompatible memory/device
+    /// formats fail fast before starting the worker.
+    pub fn resolve_restore_snapshot(config: &Config) -> RuntimeResult<Option<PathBuf>> {
+        if let Some(restore) = &config.vm.checkpoint_restore {
+            return resolve_unkernel_checkpoint_dir(&restore.closure).map(Some);
+        }
+
+        if let Ok(raw) = env::var(ENV_UNKERNEL_RESTORE)
+            && !raw.trim().is_empty()
         {
-            let path = PathBuf::from(explicit);
+            let path = PathBuf::from(raw.trim());
+            if path.is_dir() {
+                return resolve_unkernel_checkpoint_dir(&path).map(Some);
+            }
             if path.is_file() {
-                return Ok(path);
+                return Ok(Some(path));
+            }
+            return Err(RuntimeError::Custom(format!(
+                "{ENV_UNKERNEL_RESTORE} does not point to an existing snapshot or checkpoint directory: {}",
+                path.display()
+            )));
+        }
+
+        Ok(None)
+    }
+
+    /// Ask a running `unkernel` worker over `worker_control_sock` to capture an
+    /// encoded memory snapshot atomically at `output_path`.
+    #[cfg(unix)]
+    pub fn request_worker_snapshot(
+        worker_control_sock: &Path,
+        output_path: &Path,
+        stop: bool,
+    ) -> RuntimeResult<u64> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let mut stream = UnixStream::connect(worker_control_sock).map_err(|err| {
+            RuntimeError::Custom(format!(
+                "connect unkernel worker control socket {}: {err}",
+                worker_control_sock.display()
+            ))
+        })?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let request = serde_json::json!({
+            "op": "snapshot",
+            "path": output_path,
+            "stop": stop,
+        });
+        let mut line = serde_json::to_string(&request).map_err(|err| {
+            RuntimeError::Custom(format!("serialize unkernel snapshot request: {err}"))
+        })?;
+        line.push('\n');
+        stream.write_all(line.as_bytes()).map_err(|err| {
+            RuntimeError::Custom(format!("write unkernel snapshot request: {err}"))
+        })?;
+
+        let mut reader = BufReader::new(stream);
+        let mut response_line = String::new();
+        reader.read_line(&mut response_line).map_err(|err| {
+            RuntimeError::Custom(format!("read unkernel snapshot response: {err}"))
+        })?;
+        let value: serde_json::Value =
+            serde_json::from_str(response_line.trim()).map_err(|err| {
+                RuntimeError::Custom(format!("decode unkernel snapshot response: {err}"))
+            })?;
+        if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            let reason = value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown worker snapshot failure");
+            return Err(RuntimeError::Custom(format!(
+                "unkernel worker snapshot failed: {reason}"
+            )));
+        }
+        Ok(value
+            .get("bytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0))
+    }
+
+    /// Resolve the host worker launcher according to operator preference:
+    ///
+    /// 1. `MSB_UNKERNEL_BIN` (standalone bundled executable)
+    /// 2. `MSB_UNKERNEL_RUNNER` (explicit Node.js `runner.mjs` script)
+    /// 3. Bundled alongside the current `msb` executable (`unkernel-worker` or `unkernel/runner.mjs`)
+    /// 4. Installed under `msb_home` (`unkernel/unkernel-worker` or `unkernel/runner.mjs`)
+    /// 5. Repo development fallback (`scripts/smoke/unkernel/runner.mjs`)
+    pub fn resolve_worker_launcher(
+        msb_home: Option<&Path>,
+    ) -> RuntimeResult<UnkernelWorkerLauncher> {
+        let node = resolved_node_executable();
+
+        if let Ok(explicit_bin) = env::var(ENV_UNKERNEL_BIN)
+            && !explicit_bin.trim().is_empty()
+        {
+            let path = PathBuf::from(explicit_bin);
+            if path.is_file() {
+                return Ok(UnkernelWorkerLauncher::StandaloneBinary(path));
+            }
+            return Err(RuntimeError::Custom(format!(
+                "{ENV_UNKERNEL_BIN} does not point to an existing file: {}",
+                path.display()
+            )));
+        }
+
+        if let Ok(explicit_runner) = env::var(ENV_UNKERNEL_RUNNER)
+            && !explicit_runner.trim().is_empty()
+        {
+            let path = PathBuf::from(explicit_runner);
+            if path.is_file() {
+                return Ok(UnkernelWorkerLauncher::NodeScript { node, script: path });
             }
             return Err(RuntimeError::Custom(format!(
                 "{ENV_UNKERNEL_RUNNER} does not point to an existing file: {}",
@@ -409,36 +634,64 @@ impl UnkernelBackend {
             )));
         }
 
-        let fallback = PathBuf::from("scripts/smoke/unkernel/runner.mjs");
-        if fallback.is_file() {
-            return Ok(fallback);
+        if let Ok(exe) = env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            let adjacent_bin = exe_dir.join("unkernel-worker");
+            if adjacent_bin.is_file() {
+                return Ok(UnkernelWorkerLauncher::StandaloneBinary(adjacent_bin));
+            }
+            let adjacent_script = exe_dir.join("unkernel").join("runner.mjs");
+            if adjacent_script.is_file() {
+                return Ok(UnkernelWorkerLauncher::NodeScript {
+                    node,
+                    script: adjacent_script,
+                });
+            }
+        }
+
+        if let Some(home) = msb_home {
+            let home_bin = home.join("unkernel").join("unkernel-worker");
+            if home_bin.is_file() {
+                return Ok(UnkernelWorkerLauncher::StandaloneBinary(home_bin));
+            }
+            let home_script = home.join("unkernel").join("runner.mjs");
+            if home_script.is_file() {
+                return Ok(UnkernelWorkerLauncher::NodeScript {
+                    node,
+                    script: home_script,
+                });
+            }
+        }
+
+        let dev_fallback = PathBuf::from("scripts/smoke/unkernel/runner.mjs");
+        if dev_fallback.is_file() {
+            return Ok(UnkernelWorkerLauncher::NodeScript {
+                node,
+                script: dev_fallback,
+            });
         }
 
         Err(RuntimeError::Custom(format!(
-            "unkernel runner script not found; set {ENV_UNKERNEL_RUNNER} to the path of runner.mjs"
+            "unkernel worker not found; set {ENV_UNKERNEL_BIN} (standalone executable) or {ENV_UNKERNEL_RUNNER} (path to runner.mjs)"
         )))
+    }
+
+    /// Resolve the `unkernel` Node runner script (`runner.mjs`) path.
+    pub fn resolve_runner_script() -> RuntimeResult<PathBuf> {
+        match Self::resolve_worker_launcher(None)? {
+            UnkernelWorkerLauncher::NodeScript { script, .. } => Ok(script),
+            UnkernelWorkerLauncher::StandaloneBinary(bin) => Ok(bin),
+        }
     }
 
     /// Spawn the `unkernel` Node host worker for `spec_path` and return its child handle.
     pub fn spawn_worker(runner_script: &Path, spec_path: &Path) -> RuntimeResult<Child> {
-        let node = env::var(ENV_UNKERNEL_NODE)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "node".to_owned());
-
-        Command::new(&node)
-            .arg(runner_script)
-            .arg(spec_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|err| {
-                RuntimeError::Custom(format!(
-                    "failed to launch unkernel worker ({node} {}): {err}",
-                    runner_script.display()
-                ))
-            })
+        UnkernelWorkerLauncher::NodeScript {
+            node: resolved_node_executable(),
+            script: runner_script.to_path_buf(),
+        }
+        .spawn(spec_path)
     }
 
     /// Spawn the `unkernel` Node host worker for `spec_path` and wait for it to exit.
@@ -450,6 +703,47 @@ impl UnkernelBackend {
                 runner_script.display()
             ))
         })
+    }
+}
+
+impl UnkernelWorkerLauncher {
+    /// Spawn the resolved worker process for `spec_path`.
+    pub fn spawn(&self, spec_path: &Path) -> RuntimeResult<Child> {
+        match self {
+            Self::StandaloneBinary(bin) => Command::new(bin)
+                .arg(spec_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|err| {
+                    RuntimeError::Custom(format!(
+                        "failed to launch standalone unkernel worker ({}): {err}",
+                        bin.display()
+                    ))
+                }),
+            Self::NodeScript { node, script } => Command::new(node)
+                .arg(script)
+                .arg(spec_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|err| {
+                    RuntimeError::Custom(format!(
+                        "failed to launch unkernel worker ({node} {}): {err}",
+                        script.display()
+                    ))
+                }),
+        }
+    }
+
+    /// Human-readable description for diagnostics.
+    pub fn display(&self) -> String {
+        match self {
+            Self::StandaloneBinary(bin) => bin.display().to_string(),
+            Self::NodeScript { node, script } => format!("{node} {}", script.display()),
+        }
     }
 }
 
@@ -556,10 +850,8 @@ impl VmBackend for UnkernelBackend {
             ));
         }
 
-        if vm.checkpoint_restore.is_some() {
-            return Err(RuntimeError::Custom(
-                "unkernel backend cannot restore a libkrun checkpoint".into(),
-            ));
+        if let Some(restore) = &vm.checkpoint_restore {
+            resolve_unkernel_checkpoint_dir(&restore.closure)?;
         }
 
         if vm.vcpus == 0 || vm.vcpus > UNKERNEL_MAX_CPUS {
@@ -590,41 +882,46 @@ impl VmBackend for UnkernelBackend {
             )));
         }
 
-        if vm.rootfs_path.is_some() {
-            return Err(RuntimeError::Custom(
-                "unkernel backend does not yet support direct directory bind rootfs".into(),
-            ));
-        }
-
-        if vm.rootfs_disk_format.as_deref() == Some("qcow2") {
-            return Err(RuntimeError::Custom(
-                "unkernel backend does not support qcow2 root disks".into(),
-            ));
+        if let Some(rootfs_path) = &vm.rootfs_path {
+            let meta = if vm.rootfs_follow_root_symlinks {
+                fs::metadata(rootfs_path)
+            } else {
+                fs::symlink_metadata(rootfs_path)
+            }
+            .map_err(|err| {
+                RuntimeError::Custom(format!(
+                    "unkernel bind rootfs {} is unavailable: {err}",
+                    rootfs_path.display()
+                ))
+            })?;
+            if !vm.rootfs_follow_root_symlinks && meta.file_type().is_symlink() {
+                return Err(RuntimeError::Custom(format!(
+                    "unkernel bind rootfs {} must not be a symlink",
+                    rootfs_path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(RuntimeError::Custom(format!(
+                    "unkernel bind rootfs {} is not a directory",
+                    rootfs_path.display()
+                )));
+            }
         }
 
         if let Some(spec) = &vm.rootfs_disk_spec
-            && (spec.layers.len() != 1 || spec.layers[0].format == DiskImageFormat::Qcow2)
+            && spec.layers.is_empty()
         {
             return Err(RuntimeError::Custom(
-                "unkernel backend does not support multi-layer or qcow2 root disk chains".into(),
+                "unkernel root disk chain must contain at least one layer".into(),
             ));
         }
 
         if let Some(spec) = &vm.rootfs_upper_spec
-            && (spec.layers.len() != 1 || spec.layers[0].format == DiskImageFormat::Qcow2)
+            && spec.layers.is_empty()
         {
             return Err(RuntimeError::Custom(
-                "unkernel backend does not support multi-layer or qcow2 upper disk chains".into(),
+                "unkernel upper disk chain must contain at least one layer".into(),
             ));
-        }
-
-        for disk in &vm.disks {
-            if !disk.layers.is_empty() || disk.format == DiskImageFormat::Qcow2 {
-                return Err(RuntimeError::Custom(format!(
-                    "unkernel backend does not support qcow2 or layered disk mount '{}'",
-                    disk.id
-                )));
-            }
         }
 
         if !vm.backends.is_empty() {
@@ -795,6 +1092,57 @@ fn fold_internet_checksum(mut sum: u32) -> u16 {
     sum as u16
 }
 
+fn resolve_unkernel_checkpoint_dir(dir: &Path) -> RuntimeResult<PathBuf> {
+    let manifest_path = dir.join(UNKERNEL_CHECKPOINT_MANIFEST);
+    if !manifest_path.is_file() {
+        return Err(RuntimeError::Custom(
+            "unkernel backend cannot restore a libkrun checkpoint".into(),
+        ));
+    }
+    let raw = fs::read_to_string(&manifest_path).map_err(|err| {
+        RuntimeError::Custom(format!(
+            "read unkernel checkpoint manifest {}: {err}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: UnkernelCheckpointManifest = serde_json::from_str(&raw).map_err(|err| {
+        RuntimeError::Custom(format!(
+            "parse unkernel checkpoint manifest {}: {err}",
+            manifest_path.display()
+        ))
+    })?;
+    if manifest.backend != AGENT_BACKEND_UNKERNEL || manifest.version != 1 {
+        return Err(RuntimeError::Custom(format!(
+            "unsupported unkernel checkpoint manifest (backend={}, version={})",
+            manifest.backend, manifest.version
+        )));
+    }
+    if manifest.memory_file.contains('/')
+        || manifest.memory_file.contains('\\')
+        || manifest.memory_file.contains("..")
+    {
+        return Err(RuntimeError::Custom(format!(
+            "invalid unkernel checkpoint memory filename: {}",
+            manifest.memory_file
+        )));
+    }
+    let memory_path = dir.join(&manifest.memory_file);
+    if !memory_path.is_file() {
+        return Err(RuntimeError::Custom(format!(
+            "unkernel checkpoint is missing memory snapshot {}",
+            memory_path.display()
+        )));
+    }
+    Ok(memory_path)
+}
+
+fn resolved_node_executable() -> String {
+    env::var(ENV_UNKERNEL_NODE)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "node".to_owned())
+}
+
 fn kwblk_name(index: usize) -> RuntimeResult<String> {
     if index >= UNKERNEL_MAX_DISKS {
         return Err(RuntimeError::Custom(format!(
@@ -803,6 +1151,38 @@ fn kwblk_name(index: usize) -> RuntimeResult<String> {
     }
     let letter = (b'a' + index as u8) as char;
     Ok(format!("wd{letter}"))
+}
+
+fn disk_format_str(format: DiskImageFormat) -> &'static str {
+    match format {
+        DiskImageFormat::Raw => "raw",
+        DiskImageFormat::Vmdk => "vmdk",
+        DiskImageFormat::Qcow2 => "qcow2",
+    }
+}
+
+fn translate_layer_chain(
+    chain: &[crate::vm::UpperLayerSpec],
+) -> RuntimeResult<(PathBuf, String, Vec<UnkernelDiskLayerSpec>)> {
+    let head = chain.last().ok_or_else(|| {
+        RuntimeError::Custom("unkernel disk layer chain must not be empty".into())
+    })?;
+    let layers = if chain.len() > 1 {
+        chain
+            .iter()
+            .map(|layer| UnkernelDiskLayerSpec {
+                path: layer.path.clone(),
+                format: disk_format_str(layer.format).to_owned(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok((
+        head.path.clone(),
+        disk_format_str(head.format).to_owned(),
+        layers,
+    ))
 }
 
 fn translate_rootfs_disks(
@@ -817,17 +1197,19 @@ fn translate_rootfs_disks(
             path: vmdk_path.clone(),
             format: "vmdk".to_owned(),
             readonly: true,
+            layers: Vec::new(),
         });
 
-        let upper_spec = resolve_raw_upper(vm)?;
+        let upper_spec = resolve_upper_disk(vm)?;
         let upper = match upper_spec {
-            Some((upper_path, upper_ro)) => {
+            Some((upper_path, upper_fmt, upper_layers, upper_ro)) => {
                 let upper_name = kwblk_name(disks.len())?;
                 disks.push(UnkernelDiskSpec {
                     guest_name: upper_name.clone(),
                     path: upper_path,
-                    format: "raw".to_owned(),
+                    format: upper_fmt,
                     readonly: upper_ro,
+                    layers: upper_layers,
                 });
                 let fstype = match &bootstrap.block_root {
                     Some(BootstrapBlockRoot::OciErofs {
@@ -860,30 +1242,26 @@ fn translate_rootfs_disks(
     }
 
     let root_disk = if let Some(spec) = &vm.rootfs_disk_spec {
-        let layer = &spec.layers[0];
-        let fmt = match layer.format {
-            DiskImageFormat::Raw => "raw",
-            DiskImageFormat::Vmdk => "vmdk",
-            DiskImageFormat::Qcow2 => "qcow2",
-        };
-        Some((layer.path.clone(), fmt.to_owned(), spec.read_only))
+        let (path, fmt, layers) = translate_layer_chain(&spec.layers)?;
+        Some((path, fmt, layers, spec.read_only))
     } else {
         vm.rootfs_disk.as_ref().map(|path| {
             let fmt = vm
                 .rootfs_disk_format
                 .clone()
                 .unwrap_or_else(|| "raw".to_owned());
-            (path.clone(), fmt, vm.rootfs_disk_readonly)
+            (path.clone(), fmt, Vec::new(), vm.rootfs_disk_readonly)
         })
     };
 
-    if let Some((path, format, readonly)) = root_disk {
+    if let Some((path, format, layers, readonly)) = root_disk {
         let root_name = kwblk_name(disks.len())?;
         disks.push(UnkernelDiskSpec {
             guest_name: root_name.clone(),
             path,
             format,
             readonly,
+            layers,
         });
         let dev = format!("/dev/{root_name}");
         match &mut bootstrap.block_root {
@@ -892,13 +1270,16 @@ fn translate_rootfs_disks(
             }
             Some(BootstrapBlockRoot::OciErofs { lower, upper }) => {
                 *lower = dev;
-                if let Some((upper_path, upper_ro)) = resolve_raw_upper(vm)? {
+                if let Some((upper_path, upper_fmt, upper_layers, upper_ro)) =
+                    resolve_upper_disk(vm)?
+                {
                     let upper_name = kwblk_name(disks.len())?;
                     disks.push(UnkernelDiskSpec {
                         guest_name: upper_name.clone(),
                         path: upper_path,
-                        format: "raw".to_owned(),
+                        format: upper_fmt,
                         readonly: upper_ro,
+                        layers: upper_layers,
                     });
                     if let BootstrapBlockRootUpper::Device { device, .. } = upper {
                         *device = format!("/dev/{upper_name}");
@@ -917,12 +1298,17 @@ fn translate_rootfs_disks(
     Ok(())
 }
 
-fn resolve_raw_upper(vm: &crate::vm::VmConfig) -> RuntimeResult<Option<(PathBuf, bool)>> {
+type ResolvedUpperDisk = (PathBuf, String, Vec<UnkernelDiskLayerSpec>, bool);
+
+fn resolve_upper_disk(vm: &crate::vm::VmConfig) -> RuntimeResult<Option<ResolvedUpperDisk>> {
     if let Some(spec) = &vm.rootfs_upper_spec {
-        let layer = &spec.layers[0];
-        return Ok(Some((layer.path.clone(), spec.read_only)));
+        let (path, fmt, layers) = translate_layer_chain(&spec.layers)?;
+        return Ok(Some((path, fmt, layers, spec.read_only)));
     }
-    Ok(vm.rootfs_upper.as_ref().map(|path| (path.clone(), false)))
+    Ok(vm
+        .rootfs_upper
+        .as_ref()
+        .map(|path| (path.clone(), "raw".to_owned(), Vec::new(), false)))
 }
 
 fn parse_simple_mount_spec(spec: &str) -> RuntimeResult<(String, PathBuf, bool)> {
@@ -1112,6 +1498,8 @@ mod tests {
             control_sock: PathBuf::from("/run/control.sock"),
             bulk_sock: Some(PathBuf::from("/run/bulk.sock")),
             net: None,
+            worker_control_sock: None,
+            restore_snapshot: None,
         }
     }
 
@@ -1284,5 +1672,86 @@ mod tests {
         let completed = frame.clone();
         complete_kwnet_tx_checksum(&mut frame);
         assert_eq!(frame, completed);
+    }
+
+    #[test]
+    fn translate_supports_bind_rootfs_over_9p_and_rejects_symlink_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs_dir = dir.path().join("my-rootfs");
+        fs::create_dir_all(&rootfs_dir).unwrap();
+
+        let backend = UnkernelBackend::new();
+        let mut cfg = minimal_config(dir.path());
+        cfg.vm.rootfs_vmdk = None;
+        cfg.vm.rootfs_upper = None;
+        cfg.vm.rootfs_path = Some(rootfs_dir.clone());
+        cfg.vm.disks.clear();
+        cfg.vm.bootstrap.disk_mounts.clear();
+
+        let plan = backend.translate(&cfg, &endpoints()).unwrap();
+        assert!(plan.spec.disks.is_empty());
+        assert!(plan.bootstrap.block_root.is_none());
+        assert!(plan.spec.cmdline.contains(&format!(
+            "{AGENT_ROOTFS_SHARE_CMDLINE_PREFIX}{ROOTFS_SHARE_TAG}"
+        )));
+        assert!(plan.spec.shares.iter().any(|share| matches!(
+            share,
+            UnkernelShareSpec::Directory { tag, host_path, readonly: false }
+                if tag == ROOTFS_SHARE_TAG && host_path == &rootfs_dir
+        )));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("rootfs-link");
+            std::os::unix::fs::symlink(&rootfs_dir, &link).unwrap();
+            cfg.vm.rootfs_path = Some(link);
+            cfg.vm.rootfs_follow_root_symlinks = false;
+            assert!(
+                backend
+                    .validate(&cfg)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("must not be a symlink")
+            );
+            cfg.vm.rootfs_follow_root_symlinks = true;
+            assert!(backend.validate(&cfg).is_ok());
+        }
+    }
+
+    #[test]
+    fn translate_maps_multi_layer_qcow2_upper_and_disk_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = UnkernelBackend::new();
+        let mut cfg = minimal_config(dir.path());
+        cfg.vm.rootfs_upper_spec = Some(crate::vm::UpperSpec {
+            layers: vec![
+                crate::vm::UpperLayerSpec {
+                    path: PathBuf::from("/sbx/base.ext4"),
+                    format: DiskImageFormat::Raw,
+                },
+                crate::vm::UpperLayerSpec {
+                    path: PathBuf::from("/sbx/snap1.qcow2"),
+                    format: DiskImageFormat::Qcow2,
+                },
+                crate::vm::UpperLayerSpec {
+                    path: PathBuf::from("/sbx/head.qcow2"),
+                    format: DiskImageFormat::Qcow2,
+                },
+            ],
+            read_only: false,
+        });
+        cfg.vm.disks[0].format = DiskImageFormat::Qcow2;
+        cfg.vm.disks[0].host = PathBuf::from("/sbx/data.qcow2");
+
+        let plan = backend.translate(&cfg, &endpoints()).unwrap();
+        assert_eq!(plan.spec.disks[1].guest_name, "wdb");
+        assert_eq!(plan.spec.disks[1].format, "qcow2");
+        assert_eq!(plan.spec.disks[1].path, PathBuf::from("/sbx/head.qcow2"));
+        assert_eq!(plan.spec.disks[1].layers.len(), 3);
+        assert_eq!(plan.spec.disks[1].layers[0].format, "raw");
+        assert_eq!(plan.spec.disks[1].layers[1].format, "qcow2");
+        assert_eq!(plan.spec.disks[1].layers[2].format, "qcow2");
+        assert_eq!(plan.spec.disks[2].guest_name, "wdc");
+        assert_eq!(plan.spec.disks[2].format, "qcow2");
     }
 }

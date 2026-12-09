@@ -1043,6 +1043,9 @@ fn run(
             shared,
             bulk_shared,
             relay,
+            relay_idle,
+            shutdown_flush_timeout,
+            exit_reason,
             tokio_rt,
             db,
             run_db_id,
@@ -3159,6 +3162,40 @@ fn encode_bootstrap_frame(bootstrap: &GuestBootstrap) -> RuntimeResult<Vec<u8>> 
     Ok(frame)
 }
 
+/// Host-side exit handle mirroring `msb_krun::ExitHandle` for an out-of-process `unkernel` worker.
+#[cfg(unix)]
+#[derive(Clone)]
+struct UnkernelExitHandle {
+    worker_pid: libc::pid_t,
+    triggered: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+impl UnkernelExitHandle {
+    fn new(worker_pid: libc::pid_t) -> Self {
+        Self {
+            worker_pid,
+            triggered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn trigger(&self) {
+        if !self
+            .triggered
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // SAFETY: `worker_pid` is our direct child process and has not yet been reaped.
+            unsafe {
+                libc::kill(self.worker_pid, libc::SIGTERM);
+            }
+        }
+    }
+
+    fn was_triggered(&self) -> bool {
+        self.triggered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// Run a sandbox using the out-of-process `unkernel` WebAssembly Linux backend,
 /// bridging its `AF_VSOCK` streams directly into [`AgentRelay`] via
 /// [`crate::console::AgentConsoleStreamBridge`].
@@ -3171,6 +3208,9 @@ fn run_unkernel_backend(
     shared: Arc<ConsoleSharedState>,
     bulk_shared: Option<Arc<ConsoleSharedState>>,
     relay: AgentRelay,
+    relay_idle: Arc<crate::relay::RelayIdleState>,
+    shutdown_flush_timeout: Duration,
+    exit_reason: Arc<std::sync::atomic::AtomicU8>,
     tokio_rt: tokio::runtime::Runtime,
     db: DbWriteConnection,
     run_db_id: i32,
@@ -3197,12 +3237,19 @@ fn run_unkernel_backend(
     })?;
 
     let agentd_bin = UnkernelBackend::resolve_agentd_bin(&staging_dir)?;
-    let runner_script = UnkernelBackend::resolve_runner_script()?;
+    let worker_launcher = UnkernelBackend::resolve_worker_launcher(config.sandboxes_dir.parent())?;
     let control_sock = staging_dir.join("control.sock");
     let bulk_sock = bulk_shared.as_ref().map(|_| staging_dir.join("bulk.sock"));
+    let worker_control_sock = staging_dir.join("worker-control.sock");
 
     #[cfg(feature = "net")]
     let mut _net_bridge: Option<crate::backend::NetFrameStreamBridge> = None;
+    #[cfg(feature = "net")]
+    let mut network_termination_handle: Option<NetworkTerminationHandle> = None;
+    #[cfg(feature = "net")]
+    let mut network_secrets_handle: Option<
+        microsandbox_network::secrets::handle::SecretsHandle,
+    > = None;
 
     let net_spec = {
         #[cfg(feature = "net")]
@@ -3226,6 +3273,11 @@ fn run_unkernel_backend(
                     &config.vm.multi_tenant,
                 )
                 .map_err(|err| RuntimeError::Custom(format!("initialize network: {err}")))?;
+
+                network_termination_handle = Some(network.termination_handle());
+                if !config.vm.network.config().secrets.secrets.is_empty() {
+                    network_secrets_handle = Some(network.secrets_handle());
+                }
 
                 network
                     .start(tokio_rt.handle().clone())
@@ -3297,11 +3349,13 @@ fn run_unkernel_backend(
     let plan = UnkernelBackend::new().translate(
         &config,
         &UnkernelHostEndpoints {
-            guest_dir,
+            guest_dir: guest_dir.clone(),
             agentd_bin,
             control_sock: control_sock.clone(),
             bulk_sock: bulk_sock.clone(),
             net: net_spec,
+            worker_control_sock: Some(worker_control_sock.clone()),
+            restore_snapshot: None,
         },
     )?;
 
@@ -3315,8 +3369,44 @@ fn run_unkernel_backend(
         ))
     })?;
 
-    let bootstrap_frame = encode_bootstrap_frame(&plan.bootstrap)?;
-    relay::push_guest_frame_blocking(&shared, bootstrap_frame)?;
+    // Serve the host control socket (capabilities, CPU/memory state, live secrets, unkernel checkpoints).
+    {
+        let host_control_sock = crate::control::control_socket_path_for(&config.agent_sock_path);
+        let checkpoints_dir = config
+            .runtime_dir
+            .parent()
+            .unwrap_or(&config.runtime_dir)
+            .join("checkpoints");
+        let control_handler = Arc::new(super::control::UnkernelControlHandler::new(
+            config.vm.vcpus,
+            config.vm.memory_mib,
+            checkpoints_dir,
+            Some(worker_control_sock),
+            #[cfg(feature = "net")]
+            network_secrets_handle.clone(),
+        ));
+        if let Err(error) = super::control::spawn_control_listener_with_handler(
+            host_control_sock.clone(),
+            control_handler,
+        ) {
+            tracing::warn!(
+                "failed to start unkernel control listener at {}: {error}",
+                host_control_sock.display()
+            );
+        } else if let Err(error) = socket_paths.publish_legacy_control_link(&host_control_sock)
+            && error.kind() != std::io::ErrorKind::InvalidInput
+        {
+            tracing::warn!(
+                "legacy unkernel control endpoint unavailable for {}: {error}",
+                config.sandbox_name
+            );
+        }
+    }
+
+    if plan.spec.restore_snapshot.is_none() {
+        let bootstrap_frame = encode_bootstrap_frame(&plan.bootstrap)?;
+        relay::push_guest_frame_blocking(&shared, bootstrap_frame)?;
+    }
 
     let (_control_bridge, _bulk_bridge) = tokio_rt.block_on(async {
         let control_listener = tokio::net::UnixListener::bind(&control_sock).map_err(|err| {
@@ -3347,9 +3437,62 @@ fn run_unkernel_backend(
         crate::startup_progress::StartupPhase::Activating,
     ));
 
+    let mut worker_child = worker_launcher.spawn(&spec_path)?;
+    let exit_handle = UnkernelExitHandle::new(worker_child.id() as libc::pid_t);
+
+    // Network secret-violation termination hook.
+    #[cfg(feature = "net")]
+    if let Some(network_termination_handle) = network_termination_handle {
+        let net_exit = exit_handle.clone();
+        let net_reason = Arc::clone(&exit_reason);
+        network_termination_handle.set_hook(Arc::new(move || {
+            tracing::warn!("secret violation requested unkernel sandbox termination");
+            net_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
+            net_exit.trigger();
+        }));
+    }
+
+    // Attached-parent watchdog.
+    if let Some(parent_watchdog) = config.parent_watchdog.take() {
+        let watch_shared = Arc::clone(&shared);
+        let watch_reason = Arc::clone(&exit_reason);
+        let watch_exit = exit_handle.clone();
+        let watch_name = config.sandbox_name.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("msb-parent-watch-{watch_name}"))
+            .spawn(move || {
+                let mut file = std::fs::File::from(parent_watchdog);
+                match read_parent_watchdog_signal(&mut file) {
+                    Ok(ParentWatchdogSignal::ParentExited) => {
+                        tracing::info!(
+                            "creator process exited; stopping attached unkernel sandbox"
+                        );
+                        watch_reason
+                            .store(EXIT_REASON_PARENT_EXIT, std::sync::atomic::Ordering::SeqCst);
+                        if request_guest_shutdown(&watch_shared).is_ok() {
+                            std::thread::sleep(shutdown_flush_timeout);
+                        }
+                        watch_exit.trigger();
+                    }
+                    Ok(ParentWatchdogSignal::Detached) => {
+                        tracing::debug!(
+                            "attached-parent watchdog detached; leaving unkernel sandbox running"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "parent-watch read failed; stopping sandbox");
+                        watch_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
+                        watch_exit.trigger();
+                    }
+                }
+            });
+    }
+
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let (drain_tx, _drain_rx) = tokio::sync::mpsc::channel(1);
+    let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel(1);
     let relay_log_dir = config.log_dir.clone();
+    let relay_exit = exit_handle.clone();
+    let relay_reason = Arc::clone(&exit_reason);
     tokio_rt.spawn(async move {
         let ready = tokio::task::spawn_blocking(move || {
             let mut relay = relay;
@@ -3362,22 +3505,162 @@ fn run_unkernel_backend(
             Ok(Ok(relay)) => {
                 if let Err(err) = relay.run(shutdown_rx, drain_tx).await {
                     tracing::error!(%err, "unkernel agent relay error");
+                    relay_reason.store(
+                        EXIT_REASON_AGENT_UNRESPONSIVE,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    relay_exit.trigger();
                 }
             }
             Ok(Err(err)) => {
                 tracing::error!(%err, "unkernel agent failed to reach ready");
                 super::progress::publish_failure(&relay_log_dir, &err);
+                relay_reason.store(
+                    EXIT_REASON_AGENT_UNRESPONSIVE,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                relay_exit.trigger();
             }
             Err(err) => {
                 tracing::error!(%err, "unkernel wait_ready task panicked");
+                super::progress::publish_failure(
+                    &relay_log_dir,
+                    &RuntimeError::Custom(format!("agent readiness task failed: {err}")),
+                );
+                relay_reason.store(
+                    EXIT_REASON_AGENT_UNRESPONSIVE,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                relay_exit.trigger();
             }
         }
     });
 
-    let mut worker_child = UnkernelBackend::spawn_worker(&runner_script, &spec_path)?;
-    let worker_pid = worker_child.id() as libc::pid_t;
-    let signaled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let signal_flag = Arc::clone(&signaled);
+    // Record graceful shutdown intent from AgentRelay.
+    {
+        let shutdown_reason = Arc::clone(&exit_reason);
+        tokio_rt.spawn(async move {
+            if drain_rx.recv().await.is_some() {
+                shutdown_reason.store(
+                    EXIT_REASON_SHUTDOWN_REQUESTED,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                tracing::info!("graceful shutdown requested; waiting for unkernel guest poweroff");
+            }
+        });
+    }
+
+    // Detached startup command (`msb run -d -- CMD`).
+    if let Some(startup_command) = config.startup_command.clone() {
+        let startup_agent_sock_path = config.agent_sock_path.clone();
+        let startup_shared = Arc::clone(&shared);
+        let startup_exit = exit_handle.clone();
+        let startup_reason = Arc::clone(&exit_reason);
+        tokio_rt.spawn(async move {
+            tracing::info!(
+                cmd = %startup_command.cmd,
+                args = ?startup_command.args,
+                "starting unkernel startup command"
+            );
+            match crate::startup::run_startup_command(&startup_agent_sock_path, startup_command)
+                .await
+            {
+                Ok(crate::startup::StartupCommandExit::Exited(0)) => {
+                    tracing::info!("startup command exited successfully");
+                }
+                Ok(crate::startup::StartupCommandExit::Exited(code)) => {
+                    startup_reason.store(
+                        EXIT_REASON_STARTUP_COMMAND_FAILED,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    tracing::warn!(code, "startup command exited with non-zero status");
+                }
+                Ok(crate::startup::StartupCommandExit::Failed(failed)) => {
+                    startup_reason.store(
+                        EXIT_REASON_STARTUP_COMMAND_FAILED,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    tracing::warn!(error = %failed.message, "startup command failed to spawn");
+                }
+                Err(err) => {
+                    startup_reason.store(
+                        EXIT_REASON_STARTUP_COMMAND_FAILED,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    tracing::warn!(error = %err, "startup command failed");
+                }
+            }
+
+            if request_guest_shutdown_async(&startup_shared).await.is_ok() {
+                tokio::time::sleep(shutdown_flush_timeout).await;
+            }
+            startup_exit.trigger();
+        });
+    }
+
+    // Idle timeout monitor using guest-written `/.msb/heartbeat.json`.
+    if let Some(idle_secs) = config.idle_timeout_secs {
+        let mut heartbeat_reader = HeartbeatReader::new(&guest_dir);
+        let idle_timeout = Some(Duration::from_secs(idle_secs));
+        let idle_exit = exit_handle.clone();
+        let idle_reason = Arc::clone(&exit_reason);
+        let idle_shared = Arc::clone(&shared);
+        tokio_rt.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            let mut last_attached_session = None;
+            loop {
+                interval.tick().await;
+                let decision = heartbeat_reader.check(idle_timeout);
+                if relay_idle.has_attached_exec_sessions().await {
+                    last_attached_session = Some(std::time::Instant::now());
+                    continue;
+                }
+                if let HeartbeatDecision::Idle(_) = decision {
+                    if let (Some(last), Some(timeout)) = (last_attached_session, idle_timeout)
+                        && last.elapsed() < timeout
+                    {
+                        continue;
+                    }
+                    tracing::info!(
+                        idle_secs,
+                        "unkernel sandbox idle, requesting guest shutdown"
+                    );
+                    idle_reason.store(
+                        EXIT_REASON_IDLE_TIMEOUT,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    if request_guest_shutdown_async(&idle_shared).await.is_ok() {
+                        tokio::time::sleep(shutdown_flush_timeout).await;
+                    }
+                    idle_exit.trigger();
+                    break;
+                }
+            }
+        });
+    }
+
+    // Max duration timer.
+    if let Some(max_secs) = config.max_duration_secs {
+        let max_exit = exit_handle.clone();
+        let max_reason = Arc::clone(&exit_reason);
+        let max_shared = Arc::clone(&shared);
+        tokio_rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(max_secs)).await;
+            tracing::info!("unkernel max duration {max_secs}s exceeded, triggering exit");
+            max_reason.store(
+                EXIT_REASON_MAX_DURATION,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if request_guest_shutdown_async(&max_shared).await.is_ok() {
+                tokio::time::sleep(shutdown_flush_timeout).await;
+            }
+            max_exit.trigger();
+        });
+    }
+
+    // Forward host SIGTERM / SIGINT cleanly to the unkernel worker.
+    let sig_exit = exit_handle.clone();
+    let sig_reason = Arc::clone(&exit_reason);
     let signal_task = tokio_rt.spawn(async move {
         use tokio::signal::unix::{SignalKind, signal};
 
@@ -3401,17 +3684,14 @@ fn run_unkernel_backend(
             } => {}
         }
 
-        signal_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        // SAFETY: `worker_pid` is our direct child process that has not yet been reaped.
-        unsafe {
-            libc::kill(worker_pid, libc::SIGTERM);
-        }
+        sig_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
+        sig_exit.trigger();
     });
 
     let worker_result = worker_child.wait().map_err(|err| {
         RuntimeError::Custom(format!(
             "failed waiting for unkernel worker ({}): {err}",
-            runner_script.display()
+            worker_launcher.display()
         ))
     });
     signal_task.abort();
@@ -3432,19 +3712,13 @@ fn run_unkernel_backend(
     let retention_boot = retention.record().owner.runtime_boot_id.clone();
 
     let exit_code = match &worker_result {
-        Ok(status) => status.code().unwrap_or(1),
+        Ok(status) => status
+            .code()
+            .unwrap_or(if exit_handle.was_triggered() { 0 } else { 1 }),
         Err(_) => 1,
     };
-    let succeeded = worker_result
-        .as_ref()
-        .is_ok_and(|status| status.success() || signaled.load(std::sync::atomic::Ordering::SeqCst));
-    let term_reason = if signaled.load(std::sync::atomic::Ordering::SeqCst) {
-        run_entity::TerminationReason::Signal
-    } else if succeeded {
-        run_entity::TerminationReason::Completed
-    } else {
-        run_entity::TerminationReason::Failed
-    };
+    let reason_tag = exit_reason.load(std::sync::atomic::Ordering::SeqCst);
+    let term_reason = termination_reason(reason_tag, exit_code, false);
 
     tokio_rt.block_on(async {
         use microsandbox_db::entity::sandbox as sandbox_entity;
@@ -3517,7 +3791,7 @@ fn run_unkernel_backend(
     }
 
     match worker_result {
-        Ok(status) if status.success() || signaled.load(std::sync::atomic::Ordering::SeqCst) => {
+        Ok(status) if status.success() || exit_handle.was_triggered() => {
             std::process::exit(0);
         }
         Ok(status) => Err(RuntimeError::Custom(format!(

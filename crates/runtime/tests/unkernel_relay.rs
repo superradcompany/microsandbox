@@ -275,6 +275,8 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
                 control_sock: control_sock.clone(),
                 bulk_sock: None,
                 net: None,
+                worker_control_sock: None,
+                restore_snapshot: None,
             },
         )
         .expect("translate LaunchConfig to UnkernelLaunchPlan");
@@ -578,6 +580,8 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
                     mac: guest_mac,
                     net_sock,
                 }),
+                worker_control_sock: None,
+                restore_snapshot: None,
             },
         )
         .expect("translate LaunchConfig with SmoltcpNetwork");
@@ -675,4 +679,538 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
     shared.close();
     relay_task.abort();
     http_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node >= 24 and scripts/smoke/unkernel dependencies"]
+async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
+    let root = repo_root();
+    let smoke_dir = root.join("scripts/smoke/unkernel");
+    let runner_script = smoke_dir.join("runner.mjs");
+    let alpine_erofs = fetch_alpine_erofs(&smoke_dir);
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+
+    let guest_dir = base.join("guest-state");
+    fs::create_dir_all(&guest_dir).unwrap();
+    let agent_sock = base.join("agent.sock");
+    let control_sock = base.join("control.sock");
+    let bulk_sock = base.join("bulk.sock");
+    let agentd_bin = UnkernelBackend::resolve_agentd_bin(base).expect("resolve aarch64 agentd");
+
+    let lock_file = fs::File::create(base.join("lifecycle.lock")).unwrap();
+    let config = Config {
+        backend: VmBackendKind::Unkernel,
+        retention_source: None,
+        agent_transport: AgentTransportProfile::DualPortV1,
+        sandbox_name: "unkernel-bulk-test".into(),
+        sandbox_id: 3,
+        log_level: None,
+        sandbox_db_path: base.join("sandbox.db"),
+        sandbox_db_connect_timeout_secs: 5,
+        log_dir: base.join("logs"),
+        runtime_dir: base.join("runtime"),
+        sandboxes_dir: base.to_path_buf(),
+        run_dir: base.to_path_buf(),
+        lifecycle_guard: microsandbox_runtime::ipc::SandboxLifecycleGuard::from_inherited_file(
+            lock_file,
+        ),
+        cpu_lease_dir: base.join("cpu"),
+        writeback_lease_dir: base.join("wb"),
+        block_writeback_pool_bytes: None,
+        agent_sock_path: agent_sock.clone(),
+        startup_command: None,
+        startup_fd: None,
+        parent_watchdog: None,
+        forward_output: false,
+        idle_timeout_secs: None,
+        max_duration_secs: None,
+        metrics_sample_interval_ms: None,
+        metrics_slot: None,
+        vm: VmConfig {
+            libkrunfw_path: PathBuf::new(),
+            thp: TransparentHugePagePolicy::default(),
+            nested_virt: false,
+            guest_clock: GuestClockPolicy::default(),
+            memory_cache_dir: None,
+            vcpus: 1,
+            memory_mib: 256,
+            max_cpus: 1,
+            max_memory_mib: 256,
+            cpu_placement: CpuPlacement::default(),
+            placement_profile_name: None,
+            placement_profile: None,
+            fs_state_limit_bytes: None,
+            block_writeback_limit_bytes: None,
+            rootfs_path: None,
+            rootfs_follow_root_symlinks: false,
+            rootfs_disk: Some(alpine_erofs),
+            rootfs_disk_format: Some("raw".into()),
+            rootfs_disk_readonly: true,
+            rootfs_disk_spec: None,
+            rootfs_disk_runtime_owned: false,
+            rootfs_vmdk: None,
+            rootfs_upper: None,
+            rootfs_upper_spec: None,
+            mounts: vec![],
+            owned_volumes: vec![],
+            file_mounts: vec![],
+            disks: vec![],
+            vsock: vec![],
+            backends: vec![],
+            init_path: None,
+            bootstrap: GuestBootstrap {
+                block_root: Some(BootstrapBlockRoot::OciErofs {
+                    lower: "/dev/vda".into(),
+                    upper: BootstrapBlockRootUpper::Tmpfs { size_mib: Some(64) },
+                }),
+                hostname: Some("msb-bulk-unkernel".into()),
+                ..GuestBootstrap::default()
+            },
+            exec_path: None,
+            exec_args: vec![],
+            #[cfg(feature = "net")]
+            network: microsandbox_network::ResolvedNetworkConfig::default(),
+            #[cfg(feature = "net")]
+            deployment_profile: microsandbox_types::DeploymentProfile::default(),
+            #[cfg(feature = "net")]
+            multi_tenant: microsandbox_network::config::MultiTenantConfig::default(),
+            #[cfg(feature = "net")]
+            sandbox_slot: 0,
+            checkpoint_restore: None,
+        },
+    };
+
+    let plan = UnkernelBackend::new()
+        .translate(
+            &config,
+            &UnkernelHostEndpoints {
+                guest_dir: guest_dir.clone(),
+                agentd_bin,
+                control_sock: control_sock.clone(),
+                bulk_sock: Some(bulk_sock.clone()),
+                net: None,
+                worker_control_sock: None,
+                restore_snapshot: None,
+            },
+        )
+        .expect("translate DualPort LaunchConfig");
+    assert!(plan.spec.bulk_port.is_some());
+
+    let spec_path = base.join("launch-spec.json");
+    fs::write(&spec_path, serde_json::to_vec_pretty(&plan.spec).unwrap()).unwrap();
+
+    let shared = Arc::new(ConsoleSharedState::new());
+    let bulk_shared = Arc::new(ConsoleSharedState::new());
+    let relay = AgentRelay::new_with_bulk(
+        &agent_sock,
+        Arc::clone(&shared),
+        Some(Arc::clone(&bulk_shared)),
+    )
+    .await
+    .expect("bind DualPort AgentRelay");
+
+    let mut bootstrap_frame = Vec::new();
+    let bootstrap_msg = Message::with_payload(MessageType::Bootstrap, 0, &plan.bootstrap).unwrap();
+    codec::encode_to_buf(&bootstrap_msg, &mut bootstrap_frame).unwrap();
+    shared.rx_ring.push(bootstrap_frame).unwrap();
+    shared.rx_wake.wake();
+
+    let control_listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
+    let _control_bridge = AgentConsoleStreamBridge::spawn(control_listener, Arc::clone(&shared));
+    let bulk_listener = tokio::net::UnixListener::bind(&bulk_sock).unwrap();
+    let _bulk_bridge = AgentConsoleStreamBridge::spawn(bulk_listener, Arc::clone(&bulk_shared));
+
+    let mut worker = Command::new("node")
+        .arg(&runner_script)
+        .arg(&spec_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn unkernel worker");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (drain_tx, _drain_rx) = tokio::sync::mpsc::channel(1);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+
+    let relay_task = tokio::spawn(async move {
+        let ready = tokio::task::spawn_blocking(move || {
+            let mut relay = relay;
+            relay.wait_ready()?;
+            Ok::<_, microsandbox_runtime::RuntimeError>(relay)
+        })
+        .await
+        .unwrap();
+
+        match ready {
+            Ok(relay) => {
+                let _ = ready_tx.send(Ok(()));
+                let _ = relay.run(shutdown_rx, drain_tx).await;
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+            }
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(30), ready_rx)
+        .await
+        .expect("timed out waiting for DualPort AgentRelay ready")
+        .unwrap()
+        .expect("DualPort AgentRelay wait_ready failed");
+
+    let client = AgentClient::connect(&agent_sock)
+        .await
+        .expect("AgentClient connect");
+
+    // Verify large payload round-trip through the dedicated dual-port bulk lane.
+    let (stdout, stderr, code) = run_exec(
+        &client,
+        "/bin/sh",
+        &[
+            "-c",
+            "dd if=/dev/zero bs=1024 count=128 2>/dev/null | wc -c",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "bulk exec failed (stderr={stderr})");
+    assert_eq!(stdout.trim(), "131072");
+
+    let _ = client
+        .stream(MessageType::Shutdown, &serde_json::json!({}))
+        .await;
+    let status = tokio::task::spawn_blocking(move || worker.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "unkernel worker exited with {status}");
+
+    let _ = shutdown_tx.send(true);
+    shared.close();
+    bulk_shared.close();
+    relay_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node >= 24 and scripts/smoke/unkernel dependencies"]
+async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() {
+    let root = repo_root();
+    let smoke_dir = root.join("scripts/smoke/unkernel");
+    let runner_script = smoke_dir.join("runner.mjs");
+    let alpine_erofs = fetch_alpine_erofs(&smoke_dir);
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+
+    let guest_dir = base.join("guest-state");
+    fs::create_dir_all(&guest_dir).unwrap();
+    let work_dir = base.join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("before.txt"), "host-before-chk\n").unwrap();
+
+    let agentd_bin = UnkernelBackend::resolve_agentd_bin(base).expect("resolve aarch64 agentd");
+
+    // Helper to build a Config for either boot or restore.
+    let make_config = |name: &str, id: i32, agent_sock: PathBuf| {
+        let lock_file = fs::File::create(base.join(format!("lifecycle-{id}.lock"))).unwrap();
+        Config {
+            backend: VmBackendKind::Unkernel,
+            retention_source: None,
+            agent_transport: AgentTransportProfile::Combined,
+            sandbox_name: name.into(),
+            sandbox_id: id,
+            log_level: None,
+            sandbox_db_path: base.join("sandbox.db"),
+            sandbox_db_connect_timeout_secs: 5,
+            log_dir: base.join("logs"),
+            runtime_dir: base.join("runtime"),
+            sandboxes_dir: base.to_path_buf(),
+            run_dir: base.to_path_buf(),
+            lifecycle_guard: microsandbox_runtime::ipc::SandboxLifecycleGuard::from_inherited_file(
+                lock_file,
+            ),
+            cpu_lease_dir: base.join("cpu"),
+            writeback_lease_dir: base.join("wb"),
+            block_writeback_pool_bytes: None,
+            agent_sock_path: agent_sock,
+            startup_command: None,
+            startup_fd: None,
+            parent_watchdog: None,
+            forward_output: false,
+            idle_timeout_secs: None,
+            max_duration_secs: None,
+            metrics_sample_interval_ms: None,
+            metrics_slot: None,
+            vm: VmConfig {
+                libkrunfw_path: PathBuf::new(),
+                thp: TransparentHugePagePolicy::default(),
+                nested_virt: false,
+                guest_clock: GuestClockPolicy::default(),
+                memory_cache_dir: None,
+                vcpus: 1,
+                memory_mib: 256,
+                max_cpus: 1,
+                max_memory_mib: 256,
+                cpu_placement: CpuPlacement::default(),
+                placement_profile_name: None,
+                placement_profile: None,
+                fs_state_limit_bytes: None,
+                block_writeback_limit_bytes: None,
+                rootfs_path: None,
+                rootfs_follow_root_symlinks: false,
+                rootfs_disk: Some(alpine_erofs.clone()),
+                rootfs_disk_format: Some("raw".into()),
+                rootfs_disk_readonly: true,
+                rootfs_disk_spec: None,
+                rootfs_disk_runtime_owned: false,
+                rootfs_vmdk: None,
+                rootfs_upper: None,
+                rootfs_upper_spec: None,
+                mounts: vec![format!("work:{}", work_dir.display())],
+                owned_volumes: vec![],
+                file_mounts: vec![],
+                disks: vec![],
+                vsock: vec![],
+                backends: vec![],
+                init_path: None,
+                bootstrap: GuestBootstrap {
+                    block_root: Some(BootstrapBlockRoot::OciErofs {
+                        lower: "/dev/vda".into(),
+                        upper: BootstrapBlockRootUpper::Tmpfs { size_mib: Some(64) },
+                    }),
+                    dir_mounts: vec![BootstrapDirMount {
+                        tag: "work".into(),
+                        guest_path: "/workspace".into(),
+                        flags: BootstrapMountFlags::default(),
+                    }],
+                    hostname: Some("msb-chk-unkernel".into()),
+                    ..GuestBootstrap::default()
+                },
+                exec_path: None,
+                exec_args: vec![],
+                #[cfg(feature = "net")]
+                network: microsandbox_network::ResolvedNetworkConfig::default(),
+                #[cfg(feature = "net")]
+                deployment_profile: microsandbox_types::DeploymentProfile::default(),
+                #[cfg(feature = "net")]
+                multi_tenant: microsandbox_network::config::MultiTenantConfig::default(),
+                #[cfg(feature = "net")]
+                sandbox_slot: 0,
+                checkpoint_restore: None,
+            },
+        }
+    };
+
+    // --- Phase 1: Boot VM #1, mutate guest RAM, capture checkpoint via worker-control.sock ---
+    let agent_sock_1 = base.join("agent1.sock");
+    let control_sock_1 = base.join("control1.sock");
+    let worker_ctl_sock_1 = base.join("worker-ctl1.sock");
+    let cfg1 = make_config("unkernel-chk-1", 10, agent_sock_1.clone());
+    let plan1 = UnkernelBackend::new()
+        .translate(
+            &cfg1,
+            &UnkernelHostEndpoints {
+                guest_dir: guest_dir.clone(),
+                agentd_bin: agentd_bin.clone(),
+                control_sock: control_sock_1.clone(),
+                bulk_sock: None,
+                net: None,
+                worker_control_sock: Some(worker_ctl_sock_1.clone()),
+                restore_snapshot: None,
+            },
+        )
+        .unwrap();
+
+    let spec1 = base.join("launch-1.json");
+    fs::write(&spec1, serde_json::to_vec_pretty(&plan1.spec).unwrap()).unwrap();
+
+    let shared1 = Arc::new(ConsoleSharedState::new());
+    let relay1 = AgentRelay::new_with_bulk(&agent_sock_1, Arc::clone(&shared1), None)
+        .await
+        .unwrap();
+    let mut boot_frame = Vec::new();
+    codec::encode_to_buf(
+        &Message::with_payload(MessageType::Bootstrap, 0, &plan1.bootstrap).unwrap(),
+        &mut boot_frame,
+    )
+    .unwrap();
+    shared1.rx_ring.push(boot_frame).unwrap();
+    shared1.rx_wake.wake();
+
+    let _bridge1 = AgentConsoleStreamBridge::spawn(
+        tokio::net::UnixListener::bind(&control_sock_1).unwrap(),
+        Arc::clone(&shared1),
+    );
+    let mut worker1 = Command::new("node")
+        .arg(&runner_script)
+        .arg(&spec1)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    let (sd1_tx, sd1_rx) = tokio::sync::watch::channel(false);
+    let (dr1_tx, _dr1_rx) = tokio::sync::mpsc::channel(1);
+    let (rdy1_tx, rdy1_rx) = tokio::sync::oneshot::channel();
+    let relay1_task = tokio::spawn(async move {
+        let ready = tokio::task::spawn_blocking(move || {
+            let mut relay = relay1;
+            relay.wait_ready()?;
+            Ok::<_, microsandbox_runtime::RuntimeError>(relay)
+        })
+        .await
+        .unwrap();
+        match ready {
+            Ok(relay) => {
+                let _ = rdy1_tx.send(Ok(()));
+                let _ = relay.run(sd1_rx, dr1_tx).await;
+            }
+            Err(err) => {
+                let _ = rdy1_tx.send(Err(err));
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), rdy1_rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let client1 = AgentClient::connect(&agent_sock_1).await.unwrap();
+    let (_, stderr, code) = run_exec(
+        &client1,
+        "/bin/sh",
+        &["-c", "echo survived-host-checkpoint > /tmp/chk.txt"],
+    )
+    .await;
+    assert_eq!(code, 0, "write before checkpoint failed: {stderr}");
+
+    // Capture parked memory snapshot via worker-control.sock!
+    let snapshot_bin = base.join("checkpoint-1").join("unkernel-memory.bin");
+    let snap_bytes = tokio::task::spawn_blocking({
+        let sock = worker_ctl_sock_1.clone();
+        let out = snapshot_bin.clone();
+        move || UnkernelBackend::request_worker_snapshot(&sock, &out, true)
+    })
+    .await
+    .unwrap()
+    .expect("capture unkernel snapshot over worker-control.sock");
+    assert!(
+        snap_bytes > 1024,
+        "expected non-empty snapshot, got {snap_bytes}"
+    );
+
+    let _ = tokio::task::spawn_blocking(move || worker1.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = sd1_tx.send(true);
+    shared1.close();
+    relay1_task.abort();
+
+    // --- Phase 2: Restore VM #2 from snapshot_bin through a brand-new AgentRelay! ---
+    let agent_sock_2 = base.join("agent2.sock");
+    let control_sock_2 = base.join("control2.sock");
+    let cfg2 = make_config("unkernel-chk-2", 11, agent_sock_2.clone());
+    let plan2 = UnkernelBackend::new()
+        .translate(
+            &cfg2,
+            &UnkernelHostEndpoints {
+                guest_dir: guest_dir.clone(),
+                agentd_bin,
+                control_sock: control_sock_2.clone(),
+                bulk_sock: None,
+                net: None,
+                worker_control_sock: None,
+                restore_snapshot: Some(snapshot_bin),
+            },
+        )
+        .unwrap();
+
+    let spec2 = base.join("launch-2.json");
+    fs::write(&spec2, serde_json::to_vec_pretty(&plan2.spec).unwrap()).unwrap();
+
+    // Notice: NO core.bootstrap pushed! agentd reconnects, remounts 9P, and emits core.ready.
+    let shared2 = Arc::new(ConsoleSharedState::new());
+    let relay2 = AgentRelay::new_with_bulk(&agent_sock_2, Arc::clone(&shared2), None)
+        .await
+        .unwrap();
+    let _bridge2 = AgentConsoleStreamBridge::spawn(
+        tokio::net::UnixListener::bind(&control_sock_2).unwrap(),
+        Arc::clone(&shared2),
+    );
+    let mut worker2 = Command::new("node")
+        .arg(&runner_script)
+        .arg(&spec2)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    let (sd2_tx, sd2_rx) = tokio::sync::watch::channel(false);
+    let (dr2_tx, _dr2_rx) = tokio::sync::mpsc::channel(1);
+    let (rdy2_tx, rdy2_rx) = tokio::sync::oneshot::channel();
+    let relay2_task = tokio::spawn(async move {
+        let ready = tokio::task::spawn_blocking(move || {
+            let mut relay = relay2;
+            relay.wait_ready()?;
+            Ok::<_, microsandbox_runtime::RuntimeError>(relay)
+        })
+        .await
+        .unwrap();
+        match ready {
+            Ok(relay) => {
+                let _ = rdy2_tx.send(Ok(()));
+                let _ = relay.run(sd2_rx, dr2_tx).await;
+            }
+            Err(err) => {
+                let _ = rdy2_tx.send(Err(err));
+            }
+        }
+    });
+    let ready2 = tokio::time::timeout(Duration::from_secs(6), rdy2_rx).await;
+    if ready2.is_err() {
+        let _ = worker2.kill();
+        let _ = worker2.wait();
+        shared2.close();
+        relay2_task.abort();
+        panic!("timed out waiting for restored AgentRelay ready");
+    }
+    ready2.unwrap().unwrap().unwrap();
+
+    let client2 = AgentClient::connect(&agent_sock_2).await.unwrap();
+    let (stdout, stderr, code) = run_exec(
+        &client2,
+        "/bin/sh",
+        &[
+            "-c",
+            "set -e; cat /tmp/chk.txt; cat /workspace/before.txt; echo after-restore > /workspace/after.txt",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "post-restore exec failed: {stderr}");
+    assert!(
+        stdout.contains("survived-host-checkpoint"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("host-before-chk"), "stdout={stdout}");
+    assert_eq!(
+        fs::read_to_string(work_dir.join("after.txt")).unwrap(),
+        "after-restore\n"
+    );
+
+    let _ = client2
+        .stream(MessageType::Shutdown, &serde_json::json!({}))
+        .await;
+    let status2 = tokio::task::spawn_blocking(move || worker2.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status2.success(), "restored worker exited with {status2}");
+
+    let _ = sd2_tx.send(true);
+    shared2.close();
+    relay2_task.abort();
 }

@@ -4,11 +4,13 @@
 // guest AF_VSOCK streams directly to the Rust host's Unix sockets (`AgentRelay`
 // via `AgentConsoleStreamBridge` + user vsock routes).
 
-import { readFile } from "node:fs/promises";
-import { createConnection } from "node:net";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
+import { dirname } from "node:path";
 
-import { createKernel, openDisk, openDistroDisk } from "unkernel";
+import { createKernel, decodeSnapshot, encodeSnapshot, openDisk, openDistroDisk } from "unkernel";
 
+import { openQcow2Disk } from "../../../packages/unkernel-runtime/dist/node.js";
 import { buildAgentdInitrd } from "./initrd.mjs";
 import { serveP9Exports } from "./p9.mjs";
 import { openVmdkExtentDisk } from "./vmdk.mjs";
@@ -178,17 +180,112 @@ function listenAndBridge(vsock, port, sockPath, label, singleShot = false) {
 }
 
 async function openSpecDisk(disk) {
-  if (disk.format === "vmdk") {
-    return openVmdkExtentDisk(disk.path);
-  }
-  if (disk.readonly) {
-    try {
-      return await openDistroDisk(disk.path);
-    } catch {
-      return openDisk(disk.path, { readOnly: true });
+  const layers =
+    Array.isArray(disk.layers) && disk.layers.length > 0
+      ? disk.layers
+      : [{ path: disk.path, format: disk.format }];
+
+  let current = undefined;
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i];
+    const isHead = i === layers.length - 1;
+    const readOnly = Boolean(disk.readonly || !isHead);
+
+    if (layer.format === "qcow2") {
+      current = openQcow2Disk(layer.path, { readOnly, backing: current });
+    } else if (layer.format === "vmdk") {
+      current = await openVmdkExtentDisk(layer.path);
+    } else if (readOnly) {
+      try {
+        current = await openDistroDisk(layer.path);
+      } catch {
+        current = await openDisk(layer.path, { readOnly: true });
+      }
+    } else {
+      current = await openDisk(layer.path);
     }
   }
-  return openDisk(disk.path);
+  return current;
+}
+
+async function serveWorkerControl(sockPath, vm) {
+  await rm(sockPath, { force: true }).catch(() => {});
+  const server = createServer((socket) => {
+    let buf = "";
+    socket.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        void handleWorkerControlLine(line, vm, socket);
+      }
+    });
+    socket.on("error", () => {});
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(sockPath, () => resolve());
+  });
+
+  return {
+    async close() {
+      await new Promise((resolve) => server.close(() => resolve()));
+      await rm(sockPath, { force: true }).catch(() => {});
+    },
+  };
+}
+
+async function handleWorkerControlLine(line, vm, socket) {
+  const reply = (obj) => {
+    if (!socket.destroyed) {
+      socket.write(JSON.stringify(obj) + "\n");
+    }
+  };
+  try {
+    const req = JSON.parse(line);
+    if (req.op === "snapshot") {
+      if (typeof req.path !== "string" || req.path.length === 0) {
+        reply({ ok: false, error: "snapshot requires a destination path" });
+        return;
+      }
+      await mkdir(dirname(req.path), { recursive: true });
+      const tmpPath = `${req.path}.tmp.${process.pid}`;
+      let savedBytes = 0;
+
+      if (req.stop) {
+        await vm.snapshot({
+          commit: async (snap) => {
+            const encoded = encodeSnapshot(snap);
+            savedBytes = encoded.length;
+            await writeFile(tmpPath, encoded);
+            await rename(tmpPath, req.path);
+          },
+        });
+      } else {
+        const snap = await vm.snapshot();
+        const encoded = encodeSnapshot(snap);
+        savedBytes = encoded.length;
+        await writeFile(tmpPath, encoded);
+        await rename(tmpPath, req.path);
+      }
+
+      reply({ ok: true, bytes: savedBytes, path: req.path });
+      return;
+    }
+
+    if (req.op === "stop") {
+      vm.stop();
+      reply({ ok: true });
+      return;
+    }
+
+    reply({ ok: false, error: `unknown worker control op: ${String(req.op)}` });
+  } catch (err) {
+    reply({ ok: false, error: err?.message ?? String(err) });
+  }
 }
 
 async function main() {
@@ -199,8 +296,11 @@ async function main() {
   }
 
   const spec = JSON.parse(await readFile(specPath, "utf8"));
-  const agentdBytes = await readFile(spec.agentd_bin);
-  const initrd = buildAgentdInitrd(agentdBytes);
+  const isRestore = Boolean(spec.restore_snapshot);
+  const initrd = isRestore ? undefined : buildAgentdInitrd(await readFile(spec.agentd_bin));
+  const restore = isRestore
+    ? decodeSnapshot(new Uint8Array(await readFile(spec.restore_snapshot)))
+    : undefined;
 
   const disks = [];
   for (const diskSpec of spec.disks ?? []) {
@@ -215,7 +315,8 @@ async function main() {
     net: netDevice,
     cpus: spec.cpus ?? 1,
     memoryMiB: spec.memory_mib ?? 256,
-    cmdline: spec.cmdline,
+    cmdline: isRestore ? undefined : spec.cmdline,
+    restore,
   });
 
   if (process.env.MSB_UNKERNEL_VERBOSE === "1") {
@@ -252,6 +353,11 @@ async function main() {
       false,
     );
     cleanups.push(() => routeBridge.close());
+  }
+
+  if (spec.worker_control_sock) {
+    const workerControl = await serveWorkerControl(spec.worker_control_sock, vm);
+    cleanups.push(() => workerControl.close());
   }
 
   const stop = () => {

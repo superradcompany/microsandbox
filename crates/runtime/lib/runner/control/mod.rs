@@ -9,6 +9,8 @@ mod resize;
 mod resize_memory;
 mod resize_observer;
 mod server;
+#[cfg(unix)]
+mod unkernel;
 #[cfg(windows)]
 mod windows;
 
@@ -24,6 +26,10 @@ mod tests;
 pub use executor::RuntimeControlExecutor;
 pub use handler::ControlContext;
 pub use server::spawn_control_listener;
+#[cfg(unix)]
+pub(crate) use server::spawn_control_listener_with_handler;
+#[cfg(unix)]
+pub(crate) use unkernel::UnkernelControlHandler;
 
 mod executor;
 mod legacy;
