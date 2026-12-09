@@ -613,6 +613,9 @@ async fn http_authority_pending_dns_observes_large_reply_and_later_upgrade() {
     })
     .await
     .unwrap();
+    // The setup query is the only answer sent: the 101 was relayed while the
+    // upgrade request was still waiting on DNS.
+    assert_eq!(fixture.answers.load(Ordering::SeqCst), 1);
 
     // Once the upgrade was recognised the flow is opaque, so non-HTTP bytes pass.
     from_guest

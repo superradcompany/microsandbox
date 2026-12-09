@@ -2371,6 +2371,28 @@ mod tests {
     }
 
     #[test]
+    fn extract_unique_http_host_sizes_slots_to_header_lines() {
+        // Thousands of header lines must all fit the parser's slots.
+        let mut req = Vec::from(&b"GET / HTTP/1.1\r\n"[..]);
+        for i in 0..3000 {
+            req.extend_from_slice(format!("X-{i}: v\r\n").as_bytes());
+        }
+        req.extend_from_slice(b"Host: Example.com:80\r\n\r\n");
+        assert_eq!(
+            extract_unique_http_host(&req).as_deref(),
+            Some("example.com")
+        );
+
+        // Headers past the limit are refused, however they are split into lines.
+        let mut long = Vec::from(&b"GET / HTTP/1.1\r\nHost: example.com\r\n"[..]);
+        while long.len() <= MAX_HTTP_HEADER_BYTES {
+            long.extend_from_slice(b"X-Pad: v\r\n");
+        }
+        long.extend_from_slice(b"\r\n");
+        assert_eq!(extract_unique_http_host(&long), None);
+    }
+
+    #[test]
     fn extract_http_host_with_many_headers() {
         // Far more headers than a small fixed parse array would hold: the Host
         // must still be found rather than the request looking hostless.
