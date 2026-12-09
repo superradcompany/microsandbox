@@ -41,22 +41,25 @@ impl fmt::Display for Nameserver {
 
 /// Error returned when a user-supplied nameserver string can't be parsed.
 #[derive(Debug, thiserror::Error)]
-#[error("invalid nameserver {0:?}; expected IP, IP:PORT, HOST, or HOST:PORT")]
+#[error(
+    "invalid nameserver {0:?}; expected IP, IP:PORT, HOST, or HOST:PORT with a port from 1 to 65535"
+)]
 pub struct ParseNameserverError(pub String);
 
-/// Parse a user-supplied nameserver string.
-///
-/// Accepted forms:
-/// - `1.1.1.1` — IPv4, port defaults to 53
-/// - `1.1.1.1:5353` — IPv4 with explicit port
-/// - `2606:4700:4700::1111` — IPv6 (bare)
-/// - `[2606:4700:4700::1111]:53` — IPv6 with port (brackets required)
-/// - `dns.google` — hostname, port defaults to 53
-/// - `dns.google:53` — hostname with port
-impl FromStr for Nameserver {
-    type Err = ParseNameserverError;
+impl Nameserver {
+    /// Port queries are sent to.
+    fn port(&self) -> u16 {
+        match self {
+            Self::Addr(sa) => sa.port(),
+            Self::Host { port, .. } => *port,
+        }
+    }
 
-    fn from_str(input: &str) -> Result<Self, Self::Err> {
+    /// Parse the accepted forms without rejecting port 0.
+    ///
+    /// Only deserialization uses this directly, so sandbox configs saved by
+    /// earlier releases, which accepted `:0`, still load.
+    fn parse_spec(input: &str) -> Result<Self, ParseNameserverError> {
         let s = input.trim();
         if s.is_empty() {
             return Err(ParseNameserverError(input.to_owned()));
@@ -101,6 +104,30 @@ impl FromStr for Nameserver {
     }
 }
 
+/// Parse a user-supplied nameserver string.
+///
+/// Accepted forms:
+/// - `1.1.1.1` — IPv4, port defaults to 53
+/// - `1.1.1.1:5353` — IPv4 with explicit port
+/// - `2606:4700:4700::1111` — IPv6 (bare)
+/// - `[2606:4700:4700::1111]:53` — IPv6 with port (brackets required)
+/// - `dns.google` — hostname, port defaults to 53
+/// - `dns.google:53` — hostname with port
+///
+/// An explicit port must be from 1 to 65535. Port 0 is rejected because no
+/// DNS server can be reached on it.
+impl FromStr for Nameserver {
+    type Err = ParseNameserverError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let nameserver = Self::parse_spec(input)?;
+        if nameserver.port() == 0 {
+            return Err(ParseNameserverError(input.to_owned()));
+        }
+        Ok(nameserver)
+    }
+}
+
 // Serialize as a single string ("1.1.1.1:53" or "dns.google:53") so
 // config files stay flat and readable.
 impl Serialize for Nameserver {
@@ -112,7 +139,7 @@ impl Serialize for Nameserver {
 impl<'de> Deserialize<'de> for Nameserver {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        s.parse().map_err(serde::de::Error::custom)
+        Self::parse_spec(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -220,6 +247,44 @@ mod tests {
     fn rejects_bad_port() {
         assert!("dns.google:notaport".parse::<Nameserver>().is_err());
         assert!("1.1.1.1:99999".parse::<Nameserver>().is_err());
+    }
+
+    #[test]
+    fn rejects_port_zero() {
+        for s in [
+            "1.1.1.1:0",
+            "[2606:4700:4700::1111]:0",
+            "dns.google:0",
+            " dns.google:0 ",
+        ] {
+            assert!(s.parse::<Nameserver>().is_err(), "{s:?} parsed");
+        }
+        assert!(
+            "dns.google:0"
+                .parse::<Nameserver>()
+                .unwrap_err()
+                .to_string()
+                .contains("port from 1 to 65535")
+        );
+        assert_eq!(
+            "8.8.8.8:1".parse::<Nameserver>().unwrap(),
+            addr("8.8.8.8:1")
+        );
+        assert_eq!(
+            "dns.google:65535".parse::<Nameserver>().unwrap(),
+            host("dns.google", 65535)
+        );
+    }
+
+    #[test]
+    fn deserialize_keeps_loading_saved_port_zero() {
+        let saved: Vec<Nameserver> =
+            serde_json::from_str(r#"["1.1.1.1:0", "dns.google:0", "8.8.8.8"]"#).unwrap();
+        assert_eq!(
+            saved,
+            [addr("1.1.1.1:0"), host("dns.google", 0), addr("8.8.8.8:53")]
+        );
+        assert!(serde_json::from_str::<Nameserver>(r#""dns google""#).is_err());
     }
 
     #[test]
