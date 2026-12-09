@@ -33,7 +33,7 @@ mod websocket;
 //--------------------------------------------------------------------------------------------------
 
 /// Maximum bytes to buffer while waiting for HTTP request headers.
-const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 
 /// Maximum fixed-length HTTP body to buffer for body substitution.
 const MAX_HTTP_BODY_BUFFER_BYTES: usize = 16 * 1024 * 1024;
@@ -3234,7 +3234,7 @@ fn update_content_length(headers: &str, new_len: usize) -> String {
 }
 
 /// Size httparse's scratch space by field count rather than header byte length.
-fn http_header_slots(bytes: &[u8]) -> Vec<httparse::Header<'_>> {
+pub(crate) fn http_header_slots(bytes: &[u8]) -> Vec<httparse::Header<'_>> {
     vec![httparse::EMPTY_HEADER; bytes.iter().filter(|&&byte| byte == b'\n').count()]
 }
 
@@ -3247,7 +3247,7 @@ fn has_crlf_lines(bytes: &[u8]) -> bool {
 }
 
 /// Find the `\r\n\r\n` boundary between HTTP headers and body.
-fn find_header_boundary(data: &[u8]) -> Option<usize> {
+pub(crate) fn find_header_boundary(data: &[u8]) -> Option<usize> {
     data.windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|pos| pos + 4)
