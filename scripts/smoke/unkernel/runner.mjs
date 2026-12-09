@@ -180,50 +180,56 @@ function listenAndBridge(vsock, port, sockPath, label, singleShot = false) {
 }
 
 /**
- * Mutable `BlockDevice` proxy attached to `unkernel`'s `kwblk` driver so host
- * control operations (`flush_disks`, `rebind_disk` for disk checkpoints,
- * live compaction, and root-disk grow) can flush or atomically swap the
- * underlying disk chain while keeping the guest device slot stable.
+ * Create a mutable `BlockDevice` proxy attached to `unkernel`'s `kwblk` driver
+ * so host control operations (`flush_disks`, `rebind_disk` for disk
+ * checkpoints, live compaction, and root-disk grow) can flush or atomically
+ * swap the underlying disk chain while transparently preserving `flags`,
+ * `snapshotState`, `snapshotSeal`, `directRead`, and every other `BlockDevice`
+ * contract expected by `unkernel`.
  */
-class SwappableBlockDevice {
-  constructor(inner) {
-    this.inner = inner;
-  }
+function createSwappableBlockDevice(initial) {
+  let current = initial;
+  const control = {
+    flush() {
+      current?.flush?.();
+    },
+    async swap(nextInner) {
+      const prev = current;
+      prev?.flush?.();
+      current = nextInner;
+      await Promise.resolve().then(() => prev?.close?.()).catch(() => {});
+    },
+    async close() {
+      current?.flush?.();
+      await Promise.resolve().then(() => current?.close?.()).catch(() => {});
+    },
+    get size() {
+      return current?.size ?? 0;
+    },
+  };
 
-  get size() {
-    return this.inner.size;
-  }
+  const device = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (prop === "close") return () => control.close();
+        if (prop === "flush") return () => control.flush();
+        const val = Reflect.get(current, prop, current);
+        return typeof val === "function" ? val.bind(current) : val;
+      },
+      has(_target, prop) {
+        return prop === "close" || prop === "flush" || Reflect.has(current, prop);
+      },
+      ownKeys() {
+        return Reflect.ownKeys(current);
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        return Reflect.getOwnPropertyDescriptor(current, prop);
+      },
+    },
+  );
 
-  get readOnly() {
-    return Boolean(this.inner.readOnly);
-  }
-
-  read(offset, bufs) {
-    return this.inner.read(offset, bufs);
-  }
-
-  write(offset, bufs) {
-    if (typeof this.inner.write !== "function") {
-      throw new Error("disk is read-only");
-    }
-    return this.inner.write(offset, bufs);
-  }
-
-  flush() {
-    this.inner.flush?.();
-  }
-
-  async swap(nextInner) {
-    const prev = this.inner;
-    prev?.flush?.();
-    this.inner = nextInner;
-    await Promise.resolve().then(() => prev?.close?.()).catch(() => {});
-  }
-
-  async close() {
-    this.inner?.flush?.();
-    await Promise.resolve().then(() => this.inner?.close?.()).catch(() => {});
-  }
+  return { device, control };
 }
 
 async function openSpecDisk(disk) {
@@ -393,10 +399,10 @@ async function main() {
   const disks = [];
   const diskRegistry = new Map();
   for (const diskSpec of spec.disks ?? []) {
-    const proxy = new SwappableBlockDevice(await openSpecDisk(diskSpec));
-    disks.push(proxy);
+    const { device, control } = createSwappableBlockDevice(await openSpecDisk(diskSpec));
+    disks.push(device);
     if (typeof diskSpec.guest_name === "string") {
-      diskRegistry.set(diskSpec.guest_name, proxy);
+      diskRegistry.set(diskSpec.guest_name, control);
     }
   }
 
