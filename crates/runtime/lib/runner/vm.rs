@@ -3160,7 +3160,7 @@ fn encode_bootstrap_frame(bootstrap: &GuestBootstrap) -> RuntimeResult<Vec<u8>> 
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn run_unkernel_backend(
-    config: Config,
+    mut config: Config,
     guest_dir: PathBuf,
     socket_paths: RuntimeSocketPaths,
     shared: Arc<ConsoleSharedState>,
@@ -3191,6 +3191,99 @@ fn run_unkernel_backend(
     let control_sock = staging_dir.join("control.sock");
     let bulk_sock = bulk_shared.as_ref().map(|_| staging_dir.join("bulk.sock"));
 
+    #[cfg(feature = "net")]
+    let mut _net_bridge: Option<crate::backend::NetFrameStreamBridge> = None;
+
+    let net_spec = {
+        #[cfg(feature = "net")]
+        {
+            if config.vm.network.config().enabled {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                config
+                    .vm
+                    .network
+                    .config()
+                    .secrets
+                    .validate()
+                    .map_err(|err| {
+                        RuntimeError::Custom(format!("invalid network secrets: {err}"))
+                    })?;
+
+                let mut network = SmoltcpNetwork::new(
+                    config.vm.network.clone(),
+                    config.vm.sandbox_slot,
+                    config.vm.deployment_profile,
+                    &config.vm.multi_tenant,
+                )
+                .map_err(|err| RuntimeError::Custom(format!("initialize network: {err}")))?;
+
+                network
+                    .start(tokio_rt.handle().clone())
+                    .map_err(|err| RuntimeError::Custom(err.to_string()))?;
+
+                let guest_mac = network.guest_mac();
+                let net_backend = network.take_backend();
+
+                {
+                    let tls_dir = guest_dir.join("tls");
+                    crate::checkpoint::layout::real_directory(&tls_dir, true)
+                        .map_err(RuntimeError::Custom)?;
+                    if let Some(ca_pem) = network.ca_cert_pem() {
+                        crate::checkpoint::layout::write_guest_certificate(
+                            &tls_dir.join("ca.pem"),
+                            ca_pem.as_ref(),
+                        )
+                        .map_err(RuntimeError::Custom)?;
+                    }
+                    if let Some(host_cas_pem) = network.host_cas_cert_pem() {
+                        crate::checkpoint::layout::write_guest_certificate(
+                            &tls_dir.join("host-cas.pem"),
+                            host_cas_pem.as_ref(),
+                        )
+                        .map_err(RuntimeError::Custom)?;
+                    }
+                }
+
+                let mut guest_net = network.guest_bootstrap_network();
+                if guest_net.ipv4.is_none() {
+                    return Err(RuntimeError::Custom(
+                        "unkernel backend requires IPv4 networking (no host IPv4 route available)"
+                            .into(),
+                    ));
+                }
+                // `unkernel` builds Linux without CONFIG_IPV6; strip IPv6 addressing cleanly.
+                guest_net.ipv6 = None;
+
+                config.vm.bootstrap.network = Some(guest_net);
+                config.vm.bootstrap.host_alias = Some(network.guest_host_alias().to_string());
+                add_secret_env(&mut config.vm.bootstrap, network.guest_secret_env());
+
+                let net_sock = staging_dir.join("net.sock");
+                let bridge = tokio_rt.block_on(async {
+                    let listener = tokio::net::UnixListener::bind(&net_sock).map_err(|err| {
+                        RuntimeError::Custom(format!(
+                            "bind unkernel network bridge {}: {err}",
+                            net_sock.display()
+                        ))
+                    })?;
+                    crate::backend::NetFrameStreamBridge::spawn(listener, net_backend)
+                })?;
+                _net_bridge = Some(bridge);
+
+                Some(crate::backend::UnkernelNetSpec {
+                    mac: guest_mac,
+                    net_sock,
+                })
+            } else {
+                None
+            }
+        }
+        #[cfg(not(feature = "net"))]
+        {
+            None
+        }
+    };
+
     let plan = UnkernelBackend::new().translate(
         &config,
         &UnkernelHostEndpoints {
@@ -3198,6 +3291,7 @@ fn run_unkernel_backend(
             agentd_bin,
             control_sock: control_sock.clone(),
             bulk_sock: bulk_sock.clone(),
+            net: net_spec,
         },
     )?;
 

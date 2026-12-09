@@ -8,8 +8,12 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+#[cfg(all(unix, feature = "net"))]
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+#[cfg(all(unix, feature = "net"))]
+use std::sync::{Arc, Mutex};
 
 use microsandbox_protocol::bootstrap::{
     BootstrapBlockRoot, BootstrapBlockRootUpper, GuestBootstrap,
@@ -23,7 +27,15 @@ use microsandbox_protocol::{
 };
 use microsandbox_types::{TransparentHugePagePolicy, VsockSocketType};
 use msb_krun::DiskImageFormat;
+#[cfg(all(unix, feature = "net"))]
+use msb_krun::backends::net::{NetBackend, ReadError};
 use serde::{Deserialize, Serialize};
+#[cfg(all(unix, feature = "net"))]
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, unix::AsyncFd};
+#[cfg(all(unix, feature = "net"))]
+use tokio::net::UnixListener;
+#[cfg(all(unix, feature = "net"))]
+use tokio::task::JoinHandle;
 
 use super::{VmBackend, VmBackendKind};
 use crate::vm::Config;
@@ -51,6 +63,14 @@ const UNKERNEL_MAX_DISKS: usize = 16;
 /// ELF `e_machine` constant for AArch64 (`EM_AARCH64`).
 const ELF_MACHINE_AARCH64: u16 = 183;
 
+/// Size of the `virtio_net_hdr_v1` prefix prepended by [`NetBackend::read_frame`].
+#[cfg(all(unix, feature = "net"))]
+const VIRTIO_NET_HDR_LEN: usize = 12;
+
+/// Upper bound on one framed L2 Ethernet packet transferred over `net.sock`.
+#[cfg(all(unix, feature = "net"))]
+const MAX_ETHERNET_FRAME_BYTES: usize = 65_536;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -73,6 +93,9 @@ pub struct UnkernelHostEndpoints {
 
     /// Optional local Unix stream socket bridging guest bulk `AF_VSOCK` to `ConsoleSharedState`.
     pub bulk_sock: Option<PathBuf>,
+
+    /// Optional L2 Ethernet bridge connecting `kwnet` (`eth0`) to `SmoltcpNetwork`.
+    pub net: Option<UnkernelNetSpec>,
 }
 
 /// Complete translated launch plan: worker JSON spec + rewritten `GuestBootstrap`.
@@ -126,6 +149,10 @@ pub struct UnkernelLaunchSpec {
     /// Additional user-configured `AF_VSOCK` stream routes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vsock_routes: Vec<UnkernelVsockRoute>,
+
+    /// Optional L2 Ethernet network device bridged into `SmoltcpNetwork`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<UnkernelNetSpec>,
 }
 
 /// One block device entry attached to `unkernel`'s `kwblk` driver.
@@ -184,6 +211,28 @@ pub struct UnkernelVsockRoute {
 
     /// Host Unix stream socket path.
     pub host_socket: PathBuf,
+}
+
+/// Host L2 Ethernet socket and guest MAC bridging `unkernel`'s `kwnet` device
+/// into Microsandbox's in-process `SmoltcpNetwork`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnkernelNetSpec {
+    /// Six-byte MAC address assigned to the guest's `eth0` interface.
+    pub mac: [u8; 6],
+
+    /// Local Unix stream socket carrying `[u32 BE len][raw Ethernet frame]` packets.
+    pub net_sock: PathBuf,
+}
+
+/// Bidirectional Unix-stream bridge connecting an out-of-process `unkernel`
+/// `kwnet` `NetDevice` to an in-process [`NetBackend`] (`SmoltcpBackend`).
+///
+/// Each Ethernet frame is framed as `[u32 big-endian length][raw L2 frame]`,
+/// stripping `SmoltcpBackend`'s 12-byte `virtio_net_hdr_v1` on RX and passing
+/// `hdr_len = 0` on TX.
+#[cfg(all(unix, feature = "net"))]
+pub struct NetFrameStreamBridge {
+    task: JoinHandle<()>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -312,6 +361,7 @@ impl UnkernelBackend {
             bulk_sock: endpoints.bulk_sock.clone(),
             p9_port: AGENT_VSOCK_9P_PORT_DEFAULT,
             vsock_routes,
+            net: endpoints.net.clone(),
         };
 
         Ok(UnkernelLaunchPlan { spec, bootstrap })
@@ -391,6 +441,87 @@ impl UnkernelBackend {
             })?;
 
         Ok(status)
+    }
+}
+
+#[cfg(all(unix, feature = "net"))]
+impl NetFrameStreamBridge {
+    /// Spawn the framed L2 Ethernet bridge on `listener`, forwarding packets to
+    /// and from `backend` until the peer disconnects or this handle is dropped.
+    pub fn spawn(
+        listener: UnixListener,
+        backend: Box<dyn NetBackend + Send>,
+    ) -> RuntimeResult<Self> {
+        let dup_fd = dup_cloexec(backend.raw_socket_fd())?;
+        // SAFETY: `OwnedFd` keeps the duplicated descriptor open and valid until `AsyncFd` drops it.
+        let rx_wake = unsafe { AsyncFd::register_with_interest(dup_fd, Interest::READABLE) }
+            .map_err(|err| RuntimeError::Custom(format!("register unkernel net wake fd: {err}")))?;
+        let backend = Arc::new(Mutex::new(backend));
+
+        let task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (mut sock_rx, mut sock_tx) = stream.into_split();
+
+            let tx_backend = Arc::clone(&backend);
+            let tx_task = tokio::spawn(async move {
+                let mut len_buf = [0u8; 4];
+                let mut frame = Vec::new();
+                loop {
+                    if sock_rx.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let frame_len = u32::from_be_bytes(len_buf) as usize;
+                    if frame_len == 0 || frame_len > MAX_ETHERNET_FRAME_BYTES {
+                        tracing::debug!(frame_len, "dropping invalid unkernel TX frame length");
+                        break;
+                    }
+                    frame.resize(frame_len, 0);
+                    if sock_rx.read_exact(&mut frame).await.is_err() {
+                        break;
+                    }
+                    if let Ok(mut guard) = tx_backend.lock() {
+                        complete_kwnet_tx_checksum(&mut frame);
+                        let _ = guard.write_frame(0, &mut frame);
+                    }
+                }
+            });
+
+            let mut scratch = vec![0u8; VIRTIO_NET_HDR_LEN + MAX_ETHERNET_FRAME_BYTES];
+            let mut batch = Vec::new();
+            'rx: loop {
+                drain_backend_rx(&backend, &mut scratch, &mut batch);
+                for eth in batch.drain(..) {
+                    let len = (eth.len() as u32).to_be_bytes();
+                    if sock_tx.write_all(&len).await.is_err()
+                        || sock_tx.write_all(&eth).await.is_err()
+                    {
+                        break 'rx;
+                    }
+                }
+
+                match rx_wake.readable().await {
+                    Ok(mut guard) => {
+                        // Clear readiness before draining so any frame pushed after
+                        // `read_frame()` drains `rx_wake` triggers a fresh wakeup.
+                        guard.clear_ready();
+                    }
+                    Err(_) => break 'rx,
+                }
+            }
+
+            tx_task.abort();
+        });
+
+        Ok(Self { task })
+    }
+}
+
+#[cfg(all(unix, feature = "net"))]
+impl Drop for NetFrameStreamBridge {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -531,6 +662,129 @@ impl VmBackend for UnkernelBackend {
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
+
+#[cfg(all(unix, feature = "net"))]
+fn dup_cloexec(raw_fd: RawFd) -> RuntimeResult<OwnedFd> {
+    // SAFETY: Standard POSIX `fcntl(F_DUPFD_CLOEXEC)` on an open wake-pipe fd.
+    let duped = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duped < 0 {
+        return Err(RuntimeError::Custom(format!(
+            "dup unkernel net wake fd: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `duped` is a newly created file descriptor owned exclusively here.
+    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
+}
+
+#[cfg(all(unix, feature = "net"))]
+fn drain_backend_rx(
+    backend: &Mutex<Box<dyn NetBackend + Send>>,
+    scratch: &mut [u8],
+    out: &mut Vec<Vec<u8>>,
+) {
+    let Ok(mut guard) = backend.lock() else {
+        return;
+    };
+    loop {
+        match guard.read_frame(scratch) {
+            Ok(n) if n > VIRTIO_NET_HDR_LEN => {
+                out.push(scratch[VIRTIO_NET_HDR_LEN..n].to_vec());
+            }
+            Ok(_) => {}
+            Err(ReadError::NothingRead) => break,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Complete Linux `CHECKSUM_PARTIAL` L4 checksums left by `unkernel`'s `kwnet`
+/// driver (`NETIF_F_HW_CSUM`) so `smoltcp`'s strict RX checksum validation
+/// accepts guest TCP and UDP frames.
+#[cfg(all(unix, feature = "net"))]
+fn complete_kwnet_tx_checksum(frame: &mut [u8]) {
+    if frame.len() < 14 + 20 || frame[12] != 0x08 || frame[13] != 0x00 {
+        return;
+    }
+
+    let ip_start = 14;
+    let version = frame[ip_start] >> 4;
+    let ihl = usize::from(frame[ip_start] & 0x0f) * 4;
+    if version != 4 || ihl < 20 || frame.len() < ip_start + ihl {
+        return;
+    }
+
+    let total_len = usize::from(u16::from_be_bytes([
+        frame[ip_start + 2],
+        frame[ip_start + 3],
+    ]));
+    if total_len < ihl || ip_start + total_len > frame.len() {
+        return;
+    }
+
+    // Skip non-initial IPv4 fragments; L4 headers are only in fragment 0.
+    let frag = u16::from_be_bytes([frame[ip_start + 6], frame[ip_start + 7]]);
+    if (frag & 0x3fff) != 0 {
+        return;
+    }
+
+    let proto = frame[ip_start + 9];
+    let l4_start = ip_start + ihl;
+    let l4_end = ip_start + total_len;
+    let l4_len = l4_end - l4_start;
+    let csum_rel = match proto {
+        6 if l4_len >= 20 => 16,
+        17 if l4_len >= 8 => 6,
+        _ => return,
+    };
+
+    let csum_off = l4_start + csum_rel;
+    let existing = u16::from_be_bytes([frame[csum_off], frame[csum_off + 1]]);
+    if proto == 17 && existing == 0 {
+        return;
+    }
+
+    // Linux `CHECKSUM_PARTIAL` seeds the L4 checksum field with the folded
+    // non-complemented IPv4 pseudo-header sum.
+    let mut pseudo: u32 = 0;
+    for chunk in frame[ip_start + 12..ip_start + 20].chunks_exact(2) {
+        pseudo += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    pseudo += u32::from(proto);
+    pseudo += l4_len as u32;
+    let pseudo_folded = fold_internet_checksum(pseudo);
+
+    if existing != pseudo_folded {
+        return;
+    }
+
+    // Compute the full RFC 1071 ones'-complement L4 checksum.
+    frame[csum_off] = 0;
+    frame[csum_off + 1] = 0;
+    let mut sum = u32::from(pseudo_folded);
+    let mut chunks = frame[l4_start..l4_end].chunks_exact(2);
+    for chunk in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    if let [last] = chunks.remainder() {
+        sum += u32::from(u16::from_be_bytes([*last, 0]));
+    }
+    let mut completed = !fold_internet_checksum(sum);
+    if proto == 17 && completed == 0 {
+        completed = 0xffff;
+    }
+    let bytes = completed.to_be_bytes();
+    frame[csum_off] = bytes[0];
+    frame[csum_off + 1] = bytes[1];
+}
+
+#[cfg(all(unix, feature = "net"))]
+fn fold_internet_checksum(mut sum: u32) -> u16 {
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
 
 fn kwblk_name(index: usize) -> RuntimeResult<String> {
     if index >= UNKERNEL_MAX_DISKS {
@@ -848,6 +1102,7 @@ mod tests {
             agentd_bin: PathBuf::from("/build/agentd"),
             control_sock: PathBuf::from("/run/control.sock"),
             bulk_sock: Some(PathBuf::from("/run/bulk.sock")),
+            net: None,
         }
     }
 
@@ -988,5 +1243,37 @@ mod tests {
                 .to_string()
                 .contains("IPv6")
         );
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    #[test]
+    fn complete_kwnet_tx_checksum_fills_partial_tcp_syn_checksum() {
+        // Real 74-byte TCP SYN captured from unkernel `kwnet` with Linux CHECKSUM_PARTIAL (0x585a).
+        let mut frame = hex::decode(
+            "026d73000101026d730001020800\
+             4500003c419240004006a0feac100006ac100005\
+             a3d8fe1e41b5674800000000a002faf0585a0000\
+             020405b40402080aa4298faa0000000001030307",
+        )
+        .unwrap();
+
+        complete_kwnet_tx_checksum(&mut frame);
+
+        // Verify RFC 1071 ones'-complement verification over pseudo-header + completed TCP segment == 0xffff.
+        let mut sum: u32 = 0;
+        for chunk in frame[26..34].chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        sum += 6 + 40;
+        for chunk in frame[34..74].chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        assert_eq!(fold_internet_checksum(sum), 0xffff);
+        assert_ne!(&frame[50..52], &[0x58, 0x5a]);
+
+        // Second call must be a no-op because the checksum is already completed.
+        let completed = frame.clone();
+        complete_kwnet_tx_checksum(&mut frame);
+        assert_eq!(frame, completed);
     }
 }

@@ -109,10 +109,12 @@ pub fn for_kind(kind: VmBackendKind) -> Box<dyn VmBackend> {
 //--------------------------------------------------------------------------------------------------
 
 pub use libkrun::LibkrunBackend;
+#[cfg(all(unix, feature = "net"))]
+pub use unkernel::NetFrameStreamBridge;
 pub use unkernel::{
     ENV_UNKERNEL_AGENTD, ENV_UNKERNEL_NODE, ENV_UNKERNEL_RUNNER, UnkernelBackend, UnkernelDiskSpec,
-    UnkernelHostEndpoints, UnkernelLaunchPlan, UnkernelLaunchSpec, UnkernelShareSpec,
-    UnkernelVsockRoute,
+    UnkernelHostEndpoints, UnkernelLaunchPlan, UnkernelLaunchSpec, UnkernelNetSpec,
+    UnkernelShareSpec, UnkernelVsockRoute,
 };
 
 //--------------------------------------------------------------------------------------------------

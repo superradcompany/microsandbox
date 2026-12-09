@@ -14,6 +14,73 @@ import { serveP9Exports } from "./p9.mjs";
 import { openVmdkExtentDisk } from "./vmdk.mjs";
 
 const decoder = new TextDecoder();
+const MAX_ETH_FRAME_BYTES = 65536;
+
+/**
+ * Create an `unkernel` `NetDevice` (`kwnet`) that bridges raw L2 Ethernet frames
+ * over a local Unix stream socket (`[u32 BE len][frame]`) to Microsandbox's
+ * in-process Rust `SmoltcpNetwork`.
+ */
+async function connectFramedNetDevice(netSpec) {
+  const sock = await new Promise((resolve, reject) => {
+    const s = createConnection(netSpec.net_sock);
+    s.once("connect", () => resolve(s));
+    s.once("error", reject);
+  });
+
+  let attachedKernel = null;
+  let pendingRx = [];
+  let rxBuf = Buffer.alloc(0);
+  let closed = false;
+
+  sock.on("data", (chunk) => {
+    if (closed) return;
+    rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
+    while (rxBuf.length >= 4) {
+      const len = rxBuf.readUInt32BE(0);
+      if (len === 0 || len > MAX_ETH_FRAME_BYTES) {
+        sock.destroy();
+        return;
+      }
+      if (rxBuf.length < 4 + len) break;
+      const frame = Uint8Array.from(rxBuf.subarray(4, 4 + len));
+      rxBuf = rxBuf.subarray(4 + len);
+      if (attachedKernel) {
+        attachedKernel.receiveFrame(frame);
+      } else {
+        pendingRx.push(frame);
+      }
+    }
+  });
+
+  sock.on("error", () => {});
+
+  return {
+    mac: Uint8Array.from(netSpec.mac),
+    attach(kernel) {
+      attachedKernel = kernel;
+      for (const frame of pendingRx.splice(0)) {
+        kernel.receiveFrame(frame);
+      }
+    },
+    send(frame) {
+      if (closed || sock.destroyed || frame.length === 0 || frame.length > MAX_ETH_FRAME_BYTES) {
+        return;
+      }
+      const hdr = Buffer.allocUnsafe(4);
+      hdr.writeUInt32BE(frame.length, 0);
+      sock.write(hdr);
+      sock.write(Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength));
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      attachedKernel = null;
+      pendingRx = [];
+      sock.destroy();
+    },
+  };
+}
 
 /**
  * Pipe one guest `AF_VSOCK` connection bidirectionally to a host Unix stream socket.
@@ -140,9 +207,12 @@ async function main() {
     disks.push(await openSpecDisk(diskSpec));
   }
 
+  const netDevice = spec.net ? await connectFramedNetDevice(spec.net) : undefined;
+
   const vm = await createKernel({
     initrd,
     disks,
+    net: netDevice,
     cpus: spec.cpus ?? 1,
     memoryMiB: spec.memory_mib ?? 256,
     cmdline: spec.cmdline,
@@ -153,6 +223,9 @@ async function main() {
   }
 
   const cleanups = [];
+  if (netDevice) {
+    cleanups.push(() => netDevice.close());
+  }
   const p9Server = await serveP9Exports(vm.vsock, spec.p9_port ?? 564, spec.shares ?? []);
   cleanups.push(() => p9Server.close());
 
