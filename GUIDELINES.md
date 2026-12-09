@@ -243,7 +243,7 @@ Choose names for the next reader, not for the author of the diff. Use plain doma
 
 ### Organizing traits, backends, and large types
 
-- **Multi-implementation traits or backends** belong in a directory module: `mod.rs` declares the trait/surface and re-exports, each backend gets its own file, and tests/mocks live in `#[cfg(test)] mod tests;` (or `mocks.rs` once a mock outgrows a few lines).
+- **Multi-implementation traits or backends** belong in a directory module: `mod.rs` declares modules and explicit re-exports, the trait and shared surface live in a leaf module such as `backend.rs`, each backend gets its own file, and tests/mocks live in `#[cfg(test)] mod tests;` (or `mocks.rs` once a mock outgrows a few lines).
 - **Separate external adapters from domain orchestration**: keep provider/storage adapters distinct from the coordinator that manages lifecycle, transactions, and cleanup. Do not leak adapter internals through trait methods just to share default behavior.
 - **Split large `impl` blocks across files by concern**: Rust supports multiple `impl` blocks for the same struct; split a module when a file grows beyond ~300 lines or mixes unrelated responsibilities.
 
@@ -314,7 +314,7 @@ When a long-running worker observes process shutdown, inject the shared cancella
 
 ### Locks and async boundaries
 
-- Never hold a lock across `.await` in async Rust code. Keep critical sections short and use explicit ownership or existing Tokio primitives.
+- Never hold a blocking lock across `.await` in async Rust code. Keep critical sections short; use async locks only when shared operations need exclusive access across `.await`.
 - Keep shared locks off slow I/O paths: when managing many independent resources (sandboxes, volumes, images), serialize per resource rather than holding one global mutex across slow disk or network I/O.
 
 ### Persistence and transactions
