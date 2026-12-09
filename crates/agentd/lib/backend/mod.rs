@@ -96,6 +96,14 @@ pub trait GuestBackend: Send + Sync {
     /// Whether the guest kernel exposes `/sys/kernel/msb_metrics/upper_path`.
     fn supports_upper_metrics(&self) -> bool;
 
+    /// Whether a host control-channel disconnect (`EOF` / `ECONNRESET` / `EPIPE`)
+    /// should reconnect via [`open_control_port`](Self::open_control_port) and
+    /// re-advertise `core.ready` (used by `unkernel` snapshot restore, where
+    /// `kwvsock` resets guest streams).
+    fn reconnect_control_on_reset(&self) -> bool {
+        false
+    }
+
     /// Apply optional backend-specific kernel tuning once `/proc` is mounted.
     fn tune_kernel(&self) -> AgentdResult<()> {
         Ok(())

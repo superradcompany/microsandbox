@@ -162,6 +162,10 @@ impl GuestBackend for UnkernelBackend {
         false
     }
 
+    fn reconnect_control_on_reset(&self) -> bool {
+        true
+    }
+
     fn tune_kernel(&self) -> AgentdResult<()> {
         let Some(aslr_enabled) = self.config.aslr else {
             return Ok(());

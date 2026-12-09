@@ -105,7 +105,7 @@ describe("@microsandbox/unkernel-runtime", () => {
     bridge.close();
   });
 
-  it("boots agentd with pure-Web-API MemoryShare + SingleFileShare 9P mounts, runs exec+fs, and suspends to SnapshotStore", async () => {
+  it("boots agentd with pure-Web-API MemoryShare + SingleFileShare 9P mounts, runs exec+fs, and suspends+resumes via SnapshotStore", async () => {
     const agentdBytes = await readFile(agentdPath);
     const distroPath = await fetchDistro("alpine");
     const rootDisk = await openDistroDisk(distroPath);
@@ -120,7 +120,7 @@ describe("@microsandbox/unkernel-runtime", () => {
     });
     const cfgShare = new SingleFileShare("app.toml", "target = \"mobile\"\n", { readonly: true });
 
-    const sandbox = await UnkernelSandbox.boot({
+    const bootOpts = {
       agentdBytes,
       rootDisk,
       memoryMiB: 256,
@@ -130,7 +130,9 @@ describe("@microsandbox/unkernel-runtime", () => {
         { tag: "work", guestPath: "/workspace", share: workShare },
         { tag: "cfg0", guestPath: "/etc/app.toml", share: cfgShare, singleFile: { filename: "app.toml" }, readonly: true },
       ],
-    });
+    };
+
+    const sandbox = await UnkernelSandbox.boot(bootOpts);
 
     try {
       // 1. Exec + pure-memory 9P mounts (/.msb/scripts, /workspace rw, /etc/app.toml ro).
@@ -162,14 +164,26 @@ describe("@microsandbox/unkernel-runtime", () => {
       }
       assert.equal(sawHeartbeat, true, "expected /.msb/heartbeat.json in MemoryShare");
 
-      // 4. Mobile background suspend -> SnapshotStore persistence + decode verification.
+      // 4. Mobile background suspend -> SnapshotStore persistence + live resume!
+      await sandbox.fs.writeFile("/tmp/survived.txt", "survived-mobile-suspend\n");
       const store = new MemorySnapshotStore();
       const { bytes } = await sandbox.suspend(store, "mobile-bg");
       assert.ok(bytes > 1024, `expected non-trivial snapshot, got ${bytes} bytes`);
 
-      const decoded = await UnkernelSandbox.loadSnapshot(store, "mobile-bg");
-      assert.ok(decoded, "expected decoded snapshot from store");
-      assert.equal(decoded.cpus, 1);
+      const resumed = await UnkernelSandbox.resume(bootOpts, store, "mobile-bg");
+      try {
+        const after = await resumed.exec("/bin/cat", ["/tmp/survived.txt"]);
+        assert.equal(after.exitCode, 0, `stderr=${after.stderr}`);
+        assert.equal(after.stdout, "survived-mobile-suspend\n");
+        assert.equal(await resumed.fs.readText("/tmp/survived.txt"), "survived-mobile-suspend\n");
+
+        const exit = await resumed.shutdown();
+        assert.equal(exit.kind, "halt");
+        assert.equal(exit.code, 0);
+      } catch (err) {
+        resumed.vm.stop();
+        throw err;
+      }
     } finally {
       await rootDisk.close?.();
     }

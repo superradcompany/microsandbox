@@ -143,6 +143,7 @@ fn main() {
             boot_time_ns,
             init_time_ns,
             &config,
+            backend.as_ref(),
             port,
             boot_console,
             bulk_port,

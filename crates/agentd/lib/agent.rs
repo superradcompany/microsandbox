@@ -497,6 +497,7 @@ pub async fn run(
     boot_time_ns: u64,
     init_time_ns: u64,
     config: &AgentdConfig,
+    backend: &dyn GuestBackend,
     port_file: File,
     boot_console: BootConsoleState,
     bulk_port: Option<BoundBulkPort>,
@@ -511,7 +512,7 @@ pub async fn run(
 
     // A single AsyncFd tracks both readable and writable readiness.
     // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
-    let async_port = unsafe { AsyncFd::register(port_file) }.map_err(std::io::Error::from)?;
+    let mut async_port = unsafe { AsyncFd::register(port_file) }.map_err(std::io::Error::from)?;
 
     // A combined port carries full raw records; a dual-port control stream does not. Size the
     // allocation from the selected topology so combined throughput does not pay four reads per
@@ -595,8 +596,10 @@ pub async fn run(
         },
     )
     .map_err(|e| AgentdError::ExecSession(format!("encode ready: {e}")))?;
-    codec::encode_to_buf(&ready_msg, &mut serial_out_buf)
+    let mut ready_frame = Vec::new();
+    codec::encode_to_buf(&ready_msg, &mut ready_frame)
         .map_err(|e| AgentdError::ExecSession(format!("encode ready frame: {e}")))?;
+    serial_out_buf.extend_from_slice(&ready_frame);
     flush_write_buf(&async_port, &mut serial_out_buf).await?;
 
     let (mut combined_bulk_rx, mut bulk_input, mut bulk_writer, mut bulk_activity_rx) =
@@ -620,7 +623,7 @@ pub async fn run(
     let mut pending_bulk_inputs = VecDeque::<PendingBulkInput>::new();
     let mut bulk_input_bytes_since_snapshot = 0usize;
     let mut last_bulk_input_snapshot = Instant::now();
-    let input_refunds = state.input_window.clone();
+    let mut input_refunds = state.input_window.clone();
     let mut credit_deadline = None;
     let mut last_input_credit = state.input_window.credit()?;
     let mut read_budget = AgentReadBudget::default();
@@ -633,7 +636,18 @@ pub async fn run(
         if state.resume_output_after_flush {
             // The private Thawed reply crosses the primary lane before either ordinary writer
             // becomes eligible again. A partial old record is never abandoned by this release.
-            flush_write_buf(&async_port, &mut serial_out_buf).await?;
+            flush_control_port(
+                backend,
+                &mut async_port,
+                &mut state,
+                &mut serial_in_buf,
+                &mut serial_out_buf,
+                &ready_frame,
+                &mut input_refunds,
+                &mut last_input_credit,
+                &mut credit_deadline,
+            )
+            .await?;
             session_tx
                 .resume_bulk_output()
                 .await
@@ -661,15 +675,39 @@ pub async fn run(
                 None,
             )
             .await?;
-            flush_write_buf(&async_port, &mut serial_out_buf).await?;
+            flush_control_port(
+                backend,
+                &mut async_port,
+                &mut state,
+                &mut serial_in_buf,
+                &mut serial_out_buf,
+                &ready_frame,
+                &mut input_refunds,
+                &mut last_input_credit,
+                &mut credit_deadline,
+            )
+            .await?;
         }
         if !state.output_parked {
             let credit = state.input_window.credit()?;
             if input_credit_update_due(&last_input_credit, &credit) {
                 encode_input_credit(credit, &mut serial_out_buf)?;
-                flush_write_buf(&async_port, &mut serial_out_buf).await?;
-                last_input_credit = credit;
-                credit_deadline = None;
+                if !flush_control_port(
+                    backend,
+                    &mut async_port,
+                    &mut state,
+                    &mut serial_in_buf,
+                    &mut serial_out_buf,
+                    &ready_frame,
+                    &mut input_refunds,
+                    &mut last_input_credit,
+                    &mut credit_deadline,
+                )
+                .await?
+                {
+                    last_input_credit = credit;
+                    credit_deadline = None;
+                }
             }
         }
         // A control-lane disconnect cancels the pending acquire future at the select boundary.
@@ -697,8 +735,21 @@ pub async fn run(
                 let credit = state.input_window.credit()?;
                 if credit != last_input_credit {
                     encode_input_credit(credit, &mut serial_out_buf)?;
-                    flush_write_buf(&async_port, &mut serial_out_buf).await?;
-                    last_input_credit = credit;
+                    if !flush_control_port(
+                        backend,
+                        &mut async_port,
+                        &mut state,
+                        &mut serial_in_buf,
+                        &mut serial_out_buf,
+                        &ready_frame,
+                        &mut input_refunds,
+                        &mut last_input_credit,
+                        &mut credit_deadline,
+                    )
+                    .await?
+                    {
+                        last_input_credit = credit;
+                    }
                 }
             }
 
@@ -706,12 +757,37 @@ pub async fn run(
                 if !state.output_parked && !workload.is_frozen() => {
                 if !inherited && let Err(error) = result {
                     encode_stdin_error(id, &AgentdError::Io(error), &mut serial_out_buf)?;
-                    flush_write_buf(&async_port, &mut serial_out_buf).await?;
+                    if flush_control_port(
+                        backend,
+                        &mut async_port,
+                        &mut state,
+                        &mut serial_in_buf,
+                        &mut serial_out_buf,
+                        &ready_frame,
+                        &mut input_refunds,
+                        &mut last_input_credit,
+                        &mut credit_deadline,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
                 }
 
                 if !inherited && let Some(session) = state.sessions.get_mut(&id) {
                     encode_exec_stdin_ack(id, session, &mut serial_out_buf)?;
-                    flush_write_buf(&async_port, &mut serial_out_buf).await?;
+                    flush_control_port(
+                        backend,
+                        &mut async_port,
+                        &mut state,
+                        &mut serial_in_buf,
+                        &mut serial_out_buf,
+                        &ready_frame,
+                        &mut input_refunds,
+                        &mut last_input_credit,
+                        &mut credit_deadline,
+                    )
+                    .await?;
                 }
             }
             failure = process_manager_failure.changed() => {
@@ -806,7 +882,18 @@ pub async fn run(
                     last_bulk_input_snapshot = Instant::now();
                 }
                 if !serial_out_buf.is_empty() {
-                    flush_write_buf(&async_port, &mut serial_out_buf).await?;
+                    flush_control_port(
+                        backend,
+                        &mut async_port,
+                        &mut state,
+                        &mut serial_in_buf,
+                        &mut serial_out_buf,
+                        &ready_frame,
+                        &mut input_refunds,
+                        &mut last_input_credit,
+                        &mut credit_deadline,
+                    )
+                    .await?;
                 }
             }
 
@@ -825,10 +912,35 @@ pub async fn run(
                     ));
                 };
                 apply_raw_activity(output.activity, &mut activity);
-                if !serial_out_buf.is_empty() {
-                    flush_write_buf(&async_port, &mut serial_out_buf).await?;
+                if !serial_out_buf.is_empty()
+                    && flush_control_port(
+                        backend,
+                        &mut async_port,
+                        &mut state,
+                        &mut serial_in_buf,
+                        &mut serial_out_buf,
+                        &ready_frame,
+                        &mut input_refunds,
+                        &mut last_input_credit,
+                        &mut credit_deadline,
+                    )
+                    .await?
+                {
+                    continue;
                 }
-                write_bulk_record_async_fd(&async_port, &output.record).await?;
+                handle_control_write_result(
+                    write_bulk_record_async_fd(&async_port, &output.record).await,
+                    backend,
+                    &mut async_port,
+                    &mut state,
+                    &mut serial_in_buf,
+                    &mut serial_out_buf,
+                    &ready_frame,
+                    &mut input_refunds,
+                    &mut last_input_credit,
+                    &mut credit_deadline,
+                )
+                .await?;
                 publish_heartbeat_snapshot(&heartbeat_tx, &state, &activity);
             }
 
@@ -919,7 +1031,18 @@ pub async fn run(
                     last_bulk_input_snapshot = Instant::now();
                 }
                 if !serial_out_buf.is_empty() {
-                    flush_write_buf(&async_port, &mut serial_out_buf).await?;
+                    flush_control_port(
+                        backend,
+                        &mut async_port,
+                        &mut state,
+                        &mut serial_in_buf,
+                        &mut serial_out_buf,
+                        &ready_frame,
+                        &mut input_refunds,
+                        &mut last_input_credit,
+                        &mut credit_deadline,
+                    )
+                    .await?;
                 }
             }
 
@@ -937,7 +1060,24 @@ pub async fn run(
                         read_budget.read_fd(inner.get_ref().as_raw_fd(), &mut read_buf)
                     }) {
                         Ok(Ok(0)) => {
-                            // EOF on serial — host disconnected.
+                            // EOF on control channel — reconnect after a VM snapshot restore on
+                            // backends that reset host streams (e.g. unkernel kwvsock).
+                            if backend.reconnect_control_on_reset() {
+                                drop(guard);
+                                reconnect_control_port(
+                                    backend,
+                                    &mut async_port,
+                                    &mut state,
+                                    &mut serial_in_buf,
+                                    &mut serial_out_buf,
+                                    &ready_frame,
+                                    &mut input_refunds,
+                                    &mut last_input_credit,
+                                    &mut credit_deadline,
+                                )
+                                .await?;
+                                break;
+                            }
                             if !handoff::is_pid_1() {
                                 guard.clear_ready();
                                 drop(guard);
@@ -1125,7 +1265,20 @@ pub async fn run(
                             }
                             // Flush any outgoing messages.
                             if !serial_out_buf.is_empty() {
-                                flush_write_buf(&async_port, &mut serial_out_buf).await?;
+                                drop(guard);
+                                flush_control_port(
+                                    backend,
+                                    &mut async_port,
+                                    &mut state,
+                                    &mut serial_in_buf,
+                                    &mut serial_out_buf,
+                                    &ready_frame,
+                                    &mut input_refunds,
+                                    &mut last_input_credit,
+                                    &mut credit_deadline,
+                                )
+                                .await?;
+                                break;
                             }
                             // Thawed has now crossed the wire. A host can immediately resume
                             // ordinary input, so release our parked writers at the outer-loop
@@ -1142,6 +1295,24 @@ pub async fn run(
                                 break;
                             }
                             continue;
+                        }
+                        Ok(Err(e)) if backend.reconnect_control_on_reset()
+                            && is_control_reset_error(&e) =>
+                        {
+                            drop(guard);
+                            reconnect_control_port(
+                                backend,
+                                &mut async_port,
+                                &mut state,
+                                &mut serial_in_buf,
+                                &mut serial_out_buf,
+                                &ready_frame,
+                                &mut input_refunds,
+                                &mut last_input_credit,
+                                &mut credit_deadline,
+                            )
+                            .await?;
+                            break;
                         }
                         Ok(Err(_)) if !handoff::is_pid_1() => {
                             guard.clear_ready();
@@ -1217,25 +1388,91 @@ pub async fn run(
                         // The producer already owns an encoded frame. Write from that allocation
                         // directly so multi-megabyte FS/TCP frames are not copied into a second
                         // serial staging buffer.
-                        if !serial_out_buf.is_empty() {
-                            flush_write_buf(&async_port, &mut serial_out_buf).await?;
+                        if !serial_out_buf.is_empty()
+                            && flush_control_port(
+                                backend,
+                                &mut async_port,
+                                &mut state,
+                                &mut serial_in_buf,
+                                &mut serial_out_buf,
+                                &ready_frame,
+                                &mut input_refunds,
+                                &mut last_input_credit,
+                                &mut credit_deadline,
+                            )
+                            .await?
+                        {
+                            continue;
                         }
-                        if !output.frame.is_empty() {
-                            write_all_async_fd(&async_port, &output.frame).await?;
+                        if !output.frame.is_empty()
+                            && handle_control_write_result(
+                                write_all_async_fd(&async_port, &output.frame).await,
+                                backend,
+                                &mut async_port,
+                                &mut state,
+                                &mut serial_in_buf,
+                                &mut serial_out_buf,
+                                &ready_frame,
+                                &mut input_refunds,
+                                &mut last_input_credit,
+                                &mut credit_deadline,
+                            )
+                            .await?
+                        {
+                            continue;
                         }
                     }
                     SessionOutput::Bulk(output) => {
                         apply_raw_activity(output.activity, &mut activity);
-                        if !serial_out_buf.is_empty() {
-                            flush_write_buf(&async_port, &mut serial_out_buf).await?;
+                        if !serial_out_buf.is_empty()
+                            && flush_control_port(
+                                backend,
+                                &mut async_port,
+                                &mut state,
+                                &mut serial_in_buf,
+                                &mut serial_out_buf,
+                                &ready_frame,
+                                &mut input_refunds,
+                                &mut last_input_credit,
+                                &mut credit_deadline,
+                            )
+                            .await?
+                        {
+                            continue;
                         }
-                        write_bulk_record_async_fd(&async_port, &output.record).await?;
+                        if handle_control_write_result(
+                            write_bulk_record_async_fd(&async_port, &output.record).await,
+                            backend,
+                            &mut async_port,
+                            &mut state,
+                            &mut serial_in_buf,
+                            &mut serial_out_buf,
+                            &ready_frame,
+                            &mut input_refunds,
+                            &mut last_input_credit,
+                            &mut credit_deadline,
+                        )
+                        .await?
+                        {
+                            continue;
+                        }
                     }
                 }
                 publish_heartbeat_snapshot(&heartbeat_tx, &state, &activity);
 
                 if !serial_out_buf.is_empty() {
-                    flush_write_buf(&async_port, &mut serial_out_buf).await?;
+                    flush_control_port(
+                        backend,
+                        &mut async_port,
+                        &mut state,
+                        &mut serial_in_buf,
+                        &mut serial_out_buf,
+                        &ready_frame,
+                        &mut input_refunds,
+                        &mut last_input_credit,
+                        &mut credit_deadline,
+                    )
+                    .await?;
                 }
             }
         }
@@ -1762,6 +1999,116 @@ pub fn open_and_bind_bulk_port(backend: &dyn GuestBackend) -> AgentdResult<Optio
 /// Opens the primary agent control channel using the active guest backend.
 pub fn open_control_port(backend: &dyn GuestBackend) -> AgentdResult<File> {
     backend.open_control_port()
+}
+
+fn is_control_reset_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::ConnectionAborted
+    ) || matches!(
+        err.raw_os_error(),
+        Some(libc::ECONNRESET | libc::EPIPE | libc::ENOTCONN | libc::ESHUTDOWN)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_control_port(
+    backend: &dyn GuestBackend,
+    async_port: &mut AsyncFd<File>,
+    state: &mut AgentState,
+    serial_in_buf: &mut BytesMut,
+    serial_out_buf: &mut Vec<u8>,
+    ready_frame: &[u8],
+    input_refunds: &mut InputWindow,
+    last_input_credit: &mut WorkloadTransportCredit,
+    credit_deadline: &mut Option<time::Instant>,
+) -> AgentdResult<bool> {
+    let result = flush_write_buf(async_port, serial_out_buf).await;
+    handle_control_write_result(
+        result,
+        backend,
+        async_port,
+        state,
+        serial_in_buf,
+        serial_out_buf,
+        ready_frame,
+        input_refunds,
+        last_input_credit,
+        credit_deadline,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_control_write_result(
+    result: AgentdResult<()>,
+    backend: &dyn GuestBackend,
+    async_port: &mut AsyncFd<File>,
+    state: &mut AgentState,
+    serial_in_buf: &mut BytesMut,
+    serial_out_buf: &mut Vec<u8>,
+    ready_frame: &[u8],
+    input_refunds: &mut InputWindow,
+    last_input_credit: &mut WorkloadTransportCredit,
+    credit_deadline: &mut Option<time::Instant>,
+) -> AgentdResult<bool> {
+    match result {
+        Ok(()) => Ok(false),
+        Err(AgentdError::Io(err))
+            if backend.reconnect_control_on_reset() && is_control_reset_error(&err) =>
+        {
+            reconnect_control_port(
+                backend,
+                async_port,
+                state,
+                serial_in_buf,
+                serial_out_buf,
+                ready_frame,
+                input_refunds,
+                last_input_credit,
+                credit_deadline,
+            )
+            .await?;
+            Ok(true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconnect_control_port(
+    backend: &dyn GuestBackend,
+    async_port: &mut AsyncFd<File>,
+    state: &mut AgentState,
+    serial_in_buf: &mut BytesMut,
+    serial_out_buf: &mut Vec<u8>,
+    ready_frame: &[u8],
+    input_refunds: &mut InputWindow,
+    last_input_credit: &mut WorkloadTransportCredit,
+    credit_deadline: &mut Option<time::Instant>,
+) -> AgentdResult<()> {
+    let new_file = backend.open_control_port()?;
+    set_nonblocking(new_file.as_raw_fd())?;
+    // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
+    let new_port = unsafe { AsyncFd::register(new_file) }.map_err(std::io::Error::from)?;
+
+    serial_in_buf.clear();
+    serial_out_buf.clear();
+    state.input_window = InputWindow::new(initial_input_credit());
+    *input_refunds = state.input_window.clone();
+    *last_input_credit = state.input_window.credit()?;
+    *credit_deadline = None;
+    state.client_incarnations.clear();
+    state.output_parked = false;
+    state.resume_output_after_flush = false;
+
+    serial_out_buf.extend_from_slice(ready_frame);
+    flush_write_buf(&new_port, serial_out_buf).await?;
+    *async_port = new_port;
+    Ok(())
 }
 
 /// Opens the agent virtio-serial port once for early boot handshakes and the agent loop.

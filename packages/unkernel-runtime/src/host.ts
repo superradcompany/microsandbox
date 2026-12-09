@@ -209,7 +209,33 @@ export class UnkernelSandbox {
    * Boot a fresh Microsandbox inside `unkernel` with `agentd` as PID 1.
    */
   static async boot(options: UnkernelSandboxOptions): Promise<UnkernelSandbox> {
-    const initrd = buildAgentdInitrd(options.agentdBytes);
+    return UnkernelSandbox.startInternal(options, false);
+  }
+
+  /**
+   * Resume a previously suspended Microsandbox from `store` under `id`.
+   *
+   * `unkernel` resets guest `AF_VSOCK` streams on snapshot restore; `agentd`
+   * detects the reset on its control channel, reconnects to CID 2 port 5000,
+   * and re-advertises `core.ready` without re-running `core.bootstrap`.
+   */
+  static async resume(
+    options: UnkernelSandboxOptions,
+    store: SnapshotStore,
+    id: string,
+  ): Promise<UnkernelSandbox> {
+    const snapshot = await UnkernelSandbox.loadSnapshot(store, id);
+    if (!snapshot) {
+      throw new Error(`no snapshot found in store for id "${id}"`);
+    }
+    return UnkernelSandbox.startInternal({ ...options, restore: snapshot }, true);
+  }
+
+  private static async startInternal(
+    options: UnkernelSandboxOptions,
+    isRestore: boolean,
+  ): Promise<UnkernelSandbox> {
+    const initrd = isRestore ? undefined : buildAgentdInitrd(options.agentdBytes);
     const runtimeShare = options.runtimeShare ?? new MemoryShare();
     const shares = new Map<string, ShareBackend>([[RUNTIME_FS_TAG, runtimeShare]]);
     const dirMounts: Array<Record<string, unknown>> = [];
@@ -258,7 +284,7 @@ export class UnkernelSandbox {
       disks,
       cpus: options.cpus ?? 1,
       memoryMiB: options.memoryMiB ?? 256,
-      cmdline: cmdlineParts.join(" "),
+      cmdline: isRestore ? undefined : cmdlineParts.join(" "),
       net: options.net,
       restore: options.restore,
     };
@@ -281,21 +307,23 @@ export class UnkernelSandbox {
       if (!conn) throw new Error("control vsock listener closed before agentd connected");
       const transport = new VsockTransport(conn);
 
-      const bootstrap = {
-        init_failure_ack: true,
-        block_root: {
-          kind: "oci-erofs",
-          lower: "/dev/wda",
-          upper: options.upperDisk
-            ? { kind: "device", device: "/dev/wdb", fstype: "ext4" }
-            : { kind: "tmpfs", size_mib: options.upperTmpfsSizeMiB ?? 64 },
-        },
-        dir_mounts: dirMounts,
-        file_mounts: fileMounts,
-        hostname: options.hostname ?? "microsandbox",
-      };
+      if (!isRestore) {
+        const bootstrap = {
+          init_failure_ack: true,
+          block_root: {
+            kind: "oci-erofs",
+            lower: "/dev/wda",
+            upper: options.upperDisk
+              ? { kind: "device", device: "/dev/wdb", fstype: "ext4" }
+              : { kind: "tmpfs", size_mib: options.upperTmpfsSizeMiB ?? 64 },
+          },
+          dir_mounts: dirMounts,
+          file_mounts: fileMounts,
+          hostname: options.hostname ?? "microsandbox",
+        };
 
-      await transport.write(encodeControlFrame("core.bootstrap", bootstrap, 0, 0));
+        await transport.write(encodeControlFrame("core.bootstrap", bootstrap, 0, 0));
+      }
 
       let readyFrameBytes: Uint8Array | null = null;
       let readyPayload: ReadyPayload | null = null;
