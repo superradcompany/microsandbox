@@ -252,16 +252,16 @@ pub(crate) async fn stage_config_secrets_for_create(
         .map(|secrets| secrets.secrets.clone())
         .unwrap_or_default();
 
-    let store_for_task = store.clone();
-    let (normalized_entries, staged_refs) = tokio::task::spawn_blocking(move || {
-        let staged = stage_secret_entries(
-            &store_for_task,
-            &catalog_uuid,
-            &owner_uuid,
-            &mut entries,
-            is_branch,
-        )?;
-        Ok::<_, MicrosandboxError>((entries, staged))
+    let (normalized_entries, staged_guard) = tokio::task::spawn_blocking(move || {
+        let staged =
+            stage_secret_entries(&store, &catalog_uuid, &owner_uuid, &mut entries, is_branch)?;
+        Ok::<_, MicrosandboxError>((
+            entries,
+            StagedManagedSecrets {
+                store: Some(store),
+                references: staged,
+            },
+        ))
     })
     .await
     .map_err(|error| {
@@ -274,10 +274,7 @@ pub(crate) async fn stage_config_secrets_for_create(
     }
     sync_caller_config_override_secrets(config);
 
-    Ok(StagedManagedSecrets {
-        store: Some(store),
-        references: staged_refs,
-    })
+    Ok(staged_guard)
 }
 
 /// Normalize literal secrets in a local modification patch before any runtime or SQLite mutation.
@@ -311,28 +308,30 @@ pub(crate) async fn stage_patch_secrets_for_modify(
         .unwrap_or_else(random_uuid_v4);
 
     let mut specs = patch.secrets.clone();
-    let store_for_task = store.clone();
-    let (normalized_specs, staged_refs) = tokio::task::spawn_blocking(move || {
-        let mut staged = Vec::new();
+    let (normalized_specs, staged_guard) = tokio::task::spawn_blocking(move || {
+        let mut guard = StagedManagedSecrets {
+            store: Some(store),
+            references: Vec::new(),
+        };
         for spec in &mut specs {
             if spec.value.is_empty() {
                 continue;
             }
             let reference = format_managed_reference(&catalog_uuid, &owner_uuid, &random_uuid_v4());
+            let store_ref = guard.store.as_ref().expect("staged guard owns store");
             if let Err(error) =
-                store_for_task.set(SecretNamespace::Managed, &reference, spec.value.as_bytes())
+                store_ref.set(SecretNamespace::Managed, &reference, spec.value.as_bytes())
             {
-                rollback_sync(&store_for_task, &staged);
                 return Err(MicrosandboxError::Custom(format!(
                     "failed to store secret `{}` in host secret store: {error}",
                     spec.name
                 )));
             }
-            staged.push(reference.clone());
+            guard.references.push(reference.clone());
             spec.value = Zeroizing::new(String::new());
             spec.source = Some(SecretSource::store(reference));
         }
-        Ok::<_, MicrosandboxError>((specs, staged))
+        Ok::<_, MicrosandboxError>((specs, guard))
     })
     .await
     .map_err(|error| {
@@ -341,10 +340,7 @@ pub(crate) async fn stage_patch_secrets_for_modify(
 
     patch.secrets = normalized_specs;
 
-    Ok(StagedManagedSecrets {
-        store: Some(store),
-        references: staged_refs,
-    })
+    Ok(staged_guard)
 }
 
 /// Collect all `msb-managed/` references present in a parsed [`SandboxConfig`].
@@ -428,7 +424,8 @@ pub(crate) fn collect_superseded_active_managed_refs(
 }
 
 /// Register the SDK's managed-secret cleaner with `microsandbox_runtime::maintenance`.
-pub(crate) fn register_runtime_secret_cleaner() {
+#[doc(hidden)]
+pub fn register_runtime_secret_cleaner() {
     microsandbox_runtime::maintenance::register_managed_secret_cleaner(cleanup_managed_refs_sync);
 }
 

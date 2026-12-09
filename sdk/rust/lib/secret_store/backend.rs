@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-#[cfg(any(test, feature = "local"))]
+#[cfg(feature = "local")]
 use zeroize::Zeroizing;
 
 use super::{file::FileSecretStore, keyring::KeyringStore};
@@ -132,7 +132,7 @@ impl SecretStore {
     }
 
     /// Construct a file-backed store rooted at `secrets_dir`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "local"))]
     pub(crate) fn file(secrets_dir: PathBuf) -> Self {
         Self {
             mode: SecretStoreMode::File,
@@ -161,7 +161,7 @@ impl SecretStore {
     }
 
     /// Read the bytes stored under `reference` in `namespace`, if present.
-    #[cfg(any(test, feature = "local"))]
+    #[cfg(feature = "local")]
     pub(crate) fn get(
         &self,
         namespace: SecretNamespace,

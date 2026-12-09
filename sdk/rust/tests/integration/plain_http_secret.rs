@@ -241,6 +241,7 @@ async fn check_stored_secret_lifecycle(live_rotation: bool) {
     }
 }
 
+#[cfg(feature = "local")]
 #[msb_test]
 async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
     use futures::FutureExt;

@@ -24,8 +24,7 @@ use super::backend::SecretNamespace;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-/// Maximum secret entry size accepted when reading from disk.
-#[cfg(any(test, feature = "local"))]
+/// Maximum secret entry size accepted when reading or writing on disk.
 const MAX_SECRET_BYTES: usize = 1024 * 1024;
 
 //--------------------------------------------------------------------------------------------------
@@ -47,6 +46,12 @@ impl FileSecretStore {
         reference: &str,
         value: &[u8],
     ) -> Result<(), String> {
+        if value.len() > MAX_SECRET_BYTES {
+            return Err(format!(
+                "secret `{reference}` exceeds maximum size of {MAX_SECRET_BYTES} bytes"
+            ));
+        }
+
         let (_root_dir, ns_dir) = ensure_verified_namespace_dir(secrets_dir, namespace)?;
         let target_name = entry_filename(reference);
         let tmp_name = format!(".tmp.{:032x}", rand::random::<u128>());
@@ -222,7 +227,8 @@ fn ensure_verified_namespace_dir(
     secrets_dir: &Path,
     namespace: SecretNamespace,
 ) -> Result<(File, File), String> {
-    if !validate_existing_dir(secrets_dir)? {
+    let created_root = !validate_existing_dir(secrets_dir)?;
+    if created_root {
         private_file::create_private_dir_all(secrets_dir).map_err(|error| {
             format!(
                 "failed to create secrets directory `{}`: {error}",
@@ -231,6 +237,16 @@ fn ensure_verified_namespace_dir(
         })?;
     }
     let root_dir = open_verified_dir(secrets_dir)?;
+    #[cfg(unix)]
+    if created_root {
+        root_dir.sync_all().map_err(|error| {
+            format!(
+                "failed to sync secrets directory `{}`: {error}",
+                secrets_dir.display()
+            )
+        })?;
+        unix_impl::sync_parent_dir(secrets_dir)?;
+    }
 
     #[cfg(unix)]
     {
@@ -435,13 +451,16 @@ mod unix_impl {
                     display.display()
                 )
             })?;
-            if let Err(error) = private_file::harden(&dir, true) {
+            if let Err(error) = private_file::harden(&dir, true)
+                .and_then(|()| dir.sync_all())
+                .and_then(|()| root_dir.sync_all())
+            {
                 drop(dir);
                 unsafe {
                     libc::unlinkat(root_dir.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR);
                 }
                 return Err(format!(
-                    "failed to harden secret store directory `{}`: {error}",
+                    "failed to finalize secret store directory `{}`: {error}",
                     display.display()
                 ));
             }
@@ -560,7 +579,37 @@ mod unix_impl {
             ));
         }
 
+        ns_dir.sync_all().map_err(|error| {
+            format!("failed to sync secret store directory for `{reference}`: {error}")
+        })?;
+
         Ok(())
+    }
+
+    pub(super) fn sync_parent_dir(path: &Path) -> Result<(), String> {
+        let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        else {
+            return Ok(());
+        };
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(parent)
+            .map_err(|error| {
+                format!(
+                    "failed to open parent directory `{}` for sync: {error}",
+                    parent.display()
+                )
+            })?;
+        dir.sync_all().map_err(|error| {
+            format!(
+                "failed to sync parent directory `{}`: {error}",
+                parent.display()
+            )
+        })
     }
 
     #[cfg(any(test, feature = "local"))]
@@ -683,7 +732,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    use super::{FileSecretStore, entry_filename};
+    use super::{FileSecretStore, MAX_SECRET_BYTES, entry_filename};
     use crate::secret_store::backend::SecretNamespace;
 
     #[test]
@@ -821,5 +870,26 @@ mod tests {
         std::os::unix::fs::symlink(&secrets_dir, &symlinked_root).unwrap();
         assert!(FileSecretStore::get(&symlinked_root, SecretNamespace::User, "k").is_err());
         assert!(FileSecretStore::set(&symlinked_root, SecretNamespace::User, "k", b"x").is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_values_without_overwriting_existing_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
+
+        FileSecretStore::set(&secrets_dir, SecretNamespace::User, "api-key", b"working").unwrap();
+
+        let oversized = vec![b'a'; MAX_SECRET_BYTES + 1];
+        let err = FileSecretStore::set(&secrets_dir, SecretNamespace::User, "api-key", &oversized)
+            .unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "{err}");
+
+        assert_eq!(
+            FileSecretStore::get(&secrets_dir, SecretNamespace::User, "api-key")
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"working"
+        );
     }
 }

@@ -113,13 +113,9 @@ pub use sandbox::{
     all_sandbox_metrics_reports_local, sandbox_metrics_report_local,
 };
 pub use secret_store::HostSecretStore;
-
-/// Register the host secret-store cleaner with runtime maintenance hooks (internal CLI entry point).
 #[cfg(feature = "local")]
 #[doc(hidden)]
-pub fn register_runtime_secret_cleaner() {
-    secret_store::managed::register_runtime_secret_cleaner();
-}
+pub use secret_store::register_runtime_secret_cleaner;
 pub use service::{
     Service, ServiceBuilder, ServiceListBuilder, ServicePage, ServiceStatus, ServiceTarget,
     ServiceUpdate,

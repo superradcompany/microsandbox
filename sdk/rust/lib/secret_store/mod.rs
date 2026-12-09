@@ -14,6 +14,9 @@ mod resolver;
 //--------------------------------------------------------------------------------------------------
 
 pub use host::HostSecretStore;
+#[cfg(feature = "local")]
+#[doc(hidden)]
+pub use managed::register_runtime_secret_cleaner;
 
 #[cfg(feature = "local")]
 pub(crate) use backend::SecretStore;
