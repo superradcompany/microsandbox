@@ -4,6 +4,7 @@
 use std::{
     env, fs,
     panic::{self, AssertUnwindSafe},
+    path::Path,
     time::Duration,
 };
 use std::{
@@ -13,9 +14,11 @@ use std::{
 
 #[cfg(feature = "local")]
 use futures::FutureExt;
-#[cfg(feature = "local")]
-use microsandbox::context::default_local_context;
+#[cfg(all(feature = "local", feature = "keyring"))]
+use keyring::{Entry as KeyringEntry, Error as KeyringError};
 use microsandbox::{NetworkPolicy, Sandbox};
+#[cfg(feature = "local")]
+use microsandbox::{SandboxConfig, SecretSource, context::default_local_context};
 #[cfg(feature = "local")]
 use microsandbox_db::entity::sandbox as sandbox_entity;
 #[cfg(feature = "local")]
@@ -35,6 +38,8 @@ const REAL_SECRET: &str = "real-secret-plain-http";
 /// Placeholder the guest sees for the `API_KEY` secret: the env var name with
 /// the `MSB_` prefix the runtime injects.
 const PLACEHOLDER: &str = "MSB_API_KEY";
+#[cfg(all(feature = "local", feature = "keyring"))]
+const MANAGED_KEYRING_SERVICE: &str = "dev.microsandbox.managed-secret";
 
 // Types
 
@@ -135,6 +140,153 @@ async fn teardown(sb: Sandbox, name: &str) {
         let _ = handle.stop().await;
     }
     let _ = Sandbox::remove(name).await;
+}
+
+#[cfg(feature = "local")]
+async fn fetch_substituted_auth(sb: &Sandbox) -> String {
+    let mut server = HostHttp::start().await.expect("http fixture");
+    let command = format!(
+        r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{}/ 2>/dev/null"#,
+        server.port()
+    );
+
+    sb.shell(command)
+        .await
+        .expect("request with substituted secret");
+
+    server
+        .try_received_auth(Duration::from_secs(5))
+        .await
+        .expect("proxy forwarded request")
+}
+
+#[cfg(feature = "local")]
+fn count_managed_files(managed_dir: &Path) -> usize {
+    if !managed_dir.exists() {
+        return 0;
+    }
+
+    fs::read_dir(managed_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| !name.starts_with(".tmp."))
+        })
+        .count()
+}
+
+#[cfg(feature = "local")]
+fn managed_secret_ref(config_json: &str, env_var: &str) -> String {
+    let config: SandboxConfig =
+        serde_json::from_str(config_json).expect("persisted sandbox config deserializes");
+    let secrets = config
+        .spec
+        .network
+        .secrets
+        .as_ref()
+        .expect("sandbox config has secrets");
+    let entry = secrets
+        .secrets
+        .iter()
+        .find(|entry| entry.env_var == env_var)
+        .expect("expected secret entry exists");
+
+    assert!(
+        entry.value.is_empty(),
+        "auto-stored secret entry must not persist inline plaintext"
+    );
+
+    match entry.source.as_ref() {
+        Some(SecretSource::Store { reference }) if reference.starts_with("msb-managed/") => {
+            reference.clone()
+        }
+        other => panic!("expected msb-managed/ Store reference, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "local")]
+fn assert_persisted_row_redacts_secrets(
+    row: &sandbox_entity::Model,
+    db_dir: &Path,
+    sentinels: &[&str],
+) {
+    assert!(
+        row.config.contains("msb-managed/"),
+        "expected managed reference in desired config"
+    );
+    let active = row
+        .active_config
+        .as_deref()
+        .expect("running sandbox has active_config");
+    assert!(
+        active.contains("msb-managed/"),
+        "expected managed reference in active_config"
+    );
+
+    for json in [
+        Some(row.config.as_str()),
+        Some(active),
+        row.caller_config_overrides.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for secret in sentinels {
+            assert!(
+                !json.contains(secret),
+                "persisted sandbox row leaked literal secret"
+            );
+        }
+    }
+
+    if let Some(overrides) = row.caller_config_overrides.as_deref()
+        && overrides.contains("API_KEY")
+    {
+        assert!(
+            overrides.contains("msb-managed/"),
+            "expected managed reference in caller_config_overrides"
+        );
+    }
+
+    for filename in ["msb.db", "msb.db-wal"] {
+        let path = db_dir.join(filename);
+        if !path.exists() {
+            continue;
+        }
+
+        let bytes = fs::read(&path).unwrap();
+        for secret in sentinels {
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes()),
+                "{filename} leaked literal secret"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "local")]
+fn assert_managed_secret_removed(reference: &str, file_mode: bool) {
+    if file_mode {
+        return;
+    }
+
+    #[cfg(feature = "keyring")]
+    {
+        let entry = KeyringEntry::new(MANAGED_KEYRING_SERVICE, reference)
+            .expect("construct managed keyring entry");
+        assert!(
+            matches!(entry.get_password(), Err(KeyringError::NoEntry)),
+            "expected managed keyring entry `{reference}` to be removed"
+        );
+    }
+
+    #[cfg(not(feature = "keyring"))]
+    let _ = reference;
 }
 
 // Tests
@@ -287,35 +439,15 @@ async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
         .expect("create sandbox with an auto-stored literal secret");
 
     let ctx = default_local_context();
-    let managed_dir = ctx
-        .as_local()
-        .unwrap()
-        .config()
-        .home()
-        .join(SECRETS_SUBDIR)
-        .join("managed");
+    let local = ctx.as_local().unwrap();
+    let managed_dir = local.config().home().join(SECRETS_SUBDIR).join("managed");
     let file_mode = env::var("MSB_SECRET_STORE").ok().as_deref() == Some("file");
-    let count_managed_files = || -> usize {
-        if !managed_dir.exists() {
-            return 0;
-        }
-
-        fs::read_dir(&managed_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| !name.starts_with(".tmp."))
-            })
-            .count()
-    };
+    let mut final_ref = None;
 
     let result = AssertUnwindSafe(async {
-        let local = ctx.as_local().unwrap();
         let pools = local.db().await.unwrap();
         let db_dir = local.config().home().join("db");
+        let mut previous_ref: Option<String> = None;
 
         for (index, value) in values.iter().enumerate() {
             if index == 1 {
@@ -327,20 +459,10 @@ async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
             }
             if file_mode {
                 // Superseded v0 entry must be cleaned up on live rotation so only 1 entry remains.
-                assert_eq!(count_managed_files(), 1);
+                assert_eq!(count_managed_files(&managed_dir), 1);
             }
 
-            let mut server = HostHttp::start().await.expect("http fixture");
-            sb.shell(format!(
-                r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{}/ 2>/dev/null"#,
-                server.port()
-            ))
-            .await
-            .expect("request with substituted auto-stored secret");
-            let auth = server
-                .try_received_auth(Duration::from_secs(5))
-                .await
-                .expect("proxy forwarded request");
+            let auth = fetch_substituted_auth(&sb).await;
             assert_eq!(auth, format!("Bearer {value}"));
 
             let row = sandbox_entity::Entity::find()
@@ -349,59 +471,198 @@ async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
                 .await
                 .unwrap()
                 .expect("sandbox row exists");
-            for json in [
-                Some(row.config.as_str()),
-                row.active_config.as_deref(),
-                row.caller_config_overrides.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                assert!(json.contains("msb-managed/"));
-                for secret in values {
-                    assert!(
-                        !json.contains(secret),
-                        "persisted sandbox row leaked literal secret"
-                    );
-                }
+            assert_persisted_row_redacts_secrets(&row, &db_dir, &values);
+
+            let current_ref = managed_secret_ref(&row.config, "API_KEY");
+            if let Some(prev) = previous_ref.as_deref() {
+                assert_ne!(prev, current_ref);
+                assert_managed_secret_removed(prev, file_mode);
             }
-            for filename in ["msb.db", "msb.db-wal"] {
-                let path = db_dir.join(filename);
-                if path.exists() {
-                    let bytes = fs::read(&path).unwrap();
-                    for secret in values {
-                        assert!(
-                            !bytes
-                                .windows(secret.len())
-                                .any(|window| window == secret.as_bytes()),
-                            "{filename} leaked literal secret"
-                        );
-                    }
-                }
-            }
+            previous_ref = Some(current_ref.clone());
+            final_ref = Some(current_ref);
         }
 
         // Restart still resolves the rotated managed secret.
         sb = sb.restart().await.expect("restart with managed secret");
-        let mut server = HostHttp::start().await.expect("http fixture");
-        sb.shell(format!(
-            r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{}/ 2>/dev/null"#,
-            server.port()
-        ))
-        .await
-        .expect("request after restart");
-        let auth = server
-            .try_received_auth(Duration::from_secs(5))
-            .await
-            .expect("proxy forwarded request after restart");
+        let auth = fetch_substituted_auth(&sb).await;
         assert_eq!(auth, format!("Bearer {}", values[1]));
     })
     .catch_unwind()
     .await;
 
     teardown(sb, name).await;
-    if file_mode && result.is_ok() {
-        assert_eq!(count_managed_files(), 0);
+    if result.is_ok() {
+        if file_mode {
+            assert_eq!(count_managed_files(&managed_dir), 0);
+        }
+        if let Some(reference) = final_ref.as_deref() {
+            assert_managed_secret_removed(reference, file_mode);
+        }
+    }
+    if let Err(payload) = result {
+        panic::resume_unwind(payload);
+    }
+}
+
+#[cfg(feature = "local")]
+#[msb_test]
+async fn forked_sandbox_clones_managed_secret_independently_from_parent() {
+    let parent_secret = "auto-stored-branch-parent-sentinel";
+    let rotated_secret = "auto-stored-branch-parent-rotated";
+    let sentinels = [parent_secret, rotated_secret];
+    let parent_name = "auto-stored-fork-parent";
+    let child_name = "auto-stored-fork-child";
+
+    let mut parent = Some(
+        Sandbox::builder(parent_name)
+            .image(ALPINE_IMAGE)
+            .cpus(1)
+            .memory(256)
+            .replace()
+            .secret(|s| {
+                s.env("API_KEY")
+                    .value(parent_secret)
+                    .allow_any_host_dangerous(true)
+                    .require_tls_identity(false)
+            })
+            .network(|n| {
+                n.policy(NetworkPolicy::allow_all())
+                    .http(|http| http.deny_response(false))
+            })
+            .create()
+            .await
+            .expect("create parent sandbox with an auto-stored literal secret"),
+    );
+    let mut child: Option<Sandbox> = None;
+
+    let ctx = default_local_context();
+    let local = ctx.as_local().unwrap();
+    let managed_dir = local.config().home().join(SECRETS_SUBDIR).join("managed");
+    let file_mode = env::var("MSB_SECRET_STORE").ok().as_deref() == Some("file");
+    let mut child_ref = None;
+
+    let result = AssertUnwindSafe(async {
+        let pools = local.db().await.unwrap();
+        let db_dir = local.config().home().join("db");
+
+        let forked = parent
+            .as_ref()
+            .unwrap()
+            .fork(child_name)
+            .dangerously_inherit_resources()
+            .fork()
+            .await
+            .expect("fork child inheriting parent auto-stored secret");
+        child = Some(forked);
+
+        if file_mode {
+            assert_eq!(count_managed_files(&managed_dir), 2);
+        }
+
+        let parent_row = sandbox_entity::Entity::find()
+            .filter(sandbox_entity::Column::Name.eq(parent_name))
+            .one(pools.read())
+            .await
+            .unwrap()
+            .expect("parent sandbox row exists");
+        let child_row = sandbox_entity::Entity::find()
+            .filter(sandbox_entity::Column::Name.eq(child_name))
+            .one(pools.read())
+            .await
+            .unwrap()
+            .expect("child sandbox row exists");
+
+        assert_persisted_row_redacts_secrets(&parent_row, &db_dir, &sentinels);
+        assert_persisted_row_redacts_secrets(&child_row, &db_dir, &sentinels);
+
+        let parent_v0_ref = managed_secret_ref(&parent_row.config, "API_KEY");
+        let cloned_child_ref = managed_secret_ref(&child_row.config, "API_KEY");
+        assert_ne!(parent_v0_ref, cloned_child_ref);
+        child_ref = Some(cloned_child_ref.clone());
+
+        assert_eq!(
+            fetch_substituted_auth(parent.as_ref().unwrap()).await,
+            format!("Bearer {parent_secret}")
+        );
+        assert_eq!(
+            fetch_substituted_auth(child.as_ref().unwrap()).await,
+            format!("Bearer {parent_secret}")
+        );
+
+        // Rotating the parent replaces only the parent's managed secret.
+        parent
+            .as_mut()
+            .unwrap()
+            .modify()
+            .secret(|s| s.env("API_KEY").value(rotated_secret))
+            .apply()
+            .await
+            .expect("live-rotate parent literal secret");
+        assert_managed_secret_removed(&parent_v0_ref, file_mode);
+        if file_mode {
+            assert_eq!(count_managed_files(&managed_dir), 2);
+        }
+
+        let parent_rotated_row = sandbox_entity::Entity::find()
+            .filter(sandbox_entity::Column::Name.eq(parent_name))
+            .one(pools.read())
+            .await
+            .unwrap()
+            .expect("rotated parent row exists");
+        assert_persisted_row_redacts_secrets(&parent_rotated_row, &db_dir, &sentinels);
+        let parent_v1_ref = managed_secret_ref(&parent_rotated_row.config, "API_KEY");
+        assert_ne!(parent_v1_ref, parent_v0_ref);
+        assert_ne!(parent_v1_ref, cloned_child_ref);
+
+        assert_eq!(
+            fetch_substituted_auth(parent.as_ref().unwrap()).await,
+            format!("Bearer {rotated_secret}")
+        );
+        assert_eq!(
+            fetch_substituted_auth(child.as_ref().unwrap()).await,
+            format!("Bearer {parent_secret}")
+        );
+
+        // Removing the parent cleans up its managed secret while the child still restarts cleanly.
+        teardown(parent.take().unwrap(), parent_name).await;
+        assert_managed_secret_removed(&parent_v1_ref, file_mode);
+        if file_mode {
+            assert_eq!(count_managed_files(&managed_dir), 1);
+        }
+
+        let restarted = child
+            .take()
+            .unwrap()
+            .restart()
+            .await
+            .expect("restart forked child after parent removal");
+        child = Some(restarted);
+        assert_eq!(
+            fetch_substituted_auth(child.as_ref().unwrap()).await,
+            format!("Bearer {parent_secret}")
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    if let Some(sb) = child {
+        teardown(sb, child_name).await;
+    } else {
+        let _ = Sandbox::remove(child_name).await;
+    }
+    if let Some(sb) = parent {
+        teardown(sb, parent_name).await;
+    } else {
+        let _ = Sandbox::remove(parent_name).await;
+    }
+
+    if result.is_ok() {
+        if file_mode {
+            assert_eq!(count_managed_files(&managed_dir), 0);
+        }
+        if let Some(reference) = child_ref.as_deref() {
+            assert_managed_secret_removed(reference, file_mode);
+        }
     }
     if let Err(payload) = result {
         panic::resume_unwind(payload);
