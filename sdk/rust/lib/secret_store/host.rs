@@ -31,7 +31,10 @@ impl HostSecretStore {
                 "secret store value must not be empty".to_string(),
             ));
         }
-        SecretStore::from_env()?
+
+        let store = SecretStore::from_env()?;
+
+        store
             .set(SecretNamespace::User, reference, value.as_bytes())
             .map_err(MicrosandboxError::Custom)
     }
@@ -41,7 +44,10 @@ impl HostSecretStore {
     /// References starting with the reserved `msb-managed/` prefix are rejected.
     pub fn remove(reference: &str) -> MicrosandboxResult<()> {
         reject_managed_reference(reference)?;
-        SecretStore::from_env()?
+
+        let store = SecretStore::from_env()?;
+
+        store
             .remove(SecretNamespace::User, reference)
             .map_err(MicrosandboxError::Custom)
     }

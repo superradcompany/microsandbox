@@ -1,6 +1,9 @@
 //! Host secret management and profile lookup through the public CLI.
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
+    fs,
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
@@ -144,7 +147,7 @@ fn secret_commands_supply_profile_credentials_without_printing_values() {
 #[test]
 fn file_secret_store_round_trips_rejects_reserved_prefix_and_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.json"), "invalid config").unwrap();
+    fs::write(dir.path().join("config.json"), "invalid config").unwrap();
 
     // Reserved msb-managed/ prefix is rejected before writing anything.
     let mut reserved = command(
@@ -201,21 +204,20 @@ fn file_secret_store_round_trips_rejects_reserved_prefix_and_fails_closed() {
     assert!(!String::from_utf8_lossy(&output.stderr).contains(value));
 
     let user_dir = dir.path().join("runtime").join("secrets").join("user");
-    let entries: Vec<_> = std::fs::read_dir(&user_dir)
+    let entries: Vec<_> = fs::read_dir(&user_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(entries.len(), 1);
-    assert_eq!(std::fs::read(&entries[0]).unwrap(), value.as_bytes());
+    assert_eq!(fs::read(&entries[0]).unwrap(), value.as_bytes());
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            std::fs::metadata(&user_dir).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&user_dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
         assert_eq!(
-            std::fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777,
             0o600
         );
     }
@@ -229,5 +231,5 @@ fn file_secret_store_round_trips_rejects_reserved_prefix_and_fails_closed() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(std::fs::read_dir(&user_dir).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&user_dir).unwrap().count(), 0);
 }

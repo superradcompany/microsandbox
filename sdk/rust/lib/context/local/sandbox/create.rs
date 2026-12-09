@@ -70,12 +70,17 @@ use crate::runtime::handle::StartupProcess;
 use crate::runtime::launch_contract;
 use crate::runtime::protected_state::StoragePreparation;
 use crate::runtime::spawn::DiskReservations;
-use crate::runtime::{ProcessHandle, SpawnMode};
+use crate::runtime::{ProcessHandle, SpawnMode, acquire_sandbox_lifecycle_guard};
 use crate::sandbox::{
     PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxStatus,
     apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
     remove_dir_if_exists, validate_env, validate_guest_workdir, validate_hostname, validate_labels,
     validate_sandbox_name, validate_volume_mounts, validate_workdir,
+};
+use crate::secret_store::backend::SecretStoreMode;
+use crate::secret_store::managed::{
+    cleanup_managed_refs_for_local, collect_managed_refs_from_row_jsons,
+    stage_config_secrets_for_create, validate_config_secret_inputs,
 };
 use crate::timing::{self, TARGET};
 use crate::{MicrosandboxError, MicrosandboxResult};
@@ -195,7 +200,7 @@ impl LocalContext {
             Self::validate_rootfs_source(&image)?;
         }
         // Fail closed on invalid MSB_SECRET_STORE before pulling images or staging restore work.
-        crate::secret_store::backend::SecretStoreMode::from_env()?;
+        SecretStoreMode::from_env()?;
 
         let restoring = options.snapshot_reference.is_some()
             || options.snapshot_archive_source.is_some()
@@ -256,10 +261,7 @@ impl LocalContext {
                 .map(|image| crate::SandboxConfigPatch::from_image(&image.pull_result.config)),
         )?;
         // Reject caller-supplied msb-managed/ references before any restore staging or catalog work.
-        crate::secret_store::managed::validate_config_secret_inputs(
-            &config,
-            config.branch_source.is_some(),
-        )?;
+        validate_config_secret_inputs(&config, config.branch_source.is_some())?;
         config.apply_rootfs_defaults(&self.config().sandbox_defaults.oci)?;
         super::super::host_paths::resolve_host_paths(&mut config)?;
 
@@ -493,12 +495,8 @@ impl LocalContext {
         Box::pin(self.recover_replacement(&config.spec.name, None)).await?;
 
         let is_branch = config.branch_source.is_some();
-        let mut staged_secrets = crate::secret_store::managed::stage_config_secrets_for_create(
-            self,
-            &mut config,
-            is_branch,
-        )
-        .await?;
+        let mut staged_secrets =
+            stage_config_secrets_for_create(self, &mut config, is_branch).await?;
 
         let reserved = Box::pin(async {
             if config.replace_existing {
@@ -517,10 +515,10 @@ impl LocalContext {
             .await?;
             // Hold the existing lifecycle lock across reservation, capture and spawn. Recheck
             // under the lock so two creates cannot both own the same child staging directory.
-            let lifecycle_guard = crate::runtime::acquire_sandbox_lifecycle_guard(
+            let lifecycle_guard = acquire_sandbox_lifecycle_guard(
                 &self.config().run_dir(),
                 &config.spec.name,
-                std::time::Duration::from_secs(5),
+                Duration::from_secs(5),
             )
             .await?;
             Self::check_create_target(db, &config.spec.name, &sandbox_dir).await?;
@@ -1403,7 +1401,7 @@ impl LocalContext {
                 .one(write_db)
                 .await?
                 .map(|model| {
-                    crate::secret_store::managed::collect_managed_refs_from_row_jsons(
+                    collect_managed_refs_from_row_jsons(
                         Some(&model.config),
                         model.active_config.as_deref(),
                         model.caller_config_overrides.as_deref(),
@@ -1418,7 +1416,7 @@ impl LocalContext {
             )
             .map_err(MicrosandboxError::Runtime)?;
             Self::delete_sandbox_record(write_db, sandbox_id).await?;
-            crate::secret_store::managed::cleanup_managed_refs_for_local(self, managed_refs).await;
+            cleanup_managed_refs_for_local(self, managed_refs).await;
         }
         Ok(())
     }

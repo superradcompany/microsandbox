@@ -7,6 +7,7 @@ use microsandbox_network::{
     },
 };
 use microsandbox_types::SecretSource;
+use tokio::task;
 use zeroize::Zeroizing;
 
 use super::backend::SecretStore;
@@ -63,7 +64,7 @@ pub(crate) async fn resolve_network_config(
 ) -> MicrosandboxResult<ResolvedNetworkConfig> {
     let resolver = LocalSecretResolver::new(store);
     let resolved = if network.uses_store_secret_source() {
-        tokio::task::spawn_blocking(move || network.resolve(&resolver))
+        task::spawn_blocking(move || network.resolve(&resolver))
             .await
             .map_err(|error| {
                 MicrosandboxError::Runtime(format!("secret resolution task failed: {error}"))
@@ -84,7 +85,8 @@ pub(crate) async fn resolve_secret_source(
         SecretSource::Env { .. } => EnvNetworkSecretResolver.resolve(source),
         SecretSource::Store { reference } => {
             let reference = reference.clone();
-            tokio::task::spawn_blocking(move || store.resolve_reference(&reference))
+
+            task::spawn_blocking(move || store.resolve_reference(&reference))
                 .await
                 .map_err(|error| NetworkSecretResolveError::ResolutionFailed {
                     message: format!("secret resolution task failed: {error}"),
@@ -105,6 +107,8 @@ mod tests {
     use serde_json::json;
 
     use super::{LocalSecretResolver, resolve_network_config, resolve_secret_source};
+    #[cfg(feature = "keyring")]
+    use crate::HostSecretStore;
     use crate::secret_store::backend::{SecretNamespace, SecretStore};
 
     #[tokio::test(flavor = "current_thread")]
@@ -184,8 +188,6 @@ mod tests {
     #[cfg(feature = "keyring")]
     #[ignore = "writes disposable credentials to the current user's OS keyring"]
     fn stored_secrets_resolve_for_launch_and_rotation_without_changing_saved_config() {
-        use crate::HostSecretStore;
-
         let dir = tempfile::tempdir().unwrap();
         let reference = format!("test/{}", dir.path().file_name().unwrap().to_string_lossy());
         let _cleanup = scopeguard::guard((), |_| {

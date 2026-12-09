@@ -1,9 +1,27 @@
 //! Integration tests for plain-HTTP secret substitution.
 
-use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "local")]
+use std::{
+    env, fs,
+    panic::{self, AssertUnwindSafe},
+    time::Duration,
+};
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+};
 
+#[cfg(feature = "local")]
+use futures::FutureExt;
+#[cfg(feature = "local")]
+use microsandbox::context::default_local_context;
 use microsandbox::{NetworkPolicy, Sandbox};
+#[cfg(feature = "local")]
+use microsandbox_db::entity::sandbox as sandbox_entity;
+#[cfg(feature = "local")]
+use microsandbox_utils::SECRETS_SUBDIR;
+#[cfg(feature = "local")]
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use test_utils::msb_test;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -244,9 +262,6 @@ async fn check_stored_secret_lifecycle(live_rotation: bool) {
 #[cfg(feature = "local")]
 #[msb_test]
 async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
-    use futures::FutureExt;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-
     let values = [
         "auto-stored-launch-secret-sentinel",
         "auto-stored-live-rotate-sentinel",
@@ -271,20 +286,21 @@ async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
         .await
         .expect("create sandbox with an auto-stored literal secret");
 
-    let ctx = microsandbox::context::default_local_context();
+    let ctx = default_local_context();
     let managed_dir = ctx
         .as_local()
         .unwrap()
         .config()
         .home()
-        .join(microsandbox_utils::SECRETS_SUBDIR)
+        .join(SECRETS_SUBDIR)
         .join("managed");
-    let file_mode = std::env::var("MSB_SECRET_STORE").ok().as_deref() == Some("file");
+    let file_mode = env::var("MSB_SECRET_STORE").ok().as_deref() == Some("file");
     let count_managed_files = || -> usize {
         if !managed_dir.exists() {
             return 0;
         }
-        std::fs::read_dir(&managed_dir)
+
+        fs::read_dir(&managed_dir)
             .unwrap()
             .filter_map(Result::ok)
             .filter(|entry| {
@@ -296,7 +312,7 @@ async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
             .count()
     };
 
-    let result = std::panic::AssertUnwindSafe(async {
+    let result = AssertUnwindSafe(async {
         let local = ctx.as_local().unwrap();
         let pools = local.db().await.unwrap();
         let db_dir = local.config().home().join("db");
@@ -322,13 +338,13 @@ async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
             .await
             .expect("request with substituted auto-stored secret");
             let auth = server
-                .try_received_auth(std::time::Duration::from_secs(5))
+                .try_received_auth(Duration::from_secs(5))
                 .await
                 .expect("proxy forwarded request");
             assert_eq!(auth, format!("Bearer {value}"));
 
-            let row = microsandbox_db::entity::sandbox::Entity::find()
-                .filter(microsandbox_db::entity::sandbox::Column::Name.eq(name))
+            let row = sandbox_entity::Entity::find()
+                .filter(sandbox_entity::Column::Name.eq(name))
                 .one(pools.read())
                 .await
                 .unwrap()
@@ -352,7 +368,7 @@ async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
             for filename in ["msb.db", "msb.db-wal"] {
                 let path = db_dir.join(filename);
                 if path.exists() {
-                    let bytes = std::fs::read(&path).unwrap();
+                    let bytes = fs::read(&path).unwrap();
                     for secret in values {
                         assert!(
                             !bytes
@@ -375,7 +391,7 @@ async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
         .await
         .expect("request after restart");
         let auth = server
-            .try_received_auth(std::time::Duration::from_secs(5))
+            .try_received_auth(Duration::from_secs(5))
             .await
             .expect("proxy forwarded request after restart");
         assert_eq!(auth, format!("Bearer {}", values[1]));
@@ -387,8 +403,8 @@ async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
     if file_mode && result.is_ok() {
         assert_eq!(count_managed_files(), 0);
     }
-    if let Err(panic) = result {
-        std::panic::resume_unwind(panic);
+    if let Err(payload) = result {
+        panic::resume_unwind(payload);
     }
 }
 

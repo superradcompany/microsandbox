@@ -18,19 +18,22 @@ mod stop;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod signal_tests;
 
-use crate::context::sandbox::SandboxRecordPage;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::{StreamExt, future::BoxFuture, stream};
-use microsandbox_db::pool::DbPools;
-use microsandbox_db::{DbReadConnection, DbWriteConnection};
+use microsandbox_db::{
+    DbReadConnection, DbWriteConnection,
+    catalog::{clear_runtime_fields, sandbox_query},
+    pool::DbPools,
+};
 use microsandbox_image::{Digest, GlobalCache};
 #[cfg(unix)]
 use microsandbox_runtime::ipc::SandboxSocketPaths;
+use microsandbox_utils::{SECRETS_SUBDIR, resolve_home};
 use sea_orm::{
     ColumnTrait, Condition, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
     sea_query::Expr,
@@ -45,7 +48,7 @@ use crate::MicrosandboxResult;
 use crate::context::local::creation::CreationStorage;
 use crate::context::{
     Context,
-    sandbox::{LogStream, MetricsStream, SandboxIdentity, SandboxOps},
+    sandbox::{LogStream, MetricsStream, SandboxIdentity, SandboxOps, SandboxRecordPage},
 };
 use crate::db::entity::{
     run as run_entity, sandbox as sandbox_entity, sandbox_label as sandbox_label_entity,
@@ -58,6 +61,11 @@ use crate::sandbox::metrics::SandboxMetrics;
 use crate::sandbox::{
     RootfsSource, Sandbox, SandboxConfig, SandboxListBuilder, SandboxRecord, SandboxStatus,
     load_sandbox_record, validate_env, validate_hostname, validate_labels, validate_volume_mounts,
+};
+use crate::secret_store::managed::{
+    cleanup_managed_refs_at_secrets_dir, cleanup_managed_refs_for_local,
+    collect_managed_refs_from_json, collect_managed_refs_from_row_jsons,
+    collect_superseded_active_managed_refs,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -1016,12 +1024,11 @@ impl LocalContext {
                         &sandbox.name,
                     )?;
                 }
-                let superseded_refs =
-                    crate::secret_store::managed::collect_superseded_active_managed_refs(
-                        &sandbox.config,
-                        sandbox.active_config.as_deref(),
-                        sandbox.caller_config_overrides.as_deref(),
-                    );
+                let superseded_refs = collect_superseded_active_managed_refs(
+                    &sandbox.config,
+                    sandbox.active_config.as_deref(),
+                    sandbox.caller_config_overrides.as_deref(),
+                );
                 let (terminal_status, reason) = Self::stale_runtime_terminal_state(sandbox.status);
                 if Self::mark_sandbox_runtime_stale(
                     pools.write(),
@@ -1034,16 +1041,9 @@ impl LocalContext {
                 {
                     let secrets_dir = socket_roots
                         .and_then(|(run_dir, _)| run_dir.parent())
-                        .map(|home| home.join(microsandbox_utils::SECRETS_SUBDIR))
-                        .unwrap_or_else(|| {
-                            microsandbox_utils::resolve_home()
-                                .join(microsandbox_utils::SECRETS_SUBDIR)
-                        });
-                    crate::secret_store::managed::cleanup_managed_refs_at_secrets_dir(
-                        secrets_dir,
-                        superseded_refs,
-                    )
-                    .await;
+                        .map(|home| home.join(SECRETS_SUBDIR))
+                        .unwrap_or_else(|| resolve_home().join(SECRETS_SUBDIR));
+                    cleanup_managed_refs_at_secrets_dir(secrets_dir, superseded_refs).await;
                 }
 
                 return microsandbox_db::catalog::sandbox_query(pools.read())
@@ -1095,7 +1095,7 @@ impl LocalContext {
             }
             crate::runtime::remove_socket_artifacts_at(run_dir, sandboxes_dir, &sandbox.name)?;
         }
-        let superseded_refs = crate::secret_store::managed::collect_superseded_active_managed_refs(
+        let superseded_refs = collect_superseded_active_managed_refs(
             &sandbox.config,
             sandbox.active_config.as_deref(),
             sandbox.caller_config_overrides.as_deref(),
@@ -1112,15 +1112,9 @@ impl LocalContext {
         {
             let secrets_dir = socket_roots
                 .and_then(|(run_dir, _)| run_dir.parent())
-                .map(|home| home.join(microsandbox_utils::SECRETS_SUBDIR))
-                .unwrap_or_else(|| {
-                    microsandbox_utils::resolve_home().join(microsandbox_utils::SECRETS_SUBDIR)
-                });
-            crate::secret_store::managed::cleanup_managed_refs_at_secrets_dir(
-                secrets_dir,
-                superseded_refs,
-            )
-            .await;
+                .map(|home| home.join(SECRETS_SUBDIR))
+                .unwrap_or_else(|| resolve_home().join(SECRETS_SUBDIR));
+            cleanup_managed_refs_at_secrets_dir(secrets_dir, superseded_refs).await;
         }
 
         microsandbox_db::catalog::sandbox_query(pools.read())
@@ -1221,7 +1215,7 @@ impl LocalContext {
         before_active_config: Option<&str>,
         before_caller_overrides: Option<&str>,
     ) {
-        let before_all = crate::secret_store::managed::collect_managed_refs_from_row_jsons(
+        let before_all = collect_managed_refs_from_row_jsons(
             Some(before_config),
             before_active_config,
             before_caller_overrides,
@@ -1229,10 +1223,11 @@ impl LocalContext {
         if before_all.is_empty() {
             return;
         }
+
         let Ok(pools) = self.db().await else {
             return;
         };
-        let current = match microsandbox_db::catalog::sandbox_query(pools.read()).await {
+        let current = match sandbox_query(pools.read()).await {
             Ok(query) => query
                 .filter(sandbox_entity::Column::Id.eq(sandbox_id))
                 .one(pools.read())
@@ -1248,24 +1243,24 @@ impl LocalContext {
                 let Some(active_json) = before_active_config else {
                     return;
                 };
-                let before_active =
-                    crate::secret_store::managed::collect_managed_refs_from_json(active_json);
+                let before_active = collect_managed_refs_from_json(active_json);
                 if before_active.is_empty() {
                     return;
                 }
-                let retained: std::collections::BTreeSet<String> =
-                    crate::secret_store::managed::collect_managed_refs_from_row_jsons(
-                        Some(&row.config),
-                        row.active_config.as_deref(),
-                        row.caller_config_overrides.as_deref(),
-                    )
-                    .into_iter()
-                    .collect();
+
+                let retained: BTreeSet<String> = collect_managed_refs_from_row_jsons(
+                    Some(&row.config),
+                    row.active_config.as_deref(),
+                    row.caller_config_overrides.as_deref(),
+                )
+                .into_iter()
+                .collect();
                 before_active.difference(&retained).cloned().collect()
             }
             _ => return,
         };
-        crate::secret_store::managed::cleanup_managed_refs_for_local(self, stale).await;
+
+        cleanup_managed_refs_for_local(self, stale).await;
     }
 
     /// Mark a stale sandbox row (and optionally its run) terminal.
@@ -1295,21 +1290,18 @@ impl LocalContext {
 
             // Only reconcile an active row. This prevents a concurrent start()
             // from having its newly-terminal or newly-running status overwritten.
-            let result = microsandbox_db::catalog::clear_runtime_fields(
-                &txn,
-                sandbox_entity::Entity::update_many(),
-            )
-            .await?
-            .col_expr(sandbox_entity::Column::Status, Expr::value(terminal_status))
-            .col_expr(sandbox_entity::Column::UpdatedAt, Expr::value(now))
-            .filter(sandbox_entity::Column::Id.eq(sandbox_id))
-            .filter(sandbox_entity::Column::Status.is_in([
-                SandboxStatus::Starting,
-                SandboxStatus::Running,
-                SandboxStatus::Draining,
-            ]))
-            .exec(&txn)
-            .await?;
+            let result = clear_runtime_fields(&txn, sandbox_entity::Entity::update_many())
+                .await?
+                .col_expr(sandbox_entity::Column::Status, Expr::value(terminal_status))
+                .col_expr(sandbox_entity::Column::UpdatedAt, Expr::value(now))
+                .filter(sandbox_entity::Column::Id.eq(sandbox_id))
+                .filter(sandbox_entity::Column::Status.is_in([
+                    SandboxStatus::Starting,
+                    SandboxStatus::Running,
+                    SandboxStatus::Draining,
+                ]))
+                .exec(&txn)
+                .await?;
 
             Ok((txn, result.rows_affected > 0))
         })

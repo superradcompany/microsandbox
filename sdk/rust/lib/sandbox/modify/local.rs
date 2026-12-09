@@ -13,6 +13,7 @@ use microsandbox_control_client::{
 };
 use microsandbox_protocol::core::REPLACE_DEFAULT_ENV_VERSION;
 use microsandbox_protocol::resize::ResizeTarget;
+use microsandbox_runtime::control::{SecretLiveChange, SecretValue};
 use microsandbox_types::secret_plan::{
     self, DesiredSecret, RunningSecret, SecretPlanCapability, SecretPlanInput, SecretPlanStatus,
     SecretSettings,
@@ -42,6 +43,13 @@ use crate::runtime::spawn::{
     DiskReservations, probe_added_disks, reserve_added_disks, validate_disk_attachments,
 };
 use crate::sandbox::resize;
+use crate::secret_store::SecretStore;
+use crate::secret_store::managed::{
+    StagedManagedSecrets, cleanup_managed_refs_for_local, collect_managed_refs_from_config,
+    reject_caller_managed_refs_in_patch, stage_patch_secrets_for_modify,
+};
+#[cfg(feature = "net")]
+use crate::secret_store::resolve_secret_source;
 use crate::volume::{lock_volume_name, validate_volume_name};
 use crate::{LocalContext, MicrosandboxError, MicrosandboxResult};
 
@@ -477,7 +485,7 @@ pub(super) async fn dry_run(
     }
 
     if let Err(MicrosandboxError::InvalidConfig(message)) =
-        crate::secret_store::managed::reject_caller_managed_refs_in_patch(&builder.patch)
+        reject_caller_managed_refs_in_patch(&builder.patch)
     {
         plan.conflicts.push(ModificationConflict {
             field: secret_plan::SECRET_FIELD.to_string(),
@@ -735,22 +743,16 @@ pub(super) async fn apply(
         .filter(|_| track_resize)
         .map(|_| Vec::new());
     let before_managed_refs = {
-        let mut refs = crate::secret_store::managed::collect_managed_refs_from_config(&config);
+        let mut refs = collect_managed_refs_from_config(&config);
         if let Some(active) = active.as_ref() {
-            refs.extend(crate::secret_store::managed::collect_managed_refs_from_config(active));
+            refs.extend(collect_managed_refs_from_config(active));
         }
         refs
     };
     let mut staged_secrets = if let Some(local) = local {
-        crate::secret_store::managed::stage_patch_secrets_for_modify(
-            local,
-            &config,
-            active.as_ref(),
-            &mut builder.patch,
-        )
-        .await?
+        stage_patch_secrets_for_modify(local, &config, active.as_ref(), &mut builder.patch).await?
     } else {
-        crate::secret_store::managed::StagedManagedSecrets::empty()
+        StagedManagedSecrets::empty()
     };
     let newly_staged_refs = staged_secrets.references().to_vec();
     let mut staged_committed_to_db = false;
@@ -1154,11 +1156,7 @@ pub(super) async fn apply(
             staged_secrets.rollback().await;
         } else if restart_restored_previous {
             if let Some(local) = local {
-                crate::secret_store::managed::cleanup_managed_refs_for_local(
-                    local,
-                    newly_staged_refs,
-                )
-                .await;
+                cleanup_managed_refs_for_local(local, newly_staged_refs).await;
             }
         } else if restart_required
             && let Some(local) = local
@@ -1166,9 +1164,9 @@ pub(super) async fn apply(
         {
             // Desired config stayed on the new refs while the sandbox is stopped and active_config
             // is cleared; reclaim superseded previous refs so they do not leak.
-            let retained = crate::secret_store::managed::collect_managed_refs_from_config(&config);
+            let retained = collect_managed_refs_from_config(&config);
             let stale: Vec<String> = before_managed_refs.difference(&retained).cloned().collect();
-            crate::secret_store::managed::cleanup_managed_refs_for_local(local, stale).await;
+            cleanup_managed_refs_for_local(local, stale).await;
         }
         return Err(error);
     }
@@ -1177,20 +1175,18 @@ pub(super) async fn apply(
     if let Some(local) = local
         && !before_managed_refs.is_empty()
     {
-        let mut retained_managed_refs =
-            crate::secret_store::managed::collect_managed_refs_from_config(&config);
+        let mut retained_managed_refs = collect_managed_refs_from_config(&config);
         if !stopped_status(status)
             && !restart_required
             && let Some(active) = active.as_ref()
         {
-            retained_managed_refs
-                .extend(crate::secret_store::managed::collect_managed_refs_from_config(active));
+            retained_managed_refs.extend(collect_managed_refs_from_config(active));
         }
         let stale_refs: Vec<String> = before_managed_refs
             .difference(&retained_managed_refs)
             .cloned()
             .collect();
-        crate::secret_store::managed::cleanup_managed_refs_for_local(local, stale_refs).await;
+        cleanup_managed_refs_for_local(local, stale_refs).await;
     }
 
     plan.applied = true;
@@ -1861,17 +1857,15 @@ fn parse_host_patterns(
 async fn live_secret_updates(
     plan: &SandboxModificationPlan,
     patch: &SandboxModificationPatch,
-) -> MicrosandboxResult<Vec<microsandbox_runtime::control::SecretLiveChange>> {
+) -> MicrosandboxResult<Vec<SecretLiveChange>> {
     live_secret_updates_with_store(plan, patch, None).await
 }
 
 async fn live_secret_updates_with_store(
     plan: &SandboxModificationPlan,
     patch: &SandboxModificationPatch,
-    store: Option<&crate::secret_store::SecretStore>,
-) -> MicrosandboxResult<Vec<microsandbox_runtime::control::SecretLiveChange>> {
-    use microsandbox_runtime::control::{SecretLiveChange, SecretValue};
-
+    store: Option<&SecretStore>,
+) -> MicrosandboxResult<Vec<SecretLiveChange>> {
     let spec_for = |name: &str| {
         patch
             .secrets
@@ -1936,7 +1930,7 @@ async fn live_secret_updates_with_store(
 /// host-side. Errors name the secret and the source reference only.
 async fn resolve_secret_value(
     spec: &SecretModificationPatch,
-    store: Option<&crate::secret_store::SecretStore>,
+    store: Option<&SecretStore>,
 ) -> MicrosandboxResult<String> {
     if !spec.value.is_empty() {
         return Ok(spec.value.as_str().to_owned());
@@ -1957,20 +1951,20 @@ async fn resolve_secret_source_value(
 async fn resolve_secret_source_value_with_store(
     name: &str,
     source: Option<&SecretSource>,
-    store: Option<&crate::secret_store::SecretStore>,
+    store: Option<&SecretStore>,
 ) -> MicrosandboxResult<String> {
     match source {
         #[cfg(feature = "net")]
         Some(source) => {
             let store = match store {
                 Some(store) => store.clone(),
-                None => crate::secret_store::SecretStore::from_env()?,
+                None => SecretStore::from_env()?,
             };
-            crate::secret_store::resolve_secret_source(source, store)
+            resolve_secret_source(source, store)
                 .await
                 .map(|value| value.as_str().to_owned())
                 .map_err(|error| {
-                    crate::MicrosandboxError::InvalidConfig(format!("secret {name}: {error}"))
+                    MicrosandboxError::InvalidConfig(format!("secret {name}: {error}"))
                 })
         }
         #[cfg(not(feature = "net"))]
@@ -1980,7 +1974,7 @@ async fn resolve_secret_source_value_with_store(
                 SECRETS_UNAVAILABLE_WITHOUT_NET.into(),
             ))
         }
-        None => Err(crate::MicrosandboxError::Custom(format!(
+        None => Err(MicrosandboxError::Custom(format!(
             "secret {name} needs a host-side source or value to rotate"
         ))),
     }

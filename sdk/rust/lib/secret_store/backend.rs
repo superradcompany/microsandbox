@@ -1,7 +1,12 @@
 //! Secret-store backend selection, namespaces, and reference validation.
 
-use std::path::PathBuf;
+use std::{
+    env::{self, VarError},
+    path::{self, PathBuf},
+    str,
+};
 
+use microsandbox_utils::{SECRETS_SUBDIR, resolve_home};
 #[cfg(feature = "local")]
 use zeroize::Zeroizing;
 
@@ -64,12 +69,12 @@ pub(crate) struct SecretStore {
 impl SecretStoreMode {
     /// Parse the selected mode from `MSB_SECRET_STORE`, defaulting to OS keyring.
     pub(crate) fn from_env() -> MicrosandboxResult<Self> {
-        match std::env::var(SECRET_STORE_ENV_VAR) {
+        match env::var(SECRET_STORE_ENV_VAR) {
             Ok(value) => Self::parse(Some(value.as_str())),
-            Err(std::env::VarError::NotPresent) => Ok(Self::Keyring),
-            Err(std::env::VarError::NotUnicode(_)) => Err(MicrosandboxError::InvalidConfig(
-                format!("{SECRET_STORE_ENV_VAR} must be valid UTF-8 (`keyring` or `file`)"),
-            )),
+            Err(VarError::NotPresent) => Ok(Self::Keyring),
+            Err(VarError::NotUnicode(_)) => Err(MicrosandboxError::InvalidConfig(format!(
+                "{SECRET_STORE_ENV_VAR} must be valid UTF-8 (`keyring` or `file`)"
+            ))),
         }
     }
 
@@ -113,10 +118,9 @@ impl SecretStore {
         let mode = SecretStoreMode::from_env()?;
         let secrets_dir = match mode {
             SecretStoreMode::Keyring => None,
-            SecretStoreMode::File => Some(anchor_secrets_dir(
-                microsandbox_utils::resolve_home().join(microsandbox_utils::SECRETS_SUBDIR),
-            )?),
+            SecretStoreMode::File => Some(anchor_secrets_dir(resolve_home().join(SECRETS_SUBDIR))?),
         };
+
         Ok(Self { mode, secrets_dir })
     }
 
@@ -128,6 +132,7 @@ impl SecretStore {
             SecretStoreMode::Keyring => None,
             SecretStoreMode::File => Some(anchor_secrets_dir(secrets_dir)?),
         };
+
         Ok(Self { mode, secrets_dir })
     }
 
@@ -199,20 +204,23 @@ impl SecretStore {
     #[cfg(feature = "local")]
     pub(crate) fn resolve_reference(&self, reference: &str) -> Result<Zeroizing<String>, String> {
         validate_reference(reference).map_err(|error| error.to_string())?;
+
         let namespace = if is_managed_reference(reference) {
             SecretNamespace::Managed
         } else {
             SecretNamespace::User
         };
-        let value = self
+
+        let raw_value = self
             .get(namespace, reference)?
             .ok_or_else(|| format!("secret store reference `{reference}` was not found"))?;
-        let value = std::str::from_utf8(value.as_slice()).map_err(|_| {
+        let value = str::from_utf8(raw_value.as_slice()).map_err(|_| {
             format!("secret store reference `{reference}` does not contain valid UTF-8")
         })?;
         if value.is_empty() {
             return Err(format!("secret store reference `{reference}` is empty"));
         }
+
         Ok(Zeroizing::new(value.to_owned()))
     }
 }
@@ -253,7 +261,7 @@ pub(crate) fn reject_managed_reference(reference: &str) -> MicrosandboxResult<()
 }
 
 fn anchor_secrets_dir(dir: PathBuf) -> MicrosandboxResult<PathBuf> {
-    std::path::absolute(&dir).map_err(|error| {
+    path::absolute(&dir).map_err(|error| {
         MicrosandboxError::InvalidConfig(format!(
             "failed to resolve secret store directory `{}`: {error}",
             dir.display()

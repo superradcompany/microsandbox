@@ -1,19 +1,23 @@
 //! SDK-managed secret lifecycle: auto-storing literal secrets, cloning for branch, rollback, and cleanup.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    iter, mem,
+    path::{Path, PathBuf},
+    thread,
+};
 
+use microsandbox_runtime::maintenance;
 use microsandbox_types::{OutboundProxy, SandboxModificationPatch, SecretEntry, SecretSource};
 use serde_json::Value;
+use tokio::{runtime::Handle, task};
 use zeroize::Zeroizing;
 
 use super::backend::{
     MANAGED_REFERENCE_PREFIX, SecretNamespace, SecretStore, is_managed_reference,
     reject_managed_reference,
 };
-use crate::context::LocalContext;
-use crate::sandbox::SandboxConfig;
-use crate::{MicrosandboxError, MicrosandboxResult};
+use crate::{MicrosandboxError, MicrosandboxResult, context::LocalContext, sandbox::SandboxConfig};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -53,7 +57,8 @@ impl StagedManagedSecrets {
         let Some(store) = self.store.take() else {
             return;
         };
-        let references = std::mem::take(&mut self.references);
+        let references = mem::take(&mut self.references);
+
         delete_managed_refs(store, references).await;
     }
 }
@@ -67,14 +72,15 @@ impl Drop for StagedManagedSecrets {
         let Some(store) = self.store.take() else {
             return;
         };
-        let references = std::mem::take(&mut self.references);
+        let references = mem::take(&mut self.references);
         if references.is_empty() {
             return;
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+
+        if let Ok(handle) = Handle::try_current() {
             handle.spawn_blocking(move || rollback_sync(&store, &references));
         } else {
-            let _ = std::thread::Builder::new()
+            let _ = thread::Builder::new()
                 .name("msb-secret-rollback".into())
                 .spawn(move || rollback_sync(&store, &references));
         }
@@ -193,7 +199,7 @@ pub(crate) async fn materialize_inherited_managed_secrets_for_branch(
         .map(|secrets| secrets.secrets.clone())
         .unwrap_or_default();
 
-    let resolved = tokio::task::spawn_blocking(move || {
+    let resolved = task::spawn_blocking(move || {
         for entry in &mut entries {
             if let Some(SecretSource::Store { reference }) = &entry.source
                 && is_managed_reference(reference)
@@ -252,7 +258,7 @@ pub(crate) async fn stage_config_secrets_for_create(
         .map(|secrets| secrets.secrets.clone())
         .unwrap_or_default();
 
-    let (normalized_entries, staged_guard) = tokio::task::spawn_blocking(move || {
+    let (normalized_entries, staged_guard) = task::spawn_blocking(move || {
         let staged =
             stage_secret_entries(&store, &catalog_uuid, &owner_uuid, &mut entries, is_branch)?;
         Ok::<_, MicrosandboxError>((
@@ -308,7 +314,7 @@ pub(crate) async fn stage_patch_secrets_for_modify(
         .unwrap_or_else(random_uuid_v4);
 
     let mut specs = patch.secrets.clone();
-    let (normalized_specs, staged_guard) = tokio::task::spawn_blocking(move || {
+    let (normalized_specs, staged_guard) = task::spawn_blocking(move || {
         let mut guard = StagedManagedSecrets {
             store: Some(store),
             references: Vec::new(),
@@ -428,7 +434,7 @@ pub(crate) fn collect_superseded_active_managed_refs(
 /// Register the SDK's managed-secret cleaner with `microsandbox_runtime::maintenance`.
 #[doc(hidden)]
 pub fn register_runtime_secret_cleaner() {
-    microsandbox_runtime::maintenance::register_managed_secret_cleaner(cleanup_managed_refs_sync);
+    maintenance::register_managed_secret_cleaner(cleanup_managed_refs_sync);
 }
 
 /// Best-effort synchronous cleanup invoked by runtime maintenance hooks.
@@ -487,7 +493,7 @@ pub(crate) async fn delete_managed_refs(store: SecretStore, refs: Vec<String>) {
     if refs.is_empty() {
         return;
     }
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = task::spawn_blocking(move || {
         rollback_sync(&store, &refs);
     })
     .await;
@@ -654,7 +660,7 @@ fn existing_owner_uuid(
     active: Option<&SandboxConfig>,
     catalog_uuid: &str,
 ) -> Option<String> {
-    for candidate in std::iter::once(config).chain(active) {
+    for candidate in iter::once(config).chain(active) {
         if let Some(secrets) = &candidate.spec.network.secrets {
             for entry in &secrets.secrets {
                 if let Some(SecretSource::Store { reference }) = &entry.source
@@ -749,19 +755,25 @@ fn collect_managed_refs_from_value(value: &Value, refs: &mut BTreeSet<String>) {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, time::Duration};
+
     use microsandbox_types::{
         HostPattern, SecretEntry, SecretSource, SecretSubstitution, SecretsConfig,
         SecretsConfigPatch,
     };
+    use tokio::time::{Instant, sleep};
     use zeroize::Zeroizing;
 
     use super::{
-        collect_managed_refs_from_config, collect_managed_refs_from_json, format_managed_reference,
-        parse_managed_owner_uuid, random_uuid_v4, reject_caller_managed_refs_in_config,
-        stage_secret_entries, sync_caller_config_override_secrets,
+        StagedManagedSecrets, collect_managed_refs_from_config, collect_managed_refs_from_json,
+        format_managed_reference, parse_managed_owner_uuid, random_uuid_v4,
+        reject_caller_managed_refs_in_config, stage_secret_entries,
+        sync_caller_config_override_secrets,
     };
-    use crate::sandbox::{SandboxConfig, SandboxConfigPatch};
-    use crate::secret_store::backend::{SecretNamespace, SecretStore, is_managed_reference};
+    use crate::{
+        sandbox::{SandboxConfig, SandboxConfigPatch},
+        secret_store::backend::{SecretNamespace, SecretStore, is_managed_reference},
+    };
 
     fn literal_entry(env_var: &str, value: &str) -> SecretEntry {
         SecretEntry {
@@ -910,9 +922,7 @@ mod tests {
         assert!(err.contains("mutually exclusive"));
 
         let managed_dir = secrets_dir.join("managed");
-        let remaining = std::fs::read_dir(&managed_dir)
-            .map(|rd| rd.count())
-            .unwrap_or(0);
+        let remaining = fs::read_dir(&managed_dir).map(|rd| rd.count()).unwrap_or(0);
         assert_eq!(remaining, 0);
     }
 
@@ -928,17 +938,16 @@ mod tests {
             .unwrap();
         assert!(store.resolve_reference(&reference).is_ok());
 
-        let staged = super::StagedManagedSecrets {
+        let staged = StagedManagedSecrets {
             store: Some(store.clone()),
             references: vec![reference.clone()],
         };
         drop(staged);
 
         // Wait briefly for the spawned Drop rollback task to remove the entry.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while store.resolve_reference(&reference).is_ok() && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while store.resolve_reference(&reference).is_ok() && Instant::now() < deadline {
+            sleep(Duration::from_millis(10)).await;
         }
         assert!(store.resolve_reference(&reference).is_err());
     }

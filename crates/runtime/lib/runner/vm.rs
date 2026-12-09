@@ -65,6 +65,9 @@ pub use crate::launch::{
     STARTUP_FD, StartupCommand,
 };
 use crate::logging::LogLevel;
+use crate::maintenance::{
+    cleanup_managed_secrets, load_superseded_active_managed_refs, terminal_sandbox_update,
+};
 use crate::metrics::{ConfirmedMemoryLimit, run_metrics_sampler};
 use crate::relay::{self, AgentRelay};
 use crate::{RuntimeError, RuntimeResult};
@@ -1160,12 +1163,8 @@ fn run(
 
                 // Preserve old catalogs while releasing current runtime-owned fields.
                 let superseded_managed_refs =
-                    crate::maintenance::load_superseded_active_managed_refs(
-                        &exit_db,
-                        exit_sandbox_id,
-                    )
-                    .await;
-                match crate::maintenance::terminal_sandbox_update(&exit_db).await {
+                    load_superseded_active_managed_refs(&exit_db, exit_sandbox_id).await;
+                match terminal_sandbox_update(&exit_db).await {
                     Ok(update) => {
                         if let Ok(result) = update
                             .col_expr(
@@ -1178,11 +1177,7 @@ fn run(
                             .await
                             && result.rows_affected > 0
                         {
-                            crate::maintenance::cleanup_managed_secrets(
-                                &exit_run_dir,
-                                superseded_managed_refs,
-                            )
-                            .await;
+                            cleanup_managed_secrets(&exit_run_dir, superseded_managed_refs).await;
                         }
                     }
                     Err(error) => tracing::warn!(%error, "terminal sandbox update failed"),

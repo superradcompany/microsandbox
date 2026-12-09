@@ -23,17 +23,22 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use microsandbox_db::DbWriteConnection;
-use microsandbox_db::entity::sandbox::SandboxStatus;
-use microsandbox_db::entity::{
-    maintenance_lease as lease_entity, run as run_entity, sandbox as sandbox_entity,
+use microsandbox_db::{
+    DbWriteConnection,
+    catalog::has_column,
+    entity::{
+        maintenance_lease as lease_entity, run as run_entity,
+        sandbox::{self as sandbox_entity, SandboxStatus},
+    },
 };
+use microsandbox_utils::{SECRETS_SUBDIR, resolve_home};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, FromQueryResult,
     QueryFilter, QueryOrder, QuerySelect, Select, Set, Statement, UpdateMany,
 };
 use serde_json::Value;
+use tokio::task;
 
 use crate::ipc::SandboxSocketPaths;
 #[cfg(unix)]
@@ -983,26 +988,23 @@ pub(crate) async fn cleanup_managed_secrets(run_dir: &Path, refs: Vec<String>) {
     let Some(&cleaner) = MANAGED_SECRET_CLEANER.get() else {
         return;
     };
+
     let secrets_dir = run_dir
         .parent()
-        .map(|home| home.join(microsandbox_utils::SECRETS_SUBDIR))
-        .unwrap_or_else(|| {
-            microsandbox_utils::resolve_home().join(microsandbox_utils::SECRETS_SUBDIR)
-        });
-    let _ = tokio::task::spawn_blocking(move || cleaner(&secrets_dir, refs)).await;
+        .map(|home| home.join(SECRETS_SUBDIR))
+        .unwrap_or_else(|| resolve_home().join(SECRETS_SUBDIR));
+
+    let _ = task::spawn_blocking(move || cleaner(&secrets_dir, refs)).await;
 }
 
 async fn load_sandbox_secret_jsons(
     db: &impl ConnectionTrait,
     sandbox_id: i32,
 ) -> Option<(String, Option<String>, Option<String>)> {
-    let has_active = microsandbox_db::catalog::has_column(db, "sandbox", "active_config")
+    let has_active = has_column(db, "sandbox", "active_config").await.ok()?;
+    let has_overrides = has_column(db, "sandbox", "caller_config_overrides")
         .await
         .ok()?;
-    let has_overrides =
-        microsandbox_db::catalog::has_column(db, "sandbox", "caller_config_overrides")
-            .await
-            .ok()?;
     let sql = match (has_active, has_overrides) {
         (true, true) => {
             "SELECT config, active_config, caller_config_overrides FROM sandbox WHERE id = ?"

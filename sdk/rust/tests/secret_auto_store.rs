@@ -5,20 +5,27 @@
 
 #![cfg(all(feature = "local", feature = "net"))]
 
-use std::{path::Path, sync::Arc};
+use std::{env, fs, path::Path, sync::Arc};
 
-use microsandbox::{HostSecretStore, LocalContext, SandboxConfig, SecretSource, context::Context};
+use chrono::Utc;
+use microsandbox::{
+    HostSecretStore, LocalContext, SandboxConfig, SecretSource, context::Context,
+    sandbox::SandboxStatus,
+};
 use microsandbox_db::entity::sandbox as sandbox_entity;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use microsandbox_runtime::maintenance::{CleanupOutcome, cleanup_terminal_ephemeral_sandbox};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, sea_query::Expr};
+use serde_json::Value;
+use tokio::sync::Mutex;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
 //--------------------------------------------------------------------------------------------------
-// Functions: Helpers
+// Functions
 //--------------------------------------------------------------------------------------------------
 
 fn managed_entry_count(home: &Path) -> usize {
@@ -26,7 +33,8 @@ fn managed_entry_count(home: &Path) -> usize {
     if !dir.exists() {
         return 0;
     }
-    std::fs::read_dir(dir)
+
+    fs::read_dir(dir)
         .unwrap()
         .filter_map(Result::ok)
         .filter(|entry| {
@@ -43,7 +51,8 @@ fn user_entry_count(home: &Path) -> usize {
     if !dir.exists() {
         return 0;
     }
-    std::fs::read_dir(dir)
+
+    fs::read_dir(dir)
         .unwrap()
         .filter_map(Result::ok)
         .filter(|entry| {
@@ -57,12 +66,14 @@ fn user_entry_count(home: &Path) -> usize {
 
 fn assert_sqlite_files_omit_plaintext(home: &Path, sentinels: &[&str]) {
     let db_dir = home.join("db");
+
     for filename in ["msb.db", "msb.db-wal", "msb.db-shm"] {
         let path = db_dir.join(filename);
         if !path.exists() {
             continue;
         }
-        let bytes = std::fs::read(&path).unwrap();
+
+        let bytes = fs::read(&path).unwrap();
         for sentinel in sentinels {
             assert!(
                 !bytes
@@ -80,7 +91,8 @@ async fn insert_stopped_sandbox(local: &LocalContext, name: &str) -> i32 {
     let mut config = SandboxConfig::default();
     config.spec.name = name.to_owned();
     let config_json = serde_json::to_string(&config).unwrap();
-    let now = chrono::Utc::now().naive_utc();
+    let now = Utc::now().naive_utc();
+
     let row = sandbox_entity::ActiveModel {
         name: Set(name.to_owned()),
         config: Set(config_json),
@@ -92,6 +104,7 @@ async fn insert_stopped_sandbox(local: &LocalContext, name: &str) -> i32 {
     .insert(pools.write())
     .await
     .unwrap();
+
     row.id
 }
 
@@ -114,21 +127,21 @@ async fn modify_auto_stores_rotates_and_cleans_up_managed_secrets_without_sqlite
     let _env_guard = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let prev_store = std::env::var_os("MSB_SECRET_STORE");
-    let prev_home = std::env::var_os("MSB_HOME");
+    fs::create_dir_all(&home).unwrap();
+    let prev_store = env::var_os("MSB_SECRET_STORE");
+    let prev_home = env::var_os("MSB_HOME");
     unsafe {
-        std::env::set_var("MSB_SECRET_STORE", "file");
-        std::env::set_var("MSB_HOME", &home);
+        env::set_var("MSB_SECRET_STORE", "file");
+        env::set_var("MSB_HOME", &home);
     }
     let _restore_env = scopeguard::guard((), |_| {
         match prev_store {
-            Some(v) => unsafe { std::env::set_var("MSB_SECRET_STORE", v) },
-            None => unsafe { std::env::remove_var("MSB_SECRET_STORE") },
+            Some(v) => unsafe { env::set_var("MSB_SECRET_STORE", v) },
+            None => unsafe { env::remove_var("MSB_SECRET_STORE") },
         }
         match prev_home {
-            Some(v) => unsafe { std::env::set_var("MSB_HOME", v) },
-            None => unsafe { std::env::remove_var("MSB_HOME") },
+            Some(v) => unsafe { env::set_var("MSB_HOME", v) },
+            None => unsafe { env::remove_var("MSB_HOME") },
         }
     });
 
@@ -279,14 +292,14 @@ async fn modify_auto_stores_rotates_and_cleans_up_managed_secrets_without_sqlite
     assert_eq!(managed_entry_count(&home), 1);
     {
         let pools = local.db().await.unwrap();
-        use sea_orm::sea_query::Expr;
         sandbox_entity::Entity::update_many()
             .col_expr(sandbox_entity::Column::Ephemeral, Expr::value(true))
             .filter(sandbox_entity::Column::Id.eq(eph_id))
             .exec(pools.write())
             .await
             .unwrap();
-        let outcome = microsandbox_runtime::maintenance::cleanup_terminal_ephemeral_sandbox(
+
+        let outcome = cleanup_terminal_ephemeral_sandbox(
             pools.write(),
             &local.sandboxes_dir(),
             &local.config().run_dir(),
@@ -294,10 +307,7 @@ async fn modify_auto_stores_rotates_and_cleans_up_managed_secrets_without_sqlite
         )
         .await
         .unwrap();
-        assert_eq!(
-            outcome,
-            microsandbox_runtime::maintenance::CleanupOutcome::Removed
-        );
+        assert_eq!(outcome, CleanupOutcome::Removed);
     }
     assert_eq!(managed_entry_count(&home), 0);
 
@@ -321,11 +331,11 @@ async fn modify_auto_stores_rotates_and_cleans_up_managed_secrets_without_sqlite
         .await
         .unwrap();
     assert_eq!(managed_entry_count(&home), 1);
+
     // Simulate a running sandbox with active_config == config (v1).
     let v1_row = load_row(&local, next_name).await;
     {
         let pools = local.db().await.unwrap();
-        use sea_orm::sea_query::Expr;
         sandbox_entity::Entity::update_many()
             .col_expr(
                 sandbox_entity::Column::Status,
@@ -340,6 +350,7 @@ async fn modify_auto_stores_rotates_and_cleans_up_managed_secrets_without_sqlite
             .await
             .unwrap();
     }
+
     // Deferred rotation stages v2 into desired config while active_config still holds v1.
     next_handle
         .modify()
@@ -349,11 +360,11 @@ async fn modify_auto_stores_rotates_and_cleans_up_managed_secrets_without_sqlite
         .await
         .unwrap();
     assert_eq!(managed_entry_count(&home), 2);
+
     // Simulate the VM exiting while draining so stale-state reconciliation transitions it to
     // Stopped, clears active_config, and reclaims v1 while preserving v2.
     {
         let pools = local.db().await.unwrap();
-        use sea_orm::sea_query::Expr;
         sandbox_entity::Entity::update_many()
             .col_expr(
                 sandbox_entity::Column::Status,
@@ -364,21 +375,19 @@ async fn modify_auto_stores_rotates_and_cleans_up_managed_secrets_without_sqlite
             .await
             .unwrap();
     }
+
     let reconciled = backend
         .sandbox_ops()
         .get(backend.clone(), next_name)
         .await
         .unwrap();
-    assert_eq!(
-        reconciled.status_snapshot(),
-        microsandbox::sandbox::SandboxStatus::Stopped
-    );
+    assert_eq!(reconciled.status_snapshot(), SandboxStatus::Stopped);
     assert_eq!(managed_entry_count(&home), 1);
 
     // 10. Victim protection: passing another sandbox's msb-managed/ ref on a create attempt
     //     must be rejected before staging and never delete the victim's secret.
     let victim_row = load_row(&local, next_name).await;
-    let victim_json: serde_json::Value = serde_json::from_str(&victim_row.config).unwrap();
+    let victim_json: Value = serde_json::from_str(&victim_row.config).unwrap();
     let victim_ref = victim_json["network"]["secrets"]["secrets"][0]["source"]["reference"]
         .as_str()
         .unwrap()
@@ -386,7 +395,7 @@ async fn modify_auto_stores_rotates_and_cleans_up_managed_secrets_without_sqlite
     assert!(victim_ref.starts_with("msb-managed/"));
 
     let rootfs_dir = dir.path().join("empty-rootfs");
-    std::fs::create_dir_all(&rootfs_dir).unwrap();
+    fs::create_dir_all(&rootfs_dir).unwrap();
     let attacker_err = local
         .sandboxes()
         .builder("attacker-create")

@@ -5,7 +5,15 @@ use std::ffi::CString;
 #[cfg(any(test, feature = "local"))]
 use std::io::Read;
 #[cfg(unix)]
+use std::mem;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(all(unix, any(test, feature = "local")))]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     fmt::Write as _,
     fs::{self, File, OpenOptions},
@@ -15,6 +23,11 @@ use std::{
 
 use microsandbox_utils::private_file;
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{GENERIC_READ, GENERIC_WRITE},
+    Storage::FileSystem::WRITE_DAC,
+};
 #[cfg(any(test, feature = "local"))]
 use zeroize::Zeroizing;
 
@@ -58,7 +71,7 @@ impl FileSecretStore {
 
         #[cfg(unix)]
         {
-            unix_impl::set_in_dir(&ns_dir, &target_name, &tmp_name, reference, value)
+            unix_set_in_dir(&ns_dir, &target_name, &tmp_name, reference, value)
         }
         #[cfg(not(unix))]
         {
@@ -70,10 +83,6 @@ impl FileSecretStore {
             let tmp_path = ns_path.join(&tmp_name);
             #[cfg(windows)]
             let mut file = {
-                use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
-                use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
-
                 // Request WRITE_DAC so SetSecurityInfo can harden the DACL on this handle
                 // before any secret bytes are written to disk.
                 OpenOptions::new()
@@ -135,7 +144,7 @@ impl FileSecretStore {
         let target_name = entry_filename(reference);
 
         #[cfg(unix)]
-        let file = match unix_impl::open_regular_in_dir(&ns_dir, &target_name) {
+        let file = match unix_open_regular_in_dir(&ns_dir, &target_name) {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(None),
             Err(error) => {
@@ -191,7 +200,7 @@ impl FileSecretStore {
 
         #[cfg(unix)]
         {
-            unix_impl::remove_in_dir(&ns_dir, &target_name, reference)
+            unix_remove_in_dir(&ns_dir, &target_name, reference)
         }
         #[cfg(not(unix))]
         {
@@ -210,7 +219,7 @@ impl FileSecretStore {
 }
 
 //--------------------------------------------------------------------------------------------------
-// Functions: Helpers
+// Functions
 //--------------------------------------------------------------------------------------------------
 
 /// Deterministic, path-safe filename for a secret reference.
@@ -236,6 +245,7 @@ fn ensure_verified_namespace_dir(
             )
         })?;
     }
+
     let root_dir = open_verified_dir(secrets_dir)?;
     #[cfg(unix)]
     if created_root {
@@ -245,12 +255,12 @@ fn ensure_verified_namespace_dir(
                 secrets_dir.display()
             )
         })?;
-        unix_impl::sync_parent_dir(secrets_dir)?;
+        unix_sync_parent_dir(secrets_dir)?;
     }
 
     #[cfg(unix)]
     {
-        let ns_dir = unix_impl::ensure_subdir(&root_dir, secrets_dir, namespace.subdir())?;
+        let ns_dir = unix_ensure_subdir(&root_dir, secrets_dir, namespace.subdir())?;
         Ok((root_dir, ns_dir))
     }
     #[cfg(not(unix))]
@@ -280,8 +290,7 @@ fn open_existing_verified_namespace_dir(
 
     #[cfg(unix)]
     {
-        let Some(ns_dir) =
-            unix_impl::open_existing_subdir(&root_dir, secrets_dir, namespace.subdir())?
+        let Some(ns_dir) = unix_open_existing_subdir(&root_dir, secrets_dir, namespace.subdir())?
         else {
             return Ok(None);
         };
@@ -346,17 +355,16 @@ fn open_directory_no_follow(path: &Path) -> io::Result<File> {
     options.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
         options
             .access_mode(0x0002_0000 | 0x0000_0080)
             .share_mode(0x7)
             .custom_flags(0x0220_0000);
     }
+
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_dir() || is_reparse_point(&metadata) {
@@ -364,6 +372,7 @@ fn open_directory_no_follow(path: &Path) -> io::Result<File> {
             "secret store path must be a real directory",
         ));
     }
+
     Ok(file)
 }
 
@@ -373,9 +382,9 @@ fn open_regular_no_follow(path: &Path) -> io::Result<Option<File>> {
     options.read(true);
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x0020_0000);
     }
+
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -387,6 +396,7 @@ fn open_regular_no_follow(path: &Path) -> io::Result<Option<File>> {
             "secret store entry must be a regular file",
         ));
     }
+
     Ok(Some(file))
 }
 
@@ -419,7 +429,6 @@ fn reject_existing_non_regular_file(path: &Path) -> Result<(), String> {
 fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
         metadata.file_attributes() & 0x400 != 0
     }
     #[cfg(not(windows))]
@@ -430,296 +439,295 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-mod unix_impl {
-    #[cfg(any(test, feature = "local"))]
-    use std::os::unix::fs::MetadataExt;
-
-    use super::*;
-
-    pub(super) fn ensure_subdir(
-        root_dir: &File,
-        secrets_dir: &Path,
-        subdir: &str,
-    ) -> Result<File, String> {
-        let c_name = c_string(subdir)?;
-        let display = secrets_dir.join(subdir);
-        let created = unsafe { libc::mkdirat(root_dir.as_raw_fd(), c_name.as_ptr(), 0o700) };
-        if created == 0 {
-            let dir = open_subdir_fd(root_dir, &c_name).map_err(|error| {
-                format!(
-                    "failed to open created secret store directory `{}`: {error}",
-                    display.display()
-                )
-            })?;
-            if let Err(error) = private_file::harden(&dir, true)
-                .and_then(|()| dir.sync_all())
-                .and_then(|()| root_dir.sync_all())
-            {
-                drop(dir);
-                unsafe {
-                    libc::unlinkat(root_dir.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR);
-                }
-                return Err(format!(
-                    "failed to finalize secret store directory `{}`: {error}",
-                    display.display()
-                ));
+fn unix_ensure_subdir(root_dir: &File, secrets_dir: &Path, subdir: &str) -> Result<File, String> {
+    let c_name = unix_c_string(subdir)?;
+    let display = secrets_dir.join(subdir);
+    let created = unsafe { libc::mkdirat(root_dir.as_raw_fd(), c_name.as_ptr(), 0o700) };
+    if created == 0 {
+        let dir = unix_open_subdir_fd(root_dir, &c_name).map_err(|error| {
+            format!(
+                "failed to open created secret store directory `{}`: {error}",
+                display.display()
+            )
+        })?;
+        if let Err(error) = private_file::harden(&dir, true)
+            .and_then(|()| dir.sync_all())
+            .and_then(|()| root_dir.sync_all())
+        {
+            drop(dir);
+            unsafe {
+                libc::unlinkat(root_dir.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR);
             }
-            return Ok(dir);
-        }
-
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::AlreadyExists {
             return Err(format!(
-                "failed to create secret store directory `{}`: {err}",
+                "failed to finalize secret store directory `{}`: {error}",
                 display.display()
             ));
         }
 
-        let dir = open_subdir_fd(root_dir, &c_name).map_err(|error| {
-            format!(
+        return Ok(dir);
+    }
+
+    let err = io::Error::last_os_error();
+    if err.kind() != io::ErrorKind::AlreadyExists {
+        return Err(format!(
+            "failed to create secret store directory `{}`: {err}",
+            display.display()
+        ));
+    }
+
+    let dir = unix_open_subdir_fd(root_dir, &c_name).map_err(|error| {
+        format!(
+            "failed to open secret store directory `{}`: {error}",
+            display.display()
+        )
+    })?;
+    private_file::verify(&dir).map_err(|error| {
+        format!(
+            "secret store directory `{}` failed permission check: {error}",
+            display.display()
+        )
+    })?;
+
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn unix_open_existing_subdir(
+    root_dir: &File,
+    secrets_dir: &Path,
+    subdir: &str,
+) -> Result<Option<File>, String> {
+    let c_name = unix_c_string(subdir)?;
+    let display = secrets_dir.join(subdir);
+    let dir = match unix_open_subdir_fd(root_dir, &c_name) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
                 "failed to open secret store directory `{}`: {error}",
                 display.display()
-            )
-        })?;
-        private_file::verify(&dir).map_err(|error| {
-            format!(
-                "secret store directory `{}` failed permission check: {error}",
-                display.display()
-            )
-        })?;
-        Ok(dir)
+            ));
+        }
+    };
+    private_file::verify(&dir).map_err(|error| {
+        format!(
+            "secret store directory `{}` failed permission check: {error}",
+            display.display()
+        )
+    })?;
+
+    Ok(Some(dir))
+}
+
+#[cfg(unix)]
+fn unix_set_in_dir(
+    ns_dir: &File,
+    target_name: &str,
+    tmp_name: &str,
+    reference: &str,
+    value: &[u8],
+) -> Result<(), String> {
+    let c_target = unix_c_string(target_name)?;
+    let c_tmp = unix_c_string(tmp_name)?;
+    unix_reject_non_regular_at(ns_dir, &c_target, reference)?;
+
+    let fd = unsafe {
+        libc::openat(
+            ns_dir.as_raw_fd(),
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "failed to create private secret file for `{reference}`: {}",
+            io::Error::last_os_error()
+        ));
     }
 
-    pub(super) fn open_existing_subdir(
-        root_dir: &File,
-        secrets_dir: &Path,
-        subdir: &str,
-    ) -> Result<Option<File>, String> {
-        let c_name = c_string(subdir)?;
-        let display = secrets_dir.join(subdir);
-        let dir = match open_subdir_fd(root_dir, &c_name) {
-            Ok(dir) => dir,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(format!(
-                    "failed to open secret store directory `{}`: {error}",
-                    display.display()
-                ));
-            }
-        };
-        private_file::verify(&dir).map_err(|error| {
-            format!(
-                "secret store directory `{}` failed permission check: {error}",
-                display.display()
-            )
-        })?;
-        Ok(Some(dir))
-    }
-
-    pub(super) fn set_in_dir(
-        ns_dir: &File,
-        target_name: &str,
-        tmp_name: &str,
-        reference: &str,
-        value: &[u8],
-    ) -> Result<(), String> {
-        let c_target = c_string(target_name)?;
-        let c_tmp = c_string(tmp_name)?;
-        reject_non_regular_at(ns_dir, &c_target, reference)?;
-
-        let fd = unsafe {
-            libc::openat(
-                ns_dir.as_raw_fd(),
-                c_tmp.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
-        if fd < 0 {
-            return Err(format!(
-                "failed to create private secret file for `{reference}`: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-
-        let write_result = (|| -> io::Result<()> {
-            private_file::harden(&file, false)?;
-            file.write_all(value)?;
-            file.sync_all()?;
-            private_file::verify(&file)?;
-            Ok(())
-        })();
-        drop(file);
-
-        if let Err(error) = write_result {
-            unsafe {
-                libc::unlinkat(ns_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
-            }
-            return Err(format!(
-                "failed to write private secret file for `{reference}`: {error}"
-            ));
-        }
-
-        let renamed = unsafe {
-            libc::renameat(
-                ns_dir.as_raw_fd(),
-                c_tmp.as_ptr(),
-                ns_dir.as_raw_fd(),
-                c_target.as_ptr(),
-            )
-        };
-        if renamed != 0 {
-            let error = io::Error::last_os_error();
-            unsafe {
-                libc::unlinkat(ns_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
-            }
-            return Err(format!(
-                "failed to publish private secret file for `{reference}`: {error}"
-            ));
-        }
-
-        ns_dir.sync_all().map_err(|error| {
-            format!("failed to sync secret store directory for `{reference}`: {error}")
-        })?;
-
+    let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let write_result = (|| -> io::Result<()> {
+        private_file::harden(&file, false)?;
+        file.write_all(value)?;
+        file.sync_all()?;
+        private_file::verify(&file)?;
         Ok(())
+    })();
+    drop(file);
+
+    if let Err(error) = write_result {
+        unsafe {
+            libc::unlinkat(ns_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(format!(
+            "failed to write private secret file for `{reference}`: {error}"
+        ));
     }
 
-    pub(super) fn sync_parent_dir(path: &Path) -> Result<(), String> {
-        let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        else {
-            return Ok(());
-        };
-        use std::os::unix::fs::OpenOptionsExt;
-        let dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-            .open(parent)
-            .map_err(|error| {
-                format!(
-                    "failed to open parent directory `{}` for sync: {error}",
-                    parent.display()
-                )
-            })?;
-        dir.sync_all().map_err(|error| {
+    let renamed = unsafe {
+        libc::renameat(
+            ns_dir.as_raw_fd(),
+            c_tmp.as_ptr(),
+            ns_dir.as_raw_fd(),
+            c_target.as_ptr(),
+        )
+    };
+    if renamed != 0 {
+        let error = io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(ns_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(format!(
+            "failed to publish private secret file for `{reference}`: {error}"
+        ));
+    }
+
+    ns_dir.sync_all().map_err(|error| {
+        format!("failed to sync secret store directory for `{reference}`: {error}")
+    })?;
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_sync_parent_dir(path: &Path) -> Result<(), String> {
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Ok(());
+    };
+
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)
+        .map_err(|error| {
             format!(
-                "failed to sync parent directory `{}`: {error}",
+                "failed to open parent directory `{}` for sync: {error}",
                 parent.display()
             )
-        })
+        })?;
+    dir.sync_all().map_err(|error| {
+        format!(
+            "failed to sync parent directory `{}`: {error}",
+            parent.display()
+        )
+    })
+}
+
+#[cfg(all(unix, any(test, feature = "local")))]
+fn unix_open_regular_in_dir(ns_dir: &File, target_name: &str) -> io::Result<Option<File>> {
+    let c_target = CString::new(target_name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid entry filename"))?;
+    let fd = unsafe {
+        libc::openat(
+            ns_dir.as_raw_fd(),
+            c_target.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
     }
 
-    #[cfg(any(test, feature = "local"))]
-    pub(super) fn open_regular_in_dir(
-        ns_dir: &File,
-        target_name: &str,
-    ) -> io::Result<Option<File>> {
-        let c_target = CString::new(target_name)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid entry filename"))?;
-        let fd = unsafe {
-            libc::openat(
-                ns_dir.as_raw_fd(),
-                c_target.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::NotFound {
-                return Ok(None);
-            }
-            return Err(err);
-        }
-        let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(io::Error::other(
-                "secret store entry must be a single-link regular file",
-            ));
-        }
-        Ok(Some(file))
+    let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(io::Error::other(
+            "secret store entry must be a single-link regular file",
+        ));
     }
 
-    pub(super) fn remove_in_dir(
-        ns_dir: &File,
-        target_name: &str,
-        reference: &str,
-    ) -> Result<(), String> {
-        let c_target = c_string(target_name)?;
-        if !reject_non_regular_at(ns_dir, &c_target, reference)? {
-            return Ok(());
-        }
-        let removed = unsafe { libc::unlinkat(ns_dir.as_raw_fd(), c_target.as_ptr(), 0) };
-        if removed != 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::NotFound {
-                return Err(format!(
-                    "failed to remove private secret file for `{reference}`: {err}"
-                ));
-            }
-        }
-        Ok(())
+    Ok(Some(file))
+}
+
+#[cfg(unix)]
+fn unix_remove_in_dir(ns_dir: &File, target_name: &str, reference: &str) -> Result<(), String> {
+    let c_target = unix_c_string(target_name)?;
+    if !unix_reject_non_regular_at(ns_dir, &c_target, reference)? {
+        return Ok(());
     }
 
-    fn open_subdir_fd(root_dir: &File, c_name: &CString) -> io::Result<File> {
-        let fd = unsafe {
-            libc::openat(
-                root_dir.as_raw_fd(),
-                c_name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let dir = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-        if !dir.metadata()?.is_dir() {
-            return Err(io::Error::other(
-                "secret store path must be a real directory",
-            ));
-        }
-        Ok(dir)
-    }
-
-    /// Returns `Ok(true)` if the entry exists as a regular file, `Ok(false)` if absent, or `Err`
-    /// if it is a symlink or non-regular file.
-    fn reject_non_regular_at(
-        ns_dir: &File,
-        c_name: &CString,
-        reference: &str,
-    ) -> Result<bool, String> {
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::fstatat(
-                ns_dir.as_raw_fd(),
-                c_name.as_ptr(),
-                &mut stat,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::NotFound {
-                return Ok(false);
-            }
+    let removed = unsafe { libc::unlinkat(ns_dir.as_raw_fd(), c_target.as_ptr(), 0) };
+    if removed != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound {
             return Err(format!(
-                "failed to inspect secret store entry for `{reference}`: {err}"
+                "failed to remove private secret file for `{reference}`: {err}"
             ));
         }
-        if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return Err(format!(
-                "secret store entry for `{reference}` must be a regular file (not a symlink or directory)"
-            ));
-        }
-        Ok(true)
     }
 
-    fn c_string(name: &str) -> Result<CString, String> {
-        CString::new(name).map_err(|_| format!("invalid secret store filename `{name}`"))
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_open_subdir_fd(root_dir: &File, c_name: &CString) -> io::Result<File> {
+    let fd = unsafe {
+        libc::openat(
+            root_dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
+
+    let dir = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    if !dir.metadata()?.is_dir() {
+        return Err(io::Error::other(
+            "secret store path must be a real directory",
+        ));
+    }
+
+    Ok(dir)
+}
+
+/// Returns `Ok(true)` if the entry exists as a regular file, `Ok(false)` if absent, or `Err`
+/// if it is a symlink or non-regular file.
+#[cfg(unix)]
+fn unix_reject_non_regular_at(
+    ns_dir: &File,
+    c_name: &CString,
+    reference: &str,
+) -> Result<bool, String> {
+    let mut stat: libc::stat = unsafe { mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            ns_dir.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(format!(
+            "failed to inspect secret store entry for `{reference}`: {err}"
+        ));
+    }
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!(
+            "secret store entry for `{reference}` must be a regular file (not a symlink or directory)"
+        ));
+    }
+
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn unix_c_string(name: &str) -> Result<CString, String> {
+    CString::new(name).map_err(|_| format!("invalid secret store filename `{name}`"))
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -730,7 +738,7 @@ mod unix_impl {
 mod tests {
     use std::fs;
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::{FileSecretStore, MAX_SECRET_BYTES, entry_filename};
     use crate::secret_store::backend::SecretNamespace;
@@ -861,13 +869,13 @@ mod tests {
         assert!(err.contains("permission check"), "{err}");
 
         fs::remove_file(&target).unwrap();
-        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        symlink(&outside, &target).unwrap();
         assert!(FileSecretStore::get(&secrets_dir, SecretNamespace::User, "k").is_err());
         assert!(FileSecretStore::set(&secrets_dir, SecretNamespace::User, "k", b"x").is_err());
         assert!(FileSecretStore::remove(&secrets_dir, SecretNamespace::User, "k").is_err());
 
         let symlinked_root = dir.path().join("linked-secrets");
-        std::os::unix::fs::symlink(&secrets_dir, &symlinked_root).unwrap();
+        symlink(&secrets_dir, &symlinked_root).unwrap();
         assert!(FileSecretStore::get(&symlinked_root, SecretNamespace::User, "k").is_err());
         assert!(FileSecretStore::set(&symlinked_root, SecretNamespace::User, "k", b"x").is_err());
     }
