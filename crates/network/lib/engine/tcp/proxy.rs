@@ -31,8 +31,8 @@ use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::config::{SecretViolationAction, SecretsConfig};
 use crate::secrets::handler::{
-    SecretsHandler, first_line_is_not_http_request, is_http2_preface_prefix,
-    looks_like_http_request_prefix,
+    MAX_HTTP_HEADER_BYTES, SecretsHandler, find_header_boundary, first_line_is_not_http_request,
+    http_header_slots, is_http2_preface_prefix, looks_like_http_request_prefix,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -47,10 +47,6 @@ const CONNECT_RESP_LIMIT: usize = 8192;
 
 /// Max bytes to buffer while peeking for the ClientHello's SNI.
 pub(crate) const PEEK_BUF_SIZE: usize = 16384;
-
-/// Max bytes to buffer when revalidating a plain-HTTP `Host` header after the
-/// DNS cache expired; matches `SecretsHandler`'s HTTP header limit.
-const HTTP_HOST_REVALIDATION_MAX_BYTES: usize = 64 * 1024;
 
 /// Upper bound on time spent buffering the first flight before
 /// falling back to a cache-only egress decision.
@@ -274,7 +270,7 @@ impl TcpProxy {
                 initial_buf = peek_for_http_request(
                     &mut from_smoltcp,
                     initial_buf,
-                    HTTP_HOST_REVALIDATION_MAX_BYTES,
+                    MAX_HTTP_HEADER_BYTES,
                     PEEK_BUDGET.saturating_sub(peek_started.elapsed()),
                 )
                 .await;
@@ -591,22 +587,61 @@ impl TcpProxy {
                             // No handler (no secrets / TLS) is the common path: forward
                             // the chunk borrowed, with no per-chunk allocation or copy.
                             let out: Cow<[u8]> = match secrets_handler.as_mut() {
-                                Some(h) => match h.substitute(&bytes).await {
-                                    Ok(cow) => cow,
-                                    Err(action) => {
-                                        if matches!(action, SecretViolationAction::BlockAndTerminate)
-                                        {
-                                            shared.trigger_termination();
-                                        } else if shared.secret_deny_response_enabled()
-                                            && !upstream_response_started
-                                            && let Some(response) = h.http1_violation_response(shared.secret_deny_message())
-                                        {
-                                            let _ = to_smoltcp.send(Bytes::from(response)).await;
-                                            shared.proxy_wake.wake();
+                                Some(h) => {
+                                    // `substitute` may wait on DNS. Keep relaying server ->
+                                    // guest meanwhile; the handler is borrowed by the pending
+                                    // call, so those reads are observed right after it, in
+                                    // order. `substitute` consults upstream state only on
+                                    // entry, so deferring them cannot change its decision.
+                                    let mut observed: Vec<Vec<u8>> = Vec::new();
+                                    let result = {
+                                        let substituted = h.substitute(&bytes);
+                                        tokio::pin!(substituted);
+                                        loop {
+                                            tokio::select! {
+                                                result = &mut substituted => break Some(result),
+                                                read = server_rx.read(&mut server_buf) => {
+                                                    if let Ok(n @ 1..) = read {
+                                                        observed.push(server_buf[..n].to_vec());
+                                                    }
+                                                    if !relay_server_read(
+                                                        read,
+                                                        &server_buf,
+                                                        connect_dst,
+                                                        &to_smoltcp,
+                                                        &shared,
+                                                        &mut upstream_response_started,
+                                                        &mut late_connect_state,
+                                                    )
+                                                    .await
+                                                    {
+                                                        break None;
+                                                    }
+                                                }
+                                            }
                                         }
-                                        break;
+                                    };
+                                    for chunk in &observed {
+                                        h.observe_upstream(chunk);
                                     }
-                                },
+                                    match result {
+                                        None => break,
+                                        Some(Ok(cow)) => cow,
+                                        Some(Err(action)) => {
+                                            if matches!(action, SecretViolationAction::BlockAndTerminate)
+                                            {
+                                                shared.trigger_termination();
+                                            } else if shared.secret_deny_response_enabled()
+                                                && !upstream_response_started
+                                                && let Some(response) = h.http1_violation_response(shared.secret_deny_message())
+                                            {
+                                                let _ = to_smoltcp.send(Bytes::from(response)).await;
+                                                shared.proxy_wake.wake();
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
                                 None => Cow::Borrowed(&bytes),
                             };
                             if !out.is_empty() {
@@ -635,30 +670,23 @@ impl TcpProxy {
 
                 // Server → guest: no substitution — server never sends placeholders.
                 result = server_rx.read(&mut server_buf) => {
-                    match result {
-                        Ok(0) => break, // Server closed connection.
-                        Ok(n) => {
-                            upstream_response_started = true;
-                            if let Some(handler) = secrets_handler.as_mut() {
-                                handler.observe_upstream(&server_buf[..n]);
-                            }
-
-                            // A server-first byte means this is not an HTTP CONNECT
-                            // tunnel to a proxy. Keep relaying normally afterward.
-                            late_connect_state = None;
-                            let data = Bytes::copy_from_slice(&server_buf[..n]);
-                            if to_smoltcp.send(data).await.is_err() {
-                                // Channel closed — poll loop dropped the receiver.
-                                break;
-                            }
-                            // Wake the poll thread so it writes data to the
-                            // smoltcp socket.
-                            shared.proxy_wake.wake();
-                        }
-                        Err(e) => {
-                            tracing::debug!(dst = %connect_dst, error = %e, "read from server failed");
-                            break;
-                        }
+                    if let Ok(n @ 1..) = result
+                        && let Some(handler) = secrets_handler.as_mut()
+                    {
+                        handler.observe_upstream(&server_buf[..n]);
+                    }
+                    if !relay_server_read(
+                        result,
+                        &server_buf,
+                        connect_dst,
+                        &to_smoltcp,
+                        &shared,
+                        &mut upstream_response_started,
+                        &mut late_connect_state,
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
             }
@@ -715,6 +743,40 @@ pub fn spawn_tcp_proxy(
     );
 
     handle.spawn(proxy.run());
+}
+
+/// Forward one server read to the guest. Returns `false` once the relay is over:
+/// the server closed, the read failed, or the guest side is gone.
+async fn relay_server_read(
+    read: io::Result<usize>,
+    buf: &[u8],
+    connect_dst: SocketAddr,
+    to_smoltcp: &mpsc::Sender<Bytes>,
+    shared: &SharedState,
+    upstream_response_started: &mut bool,
+    late_connect_state: &mut Option<Arc<TlsState>>,
+) -> bool {
+    let n = match read {
+        Ok(0) => return false,
+        Ok(n) => n,
+        Err(e) => {
+            tracing::debug!(dst = %connect_dst, error = %e, "read from server failed");
+            return false;
+        }
+    };
+    *upstream_response_started = true;
+    // A server-first byte means this is not an HTTP CONNECT tunnel to a proxy.
+    *late_connect_state = None;
+    if to_smoltcp
+        .send(Bytes::copy_from_slice(&buf[..n]))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    // Wake the poll thread so it writes data to the smoltcp socket.
+    shared.proxy_wake.wake();
+    true
 }
 
 fn first_flight_is_opaque(sni: Option<&str>, initial_buf: &[u8]) -> bool {
@@ -1195,9 +1257,11 @@ fn denied_host_label(sni: Option<&str>, buf: &[u8], guest_dst: SocketAddr) -> St
 /// one `Host:` header, canonicalized (port stripped, lowercase, no trailing
 /// dot). `None` for incomplete, missing or repeated `Host`.
 fn extract_unique_http_host(buf: &[u8]) -> Option<String> {
-    let mut headers = vec![httparse::EMPTY_HEADER; (buf.len() / 4).max(16)];
+    // Like the handler: one slot per header line, and nothing past its limit.
+    let end = find_header_boundary(buf).filter(|&end| end <= MAX_HTTP_HEADER_BYTES)?;
+    let mut headers = http_header_slots(&buf[..end]);
     let mut req = httparse::Request::new(&mut headers);
-    let httparse::Status::Complete(_) = req.parse(buf).ok()? else {
+    let httparse::Status::Complete(_) = req.parse(&buf[..end]).ok()? else {
         return None;
     };
     let mut hosts = req
