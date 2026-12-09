@@ -4907,8 +4907,76 @@ esac
     }
 
     #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_create_target_force_replace_spares_unrelated_recycled_pid() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("test.db");
+        let pools = open_test_pools(&db_path).await;
+
+        let sandbox_dir = temp.path().join("sandboxes").join("recycled");
+        fs::create_dir_all(&sandbox_dir).unwrap();
+        let config = test_config("recycled");
+        let sandbox_id = LocalContext::insert_sandbox_record(pools.write(), &config)
+            .await
+            .unwrap();
+
+        // The runtime crashed before its exit observer ran, and the OS reused its
+        // PID for an unrelated process of the same user.
+        let mut innocent = scopeguard::guard(
+            Command::new("sleep").arg("30").spawn().unwrap(),
+            |mut child| {
+                let _ = child.kill();
+                let _ = child.wait();
+            },
+        );
+        let innocent_pid = innocent.id() as i32;
+        let run = run_entity::ActiveModel {
+            sandbox_id: Set(sandbox_id),
+            pid: Set(Some(innocent_pid)),
+            status: Set(run_entity::RunStatus::Running),
+            ..Default::default()
+        };
+        run_entity::Entity::insert(run)
+            .exec(pools.write())
+            .await
+            .unwrap();
+
+        let mut forced = test_config("recycled");
+        forced.replace_existing = true;
+        forced.replace_with_timeout = Duration::ZERO;
+
+        let run_dir = temp.path().join("run");
+        LocalContext::prepare_create_target(
+            &pools,
+            &forced,
+            &sandbox_dir,
+            &run_dir,
+            None,
+            &mut None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            innocent.try_wait().unwrap().is_none(),
+            "a PID that is not the proven runtime must not be signaled"
+        );
+        assert!(!sandbox_dir.exists());
+        assert!(
+            sandbox_entity::Entity::find_by_id(sandbox_id)
+                .one(pools.write())
+                .await
+                .unwrap()
+                .is_some_and(|row| row.name.starts_with(".msb-retained-"))
+        );
+    }
+
+    #[tokio::test]
     #[cfg(unix)]
     async fn test_prepare_create_target_force_replaces_running_sandbox() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        use std::os::unix::process::CommandExt;
+
         let temp = tempdir().unwrap();
         let db_path = temp.path().join("test.db");
         let pools = open_test_pools(&db_path).await;
@@ -4920,7 +4988,33 @@ esac
             .await
             .unwrap();
 
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        // A real runtime inherits the sandbox lifecycle lock at a reserved
+        // descriptor and keeps it for its whole generation.
+        let run_dir = temp.path().join("run");
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let lifecycle = {
+            let guard =
+                microsandbox_runtime::ipc::acquire_lifecycle_guard(&run_dir, "running").unwrap();
+            let guard_fd = guard.as_raw_fd();
+            unsafe {
+                command.pre_exec(move || {
+                    let copy = libc::fcntl(guard_fd, libc::F_DUPFD_CLOEXEC, 200);
+                    if copy < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::dup2(copy, microsandbox_runtime::vm::LIFECYCLE_LOCK_FD) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            guard
+        };
+        let child = command.spawn().unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        drop(lifecycle); // Only the runtime retains the lifecycle lock after startup.
         let live_pid = child.id() as i32;
         let waiter = std::thread::spawn(move || {
             let mut child = child;
@@ -4940,7 +5034,6 @@ esac
         let mut forced = test_config("running");
         forced.replace_existing = true;
 
-        let run_dir = temp.path().join("run");
         LocalContext::prepare_create_target(
             &pools,
             &forced,
