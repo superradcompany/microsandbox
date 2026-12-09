@@ -268,15 +268,6 @@
                   "directory": "api-reference/personal"
                 },
                 "expanded": false
-              },
-              {
-                "group": "Services",
-                "icon": "globe",
-                "pages": [
-                  "api-reference/service-gateway-errors",
-                  "api-reference/service-audit-events"
-                ],
-                "expanded": false
               }
             ],
             "expanded": false
@@ -551,6 +542,14 @@
     ]
   },
   "redirects": [
+    {
+      "source": "/api-reference/service-gateway-errors",
+      "destination": "/cloud/services#gateway-errors"
+    },
+    {
+      "source": "/api-reference/service-audit-events",
+      "destination": "/cloud/audit-logs#service-audit-events"
+    },
     {
       "source": "/getting-started/managed-cloud",
       "destination": "/cloud/overview"
