@@ -4,28 +4,43 @@ description: Review actions and access in your managed cloud organization
 icon: "clipboard-list"
 ---
 
-Use the organization audit log to see who did what and when. It records events such as sandbox creation, API key creation and revocation, and changes to Services. An entry shows the event type, its timestamp, the actor, and details about the action. The actor may be a user, an API key, an SSH key, or Microsandbox itself.
+Use audit logs to investigate changes and access across your managed cloud organization. Each event records what happened, who or what did it, and when.
 
-Audit logs track actions on cloud resources. For output from your application, see [Sandbox logs](/sandboxes/logs).
+## View the audit log
+
+Organization admins and owners can open **Access → Audit Logs** in the [dashboard](https://dashboard.microsandbox.dev/audit-logs). Select the organization you want to review. Expand an event to see its ID, timestamp, actor, and details. Use **Raw JSON** to inspect or copy the full record.
+
+The actor identifies a user, an API key, an SSH key, or a Microsandbox system process. For shared credentials, use the API key ID or SSH key fingerprint to correlate the event with your own records.
+
+## What gets recorded
+
+- **Sandbox actions.** Creation, renames, resource changes, and requests to start, stop, or restart a sandbox.
+- **Sandbox access.** Command execution, log streaming, and SSH connections.
+- **Credentials.** API key creation and revocation, and SSH key registration.
+- **Storage and public URLs.** Managed volume changes, snapshot requests, and Service changes.
+
+A stop request records who asked for the sandbox to stop. To see whether it stopped, check **Activity** on the sandbox's dashboard page. For application output, see [Sandbox logs](/sandboxes/logs).
 
 ## Read audit events
 
-Use an API key for your organization. List recent events or filter by event type and time range. For example, this request lists API key creation events.
+Use an organization API key to query its audit log from automation. For example, list API key revocations starting at a given UTC time.
 
 ```bash
-curl 'https://api.microsandbox.dev/v1/events?event_type=api_key_created' \
-  -H "Authorization: Bearer $MSB_API_KEY"
+curl --get https://api.microsandbox.dev/v1/events \
+  -H "Authorization: Bearer $MSB_API_KEY" \
+  --data-urlencode 'event_type=api_key_revoked' \
+  --data-urlencode 'since=2026-12-01T00:00:00Z'
 ```
 
-See [List audit events](/api-reference/endpoints/audit-events/list-audit-events) for filters and pagination, or [Get an audit event](/api-reference/endpoints/audit-events/get-an-audit-event) to look up an individual event by ID.
+Events are returned newest first. Filter by event type and time range. If `has_more` is true, send `next_cursor` as the `cursor` on the next request. Use an event ID to retrieve one record. See [List audit events](/api-reference/endpoints/audit-events/list-audit-events) and [Get an audit event](/api-reference/endpoints/audit-events/get-an-audit-event).
+
+Admins and owners can also query an organization by slug with a [personal access token](/api-reference/personal/audit-events/list-audit-events).
 
 <span id="event-types" />
 
-## Service audit events
+<span id="service-audit-events" />
 
-To find changes to Services, filter by `event_type`. For example, set `event_type=service_created` to find new Services.
-
-<Accordion title="Event types and payloads">
+<Accordion title="Service event types and payloads">
 
 Each event has category `audit`. The `payload` includes `org_id` and the fields below. Sandbox references use IDs.
 

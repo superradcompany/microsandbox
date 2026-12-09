@@ -544,7 +544,7 @@
   "redirects": [
     {
       "source": "/api-reference/service-gateway-errors",
-      "destination": "/cloud/services#gateway-errors"
+      "destination": "/api-reference/overview#service-gateway-errors"
     },
     {
       "source": "/api-reference/service-audit-events",
