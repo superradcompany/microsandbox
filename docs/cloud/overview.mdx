@@ -6,28 +6,7 @@ keywords: ["managed cloud", "hosted sandboxes", "cloud API keys"]
 icon: "compass"
 ---
 
-Run agents and workloads locally for as long as you want. When you need more compute, our managed cloud is one CLI command or one SDK context change away. Keep the same sandbox code, switch back whenever you want, and let us manage the cloud infrastructure.
-
-<span id="what-you-can-do" />
-
-## What you get
-
-<CardGroup cols={2}>
-  <Card title="Sandbox lifecycle" icon="box">
-    Create, inspect, list, reconnect, start, stop, and remove sandboxes.
-  </Card>
-  <Card title="Commands and files" icon="terminal">
-    Run commands, stream output, open a terminal, and move files in or out.
-  </Card>
-  <Card title="Persistent storage" icon="hard-drive">
-    Create managed volumes and access their files without starting a sandbox.
-  </Card>
-  <Card title="Network controls" icon="shield-halved">
-    Control outbound connections and limit which hosts receive secrets.
-  </Card>
-</CardGroup>
-
-<span id="pricing" />
+Run sandboxes on our managed infrastructure using the same CLI and SDKs you use locally. Switch between local and cloud execution by changing your connection. Managed cloud needs no local runtime or hardware virtualization.
 
 <span id="start-locally-switch-when-you-need-to" />
 <span id="switch-connections" />
@@ -36,42 +15,30 @@ Run agents and workloads locally for as long as you want. When you need more com
 
 <span id="get-started" />
 
-Use [Services](/sandboxes/services) to give a cloud sandbox port a public HTTPS URL. Review activity across cloud resources in [Audit logs](/cloud/audit-logs).
-
 ## Connect
 
-[Sign up for an account](https://microsandbox.dev/signup) and follow [Connect](/cloud/connect) to set up your CLI or SDK and switch between local and cloud execution. You do not need a local runtime or hardware virtualization to use our managed cloud.
+[Sign up for an account](https://microsandbox.dev/signup), then [connect your CLI or SDK](/cloud/connect). Once connected, use the [quickstart](/getting-started/quickstart) to run your first sandbox.
 
-The Free plan runs ephemeral sandboxes for up to one hour each and removes them when they stop. Set `ephemeral` at creation as shown in the [quickstart](/getting-started/quickstart), or use `msb run` without `--name`.
+## Plan your workload
 
+<span id="pricing" />
 <span id="compatibility" />
-
 <span id="local-and-cloud" />
-
 <span id="cloud-limitations" />
 
-See [limitations](/cloud/limitations) before moving an existing workload.
+The Free plan runs ephemeral sandboxes for up to one hour and removes them when they stop. Set `ephemeral` when creating a sandbox, or use `msb run` without `--name`.
 
+Use [Pricing](/cloud/pricing) to choose a compute type and estimate costs. Before moving an existing workload, check [cloud limitations](/cloud/limitations) for differences from local execution.
+
+## Publish and manage
+
+<span id="what-you-can-do" />
+<span id="what-you-get" />
+<span id="next-steps" />
 <span id="rest-api" />
 <span id="account-and-policy" />
 <span id="your-account" />
 
-## Next steps
-
-<CardGroup cols={2}>
-  <Card title="Connect" icon="cloud-arrow-up" href="/cloud/connect">
-    Connect from your CLI or SDK.
-  </Card>
-
-  <Card title="Pricing" icon="microchip" href="/cloud/pricing">
-    Choose your compute type and estimate costs.
-  </Card>
-
-  <Card title="API reference" icon="brackets-curly" href="/api-reference/overview">
-    Manage cloud resources over HTTPS.
-  </Card>
-
-  <Card title="Dashboard" icon="gauge" href="https://dashboard.microsandbox.dev">
-    Manage sandboxes, API keys, and usage.
-  </Card>
-</CardGroup>
+- Give an application a public HTTPS URL with [Services](/sandboxes/services).
+- Review changes in your organization with [Audit logs](/cloud/audit-logs).
+- Manage sandboxes, API keys, and usage from the [dashboard](https://dashboard.microsandbox.dev), or manage cloud resources over HTTPS with the [REST API](/api-reference/overview).
