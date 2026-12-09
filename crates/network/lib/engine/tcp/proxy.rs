@@ -48,6 +48,10 @@ const CONNECT_RESP_LIMIT: usize = 8192;
 /// Max bytes to buffer while peeking for the ClientHello's SNI.
 pub(crate) const PEEK_BUF_SIZE: usize = 16384;
 
+/// Max bytes to buffer when revalidating a plain-HTTP `Host` header after the
+/// DNS cache expired; matches `SecretsHandler`'s HTTP header limit.
+const HTTP_HOST_REVALIDATION_MAX_BYTES: usize = 64 * 1024;
+
 /// Upper bound on time spent buffering the first flight before
 /// falling back to a cache-only egress decision.
 pub(crate) const PEEK_BUDGET: Duration = Duration::from_secs(5);
@@ -254,9 +258,37 @@ impl TcpProxy {
                 None => HostnameSource::CacheOnly,
             };
 
-            let (evaluation, allowed_by_hostname) = network_policy
+            let (mut evaluation, mut allowed_by_hostname) = network_policy
                 .evaluate_tcp_egress(guest_dst, &shared, source, &dns_forwarder)
                 .await;
+
+            // Plain HTTP carries no SNI, so once the cached DNS binding expires
+            // the CacheOnly check above denies. Finish buffering an HTTP/1.x
+            // request's headers and revalidate its single `Host` through DNS,
+            // as the SNI path does, before denying.
+            if evaluation == EgressEvaluation::Deny
+                && sni.is_none()
+                && !initial_buf.is_empty()
+                && classify_http_request(&initial_buf) != Some(false)
+            {
+                initial_buf = peek_for_http_request(
+                    &mut from_smoltcp,
+                    initial_buf,
+                    HTTP_HOST_REVALIDATION_MAX_BYTES,
+                    PEEK_BUDGET.saturating_sub(peek_started.elapsed()),
+                )
+                .await;
+                if let Some(host) = extract_unique_http_host(&initial_buf) {
+                    (evaluation, allowed_by_hostname) = network_policy
+                        .evaluate_tcp_egress(
+                            guest_dst,
+                            &shared,
+                            HostnameSource::Sni(&host),
+                            &dns_forwarder,
+                        )
+                        .await;
+                }
+            }
 
             match evaluation {
                 EgressEvaluation::Allow => {
@@ -1159,6 +1191,34 @@ fn denied_host_label(sni: Option<&str>, buf: &[u8], guest_dst: SocketAddr) -> St
     guest_dst.ip().to_string()
 }
 
+/// Extract the hostname of a complete HTTP/1.x header block that has exactly
+/// one `Host:` header, canonicalized (port stripped, lowercase, no trailing
+/// dot). `None` for incomplete, missing or repeated `Host`.
+fn extract_unique_http_host(buf: &[u8]) -> Option<String> {
+    let mut headers = vec![httparse::EMPTY_HEADER; (buf.len() / 4).max(16)];
+    let mut req = httparse::Request::new(&mut headers);
+    let httparse::Status::Complete(_) = req.parse(buf).ok()? else {
+        return None;
+    };
+    let mut hosts = req
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("host"));
+    let raw = std::str::from_utf8(hosts.next()?.value).ok()?.trim();
+    if hosts.next().is_some() {
+        return None;
+    }
+    let host = match raw.strip_prefix('[') {
+        Some(rest) => rest.split_once(']')?.0,
+        None => match raw.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host,
+            _ => raw,
+        },
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
 /// Extract the `Host:` header value from an already-buffered HTTP header block.
 ///
 /// Returns `None` if:
@@ -1302,13 +1362,14 @@ async fn classify_first_flight(
     })
 }
 
-/// Buffer a denied plaintext first flight through its HTTP headers, or until
-/// the shared peek budget/cap is exhausted.
+/// Buffer a plaintext first flight through its HTTP headers, or until at least
+/// `max` bytes are buffered or the shared peek budget is exhausted.
 ///
 /// Unlike [`peek_for_sni`], this does not return on the first non-TLS chunk:
 /// a request method may be split across chunks (`GE` then `T / ...`). It stops
 /// once the headers are complete so the denial can include the Host header,
-/// or immediately for a conclusively non-HTTP prefix. No upstream connection
+/// or immediately for a conclusively non-HTTP prefix. Received chunks are kept
+/// whole, so the buffer can be replayed upstream intact. No upstream connection
 /// exists on this path.
 pub(crate) async fn peek_for_http_request(
     rx: &mut mpsc::Receiver<Bytes>,
@@ -1316,7 +1377,6 @@ pub(crate) async fn peek_for_http_request(
     max: usize,
     budget: Duration,
 ) -> Vec<u8> {
-    buf.truncate(max);
     let timeout_fut = tokio::time::sleep(budget);
     tokio::pin!(timeout_fut);
 
@@ -1338,10 +1398,7 @@ pub(crate) async fn peek_for_http_request(
             biased;
             _ = &mut timeout_fut => break,
             data = rx.recv() => match data {
-                Some(bytes) => {
-                    let remaining = max - buf.len();
-                    buf.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
-                }
+                Some(bytes) => buf.extend_from_slice(&bytes),
                 None => break,
             }
         }
@@ -1713,13 +1770,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn denied_http_peek_bounds_incomplete_requests() {
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.send(Bytes::from_static(b"GET /an-overlong-request"))
+        let (tx, mut rx) = mpsc::channel(2);
+        tx.send(Bytes::from_static(b"GET /an-")).await.unwrap();
+        tx.send(Bytes::from_static(b"overlong-request"))
             .await
             .unwrap();
         let buf = peek_for_http_request(&mut rx, Vec::new(), 8, PEEK_BUDGET).await;
-        assert_eq!(buf.len(), 8);
+        assert_eq!(buf, b"GET /an-");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Bytes::from_static(b"overlong-request")
+        );
         assert!(!first_flight_is_http(&buf));
+
+        // A received chunk that crosses `max` is kept whole.
+        let (tx, mut rx2) = mpsc::channel(1);
+        tx.send(Bytes::from_static(b"ST / HTTP/1.1\r\n\r\nbody"))
+            .await
+            .unwrap();
+        let buf = peek_for_http_request(&mut rx2, b"PO".to_vec(), 8, PEEK_BUDGET).await;
+        assert_eq!(buf, b"POST / HTTP/1.1\r\n\r\nbody");
         let buf = peek_for_http_request(
             &mut rx,
             b"GE".to_vec(),

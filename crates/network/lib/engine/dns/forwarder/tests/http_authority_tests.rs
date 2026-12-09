@@ -26,6 +26,7 @@ use crate::secrets::handler::SecretsHandler;
 // A public address in synthetic replies; no connection is made to it.
 const PUBLIC: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -156,6 +157,82 @@ fn h2_request(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
     ]);
     request.extend_from_slice(&headers);
     request
+}
+
+fn proxy(
+    fixture: &TtlZeroFixture,
+    target: SocketAddr,
+    from_guest: mpsc::Receiver<Bytes>,
+    to_guest: mpsc::Sender<Bytes>,
+) -> JoinHandle<()> {
+    tokio::spawn(
+        TcpProxy::new(
+            None,
+            SocketAddr::new(PUBLIC.into(), 80),
+            UpstreamTcpTarget::direct(target),
+            from_guest,
+            to_guest,
+            fixture.forwarder.shared.clone(),
+            fixture.forwarder.network_policy.clone(),
+            Arc::new(SecretsConfig::default()),
+            None,
+            true,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            watch::channel(Some(fixture.forwarder.clone())).1,
+        )
+        .run(),
+    )
+}
+
+/// Open a new connection after the binding expired and send `chunks` as the
+/// first flight. Returns what an upstream listener received (`None` if never
+/// dialed) and what the guest received.
+async fn connect_after_expiry(
+    fixture: &TtlZeroFixture,
+    chunks: &[&[u8]],
+) -> (Option<Vec<u8>>, Vec<u8>) {
+    fixture
+        .forwarder
+        .shared
+        .set_http_config(microsandbox_types::HttpConfig {
+            deny_response: true,
+            ..Default::default()
+        });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let total = chunks.iter().map(|chunk| chunk.len()).sum();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut received = vec![0; total];
+        stream.read_exact(&mut received).await.unwrap();
+        stream.write_all(RESPONSE).await.unwrap();
+        received
+    });
+    let (from_guest, guest_rx) = mpsc::channel(chunks.len());
+    let (guest_tx, mut to_guest) = mpsc::channel(8);
+    fixture.expire().await;
+    let relay = proxy(fixture, target, guest_rx, guest_tx);
+    for chunk in chunks {
+        from_guest
+            .send(Bytes::copy_from_slice(chunk))
+            .await
+            .unwrap();
+    }
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(bytes) = to_guest.recv().await {
+            response.extend_from_slice(&bytes);
+        }
+    })
+    .await
+    .unwrap();
+    relay.await.unwrap();
+    let upstream = tokio::time::timeout(Duration::from_millis(200), server)
+        .await
+        .ok()
+        .map(|received| received.unwrap());
+    (upstream, response)
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -339,4 +416,62 @@ async fn http_authority_ttl_zero_http2_refreshes_authority() {
 
     assert!(!handler.substitute(&request).await.unwrap().is_empty());
     assert_eq!(fixture.hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn http_authority_new_connection_after_expiry_revalidates_fragmented_host() {
+    let fixture = TtlZeroFixture::new().await;
+
+    let (upstream, response) = connect_after_expiry(
+        &fixture,
+        &[b"GE", b"T / HTTP/1.1\r\nHo", b"st: example.com\r\n\r\n"],
+    )
+    .await;
+
+    assert_eq!(upstream.as_deref(), Some(REQUEST));
+    assert_eq!(response, RESPONSE);
+}
+
+#[tokio::test]
+async fn http_authority_new_connection_after_expiry_buffers_headers_past_peek_size() {
+    let fixture = TtlZeroFixture::new().await;
+    let mut request = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Pad: ".to_vec();
+    request.extend(std::iter::repeat_n(b'a', 20_000));
+    request.extend_from_slice(b"\r\n\r\n");
+    let chunks: Vec<&[u8]> = request.chunks(4096).collect();
+
+    let (upstream, response) = connect_after_expiry(&fixture, &chunks).await;
+
+    assert_eq!(upstream, Some(request));
+    assert_eq!(response, RESPONSE);
+}
+
+#[tokio::test]
+async fn http_authority_new_connection_after_expiry_denies_disallowed_host_without_dns() {
+    let fixture = TtlZeroFixture::new().await;
+
+    let (upstream, response) = connect_after_expiry(
+        &fixture,
+        &[b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n"],
+    )
+    .await;
+
+    assert_eq!(upstream, None);
+    assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+    assert_eq!(fixture.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn http_authority_new_connection_after_expiry_denies_duplicate_host() {
+    let fixture = TtlZeroFixture::new().await;
+
+    let (upstream, response) = connect_after_expiry(
+        &fixture,
+        &[b"GET / HTTP/1.1\r\nHost: example.com\r\nHost: example.com\r\n\r\n"],
+    )
+    .await;
+
+    assert_eq!(upstream, None);
+    assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+    assert_eq!(fixture.hits.load(Ordering::SeqCst), 1);
 }
