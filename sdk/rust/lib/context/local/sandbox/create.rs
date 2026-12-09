@@ -48,6 +48,8 @@ use microsandbox_image::{
     PullResult, Reference, Registry, RootfsMaterialization, ext4, tree,
 };
 use microsandbox_runtime::ipc::SandboxSocketPaths;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use microsandbox_runtime::ipc::{lifecycle_lock_path, try_acquire_lifecycle_guard};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Set, Statement,
     sea_query::Expr,
@@ -55,6 +57,8 @@ use sea_orm::{
 use tokio::sync::Mutex;
 
 use super::LocalContext;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::{process_exit::RuntimeExit, signals::capture_run_exit};
 use crate::agent::AgentClient;
 use crate::config::RegistryOptions;
 use crate::context::Context;
@@ -2159,6 +2163,8 @@ impl LocalContext {
                 Self::stop_sandbox_for_replacement(
                     pools,
                     &model,
+                    run_dir,
+                    &socket_paths,
                     config.replace_with_timeout,
                     local,
                 )
@@ -2171,11 +2177,17 @@ impl LocalContext {
                 std::time::Duration::from_secs(5),
             )
             .await?;
-            if Self::load_latest_run(pools.read(), model.id)
-                .await?
+            let latest = Self::load_latest_run(pools.read(), model.id).await?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let still_running = match proven_runtime(latest.as_ref(), run_dir, &config.spec.name)? {
+                Some(runtime) => !runtime.has_exited()?,
+                None => false,
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let still_running = latest
                 .and_then(|run| run.pid)
-                .is_some_and(Self::pid_is_alive)
-            {
+                .is_some_and(Self::pid_is_alive);
+            if still_running {
                 return Err(MicrosandboxError::SandboxStillRunning(format!(
                     "cannot replace sandbox {:?}: its recorded runtime process is still alive",
                     config.spec.name
@@ -2271,15 +2283,122 @@ impl LocalContext {
     /// Replaces the previous "wait 30s and give up" behavior, which spun
     /// the full timeout when libkrun's SIGTERM handler did a slow
     /// graceful shutdown.
+    ///
+    /// On Linux and macOS only a PID proven to still be the registered runtime
+    /// is signaled: a runtime that crashed before its exit observer ran leaves
+    /// a stale PID which the OS may have reused for an unrelated process.
     async fn stop_sandbox_for_replacement(
         pools: &DbPools,
         sandbox: &sandbox_entity::Model,
+        run_dir: &Path,
+        socket_paths: &SandboxSocketPaths,
         grace: std::time::Duration,
         local: Option<&Self>,
     ) -> MicrosandboxResult<()> {
         let run = Self::load_active_run(pools.read(), sandbox.id).await?;
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Self::stop_proven_runtime_for_replacement(
+            sandbox,
+            run.as_ref(),
+            run_dir,
+            socket_paths,
+            grace,
+            local,
+        )
+        .await?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (run_dir, socket_paths);
+            Self::stop_recorded_pids_for_replacement(sandbox, run.as_ref(), grace, local).await?;
+        }
+
+        Self::mark_sandbox_stopped_for_replacement(
+            pools.write(),
+            sandbox.id,
+            run.as_ref().map(|model| model.id),
+        )
+        .await
+    }
+
+    /// Stop the prior runtime through a handle pinned to its process instance.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn stop_proven_runtime_for_replacement(
+        sandbox: &sandbox_entity::Model,
+        run: Option<&run_entity::Model>,
+        run_dir: &Path,
+        socket_paths: &SandboxSocketPaths,
+        grace: std::time::Duration,
+        local: Option<&Self>,
+    ) -> MicrosandboxResult<()> {
+        let name = &sandbox.name;
+        let Some(runtime) = proven_runtime(run, run_dir, name)? else {
+            // An unproven PID is never signaled. Current runtimes hold the lifecycle
+            // lock for their whole generation, and legacy runtimes own a socket, so
+            // fence both before treating the prior runtime as gone.
+            let uncertain = || {
+                MicrosandboxError::SandboxStillRunning(format!(
+                    "cannot replace sandbox {name:?}: cannot prove runtime ownership"
+                ))
+            };
+            let _owner = try_acquire_lifecycle_guard(run_dir, name)?.ok_or_else(uncertain)?;
+            if socket_paths.may_be_live().await? {
+                return Err(uncertain());
+            }
+            return Ok(());
+        };
+
+        // Polite phase: request shutdown and wait up to `grace` for graceful exit.
+        if !grace.is_zero() {
+            let deadline = tokio::time::Instant::now() + grace;
+            // The guest shutdown handler flushes dirty disks. Sending the host
+            // process SIGTERM first can discard an already returned guest write.
+            let requested = if let Some(local) = local
+                && sandbox.status == SandboxStatus::Running
+            {
+                matches!(
+                    tokio::time::timeout_at(
+                        deadline,
+                        local.request_agent_shutdown(name, sandbox.id)
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
+            } else {
+                false
+            };
+            if !requested {
+                let _ = runtime.send_signal(libc::SIGTERM);
+            }
+            wait_for_runtime_exit(&runtime, deadline).await?;
+        }
+
+        // SIGKILL the same process instance if it is still alive, then prove it
+        // exited before deterministic sockets or storage can be reused.
+        if !runtime.has_exited()?
+            && let Err(error) = runtime.send_signal(libc::SIGKILL)
+            && !runtime.has_exited()?
+        {
+            return Err(error.into());
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        if !wait_for_runtime_exit(&runtime, deadline).await? {
+            return Err(MicrosandboxError::SandboxStillRunning(format!(
+                "cannot replace sandbox {name:?}: runtime did not exit after SIGKILL"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stop the prior runtime by its recorded PID.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    async fn stop_recorded_pids_for_replacement(
+        sandbox: &sandbox_entity::Model,
+        run: Option<&run_entity::Model>,
+        grace: std::time::Duration,
+        local: Option<&Self>,
+    ) -> MicrosandboxResult<()> {
         let pids: Vec<i32> = run
-            .as_ref()
             .and_then(|model| model.pid)
             .filter(|pid| Self::pid_is_alive(*pid))
             .into_iter()
@@ -2334,13 +2453,7 @@ impl LocalContext {
                 )));
             }
         }
-
-        Self::mark_sandbox_stopped_for_replacement(
-            pools.write(),
-            sandbox.id,
-            run.as_ref().map(|model| model.id),
-        )
-        .await
+        Ok(())
     }
 
     /// Mark the replaced sandbox row (and its run, when any) stopped.
@@ -2392,6 +2505,7 @@ impl LocalContext {
     }
 
     /// Poll until every pid has exited or `timeout` elapses.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     async fn wait_for_pids_to_exit(pids: &[i32], timeout: std::time::Duration) {
         let start = std::time::Instant::now();
         let poll_interval = std::time::Duration::from_millis(50);
@@ -2495,8 +2609,18 @@ impl LocalContext {
         if !creation::pending(pools.write(), model.id).await? {
             return Ok(());
         }
-        Self::stop_sandbox_for_replacement(pools, &model, config.replace_with_timeout, None)
-            .await?;
+        let run_dir = self.config().run_dir();
+        let socket_paths =
+            SandboxSocketPaths::in_sandboxes_dir(&run_dir, &self.sandboxes_dir(), &model.name);
+        Self::stop_sandbox_for_replacement(
+            pools,
+            &model,
+            &run_dir,
+            &socket_paths,
+            config.replace_with_timeout,
+            None,
+        )
+        .await?;
         let _lineage =
             crate::snapshot::lineage::lock_source(&self.config().run_dir(), &model.name).await?;
         let _runtime = crate::runtime::acquire_sandbox_lifecycle_guard(
@@ -2842,6 +2966,37 @@ async fn open_transition_lock(run_dir: &Path, name: &str) -> MicrosandboxResult<
 
 fn sandbox_transition_lock_path(run_dir: &Path, name: &str) -> PathBuf {
     microsandbox_runtime::ipc::sandbox_transition_lock_path(run_dir, name)
+}
+
+/// Pin the recorded runtime only when its process still holds the sandbox lifecycle lock.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn proven_runtime(
+    run: Option<&run_entity::Model>,
+    run_dir: &Path,
+    name: &str,
+) -> std::io::Result<Option<RuntimeExit>> {
+    match capture_run_exit(run, &lifecycle_lock_path(run_dir, name)) {
+        // A recycled PID may belong to another user; it is not proven to be the runtime.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
+        result => result,
+    }
+}
+
+/// Poll the pinned runtime until it exits or `deadline` passes; returns whether it exited.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn wait_for_runtime_exit(
+    runtime: &RuntimeExit,
+    deadline: tokio::time::Instant,
+) -> std::io::Result<bool> {
+    loop {
+        if runtime.has_exited()? {
+            return Ok(true);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
