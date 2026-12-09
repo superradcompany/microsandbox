@@ -10,9 +10,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 use super::LocalContext;
 use crate::sandbox::{SandboxStatus, remove_dir_if_exists};
-use crate::secret_store::managed::{
-    cleanup_managed_refs_for_local, collect_managed_refs_from_row_jsons,
-};
+use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -207,7 +205,7 @@ impl LocalContext {
                     .try_get::<Option<String>>("", "caller_config_overrides")
                     .ok()
                     .flatten();
-                collect_managed_refs_from_row_jsons(
+                ManagedSecretRefs::from_row(
                     config.as_deref(),
                     active_config.as_deref(),
                     caller_config_overrides.as_deref(),
@@ -251,7 +249,7 @@ impl LocalContext {
             })
             .await?;
 
-        cleanup_managed_refs_for_local(self, managed_refs).await;
+        self.managed_secrets().cleanup(managed_refs).await;
 
         Ok(())
     }

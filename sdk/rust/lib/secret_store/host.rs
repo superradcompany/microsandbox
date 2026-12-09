@@ -3,7 +3,7 @@
 #[cfg(all(feature = "local", feature = "net"))]
 use zeroize::Zeroizing;
 
-use super::backend::{SecretNamespace, SecretStore, reject_managed_reference};
+use super::backend::{SecretNamespace, SecretStore};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -25,7 +25,7 @@ impl HostSecretStore {
     ///
     /// References starting with the reserved `msb-managed/` prefix are rejected.
     pub fn set(reference: &str, value: &str) -> MicrosandboxResult<()> {
-        reject_managed_reference(reference)?;
+        SecretStore::verify_user_reference(reference)?;
         if value.is_empty() {
             return Err(MicrosandboxError::InvalidConfig(
                 "secret store value must not be empty".to_string(),
@@ -43,7 +43,7 @@ impl HostSecretStore {
     ///
     /// References starting with the reserved `msb-managed/` prefix are rejected.
     pub fn remove(reference: &str) -> MicrosandboxResult<()> {
-        reject_managed_reference(reference)?;
+        SecretStore::verify_user_reference(reference)?;
 
         let store = SecretStore::from_env()?;
 

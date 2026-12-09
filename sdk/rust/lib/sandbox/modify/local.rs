@@ -43,13 +43,9 @@ use crate::runtime::spawn::{
     DiskReservations, probe_added_disks, reserve_added_disks, validate_disk_attachments,
 };
 use crate::sandbox::resize;
-use crate::secret_store::SecretStore;
-use crate::secret_store::managed::{
-    StagedManagedSecrets, cleanup_managed_refs_for_local, collect_managed_refs_from_config,
-    reject_caller_managed_refs_in_patch, stage_patch_secrets_for_modify,
-};
 #[cfg(feature = "net")]
-use crate::secret_store::resolve_secret_source;
+use crate::secret_store::LocalSecretResolver;
+use crate::secret_store::{ManagedSecretRefs, SecretStore, StagedManagedSecrets};
 use crate::volume::{lock_volume_name, validate_volume_name};
 use crate::{LocalContext, MicrosandboxError, MicrosandboxResult};
 
@@ -485,7 +481,7 @@ pub(super) async fn dry_run(
     }
 
     if let Err(MicrosandboxError::InvalidConfig(message)) =
-        reject_caller_managed_refs_in_patch(&builder.patch)
+        ManagedSecretRefs::verify_patch(&builder.patch)
     {
         plan.conflicts.push(ModificationConflict {
             field: secret_plan::SECRET_FIELD.to_string(),
@@ -742,15 +738,15 @@ pub(super) async fn apply(
         .as_ref()
         .filter(|_| track_resize)
         .map(|_| Vec::new());
-    let before_managed_refs = {
-        let mut refs = collect_managed_refs_from_config(&config);
-        if let Some(active) = active.as_ref() {
-            refs.extend(collect_managed_refs_from_config(active));
-        }
-        refs
-    };
+    let mut before_managed_refs = ManagedSecretRefs::from_config(&config);
+    if let Some(active) = active.as_ref() {
+        before_managed_refs.extend_from_config(active);
+    }
     let mut staged_secrets = if let Some(local) = local {
-        stage_patch_secrets_for_modify(local, &config, active.as_ref(), &mut builder.patch).await?
+        local
+            .managed_secrets()
+            .stage_modify(&config, active.as_ref(), &mut builder.patch)
+            .await?
     } else {
         StagedManagedSecrets::empty()
     };
@@ -1156,7 +1152,10 @@ pub(super) async fn apply(
             staged_secrets.rollback().await;
         } else if restart_restored_previous {
             if let Some(local) = local {
-                cleanup_managed_refs_for_local(local, newly_staged_refs).await;
+                local
+                    .managed_secrets()
+                    .cleanup(ManagedSecretRefs::from(newly_staged_refs))
+                    .await;
             }
         } else if restart_required
             && let Some(local) = local
@@ -1164,9 +1163,9 @@ pub(super) async fn apply(
         {
             // Desired config stayed on the new refs while the sandbox is stopped and active_config
             // is cleared; reclaim superseded previous refs so they do not leak.
-            let retained = collect_managed_refs_from_config(&config);
-            let stale: Vec<String> = before_managed_refs.difference(&retained).cloned().collect();
-            cleanup_managed_refs_for_local(local, stale).await;
+            let retained = ManagedSecretRefs::from_config(&config);
+            let stale = before_managed_refs.difference(&retained);
+            local.managed_secrets().cleanup(stale).await;
         }
         return Err(error);
     }
@@ -1175,18 +1174,15 @@ pub(super) async fn apply(
     if let Some(local) = local
         && !before_managed_refs.is_empty()
     {
-        let mut retained_managed_refs = collect_managed_refs_from_config(&config);
+        let mut retained_managed_refs = ManagedSecretRefs::from_config(&config);
         if !stopped_status(status)
             && !restart_required
             && let Some(active) = active.as_ref()
         {
-            retained_managed_refs.extend(collect_managed_refs_from_config(active));
+            retained_managed_refs.extend_from_config(active);
         }
-        let stale_refs: Vec<String> = before_managed_refs
-            .difference(&retained_managed_refs)
-            .cloned()
-            .collect();
-        cleanup_managed_refs_for_local(local, stale_refs).await;
+        let stale_refs = before_managed_refs.difference(&retained_managed_refs);
+        local.managed_secrets().cleanup(stale_refs).await;
     }
 
     plan.applied = true;
@@ -1960,7 +1956,8 @@ async fn resolve_secret_source_value_with_store(
                 Some(store) => store.clone(),
                 None => SecretStore::from_env()?,
             };
-            resolve_secret_source(source, store)
+            LocalSecretResolver::new(store)
+                .resolve_source(source)
                 .await
                 .map(|value| value.as_str().to_owned())
                 .map_err(|error| {

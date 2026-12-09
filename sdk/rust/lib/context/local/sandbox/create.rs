@@ -77,11 +77,7 @@ use crate::sandbox::{
     remove_dir_if_exists, validate_env, validate_guest_workdir, validate_hostname, validate_labels,
     validate_sandbox_name, validate_volume_mounts, validate_workdir,
 };
-use crate::secret_store::backend::SecretStoreMode;
-use crate::secret_store::managed::{
-    cleanup_managed_refs_for_local, collect_managed_refs_from_row_jsons,
-    stage_config_secrets_for_create, validate_config_secret_inputs,
-};
+use crate::secret_store::{ManagedSecretRefs, SecretStoreMode};
 use crate::timing::{self, TARGET};
 use crate::{MicrosandboxError, MicrosandboxResult};
 use cleanup::CreationCleanup;
@@ -261,7 +257,7 @@ impl LocalContext {
                 .map(|image| crate::SandboxConfigPatch::from_image(&image.pull_result.config)),
         )?;
         // Reject caller-supplied msb-managed/ references before any restore staging or catalog work.
-        validate_config_secret_inputs(&config, config.branch_source.is_some())?;
+        ManagedSecretRefs::verify_create_inputs(&config, config.branch_source.is_some())?;
         config.apply_rootfs_defaults(&self.config().sandbox_defaults.oci)?;
         super::super::host_paths::resolve_host_paths(&mut config)?;
 
@@ -495,8 +491,10 @@ impl LocalContext {
         Box::pin(self.recover_replacement(&config.spec.name, None)).await?;
 
         let is_branch = config.branch_source.is_some();
-        let mut staged_secrets =
-            stage_config_secrets_for_create(self, &mut config, is_branch).await?;
+        let mut staged_secrets = self
+            .managed_secrets()
+            .stage_create(&mut config, is_branch)
+            .await?;
 
         let reserved = Box::pin(async {
             if config.replace_existing {
@@ -1401,7 +1399,7 @@ impl LocalContext {
                 .one(write_db)
                 .await?
                 .map(|model| {
-                    collect_managed_refs_from_row_jsons(
+                    ManagedSecretRefs::from_row(
                         Some(&model.config),
                         model.active_config.as_deref(),
                         model.caller_config_overrides.as_deref(),
@@ -1416,7 +1414,7 @@ impl LocalContext {
             )
             .map_err(MicrosandboxError::Runtime)?;
             Self::delete_sandbox_record(write_db, sandbox_id).await?;
-            cleanup_managed_refs_for_local(self, managed_refs).await;
+            self.managed_secrets().cleanup(managed_refs).await;
         }
         Ok(())
     }

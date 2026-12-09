@@ -32,6 +32,45 @@ impl LocalSecretResolver {
     pub(crate) fn new(store: SecretStore) -> Self {
         Self { store }
     }
+
+    /// Resolve network secret sources without blocking async worker threads on secret-store I/O.
+    pub(crate) async fn resolve_network(
+        self,
+        network: NetworkConfig,
+    ) -> MicrosandboxResult<ResolvedNetworkConfig> {
+        let resolved = if network.uses_store_secret_source() {
+            task::spawn_blocking(move || network.resolve(&self))
+                .await
+                .map_err(|error| {
+                    MicrosandboxError::Runtime(format!("secret resolution task failed: {error}"))
+                })?
+        } else {
+            network.resolve(&self)
+        };
+
+        resolved.map_err(|error| MicrosandboxError::InvalidConfig(error.to_string()))
+    }
+
+    /// Resolve one secret source, offloading secret-store lookups to a blocking thread.
+    pub(crate) async fn resolve_source(
+        &self,
+        source: &SecretSource,
+    ) -> Result<Zeroizing<String>, NetworkSecretResolveError> {
+        match source {
+            SecretSource::Env { .. } => EnvNetworkSecretResolver.resolve(source),
+            SecretSource::Store { reference } => {
+                let store = self.store.clone();
+                let reference = reference.clone();
+
+                task::spawn_blocking(move || store.resolve_reference(&reference))
+                    .await
+                    .map_err(|error| NetworkSecretResolveError::ResolutionFailed {
+                        message: format!("secret resolution task failed: {error}"),
+                    })?
+                    .map_err(|message| NetworkSecretResolveError::ResolutionFailed { message })
+            }
+        }
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -54,49 +93,6 @@ impl NetworkSecretResolver for LocalSecretResolver {
 }
 
 //--------------------------------------------------------------------------------------------------
-// Functions
-//--------------------------------------------------------------------------------------------------
-
-/// Resolve network secret sources without blocking async worker threads on secret-store I/O.
-pub(crate) async fn resolve_network_config(
-    network: NetworkConfig,
-    store: SecretStore,
-) -> MicrosandboxResult<ResolvedNetworkConfig> {
-    let resolver = LocalSecretResolver::new(store);
-    let resolved = if network.uses_store_secret_source() {
-        task::spawn_blocking(move || network.resolve(&resolver))
-            .await
-            .map_err(|error| {
-                MicrosandboxError::Runtime(format!("secret resolution task failed: {error}"))
-            })?
-    } else {
-        network.resolve(&resolver)
-    };
-
-    resolved.map_err(|error| MicrosandboxError::InvalidConfig(error.to_string()))
-}
-
-/// Resolve one secret source, offloading secret-store lookups to a blocking thread.
-pub(crate) async fn resolve_secret_source(
-    source: &SecretSource,
-    store: SecretStore,
-) -> Result<Zeroizing<String>, NetworkSecretResolveError> {
-    match source {
-        SecretSource::Env { .. } => EnvNetworkSecretResolver.resolve(source),
-        SecretSource::Store { reference } => {
-            let reference = reference.clone();
-
-            task::spawn_blocking(move || store.resolve_reference(&reference))
-                .await
-                .map_err(|error| NetworkSecretResolveError::ResolutionFailed {
-                    message: format!("secret resolution task failed: {error}"),
-                })?
-                .map_err(|message| NetworkSecretResolveError::ResolutionFailed { message })
-        }
-    }
-}
-
-//--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
 
@@ -106,7 +102,7 @@ mod tests {
     use microsandbox_types::SecretSource;
     use serde_json::json;
 
-    use super::{LocalSecretResolver, resolve_network_config, resolve_secret_source};
+    use super::LocalSecretResolver;
     #[cfg(feature = "keyring")]
     use crate::HostSecretStore;
     use crate::secret_store::backend::{SecretNamespace, SecretStore};
@@ -114,12 +110,10 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn async_store_resolution_runs_on_current_thread_runtime_and_validates_references() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SecretStore::file(dir.path().join("secrets"));
+        let resolver = LocalSecretResolver::new(SecretStore::file(dir.path().join("secrets")));
 
         let invalid = SecretSource::store("bad\0reference");
-        let error = resolve_secret_source(&invalid, store.clone())
-            .await
-            .unwrap_err();
+        let error = resolver.resolve_source(&invalid).await.unwrap_err();
         assert!(error.to_string().contains("null byte"));
 
         let config: NetworkConfig = serde_json::from_value(json!({
@@ -132,7 +126,8 @@ mod tests {
         }))
         .unwrap();
         assert!(config.uses_store_secret_source());
-        let error = resolve_network_config(config, store).await.unwrap_err();
+
+        let error = resolver.resolve_network(config).await.unwrap_err();
         assert!(error.to_string().contains("null byte"));
     }
 
@@ -211,23 +206,17 @@ mod tests {
         }))
         .unwrap();
         let saved = serde_json::to_value(&config).unwrap();
-        let store = SecretStore::from_env().unwrap();
+        let resolver = LocalSecretResolver::new(SecretStore::from_env().unwrap());
 
-        assert!(
-            config
-                .clone()
-                .resolve(&LocalSecretResolver::new(store.clone()))
-                .is_err()
-        );
+        assert!(config.clone().resolve(&resolver).is_err());
+
         for value in [
             "disposable-secret-before-rotation",
             "disposable-secret-after-rotation",
         ] {
             HostSecretStore::set(&reference, value).unwrap();
-            let resolved = config
-                .clone()
-                .resolve(&LocalSecretResolver::new(store.clone()))
-                .unwrap();
+
+            let resolved = config.clone().resolve(&resolver).unwrap();
             let launch = serde_json::to_value(&resolved).unwrap();
             assert_eq!(launch["config"]["secrets"]["secrets"][0]["value"], value);
             assert!(launch["outbound_proxy"].to_string().contains(value));
@@ -238,10 +227,8 @@ mod tests {
 
         HostSecretStore::remove(&reference).unwrap();
         HostSecretStore::remove(&reference).unwrap();
-        let error = config
-            .resolve(&LocalSecretResolver::new(store))
-            .unwrap_err()
-            .to_string();
+
+        let error = config.resolve(&resolver).unwrap_err().to_string();
         assert!(error.contains("was not found"));
         assert!(!error.contains("disposable-secret"));
     }

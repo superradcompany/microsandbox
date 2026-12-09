@@ -5,7 +5,9 @@ mod file;
 mod host;
 pub(crate) mod keyring;
 #[cfg(feature = "local")]
-pub(crate) mod managed;
+mod managed;
+#[cfg(feature = "local")]
+mod managed_refs;
 #[cfg(all(feature = "local", feature = "net"))]
 mod resolver;
 
@@ -19,6 +21,10 @@ pub use host::HostSecretStore;
 pub use managed::register_runtime_secret_cleaner;
 
 #[cfg(feature = "local")]
-pub(crate) use backend::SecretStore;
+pub(crate) use backend::{SecretStore, SecretStoreMode};
+#[cfg(feature = "local")]
+pub(crate) use managed::{LocalManagedSecrets, ManagedSecretStore, StagedManagedSecrets};
+#[cfg(feature = "local")]
+pub(crate) use managed_refs::ManagedSecretRefs;
 #[cfg(all(feature = "local", feature = "net"))]
-pub(crate) use resolver::{resolve_network_config, resolve_secret_source};
+pub(crate) use resolver::LocalSecretResolver;

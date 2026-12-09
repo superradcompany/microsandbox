@@ -18,7 +18,7 @@ use std::{
     fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use microsandbox_utils::private_file;
@@ -45,16 +45,24 @@ const MAX_SECRET_BYTES: usize = 1024 * 1024;
 //--------------------------------------------------------------------------------------------------
 
 /// File-backed secret store rooted under a local backend's `secrets/` directory.
-pub(crate) struct FileSecretStore;
+#[derive(Debug, Clone)]
+pub(crate) struct FileSecretStore {
+    secrets_dir: PathBuf,
+}
 
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
 
 impl FileSecretStore {
+    /// Construct a file-backed store rooted at `secrets_dir`.
+    pub(crate) fn new(secrets_dir: PathBuf) -> Self {
+        Self { secrets_dir }
+    }
+
     /// Atomically store `value` under `reference` inside `secrets_dir/<namespace>/`.
     pub(crate) fn set(
-        secrets_dir: &Path,
+        &self,
         namespace: SecretNamespace,
         reference: &str,
         value: &[u8],
@@ -65,7 +73,7 @@ impl FileSecretStore {
             ));
         }
 
-        let (_root_dir, ns_dir) = ensure_verified_namespace_dir(secrets_dir, namespace)?;
+        let (_root_dir, ns_dir) = self.ensure_verified_namespace_dir(namespace)?;
         let target_name = entry_filename(reference);
         let tmp_name = format!(".tmp.{:032x}", rand::random::<u128>());
 
@@ -76,7 +84,7 @@ impl FileSecretStore {
         #[cfg(not(unix))]
         {
             let _ = &ns_dir;
-            let ns_path = secrets_dir.join(namespace.subdir());
+            let ns_path = self.secrets_dir.join(namespace.subdir());
             let target = ns_path.join(&target_name);
             reject_existing_non_regular_file(&target)?;
 
@@ -132,12 +140,11 @@ impl FileSecretStore {
     /// Read `reference` from `secrets_dir/<namespace>/`, refusing symlinks and unsafe permissions.
     #[cfg(any(test, feature = "local"))]
     pub(crate) fn get(
-        secrets_dir: &Path,
+        &self,
         namespace: SecretNamespace,
         reference: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-        let Some((_root_dir, ns_dir)) =
-            open_existing_verified_namespace_dir(secrets_dir, namespace)?
+        let Some((_root_dir, ns_dir)) = self.open_existing_verified_namespace_dir(namespace)?
         else {
             return Ok(None);
         };
@@ -156,7 +163,7 @@ impl FileSecretStore {
         #[cfg(not(unix))]
         let file = {
             let _ = &ns_dir;
-            let target = secrets_dir.join(namespace.subdir()).join(&target_name);
+            let target = self.secrets_dir.join(namespace.subdir()).join(&target_name);
             match open_regular_no_follow(&target) {
                 Ok(Some(file)) => file,
                 Ok(None) => return Ok(None),
@@ -182,17 +189,13 @@ impl FileSecretStore {
                 "private secret file for `{reference}` exceeds the {MAX_SECRET_BYTES}-byte limit"
             ));
         }
+
         Ok(Some(buffer))
     }
 
     /// Remove `reference` from `secrets_dir/<namespace>/`. Removing a missing entry succeeds.
-    pub(crate) fn remove(
-        secrets_dir: &Path,
-        namespace: SecretNamespace,
-        reference: &str,
-    ) -> Result<(), String> {
-        let Some((_root_dir, ns_dir)) =
-            open_existing_verified_namespace_dir(secrets_dir, namespace)?
+    pub(crate) fn remove(&self, namespace: SecretNamespace, reference: &str) -> Result<(), String> {
+        let Some((_root_dir, ns_dir)) = self.open_existing_verified_namespace_dir(namespace)?
         else {
             return Ok(());
         };
@@ -205,7 +208,7 @@ impl FileSecretStore {
         #[cfg(not(unix))]
         {
             let _ = &ns_dir;
-            let target = secrets_dir.join(namespace.subdir()).join(&target_name);
+            let target = self.secrets_dir.join(namespace.subdir()).join(&target_name);
             reject_existing_non_regular_file(&target)?;
             match fs::remove_file(&target) {
                 Ok(()) => Ok(()),
@@ -214,6 +217,83 @@ impl FileSecretStore {
                     "failed to remove private secret file for `{reference}`: {error}"
                 )),
             }
+        }
+    }
+
+    fn ensure_verified_namespace_dir(
+        &self,
+        namespace: SecretNamespace,
+    ) -> Result<(File, File), String> {
+        let created_root = !verify_existing_dir(&self.secrets_dir)?;
+        if created_root {
+            private_file::create_private_dir_all(&self.secrets_dir).map_err(|error| {
+                format!(
+                    "failed to create secrets directory `{}`: {error}",
+                    self.secrets_dir.display()
+                )
+            })?;
+        }
+
+        let root_dir = open_verified_dir(&self.secrets_dir)?;
+        #[cfg(unix)]
+        if created_root {
+            root_dir.sync_all().map_err(|error| {
+                format!(
+                    "failed to sync secrets directory `{}`: {error}",
+                    self.secrets_dir.display()
+                )
+            })?;
+            unix_sync_parent_dir(&self.secrets_dir)?;
+        }
+
+        #[cfg(unix)]
+        {
+            let ns_dir = unix_ensure_subdir(&root_dir, &self.secrets_dir, namespace.subdir())?;
+            Ok((root_dir, ns_dir))
+        }
+        #[cfg(not(unix))]
+        {
+            let namespace_dir = self.secrets_dir.join(namespace.subdir());
+            if !verify_existing_dir(&namespace_dir)? {
+                private_file::create_private_dir_all(&namespace_dir).map_err(|error| {
+                    format!(
+                        "failed to create secret store directory `{}`: {error}",
+                        namespace_dir.display()
+                    )
+                })?;
+            }
+            let ns_dir = open_verified_dir(&namespace_dir)?;
+            Ok((root_dir, ns_dir))
+        }
+    }
+
+    fn open_existing_verified_namespace_dir(
+        &self,
+        namespace: SecretNamespace,
+    ) -> Result<Option<(File, File)>, String> {
+        if !verify_existing_dir(&self.secrets_dir)? {
+            return Ok(None);
+        }
+
+        let root_dir = open_verified_dir(&self.secrets_dir)?;
+
+        #[cfg(unix)]
+        {
+            let Some(ns_dir) =
+                unix_open_existing_subdir(&root_dir, &self.secrets_dir, namespace.subdir())?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((root_dir, ns_dir)))
+        }
+        #[cfg(not(unix))]
+        {
+            let namespace_dir = self.secrets_dir.join(namespace.subdir());
+            if !verify_existing_dir(&namespace_dir)? {
+                return Ok(None);
+            }
+            let ns_dir = open_verified_dir(&namespace_dir)?;
+            Ok(Some((root_dir, ns_dir)))
         }
     }
 }
@@ -232,84 +312,9 @@ pub(super) fn entry_filename(reference: &str) -> String {
     hex
 }
 
-fn ensure_verified_namespace_dir(
-    secrets_dir: &Path,
-    namespace: SecretNamespace,
-) -> Result<(File, File), String> {
-    let created_root = !validate_existing_dir(secrets_dir)?;
-    if created_root {
-        private_file::create_private_dir_all(secrets_dir).map_err(|error| {
-            format!(
-                "failed to create secrets directory `{}`: {error}",
-                secrets_dir.display()
-            )
-        })?;
-    }
-
-    let root_dir = open_verified_dir(secrets_dir)?;
-    #[cfg(unix)]
-    if created_root {
-        root_dir.sync_all().map_err(|error| {
-            format!(
-                "failed to sync secrets directory `{}`: {error}",
-                secrets_dir.display()
-            )
-        })?;
-        unix_sync_parent_dir(secrets_dir)?;
-    }
-
-    #[cfg(unix)]
-    {
-        let ns_dir = unix_ensure_subdir(&root_dir, secrets_dir, namespace.subdir())?;
-        Ok((root_dir, ns_dir))
-    }
-    #[cfg(not(unix))]
-    {
-        let namespace_dir = secrets_dir.join(namespace.subdir());
-        if !validate_existing_dir(&namespace_dir)? {
-            private_file::create_private_dir_all(&namespace_dir).map_err(|error| {
-                format!(
-                    "failed to create secret store directory `{}`: {error}",
-                    namespace_dir.display()
-                )
-            })?;
-        }
-        let ns_dir = open_verified_dir(&namespace_dir)?;
-        Ok((root_dir, ns_dir))
-    }
-}
-
-fn open_existing_verified_namespace_dir(
-    secrets_dir: &Path,
-    namespace: SecretNamespace,
-) -> Result<Option<(File, File)>, String> {
-    if !validate_existing_dir(secrets_dir)? {
-        return Ok(None);
-    }
-    let root_dir = open_verified_dir(secrets_dir)?;
-
-    #[cfg(unix)]
-    {
-        let Some(ns_dir) = unix_open_existing_subdir(&root_dir, secrets_dir, namespace.subdir())?
-        else {
-            return Ok(None);
-        };
-        Ok(Some((root_dir, ns_dir)))
-    }
-    #[cfg(not(unix))]
-    {
-        let namespace_dir = secrets_dir.join(namespace.subdir());
-        if !validate_existing_dir(&namespace_dir)? {
-            return Ok(None);
-        }
-        let ns_dir = open_verified_dir(&namespace_dir)?;
-        Ok(Some((root_dir, ns_dir)))
-    }
-}
-
 /// Returns `Ok(true)` if `path` exists as a real directory, `Ok(false)` if absent, or `Err`
 /// if it is a symlink, reparse point, or non-directory.
-fn validate_existing_dir(path: &Path) -> Result<bool, String> {
+fn verify_existing_dir(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
@@ -747,52 +752,45 @@ mod tests {
     fn round_trips_and_separates_user_and_managed_namespaces() {
         let dir = tempfile::tempdir().unwrap();
         let secrets_dir = dir.path().join("secrets");
+        let store = FileSecretStore::new(secrets_dir.clone());
 
         assert!(
-            FileSecretStore::get(&secrets_dir, SecretNamespace::User, "shared-key")
+            store
+                .get(SecretNamespace::User, "shared-key")
                 .unwrap()
                 .is_none()
         );
 
-        FileSecretStore::set(
-            &secrets_dir,
-            SecretNamespace::User,
-            "shared-key",
-            b"user-val",
-        )
-        .unwrap();
-        FileSecretStore::set(
-            &secrets_dir,
-            SecretNamespace::Managed,
-            "shared-key",
-            b"managed-val",
-        )
-        .unwrap();
+        store
+            .set(SecretNamespace::User, "shared-key", b"user-val")
+            .unwrap();
+        store
+            .set(SecretNamespace::Managed, "shared-key", b"managed-val")
+            .unwrap();
 
         assert_eq!(
-            FileSecretStore::get(&secrets_dir, SecretNamespace::User, "shared-key")
+            store
+                .get(SecretNamespace::User, "shared-key")
                 .unwrap()
                 .unwrap()
                 .as_slice(),
             b"user-val"
         );
         assert_eq!(
-            FileSecretStore::get(&secrets_dir, SecretNamespace::Managed, "shared-key")
+            store
+                .get(SecretNamespace::Managed, "shared-key")
                 .unwrap()
                 .unwrap()
                 .as_slice(),
             b"managed-val"
         );
 
-        FileSecretStore::set(
-            &secrets_dir,
-            SecretNamespace::User,
-            "shared-key",
-            b"updated-user-val",
-        )
-        .unwrap();
+        store
+            .set(SecretNamespace::User, "shared-key", b"updated-user-val")
+            .unwrap();
         assert_eq!(
-            FileSecretStore::get(&secrets_dir, SecretNamespace::User, "shared-key")
+            store
+                .get(SecretNamespace::User, "shared-key")
                 .unwrap()
                 .unwrap()
                 .as_slice(),
@@ -818,15 +816,17 @@ mod tests {
             assert_eq!(file_mode, 0o600);
         }
 
-        FileSecretStore::remove(&secrets_dir, SecretNamespace::User, "shared-key").unwrap();
-        FileSecretStore::remove(&secrets_dir, SecretNamespace::User, "shared-key").unwrap();
+        store.remove(SecretNamespace::User, "shared-key").unwrap();
+        store.remove(SecretNamespace::User, "shared-key").unwrap();
         assert!(
-            FileSecretStore::get(&secrets_dir, SecretNamespace::User, "shared-key")
+            store
+                .get(SecretNamespace::User, "shared-key")
                 .unwrap()
                 .is_none()
         );
         assert_eq!(
-            FileSecretStore::get(&secrets_dir, SecretNamespace::Managed, "shared-key")
+            store
+                .get(SecretNamespace::Managed, "shared-key")
                 .unwrap()
                 .unwrap()
                 .as_slice(),
@@ -839,61 +839,74 @@ mod tests {
     fn refuses_symlinks_permissive_parent_dirs_and_world_readable_files() {
         let dir = tempfile::tempdir().unwrap();
         let secrets_dir = dir.path().join("secrets");
+        let store = FileSecretStore::new(secrets_dir.clone());
         let outside = dir.path().join("outside");
         fs::write(&outside, b"should-never-read").unwrap();
 
-        FileSecretStore::set(&secrets_dir, SecretNamespace::User, "k", b"v").unwrap();
+        store.set(SecretNamespace::User, "k", b"v").unwrap();
         let target = secrets_dir.join("user").join(entry_filename("k"));
 
         // Permissive parent $MSB_HOME/secrets directory must be rejected for read, write, and remove.
         fs::set_permissions(&secrets_dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
-            FileSecretStore::get(&secrets_dir, SecretNamespace::User, "k")
+            store
+                .get(SecretNamespace::User, "k")
                 .unwrap_err()
                 .contains("permission check")
         );
         assert!(
-            FileSecretStore::set(&secrets_dir, SecretNamespace::User, "k", b"v2")
+            store
+                .set(SecretNamespace::User, "k", b"v2")
                 .unwrap_err()
                 .contains("permission check")
         );
         assert!(
-            FileSecretStore::remove(&secrets_dir, SecretNamespace::User, "k")
+            store
+                .remove(SecretNamespace::User, "k")
                 .unwrap_err()
                 .contains("permission check")
         );
         fs::set_permissions(&secrets_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
-        let err = FileSecretStore::get(&secrets_dir, SecretNamespace::User, "k").unwrap_err();
+        let err = store.get(SecretNamespace::User, "k").unwrap_err();
         assert!(err.contains("permission check"), "{err}");
 
         fs::remove_file(&target).unwrap();
         symlink(&outside, &target).unwrap();
-        assert!(FileSecretStore::get(&secrets_dir, SecretNamespace::User, "k").is_err());
-        assert!(FileSecretStore::set(&secrets_dir, SecretNamespace::User, "k", b"x").is_err());
-        assert!(FileSecretStore::remove(&secrets_dir, SecretNamespace::User, "k").is_err());
+        assert!(store.get(SecretNamespace::User, "k").is_err());
+        assert!(store.set(SecretNamespace::User, "k", b"x").is_err());
+        assert!(store.remove(SecretNamespace::User, "k").is_err());
 
         let symlinked_root = dir.path().join("linked-secrets");
         symlink(&secrets_dir, &symlinked_root).unwrap();
-        assert!(FileSecretStore::get(&symlinked_root, SecretNamespace::User, "k").is_err());
-        assert!(FileSecretStore::set(&symlinked_root, SecretNamespace::User, "k", b"x").is_err());
+        let symlinked_store = FileSecretStore::new(symlinked_root);
+        assert!(symlinked_store.get(SecretNamespace::User, "k").is_err());
+        assert!(
+            symlinked_store
+                .set(SecretNamespace::User, "k", b"x")
+                .is_err()
+        );
     }
 
     #[test]
     fn rejects_oversized_values_without_overwriting_existing_entry() {
         let dir = tempfile::tempdir().unwrap();
-        let secrets_dir = dir.path().join("secrets");
+        let store = FileSecretStore::new(dir.path().join("secrets"));
 
-        FileSecretStore::set(&secrets_dir, SecretNamespace::User, "api-key", b"working").unwrap();
+        store
+            .set(SecretNamespace::User, "api-key", b"working")
+            .unwrap();
 
         let oversized = vec![b'a'; MAX_SECRET_BYTES + 1];
-        let err = FileSecretStore::set(&secrets_dir, SecretNamespace::User, "api-key", &oversized)
+        let err = store
+            .set(SecretNamespace::User, "api-key", &oversized)
             .unwrap_err();
         assert!(err.contains("exceeds maximum size"), "{err}");
 
         assert_eq!(
-            FileSecretStore::get(&secrets_dir, SecretNamespace::User, "api-key")
+            store
+                .get(SecretNamespace::User, "api-key")
                 .unwrap()
                 .unwrap()
                 .as_slice(),

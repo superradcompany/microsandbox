@@ -24,8 +24,6 @@ use crate::context::local::creation::CreationStorage;
 use crate::context::sandbox::SandboxIdentity;
 #[cfg(feature = "local")]
 use crate::context::{ControlSession, LocalContext};
-#[cfg(feature = "local")]
-use crate::secret_store::managed::materialize_inherited_managed_secrets_for_branch;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 #[cfg(feature = "local")]
@@ -412,7 +410,10 @@ pub(super) async fn prepare_branch(
     if options.restore_resources.inherit {
         // Resolve inherited msb-managed/ entries once before spawning fork_many siblings so later
         // queued children cannot fail if the parent rotates or deletes its secrets after capture.
-        materialize_inherited_managed_secrets_for_branch(local, &mut config).await?;
+        local
+            .managed_secrets()
+            .materialize_branch(&mut config)
+            .await?;
     }
 
     config.caller_config_overrides = options.caller_config_overrides.clone();

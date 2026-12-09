@@ -60,9 +60,7 @@ use crate::sandbox::{
     RootfsSource, Sandbox, SandboxConfig, SandboxListBuilder, SandboxRecord, SandboxStatus,
     load_sandbox_record, validate_env, validate_hostname, validate_labels, validate_volume_mounts,
 };
-use crate::secret_store::managed::{
-    cleanup_managed_refs_at_secrets_dir, collect_superseded_active_managed_refs,
-};
+use crate::secret_store::{ManagedSecretRefs, ManagedSecretStore};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -1020,7 +1018,7 @@ impl LocalContext {
                         &sandbox.name,
                     )?;
                 }
-                let superseded_refs = collect_superseded_active_managed_refs(
+                let superseded_refs = ManagedSecretRefs::superseded_active(
                     &sandbox.config,
                     sandbox.active_config.as_deref(),
                     sandbox.caller_config_overrides.as_deref(),
@@ -1039,7 +1037,7 @@ impl LocalContext {
                         .and_then(|(run_dir, _)| run_dir.parent())
                         .map(|home| home.join(SECRETS_SUBDIR))
                         .unwrap_or_else(|| resolve_home().join(SECRETS_SUBDIR));
-                    cleanup_managed_refs_at_secrets_dir(secrets_dir, superseded_refs).await;
+                    ManagedSecretStore::cleanup_at(secrets_dir, superseded_refs).await;
                 }
 
                 return microsandbox_db::catalog::sandbox_query(pools.read())
@@ -1091,7 +1089,7 @@ impl LocalContext {
             }
             crate::runtime::remove_socket_artifacts_at(run_dir, sandboxes_dir, &sandbox.name)?;
         }
-        let superseded_refs = collect_superseded_active_managed_refs(
+        let superseded_refs = ManagedSecretRefs::superseded_active(
             &sandbox.config,
             sandbox.active_config.as_deref(),
             sandbox.caller_config_overrides.as_deref(),
@@ -1110,7 +1108,7 @@ impl LocalContext {
                 .and_then(|(run_dir, _)| run_dir.parent())
                 .map(|home| home.join(SECRETS_SUBDIR))
                 .unwrap_or_else(|| resolve_home().join(SECRETS_SUBDIR));
-            cleanup_managed_refs_at_secrets_dir(secrets_dir, superseded_refs).await;
+            ManagedSecretStore::cleanup_at(secrets_dir, superseded_refs).await;
         }
 
         microsandbox_db::catalog::sandbox_query(pools.read())

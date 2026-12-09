@@ -1,7 +1,7 @@
 //! Graceful stop completion for one persisted sandbox and runtime generation.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
@@ -18,10 +18,7 @@ use tokio::sync::watch;
 use crate::context::local::snapshot::deletion::{StoreCleanup, release_store_objects};
 use crate::db::entity::{run, sandbox};
 use crate::sandbox::SandboxStatus;
-use crate::secret_store::managed::{
-    cleanup_managed_refs_for_local, collect_managed_refs_from_json,
-    collect_managed_refs_from_row_jsons,
-};
+use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig};
 
 use super::LocalContext;
@@ -319,7 +316,7 @@ impl LocalContext {
         before_active_config: Option<&str>,
         before_caller_overrides: Option<&str>,
     ) {
-        let before_all = collect_managed_refs_from_row_jsons(
+        let before_all = ManagedSecretRefs::from_row(
             Some(before_config),
             before_active_config,
             before_caller_overrides,
@@ -347,24 +344,22 @@ impl LocalContext {
                 let Some(active_json) = before_active_config else {
                     return;
                 };
-                let before_active = collect_managed_refs_from_json(active_json);
+                let before_active = ManagedSecretRefs::from_json(active_json);
                 if before_active.is_empty() {
                     return;
                 }
 
-                let retained: BTreeSet<String> = collect_managed_refs_from_row_jsons(
+                let retained = ManagedSecretRefs::from_row(
                     Some(&row.config),
                     row.active_config.as_deref(),
                     row.caller_config_overrides.as_deref(),
-                )
-                .into_iter()
-                .collect();
-                before_active.difference(&retained).cloned().collect()
+                );
+                before_active.difference(&retained)
             }
             _ => return,
         };
 
-        cleanup_managed_refs_for_local(self, stale).await;
+        self.managed_secrets().cleanup(stale).await;
     }
 
     /// Distinguish a genuinely unreachable live runtime from one already in its
