@@ -15,18 +15,26 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use microsandbox_db::DbWriteConnection;
+use microsandbox_image::checkpoint::{
+    CompactLayer, create_qcow2_overlay, layer_capacities, materialize_compact_prefix,
+    relocate_qcow2_backing, sparse_file_integrity,
+};
 use microsandbox_protocol::AGENT_BACKEND_UNKERNEL;
 use microsandbox_protocol::control::*;
-use microsandbox_types::ExecLimits;
+use microsandbox_types::snapshot::disk::{DiskGenerationManifest, DiskLayerRef};
+use microsandbox_types::{
+    DiskCompactionDiskResult, DiskCompactionResult, DiskCompactionTarget, ExecLimits,
+};
 
 use super::handler::{Handler, Reply, Response};
 use crate::backend::{
     UNKERNEL_CHECKPOINT_MANIFEST, UNKERNEL_CHECKPOINT_MEMORY, UnkernelBackend,
-    UnkernelCheckpointManifest,
+    UnkernelCheckpointManifest, UnkernelDiskLayerSpec, UnkernelDiskSpec,
 };
 use crate::retention::{
     ConfigurationCaptureContext, FrozenAllocation, FrozenCapacity, MountedStorageEvidence,
@@ -50,6 +58,21 @@ pub(crate) struct UnkernelCaptureAuthority {
     pub(crate) exec_limits: Option<ExecLimits>,
 }
 
+/// Live disk-chain authority for `unkernel` sandboxes, coordinating disk
+/// checkpoints, direct local branches, monotonic root-disk growth, and
+/// live multi-layer `qcow2` compaction through `worker-control.sock`.
+pub(crate) struct UnkernelDiskAuthority {
+    pub(crate) runtime_dir: PathBuf,
+    pub(crate) tokio_handle: tokio::runtime::Handle,
+    /// Guest block device name (`"wda"` or `"wdb"`) for the writable root/upper disk.
+    pub(crate) root_guest_name: Option<String>,
+    /// Live disk specs attached to the worker (updated atomically on rollover/compaction/grow).
+    pub(crate) disks: Mutex<Vec<UnkernelDiskSpec>>,
+    /// `(guest_path, guest_name)` mappings for sandbox-owned data disks.
+    pub(crate) owned_mounts: Vec<(String, String)>,
+    pub(crate) generation: AtomicU64,
+}
+
 /// Host-only control handler for an `unkernel` sandbox process.
 pub(crate) struct UnkernelControlHandler {
     vcpus: u8,
@@ -59,6 +82,7 @@ pub(crate) struct UnkernelControlHandler {
     worker_pid: Arc<AtomicU32>,
     paused: Mutex<bool>,
     capture_authority: Option<UnkernelCaptureAuthority>,
+    disk_authority: Option<UnkernelDiskAuthority>,
     #[cfg(feature = "net")]
     secrets: Option<microsandbox_network::secrets::handle::SecretsHandle>,
 }
@@ -69,6 +93,7 @@ pub(crate) struct UnkernelControlHandler {
 
 impl UnkernelControlHandler {
     /// Construct a control handler for an `unkernel` sandbox.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         vcpus: u8,
         memory_mib: u32,
@@ -76,6 +101,7 @@ impl UnkernelControlHandler {
         worker_control_sock: Option<PathBuf>,
         worker_pid: Arc<AtomicU32>,
         capture_authority: Option<UnkernelCaptureAuthority>,
+        disk_authority: Option<UnkernelDiskAuthority>,
         #[cfg(feature = "net")] secrets: Option<
             microsandbox_network::secrets::handle::SecretsHandle,
         >,
@@ -88,6 +114,7 @@ impl UnkernelControlHandler {
             worker_pid,
             paused: Mutex::new(false),
             capture_authority,
+            disk_authority,
             #[cfg(feature = "net")]
             secrets,
         }
@@ -106,6 +133,7 @@ impl UnkernelControlHandler {
 
     fn runtime_capabilities(&self) -> RuntimeCapabilities {
         let capture_enabled = self.capture_authority.is_some();
+        let disk_ops_enabled = self.worker_control_sock.is_some() && self.disk_authority.is_some();
         RuntimeCapabilities {
             resize_operations: false,
             configuration_capture: capture_enabled,
@@ -113,19 +141,19 @@ impl UnkernelControlHandler {
             configuration_exec_limits: capture_enabled,
             configuration_freeze_resources: capture_enabled,
             configuration_storage: capture_enabled,
-            root_disk_grow: false,
-            guest_flush_policy: false,
-            optional_disk_integrity: false,
-            branch_create: false,
+            root_disk_grow: disk_ops_enabled,
+            guest_flush_policy: disk_ops_enabled,
+            optional_disk_integrity: disk_ops_enabled,
+            branch_create: self.worker_control_sock.is_some(),
             branch_memfd: false,
             pause_resume: cfg!(unix),
-            disk_compact: false,
-            disk_compact_owned: false,
+            disk_compact: disk_ops_enabled,
+            disk_compact_owned: disk_ops_enabled,
             cpu_resize: false,
             memory_resize: false,
             secrets_update: self.secrets_update_supported(),
             checkpoint_create: self.worker_control_sock.is_some(),
-            disk_checkpoint_create: false,
+            disk_checkpoint_create: disk_ops_enabled,
         }
     }
 
@@ -405,6 +433,751 @@ impl UnkernelControlHandler {
         let paused = *self.paused.lock().unwrap_or_else(|e| e.into_inner());
         Self::pause_response(paused)
     }
+
+    fn effective_layers(spec: &UnkernelDiskSpec) -> Vec<UnkernelDiskLayerSpec> {
+        if spec.layers.is_empty() {
+            vec![UnkernelDiskLayerSpec {
+                path: spec.path.clone(),
+                format: spec.format.clone(),
+            }]
+        } else {
+            spec.layers.clone()
+        }
+    }
+
+    fn validate_safe_id(id: &str, label: &str) -> Result<(), String> {
+        if id.trim().is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+            return Err(format!("invalid {label}"));
+        }
+        Ok(())
+    }
+
+    fn handle_disk_checkpoint_create(&self, request: DiskCheckpointCreate) -> Response {
+        let (Some(worker_sock), Some(disk_auth)) =
+            (&self.worker_control_sock, &self.disk_authority)
+        else {
+            return Response::error(
+                ControlError::rejected(
+                    "unsupported_operation",
+                    "disk checkpoints require an active unkernel disk authority",
+                ),
+                "disk checkpoints require an active unkernel disk authority",
+            );
+        };
+
+        let checkpoint_id = if request.checkpoint_id.trim().is_empty() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("uk-disk-{now_ms}")
+        } else {
+            request.checkpoint_id
+        };
+        if let Err(msg) = Self::validate_safe_id(&checkpoint_id, "checkpoint id") {
+            return Response::error(ControlError::rejected("invalid_request", &msg), msg);
+        }
+
+        let Some(root_guest_name) = disk_auth.root_guest_name.as_deref() else {
+            return Response::error(
+                ControlError::rejected(
+                    "disk_checkpoint_unavailable",
+                    "no writable root disk attached to unkernel sandbox",
+                ),
+                "no writable root disk attached to unkernel sandbox",
+            );
+        };
+
+        let mut disks_guard = disk_auth.disks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(root_idx) = disks_guard
+            .iter()
+            .position(|d| d.guest_name == root_guest_name && !d.readonly)
+        else {
+            return Response::error(
+                ControlError::rejected(
+                    "disk_checkpoint_unavailable",
+                    "writable root disk slot not found",
+                ),
+                "writable root disk slot not found",
+            );
+        };
+
+        // Ensure host page cache is flushed before sealing the current head layer.
+        let paused_guard = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        let was_paused = *paused_guard;
+        if was_paused && let Err(err) = self.signal_worker_cont() {
+            return Response::error(ControlError::rejected("disk_checkpoint_failed", &err), err);
+        }
+
+        let flush_res = UnkernelBackend::request_worker_flush_disks(worker_sock);
+        if let Err(err) = flush_res {
+            if was_paused {
+                let _ = self.signal_worker_stop();
+            }
+            let msg = err.to_string();
+            return Response::error(ControlError::rejected("disk_checkpoint_failed", &msg), msg);
+        }
+
+        let dir = self.checkpoints_dir.join(&checkpoint_id);
+        if let Err(err) = fs::create_dir_all(&dir) {
+            if was_paused {
+                let _ = self.signal_worker_stop();
+            }
+            let msg = format!("create disk checkpoint dir {}: {err}", dir.display());
+            return Response::error(ControlError::rejected("disk_checkpoint_failed", &msg), msg);
+        }
+
+        let current_layers = Self::effective_layers(&disks_guard[root_idx]);
+        let compact_inputs: Vec<CompactLayer> = current_layers
+            .iter()
+            .map(|l| CompactLayer {
+                path: l.path.clone(),
+                qcow2: l.format == "qcow2",
+            })
+            .collect();
+        let capacities = match layer_capacities(compact_inputs) {
+            Ok(caps) => caps,
+            Err(err) => {
+                if was_paused {
+                    let _ = self.signal_worker_stop();
+                }
+                let msg = format!("inspect root disk chain capacities: {err}");
+                return Response::error(
+                    ControlError::rejected("disk_checkpoint_failed", &msg),
+                    msg,
+                );
+            }
+        };
+        let virtual_size = *capacities.last().unwrap_or(&0);
+        let head_layer = current_layers.last().expect("non-empty layer chain");
+
+        // Create a fresh writable qcow2 overlay stacked on top of the sealed head.
+        let generation = disk_auth.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let next_head_path = disk_auth
+            .runtime_dir
+            .join(format!("unkernel-root-gen-{generation}.qcow2"));
+        let backing_fmt = if head_layer.format == "qcow2" {
+            "qcow2"
+        } else {
+            "raw"
+        };
+        if let Err(err) = disk_auth.tokio_handle.block_on(create_qcow2_overlay(
+            &next_head_path,
+            virtual_size,
+            &head_layer.path,
+            backing_fmt,
+        )) {
+            if was_paused {
+                let _ = self.signal_worker_stop();
+            }
+            let msg = format!(
+                "create next qcow2 overlay {}: {err}",
+                next_head_path.display()
+            );
+            return Response::error(ControlError::rejected("disk_checkpoint_failed", &msg), msg);
+        }
+
+        let mut next_layers = current_layers.clone();
+        next_layers.push(UnkernelDiskLayerSpec {
+            path: next_head_path.clone(),
+            format: "qcow2".into(),
+        });
+        let next_spec = UnkernelDiskSpec {
+            guest_name: root_guest_name.to_owned(),
+            path: next_head_path,
+            format: "qcow2".into(),
+            readonly: false,
+            layers: next_layers,
+        };
+
+        if let Err(err) =
+            UnkernelBackend::request_worker_rebind_disk(worker_sock, root_guest_name, &next_spec)
+        {
+            let _ = fs::remove_file(&next_spec.path);
+            if was_paused {
+                let _ = self.signal_worker_stop();
+            }
+            let msg = err.to_string();
+            return Response::error(ControlError::rejected("disk_checkpoint_failed", &msg), msg);
+        }
+        disks_guard[root_idx] = next_spec;
+        drop(disks_guard);
+
+        if was_paused {
+            let _ = self.signal_worker_stop();
+        }
+        drop(paused_guard);
+
+        // Build DiskGenerationManifest for the sealed layers (now read-only).
+        let mut layer_refs = Vec::with_capacity(current_layers.len());
+        let mut prev_id: Option<String> = None;
+        for (idx, layer) in current_layers.iter().enumerate() {
+            let layer_id = format!("{checkpoint_id}-layer-{idx}");
+            let file_size = fs::metadata(&layer.path).map(|m| m.len()).unwrap_or(0);
+            let integrity_root = sparse_file_integrity(&layer.path)
+                .ok()
+                .map(|digest| digest.root);
+            layer_refs.push(DiskLayerRef {
+                layer_id: layer_id.clone(),
+                format: layer.format.clone(),
+                virtual_size: capacities.get(idx).copied().unwrap_or(virtual_size),
+                file_size,
+                predecessor: prev_id.clone(),
+                integrity_root,
+            });
+            prev_id = Some(layer_id);
+        }
+        let head_id = prev_id.unwrap_or_else(|| format!("{checkpoint_id}-layer-0"));
+        let disk_manifest = DiskGenerationManifest {
+            schema: "microsandbox.disk-generation/1".into(),
+            volume_id: format!("unkernel-{root_guest_name}"),
+            device_id: root_guest_name.to_owned(),
+            generation,
+            layers: layer_refs,
+            head: head_id.clone(),
+            pause_generation: generation,
+        };
+
+        let manifest_path = dir.join("disk-generation.json");
+        if let Err(err) = serde_json::to_vec_pretty(&disk_manifest)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| fs::write(&manifest_path, bytes).map_err(|e| e.to_string()))
+        {
+            let msg = format!("write disk generation manifest: {err}");
+            return Response::error(ControlError::rejected("disk_checkpoint_failed", &msg), msg);
+        }
+
+        let configuration = match self.capture_configuration_receipt(&checkpoint_id, &head_id) {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                return Response::error(
+                    ControlError::rejected("disk_checkpoint_failed", &err),
+                    err,
+                );
+            }
+        };
+
+        let state = DiskCheckpointState {
+            configuration,
+            checkpoint_id,
+            path: dir,
+            disk: disk_manifest,
+            owned_volumes: Vec::new(),
+        };
+        Response {
+            json: JsonControlResponse {
+                ok: true,
+                ..Default::default()
+            },
+            framed: Reply::DiskCheckpoint(state),
+        }
+    }
+
+    fn handle_branch_create(&self, request: BranchCreate) -> Response {
+        let Some(worker_sock) = &self.worker_control_sock else {
+            return Response::error(
+                ControlError::rejected(
+                    "unsupported_operation",
+                    "unkernel worker control socket is unavailable for branching",
+                ),
+                "unkernel worker control socket is unavailable for branching",
+            );
+        };
+        if let Err(msg) = Self::validate_safe_id(&request.branch_id, "branch id") {
+            return Response::error(ControlError::rejected("invalid_request", &msg), msg);
+        }
+        if !request.memory_cache_dir.is_dir() {
+            let msg = format!(
+                "branch handoff cache directory does not exist: {}",
+                request.memory_cache_dir.display()
+            );
+            return Response::error(ControlError::rejected("invalid_request", &msg), msg);
+        }
+
+        let branch_dir = request.memory_cache_dir.join(&request.branch_id);
+        if let Err(err) = fs::create_dir_all(&branch_dir) {
+            let msg = format!("create branch handoff dir {}: {err}", branch_dir.display());
+            return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+        }
+
+        let paused_guard = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        let was_paused = *paused_guard;
+        if was_paused && let Err(err) = self.signal_worker_cont() {
+            return Response::error(ControlError::rejected("branch_failed", &err), err);
+        }
+
+        let _ = UnkernelBackend::request_worker_flush_disks(worker_sock);
+        let memory_path = branch_dir.join(UNKERNEL_CHECKPOINT_MEMORY);
+        let snapshot_result =
+            UnkernelBackend::request_worker_snapshot(worker_sock, &memory_path, false);
+
+        if was_paused {
+            let _ = self.signal_worker_stop();
+        }
+        drop(paused_guard);
+
+        let bytes = match snapshot_result {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let msg = err.to_string();
+                return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+            }
+        };
+
+        let manifest = UnkernelCheckpointManifest {
+            backend: AGENT_BACKEND_UNKERNEL.to_owned(),
+            version: 1,
+            checkpoint_id: request.branch_id,
+            memory_file: UNKERNEL_CHECKPOINT_MEMORY.to_owned(),
+            memory_bytes: bytes,
+            cpus: self.vcpus,
+            memory_mib: self.memory_mib,
+        };
+        let manifest_path = branch_dir.join(UNKERNEL_CHECKPOINT_MANIFEST);
+        let manifest_tmp = branch_dir.join(format!("{UNKERNEL_CHECKPOINT_MANIFEST}.tmp"));
+        if let Err(err) = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| e.to_string())
+            .and_then(|json| fs::write(&manifest_tmp, json).map_err(|e| e.to_string()))
+            .and_then(|()| fs::rename(&manifest_tmp, &manifest_path).map_err(|e| e.to_string()))
+        {
+            let msg = format!("write unkernel branch manifest: {err}");
+            return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+        }
+
+        Response {
+            json: JsonControlResponse {
+                ok: true,
+                ..Default::default()
+            },
+            framed: Reply::Branch(BranchResult { path: branch_dir }),
+        }
+    }
+
+    fn handle_root_disk_grow(&self, request: RootDiskGrow) -> Response {
+        let started = Instant::now();
+        let (Some(worker_sock), Some(disk_auth)) =
+            (&self.worker_control_sock, &self.disk_authority)
+        else {
+            return Response::error(
+                ControlError::rejected(
+                    "unsupported_operation",
+                    "root disk growth requires an active unkernel disk authority",
+                ),
+                "root disk growth requires an active unkernel disk authority",
+            );
+        };
+        let Some(root_guest_name) = disk_auth.root_guest_name.as_deref() else {
+            return Response::error(
+                ControlError::rejected(
+                    "root_disk_grow_unavailable",
+                    "no writable root disk attached to unkernel sandbox",
+                ),
+                "no writable root disk attached to unkernel sandbox",
+            );
+        };
+
+        let mut disks_guard = disk_auth.disks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(root_idx) = disks_guard
+            .iter()
+            .position(|d| d.guest_name == root_guest_name && !d.readonly)
+        else {
+            return Response::error(
+                ControlError::rejected(
+                    "root_disk_grow_unavailable",
+                    "writable root disk slot not found",
+                ),
+                "writable root disk slot not found",
+            );
+        };
+
+        let current_layers = Self::effective_layers(&disks_guard[root_idx]);
+        let compact_inputs: Vec<CompactLayer> = current_layers
+            .iter()
+            .map(|l| CompactLayer {
+                path: l.path.clone(),
+                qcow2: l.format == "qcow2",
+            })
+            .collect();
+        let capacities = match layer_capacities(compact_inputs) {
+            Ok(caps) => caps,
+            Err(err) => {
+                let msg = format!("inspect root disk capacity: {err}");
+                return Response::error(ControlError::rejected("root_disk_grow_failed", &msg), msg);
+            }
+        };
+        let current_bytes = *capacities.last().unwrap_or(&0);
+        if request.size_bytes < current_bytes {
+            let msg = format!(
+                "cannot shrink root disk from {current_bytes} to {} bytes",
+                request.size_bytes
+            );
+            return Response::error(ControlError::rejected("invalid_request", &msg), msg);
+        }
+        if request.size_bytes == current_bytes {
+            let total_us = started.elapsed().as_micros() as u64;
+            return Response {
+                json: JsonControlResponse {
+                    ok: true,
+                    ..Default::default()
+                },
+                framed: Reply::RootDisk(RootDiskState {
+                    filesystem_bytes: current_bytes,
+                    device_bytes: current_bytes,
+                    total_us,
+                    pause_us: 0,
+                    guest_us: 0,
+                }),
+            };
+        }
+
+        let pause_started = Instant::now();
+        let paused_guard = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        let was_paused = *paused_guard;
+        if was_paused && let Err(err) = self.signal_worker_cont() {
+            return Response::error(ControlError::rejected("root_disk_grow_failed", &err), err);
+        }
+        if let Err(err) = UnkernelBackend::request_worker_flush_disks(worker_sock) {
+            if was_paused {
+                let _ = self.signal_worker_stop();
+            }
+            let msg = err.to_string();
+            return Response::error(ControlError::rejected("root_disk_grow_failed", &msg), msg);
+        }
+
+        let head_layer = current_layers.last().expect("non-empty layer chain");
+        let next_spec = if head_layer.format == "raw" {
+            let file_res = fs::OpenOptions::new()
+                .write(true)
+                .open(&head_layer.path)
+                .and_then(|f| f.set_len(request.size_bytes));
+            if let Err(err) = file_res {
+                if was_paused {
+                    let _ = self.signal_worker_stop();
+                }
+                let msg = format!("grow raw root disk {}: {err}", head_layer.path.display());
+                return Response::error(ControlError::rejected("root_disk_grow_failed", &msg), msg);
+            }
+            disks_guard[root_idx].clone()
+        } else {
+            // For qcow2 heads, stack a larger qcow2 overlay over the existing head so
+            // existing clusters stay intact and the virtual device size expands cleanly.
+            let generation = disk_auth.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            let grown_path = disk_auth
+                .runtime_dir
+                .join(format!("unkernel-root-grow-{generation}.qcow2"));
+            if let Err(err) = disk_auth.tokio_handle.block_on(create_qcow2_overlay(
+                &grown_path,
+                request.size_bytes,
+                &head_layer.path,
+                "qcow2",
+            )) {
+                if was_paused {
+                    let _ = self.signal_worker_stop();
+                }
+                let msg = format!("create grown qcow2 overlay {}: {err}", grown_path.display());
+                return Response::error(ControlError::rejected("root_disk_grow_failed", &msg), msg);
+            }
+            let mut next_layers = current_layers;
+            next_layers.push(UnkernelDiskLayerSpec {
+                path: grown_path.clone(),
+                format: "qcow2".into(),
+            });
+            UnkernelDiskSpec {
+                guest_name: root_guest_name.to_owned(),
+                path: grown_path,
+                format: "qcow2".into(),
+                readonly: false,
+                layers: next_layers,
+            }
+        };
+
+        let rebound_size = match UnkernelBackend::request_worker_rebind_disk(
+            worker_sock,
+            root_guest_name,
+            &next_spec,
+        ) {
+            Ok(size) => size,
+            Err(err) => {
+                if was_paused {
+                    let _ = self.signal_worker_stop();
+                }
+                let msg = err.to_string();
+                return Response::error(ControlError::rejected("root_disk_grow_failed", &msg), msg);
+            }
+        };
+        disks_guard[root_idx] = next_spec;
+        drop(disks_guard);
+
+        if was_paused {
+            let _ = self.signal_worker_stop();
+        }
+        drop(paused_guard);
+
+        let pause_us = pause_started.elapsed().as_micros() as u64;
+        let device_bytes = if rebound_size > 0 {
+            rebound_size
+        } else {
+            request.size_bytes
+        };
+        let total_us = started.elapsed().as_micros() as u64;
+        Response {
+            json: JsonControlResponse {
+                ok: true,
+                ..Default::default()
+            },
+            framed: Reply::RootDisk(RootDiskState {
+                filesystem_bytes: device_bytes,
+                device_bytes,
+                total_us,
+                pause_us,
+                guest_us: 0,
+            }),
+        }
+    }
+
+    fn handle_disk_compact(&self, request: DiskCompact) -> Response {
+        let started = Instant::now();
+        let (Some(worker_sock), Some(disk_auth)) =
+            (&self.worker_control_sock, &self.disk_authority)
+        else {
+            return Response::error(
+                ControlError::rejected(
+                    "unsupported_operation",
+                    "disk compaction requires an active unkernel disk authority",
+                ),
+                "disk compaction requires an active unkernel disk authority",
+            );
+        };
+
+        let layer_limit = match request.layers {
+            Some(v) => match usize::try_from(v) {
+                Ok(n) if n >= 2 => Some(n),
+                _ => {
+                    return Response::error(
+                        ControlError::rejected(
+                            "invalid_request",
+                            "compaction layer limit must be at least 2",
+                        ),
+                        "compaction layer limit must be at least 2",
+                    );
+                }
+            },
+            None => None,
+        };
+
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        match &request.target {
+            DiskCompactionTarget::All => {
+                if let Some(root) = &disk_auth.root_guest_name {
+                    candidates.push(("/".into(), root.clone()));
+                }
+                candidates.extend(disk_auth.owned_mounts.iter().cloned());
+            }
+            DiskCompactionTarget::Root => {
+                if let Some(root) = &disk_auth.root_guest_name {
+                    candidates.push(("/".into(), root.clone()));
+                } else {
+                    return Response::error(
+                        ControlError::rejected(
+                            "disk_compact_unavailable",
+                            "no writable root disk attached to unkernel sandbox",
+                        ),
+                        "no writable root disk attached to unkernel sandbox",
+                    );
+                }
+            }
+            DiskCompactionTarget::Disk { guest_path } => {
+                if guest_path == "/" {
+                    if let Some(root) = &disk_auth.root_guest_name {
+                        candidates.push(("/".into(), root.clone()));
+                    } else {
+                        return Response::error(
+                            ControlError::rejected(
+                                "disk_compact_unavailable",
+                                "no writable root disk attached to unkernel sandbox",
+                            ),
+                            "no writable root disk attached to unkernel sandbox",
+                        );
+                    }
+                } else if let Some((_, guest_name)) = disk_auth
+                    .owned_mounts
+                    .iter()
+                    .find(|(path, _)| path == guest_path)
+                {
+                    candidates.push((guest_path.clone(), guest_name.clone()));
+                } else {
+                    let msg = format!("no owned disk mounted at {guest_path}");
+                    return Response::error(ControlError::rejected("invalid_request", &msg), msg);
+                }
+            }
+        }
+
+        let mut disks_guard = disk_auth.disks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut results = Vec::with_capacity(candidates.len());
+        let mut total_input = 0usize;
+        let mut total_selected = 0usize;
+        let mut total_output = 0usize;
+        let mut total_materialized = 0u64;
+        let mut total_pause_us = 0u64;
+
+        for (guest_path, guest_name) in candidates {
+            let disk_started = Instant::now();
+            let Some(idx) = disks_guard.iter().position(|d| d.guest_name == guest_name) else {
+                continue;
+            };
+            let current_layers = Self::effective_layers(&disks_guard[idx]);
+            let input_layers = current_layers.len();
+            let sealed_layers = input_layers.saturating_sub(1);
+            let selected_layers = match layer_limit {
+                Some(limit) => sealed_layers.min(limit),
+                None => sealed_layers,
+            };
+            let output_layers = if selected_layers < 2 {
+                input_layers
+            } else {
+                1 + (input_layers - selected_layers)
+            };
+
+            if selected_layers < 2 || request.dry_run {
+                let disk_res = DiskCompactionDiskResult {
+                    guest_path,
+                    input_layers,
+                    selected_layers,
+                    output_layers,
+                    materialized_bytes: 0,
+                    total_us: disk_started.elapsed().as_micros() as u64,
+                };
+                total_input += input_layers;
+                total_selected += selected_layers;
+                total_output += output_layers;
+                results.push(disk_res);
+                continue;
+            }
+
+            // Materialize the sealed prefix `[0..selected_layers]` into a single compacted qcow2 base.
+            let prefix_inputs: Vec<CompactLayer> = current_layers[..selected_layers]
+                .iter()
+                .map(|l| CompactLayer {
+                    path: l.path.clone(),
+                    qcow2: l.format == "qcow2",
+                })
+                .collect();
+            let generation = disk_auth.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            let compacted_path = disk_auth
+                .runtime_dir
+                .join(format!("unkernel-compact-{guest_name}-{generation}.qcow2"));
+            let mat = match disk_auth
+                .tokio_handle
+                .block_on(materialize_compact_prefix(&prefix_inputs, &compacted_path))
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = fs::remove_file(&compacted_path);
+                    let msg = format!("materialize compacted prefix for {guest_path}: {err}");
+                    return Response::error(
+                        ControlError::rejected("disk_compact_failed", &msg),
+                        msg,
+                    );
+                }
+            };
+
+            let retained = &current_layers[selected_layers..];
+            let first_retained = retained.first().expect("retained includes writable head");
+
+            let pause_started = Instant::now();
+            let paused_guard = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+            let was_paused = *paused_guard;
+            if was_paused && let Err(err) = self.signal_worker_cont() {
+                let _ = fs::remove_file(&compacted_path);
+                return Response::error(ControlError::rejected("disk_compact_failed", &err), err);
+            }
+            if let Err(err) = UnkernelBackend::request_worker_flush_disks(worker_sock) {
+                let _ = fs::remove_file(&compacted_path);
+                if was_paused {
+                    let _ = self.signal_worker_stop();
+                }
+                let msg = err.to_string();
+                return Response::error(ControlError::rejected("disk_compact_failed", &msg), msg);
+            }
+
+            if first_retained.format == "qcow2"
+                && let Err(err) = relocate_qcow2_backing(&first_retained.path, &compacted_path)
+            {
+                let _ = fs::remove_file(&compacted_path);
+                if was_paused {
+                    let _ = self.signal_worker_stop();
+                }
+                let msg = format!(
+                    "relocate qcow2 backing for {}: {err}",
+                    first_retained.path.display()
+                );
+                return Response::error(ControlError::rejected("disk_compact_failed", &msg), msg);
+            }
+
+            let mut next_layers = Vec::with_capacity(1 + retained.len());
+            next_layers.push(UnkernelDiskLayerSpec {
+                path: compacted_path.clone(),
+                format: "qcow2".into(),
+            });
+            next_layers.extend(retained.iter().cloned());
+            let next_spec = UnkernelDiskSpec {
+                guest_name: guest_name.clone(),
+                path: next_layers.last().unwrap().path.clone(),
+                format: next_layers.last().unwrap().format.clone(),
+                readonly: disks_guard[idx].readonly,
+                layers: next_layers,
+            };
+
+            if let Err(err) =
+                UnkernelBackend::request_worker_rebind_disk(worker_sock, &guest_name, &next_spec)
+            {
+                let _ = fs::remove_file(&compacted_path);
+                if was_paused {
+                    let _ = self.signal_worker_stop();
+                }
+                let msg = err.to_string();
+                return Response::error(ControlError::rejected("disk_compact_failed", &msg), msg);
+            }
+            disks_guard[idx] = next_spec;
+
+            if was_paused {
+                let _ = self.signal_worker_stop();
+            }
+            drop(paused_guard);
+            total_pause_us += pause_started.elapsed().as_micros() as u64;
+
+            total_input += input_layers;
+            total_selected += selected_layers;
+            total_output += output_layers;
+            total_materialized += mat.materialized_bytes;
+            results.push(DiskCompactionDiskResult {
+                guest_path,
+                input_layers,
+                selected_layers,
+                output_layers,
+                materialized_bytes: mat.materialized_bytes,
+                total_us: disk_started.elapsed().as_micros() as u64,
+            });
+        }
+        drop(disks_guard);
+
+        Response {
+            json: JsonControlResponse {
+                ok: true,
+                ..Default::default()
+            },
+            framed: Reply::DiskCompact(DiskCompactionResult {
+                dry_run: request.dry_run,
+                input_layers: total_input,
+                selected_layers: total_selected,
+                output_layers: total_output,
+                materialized_bytes: total_materialized,
+                total_us: started.elapsed().as_micros() as u64,
+                pause_us: total_pause_us,
+                disks: results,
+            }),
+        }
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -470,6 +1243,12 @@ impl Handler for UnkernelControlHandler {
                 }
             }
             ControlOperation::CheckpointCreate(request) => self.handle_checkpoint_create(request),
+            ControlOperation::DiskCheckpointCreate(request) => {
+                self.handle_disk_checkpoint_create(request)
+            }
+            ControlOperation::BranchCreate(request) => self.handle_branch_create(request),
+            ControlOperation::RootDiskGrow(request) => self.handle_root_disk_grow(request),
+            ControlOperation::DiskCompact(request) => self.handle_disk_compact(request),
             ControlOperation::Pause(_) => self.handle_pause(),
             ControlOperation::Resume => self.handle_resume(),
             ControlOperation::PauseState => self.handle_pause_state(),
@@ -480,13 +1259,6 @@ impl Handler for UnkernelControlHandler {
                     "live CPU and memory hotplug are not supported on the unkernel backend",
                 ),
                 "live CPU and memory hotplug are not supported on the unkernel backend",
-            ),
-            _ => Response::error(
-                ControlError::rejected(
-                    "unsupported_operation",
-                    "this control operation is not supported on the unkernel backend",
-                ),
-                "this control operation is not supported on the unkernel backend",
             ),
         }
     }
@@ -516,6 +1288,7 @@ mod tests {
             dir.path().to_path_buf(),
             None,
             pid,
+            None,
             None,
             #[cfg(feature = "net")]
             None,
@@ -550,5 +1323,213 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn disk_checkpoint_grow_compact_and_branch_work_over_worker_control_ipc() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let checkpoints_dir = dir.path().join("checkpoints");
+        let branch_cache_dir = dir.path().join("branch-cache");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::create_dir_all(&checkpoints_dir).unwrap();
+        fs::create_dir_all(&branch_cache_dir).unwrap();
+
+        // Create a 128 KiB raw base root disk.
+        let base_raw = runtime_dir.join("root.raw");
+        fs::write(&base_raw, vec![0x42u8; 131_072]).unwrap();
+
+        // Spawn a mock worker-control.sock handling flush_disks, rebind_disk, and snapshot.
+        let sock_path = dir.path().join("worker-control.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop_flag);
+        let server_thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if server_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let resp = match req.get("op").and_then(|v| v.as_str()) {
+                    Some("flush_disks") => serde_json::json!({ "ok": true, "count": 1 }),
+                    Some("rebind_disk") => {
+                        let path = req["spec"]["path"].as_str().unwrap();
+                        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                        serde_json::json!({ "ok": true, "size": size })
+                    }
+                    Some("snapshot") => {
+                        let out = req["path"].as_str().unwrap();
+                        fs::write(out, b"MOCK_UNKERNEL_SNAPSHOT").unwrap();
+                        serde_json::json!({ "ok": true, "bytes": 22 })
+                    }
+                    _ => serde_json::json!({ "ok": false, "error": "unknown" }),
+                };
+                let mut w = stream;
+                let _ = writeln!(w, "{resp}");
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let disk_authority = UnkernelDiskAuthority {
+            runtime_dir: runtime_dir.clone(),
+            tokio_handle: rt.handle().clone(),
+            root_guest_name: Some("wda".into()),
+            disks: Mutex::new(vec![UnkernelDiskSpec {
+                guest_name: "wda".into(),
+                path: base_raw.clone(),
+                format: "raw".into(),
+                readonly: false,
+                layers: vec![UnkernelDiskLayerSpec {
+                    path: base_raw,
+                    format: "raw".into(),
+                }],
+            }]),
+            owned_mounts: Vec::new(),
+            generation: AtomicU64::new(0),
+        };
+
+        let handler = UnkernelControlHandler::new(
+            2,
+            256,
+            checkpoints_dir,
+            Some(sock_path.clone()),
+            Arc::new(AtomicU32::new(std::process::id())),
+            None,
+            Some(disk_authority),
+            #[cfg(feature = "net")]
+            None,
+        );
+
+        let caps = handler.runtime_capabilities();
+        assert!(caps.disk_checkpoint_create);
+        assert!(caps.branch_create);
+        assert!(caps.root_disk_grow);
+        assert!(caps.disk_compact);
+        assert!(caps.disk_compact_owned);
+        assert!(caps.guest_flush_policy);
+
+        // 1. Two disk checkpoints -> creates a 3-layer chain (raw -> qcow2 -> qcow2).
+        for id in ["disk-cp-1", "disk-cp-2"] {
+            match handler
+                .handle(
+                    ControlOperation::DiskCheckpointCreate(DiskCheckpointCreate {
+                        retain_configuration: None,
+                        retain_configuration_block_capacity: None,
+                        retain_configuration_exec_limits: None,
+                        retain_configuration_freeze_resources: None,
+                        retain_configuration_storage: None,
+                        guest_flush: None,
+                        checkpoint_id: id.into(),
+                    }),
+                    2,
+                )
+                .framed
+            {
+                Reply::DiskCheckpoint(state) => {
+                    assert_eq!(state.checkpoint_id, id);
+                    assert!(state.path.join("disk-generation.json").is_file());
+                }
+                Reply::Error(err) => panic!("disk checkpoint {id} failed: {err:?}"),
+                _ => panic!("unexpected reply"),
+            }
+        }
+
+        // 2. Grow root disk from 128 KiB to 256 KiB (adds a 4th qcow2 overlay).
+        match handler
+            .handle(
+                ControlOperation::RootDiskGrow(RootDiskGrow {
+                    size_bytes: 262_144,
+                }),
+                2,
+            )
+            .framed
+        {
+            Reply::RootDisk(state) => assert!(state.device_bytes > 0),
+            Reply::Error(err) => panic!("root disk grow failed: {err:?}"),
+            _ => panic!("unexpected reply"),
+        }
+
+        // 3. Dry-run compaction reports 4 input layers -> 2 output layers (3 sealed -> 1).
+        match handler
+            .handle(
+                ControlOperation::DiskCompact(DiskCompact {
+                    target: DiskCompactionTarget::Root,
+                    layers: None,
+                    dry_run: true,
+                }),
+                2,
+            )
+            .framed
+        {
+            Reply::DiskCompact(res) => {
+                assert!(res.dry_run);
+                assert_eq!(res.input_layers, 4);
+                assert_eq!(res.selected_layers, 3);
+                assert_eq!(res.output_layers, 2);
+            }
+            Reply::Error(err) => panic!("dry-run compact failed: {err:?}"),
+            _ => panic!("unexpected reply"),
+        }
+
+        // 4. Live compaction merges the 3 sealed layers into 1 compacted qcow2 + writable head.
+        match handler
+            .handle(
+                ControlOperation::DiskCompact(DiskCompact {
+                    target: DiskCompactionTarget::Root,
+                    layers: None,
+                    dry_run: false,
+                }),
+                2,
+            )
+            .framed
+        {
+            Reply::DiskCompact(res) => {
+                assert!(!res.dry_run);
+                assert_eq!(res.input_layers, 4);
+                assert_eq!(res.selected_layers, 3);
+                assert_eq!(res.output_layers, 2);
+                assert!(res.materialized_bytes > 0);
+            }
+            Reply::Error(err) => panic!("live compact failed: {err:?}"),
+            _ => panic!("unexpected reply"),
+        }
+
+        // 5. Direct local branch writes unkernel-checkpoint.json + unkernel-memory.bin.
+        match handler
+            .handle(
+                ControlOperation::BranchCreate(BranchCreate {
+                    guest_flush: None,
+                    record_integrity: false,
+                    branch_id: "branch-1".into(),
+                    child_name: "child-sbx".into(),
+                    memory_cache_dir: branch_cache_dir.clone(),
+                }),
+                2,
+            )
+            .framed
+        {
+            Reply::Branch(res) => {
+                assert!(res.path.join(UNKERNEL_CHECKPOINT_MANIFEST).is_file());
+                assert!(res.path.join(UNKERNEL_CHECKPOINT_MEMORY).is_file());
+            }
+            Reply::Error(err) => panic!("branch create failed: {err:?}"),
+            _ => panic!("unexpected reply"),
+        }
+
+        stop_flag.store(true, Ordering::Release);
+        let _ = std::os::unix::net::UnixStream::connect(&sock_path);
+        let _ = server_thread.join();
     }
 }

@@ -538,14 +538,13 @@ impl UnkernelBackend {
         Ok(None)
     }
 
-    /// Ask a running `unkernel` worker over `worker_control_sock` to capture an
-    /// encoded memory snapshot atomically at `output_path`.
+    /// Send one newline-delimited JSON control request to the running `unkernel`
+    /// worker over `worker-control.sock` and decode its response.
     #[cfg(unix)]
-    pub fn request_worker_snapshot(
+    pub fn send_worker_control_request(
         worker_control_sock: &Path,
-        output_path: &Path,
-        stop: bool,
-    ) -> RuntimeResult<u64> {
+        request: &serde_json::Value,
+    ) -> RuntimeResult<serde_json::Value> {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
@@ -559,39 +558,80 @@ impl UnkernelBackend {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-        let request = serde_json::json!({
-            "op": "snapshot",
-            "path": output_path,
-            "stop": stop,
-        });
-        let mut line = serde_json::to_string(&request).map_err(|err| {
-            RuntimeError::Custom(format!("serialize unkernel snapshot request: {err}"))
+        let mut line = serde_json::to_string(request).map_err(|err| {
+            RuntimeError::Custom(format!("serialize unkernel worker request: {err}"))
         })?;
         line.push('\n');
-        stream.write_all(line.as_bytes()).map_err(|err| {
-            RuntimeError::Custom(format!("write unkernel snapshot request: {err}"))
-        })?;
+        stream
+            .write_all(line.as_bytes())
+            .map_err(|err| RuntimeError::Custom(format!("write unkernel worker request: {err}")))?;
 
         let mut reader = BufReader::new(stream);
         let mut response_line = String::new();
-        reader.read_line(&mut response_line).map_err(|err| {
-            RuntimeError::Custom(format!("read unkernel snapshot response: {err}"))
-        })?;
+        reader
+            .read_line(&mut response_line)
+            .map_err(|err| RuntimeError::Custom(format!("read unkernel worker response: {err}")))?;
         let value: serde_json::Value =
             serde_json::from_str(response_line.trim()).map_err(|err| {
-                RuntimeError::Custom(format!("decode unkernel snapshot response: {err}"))
+                RuntimeError::Custom(format!("decode unkernel worker response: {err}"))
             })?;
         if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
             let reason = value
                 .get("error")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown worker snapshot failure");
+                .unwrap_or("unknown worker control failure");
             return Err(RuntimeError::Custom(format!(
-                "unkernel worker snapshot failed: {reason}"
+                "unkernel worker control op failed: {reason}"
             )));
         }
+        Ok(value)
+    }
+
+    /// Ask a running `unkernel` worker over `worker_control_sock` to capture an
+    /// encoded memory snapshot atomically at `output_path`.
+    #[cfg(unix)]
+    pub fn request_worker_snapshot(
+        worker_control_sock: &Path,
+        output_path: &Path,
+        stop: bool,
+    ) -> RuntimeResult<u64> {
+        let request = serde_json::json!({
+            "op": "snapshot",
+            "path": output_path,
+            "stop": stop,
+        });
+        let value = Self::send_worker_control_request(worker_control_sock, &request)?;
         Ok(value
             .get("bytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0))
+    }
+
+    /// Ask a running `unkernel` worker to flush all attached block devices to
+    /// durable host storage.
+    #[cfg(unix)]
+    pub fn request_worker_flush_disks(worker_control_sock: &Path) -> RuntimeResult<()> {
+        let request = serde_json::json!({ "op": "flush_disks" });
+        let _ = Self::send_worker_control_request(worker_control_sock, &request)?;
+        Ok(())
+    }
+
+    /// Ask a running `unkernel` worker to atomically swap one attached block
+    /// device (`guest_name`, e.g. `"wda"` or `"wdb"`) onto `spec`.
+    #[cfg(unix)]
+    pub fn request_worker_rebind_disk(
+        worker_control_sock: &Path,
+        guest_name: &str,
+        spec: &UnkernelDiskSpec,
+    ) -> RuntimeResult<u64> {
+        let request = serde_json::json!({
+            "op": "rebind_disk",
+            "guest_name": guest_name,
+            "spec": spec,
+        });
+        let value = Self::send_worker_control_request(worker_control_sock, &request)?;
+        Ok(value
+            .get("size")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0))
     }

@@ -3428,6 +3428,53 @@ fn run_unkernel_backend(
             .parent()
             .unwrap_or(&config.runtime_dir)
             .join("checkpoints");
+        let disk_authority = {
+            // Identify the writable root/upper disk slot (`wda` for flat/block root,
+            // `wdb` for OCI erofs+upper).
+            let root_guest_name = if config.vm.rootfs_vmdk.is_some() {
+                plan.spec
+                    .disks
+                    .get(1)
+                    .filter(|d| !d.readonly)
+                    .map(|d| d.guest_name.clone())
+            } else {
+                plan.spec
+                    .disks
+                    .first()
+                    .filter(|d| !d.readonly)
+                    .map(|d| d.guest_name.clone())
+            };
+            let owned_mounts = config
+                .vm
+                .disks
+                .iter()
+                .filter(|d| d.lifecycle_owned && !d.readonly)
+                .filter_map(|disk| {
+                    let guest_path = plan
+                        .bootstrap
+                        .disk_mounts
+                        .iter()
+                        .find(|m| m.id == disk.id)
+                        .map(|m| m.guest_path.clone())?;
+                    let guest_name = plan
+                        .spec
+                        .disks
+                        .iter()
+                        .find(|d| d.path == disk.host)
+                        .map(|d| d.guest_name.clone())?;
+                    Some((guest_path, guest_name))
+                })
+                .collect();
+            super::control::UnkernelDiskAuthority {
+                runtime_dir: config.runtime_dir.clone(),
+                tokio_handle: tokio_rt.handle().clone(),
+                root_guest_name,
+                disks: std::sync::Mutex::new(plan.spec.disks.clone()),
+                owned_mounts,
+                generation: std::sync::atomic::AtomicU64::new(0),
+            }
+        };
+
         let control_handler = Arc::new(super::control::UnkernelControlHandler::new(
             config.vm.vcpus,
             config.vm.memory_mib,
@@ -3435,6 +3482,7 @@ fn run_unkernel_backend(
             Some(worker_control_sock),
             Arc::clone(&worker_pid_atomic),
             Some(capture_authority),
+            Some(disk_authority),
             #[cfg(feature = "net")]
             network_secrets_handle.clone(),
         ));

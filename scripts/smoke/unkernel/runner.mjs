@@ -179,6 +179,53 @@ function listenAndBridge(vsock, port, sockPath, label, singleShot = false) {
   };
 }
 
+/**
+ * Mutable `BlockDevice` proxy attached to `unkernel`'s `kwblk` driver so host
+ * control operations (`flush_disks`, `rebind_disk` for disk checkpoints,
+ * live compaction, and root-disk grow) can flush or atomically swap the
+ * underlying disk chain while keeping the guest device slot stable.
+ */
+class SwappableBlockDevice {
+  constructor(inner) {
+    this.inner = inner;
+  }
+
+  get size() {
+    return this.inner.size;
+  }
+
+  get readOnly() {
+    return Boolean(this.inner.readOnly);
+  }
+
+  read(offset, bufs) {
+    return this.inner.read(offset, bufs);
+  }
+
+  write(offset, bufs) {
+    if (typeof this.inner.write !== "function") {
+      throw new Error("disk is read-only");
+    }
+    return this.inner.write(offset, bufs);
+  }
+
+  flush() {
+    this.inner.flush?.();
+  }
+
+  async swap(nextInner) {
+    const prev = this.inner;
+    prev?.flush?.();
+    this.inner = nextInner;
+    await Promise.resolve().then(() => prev?.close?.()).catch(() => {});
+  }
+
+  async close() {
+    this.inner?.flush?.();
+    await Promise.resolve().then(() => this.inner?.close?.()).catch(() => {});
+  }
+}
+
 async function openSpecDisk(disk) {
   const layers =
     Array.isArray(disk.layers) && disk.layers.length > 0
@@ -208,7 +255,7 @@ async function openSpecDisk(disk) {
   return current;
 }
 
-async function serveWorkerControl(sockPath, vm) {
+async function serveWorkerControl(sockPath, vm, diskRegistry) {
   await rm(sockPath, { force: true }).catch(() => {});
   const server = createServer((socket) => {
     let buf = "";
@@ -219,7 +266,7 @@ async function serveWorkerControl(sockPath, vm) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        void handleWorkerControlLine(line, vm, socket);
+        void handleWorkerControlLine(line, vm, diskRegistry, socket);
       }
     });
     socket.on("error", () => {});
@@ -238,7 +285,7 @@ async function serveWorkerControl(sockPath, vm) {
   };
 }
 
-async function handleWorkerControlLine(line, vm, socket) {
+async function handleWorkerControlLine(line, vm, diskRegistry, socket) {
   const reply = (obj) => {
     if (!socket.destroyed) {
       socket.write(JSON.stringify(obj) + "\n");
@@ -273,6 +320,30 @@ async function handleWorkerControlLine(line, vm, socket) {
       }
 
       reply({ ok: true, bytes: savedBytes, path: req.path });
+      return;
+    }
+
+    if (req.op === "flush_disks") {
+      for (const dev of diskRegistry.values()) {
+        dev.flush();
+      }
+      reply({ ok: true, count: diskRegistry.size });
+      return;
+    }
+
+    if (req.op === "rebind_disk") {
+      if (typeof req.guest_name !== "string" || !req.spec) {
+        reply({ ok: false, error: "rebind_disk requires guest_name and spec" });
+        return;
+      }
+      const proxy = diskRegistry.get(req.guest_name);
+      if (!proxy) {
+        reply({ ok: false, error: `unknown disk guest_name: ${req.guest_name}` });
+        return;
+      }
+      const nextDisk = await openSpecDisk(req.spec);
+      await proxy.swap(nextDisk);
+      reply({ ok: true, size: proxy.size, guest_name: req.guest_name });
       return;
     }
 
@@ -315,8 +386,13 @@ async function main() {
     : undefined;
 
   const disks = [];
+  const diskRegistry = new Map();
   for (const diskSpec of spec.disks ?? []) {
-    disks.push(await openSpecDisk(diskSpec));
+    const proxy = new SwappableBlockDevice(await openSpecDisk(diskSpec));
+    disks.push(proxy);
+    if (typeof diskSpec.guest_name === "string") {
+      diskRegistry.set(diskSpec.guest_name, proxy);
+    }
   }
 
   const netDevice = spec.net ? await connectFramedNetDevice(spec.net) : undefined;
@@ -370,7 +446,7 @@ async function main() {
   }
 
   if (spec.worker_control_sock) {
-    const workerControl = await serveWorkerControl(spec.worker_control_sock, vm);
+    const workerControl = await serveWorkerControl(spec.worker_control_sock, vm, diskRegistry);
     cleanups.push(() => workerControl.close());
   }
 
