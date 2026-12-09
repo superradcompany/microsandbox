@@ -126,6 +126,9 @@ struct AgentConsoleBackends {
 /// agent relay, lifecycle policies). Passed to [`enter()`].
 #[derive(Debug)]
 pub struct Config {
+    /// Selected host VMM backend (`libkrun` by default, or `unkernel`).
+    pub backend: crate::backend::VmBackendKind,
+
     /// Optional private source from a capable launcher; never trusted as guest resource completion.
     pub retention_source: Option<crate::retention::RetentionSource>,
 
@@ -742,7 +745,15 @@ fn run(
         .transpose()?;
     setup_log_capture(&config.log_dir, config.forward_output)?;
 
-    tracing::info!(sandbox = %config.sandbox_name, "sandbox starting");
+    tracing::info!(
+        sandbox = %config.sandbox_name,
+        backend = %config.backend.as_str(),
+        "sandbox starting"
+    );
+
+    // Validate backend capabilities before acquiring leases, mutating catalog rows,
+    // or starting any relay/worker resources.
+    crate::backend::for_kind(config.backend).validate(&config)?;
 
     let shutdown_flush_timeout = guest_shutdown_flush_timeout(config.vm.init_path.is_some());
 
@@ -1020,6 +1031,22 @@ fn run(
             config.metrics_slot.as_ref(),
             &config.run_dir,
             &config.sandbox_name,
+        );
+    }
+
+    #[cfg(unix)]
+    if config.backend == crate::backend::VmBackendKind::Unkernel {
+        return run_unkernel_backend(
+            config,
+            guest_dir,
+            socket_paths,
+            shared,
+            bulk_shared,
+            relay,
+            tokio_rt,
+            db,
+            run_db_id,
+            startup_progress,
         );
     }
 
@@ -3127,6 +3154,168 @@ fn encode_bootstrap_frame(bootstrap: &GuestBootstrap) -> RuntimeResult<Vec<u8>> 
     Ok(frame)
 }
 
+/// Run a sandbox using the out-of-process `unkernel` WebAssembly Linux backend,
+/// bridging its `AF_VSOCK` streams directly into [`AgentRelay`] via
+/// [`crate::console::AgentConsoleStreamBridge`].
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn run_unkernel_backend(
+    config: Config,
+    guest_dir: PathBuf,
+    socket_paths: RuntimeSocketPaths,
+    shared: Arc<ConsoleSharedState>,
+    bulk_shared: Option<Arc<ConsoleSharedState>>,
+    relay: AgentRelay,
+    tokio_rt: tokio::runtime::Runtime,
+    db: DbWriteConnection,
+    run_db_id: i32,
+    startup_progress: crate::startup_progress::StartupProgressCallback,
+) -> RuntimeResult<std::convert::Infallible> {
+    use crate::backend::{UnkernelBackend, UnkernelHostEndpoints};
+    use crate::console::AgentConsoleStreamBridge;
+
+    let staging_dir = config.run_dir.join(format!(
+        "unkernel-{}-{}",
+        config.sandbox_name,
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&staging_dir).map_err(|err| {
+        RuntimeError::Custom(format!(
+            "create unkernel staging dir {}: {err}",
+            staging_dir.display()
+        ))
+    })?;
+
+    let agentd_bin = UnkernelBackend::resolve_agentd_bin(&staging_dir)?;
+    let runner_script = UnkernelBackend::resolve_runner_script()?;
+    let control_sock = staging_dir.join("control.sock");
+    let bulk_sock = bulk_shared.as_ref().map(|_| staging_dir.join("bulk.sock"));
+
+    let plan = UnkernelBackend::new().translate(
+        &config,
+        &UnkernelHostEndpoints {
+            guest_dir,
+            agentd_bin,
+            control_sock: control_sock.clone(),
+            bulk_sock: bulk_sock.clone(),
+        },
+    )?;
+
+    let spec_path = staging_dir.join("launch-spec.json");
+    let spec_json = serde_json::to_vec_pretty(&plan.spec)
+        .map_err(|err| RuntimeError::Custom(format!("serialize unkernel launch spec: {err}")))?;
+    std::fs::write(&spec_path, spec_json).map_err(|err| {
+        RuntimeError::Custom(format!(
+            "write unkernel launch spec {}: {err}",
+            spec_path.display()
+        ))
+    })?;
+
+    let bootstrap_frame = encode_bootstrap_frame(&plan.bootstrap)?;
+    relay::push_guest_frame_blocking(&shared, bootstrap_frame)?;
+
+    let (_control_bridge, _bulk_bridge) = tokio_rt.block_on(async {
+        let control_listener = tokio::net::UnixListener::bind(&control_sock).map_err(|err| {
+            RuntimeError::Custom(format!(
+                "bind unkernel control bridge {}: {err}",
+                control_sock.display()
+            ))
+        })?;
+        let control_bridge = AgentConsoleStreamBridge::spawn(control_listener, Arc::clone(&shared));
+
+        let bulk_bridge = match (&bulk_sock, &bulk_shared) {
+            (Some(path), Some(bulk)) => {
+                let listener = tokio::net::UnixListener::bind(path).map_err(|err| {
+                    RuntimeError::Custom(format!(
+                        "bind unkernel bulk bridge {}: {err}",
+                        path.display()
+                    ))
+                })?;
+                Some(AgentConsoleStreamBridge::spawn(listener, Arc::clone(bulk)))
+            }
+            _ => None,
+        };
+
+        Ok::<_, RuntimeError>((control_bridge, bulk_bridge))
+    })?;
+
+    startup_progress(crate::startup_progress::StartupProgress::phase(
+        crate::startup_progress::StartupPhase::Activating,
+    ));
+
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (drain_tx, _drain_rx) = tokio::sync::mpsc::channel(1);
+    let relay_log_dir = config.log_dir.clone();
+    tokio_rt.spawn(async move {
+        let ready = tokio::task::spawn_blocking(move || {
+            let mut relay = relay;
+            relay.wait_ready()?;
+            Ok::<_, RuntimeError>(relay)
+        })
+        .await;
+
+        match ready {
+            Ok(Ok(relay)) => {
+                if let Err(err) = relay.run(shutdown_rx, drain_tx).await {
+                    tracing::error!(%err, "unkernel agent relay error");
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::error!(%err, "unkernel agent failed to reach ready");
+                super::progress::publish_failure(&relay_log_dir, &err);
+            }
+            Err(err) => {
+                tracing::error!(%err, "unkernel wait_ready task panicked");
+            }
+        }
+    });
+
+    let worker_result = UnkernelBackend::run_worker(&runner_script, &spec_path);
+
+    shared.close();
+    if let Some(ref bulk) = bulk_shared {
+        bulk.close();
+    }
+    let _ = crate::ipc::remove_socket_pair(&config.agent_sock_path);
+    let _ = socket_paths.remove_artifacts();
+    let _ = std::fs::remove_dir_all(&staging_dir);
+
+    match worker_result {
+        Ok(status) if status.success() => {
+            tokio_rt.block_on(async {
+                use sea_orm::QueryFilter;
+                use sea_orm::sea_query::Expr;
+
+                let now = chrono::Utc::now().naive_utc();
+                let _ = run_entity::Entity::update_many()
+                    .col_expr(
+                        run_entity::Column::Status,
+                        Expr::value(run_entity::RunStatus::Terminated),
+                    )
+                    .col_expr(
+                        run_entity::Column::TerminationReason,
+                        Expr::value(run_entity::TerminationReason::Completed),
+                    )
+                    .col_expr(run_entity::Column::TerminatedAt, Expr::value(now))
+                    .filter(run_entity::Column::Id.eq(run_db_id))
+                    .exec(&db)
+                    .await;
+            });
+            std::process::exit(0);
+        }
+        Ok(status) => {
+            let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+            Err(RuntimeError::Custom(format!(
+                "unkernel worker exited with status {status}"
+            )))
+        }
+        Err(err) => {
+            let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+            Err(err)
+        }
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
@@ -4743,6 +4932,7 @@ mod tests {
         };
         shape_rootfs(&mut vm);
         super::Config {
+            backend: crate::backend::VmBackendKind::Libkrun,
             retention_source: None,
             agent_transport: AgentTransportProfile::default(),
             sandbox_name: "trampoline-test".into(),

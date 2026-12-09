@@ -26,8 +26,9 @@ use crossbeam_queue::ArrayQueue;
 use microsandbox_utils::wake_pipe::WakePipe;
 #[cfg(unix)]
 use msb_krun::ConsolePortBackend;
-#[cfg(windows)]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 
@@ -44,11 +45,11 @@ const MAX_QUEUE_ENTRIES: usize = 8192;
 /// Estimated fragment size used to derive an entry bound from a byte budget.
 const QUEUE_ENTRY_GRANULE: usize = 4096;
 
-#[cfg(windows)]
-const NAMED_PIPE_BRIDGE_BUFFER_SIZE: usize = 8192;
+/// Read buffer size used by out-of-process stream bridges (Unix sockets and Windows pipes).
+const STREAM_BRIDGE_BUFFER_SIZE: usize = 64 * 1024;
 
-#[cfg(windows)]
-const NAMED_PIPE_BRIDGE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Wake timeout for out-of-process stream bridges before re-checking ring state.
+const STREAM_BRIDGE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -150,6 +151,14 @@ pub struct AgentConsoleBackend {
 
 #[cfg(windows)]
 pub(crate) struct AgentConsolePipeBridge {
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Bridges an out-of-process Unix stream (such as the `unkernel` host worker's
+/// `AF_VSOCK` proxy) into [`ConsoleSharedState`] so [`crate::relay::AgentRelay`] operates
+/// identically across in-process `libkrun` and out-of-process VMM backends.
+#[cfg(unix)]
+pub struct AgentConsoleStreamBridge {
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -501,6 +510,44 @@ impl ConsolePortBackend for AgentConsoleBackend {
     }
 }
 
+#[cfg(unix)]
+impl AgentConsoleStreamBridge {
+    /// Spawn a background task that accepts one Unix stream connection on
+    /// `listener` and bridges bytes bidirectionally with `shared`.
+    pub fn spawn(listener: UnixListener, shared: Arc<ConsoleSharedState>) -> Self {
+        let task = tokio::spawn(async move {
+            if let Err(err) = run_agent_console_stream_bridge(listener, shared).await {
+                tracing::debug!(error = %err, "agent console stream bridge ended");
+            }
+        });
+        Self { task }
+    }
+
+    /// Abort the background bridge task during teardown.
+    pub fn abort(&self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AgentConsoleStreamBridge {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(unix)]
+async fn run_agent_console_stream_bridge(
+    listener: UnixListener,
+    shared: Arc<ConsoleSharedState>,
+) -> std::io::Result<()> {
+    let (stream, _) = listener.accept().await?;
+    tracing::debug!("agent console unix-stream bridge connected");
+
+    let (reader, writer) = tokio::io::split(stream);
+    run_bidirectional_console_bridge(reader, writer, shared).await
+}
+
 #[cfg(windows)]
 async fn run_agent_console_pipe_bridge(
     server: NamedPipeServer,
@@ -510,6 +557,18 @@ async fn run_agent_console_pipe_bridge(
     tracing::debug!("agent console named-pipe bridge connected");
 
     let (reader, writer) = tokio::io::split(server);
+    run_bidirectional_console_bridge(reader, writer, shared).await
+}
+
+async fn run_bidirectional_console_bridge<R, W>(
+    reader: R,
+    writer: W,
+    shared: Arc<ConsoleSharedState>,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let reader_shared = Arc::clone(&shared);
     let mut reader_task =
         tokio::spawn(async move { bridge_guest_to_host(reader, reader_shared).await });
@@ -527,12 +586,11 @@ async fn run_agent_console_pipe_bridge(
     }
 }
 
-#[cfg(windows)]
-async fn bridge_guest_to_host(
-    mut reader: tokio::io::ReadHalf<NamedPipeServer>,
+async fn bridge_guest_to_host<R: AsyncRead + Unpin>(
+    mut reader: R,
     shared: Arc<ConsoleSharedState>,
 ) -> std::io::Result<()> {
-    let mut buf = vec![0u8; NAMED_PIPE_BRIDGE_BUFFER_SIZE];
+    let mut buf = vec![0u8; STREAM_BRIDGE_BUFFER_SIZE];
 
     loop {
         if shared.is_closed() {
@@ -548,9 +606,8 @@ async fn bridge_guest_to_host(
     }
 }
 
-#[cfg(windows)]
-async fn bridge_host_to_guest(
-    mut writer: tokio::io::WriteHalf<NamedPipeServer>,
+async fn bridge_host_to_guest<W: AsyncWrite + Unpin>(
+    mut writer: W,
     shared: Arc<ConsoleSharedState>,
 ) -> std::io::Result<()> {
     loop {
@@ -578,13 +635,12 @@ async fn bridge_host_to_guest(
         let _ = tokio::task::spawn_blocking(move || {
             shared_for_wait
                 .rx_wake
-                .wait_timeout(NAMED_PIPE_BRIDGE_WAIT_TIMEOUT)
+                .wait_timeout(STREAM_BRIDGE_WAIT_TIMEOUT)
         })
         .await;
     }
 }
 
-#[cfg(windows)]
 async fn push_queue_lossless(shared: Arc<ConsoleSharedState>, mut chunk: Bytes) {
     loop {
         match shared.tx_ring.push(chunk) {
@@ -604,7 +660,7 @@ async fn push_queue_lossless(shared: Arc<ConsoleSharedState>, mut chunk: Bytes) 
                 let _ = tokio::task::spawn_blocking(move || {
                     shared_for_wait
                         .tx_capacity_wake
-                        .wait_timeout(NAMED_PIPE_BRIDGE_WAIT_TIMEOUT)
+                        .wait_timeout(STREAM_BRIDGE_WAIT_TIMEOUT)
                 })
                 .await;
             }
@@ -739,6 +795,45 @@ mod tests {
         shared.tx_capacity_wake.wake();
         done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         waiter.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_bridge_roundtrips_guest_and_host_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("console-bridge.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let shared = Arc::new(ConsoleSharedState::new());
+        let _bridge = AgentConsoleStreamBridge::spawn(listener, Arc::clone(&shared));
+
+        // Preload host->guest bytes before the peer connects (mirrors preloaded core.bootstrap).
+        shared
+            .rx_ring
+            .push(Bytes::from_static(b"bootstrap"))
+            .unwrap();
+        shared.rx_wake.wake();
+
+        let mut peer = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        let mut buf = [0u8; 9];
+        peer.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"bootstrap");
+
+        peer.write_all(b"ready").await.unwrap();
+        peer.flush().await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let received = loop {
+            if let Some(chunk) = shared.tx_ring.pop() {
+                break chunk;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for bridged guest bytes"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(received.as_ref(), b"ready");
+        shared.close();
     }
 
     #[cfg(unix)]

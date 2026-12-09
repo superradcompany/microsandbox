@@ -379,7 +379,16 @@ pub fn run(args: MachineArgs) -> ! {
         checkpoint_restore: launch.checkpoint_restore,
     };
 
+    let backend = match microsandbox_runtime::backend::VmBackendKind::from_env() {
+        Ok(backend) => backend,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    };
+
     let config = Config {
+        backend,
         retention_source: launch.retention_source,
         agent_transport: args.agent_transport,
         sandbox_name: args.sandbox_name,

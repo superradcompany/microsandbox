@@ -180,6 +180,7 @@ fn build(config: &mut Config) -> RuntimeResult<VmBuildOutput> {
 fn config(directory: &Path) -> Config {
     crate::checkpoint::layout::initialize_new(&directory.join("runtime")).unwrap();
     Config {
+        backend: crate::backend::VmBackendKind::Libkrun,
         agent_transport: AgentTransportProfile::Combined,
         sandbox_name: "custom-backends".into(),
         retention_source: None,

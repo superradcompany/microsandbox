@@ -4,6 +4,7 @@
 // Exports
 //--------------------------------------------------------------------------------------------------
 
+pub mod backend;
 #[cfg(windows)]
 pub(crate) mod bootstrap_fs;
 pub(crate) mod clock;

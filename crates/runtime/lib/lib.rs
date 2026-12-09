@@ -28,7 +28,7 @@ pub use client::{
     restored_exec_limits, retention, startup_progress, writeback_recovery,
 };
 #[cfg(feature = "runner")]
-pub use runner::{console, cpu, exec_log, heartbeat, metrics, policy, relay, vm};
+pub use runner::{backend, console, cpu, exec_log, heartbeat, metrics, policy, relay, vm};
 #[cfg(all(feature = "client", not(feature = "runner")))]
 /// Backward-compatible access to the process-launch contract without the VM runner.
 pub mod vm {
