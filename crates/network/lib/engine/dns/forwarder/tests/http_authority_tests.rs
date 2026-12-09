@@ -1,11 +1,11 @@
 //! Synthetic TTL-zero DNS replies exercise the real forwarder and HTTP parser.
 
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use httlib_hpack::Encoder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -36,6 +36,10 @@ struct TtlZeroFixture {
     forwarder: Arc<DnsForwarder>,
     answer: Arc<AtomicU32>,
     hits: Arc<AtomicUsize>,
+    // Answers the server has started sending.
+    answers: Arc<AtomicUsize>,
+    // Milliseconds the DNS server waits before answering.
+    delay: Arc<AtomicU64>,
     server: JoinHandle<()>,
 }
 
@@ -51,6 +55,10 @@ impl TtlZeroFixture {
         let hits = Arc::new(AtomicUsize::new(0));
         let server_answer = answer.clone();
         let server_hits = hits.clone();
+        let answers = Arc::new(AtomicUsize::new(0));
+        let server_answers = answers.clone();
+        let delay = Arc::new(AtomicU64::new(0));
+        let server_delay = delay.clone();
         let server = tokio::spawn(async move {
             let mut buffer = [0; 4096];
             loop {
@@ -65,6 +73,9 @@ impl TtlZeroFixture {
                     ))),
                 ));
                 server_hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(server_delay.load(Ordering::SeqCst)))
+                    .await;
+                server_answers.fetch_add(1, Ordering::SeqCst);
                 socket
                     .send_to(&response.to_bytes().unwrap(), peer)
                     .await
@@ -90,6 +101,8 @@ impl TtlZeroFixture {
             forwarder,
             answer,
             hits,
+            answers,
+            delay,
             server,
         }
     }
@@ -474,4 +487,53 @@ async fn http_authority_new_connection_after_expiry_denies_duplicate_host() {
     assert_eq!(upstream, None);
     assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
     assert_eq!(fixture.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+#[ignore = "fails: a pending DNS revalidation stalls server -> guest relaying"]
+async fn http_authority_pending_dns_does_not_stall_earlier_reply() {
+    let fixture = TtlZeroFixture::new().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let (request_seen, seen) = oneshot::channel();
+    let (send_reply, reply_gate) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = vec![0; REQUEST.len()];
+        stream.read_exact(&mut request).await.unwrap();
+        request_seen.send(()).unwrap();
+        reply_gate.await.unwrap();
+        stream.write_all(RESPONSE).await.unwrap();
+        stream.read_exact(&mut request).await.unwrap();
+    });
+    let (from_guest, guest_rx) = mpsc::channel(8);
+    let (guest_tx, mut to_guest) = mpsc::channel(8);
+    from_guest.send(Bytes::from_static(REQUEST)).await.unwrap();
+    let relay = proxy(&fixture, target, guest_rx, guest_tx);
+    seen.await.unwrap();
+
+    // Request 2 arrives with an expired binding while its DNS answer is slow;
+    // only then does the server answer request 1.
+    fixture.expire().await;
+    fixture.delay.store(200, Ordering::SeqCst);
+    from_guest.send(Bytes::from_static(REQUEST)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.hits.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    send_reply.send(()).unwrap();
+
+    let reply = tokio::time::timeout(Duration::from_secs(2), to_guest.recv())
+        .await
+        .unwrap();
+    assert_eq!(reply.unwrap().as_ref(), RESPONSE);
+    // The setup query is the only answer sent: the reply did not wait for DNS.
+    assert_eq!(fixture.answers.load(Ordering::SeqCst), 1);
+
+    drop(from_guest);
+    server.abort();
+    relay.abort();
 }
