@@ -12,6 +12,7 @@ use microsandbox_control_client::{
     GrowRootDisk, SecretsResult, SetCpuTarget, SetMemoryTarget, UpdateSecrets,
 };
 use microsandbox_protocol::resize::ResizeTarget;
+use microsandbox_runtime::control::{SecretLiveChange, SecretValue};
 use microsandbox_types::secret_plan::{
     self, DesiredSecret, RunningSecret, SecretPlanCapability, SecretPlanInput, SecretPlanStatus,
     SecretSettings,
@@ -43,6 +44,9 @@ use crate::runtime::spawn::{
     DiskReservations, probe_added_disks, reserve_added_disks, validate_disk_attachments,
 };
 use crate::sandbox::resize;
+#[cfg(feature = "net")]
+use crate::secret_store::LocalSecretResolver;
+use crate::secret_store::{ManagedSecretRefs, SecretStore, StagedManagedSecrets};
 use crate::volume::{lock_volume_name, validate_volume_name};
 use crate::{LocalContext, MicrosandboxError, MicrosandboxResult};
 
@@ -319,11 +323,10 @@ impl SandboxConfig {
     /// Validate and apply secret changes, then record the resulting secret and TLS overrides.
     /// This updates configuration in memory; persistence and live delivery are separate.
     ///
-    /// A source-based spec records the host-side reference and drops any
-    /// previously inlined raw value; the value is resolved from the source at
-    /// spawn time. A value-based spec persists the value into the entry — the
-    /// documented at-rest property shared with create's `secret_env` — until a
-    /// later source-based rotate migrates the entry to a reference.
+    /// A source-based spec records the host-side reference and drops any previously inlined raw
+    /// value; the value is resolved from the source at spawn time. Local `apply` stages new
+    /// literal secret inputs into the host secret store as `msb-managed/` references before
+    /// calling this method so durable rows never store new plaintext.
     #[cfg(feature = "net")]
     fn update_secrets(&mut self, patch: &SandboxModificationPatch) -> MicrosandboxResult<()> {
         if patch.secrets.is_empty() && patch.secrets_remove.is_empty() {
@@ -482,6 +485,16 @@ pub(super) async fn dry_run(
         return Ok(plan);
     };
     if validate_apply_supported(&plan).is_err() {
+        return Ok(plan);
+    }
+
+    if let Err(MicrosandboxError::InvalidConfig(message)) =
+        ManagedSecretRefs::verify_patch(&builder.patch)
+    {
+        plan.conflicts.push(ModificationConflict {
+            field: secret_plan::SECRET_FIELD.to_string(),
+            message,
+        });
         return Ok(plan);
     }
 
@@ -730,7 +743,23 @@ pub(super) async fn apply(
         .as_ref()
         .filter(|_| track_resize)
         .map(|_| Vec::new());
+    let mut before_managed_refs = ManagedSecretRefs::from_config(&config);
+    if let Some(active) = active.as_ref() {
+        before_managed_refs.extend_from_config(active);
+    }
+    let mut staged_secrets = if let Some(local) = local {
+        local
+            .managed_secrets()
+            .stage_modify(&config, active.as_ref(), &mut builder.patch)
+            .await?
+    } else {
+        StagedManagedSecrets::empty()
+    };
+    let newly_staged_refs = staged_secrets.references().to_vec();
+    let mut staged_committed_to_db = false;
+    let mut restart_restored_previous = false;
     let mut restart_mode = SpawnMode::Detached;
+    let mutation = Box::pin(async {
     if restart_required {
         if let (Some(local), SandboxIdentity::Local(id)) =
             (builder.backend.as_local(), handle.identity())
@@ -919,7 +948,9 @@ pub(super) async fn apply(
         }
     }
     if !restart_required {
-        let updates = live_secret_updates(&plan, &builder.patch).await?;
+        let secret_store = local.map(LocalContext::secret_store).transpose()?;
+        let updates =
+            live_secret_updates_with_store(&plan, &builder.patch, secret_store.as_ref()).await?;
         if !updates.is_empty() {
             control_secrets_update(control_session(&session)?, updates).await?;
             // The running network layer changed: mirror the secret patch
@@ -934,6 +965,8 @@ pub(super) async fn apply(
                     active,
                 )
                 .await?;
+                staged_committed_to_db = true;
+                staged_secrets.disarm();
             }
         }
     }
@@ -1039,6 +1072,8 @@ pub(super) async fn apply(
                     )
                     .await
                     .map_err(MicrosandboxError::ControlClient)?;
+                staged_committed_to_db = true;
+                staged_secrets.disarm();
             }
             LiveSpecCommit::Catalog => {
                 let (Some(active), Some(expected_json)) = (active.as_mut(), active_json.clone())
@@ -1051,6 +1086,8 @@ pub(super) async fn apply(
                     active_config_json: serde_json::to_string(active)?,
                 });
                 persist_config(&builder.backend, &handle, &config, active_update, None).await?;
+                staged_committed_to_db = true;
+                staged_secrets.disarm();
             }
             LiveSpecCommit::DesiredOnly => {
                 let expected_state = if restart_required {
@@ -1070,18 +1107,21 @@ pub(super) async fn apply(
                     transition_timeout,
                 )
                 .await?;
+                staged_committed_to_db = true;
+                staged_secrets.disarm();
             }
         }
     }
     if restart_required {
         let backend = &builder.backend;
         let handle = &handle;
-        start_or_restore(
+        start_or_restore_inner(
             backend,
             handle,
             saved_config_json,
             disk_reservations,
             transition_timeout,
+            Some(&mut restart_restored_previous),
             |reservations, expected_config| async move {
                 let sandbox = start_after_modify(
                     backend,
@@ -1113,6 +1153,48 @@ pub(super) async fn apply(
                 .await;
         }
     }
+    Ok::<_, MicrosandboxError>(())
+    })
+    .await;
+
+    if let Err(error) = mutation {
+        if !staged_committed_to_db {
+            staged_secrets.rollback().await;
+        } else if restart_restored_previous {
+            if let Some(local) = local {
+                local
+                    .managed_secrets()
+                    .cleanup(ManagedSecretRefs::from(newly_staged_refs))
+                    .await;
+            }
+        } else if restart_required
+            && let Some(local) = local
+            && !before_managed_refs.is_empty()
+        {
+            // Desired config stayed on the new refs while the sandbox is stopped and active_config
+            // is cleared; reclaim superseded previous refs so they do not leak.
+            let retained = ManagedSecretRefs::from_config(&config);
+            let stale = before_managed_refs.difference(&retained);
+            local.managed_secrets().cleanup(stale).await;
+        }
+        return Err(error);
+    }
+
+    staged_secrets.disarm();
+    if let Some(local) = local
+        && !before_managed_refs.is_empty()
+    {
+        let mut retained_managed_refs = ManagedSecretRefs::from_config(&config);
+        if !stopped_status(status)
+            && !restart_required
+            && let Some(active) = active.as_ref()
+        {
+            retained_managed_refs.extend_from_config(active);
+        }
+        let stale_refs = before_managed_refs.difference(&retained_managed_refs);
+        local.managed_secrets().cleanup(stale_refs).await;
+    }
+
     plan.applied = true;
     Ok(SandboxModificationResult {
         plan,
@@ -1796,12 +1878,19 @@ fn parse_host_patterns(
 /// caller-supplied value is passed through as-is, a source reference is
 /// resolved host-side. Either way the value goes straight to the control
 /// socket and never into the plan or logs.
+#[cfg(test)]
 async fn live_secret_updates(
     plan: &SandboxModificationPlan,
     patch: &SandboxModificationPatch,
-) -> MicrosandboxResult<Vec<microsandbox_runtime::control::SecretLiveChange>> {
-    use microsandbox_runtime::control::{SecretLiveChange, SecretValue};
+) -> MicrosandboxResult<Vec<SecretLiveChange>> {
+    live_secret_updates_with_store(plan, patch, None).await
+}
 
+async fn live_secret_updates_with_store(
+    plan: &SandboxModificationPlan,
+    patch: &SandboxModificationPatch,
+    store: Option<&SecretStore>,
+) -> MicrosandboxResult<Vec<SecretLiveChange>> {
     let spec_for = |name: &str| {
         patch
             .secrets
@@ -1825,7 +1914,7 @@ async fn live_secret_updates(
         match planned.change {
             SecretChangeKind::Rotated => {
                 let spec = spec_for(&planned.name)?;
-                let value = resolve_secret_value(spec).await?;
+                let value = resolve_secret_value(spec, store).await?;
                 updates.push(SecretLiveChange::Rotate {
                     name: spec.name.clone(),
                     value: SecretValue(value),
@@ -1864,32 +1953,54 @@ async fn live_secret_updates(
 /// Resolve a spec's material into the value sent over the control socket.
 /// A caller-supplied value wins; otherwise the source reference resolves
 /// host-side. Errors name the secret and the source reference only.
-async fn resolve_secret_value(spec: &SecretModificationPatch) -> MicrosandboxResult<String> {
+async fn resolve_secret_value(
+    spec: &SecretModificationPatch,
+    store: Option<&SecretStore>,
+) -> MicrosandboxResult<String> {
     if !spec.value.is_empty() {
         return Ok(spec.value.as_str().to_owned());
     }
-    resolve_secret_source_value(&spec.name, spec.source.as_ref()).await
+    resolve_secret_source_value_with_store(&spec.name, spec.source.as_ref(), store).await
 }
 
 /// Resolve a secret source into its value at apply time. Errors name the
 /// secret and the source reference; they never carry values.
+#[cfg(test)]
 async fn resolve_secret_source_value(
     name: &str,
     source: Option<&SecretSource>,
 ) -> MicrosandboxResult<String> {
+    resolve_secret_source_value_with_store(name, source, None).await
+}
+
+async fn resolve_secret_source_value_with_store(
+    name: &str,
+    source: Option<&SecretSource>,
+    store: Option<&SecretStore>,
+) -> MicrosandboxResult<String> {
     match source {
         #[cfg(feature = "net")]
-        Some(source) => crate::secret_store::resolve_secret_source(source)
-            .await
-            .map(|value| value.as_str().to_owned())
-            .map_err(|error| {
-                crate::MicrosandboxError::InvalidConfig(format!("secret {name}: {error}"))
-            }),
+        Some(source) => {
+            let store = match store {
+                Some(store) => store.clone(),
+                None => SecretStore::from_env()?,
+            };
+            LocalSecretResolver::new(store)
+                .resolve_source(source)
+                .await
+                .map(|value| value.as_str().to_owned())
+                .map_err(|error| {
+                    MicrosandboxError::InvalidConfig(format!("secret {name}: {error}"))
+                })
+        }
         #[cfg(not(feature = "net"))]
-        Some(_) => Err(MicrosandboxError::Custom(
-            SECRETS_UNAVAILABLE_WITHOUT_NET.into(),
-        )),
-        None => Err(crate::MicrosandboxError::Custom(format!(
+        Some(_) => {
+            let _ = store;
+            Err(MicrosandboxError::Custom(
+                SECRETS_UNAVAILABLE_WITHOUT_NET.into(),
+            ))
+        }
+        None => Err(MicrosandboxError::Custom(format!(
             "secret {name} needs a host-side source or value to rotate"
         ))),
     }
@@ -2194,12 +2305,38 @@ async fn start_after_modify(
 ///
 /// `start` returns a plain future rather than being an async closure, so the apply future
 /// stays `Send` for the language bindings that spawn it.
+#[cfg(test)]
 async fn start_or_restore<Start, Started, T>(
     backend: &Arc<dyn Context>,
     handle: &SandboxRecord,
     saved_config_json: String,
     disk_reservations: DiskReservations,
     transition_timeout: Option<Duration>,
+    start: Start,
+) -> MicrosandboxResult<T>
+where
+    Start: FnMut(DiskReservations, String) -> Started,
+    Started: Future<Output = MicrosandboxResult<T>>,
+{
+    start_or_restore_inner(
+        backend,
+        handle,
+        saved_config_json,
+        disk_reservations,
+        transition_timeout,
+        None,
+        start,
+    )
+    .await
+}
+
+async fn start_or_restore_inner<Start, Started, T>(
+    backend: &Arc<dyn Context>,
+    handle: &SandboxRecord,
+    saved_config_json: String,
+    disk_reservations: DiskReservations,
+    transition_timeout: Option<Duration>,
+    restored_previous: Option<&mut bool>,
     mut start: Start,
 ) -> MicrosandboxResult<T>
 where
@@ -2262,7 +2399,11 @@ where
     }
     .await;
     match restore {
-        Ok(true) => {}
+        Ok(true) => {
+            if let Some(restored) = restored_previous {
+                *restored = true;
+            }
+        }
         Ok(false) => {
             return Err(restart_outcome_error(error, |detail| {
                 format!(
@@ -12741,7 +12882,7 @@ mod tests {
         assert!(!format!("{request:?}").contains(VALUE_SENTINEL));
 
         // Material-free rotate errors name the secret only.
-        let error = resolve_secret_value(&bare_spec("API_KEY", &[]))
+        let error = resolve_secret_value(&bare_spec("API_KEY", &[]), None)
             .await
             .unwrap_err();
         let message = error.to_string();

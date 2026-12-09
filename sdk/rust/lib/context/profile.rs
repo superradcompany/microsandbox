@@ -23,7 +23,7 @@ use super::{Context, ContextKind};
 #[cfg(feature = "cloud")]
 use super::{RemoteContext, RemoteContextBuilder};
 #[cfg(feature = "cloud")]
-use crate::config::keyring::KeyringStore;
+use crate::secret_store::keyring::KeyringStore;
 #[cfg(feature = "cloud")]
 use crate::{MicrosandboxError, config::layers::BackendConfig};
 use crate::{MicrosandboxResult, config::backend::BackendSelection};

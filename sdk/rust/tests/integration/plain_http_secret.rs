@@ -1,9 +1,27 @@
 //! Integration tests for plain-HTTP secret substitution.
 
-use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "local")]
+use std::{
+    env, fs,
+    panic::{self, AssertUnwindSafe},
+    time::Duration,
+};
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+};
 
+#[cfg(feature = "local")]
+use futures::FutureExt;
+#[cfg(feature = "local")]
+use microsandbox::context::default_local_context;
 use microsandbox::{NetworkPolicy, Sandbox};
+#[cfg(feature = "local")]
+use microsandbox_db::entity::sandbox as sandbox_entity;
+#[cfg(feature = "local")]
+use microsandbox_utils::SECRETS_SUBDIR;
+#[cfg(feature = "local")]
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use test_utils::msb_test;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -238,6 +256,155 @@ async fn check_stored_secret_lifecycle(live_rotation: bool) {
     teardown(sb, name).await;
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
+    }
+}
+
+#[cfg(feature = "local")]
+#[msb_test]
+async fn auto_stored_literal_secret_persists_reference_only_and_cleans_up() {
+    let values = [
+        "auto-stored-launch-secret-sentinel",
+        "auto-stored-live-rotate-sentinel",
+    ];
+    let name = "auto-stored-literal-secret";
+    let mut sb = Sandbox::builder(name)
+        .image(ALPINE_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .secret(|s| {
+            s.env("API_KEY")
+                .value(values[0])
+                .allow_any_host_dangerous(true)
+                .require_tls_identity(false)
+        })
+        .network(|n| {
+            n.policy(NetworkPolicy::allow_all())
+                .http(|http| http.deny_response(false))
+        })
+        .create()
+        .await
+        .expect("create sandbox with an auto-stored literal secret");
+
+    let ctx = default_local_context();
+    let managed_dir = ctx
+        .as_local()
+        .unwrap()
+        .config()
+        .home()
+        .join(SECRETS_SUBDIR)
+        .join("managed");
+    let file_mode = env::var("MSB_SECRET_STORE").ok().as_deref() == Some("file");
+    let count_managed_files = || -> usize {
+        if !managed_dir.exists() {
+            return 0;
+        }
+
+        fs::read_dir(&managed_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| !name.starts_with(".tmp."))
+            })
+            .count()
+    };
+
+    let result = AssertUnwindSafe(async {
+        let local = ctx.as_local().unwrap();
+        let pools = local.db().await.unwrap();
+        let db_dir = local.config().home().join("db");
+
+        for (index, value) in values.iter().enumerate() {
+            if index == 1 {
+                sb.modify()
+                    .secret(|s| s.env("API_KEY").value(*value))
+                    .apply()
+                    .await
+                    .expect("live-rotate literal secret");
+            }
+            if file_mode {
+                // Superseded v0 entry must be cleaned up on live rotation so only 1 entry remains.
+                assert_eq!(count_managed_files(), 1);
+            }
+
+            let mut server = HostHttp::start().await.expect("http fixture");
+            sb.shell(format!(
+                r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{}/ 2>/dev/null"#,
+                server.port()
+            ))
+            .await
+            .expect("request with substituted auto-stored secret");
+            let auth = server
+                .try_received_auth(Duration::from_secs(5))
+                .await
+                .expect("proxy forwarded request");
+            assert_eq!(auth, format!("Bearer {value}"));
+
+            let row = sandbox_entity::Entity::find()
+                .filter(sandbox_entity::Column::Name.eq(name))
+                .one(pools.read())
+                .await
+                .unwrap()
+                .expect("sandbox row exists");
+            for json in [
+                Some(row.config.as_str()),
+                row.active_config.as_deref(),
+                row.caller_config_overrides.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(json.contains("msb-managed/"));
+                for secret in values {
+                    assert!(
+                        !json.contains(secret),
+                        "persisted sandbox row leaked literal secret"
+                    );
+                }
+            }
+            for filename in ["msb.db", "msb.db-wal"] {
+                let path = db_dir.join(filename);
+                if path.exists() {
+                    let bytes = fs::read(&path).unwrap();
+                    for secret in values {
+                        assert!(
+                            !bytes
+                                .windows(secret.len())
+                                .any(|window| window == secret.as_bytes()),
+                            "{filename} leaked literal secret"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Restart still resolves the rotated managed secret.
+        sb = sb.restart().await.expect("restart with managed secret");
+        let mut server = HostHttp::start().await.expect("http fixture");
+        sb.shell(format!(
+            r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{}/ 2>/dev/null"#,
+            server.port()
+        ))
+        .await
+        .expect("request after restart");
+        let auth = server
+            .try_received_auth(Duration::from_secs(5))
+            .await
+            .expect("proxy forwarded request after restart");
+        assert_eq!(auth, format!("Bearer {}", values[1]));
+    })
+    .catch_unwind()
+    .await;
+
+    teardown(sb, name).await;
+    if file_mode && result.is_ok() {
+        assert_eq!(count_managed_files(), 0);
+    }
+    if let Err(payload) = result {
+        panic::resume_unwind(payload);
     }
 }
 

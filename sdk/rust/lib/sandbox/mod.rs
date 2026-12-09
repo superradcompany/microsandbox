@@ -113,6 +113,8 @@ use microsandbox_image::progress_channel;
 
 #[cfg(feature = "local")]
 use crate::context::local::creation::{CreationStorage, RemovalMode};
+#[cfg(feature = "local")]
+use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxResult, agent::AgentClient, context::sandbox::SandboxIdentity};
 #[cfg(feature = "local")]
 use crate::{
@@ -1523,9 +1525,15 @@ pub(super) async fn remove_local_persisted_sandbox(
     )
     .map_err(crate::MicrosandboxError::Runtime)?;
     remove_dir_if_exists(&local_backend.sandboxes_dir().join(name))?;
+    let managed_refs = ManagedSecretRefs::from_row(
+        Some(&current.config),
+        current.active_config.as_deref(),
+        current.caller_config_overrides.as_deref(),
+    );
     sandbox_entity::Entity::delete_by_id(expected_id)
         .exec(pools.write())
         .await?;
+    local_backend.managed_secrets().cleanup(managed_refs).await;
 
     Ok(())
 }
