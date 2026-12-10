@@ -8,7 +8,7 @@ use std::{
 
 use chrono::Utc;
 use microsandbox_db::{
-    DbReadConnection, DbWriteConnection,
+    DbReadConnection, DbWriteConnection, compat,
     entity::sandbox::{self as sandbox_entity, SandboxStatus},
     private_storage::validate_database_inspection,
 };
@@ -205,7 +205,7 @@ impl LegacySecretInventory {
         let rows = load_rows_read_only(home, None).await?;
         let mut inventory = Self::default();
         for model in rows {
-            if let Ok(Some(prepared)) = prepare_row_migration(&model, false) {
+            if let Ok(Some(prepared)) = prepare_row_migration(&model, false, true) {
                 inventory.sandboxes += 1;
                 inventory.secrets += prepared.distinct_literal_count;
             }
@@ -407,7 +407,7 @@ impl<'a> LocalManagedSecrets<'a> {
             };
         }
 
-        let prepared = match prepare_row_migration(&row, include_transfers) {
+        let prepared = match prepare_row_migration(&row, include_transfers, false) {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
                 return SandboxSecretMigration {
@@ -533,7 +533,7 @@ async fn preview_row_migration(
     target_store: &SecretStore,
     source_store: Option<&SecretStore>,
 ) -> SandboxSecretMigration {
-    let prepared = match prepare_row_migration(row, source_store.is_some()) {
+    let prepared = match prepare_row_migration(row, source_store.is_some(), true) {
         Ok(Some(prepared)) => prepared,
         Ok(None) => {
             return SandboxSecretMigration {
@@ -791,15 +791,42 @@ async fn load_candidate_rows(
     Ok(rows)
 }
 
+fn convert_legacy_config_json(raw: &str) -> MicrosandboxResult<Option<String>> {
+    let mut value: Value = serde_json::from_str(raw)?;
+    let original = value.clone();
+    compat::config::to_current(&mut value)
+        .map_err(|reason| MicrosandboxError::Custom(reason.to_string()))?;
+    if value == original {
+        Ok(None)
+    } else {
+        Ok(Some(serde_json::to_string(&value)?))
+    }
+}
+
 fn prepare_row_migration(
     row: &sandbox_entity::Model,
     include_transfers: bool,
+    normalize_legacy_schema: bool,
 ) -> MicrosandboxResult<Option<PreparedRowMigration>> {
-    let config = SandboxConfig::from_stored(&row.config, row.caller_config_overrides.as_deref())?;
+    let converted_config = if normalize_legacy_schema {
+        convert_legacy_config_json(&row.config)?
+    } else {
+        None
+    };
+    let config_json = converted_config.as_deref().unwrap_or(&row.config);
+    let config = SandboxConfig::from_stored(config_json, row.caller_config_overrides.as_deref())?;
     let active_config = row
         .active_config
         .as_deref()
-        .map(serde_json::from_str::<SandboxConfig>)
+        .map(|raw| {
+            let converted = if normalize_legacy_schema {
+                convert_legacy_config_json(raw)?
+            } else {
+                None
+            };
+            let bytes = converted.as_deref().unwrap_or(raw);
+            serde_json::from_str::<SandboxConfig>(bytes).map_err(MicrosandboxError::from)
+        })
         .transpose()?;
 
     let cleared_stale_overrides = row.caller_config_overrides.as_deref().is_some_and(|raw| {
@@ -995,15 +1022,17 @@ fn raw_json_contains_literal_secret(raw: &str) -> bool {
 fn json_value_contains_literal_secret(value: &Value) -> bool {
     match value {
         Value::Object(map) => {
-            if let Some(Value::Array(entries)) = map.get("secrets") {
-                for entry in entries {
-                    let has_literal = entry
-                        .as_object()
-                        .and_then(|obj| obj.get("value"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|val| !val.is_empty());
-                    if has_literal {
-                        return true;
+            for key in ["secrets", "entries"] {
+                if let Some(Value::Array(entries)) = map.get(key) {
+                    for entry in entries {
+                        let has_literal = entry
+                            .as_object()
+                            .and_then(|obj| obj.get("value"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|val| !val.is_empty());
+                        if has_literal {
+                            return true;
+                        }
                     }
                 }
             }
@@ -1483,7 +1512,7 @@ mod tests {
             updated_at: None,
         };
 
-        let prepared = prepare_row_migration(&row, false).unwrap().unwrap();
+        let prepared = prepare_row_migration(&row, false, false).unwrap().unwrap();
         let err = stage_and_verify_row(
             store,
             None,
@@ -1530,7 +1559,9 @@ mod tests {
         .await
         .unwrap();
 
-        let prepared = prepare_row_migration(&inserted, false).unwrap().unwrap();
+        let prepared = prepare_row_migration(&inserted, false, false)
+            .unwrap()
+            .unwrap();
         let update = stage_and_verify_row(
             store,
             None,
@@ -1834,7 +1865,7 @@ mod tests {
             updated_at: None,
         };
 
-        let prepared = prepare_row_migration(&row, true).unwrap().unwrap();
+        let prepared = prepare_row_migration(&row, true, false).unwrap().unwrap();
         let update = stage_and_verify_row(
             target_store.clone(),
             Some(source_store),
@@ -1879,6 +1910,92 @@ mod tests {
                 .map(Vec::as_slice),
             Some(b"shared-user-secret".as_slice()),
             "rollback must not delete transferred shared user secrets"
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_and_inventory_scan_decode_v0_6_5_catalog_rows_without_mutating_sqlite() {
+        use sea_orm::sqlx::{self, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let db_dir = home.join("db");
+        fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("msb.db");
+
+        // Build an unmigrated v0.6.5-format catalog row directly using the historical fixture
+        // (`image.oci`, `vcpus`, `pull_policy: "if_missing"`, `network.secrets.entries`).
+        let mut legacy_json: serde_json::Value =
+            serde_json::from_str(include_str!("../db/fixtures/config-0.6.5.json")).unwrap();
+        legacy_json["network"]["secrets"]["entries"] = serde_json::json!([
+            {
+                "env_var": "LEGACY_TOKEN",
+                "value": "v065-plaintext-secret",
+                "placeholder": "$MSB_LEGACY_TOKEN",
+                "allowed_hosts": [{ "exact": "api.example.com" }],
+                "injection": {
+                    "headers": true,
+                    "basic_auth": true,
+                    "query_params": false,
+                    "body": false
+                },
+                "require_tls_identity": true
+            }
+        ]);
+        let legacy_raw = serde_json::to_string(&legacy_json).unwrap();
+
+        let create_opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let mut conn = SqliteConnection::connect_with(&create_opts).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE sandbox (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, config TEXT NOT NULL, status TEXT NOT NULL)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO sandbox (name, config, status) VALUES (?, ?, ?)")
+            .bind("v065-box")
+            .bind(&legacy_raw)
+            .bind("stopped")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+
+        #[cfg(unix)]
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let inventory = LegacySecretInventory::scan_home(&home).await.unwrap();
+        assert_eq!(inventory.sandboxes, 1);
+        assert_eq!(inventory.secrets, 1);
+
+        let local = LocalContext::builder()
+            .home(&home)
+            .config_path(dir.path().join("config.json"))
+            .build()
+            .unwrap();
+        let report = local
+            .migrate_secrets(&SecretMigrationOptions {
+                sandbox: Some("v065-box".to_string()),
+                to: Some(SecretStoreMode::File),
+                dry_run: true,
+            })
+            .await
+            .unwrap();
+        assert!(report.dry_run);
+        assert_eq!(report.sandboxes_scanned, 1);
+        assert_eq!(report.sandboxes_migrated, 1);
+        assert_eq!(report.sandboxes_failed, 0);
+        assert_eq!(report.secrets_migrated, 1);
+        assert_eq!(report.sandboxes[0].status, SecretMigrationStatus::Migrated);
+        assert_eq!(report.sandboxes[0].env_vars, vec!["LEGACY_TOKEN"]);
+
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "v0.6.5 dry-run preview must not mutate catalog permissions"
         );
     }
 }
