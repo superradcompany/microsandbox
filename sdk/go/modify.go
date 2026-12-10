@@ -124,6 +124,11 @@ type ModifyOptions struct {
 	// start.
 	MountsRemove []string
 
+	// VolumeSizesMiB grows sandbox-owned disk volumes, keyed by guest path,
+	// to a capacity in MiB. Grow-only. The image grows while the sandbox is
+	// stopped, so a running sandbox needs ModificationPolicyRestart.
+	VolumeSizesMiB map[string]uint32
+
 	// Ports adds or updates mappings without changing other host endpoints.
 	Ports []PortBinding
 
@@ -317,6 +322,11 @@ func requireModifyCapabilities(opts ModifyOptions) error {
 			return err
 		}
 	}
+	if len(opts.VolumeSizesMiB) > 0 {
+		if err := ffi.RequireVolumeSizeModification(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -349,22 +359,29 @@ type modifyPort struct {
 
 // modifyPatch mirrors the core SandboxModificationPatch serde shape.
 type modifyPatch struct {
-	Ports           []modifyPort   `json:"ports,omitempty"`
-	PortsRemove     []modifyPort   `json:"ports_remove,omitempty"`
-	CPUs            *uint8         `json:"cpus,omitempty"`
-	MaxCPUs         *uint8         `json:"max_cpus,omitempty"`
-	MemoryMiB       *uint32        `json:"memory_mib,omitempty"`
-	MaxMemoryMiB    *uint32        `json:"max_memory_mib,omitempty"`
-	RootDiskSizeMiB *uint32        `json:"root_disk_size_mib,omitempty"`
-	Env             []modifyEnvVar `json:"env,omitempty"`
-	EnvRemove       []string       `json:"env_remove,omitempty"`
-	Labels          [][2]string    `json:"labels,omitempty"`
-	LabelsRemove    []string       `json:"labels_remove,omitempty"`
-	Workdir         *string        `json:"workdir,omitempty"`
-	Secrets         []modifySecret `json:"secrets,omitempty"`
-	SecretsRemove   []string       `json:"secrets_remove,omitempty"`
-	Mounts          []modifyMount  `json:"mounts,omitempty"`
-	MountsRemove    []string       `json:"mounts_remove,omitempty"`
+	Ports           []modifyPort       `json:"ports,omitempty"`
+	PortsRemove     []modifyPort       `json:"ports_remove,omitempty"`
+	CPUs            *uint8             `json:"cpus,omitempty"`
+	MaxCPUs         *uint8             `json:"max_cpus,omitempty"`
+	MemoryMiB       *uint32            `json:"memory_mib,omitempty"`
+	MaxMemoryMiB    *uint32            `json:"max_memory_mib,omitempty"`
+	RootDiskSizeMiB *uint32            `json:"root_disk_size_mib,omitempty"`
+	Env             []modifyEnvVar     `json:"env,omitempty"`
+	EnvRemove       []string           `json:"env_remove,omitempty"`
+	Labels          [][2]string        `json:"labels,omitempty"`
+	LabelsRemove    []string           `json:"labels_remove,omitempty"`
+	Workdir         *string            `json:"workdir,omitempty"`
+	Secrets         []modifySecret     `json:"secrets,omitempty"`
+	SecretsRemove   []string           `json:"secrets_remove,omitempty"`
+	Mounts          []modifyMount      `json:"mounts,omitempty"`
+	MountsRemove    []string           `json:"mounts_remove,omitempty"`
+	VolumeSizes     []modifyVolumeSize `json:"volume_sizes,omitempty"`
+}
+
+// modifyVolumeSize mirrors the core VolumeSizePatch serde shape.
+type modifyVolumeSize struct {
+	Guest   string `json:"guest"`
+	SizeMiB uint32 `json:"size_mib"`
 }
 
 // modifyMount mirrors the core VolumeMount serde shape, tagged on "type"
@@ -485,6 +502,9 @@ func buildModifyRequestJSON(opts ModifyOptions) (string, error) {
 			return "", err
 		}
 		patch.Mounts = append(patch.Mounts, entry)
+	}
+	for _, guest := range sortedKeys(opts.VolumeSizesMiB) {
+		patch.VolumeSizes = append(patch.VolumeSizes, modifyVolumeSize{Guest: guest, SizeMiB: opts.VolumeSizesMiB[guest]})
 	}
 
 	raw, err := json.Marshal(modifyRequest{

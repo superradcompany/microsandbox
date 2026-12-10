@@ -25,6 +25,7 @@ When a change takes effect depends on the setting:
 | `max_cpus` and `max_memory` | Restart or next start | These ceilings are fixed when the VM boots |
 | Mounts (directory or file bind, disk image, named volume, tmpfs) | Restart or next start | Adding at a guest path that already has a mount replaces it. Private volumes (`--mount-owned`) cannot be added or removed |
 | Root disk size | Live, restart or next start | Managed and flat ext4 roots grow only; tmpfs changes on boot |
+| Private disk volume size | While stopped, or with a restart | Grows only. A disk with snapshot layers cannot grow yet |
 | Published TCP/UDP ports | Restart or next start | Add, update, or explicitly remove individual host endpoints |
 | Capacity of named volumes and disk images | Outside `modify` | Resize the backing storage separately |
 
@@ -441,6 +442,55 @@ Growth is explicit and grow-only. The ext4 image must have enough reserved metad
 
 If the disk grows but guest filesystem expansion fails, the error reports incomplete growth. Retry the same target, or stop and restart to finish recovery. Microsandbox never truncates the disk to roll back; snapshots and compaction stay blocked until recovery completes.
 
+<span id="owned-volume-growth" />
+
+### Grow a private disk volume
+
+Grow a private disk volume (`--mount-owned` with `kind=disk`) by naming its guest path and new size:
+
+<CodeGroup>
+```bash CLI
+msb modify worker --volume-size /data=20G --restart
+```
+
+```typescript TypeScript
+await sandbox.modify({
+  volumeSizes: { "/data": 20_480 },
+  policy: "restart",
+});
+```
+
+```rust Rust
+sb.modify()
+    .volume_size("/data", 20_480)
+    .restart()
+    .apply()
+    .await?;
+```
+
+```python Python
+from microsandbox import ModificationPolicy
+
+await sb.modify(
+    volume_sizes={"/data": 20_480},
+    policy=ModificationPolicy.RESTART,
+)
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    VolumeSizesMiB: map[string]uint32{"/data": 20_480},
+    Policy:         m.ModificationPolicyRestart,
+})
+```
+</CodeGroup>
+
+The disk and its ext4 filesystem grow while no VM has the disk attached. A stopped sandbox grows it during the call. A running sandbox needs the restart policy, which stops the sandbox, grows the disk, and starts it again.
+
+The new size is saved only after the disk has grown. The next-start policy cannot defer this change on a running sandbox, because nothing would grow the disk before that start; stop the sandbox first instead. If a call is interrupted after the disk grew, repeat it with the same size to save the capacity.
+
+Growth is grow-only. A disk that has snapshot layers, or whose image is shared with another file, is refused before anything changes; so is a size beyond the metadata headroom the filesystem was created with. Private directory volumes have no size to change, and cloud sandboxes remain unsupported.
+
 <span id="changes-that-need-a-boot-boundary" />
 
 ## Restart required
@@ -452,6 +502,7 @@ These changes take effect after a restart:
 | Raise `max_cpus` or `max_memory` | `--restart` | `--next-start` |
 | Resize a tmpfs root disk | On restart | `--next-start` |
 | Add a new secret or change its placeholder | `--restart` | `--next-start` |
+| Grow a private disk volume | `--restart` | Stop the sandbox, then modify |
 
 <CodeGroup>
 ```bash CLI
@@ -514,7 +565,7 @@ _, err = sb.Modify(ctx, m.ModifyOptions{
 
 `--next-start` saves the desired configuration without touching the running VM. `--restart` stops and starts the sandbox only when the patch needs it; if the sandbox cannot start with the changes, its previous configuration is restored and it is started again. The default policy does neither and rejects restart-required changes. On a running sandbox that has no recorded active configuration (one started by an older release), `--next-start` cannot stage removing the last reference to a named volume; use `--restart` or stop the sandbox first.
 
-Root disk resizing remains conservative: managed and flat OCI disks grow only, tmpfs can grow or shrink at the next boot, and user-supplied disk images are never resized by microsandbox. Named volume and mount capacity is managed where that storage is defined. See [Volumes](/sandboxes/volumes) and [Images](/images/overview) for the storage model.
+Root disk resizing remains conservative: managed and flat OCI disks grow only, tmpfs can grow or shrink at the next boot, and user-supplied disk images are never resized by microsandbox. Private disk volumes [grow through `modify`](#owned-volume-growth) while the sandbox is stopped. Named volume and other mount capacity is managed where that storage is defined. See [Volumes](/sandboxes/volumes) and [Images](/images/overview) for the storage model.
 
 ## Change published ports
 

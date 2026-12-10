@@ -717,3 +717,4 @@ module.exports.storageUsage = nativeBinding.storageUsage
 module.exports.supportsModifyMounts = nativeBinding.supportsModifyMounts
 module.exports.supportsPortModification = nativeBinding.supportsPortModification
 module.exports.supportsSecretPolicyModification = nativeBinding.supportsSecretPolicyModification
+module.exports.supportsVolumeSizeModification = nativeBinding.supportsVolumeSizeModification

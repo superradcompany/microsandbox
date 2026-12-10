@@ -86,7 +86,7 @@ pub use modify::{
     ChangeKind, ConfigPlannedChange, ModificationConflict, ModificationDisposition,
     ModificationPolicy, ModificationWarning, PlannedChange, ResourceConvergenceState, ResourceKind,
     ResourceResizeStatus, SandboxModificationPatch, SandboxModificationPlan, SecretChangeKind,
-    SecretModificationPatch, SecretPlannedChange, SecretSource,
+    SecretModificationPatch, SecretPlannedChange, SecretSource, VolumeSizePatch,
 };
 pub use registry::RegistryAuth;
 pub use secret::SecretValue;

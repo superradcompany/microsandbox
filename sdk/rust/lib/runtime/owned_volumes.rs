@@ -5,16 +5,23 @@ use std::fs::File;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use microsandbox_image::ext4::{Ext4FormatOptions, format_ext4};
+use microsandbox_image::ext4::{Ext4Error, Ext4FormatOptions, format_ext4, grow_image};
+use microsandbox_runtime::checkpoint::load_runtime_owned_disk_chain;
 use microsandbox_types::{OwnedVolumeStorage, VolumeMount};
 
 use crate::context::local::creation::CreationStorage;
 use crate::{MicrosandboxError, MicrosandboxResult};
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -188,6 +195,28 @@ pub(crate) fn validate(sandbox_dir: &Path, mounts: &[VolumeMount]) -> Microsandb
     Ok(())
 }
 
+/// Explain why the owned disk at `guest` cannot grow in place — `None` when it can.
+///
+/// A modification asks before it stops a VM or saves a capacity. This is an observation
+/// without disk ownership; [`grow_disks`] decides again under it.
+pub(crate) fn disk_growth_conflict(sandbox_dir: &Path, guest: &str) -> Option<String> {
+    let message = growable_disk_image(sandbox_dir, guest).err()?;
+    Some(format!("owned volume {guest} cannot grow: {message}"))
+}
+
+/// Grow the owned disks in `mounts` whose image is smaller than its configured capacity.
+///
+/// A disk that is already large enough is left alone, so repeating an interrupted growth
+/// finishes it. This blocks on disk I/O. The caller owns the stopped sandbox's lifecycle
+/// and storage; each grown disk's own lock is taken here.
+pub(crate) fn grow_disks(sandbox_dir: &Path, mounts: &[VolumeMount]) -> MicrosandboxResult<()> {
+    for mount in mounts {
+        grow_disk(sandbox_dir, mount)?;
+    }
+
+    Ok(())
+}
+
 /// Lock the owned device's lifetime, not a data inode that checkpointing can replace.
 pub(crate) fn disk_lock_path(sandbox_dir: &Path, guest: &str) -> MicrosandboxResult<PathBuf> {
     let path = owned_disk_lock_path(sandbox_dir, guest);
@@ -344,6 +373,105 @@ fn owned_disk_lock_path(sandbox_dir: &Path, guest: &str) -> PathBuf {
         .join(".disk-owner")
 }
 
+/// Grow one owned disk's writable image to its configured capacity, if it is smaller.
+fn grow_disk(sandbox_dir: &Path, mount: &VolumeMount) -> MicrosandboxResult<()> {
+    let VolumeMount::Owned {
+        guest,
+        storage: OwnedVolumeStorage::Disk { capacity_mib },
+        ..
+    } = mount
+    else {
+        return Ok(());
+    };
+    let refusal = |message: String| {
+        MicrosandboxError::InvalidConfig(format!(
+            "owned volume {guest} cannot grow to {capacity_mib} MiB: {message}"
+        ))
+    };
+    let target_bytes = u64::from(*capacity_mib) * BYTES_PER_MIB;
+    // The caller saves this capacity next, so a disk that cannot be read must not pass.
+    let current_bytes = disk_capacity(sandbox_dir, guest).map_err(refusal)?;
+    if current_bytes >= target_bytes {
+        return Ok(());
+    }
+
+    // A free lifecycle lock does not prove that a previous runtime released this disk.
+    let Some(_owner) = try_acquire_disk_guards(sandbox_dir, std::slice::from_ref(mount))? else {
+        return Err(MicrosandboxError::SandboxStillRunning(format!(
+            "owned volume {guest} is still held by a runtime; retry after its teardown"
+        )));
+    };
+
+    let path = growable_disk_image(sandbox_dir, guest).map_err(refusal)?;
+    grow_image(&path, target_bytes).map_err(|error| match error {
+        Ext4Error::ExceedsGdtCapacity { max_size_bytes, .. } => {
+            let max_mib = max_size_bytes / BYTES_PER_MIB;
+            refusal(format!("its ext4 image can grow to at most {max_mib} MiB"))
+        }
+        other => MicrosandboxError::Custom(format!("grow owned volume {guest}: {other}")),
+    })?;
+
+    Ok(())
+}
+
+/// Current guest-visible capacity of an owned disk, from its chain journal or `disk.raw`.
+fn disk_capacity(sandbox_dir: &Path, guest: &str) -> Result<u64, String> {
+    let mount_id = microsandbox_types::owned_volume_mount_id(guest);
+    let chain = load_runtime_owned_disk_chain(&sandbox_dir.join("runtime"), &mount_id)?;
+    if let Some(chain) = chain {
+        return Ok(chain.virtual_size);
+    }
+
+    let raw = backing_path(
+        sandbox_dir,
+        guest,
+        &OwnedVolumeStorage::Disk { capacity_mib: 0 },
+    );
+    let metadata = std::fs::metadata(raw).map_err(|error| error.to_string())?;
+    Ok(metadata.len())
+}
+
+/// Resolve the single writable raw image that growth may rewrite in place, or say why
+/// there is none.
+///
+/// A never-started disk has no chain journal and every boot records `disk.raw` as a
+/// one-layer chain. A snapshot seals that layer under a new head, and every layer of an
+/// owned chain must keep one capacity, so a layered disk is refused.
+fn growable_disk_image(sandbox_dir: &Path, guest: &str) -> Result<PathBuf, String> {
+    let mount_id = microsandbox_types::owned_volume_mount_id(guest);
+    // Loading validates that every path stays inside the owned storage directory and
+    // crosses no symlink, including fresh storage that has no journal yet.
+    let chain = load_runtime_owned_disk_chain(&sandbox_dir.join("runtime"), &mount_id)?;
+    let path = match chain {
+        None => backing_path(
+            sandbox_dir,
+            guest,
+            &OwnedVolumeStorage::Disk { capacity_mib: 0 },
+        ),
+        Some(chain) => match chain.layers.as_slice() {
+            [layer] if layer.format == "raw" => layer.path.clone(),
+            [_] => return Err("its image is not a raw disk".into()),
+            _ => {
+                return Err(
+                    "it has snapshot layers, and a layered owned disk cannot grow yet".into(),
+                );
+            }
+        },
+    };
+
+    let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("its image is not a regular file".into());
+    }
+    // A second name means a snapshot or another sandbox shares these bytes.
+    #[cfg(unix)]
+    if metadata.nlink() != 1 {
+        return Err("its image is shared with another file".into());
+    }
+
+    Ok(path)
+}
+
 fn validate_tags(mounts: &[VolumeMount]) -> MicrosandboxResult<()> {
     let mut tags = HashSet::new();
     for mount in mounts {
@@ -367,6 +495,8 @@ fn validate_tags(mounts: &[VolumeMount]) -> MicrosandboxResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Seek, SeekFrom};
+
     use super::*;
     use crate::sandbox::MountBuilder;
 
@@ -626,6 +756,168 @@ mod tests {
         assert_eq!(file.metadata().unwrap().len(), 256 * 1024 * 1024);
         file.set_len(1024).unwrap();
         assert!(validate(&sandbox, &[mount]).is_err());
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn disk_mount(guest: &str, capacity_mib: u32) -> VolumeMount {
+        MountBuilder::new(guest)
+            .owned_with(|owned| owned.disk().size(capacity_mib))
+            .build()
+            .unwrap()
+    }
+
+    fn disk_image(sandbox: &Path, guest: &str) -> PathBuf {
+        backing_path(
+            sandbox,
+            guest,
+            &OwnedVolumeStorage::Disk { capacity_mib: 0 },
+        )
+    }
+
+    /// Filesystem size recorded in the primary ext4 superblock.
+    fn ext4_size(image: &Path) -> u64 {
+        let mut superblock = [0_u8; 1024];
+        let mut file = File::open(image).unwrap();
+        file.seek(SeekFrom::Start(1024)).unwrap();
+        file.read_exact(&mut superblock).unwrap();
+        assert_eq!(&superblock[56..58], &[0x53, 0xef], "ext4 magic");
+        let low = u32::from_le_bytes(superblock[4..8].try_into().unwrap());
+        let high = u32::from_le_bytes(superblock[0x150..0x154].try_into().unwrap());
+        let block_size = 1024_u64 << u32::from_le_bytes(superblock[24..28].try_into().unwrap());
+        ((u64::from(high) << 32) | u64::from(low)) * block_size
+    }
+
+    /// Record the one-layer chain a first boot leaves behind for `guest`.
+    fn seed_boot_journal(sandbox: &Path, guest: &str) {
+        let runtime = sandbox.join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let image = disk_image(sandbox, guest);
+        microsandbox_runtime::checkpoint::seed_runtime_owned_disk_chain(
+            &runtime,
+            &microsandbox_types::owned_volume_mount_id(guest),
+            &image,
+            &[microsandbox_runtime::checkpoint::RuntimeOwnedRootLayer {
+                path: image.clone(),
+                format: "raw".into(),
+            }],
+            false,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn owned_disks_grow_to_their_configured_capacity_once() {
+        for booted in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let sandbox = home.path().join("source");
+            let created = [disk_mount("/data", 256), disk_mount("/logs", 256)];
+            prepare(&CreationStorage::for_test(&sandbox), &created, false)
+                .await
+                .unwrap();
+            let image = disk_image(&sandbox, "/data");
+            if booted {
+                seed_boot_journal(&sandbox, "/data");
+            }
+
+            let grown = [disk_mount("/data", 512), disk_mount("/logs", 256)];
+            assert!(validate(&sandbox, &grown).is_err(), "booted={booted}");
+            grow_disks(&sandbox, &grown).unwrap();
+
+            assert_eq!(std::fs::metadata(&image).unwrap().len(), 512 * MIB);
+            assert_eq!(ext4_size(&image), 512 * MIB, "booted={booted}");
+            assert_eq!(ext4_size(&disk_image(&sandbox, "/logs")), 256 * MIB);
+            validate(&sandbox, &grown).unwrap();
+
+            // The resizer refuses a size that is not larger, so a repeated call succeeds
+            // only by leaving the image alone. A smaller capacity never shrinks it either.
+            grow_disks(&sandbox, &grown).unwrap();
+            grow_disks(&sandbox, &created).unwrap();
+            assert_eq!(ext4_size(&image), 512 * MIB);
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_disk_growth_waits_for_the_disk_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let sandbox = home.path().join("source");
+        let created = [disk_mount("/data", 256)];
+        prepare(&CreationStorage::for_test(&sandbox), &created, false)
+            .await
+            .unwrap();
+        disk_lock_path(&sandbox, "/data").unwrap();
+        let owner = try_acquire_disk_guards(&sandbox, &created)
+            .unwrap()
+            .unwrap();
+
+        let error = grow_disks(&sandbox, &[disk_mount("/data", 512)]).unwrap_err();
+
+        assert!(
+            matches!(error, MicrosandboxError::SandboxStillRunning(_)),
+            "{error}"
+        );
+        assert_eq!(ext4_size(&disk_image(&sandbox, "/data")), 256 * MIB);
+        drop(owner);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_disks_that_cannot_grow_in_place_are_explained() {
+        let home = tempfile::tempdir().unwrap();
+        let sandbox = home.path().join("source");
+        let created = [disk_mount("/layered", 256), disk_mount("/shared", 256)];
+        prepare(&CreationStorage::for_test(&sandbox), &created, false)
+            .await
+            .unwrap();
+        assert_eq!(disk_growth_conflict(&sandbox, "/layered"), None);
+        assert_eq!(disk_growth_conflict(&sandbox, "/shared"), None);
+
+        // A snapshot seals the image under a new writable head.
+        let runtime = sandbox.join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let (image, checkpoint) = (
+            disk_image(&sandbox, "/layered"),
+            sandbox.join("checkpoints").join("first"),
+        );
+        // The capture drives its own runtime, so it cannot run on this test's executor.
+        tokio::task::spawn_blocking(move || {
+            microsandbox_runtime::checkpoint::capture_stopped_owned_disk(
+                &runtime,
+                &microsandbox_types::owned_volume_mount_id("/layered"),
+                &image,
+                false,
+                &checkpoint,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        // A second name shares the image's bytes with something outside this sandbox.
+        let shared = disk_image(&sandbox, "/shared");
+        std::fs::hard_link(&shared, home.path().join("other-name")).unwrap();
+
+        for (guest, expected) in [
+            ("/layered", "it has snapshot layers"),
+            ("/shared", "its image is shared with another file"),
+        ] {
+            let conflict = disk_growth_conflict(&sandbox, guest).unwrap();
+            assert!(
+                conflict.starts_with(&format!("owned volume {guest} cannot grow: "))
+                    && conflict.contains(expected),
+                "{conflict}"
+            );
+
+            let error = grow_disks(&sandbox, &[disk_mount(guest, 512)]).unwrap_err();
+            let MicrosandboxError::InvalidConfig(message) = error else {
+                panic!("the refusal changed type: {error:?}");
+            };
+            assert!(message.contains(expected), "{message}");
+        }
+        assert_eq!(ext4_size(&shared), 256 * MIB);
+        validate(&sandbox, &created).unwrap();
+
+        // A disk that cannot be read is refused too: its capacity is saved after growth.
+        assert!(grow_disks(&sandbox, &[disk_mount("/absent", 512)]).is_err());
     }
 
     #[cfg(unix)]

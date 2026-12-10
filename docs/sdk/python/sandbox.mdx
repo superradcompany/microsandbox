@@ -591,6 +591,7 @@ async def modify(
     secrets_rm: list[str] | None = None,
     mounts: Mapping[str, MountConfig] | None = None,
     mounts_rm: list[str] | None = None,
+    volume_sizes: Mapping[str, int] | None = None,
     ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
     ports_rm: Sequence[PortEndpoint] | None = None,
     policy: ModificationPolicy | None = None,
@@ -630,6 +631,9 @@ await sb.modify(env={"MODE": "prod"}, policy=ModificationPolicy.RESTART)
 # Grow the owned OCI root disk while it is running
 await sb.modify(root_disk_size=8192)
 
+# Grow a sandbox-owned disk volume; a running sandbox restarts for it
+await sb.modify(volume_sizes={"/data": 20480}, policy=ModificationPolicy.RESTART)
+
 # Add or rotate a host-environment secret; restart if it is newly added
 await sb.modify(
     secrets={
@@ -654,6 +658,8 @@ After a successful apply, this sandbox object uses the config the running VM now
 `cpus` and `memory` resize live within the `max_cpus` / `max_memory` ceilings; raising a ceiling requires a restart.
 
 `root_disk_size` grows owned managed and flat ext4 roots live, including checkpoint-backed roots, tmpfs root disks can change in either direction on the next boot, and user-supplied disk images are rejected.
+
+`volume_sizes` grows sandbox-owned disk volumes while the sandbox is stopped. A running sandbox needs `ModificationPolicy.RESTART`; `ModificationPolicy.NEXT_START` is refused for it. See [Grow a private disk volume](/sandboxes/tuning#owned-volume-growth).
 
 Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
@@ -734,6 +740,10 @@ A live CPU or memory resize can take a moment to settle. The immediate result's 
   <div className="msb-param">
     <div className="msb-param-key"><code>mounts_rm</code><span className="msb-type">list[str] | None</span></div>
     <div className="msb-param-desc">Guest paths whose mounts are removed. Applies on restart or next start.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>volume_sizes</code><span className="msb-type">Mapping[str, int] | None</span></div>
+    <div className="msb-param-desc">New capacities in MiB for sandbox-owned disk volumes, keyed by guest path. Grow-only. Applies while the sandbox is stopped, or with a restart.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>ports</code><span className="msb-type">Mapping[int, int] | Sequence[PortBinding] | None</span></div>
