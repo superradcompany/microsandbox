@@ -116,8 +116,8 @@ impl TtlZeroFixture {
             SocketAddr::new(PUBLIC.into(), 80),
             self.forwarder.network_policy.clone(),
             self.forwarder.shared.clone(),
+            watch::channel(Some(self.forwarder.clone())).1,
         )
-        .with_dns_forwarder(watch::channel(Some(self.forwarder.clone())).1)
     }
 
     async fn expire(&self) {
