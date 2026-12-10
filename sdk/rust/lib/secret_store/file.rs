@@ -137,6 +137,28 @@ impl FileSecretStore {
         }
     }
 
+    /// Returns true if a verified regular secret file exists for `(namespace, reference)` without
+    /// creating directories or reading the secret bytes.
+    #[cfg(any(test, feature = "local"))]
+    pub(crate) fn contains(&self, namespace: SecretNamespace, reference: &str) -> bool {
+        let Ok(Some((_root_dir, ns_dir))) = self.open_existing_verified_namespace_dir(namespace)
+        else {
+            return false;
+        };
+        let target_name = entry_filename(reference);
+
+        #[cfg(unix)]
+        {
+            matches!(unix_open_regular_in_dir(&ns_dir, &target_name), Ok(Some(_)))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &ns_dir;
+            let target = self.secrets_dir.join(namespace.subdir()).join(&target_name);
+            matches!(open_regular_no_follow(&target), Ok(Some(_)))
+        }
+    }
+
     /// Read `reference` from `secrets_dir/<namespace>/`, refusing symlinks and unsafe permissions.
     #[cfg(any(test, feature = "local"))]
     pub(crate) fn get(

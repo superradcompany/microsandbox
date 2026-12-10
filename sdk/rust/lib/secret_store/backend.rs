@@ -2,11 +2,13 @@
 
 use std::{
     env::{self, VarError},
+    fmt,
     path::{self, PathBuf},
     str::{self, FromStr},
 };
 
 use microsandbox_utils::{SECRETS_SUBDIR, resolve_home};
+use serde::{Deserialize, Serialize};
 #[cfg(feature = "local")]
 use zeroize::Zeroizing;
 
@@ -35,8 +37,9 @@ pub(crate) const MANAGED_REFERENCE_PREFIX: &str = "msb-managed/";
 //--------------------------------------------------------------------------------------------------
 
 /// Host secret-store backend selected for the process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SecretStoreMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretStoreMode {
     /// OS credential store (macOS Keychain, Linux Secret Service, Windows Credential Manager).
     Keyring,
 
@@ -63,7 +66,10 @@ pub(crate) struct SecretStore {
 
 #[derive(Debug, Clone)]
 enum SecretStoreBackend {
-    Keyring,
+    Keyring {
+        #[cfg(feature = "local")]
+        secrets_dir: Option<PathBuf>,
+    },
     File(FileSecretStore),
 }
 
@@ -73,13 +79,22 @@ enum SecretStoreBackend {
 
 impl SecretStoreMode {
     /// Parse the selected mode from `MSB_SECRET_STORE`, defaulting to OS keyring.
-    pub(crate) fn from_env() -> MicrosandboxResult<Self> {
+    pub fn from_env() -> MicrosandboxResult<Self> {
         match env::var(SECRET_STORE_ENV_VAR) {
             Ok(value) => value.parse(),
             Err(VarError::NotPresent) => Ok(Self::Keyring),
             Err(VarError::NotUnicode(_)) => Err(MicrosandboxError::InvalidConfig(format!(
                 "{SECRET_STORE_ENV_VAR} must be valid UTF-8 (`keyring` or `file`)"
             ))),
+        }
+    }
+
+    /// Return the alternate host secret-store backend.
+    #[cfg(feature = "local")]
+    pub(crate) const fn other(self) -> Self {
+        match self {
+            Self::Keyring => Self::File,
+            Self::File => Self::Keyring,
         }
     }
 }
@@ -120,7 +135,10 @@ impl SecretStore {
     /// Does not read `config.json` or touch the filesystem unless `MSB_SECRET_STORE=file`.
     pub(crate) fn from_env() -> MicrosandboxResult<Self> {
         let backend = match SecretStoreMode::from_env()? {
-            SecretStoreMode::Keyring => SecretStoreBackend::Keyring,
+            SecretStoreMode::Keyring => SecretStoreBackend::Keyring {
+                #[cfg(feature = "local")]
+                secrets_dir: anchor_secrets_dir(resolve_home().join(SECRETS_SUBDIR)).ok(),
+            },
             SecretStoreMode::File => {
                 let dir = anchor_secrets_dir(resolve_home().join(SECRETS_SUBDIR))?;
                 SecretStoreBackend::File(FileSecretStore::new(dir))
@@ -133,8 +151,19 @@ impl SecretStore {
     /// Construct a store using `MSB_SECRET_STORE` and an explicit `secrets/` directory.
     #[cfg(feature = "local")]
     pub(crate) fn from_env_with_secrets_dir(secrets_dir: PathBuf) -> MicrosandboxResult<Self> {
-        let backend = match SecretStoreMode::from_env()? {
-            SecretStoreMode::Keyring => SecretStoreBackend::Keyring,
+        Self::for_mode_with_secrets_dir(SecretStoreMode::from_env()?, secrets_dir)
+    }
+
+    /// Construct a store for an explicit backend `mode` and `secrets/` directory.
+    #[cfg(feature = "local")]
+    pub(crate) fn for_mode_with_secrets_dir(
+        mode: SecretStoreMode,
+        secrets_dir: PathBuf,
+    ) -> MicrosandboxResult<Self> {
+        let backend = match mode {
+            SecretStoreMode::Keyring => SecretStoreBackend::Keyring {
+                secrets_dir: anchor_secrets_dir(secrets_dir).ok(),
+            },
             SecretStoreMode::File => {
                 let dir = anchor_secrets_dir(secrets_dir)?;
                 SecretStoreBackend::File(FileSecretStore::new(dir))
@@ -150,6 +179,15 @@ impl SecretStore {
         let dir = anchor_secrets_dir(secrets_dir).expect("anchor test secrets_dir");
         Self {
             backend: SecretStoreBackend::File(FileSecretStore::new(dir)),
+        }
+    }
+
+    /// Active backend mode (`keyring` or `file`).
+    #[cfg(feature = "local")]
+    pub(crate) fn mode(&self) -> SecretStoreMode {
+        match &self.backend {
+            SecretStoreBackend::Keyring { .. } => SecretStoreMode::Keyring,
+            SecretStoreBackend::File(_) => SecretStoreMode::File,
         }
     }
 
@@ -194,7 +232,7 @@ impl SecretStore {
         value: &[u8],
     ) -> Result<(), String> {
         match &self.backend {
-            SecretStoreBackend::Keyring => KeyringStore::new(namespace.keyring_service())
+            SecretStoreBackend::Keyring { .. } => KeyringStore::new(namespace.keyring_service())
                 .set(reference, value)
                 .map_err(with_headless_hint),
             SecretStoreBackend::File(file_store) => file_store.set(namespace, reference, value),
@@ -209,7 +247,7 @@ impl SecretStore {
         reference: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         match &self.backend {
-            SecretStoreBackend::Keyring => KeyringStore::new(namespace.keyring_service())
+            SecretStoreBackend::Keyring { .. } => KeyringStore::new(namespace.keyring_service())
                 .get(reference)
                 .map_err(with_headless_hint),
             SecretStoreBackend::File(file_store) => file_store.get(namespace, reference),
@@ -219,7 +257,7 @@ impl SecretStore {
     /// Remove `reference` from `namespace`. Removing a missing entry succeeds.
     pub(crate) fn remove(&self, namespace: SecretNamespace, reference: &str) -> Result<(), String> {
         match &self.backend {
-            SecretStoreBackend::Keyring => KeyringStore::new(namespace.keyring_service())
+            SecretStoreBackend::Keyring { .. } => KeyringStore::new(namespace.keyring_service())
                 .remove(reference)
                 .map_err(with_headless_hint),
             SecretStoreBackend::File(file_store) => file_store.remove(namespace, reference),
@@ -234,7 +272,7 @@ impl SecretStore {
         let namespace = SecretNamespace::for_reference(reference);
         let raw_value = self
             .get(namespace, reference)?
-            .ok_or_else(|| format!("secret store reference `{reference}` was not found"))?;
+            .ok_or_else(|| self.missing_reference_error(namespace, reference))?;
         let value = str::from_utf8(raw_value.as_slice()).map_err(|_| {
             format!("secret store reference `{reference}` does not contain valid UTF-8")
         })?;
@@ -244,11 +282,45 @@ impl SecretStore {
 
         Ok(Zeroizing::new(value.to_owned()))
     }
+
+    /// Build a fail-closed error when `reference` is missing from the active store, hinting if an
+    /// entry with the same reference exists in the alternate backend.
+    #[cfg(feature = "local")]
+    fn missing_reference_error(&self, namespace: SecretNamespace, reference: &str) -> String {
+        match &self.backend {
+            SecretStoreBackend::Keyring {
+                secrets_dir: Some(dir),
+            } if FileSecretStore::new(dir.clone()).contains(namespace, reference) => format!(
+                "secret store reference `{reference}` was not found in the OS keyring, but an entry exists in the file secret store; set {SECRET_STORE_ENV_VAR}=file to use the file store"
+            ),
+            SecretStoreBackend::File(_)
+                if matches!(
+                    KeyringStore::new(namespace.keyring_service()).get(reference),
+                    Ok(Some(_))
+                ) =>
+            {
+                format!(
+                    "secret store reference `{reference}` was not found in the file secret store, but an entry exists in the OS keyring; unset {SECRET_STORE_ENV_VAR} or set {SECRET_STORE_ENV_VAR}=keyring to use the OS keyring"
+                )
+            }
+            _ => format!("secret store reference `{reference}` was not found"),
+        }
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl fmt::Display for SecretStoreMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Keyring => "keyring",
+            Self::File => "file",
+        };
+        f.write_str(label)
+    }
+}
 
 impl FromStr for SecretStoreMode {
     type Err = MicrosandboxError;
@@ -328,5 +400,42 @@ mod tests {
             .to_string();
         assert!(error.contains("reserved"));
         assert!(error.contains("msb-managed/"));
+    }
+
+    #[cfg(feature = "local")]
+    #[test]
+    fn missing_reference_error_hints_when_entry_exists_in_file_store() {
+        use super::{SecretNamespace, SecretStoreBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
+        let reference = "msb-managed/cat/owner/entry";
+        let secret_value = "never-leaked-in-error-hint";
+
+        let keyring_store = SecretStore {
+            backend: SecretStoreBackend::Keyring {
+                secrets_dir: Some(secrets_dir.clone()),
+            },
+        };
+
+        // Missing from both stores yields the plain error and never creates secrets_dir.
+        let plain = keyring_store.missing_reference_error(SecretNamespace::Managed, reference);
+        assert_eq!(
+            plain,
+            format!("secret store reference `{reference}` was not found")
+        );
+        assert!(!secrets_dir.exists());
+
+        // Present in file store yields the actionable mismatch hint without leaking the value.
+        let file_store = SecretStore::file(secrets_dir.clone());
+        file_store
+            .set(SecretNamespace::Managed, reference, secret_value.as_bytes())
+            .unwrap();
+
+        let hinted = keyring_store.missing_reference_error(SecretNamespace::Managed, reference);
+        assert!(hinted.contains("OS keyring"));
+        assert!(hinted.contains("file secret store"));
+        assert!(hinted.contains("MSB_SECRET_STORE=file"));
+        assert!(!hinted.contains(secret_value));
     }
 }

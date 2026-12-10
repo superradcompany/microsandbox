@@ -8,6 +8,8 @@ pub(crate) mod keyring;
 mod managed;
 #[cfg(feature = "local")]
 mod managed_refs;
+#[cfg(feature = "local")]
+mod migrate;
 #[cfg(all(feature = "local", feature = "net"))]
 mod resolver;
 
@@ -15,13 +17,19 @@ mod resolver;
 // Re-Exports
 //--------------------------------------------------------------------------------------------------
 
+pub use backend::SecretStoreMode;
 pub use host::HostSecretStore;
 #[cfg(feature = "local")]
 #[doc(hidden)]
 pub use managed::register_runtime_secret_cleaner;
+#[cfg(feature = "local")]
+pub use migrate::{
+    LegacySecretInventory, SandboxSecretMigration, SecretMigrationOptions, SecretMigrationReport,
+    SecretMigrationStatus,
+};
 
 #[cfg(feature = "local")]
-pub(crate) use backend::{SecretStore, SecretStoreMode};
+pub(crate) use backend::SecretStore;
 #[cfg(feature = "local")]
 pub(crate) use managed::{LocalManagedSecrets, ManagedSecretStore, StagedManagedSecrets};
 #[cfg(feature = "local")]
