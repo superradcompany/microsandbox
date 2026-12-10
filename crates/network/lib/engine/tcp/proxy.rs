@@ -498,8 +498,8 @@ impl TcpProxy {
                     guest_dst,
                     network_policy.clone(),
                     shared.clone(),
+                    dns_forwarder.clone(),
                 )
-                .with_dns_forwarder(dns_forwarder.clone())
                 .with_require_http(strict_hostname_only),
             )
         } else if !secrets.secrets.is_empty() {

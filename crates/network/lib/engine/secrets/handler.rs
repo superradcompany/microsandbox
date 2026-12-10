@@ -12,7 +12,6 @@ use std::sync::Arc;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use httlib_hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
 use percent_encoding::percent_decode;
-use tokio::sync::watch;
 
 use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
@@ -606,6 +605,7 @@ impl SecretsHandler {
         guest_dst: SocketAddr,
         network_policy: Arc<NetworkPolicy>,
         shared: Arc<SharedState>,
+        dns_forwarder: DnsForwarderHandle,
     ) -> Self {
         let identity = (!host.is_empty()).then_some(SecretHostIdentity {
             guest_ip: guest_dst.ip(),
@@ -620,20 +620,11 @@ impl SecretsHandler {
                 guest_dst,
                 network_policy,
                 shared: shared.clone(),
-                dns_forwarder: watch::channel(None).1,
+                dns_forwarder,
                 secret_host: config.has_host_scoped_secrets().then(|| host.to_string()),
             }),
             false,
         )
-    }
-
-    /// Use the sandbox's configured resolver when an HTTP authority binding expires.
-    pub(crate) fn with_dns_forwarder(mut self, forwarder: DnsForwarderHandle) -> Self {
-        if let Some(HttpAuthorityValidator::Policy { dns_forwarder, .. }) = &mut self.http_authority
-        {
-            *dns_forwarder = forwarder;
-        }
-        self
     }
 
     /// Handler for a plain-HTTP connection with no usable Host header.
@@ -3644,6 +3635,7 @@ mod tests {
     use crate::netstack::shared::{ResolvedHostnameFamily, SharedState};
     use crate::secrets::config::SecretSubstitution;
     use microsandbox_types::compat;
+    use tokio::sync::watch;
 
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
@@ -3820,6 +3812,7 @@ mod tests {
             SocketAddr::new(IpAddr::V4(ip), 80),
             Arc::new(NetworkPolicy::allow_all()),
             shared,
+            watch::channel(None).1,
         )
     }
 
