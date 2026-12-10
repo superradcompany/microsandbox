@@ -55,12 +55,10 @@ pub(crate) enum SecretNamespace {
     Managed,
 }
 
-/// Configured secret-store handle bound to a backend, with an optional fallback backend queried
-/// only on a miss to produce an actionable mismatch hint.
+/// Configured secret-store handle bound to either the OS keyring or an anchored file directory.
 #[derive(Debug, Clone)]
 pub(crate) struct SecretStore {
     backend: SecretStoreBackend,
-    hint: Option<Box<SecretStoreBackend>>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,33 +166,28 @@ impl SecretStoreBackend {
         }
     }
 
-    fn contains(&self, namespace: SecretNamespace, reference: &str) -> bool {
-        match self {
-            Self::Keyring => matches!(
-                KeyringStore::new(namespace.keyring_service()).get(reference),
-                Ok(Some(_))
-            ),
-            Self::File(file_store) => file_store.contains(namespace, reference),
-        }
-    }
-
-    /// Check whether `reference` exists in this backend and return an actionable hint explaining
-    /// how to switch to it.
+    /// Return an actionable hint when `reference` is missing from this backend but exists in the
+    /// alternate host secret store.
     fn missing_hint(&self, namespace: SecretNamespace, reference: &str) -> Option<String> {
-        if !self.contains(namespace, reference) {
-            return None;
-        }
+        match self {
+            Self::Keyring => {
+                let dir = anchor_secrets_dir(resolve_home().join(SECRETS_SUBDIR)).ok()?;
+                file_store_missing_hint(dir, namespace, reference)
+            }
+            Self::File(_) => {
+                if !matches!(
+                    KeyringStore::new(namespace.keyring_service()).get(reference),
+                    Ok(Some(_))
+                ) {
+                    return None;
+                }
 
-        Some(match self {
-            Self::Keyring => format!(
-                "an entry exists in the OS keyring; unset {SECRET_STORE_ENV_VAR} \
-                 or set {SECRET_STORE_ENV_VAR}=keyring to use the OS keyring"
-            ),
-            Self::File(_) => format!(
-                "an entry exists in the file secret store; \
-                 set {SECRET_STORE_ENV_VAR}=file to use the file store"
-            ),
-        })
+                Some(format!(
+                    "an entry exists in the OS keyring; unset {SECRET_STORE_ENV_VAR} \
+                     or set {SECRET_STORE_ENV_VAR}=keyring to use the OS keyring"
+                ))
+            }
+        }
     }
 }
 
@@ -206,20 +199,12 @@ impl SecretStore {
         Self::from_env_with_secrets_dir(resolve_home().join(SECRETS_SUBDIR))
     }
 
-    /// Construct a store using `MSB_SECRET_STORE` and an explicit `secrets/` directory, attaching
-    /// the alternate backend for fail-closed mismatch hints.
+    /// Construct a store using `MSB_SECRET_STORE` and an explicit `secrets/` directory.
     pub(crate) fn from_env_with_secrets_dir(secrets_dir: PathBuf) -> MicrosandboxResult<Self> {
-        let mode = SecretStoreMode::from_env()?;
-        let store = Self::for_mode_with_secrets_dir(mode, secrets_dir.clone())?;
-        let hint = Self::for_mode_with_secrets_dir(mode.other(), secrets_dir).ok();
-
-        Ok(match hint {
-            Some(other) => store.with_hint(other),
-            None => store,
-        })
+        Self::for_mode_with_secrets_dir(SecretStoreMode::from_env()?, secrets_dir)
     }
 
-    /// Construct a single-backend store for an explicit `mode` and `secrets/` directory.
+    /// Construct a store for an explicit `mode` and `secrets/` directory.
     pub(crate) fn for_mode_with_secrets_dir(
         mode: SecretStoreMode,
         secrets_dir: PathBuf,
@@ -232,16 +217,7 @@ impl SecretStore {
             }
         };
 
-        Ok(Self {
-            backend,
-            hint: None,
-        })
-    }
-
-    /// Attach a fallback backend consulted only when a lookup misses to enrich the error message.
-    pub(crate) fn with_hint(mut self, other: Self) -> Self {
-        self.hint = Some(Box::new(other.backend));
-        self
+        Ok(Self { backend })
     }
 
     /// Construct a file-backed store rooted at `secrets_dir`.
@@ -250,7 +226,6 @@ impl SecretStore {
         let dir = anchor_secrets_dir(secrets_dir).expect("anchor test secrets_dir");
         Self {
             backend: SecretStoreBackend::File(FileSecretStore::new(dir)),
-            hint: None,
         }
     }
 
@@ -317,9 +292,6 @@ impl SecretStore {
     }
 
     /// Resolve a `SecretSource::Store` reference from its owning namespace.
-    ///
-    /// When the reference is missing and a hint backend is configured, includes a hint if an
-    /// entry exists in that backend.
     pub(crate) fn resolve_reference(&self, reference: &str) -> Result<Zeroizing<String>, String> {
         Self::verify_reference(reference).map_err(|error| error.to_string())?;
 
@@ -338,11 +310,7 @@ impl SecretStore {
     }
 
     fn missing_reference_error(&self, namespace: SecretNamespace, reference: &str) -> String {
-        let Some(hint) = self
-            .hint
-            .as_deref()
-            .and_then(|backend| backend.missing_hint(namespace, reference))
-        else {
+        let Some(hint) = self.backend.missing_hint(namespace, reference) else {
             return format!("secret store reference `{reference}` was not found");
         };
 
@@ -394,6 +362,21 @@ fn anchor_secrets_dir(dir: PathBuf) -> MicrosandboxResult<PathBuf> {
     })
 }
 
+fn file_store_missing_hint(
+    dir: PathBuf,
+    namespace: SecretNamespace,
+    reference: &str,
+) -> Option<String> {
+    if !FileSecretStore::new(dir).contains(namespace, reference) {
+        return None;
+    }
+
+    Some(format!(
+        "an entry exists in the file secret store; \
+         set {SECRET_STORE_ENV_VAR}=file to use the file store"
+    ))
+}
+
 fn with_headless_hint(error: String) -> String {
     format!(
         "{error} (if no OS credential store is available in this environment, \
@@ -408,7 +391,7 @@ fn with_headless_hint(error: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SecretNamespace, SecretStore, SecretStoreMode};
+    use super::{SecretNamespace, SecretStore, SecretStoreMode, file_store_missing_hint};
 
     #[test]
     fn parses_secret_store_mode_and_fails_closed_on_unknown_values() {
@@ -450,35 +433,29 @@ mod tests {
     }
 
     #[test]
-    fn missing_reference_error_hints_when_entry_exists_in_file_store() {
+    fn file_store_missing_hint_triggers_only_when_entry_exists_without_creating_dir() {
         let dir = tempfile::tempdir().unwrap();
         let secrets_dir = dir.path().join("secrets");
         let reference = "msb-managed/cat/owner/entry";
         let secret_value = "never-leaked-in-error-hint";
 
-        let file_store = SecretStore::file(secrets_dir.clone());
-        let keyring_store =
-            SecretStore::for_mode_with_secrets_dir(SecretStoreMode::Keyring, secrets_dir.clone())
-                .unwrap()
-                .with_hint(file_store.clone());
-
-        // Missing from both stores yields the plain error and never creates secrets_dir.
-        let plain = keyring_store.missing_reference_error(SecretNamespace::Managed, reference);
-        assert_eq!(
-            plain,
-            format!("secret store reference `{reference}` was not found")
+        // Missing from file store yields no hint and never creates secrets_dir.
+        assert!(
+            file_store_missing_hint(secrets_dir.clone(), SecretNamespace::Managed, reference)
+                .is_none()
         );
         assert!(!secrets_dir.exists());
 
         // Present in file store yields the actionable mismatch hint without leaking the value.
+        let file_store = SecretStore::file(secrets_dir.clone());
         file_store
             .set(SecretNamespace::Managed, reference, secret_value.as_bytes())
             .unwrap();
 
-        let hinted = keyring_store.missing_reference_error(SecretNamespace::Managed, reference);
-        assert!(hinted.contains("OS keyring"));
-        assert!(hinted.contains("file secret store"));
-        assert!(hinted.contains("MSB_SECRET_STORE=file"));
-        assert!(!hinted.contains(secret_value));
+        let hint =
+            file_store_missing_hint(secrets_dir, SecretNamespace::Managed, reference).unwrap();
+        assert!(hint.contains("file secret store"));
+        assert!(hint.contains("MSB_SECRET_STORE=file"));
+        assert!(!hint.contains(secret_value));
     }
 }
