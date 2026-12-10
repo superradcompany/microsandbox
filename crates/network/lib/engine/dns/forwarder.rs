@@ -43,10 +43,10 @@ use super::client::{Client, build_direct_client, build_tcp_client, build_udp_cli
 use super::common::config::NormalizedDnsConfig;
 use super::common::transport::Transport;
 use super::name_policy::NamePolicy;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use super::nameserver::read_host_dns_config;
 use super::nameserver::resolve_nameservers;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use super::nameserver::{HostDnsConfig, HostDnsWatch};
 use super::response_policy::filter_response;
 #[cfg(windows)]
@@ -58,6 +58,12 @@ use crate::netstack::{
     shared::{ResolvedHostnameFamily, SharedState},
 };
 use crate::policy::{Action, DomainName, NetworkPolicy};
+
+#[cfg(target_os = "linux")]
+mod linux_resolver;
+
+#[cfg(target_os = "linux")]
+use self::linux_resolver::LinuxHostResolver;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -78,12 +84,11 @@ const RESOLVED_HOSTNAME_MIN_TTL_SECS: u32 = 1;
 const HOST_ALIAS_TTL_SECS: u32 = 60;
 
 /// Retry interval when a watcher or resolver configuration is temporarily unavailable.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 const HOST_DNS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Reconcile file-backed DNS when native notifications miss an update,
-/// for example an edit through the source path of a bind-mounted file.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The dynamic store does not report changes to the fallback resolver file.
+#[cfg(target_os = "macos")]
 const HOST_DNS_FILE_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 //--------------------------------------------------------------------------------------------------
@@ -156,8 +161,10 @@ enum ConfiguredResolver {
     /// Direct upstreams, tried in order. Explicit nameservers always use this variant.
     Direct(Vec<ConfiguredUpstream>),
     /// The latest host-discovered upstreams. Each query holds its own snapshot.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     Host(watch::Receiver<Arc<[ConfiguredUpstream]>>),
+    #[cfg(target_os = "linux")]
+    LinuxHost(LinuxHostResolver),
     /// Native Windows DNS Client used only when no nameserver was explicitly configured.
     #[cfg(windows)]
     WindowsSystem(WindowsSystemResolver),
@@ -576,10 +583,29 @@ impl DnsForwarder {
                 self.query_upstreams(upstreams, query_msg, domain, transport)
                     .await
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             ConfiguredResolver::Host(upstreams) => {
                 let upstreams = Arc::clone(&upstreams.borrow());
                 self.query_upstreams(&upstreams, query_msg, domain, transport)
+                    .await
+            }
+            #[cfg(target_os = "linux")]
+            ConfiguredResolver::LinuxHost(resolver) => {
+                let upstreams = resolver.upstreams(self.config.query_timeout).await;
+                if upstreams.is_empty() {
+                    return None;
+                }
+                if let Some(response) = self
+                    .query_upstreams(&upstreams, query_msg, domain, transport)
+                    .await
+                {
+                    return Some(response);
+                }
+
+                let refreshed = resolver
+                    .after_transport_failure(&upstreams, transport, self.config.query_timeout)
+                    .await?;
+                self.query_upstreams(&refreshed, query_msg, domain, transport)
                     .await
             }
             #[cfg(windows)]
@@ -771,9 +797,13 @@ impl DnsForwarder {
             {
                 ConfiguredResolver::WindowsSystem(WindowsSystemResolver::new(config.query_timeout))
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             {
                 ConfiguredResolver::Host(Self::watch_host_upstreams(config.query_timeout).await)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                ConfiguredResolver::LinuxHost(LinuxHostResolver::new())
             }
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             match read_host_dns_config().await {
@@ -803,7 +833,7 @@ impl DnsForwarder {
     }
 
     /// Subscribe before the first read so a change during startup is queued for a second read.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     async fn watch_host_upstreams(
         query_timeout: Duration,
     ) -> watch::Receiver<Arc<[ConfiguredUpstream]>> {
@@ -875,7 +905,7 @@ impl DnsForwarder {
         upstreams
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     async fn read_host_config() -> io::Result<HostDnsConfig> {
         match read_host_dns_config().await {
             Ok(host) => Ok(host),

@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::net::SocketAddr;
 #[cfg(not(windows))]
 use std::net::{IpAddr, Ipv6Addr, SocketAddrV6};
-#[cfg(not(windows))]
+#[cfg(all(not(windows), any(test, not(target_os = "linux"))))]
 use std::path::Path;
 
 #[cfg(not(windows))]
@@ -13,8 +13,6 @@ use resolv_conf::{Config as ResolvConfig, ScopedIp};
 
 use crate::dns::Nameserver;
 
-#[cfg(target_os = "linux")]
-mod resolv_conf_watch;
 #[cfg(target_os = "macos")]
 mod scdynamicstore;
 
@@ -29,17 +27,17 @@ const DNS_PORT: u16 = 53;
 /// Path to the host resolver configuration. Used as a fallback when explicit
 /// nameservers are not configured and the macOS dynamic store is unavailable.
 #[cfg(not(windows))]
-const RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
+pub(super) const RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
 /// Host DNS addresses and whether they come from the resolver file.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) struct HostDnsConfig {
     pub(super) addresses: Vec<SocketAddr>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     pub(super) file_backed: bool,
 }
 
@@ -93,7 +91,7 @@ pub(crate) async fn resolve_nameservers(
 }
 
 /// Read the host's configured DNS servers.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) async fn read_host_dns_config() -> std::io::Result<HostDnsConfig> {
     #[cfg(target_os = "macos")]
     if let Some(addresses) = try_read_scdynamicstore() {
@@ -106,7 +104,7 @@ pub(super) async fn read_host_dns_config() -> std::io::Result<HostDnsConfig> {
     let addresses = read_resolv_conf(Path::new(RESOLV_CONF_PATH)).await?;
     Ok(HostDnsConfig {
         addresses,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         file_backed: true,
     })
 }
@@ -190,14 +188,14 @@ fn try_read_scdynamicstore() -> Option<Vec<SocketAddr>> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), any(test, not(target_os = "linux"))))]
 async fn read_resolv_conf(path: &Path) -> std::io::Result<Vec<SocketAddr>> {
     let bytes = tokio::fs::read(path).await?;
     parse_resolv_conf(&bytes)
 }
 
 #[cfg(not(windows))]
-fn parse_resolv_conf(bytes: &[u8]) -> std::io::Result<Vec<SocketAddr>> {
+pub(super) fn parse_resolv_conf(bytes: &[u8]) -> std::io::Result<Vec<SocketAddr>> {
     let config = ResolvConfig::parse(resolv_conf_with_numeric_zones(bytes))
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
     Ok(config
@@ -257,8 +255,6 @@ fn resolv_conf_punctuated_zone(line: &[u8]) -> Option<(Ipv6Addr, &str)> {
 // Re-Exports
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
-pub(super) use resolv_conf_watch::HostDnsWatch;
 #[cfg(target_os = "macos")]
 pub(super) use scdynamicstore::HostDnsWatch;
 

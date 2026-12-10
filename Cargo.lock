@@ -4395,7 +4395,6 @@ dependencies = [
  "msb_krun",
  "msb_krun_utils",
  "msb_smoltcp",
- "notify",
  "parking_lot 0.13.0",
  "pem 3.0.6",
  "percent-encoding",
