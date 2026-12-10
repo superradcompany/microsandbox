@@ -42,12 +42,27 @@ RELEASE_FILES = {
     "msb-metrics-linux-x86_64",
     "msb-metrics-windows-aarch64.exe",
     "msb-metrics-windows-x86_64.exe",
+    "msb-unkernel-bundle.tar.gz",
+    "msb-unkernel-bundle.zip",
+    "msb-unkernel-worker-darwin-aarch64.tar.gz",
+    "msb-unkernel-worker-linux-aarch64.tar.gz",
+    "msb-unkernel-worker-linux-x86_64.tar.gz",
+    "msb-unkernel-worker-windows-aarch64.tar.gz",
+    "msb-unkernel-worker-windows-aarch64.zip",
+    "msb-unkernel-worker-windows-x86_64.tar.gz",
+    "msb-unkernel-worker-windows-x86_64.zip",
 }
 
 UNIX_RELEASE_BUNDLES = {
     "microsandbox-darwin-aarch64.tar.gz",
     "microsandbox-linux-aarch64.tar.gz",
     "microsandbox-linux-x86_64.tar.gz",
+}
+
+UNIX_UNKERNEL_WORKERS = {
+    "msb-unkernel-worker-darwin-aarch64.tar.gz",
+    "msb-unkernel-worker-linux-aarch64.tar.gz",
+    "msb-unkernel-worker-linux-x86_64.tar.gz",
 }
 
 WHEEL_MSB_PATH = "microsandbox/_bundled/bin/msb"
@@ -98,14 +113,14 @@ def require_executable(mode: int, description: str, errors: list[str]) -> None:
         errors.append(f"non-executable {description}: mode {mode & 0o777:#05o}")
 
 
-def validate_bundle_executable(path: Path, errors: list[str]) -> None:
+def validate_bundle_executable(path: Path, errors: list[str], member_name: str = "msb") -> None:
     if not path.is_file() or path.stat().st_size == 0:
         return
 
     try:
         with tarfile.open(path, "r:gz") as archive:
-            member = archive.getmember("msb")
-            require_executable(member.mode, f"msb in {path.name}", errors)
+            member = archive.getmember(member_name)
+            require_executable(member.mode, f"{member_name} in {path.name}", errors)
     except (KeyError, OSError, tarfile.TarError) as error:
         errors.append(f"invalid Unix release bundle {path}: {error}")
 
@@ -138,6 +153,8 @@ def validate_release_files(root: Path, errors: list[str]) -> list[Path]:
         require_nonempty(path, errors)
         if path.name in UNIX_RELEASE_BUNDLES:
             validate_bundle_executable(path, errors)
+        elif path.name in UNIX_UNKERNEL_WORKERS:
+            validate_bundle_executable(path, errors, "unkernel-worker")
     return files
 
 

@@ -232,11 +232,11 @@ impl LocalContext {
                 ca_certs: options.ca_certs.clone().unwrap_or_default(),
                 ..Default::default()
             };
-            let early_backend = crate::setup::resolve_vm_backend(
+            let early_runtime = crate::setup::resolve_sandbox_runtime(
                 options.vm_backend.as_ref().and_then(Option::as_deref),
                 self.config(),
             )?;
-            let target_platform = target_oci_platform(Some(early_backend.backend));
+            let target_platform = target_oci_platform(Some(early_runtime.runtime));
             resolved_image = Some(
                 self.resolve_oci_image_for_create_with_platform(
                     &oci.reference,
@@ -261,18 +261,18 @@ impl LocalContext {
         )?;
         config.apply_rootfs_defaults(&self.config().sandbox_defaults.oci)?;
         super::super::host_paths::resolve_host_paths(&mut config)?;
-        let resolved_backend =
-            crate::setup::resolve_vm_backend(config.vm_backend.as_deref(), self.config())?;
-        if let Some(reason) = resolved_backend.auto_fallback_reason {
+        let resolved_runtime =
+            crate::setup::resolve_sandbox_runtime(config.vm_backend.as_deref(), self.config())?;
+        if let Some(reason) = resolved_runtime.auto_fallback_reason {
             tracing::info!(
                 sandbox = %config.spec.name,
                 reason = %reason,
-                "vm_backend=auto: falling back to unkernel"
+                "runtime=auto: falling back to unkernel"
             );
         }
         config.vm_backend =
-            if resolved_backend.backend == microsandbox_protocol::AGENT_BACKEND_UNKERNEL {
-                Some(resolved_backend.backend.to_string())
+            if resolved_runtime.runtime == microsandbox_protocol::AGENT_BACKEND_UNKERNEL {
+                Some(resolved_runtime.runtime.to_string())
             } else {
                 None
             };

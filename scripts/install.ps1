@@ -20,13 +20,16 @@ Environment overrides:
   MSB_INSTALL_NO_DOCTOR=1  Do not run the post-install doctor check.
   MSB_INSTALL_NO_FIX=1     Do not offer to run msb doctor --fix after a failed doctor check.
   MSB_INSTALL_ASSUME_YES=1 Run the setup fix without prompting if the doctor check fails.
-  MSB_INSTALL_UNKERNEL=1   Also install the portable WebAssembly unkernel backend bundle.
+  MSB_INSTALL_RUNTIME      Runtime to install: libkrun, unkernel, or all. Defaults to libkrun when
+                           a Windows hypervisor is present, or unkernel otherwise.
+  MSB_INSTALL_UNKERNEL=1   Legacy alias for MSB_INSTALL_RUNTIME=all.
 #>
 
 [CmdletBinding()]
 param(
     [string]$Channel = $env:MSB_INSTALL_CHANNEL,
     [string]$Version = $env:MSB_INSTALL_VERSION,
+    [string]$Runtime = $env:MSB_INSTALL_RUNTIME,
     [switch]$WithUnkernel = ($env:MSB_INSTALL_UNKERNEL -eq "1")
 )
 
@@ -293,6 +296,63 @@ function Copy-InstalledFile {
     }
 }
 
+function Resolve-RuntimeSelection {
+    $selected = $script:Runtime
+    if ([string]::IsNullOrWhiteSpace($selected) -and $script:WithUnkernel) {
+        $selected = "all"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($selected)) {
+        $normalized = $selected.Trim().ToLowerInvariant()
+        if ($normalized -cnotin @("libkrun", "unkernel", "all")) {
+            throw "Runtime must be libkrun, unkernel, or all (got '$selected')"
+        }
+        return $normalized
+    }
+
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+        if ($null -ne $cs -and $cs.HypervisorPresent -eq $false) {
+            Write-Info "No Windows hypervisor detected; defaulting to portable unkernel runtime (override with -Runtime libkrun|all)"
+            return "unkernel"
+        }
+    } catch {
+    }
+    return "libkrun"
+}
+
+function Test-Node24Available {
+    try {
+        $nodeCmd = Get-Command node -ErrorAction Stop
+        $ver = (& $nodeCmd.Source --version 2>$null)
+        if ($ver -match '^v(\d+)\.') {
+            return ([int]$Matches[1]) -ge 24
+        }
+    } catch {
+    }
+    return $false
+}
+
+function Install-MsbOnly {
+    param(
+        [Parameter(Mandatory = $true)][string]$MsbSource,
+        [Parameter(Mandatory = $true)][string]$BinDir
+    )
+
+    $msbDestination = Join-Path $BinDir "msb.exe"
+    $microsandboxDestination = Join-Path $BinDir "microsandbox.exe"
+
+    Assert-ExecutableNotRunning -Path $msbDestination
+    Assert-ExecutableNotRunning -Path $microsandboxDestination
+
+    Copy-InstalledFile -Source $MsbSource -Destination $msbDestination
+    Copy-InstalledFile -Source $MsbSource -Destination $microsandboxDestination
+
+    Write-Success "Installed msb to $msbDestination"
+    Write-Success "Installed microsandbox alias to $microsandboxDestination"
+
+    return $msbDestination
+}
+
 function Install-Bundle {
     param(
         [Parameter(Mandatory = $true)][string]$ExtractDir,
@@ -438,15 +498,16 @@ Write-Host "  Microsandbox Installer"
 Write-Host ""
 
 $target = Resolve-Target
+$runtimeSelection = Resolve-RuntimeSelection
 $version = Resolve-Version
 $baseUrl = Resolve-BaseUrl -Version $version
 $installRoot = Resolve-InstallRoot
 $binDir = Join-Path $installRoot "bin"
 $libDir = Join-Path $installRoot "lib"
-$bundleName = "microsandbox-$target.zip"
 $checksumsName = "checksums.sha256"
 
 Write-Info "Detected platform: $target"
+Write-Info "Selected runtime: $runtimeSelection"
 Write-Info "Selected version: $version"
 Write-Info "Install root: $installRoot"
 
@@ -454,28 +515,50 @@ $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("microsandbox-install-" 
 New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
 
 try {
-    $bundlePath = Join-Path $tempDir $bundleName
     $checksumsPath = Join-Path $tempDir $checksumsName
-    $extractDir = Join-Path $tempDir "bundle"
-
-    Invoke-Download -Url "$baseUrl/$bundleName" -Destination $bundlePath
     Invoke-Download -Url "$baseUrl/$checksumsName" -Destination $checksumsPath
-    Test-Checksum -BundlePath $bundlePath -ChecksumsPath $checksumsPath
 
-    Write-Info "Extracting..."
-    Expand-Archive -LiteralPath $bundlePath -DestinationPath $extractDir -Force
+    if ($runtimeSelection -ceq "unkernel") {
+        # Exclusive unkernel install: download standalone msb.exe only (skip libkrunfw.dll).
+        $msbAssetName = "msb-$target.exe"
+        $msbAssetPath = Join-Path $tempDir $msbAssetName
+        Invoke-Download -Url "$baseUrl/$msbAssetName" -Destination $msbAssetPath
+        Test-Checksum -BundlePath $msbAssetPath -ChecksumsPath $checksumsPath
+        $msbPath = Install-MsbOnly -MsbSource $msbAssetPath -BinDir $binDir
+    } else {
+        $bundleName = "microsandbox-$target.zip"
+        $bundlePath = Join-Path $tempDir $bundleName
+        $extractDir = Join-Path $tempDir "bundle"
 
-    $msbPath = Install-Bundle -ExtractDir $extractDir -BinDir $binDir -LibDir $libDir
-    if ($WithUnkernel) {
-        $ukBundleName = "msb-unkernel-bundle.zip"
+        Invoke-Download -Url "$baseUrl/$bundleName" -Destination $bundlePath
+        Test-Checksum -BundlePath $bundlePath -ChecksumsPath $checksumsPath
+
+        Write-Info "Extracting..."
+        Expand-Archive -LiteralPath $bundlePath -DestinationPath $extractDir -Force
+
+        $msbPath = Install-Bundle -ExtractDir $extractDir -BinDir $binDir -LibDir $libDir
+    }
+
+    if ($runtimeSelection -ceq "unkernel" -or $runtimeSelection -ceq "all") {
+        if (Test-Node24Available) {
+            $ukBundleName = "msb-unkernel-bundle.zip"
+            Write-Info "Node.js >= 24 detected; downloading lean unkernel bundle ($ukBundleName)..."
+        } else {
+            $ukBundleName = "msb-unkernel-worker-$target.zip"
+            Write-Info "Downloading standalone unkernel worker ($ukBundleName)..."
+        }
         $ukBundlePath = Join-Path $tempDir $ukBundleName
         $ukDir = Join-Path $installRoot "unkernel"
-        Write-Info "Downloading unkernel backend bundle..."
+        $ukStageDir = Join-Path $installRoot (".unkernel-stage-" + [Guid]::NewGuid().ToString("N"))
         Invoke-Download -Url "$baseUrl/$ukBundleName" -Destination $ukBundlePath
         Test-Checksum -BundlePath $ukBundlePath -ChecksumsPath $checksumsPath
-        New-Item -ItemType Directory -Force -Path $ukDir | Out-Null
-        Expand-Archive -LiteralPath $ukBundlePath -DestinationPath $ukDir -Force
-        Write-Success "Installed unkernel backend bundle to $ukDir"
+        New-Item -ItemType Directory -Force -Path $ukStageDir | Out-Null
+        Expand-Archive -LiteralPath $ukBundlePath -DestinationPath $ukStageDir -Force
+        if (Test-Path -LiteralPath $ukDir) {
+            Remove-Item -LiteralPath $ukDir -Recurse -Force
+        }
+        Move-Item -LiteralPath $ukStageDir -Destination $ukDir
+        Write-Success "Installed unkernel runtime to $ukDir"
     }
     Add-UserPath -BinDir $binDir
     Invoke-Doctor -MsbPath $msbPath

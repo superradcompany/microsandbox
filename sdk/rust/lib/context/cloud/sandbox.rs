@@ -701,7 +701,7 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
         if config.vm_backend.is_some() {
             return Err(MicrosandboxError::unsupported(
                 Operation::SandboxCreate,
-                UnsupportedReason::ConfigField("vm_backend"),
+                UnsupportedReason::ConfigField("runtime"),
             ));
         }
         reject_dropped_cloud_create_fields(&config)?;

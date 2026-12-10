@@ -25,7 +25,10 @@ use crate::{RuntimeError, RuntimeResult};
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-/// Environment variable selecting the host VMM backend (`libkrun` or `unkernel`).
+/// Preferred environment variable selecting the execution runtime (`libkrun` or `unkernel`).
+pub const ENV_RUNTIME: &str = "MSB_RUNTIME";
+
+/// Legacy alias environment variable selecting the host VMM backend (`libkrun` or `unkernel`).
 pub const ENV_VM_BACKEND: &str = "MSB_VM_BACKEND";
 
 //--------------------------------------------------------------------------------------------------
@@ -72,15 +75,19 @@ impl VmBackendKind {
         }
     }
 
-    /// Resolve the backend from [`ENV_VM_BACKEND`], defaulting to [`Self::Libkrun`].
+    /// Resolve the backend from [`ENV_RUNTIME`] (falling back to [`ENV_VM_BACKEND`]),
+    /// defaulting to [`Self::Libkrun`].
     pub fn from_env() -> RuntimeResult<Self> {
-        match env::var(ENV_VM_BACKEND) {
-            Ok(raw) if !raw.trim().is_empty() => Self::parse(&raw),
-            Ok(_) | Err(env::VarError::NotPresent) => Ok(Self::Libkrun),
-            Err(env::VarError::NotUnicode(_)) => Err(RuntimeError::Custom(format!(
-                "{ENV_VM_BACKEND} must be valid UTF-8"
-            ))),
+        for key in [ENV_RUNTIME, ENV_VM_BACKEND] {
+            match env::var(key) {
+                Ok(raw) if !raw.trim().is_empty() => return Self::parse(&raw),
+                Ok(_) | Err(env::VarError::NotPresent) => continue,
+                Err(env::VarError::NotUnicode(_)) => {
+                    return Err(RuntimeError::Custom(format!("{key} must be valid UTF-8")));
+                }
+            }
         }
+        Ok(Self::Libkrun)
     }
 
     /// Return the stable string name for this backend.

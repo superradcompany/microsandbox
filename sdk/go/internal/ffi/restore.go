@@ -22,7 +22,7 @@ type RestoreOptions struct {
 	Hostname                    *string               `json:"hostname,omitempty"`
 	MaxCPUs                     *uint8                `json:"max_cpus,omitempty"`
 	MaxMemoryMiB                *uint32               `json:"max_memory_mib,omitempty"`
-	VMBackend                   string                `json:"vm_backend,omitempty"`
+	Runtime                     string                `json:"runtime,omitempty"`
 	Labels                      map[string]string     `json:"labels,omitempty"`
 	Snapshot                    string                `json:"snapshot"`
 	SnapshotReferenceKind       string                `json:"snapshot_reference_kind,omitempty"`

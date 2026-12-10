@@ -91,6 +91,30 @@ class SelectionTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Could not list RC releases', result.stderr)
 
+    def test_runtime_selection_parsing(self):
+        for args, expected in [
+            (["--runtime", "libkrun"], "libkrun"),
+            (["--runtime", "unkernel"], "unkernel"),
+            (["--runtime", "all"], "all"),
+            (["--with-unkernel"], "all"),
+        ]:
+            result = subprocess.run(
+                ["sh", "-c", '. "$1"; shift; parse_selection "$@"; printf "%s" "$RUNTIME"',
+                 "test", str(self.source), *args],
+                text=True, capture_output=True, timeout=5,
+                env={k: v for k, v in os.environ.items()
+                     if k not in ("MSB_INSTALL_RUNTIME", "MSB_INSTALL_UNKERNEL")},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, expected)
+
+        bad = subprocess.run(
+            ["sh", "-c", '. "$1"; parse_selection --runtime bogus', "test", str(self.source)],
+            text=True, capture_output=True, timeout=5,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Runtime must be libkrun, unkernel, or all", bad.stderr)
+
 
 class LiveSmokeSelectionTests(unittest.TestCase):
     @classmethod

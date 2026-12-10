@@ -27,7 +27,8 @@ pub(super) struct RestoreOptions {
     memory_mib: Option<u32>,
     max_cpus: Option<u8>,
     max_memory_mib: Option<u32>,
-    vm_backend: Option<String>,
+    #[serde(default, alias = "vm_backend")]
+    runtime: Option<String>,
     labels: Option<HashMap<String, String>>,
     workdir: Option<String>,
     shell: Option<String>,
@@ -130,8 +131,8 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
     if let Some(max_memory) = opts.max_memory_mib {
         builder = builder.max_memory(max_memory);
     }
-    if let Some(vm_backend) = &opts.vm_backend {
-        builder = builder.vm_backend(vm_backend);
+    if let Some(runtime) = &opts.runtime {
+        builder = builder.runtime(runtime);
     }
     if let Some(labels) = &opts.labels {
         builder = builder.labels(labels);

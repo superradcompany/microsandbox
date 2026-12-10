@@ -461,6 +461,9 @@ impl SandboxConfigPatch {
             placement_profile,
             thp,
             nested_virt,
+            // Resolved by setup::resolve_sandbox_runtime() during local sandbox create so
+            // explicit flags and MSB_RUNTIME take precedence cleanly.
+            runtime: _,
             shell,
             workdir,
             outbound_proxy,

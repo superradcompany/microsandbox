@@ -30,7 +30,7 @@ const KNOWN_CREATE_KWARGS: &[&str] = &[
     "placement_profile",
     "thp",
     "nested_virt",
-    "vm_backend",
+    "runtime",
     "workdir",
     "shell",
     "security",
@@ -354,7 +354,7 @@ pub(crate) fn restore_builder_from_reference(
             "memory",
             "max_cpus",
             "max_memory",
-            "vm_backend",
+            "runtime",
             "labels",
             "workdir",
             "shell",
@@ -410,8 +410,8 @@ pub(crate) fn restore_builder_from_reference(
     if let Some(max_memory) = extract_opt::<u32>(kwargs, "max_memory")? {
         builder = builder.max_memory(max_memory);
     }
-    if let Some(vm_backend) = extract_opt::<String>(kwargs, "vm_backend")? {
-        builder = builder.vm_backend(vm_backend);
+    if let Some(runtime) = extract_opt::<String>(kwargs, "runtime")? {
+        builder = builder.runtime(runtime);
     }
     if let Some(value) = extract_opt::<HashMap<String, String>>(kwargs, "labels")? {
         builder = builder.labels(value);
@@ -831,8 +831,8 @@ pub(crate) fn sandbox_builder_with_context(
     if let Some(enabled) = extract_opt::<bool>(kwargs, "nested_virt")? {
         builder = builder.nested_virt(enabled);
     }
-    if let Some(vm_backend) = extract_opt::<String>(kwargs, "vm_backend")? {
-        builder = builder.vm_backend(vm_backend);
+    if let Some(runtime) = extract_opt::<String>(kwargs, "runtime")? {
+        builder = builder.runtime(runtime);
     }
     if let Some(thp) = extract_opt::<String>(kwargs, "thp")? {
         let policy = thp

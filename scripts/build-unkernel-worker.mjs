@@ -8,7 +8,7 @@
 // 2. Standalone SEA binary (`--output <path>`, default):
 //    Uses Node.js Single Executable Applications (`node --build-sea`, requires
 //    Node.js >= 25.5) to produce a single `unkernel-worker` executable with
-//    `unkernel.wasm` embedded so `msb --vm-backend unkernel` needs no Node.js
+//    `unkernel.wasm` embedded so `msb run --unkernel` needs no Node.js
 //    at runtime.
 //
 // Usage:

@@ -73,7 +73,7 @@ pub async fn run(
             super::common::display_restore_warnings(&sandbox).await;
             super::common::display_auto_backend_notice(
                 &sandbox,
-                args.sandbox.vm_backend.as_deref(),
+                args.sandbox.runtime.local_runtime(),
                 args.sandbox.quiet,
             )
             .await;

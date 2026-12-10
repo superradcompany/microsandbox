@@ -203,7 +203,7 @@ fn destination(ruby: &Ruby, args: &[Value], local: bool) -> Result<RestoreBuilde
             "memory",
             "max_cpus",
             "max_memory",
-            "vm_backend",
+            "runtime",
             "labels",
             "workdir",
             "shell",
@@ -296,8 +296,8 @@ fn destination(ruby: &Ruby, args: &[Value], local: bool) -> Result<RestoreBuilde
     if let Some(v) = keyword::<u32>(options, "max_memory")? {
         builder = builder.max_memory(v);
     }
-    if let Some(v) = keyword::<String>(options, "vm_backend")? {
-        builder = builder.vm_backend(v);
+    if let Some(v) = keyword::<String>(options, "runtime")? {
+        builder = builder.runtime(v);
     }
     if let Some(v) = options.get(symbol("labels")).filter(|v| !v.is_nil()) {
         builder = builder.labels(string_map(v, "labels")?);

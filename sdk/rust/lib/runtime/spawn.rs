@@ -728,10 +728,12 @@ impl LocalContext {
 
         // Pin the child runtime's VMM backend to this sandbox's persisted backend so
         // starts and restarts are unaffected by ambient shell environment variables.
+        cmd.env_remove(crate::setup::ENV_RUNTIME);
         cmd.env_remove(crate::setup::ENV_VM_BACKEND);
         if config.storage_reader.is_none()
             && let Some(backend) = config.vm_backend.as_deref()
         {
+            cmd.env(crate::setup::ENV_RUNTIME, backend);
             cmd.env(crate::setup::ENV_VM_BACKEND, backend);
         }
 

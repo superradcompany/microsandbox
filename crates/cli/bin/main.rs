@@ -301,6 +301,32 @@ impl HelpStyles {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Return any command-level runtime selector (`--runtime`, `--libkrun`, `--unkernel`, `--cloud`).
+fn command_runtime_args(
+    command: &Commands,
+) -> Option<&microsandbox_cli::commands::common::RuntimeSelectArgs> {
+    match command {
+        Commands::Sandbox(args) => sandbox_command_runtime_args(&args.command),
+        Commands::SandboxShortcut(subcommand) => sandbox_command_runtime_args(subcommand),
+        Commands::Snapshot(args) => match &args.command {
+            SnapshotCommands::Restore(restore) => Some(&restore.controls.runtime),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn sandbox_command_runtime_args(
+    command: &SandboxCommands,
+) -> Option<&microsandbox_cli::commands::common::RuntimeSelectArgs> {
+    match command {
+        SandboxCommands::Run(args) => Some(&args.sandbox.runtime),
+        SandboxCommands::Create(args) => Some(&args.sandbox.runtime),
+        SandboxCommands::Restore(args) => Some(&args.controls.runtime),
+        _ => None,
+    }
+}
+
 /// Clap validates conflicts at one command level; inherited flags can occur on
 /// different levels, so check the final propagated values before dispatch too.
 fn selected_destination(cli: &Cli) -> Result<Option<microsandbox::ContextKind>, clap::Error> {
@@ -310,13 +336,55 @@ fn selected_destination(cli: &Cli) -> Result<Option<microsandbox::ContextKind>, 
             "--local and --remote cannot be used together",
         ));
     }
-    Ok(if cli.remote {
-        Some(microsandbox::ContextKind::Remote)
-    } else if cli.local {
-        Some(microsandbox::ContextKind::Local)
-    } else {
-        None
-    })
+
+    if let Some(runtime) = command_runtime_args(&cli.command) {
+        if runtime.is_cloud() {
+            if cli.local {
+                return Err(Cli::command().error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "--local cannot be used with --cloud / --runtime cloud",
+                ));
+            }
+            return Ok(Some(microsandbox::ContextKind::Remote));
+        }
+
+        if runtime.is_explicit_local() {
+            if cli.remote {
+                return Err(Cli::command().error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "--remote cannot be used with a local VM runtime (--libkrun / --unkernel)",
+                ));
+            }
+            return Ok(Some(microsandbox::ContextKind::Local));
+        }
+    }
+
+    if cli.remote {
+        return Ok(Some(microsandbox::ContextKind::Remote));
+    }
+    if cli.local {
+        return Ok(Some(microsandbox::ContextKind::Local));
+    }
+
+    let supports_dest = matches!(
+        &cli.command,
+        Commands::Sandbox(_)
+            | Commands::SandboxShortcut(_)
+            | Commands::Volume(_)
+            | Commands::Volumes(_)
+            | Commands::Snapshot(_)
+            | Commands::Snapshots(_)
+    ) || matches!(&cli.command, Commands::Context(args) if args.command.is_none());
+
+    if supports_dest
+        && std::env::var("MSB_RUNTIME")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("cloud"))
+    {
+        return Ok(Some(microsandbox::ContextKind::Remote));
+    }
+
+    Ok(None)
 }
 
 fn parse_cli_args(mut argv: Vec<OsString>) -> Result<(Cli, bool), clap::Error> {
@@ -1136,6 +1204,81 @@ mod command_tests {
         assert!(!cli.local);
         let conflicting = Cli::try_parse_from(["msb", "--local", "list", "--remote"]).unwrap();
         assert!(selected_destination(&conflicting).is_err());
+    }
+
+    #[test]
+    fn runtime_shorthands_and_cloud_routing_work() {
+        let unkernel = Cli::try_parse_from(["msb", "run", "--unkernel", "alpine"]).unwrap();
+        assert_eq!(
+            selected_destination(&unkernel).unwrap(),
+            Some(microsandbox::ContextKind::Local)
+        );
+        assert_eq!(
+            command_runtime_args(&unkernel.command)
+                .unwrap()
+                .local_runtime(),
+            Some("unkernel")
+        );
+
+        let libkrun = Cli::try_parse_from(["msb", "create", "--libkrun", "alpine"]).unwrap();
+        assert_eq!(
+            selected_destination(&libkrun).unwrap(),
+            Some(microsandbox::ContextKind::Local)
+        );
+        assert_eq!(
+            command_runtime_args(&libkrun.command)
+                .unwrap()
+                .local_runtime(),
+            Some("libkrun")
+        );
+
+        let cloud = Cli::try_parse_from(["msb", "run", "--cloud", "alpine"]).unwrap();
+        assert_eq!(
+            selected_destination(&cloud).unwrap(),
+            Some(microsandbox::ContextKind::Remote)
+        );
+        assert_eq!(
+            command_runtime_args(&cloud.command)
+                .unwrap()
+                .local_runtime(),
+            None
+        );
+
+        let runtime_cloud =
+            Cli::try_parse_from(["msb", "sandbox", "run", "--runtime", "cloud", "alpine"]).unwrap();
+        assert_eq!(
+            selected_destination(&runtime_cloud).unwrap(),
+            Some(microsandbox::ContextKind::Remote)
+        );
+
+        let legacy_alias =
+            Cli::try_parse_from(["msb", "run", "--vm-backend", "unkernel", "alpine"]).unwrap();
+        assert_eq!(
+            command_runtime_args(&legacy_alias.command)
+                .unwrap()
+                .local_runtime(),
+            Some("unkernel")
+        );
+
+        let restore_unkernel =
+            Cli::try_parse_from(["msb", "snap", "restore", "--unkernel", "-n", "dst", "s1"])
+                .unwrap();
+        assert_eq!(
+            selected_destination(&restore_unkernel).unwrap(),
+            Some(microsandbox::ContextKind::Local)
+        );
+
+        let local_cloud =
+            Cli::try_parse_from(["msb", "--local", "run", "--cloud", "alpine"]).unwrap();
+        assert!(selected_destination(&local_cloud).is_err());
+
+        let remote_unkernel =
+            Cli::try_parse_from(["msb", "--remote", "run", "--unkernel", "alpine"]).unwrap();
+        assert!(selected_destination(&remote_unkernel).is_err());
+
+        // Mutually exclusive shorthands rejected by clap.
+        assert!(Cli::try_parse_from(["msb", "run", "--unkernel", "--libkrun", "alpine"]).is_err());
+        assert!(Cli::try_parse_from(["msb", "run", "--unkernel", "--cloud", "alpine"]).is_err());
     }
 
     #[test]

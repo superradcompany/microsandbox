@@ -2068,6 +2068,7 @@ mod tests {
                 placement_profile: None,
                 thp: microsandbox_types::TransparentHugePagePolicy::Always,
                 nested_virt: None,
+                runtime: None,
                 oci: crate::config::OciSandboxDefaults::default(),
                 shell: "/bin/zsh".into(),
                 workdir: Some("/work".into()),

@@ -1139,7 +1139,7 @@ func TestFFIWireShape_EmptyConfigOmitsOptionalFields(t *testing.T) {
 
 	for _, key := range []string{
 		"image", "snapshot", "memory_mib", "cpus", "max_memory_mib", "max_cpus", "workdir", "shell",
-		"thp", "nested_virt", "vm_backend",
+		"thp", "nested_virt", "runtime",
 		"hostname", "user", "replace", "detached", "env", "scripts",
 		"ports", "ports_udp", "vsock", "network", "secrets", "patches", "volumes",
 		"proxy", "init", "registry_auth", "registry_anonymous", "registry_insecure", "registry_ca_certs", "root_disk",
@@ -1160,11 +1160,11 @@ func TestFFIWireShape_NestedVirt(t *testing.T) {
 	}
 }
 
-func TestFFIWireShape_VMBackend(t *testing.T) {
-	for _, backend := range []string{"libkrun", "unkernel", "auto"} {
-		got := marshalCreateOptions(t, WithVMBackend(backend))
-		if value, ok := got["vm_backend"].(string); !ok || value != backend {
-			t.Fatalf("vm_backend = %v, want %q", got["vm_backend"], backend)
+func TestFFIWireShape_Runtime(t *testing.T) {
+	for _, runtime := range []string{"libkrun", "unkernel", "auto"} {
+		got := marshalCreateOptions(t, WithRuntime(runtime))
+		if value, ok := got["runtime"].(string); !ok || value != runtime {
+			t.Fatalf("runtime = %v, want %q", got["runtime"], runtime)
 		}
 	}
 }

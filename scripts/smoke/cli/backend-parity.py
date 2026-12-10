@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Cross-backend CLI parity smoke suite (`unkernel` and `libkrun`).
 
-Verifies the full local sandbox lifecycle and multi-backend DX without ambient
-`MSB_VM_BACKEND` env vars:
-  doctor -> create (--vm-backend) -> list/ps/inspect (RUNTIME) -> exec ->
+Verifies the full local sandbox lifecycle and multi-runtime DX without ambient
+`MSB_RUNTIME` / `MSB_VM_BACKEND` env vars:
+  doctor -> create (--runtime) -> list/ps/inspect (RUNTIME) -> exec ->
   logs (stdout + system + kernel.log) -> metrics -> pause/resume ->
   stop/start (persisted backend) -> snap create/restore -> teardown.
 """
@@ -58,6 +58,7 @@ class ParitySmoke:
             "MSB_CONFIG_PATH",
             "MSB_BACKEND",
             "MSB_PROFILE",
+            "MSB_RUNTIME",
             "MSB_VM_BACKEND",
         ):
             self.env.pop(key, None)
@@ -142,14 +143,14 @@ class ParitySmoke:
                 f"msb doctor output missing backend diagnostics:\n{combined_doc}"
             )
 
-        # 2. Launch with `msb run -d --vm-backend` (no MSB_VM_BACKEND env var!)
+        # 2. Launch with `msb run -d --runtime` (no MSB_RUNTIME env var!)
         #    with a primary workload so stdout, system, and kernel logs are all exercised.
         self.sandboxes.append(src)
         self.run(
             "run-detached",
             "run",
             "-d",
-            "--vm-backend",
+            "--runtime",
             backend,
             "--name",
             src,
@@ -265,7 +266,7 @@ class ParitySmoke:
         if ssh_out != "ssh-parity-ok":
             raise AssertionError(f"unexpected ssh output: {ssh_out!r}")
 
-        # 8. Stop & start WITHOUT MSB_VM_BACKEND env var (proves persisted vm_backend!).
+        # 8. Stop & start WITHOUT MSB_RUNTIME env var (proves persisted runtime!).
         self.run("stop", "stop", src)
         self.run("start", "start", src)
         after_restart, _, _ = self.run("exec-after-start", "exec", src, "--", "cat", "/marker.txt")
@@ -288,7 +289,7 @@ class ParitySmoke:
             "snap-restore",
             "snap",
             "restore",
-            "--vm-backend",
+            "--runtime",
             backend,
             "--name",
             dst,
@@ -319,7 +320,7 @@ class ParitySmoke:
             "snap-full-restore",
             "snap",
             "restore",
-            "--vm-backend",
+            "--runtime",
             backend,
             "--name",
             full_dst,

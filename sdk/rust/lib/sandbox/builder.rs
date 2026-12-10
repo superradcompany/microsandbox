@@ -827,14 +827,14 @@ impl SandboxBuilder {
         self
     }
 
-    /// Select the host VMM backend for this local sandbox (`"libkrun"`,
+    /// Select the execution runtime for this local sandbox (`"libkrun"`,
     /// `"unkernel"`, or `"auto"`).
     ///
     /// `"auto"` uses `libkrun` when host hardware virtualization and `libkrunfw`
     /// are available, and falls back to `unkernel` otherwise. The resolved
-    /// concrete backend is persisted on the sandbox so later starts remember it.
-    pub fn vm_backend(mut self, backend: impl Into<String>) -> Self {
-        self.config.vm_backend = Some(Some(backend.into()));
+    /// concrete runtime is persisted on the sandbox so later starts remember it.
+    pub fn runtime(mut self, runtime: impl Into<String>) -> Self {
+        self.config.vm_backend = Some(Some(runtime.into()));
         self
     }
 

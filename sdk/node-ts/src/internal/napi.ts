@@ -191,8 +191,8 @@ export interface NapiSandboxBuilderSetters {
   maxMemory(mib: number): this;
   /** Enable or disable nested virtualization for local sandboxes. */
   nestedVirt(enabled: boolean): this;
-  /** Select the local host VMM backend (`"libkrun"`, `"unkernel"`, or `"auto"`). */
-  vmBackend(backend: "libkrun" | "unkernel" | "auto"): this;
+  /** Select the local execution runtime (`"libkrun"`, `"unkernel"`, or `"auto"`). */
+  runtime(runtime: "libkrun" | "unkernel" | "auto"): this;
   thp(policy: "always" | "madvise" | "never"): this;
   logLevel(level: LogLevel): this;
   quietLogs(): this;
@@ -276,8 +276,8 @@ export interface NapiRestoreBuilderSetters {
   /** Disk-boot ceilings; full resume requires the captured maxima. */
   maxCpus(count: number): this;
   maxMemory(mib: number): this;
-  /** Select the local host VMM backend (`"libkrun"`, `"unkernel"`, or `"auto"`). */
-  vmBackend(backend: "libkrun" | "unkernel" | "auto"): this;
+  /** Select the local execution runtime (`"libkrun"`, `"unkernel"`, or `"auto"`). */
+  runtime(runtime: "libkrun" | "unkernel" | "auto"): this;
   /** Disk boot only; full resume rejects every explicit policy. */
   /** Destination labels; source snapshot labels are unchanged. */
   label(key: string, value: string): this;

@@ -190,13 +190,13 @@ impl JsRestoreBuilder {
         Ok(self)
     }
 
-    /// Select the local host VMM backend: `"libkrun" | "unkernel" | "auto"`.
+    /// Select the local execution runtime: `"libkrun" | "unkernel" | "auto"`.
     #[napi(
-        js_name = "vmBackend",
-        ts_args_type = "backend: 'libkrun' | 'unkernel' | 'auto'"
+        js_name = "runtime",
+        ts_args_type = "runtime: 'libkrun' | 'unkernel' | 'auto'"
     )]
-    pub fn vm_backend(&mut self, backend: String) -> Result<&Self> {
-        self.inner = Some(self.take_inner()?.vm_backend(backend));
+    pub fn runtime(&mut self, runtime: String) -> Result<&Self> {
+        self.inner = Some(self.take_inner()?.runtime(runtime));
         Ok(self)
     }
 

@@ -220,16 +220,53 @@ pub fn agentd_download_url(version: &str, arch: &str) -> String {
 
 /// Returns the GitHub release download URL for the microsandbox bundle tarball.
 pub fn bundle_download_url(version: &str, arch: &str, os: &str) -> String {
-    let target_os = if os == "macos" {
+    let target_os = release_target_os(os);
+    format!(
+        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/{MICROSANDBOX_REPO}-{target_os}-{arch}.tar.gz"
+    )
+}
+
+/// Returns the GitHub release download URL for the standalone `msb` executable.
+pub fn msb_binary_download_url(version: &str, arch: &str, os: &str) -> String {
+    let target_os = release_target_os(os);
+    let ext = if os == "windows" { ".exe" } else { "" };
+    format!(
+        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/{MSB_BINARY}-{target_os}-{arch}{ext}"
+    )
+}
+
+/// Returns the GitHub release download URL for the lean cross-platform `unkernel` bundle.
+pub fn unkernel_bundle_download_url(version: &str, os: &str) -> String {
+    let ext = if os == "windows" { "zip" } else { "tar.gz" };
+    format!(
+        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/msb-unkernel-bundle.{ext}"
+    )
+}
+
+/// Returns the GitHub release download URL for the standalone `unkernel` SEA worker archive.
+pub fn unkernel_worker_download_url(version: &str, arch: &str, os: &str) -> String {
+    let target_os = release_target_os(os);
+    let ext = if os == "windows" { "zip" } else { "tar.gz" };
+    format!(
+        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/msb-unkernel-worker-{target_os}-{arch}.{ext}"
+    )
+}
+
+/// Returns the GitHub release download URL for `checksums.sha256`.
+pub fn checksums_download_url(version: &str) -> String {
+    format!(
+        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/checksums.sha256"
+    )
+}
+
+fn release_target_os(os: &str) -> &'static str {
+    if os == "macos" {
         "darwin"
     } else if os == "windows" {
         "windows"
     } else {
         "linux"
-    };
-    format!(
-        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/{MICROSANDBOX_REPO}-{target_os}-{arch}.tar.gz"
-    )
+    }
 }
 
 /// Returns an HTTP client configured for release asset downloads.

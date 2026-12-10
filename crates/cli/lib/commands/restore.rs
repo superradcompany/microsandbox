@@ -11,8 +11,8 @@ use microsandbox::{
 #[cfg(feature = "net")]
 use super::common::parse_port_mapping;
 use super::common::{
-    display_restore_warnings, guest_clock_parser, parse_explicit_disk_mount, parse_restore_volume,
-    parse_vsock_route,
+    RuntimeSelectArgs, display_restore_warnings, guest_clock_parser, parse_explicit_disk_mount,
+    parse_restore_volume, parse_vsock_route,
 };
 use crate::ui::{self, ErrorLine};
 
@@ -96,13 +96,9 @@ pub struct RestoreControlArgs {
     /// Guest CPU count for disk boot; full restore requires the captured count.
     #[arg(short = 'c', long)]
     pub cpus: Option<u8>,
-    /// Host VMM backend to use (`libkrun`, `unkernel`, or `auto`).
-    #[arg(
-        long = "vm-backend",
-        value_name = "BACKEND",
-        value_parser = ["libkrun", "unkernel", "auto"]
-    )]
-    pub vm_backend: Option<String>,
+    /// Execution runtime selection (`--runtime`, `--libkrun`, `--unkernel`, `--cloud`).
+    #[command(flatten)]
+    pub runtime: RuntimeSelectArgs,
     /// Guest memory for disk boot; full restore requires the captured size.
     #[arg(short = 'm', long, value_name = "SIZE")]
     pub memory: Option<String>,
@@ -155,8 +151,8 @@ impl RestoreControlArgs {
         if let Some(cpus) = self.cpus {
             builder = builder.cpus(cpus);
         }
-        if let Some(vm_backend) = &self.vm_backend {
-            builder = builder.vm_backend(vm_backend);
+        if let Some(runtime) = self.runtime.local_runtime() {
+            builder = builder.runtime(runtime);
         }
         if let Some(memory) = &self.memory {
             builder = builder.memory(ui::parse_size_mib(memory).map_err(anyhow::Error::msg)?);
@@ -277,7 +273,7 @@ pub async fn run(
     display_restore_warnings(&sandbox).await;
     super::common::display_auto_backend_notice(
         &sandbox,
-        args.controls.vm_backend.as_deref(),
+        args.controls.runtime.local_runtime(),
         args.quiet,
     )
     .await;

@@ -105,6 +105,46 @@ pub struct FixCommand {
     pub args: Vec<String>,
 }
 
+/// How the local `unkernel` worker is packaged on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnkernelWorkerKind {
+    /// Standalone single-executable binary (`unkernel-worker` / `unkernel-worker.exe`).
+    Standalone,
+    /// Lean JavaScript + Wasm bundle (`runner.mjs` + `unkernel*.wasm`) backed by local Node.js >= 24.
+    NodeBundle {
+        /// Detected Node.js version string (e.g. `"v24.11.0"`).
+        node_version: String,
+    },
+}
+
+/// Probe result for the local `unkernel` runtime installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnkernelRuntimeStatus {
+    /// Ready to launch `unkernel` sandboxes.
+    Ready {
+        /// Resolved worker executable or `runner.mjs` path.
+        path: PathBuf,
+        /// Packaging mode.
+        kind: UnkernelWorkerKind,
+    },
+    /// Installed (or explicitly configured), but missing a prerequisite (e.g. Node.js >= 24).
+    Unavailable {
+        /// Path that was found or configured.
+        path: PathBuf,
+        /// Human-readable reason it cannot run yet.
+        reason: String,
+    },
+    /// Not installed on this host.
+    NotInstalled,
+}
+
+impl UnkernelRuntimeStatus {
+    /// Return true when `unkernel` is ready to run sandboxes.
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+}
+
 /// The full result of a host diagnosis.
 #[derive(Debug, Clone)]
 pub struct Diagnosis {
@@ -231,8 +271,7 @@ pub fn diagnose() -> Diagnosis {
     let mut problems = Vec::new();
 
     let loaded_config = BackendConfig::load();
-    let (runtime, mut runtime_problems) = runtime_section(loaded_config);
-    let libkrun_runtime_ok = runtime_problems.is_empty();
+    let (mut runtime, mut runtime_problems) = runtime_section(loaded_config);
     let msb_home = runtime
         .checks
         .iter()
@@ -243,18 +282,46 @@ pub fn diagnose() -> Diagnosis {
         .iter()
         .find(|c| c.label == "msb" && c.state == CheckState::Pass)
         .map(|c| PathBuf::from(&c.value));
+    let msb_ok = msb_bin.is_some();
+    let libkrunfw_ok = runtime
+        .checks
+        .iter()
+        .any(|c| c.label == "libkrunfw" && c.state == CheckState::Pass);
+    let unkernel_status = probe_unkernel_runtime(msb_home.as_deref(), msb_bin.as_deref(), true);
+    let unkernel_ready = msb_ok && unkernel_status.is_ready();
+
+    // Exclusive `unkernel` installs intentionally omit `libkrunfw`; do not fail
+    // overall host readiness when `msb` + `unkernel` are ready.
+    if unkernel_ready && !libkrunfw_ok {
+        if let Some(check) = runtime.checks.iter_mut().find(|c| c.label == "libkrunfw") {
+            *check = Check::info(
+                "libkrunfw",
+                "not installed (optional while unkernel is ready; run `msb self runtime install libkrun`)",
+            );
+        }
+        runtime_problems.retain(|p| p.headline != "microsandbox runtime could not be resolved");
+    }
+
+    let libkrun_runtime_ok = msb_ok && libkrunfw_ok && runtime_problems.is_empty();
     sections.push(runtime);
     problems.append(&mut runtime_problems);
 
-    let (host, mut host_problems) = host_section();
+    let (mut host, mut host_problems) = host_section();
     let host_virt_ok = host_problems.is_empty();
+    if unkernel_ready && !host_virt_ok {
+        for check in &mut host.checks {
+            if check.state == CheckState::Fail {
+                check.state = CheckState::Warn;
+            }
+        }
+        host_problems.clear();
+    }
     sections.push(host);
     problems.append(&mut host_problems);
 
     sections.push(backends_section(
         libkrun_runtime_ok && host_virt_ok,
-        msb_home.as_deref(),
-        msb_bin.as_deref(),
+        &unkernel_status,
     ));
 
     Diagnosis { sections, problems }
@@ -405,9 +472,12 @@ fn concise_io_error(error: &io::Error) -> &'static str {
 }
 
 fn resolve_msb_runtime_file(config: &GlobalConfig) -> Result<PathBuf, String> {
-    let path = super::resolve_runtime(config)
-        .map_err(|error| error.to_string())?
-        .msb_path;
+    let path = super::resolve_runtime_for_backend(
+        config,
+        Some(microsandbox_protocol::AGENT_BACKEND_UNKERNEL),
+    )
+    .map_err(|error| error.to_string())?
+    .msb_path;
     if path.is_file() {
         Ok(path)
     } else {
@@ -416,48 +486,73 @@ fn resolve_msb_runtime_file(config: &GlobalConfig) -> Result<PathBuf, String> {
 }
 
 fn resolve_libkrunfw_runtime_file(config: &GlobalConfig) -> Result<PathBuf, String> {
-    super::resolve_runtime(config)
+    super::resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_LIBKRUN))
         .map(|runtime| runtime.libkrunfw_path)
         .map_err(|error| error.to_string())
 }
 
-fn backends_section(
-    libkrun_ready: bool,
-    msb_home: Option<&Path>,
-    msb_bin: Option<&Path>,
-) -> Section {
+fn backends_section(libkrun_ready: bool, unkernel_status: &UnkernelRuntimeStatus) -> Section {
     let libkrun_check = if libkrun_ready {
         Check::pass("libkrun backend", "ready")
     } else {
         Check::warn(
             "libkrun backend",
-            "unavailable (see host/runtime diagnostics)",
+            "unavailable (see host/runtime diagnostics; install with `msb self runtime install libkrun`)",
         )
     };
-    let unkernel_check = diagnose_unkernel_backend(msb_home, msb_bin);
+    let unkernel_check = check_from_unkernel_status(unkernel_status);
 
     Section {
-        title: "VM Backends".to_string(),
+        title: "Runtimes".to_string(),
         checks: vec![libkrun_check, unkernel_check],
+    }
+}
+
+fn check_from_unkernel_status(status: &UnkernelRuntimeStatus) -> Check {
+    const LABEL: &str = "unkernel backend";
+    match status {
+        UnkernelRuntimeStatus::Ready {
+            path,
+            kind: UnkernelWorkerKind::Standalone,
+        } => Check::pass(LABEL, &format!("{} (standalone)", path.display())),
+        UnkernelRuntimeStatus::Ready {
+            path,
+            kind: UnkernelWorkerKind::NodeBundle { node_version },
+        } => Check::pass(LABEL, &format!("{} (node {node_version})", path.display())),
+        UnkernelRuntimeStatus::Unavailable { path, reason } => {
+            Check::warn(LABEL, &format!("{} ({reason})", path.display()))
+        }
+        UnkernelRuntimeStatus::NotInstalled => Check::info(
+            LABEL,
+            "not installed (optional; run `msb self runtime install unkernel` or set MSB_UNKERNEL_BIN)",
+        ),
     }
 }
 
 /// Probe `unkernel` worker availability using the same search order as
 /// `UnkernelBackend::resolve_worker_launcher`.
-fn diagnose_unkernel_backend(msb_home: Option<&Path>, msb_bin: Option<&Path>) -> Check {
-    const LABEL: &str = "unkernel backend";
-
+///
+/// Set `include_dev_fallback` to `false` when checking whether `unkernel` is
+/// explicitly installed for zero-config auto-selection.
+pub fn probe_unkernel_runtime(
+    msb_home: Option<&Path>,
+    msb_bin: Option<&Path>,
+    include_dev_fallback: bool,
+) -> UnkernelRuntimeStatus {
     if let Ok(explicit_bin) = std::env::var("MSB_UNKERNEL_BIN")
         && !explicit_bin.trim().is_empty()
     {
         let path = PathBuf::from(explicit_bin.trim());
         return if path.is_file() {
-            Check::pass(LABEL, &format!("{} (standalone)", path.display()))
+            UnkernelRuntimeStatus::Ready {
+                path,
+                kind: UnkernelWorkerKind::Standalone,
+            }
         } else {
-            Check::warn(
-                LABEL,
-                &format!("MSB_UNKERNEL_BIN not found: {}", path.display()),
-            )
+            UnkernelRuntimeStatus::Unavailable {
+                path,
+                reason: "MSB_UNKERNEL_BIN not found".to_string(),
+            }
         };
     }
 
@@ -466,12 +561,12 @@ fn diagnose_unkernel_backend(msb_home: Option<&Path>, msb_bin: Option<&Path>) ->
     {
         let path = PathBuf::from(explicit_runner.trim());
         return if path.is_file() {
-            diagnose_unkernel_script(LABEL, &path)
+            probe_unkernel_script(&path)
         } else {
-            Check::warn(
-                LABEL,
-                &format!("MSB_UNKERNEL_RUNNER not found: {}", path.display()),
-            )
+            UnkernelRuntimeStatus::Unavailable {
+                path,
+                reason: "MSB_UNKERNEL_RUNNER not found".to_string(),
+            }
         };
     }
 
@@ -485,66 +580,84 @@ fn diagnose_unkernel_backend(msb_home: Option<&Path>, msb_bin: Option<&Path>) ->
         .and_then(Path::parent)
         .map(Path::to_path_buf)
         .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(Path::to_path_buf))
+            include_dev_fallback
+                .then(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(Path::to_path_buf))
+                })
+                .flatten()
         });
 
     if let Some(dir) = exe_dir {
         let adjacent_bin = dir.join(worker_bin_name);
         if adjacent_bin.is_file() {
-            return Check::pass(LABEL, &format!("{} (standalone)", adjacent_bin.display()));
+            return UnkernelRuntimeStatus::Ready {
+                path: adjacent_bin,
+                kind: UnkernelWorkerKind::Standalone,
+            };
         }
         let adjacent_script = dir.join("unkernel").join("runner.mjs");
         if adjacent_script.is_file() {
-            return diagnose_unkernel_script(LABEL, &adjacent_script);
+            return probe_unkernel_script(&adjacent_script);
         }
     }
 
     if let Some(home) = msb_home {
         let home_bin = home.join("unkernel").join(worker_bin_name);
         if home_bin.is_file() {
-            return Check::pass(LABEL, &format!("{} (standalone)", home_bin.display()));
+            return UnkernelRuntimeStatus::Ready {
+                path: home_bin,
+                kind: UnkernelWorkerKind::Standalone,
+            };
         }
         let home_script = home.join("unkernel").join("runner.mjs");
         if home_script.is_file() {
-            return diagnose_unkernel_script(LABEL, &home_script);
+            return probe_unkernel_script(&home_script);
         }
     }
 
-    let dev_script = PathBuf::from("scripts/smoke/unkernel/runner.mjs");
-    if dev_script.is_file() {
-        return diagnose_unkernel_script(LABEL, &dev_script);
+    if include_dev_fallback {
+        let dev_script = PathBuf::from("scripts/smoke/unkernel/runner.mjs");
+        if dev_script.is_file() {
+            return probe_unkernel_script(&dev_script);
+        }
     }
 
-    Check::info(
-        LABEL,
-        "not installed (optional; run 'just install-unkernel' or set MSB_UNKERNEL_BIN)",
-    )
+    UnkernelRuntimeStatus::NotInstalled
 }
 
-fn diagnose_unkernel_script(label: &str, script: &Path) -> Check {
+/// Probe the configured/default `node` executable and return `(major, raw_version)`.
+pub fn probe_default_node_version() -> Result<(u32, String), String> {
     let node = std::env::var("MSB_UNKERNEL_NODE")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "node".to_string());
+    probe_node_version(&node)
+}
 
-    match probe_node_version(&node) {
-        Ok((major, version)) if major >= 24 => {
-            Check::pass(label, &format!("{} (node {version})", script.display()))
-        }
-        Ok((_, version)) => Check::warn(
-            label,
-            &format!(
-                "{} (node {version} found; requires Node.js >= 24)",
-                script.display()
-            ),
-        ),
-        Err(reason) => Check::warn(
-            label,
-            &format!("{} (Node.js >= 24 unavailable: {reason})", script.display()),
-        ),
+fn probe_unkernel_script(script: &Path) -> UnkernelRuntimeStatus {
+    match probe_default_node_version() {
+        Ok((major, version)) if major >= 24 => UnkernelRuntimeStatus::Ready {
+            path: script.to_path_buf(),
+            kind: UnkernelWorkerKind::NodeBundle {
+                node_version: version,
+            },
+        },
+        Ok((_, version)) => UnkernelRuntimeStatus::Unavailable {
+            path: script.to_path_buf(),
+            reason: format!("node {version} found; requires Node.js >= 24"),
+        },
+        Err(reason) => UnkernelRuntimeStatus::Unavailable {
+            path: script.to_path_buf(),
+            reason: format!("Node.js >= 24 unavailable: {reason}"),
+        },
     }
+}
+
+#[cfg(test)]
+fn diagnose_unkernel_backend(msb_home: Option<&Path>, msb_bin: Option<&Path>) -> Check {
+    check_from_unkernel_status(&probe_unkernel_runtime(msb_home, msb_bin, true))
 }
 
 fn probe_node_version(node: &str) -> Result<(u32, String), String> {
@@ -798,5 +911,38 @@ mod tests {
         assert_eq!(check.state, CheckState::Pass);
         assert!(check.value.contains("(standalone)"));
         assert!(check.value.contains(&home_bin.display().to_string()));
+    }
+
+    #[test]
+    fn probe_unkernel_runtime_without_dev_fallback_ignores_empty_home() {
+        let _env_guard = crate::test_support::lock_env();
+        let previous = [
+            "MSB_UNKERNEL_BIN",
+            "MSB_UNKERNEL_RUNNER",
+            "MSB_UNKERNEL_NODE",
+        ]
+        .map(|name| (name, std::env::var_os(name)));
+        let _restore = scopeguard::guard(previous, |previous| {
+            for (name, value) in previous {
+                // SAFETY: shared environment lock is held by `_env_guard`.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        });
+        // SAFETY: shared environment lock is held by `_env_guard`.
+        unsafe {
+            std::env::remove_var("MSB_UNKERNEL_BIN");
+            std::env::remove_var("MSB_UNKERNEL_RUNNER");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            probe_unkernel_runtime(Some(dir.path()), None, false),
+            UnkernelRuntimeStatus::NotInstalled
+        );
     }
 }

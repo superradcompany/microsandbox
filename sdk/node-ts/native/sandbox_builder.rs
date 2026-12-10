@@ -209,14 +209,14 @@ impl JsSandboxBuilder {
         self
     }
 
-    /// Select the local host VMM backend: `"libkrun" | "unkernel" | "auto"`.
+    /// Select the local execution runtime: `"libkrun" | "unkernel" | "auto"`.
     #[napi(
-        js_name = "vmBackend",
-        ts_args_type = "backend: 'libkrun' | 'unkernel' | 'auto'"
+        js_name = "runtime",
+        ts_args_type = "runtime: 'libkrun' | 'unkernel' | 'auto'"
     )]
-    pub fn vm_backend(&mut self, backend: String) -> &Self {
+    pub fn runtime(&mut self, runtime: String) -> &Self {
         let prev = self.take_inner();
-        self.inner = Some(prev.vm_backend(backend));
+        self.inner = Some(prev.runtime(runtime));
         self
     }
 

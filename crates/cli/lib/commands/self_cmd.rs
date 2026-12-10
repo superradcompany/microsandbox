@@ -37,8 +37,10 @@ use super::install::is_generated_alias;
 use crate::ui;
 
 mod repair;
+mod runtime;
 mod storage_doctor;
 pub use repair::RepairArgs;
+pub use runtime::SelfRuntimeArgs;
 pub use storage_doctor::{StorageDoctorExit, run_doctor_command};
 
 //--------------------------------------------------------------------------------------------------
@@ -77,7 +79,11 @@ pub enum SelfCommand {
     /// Repair local sandboxes without starting them.
     Repair(RepairArgs),
 
-    /// Update msb and libkrunfw to the latest release.
+    /// Manage installed local VM runtimes (`libkrun`, `unkernel`).
+    #[command(visible_alias = "rt")]
+    Runtime(SelfRuntimeArgs),
+
+    /// Update msb and installed runtimes to the latest release.
     #[command(visible_alias = "upgrade")]
     Update(SelfUpdateArgs),
 
@@ -462,6 +468,7 @@ pub async fn run(args: SelfArgs) -> anyhow::Result<()> {
     match args.command {
         SelfCommand::Doctor(args) => run_doctor_command(args).await,
         SelfCommand::Repair(args) => repair::run(args).await,
+        SelfCommand::Runtime(args) => runtime::run(args).await,
         SelfCommand::Update(args) => run_update(args).await,
         SelfCommand::Downgrade(args) => run_downgrade(args).await,
         SelfCommand::Uninstall(args) => run_uninstall(args).await,
@@ -835,34 +842,72 @@ async fn install_update_release(
 ) -> anyhow::Result<()> {
     let bin_dir = base_dir.join(microsandbox_utils::BIN_SUBDIR);
     let lib_dir = base_dir.join(microsandbox_utils::LIB_SUBDIR);
+    let has_libkrun = runtime::is_libkrunfw_installed(base_dir);
+    let installed_unkernel = runtime::installed_unkernel_mode(base_dir);
+    let unkernel_only = !has_libkrun && installed_unkernel.is_some();
+
     let spinner = ui::Spinner::start("Updating", &format!("to {display_version}"));
     let config = microsandbox::config::GlobalConfig {
         home: Some(base_dir.to_path_buf()),
         ..Default::default()
     };
-    let result = microsandbox::setup::install_runtime(
-        &config,
-        microsandbox::setup::InstallOptions {
-            version: target_version.to_string(),
-            force: true,
-            ..Default::default()
-        },
-    )
-    .await;
 
-    match result {
-        Ok(_) => {
-            spinner.finish_clear();
-            done(&format!("Updated msb in {}", bin_dir.display()));
-            done(&format!("Updated libkrunfw in {}/", lib_dir.display()));
-            link_public_commands(base_dir)?;
-            Ok(())
+    if unkernel_only {
+        match microsandbox::setup::install_msb_binary(&config, target_version).await {
+            Ok(_) => {
+                spinner.finish_clear();
+                done(&format!("Updated msb in {}", bin_dir.display()));
+            }
+            Err(error) => {
+                spinner.finish_clear();
+                anyhow::bail!("update failed: {error}");
+            }
         }
-        Err(error) => {
-            spinner.finish_clear();
-            anyhow::bail!("update failed: {error}");
+    } else {
+        let result = microsandbox::setup::install_runtime(
+            &config,
+            microsandbox::setup::InstallOptions {
+                version: target_version.to_string(),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        match result {
+            Ok(_) => {
+                spinner.finish_clear();
+                done(&format!("Updated msb in {}", bin_dir.display()));
+                done(&format!("Updated libkrunfw in {}/", lib_dir.display()));
+            }
+            Err(error) => {
+                spinner.finish_clear();
+                anyhow::bail!("update failed: {error}");
+            }
         }
     }
+
+    if let Some(mode) = installed_unkernel {
+        let rt_spinner =
+            ui::Spinner::start("Updating", &format!("unkernel runtime ({display_version})"));
+        match microsandbox::setup::install_unkernel_runtime(&config, target_version, mode).await {
+            Ok(installed) => {
+                rt_spinner.finish_clear();
+                done(&format!(
+                    "Updated unkernel runtime ({}) in {}",
+                    installed.asset_name,
+                    installed.dir.display()
+                ));
+            }
+            Err(error) => {
+                rt_spinner.finish_clear();
+                anyhow::bail!("unkernel runtime update failed: {error}");
+            }
+        }
+    }
+
+    link_public_commands(base_dir)?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -885,6 +930,34 @@ async fn install_update_release(
     };
 
     start_windows_self_swap_task(&resume.task_name)?;
+    if let Some(mode) = runtime::installed_unkernel_mode(base_dir) {
+        let config = microsandbox::config::GlobalConfig {
+            home: Some(base_dir.to_path_buf()),
+            ..Default::default()
+        };
+        let rt_spinner =
+            ui::Spinner::start("Updating", &format!("unkernel runtime ({display_version})"));
+        match microsandbox::setup::install_unkernel_runtime(
+            &config,
+            &target_version.to_string(),
+            mode,
+        )
+        .await
+        {
+            Ok(installed) => {
+                rt_spinner.finish_clear();
+                done(&format!(
+                    "Updated unkernel runtime ({}) in {}",
+                    installed.asset_name,
+                    installed.dir.display()
+                ));
+            }
+            Err(error) => {
+                rt_spinner.finish_clear();
+                anyhow::bail!("unkernel runtime update failed: {error}");
+            }
+        }
+    }
     ui::success(
         "Scheduled",
         &format!(

@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-#[cfg(feature = "net")]
 use clap::ArgGroup;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
@@ -75,20 +74,29 @@ pub fn resolve_local_backend() -> anyhow::Result<Arc<dyn Context>> {
     Ok(backend)
 }
 
-/// Display a notice when `--vm-backend auto` (or `MSB_VM_BACKEND=auto`) fell back
+/// Display a notice when `--runtime auto` (or `MSB_RUNTIME=auto`) fell back
 /// from `libkrun` to `unkernel`.
 pub(crate) async fn display_auto_backend_notice(
     sandbox: &Sandbox,
-    requested_backend: Option<&str>,
+    requested_runtime: Option<&str>,
     quiet: bool,
 ) {
     if quiet {
         return;
     }
-    let auto_requested = requested_backend.is_some_and(|b| b.eq_ignore_ascii_case("auto"))
-        || (requested_backend.is_none()
-            && std::env::var("MSB_VM_BACKEND")
-                .is_ok_and(|b| b.trim().eq_ignore_ascii_case("auto")));
+    let env_auto = || {
+        std::env::var("MSB_RUNTIME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("MSB_VM_BACKEND")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"))
+    };
+    let auto_requested = requested_runtime.is_some_and(|b| b.eq_ignore_ascii_case("auto"))
+        || (requested_runtime.is_none() && env_auto());
     if !auto_requested {
         return;
     }
@@ -102,7 +110,7 @@ pub(crate) async fn display_auto_backend_notice(
     {
         ui::notice(
             "runtime",
-            "vm-backend=auto fell back to unkernel (libkrun hardware virtualization or libkrunfw unavailable)",
+            "runtime=auto fell back to unkernel (libkrun hardware virtualization or libkrunfw unavailable)",
         );
     }
 }
@@ -176,6 +184,74 @@ pub struct SandboxConfigSources {
     sources: Vec<SandboxConfigSource>,
 }
 
+/// Runtime selection flags shared across `msb run`, `msb create`, and `msb restore`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Args)]
+#[command(group(
+    ArgGroup::new("runtime_selection")
+        .args(["runtime", "libkrun", "unkernel", "cloud"])
+        .multiple(false)
+))]
+pub struct RuntimeSelectArgs {
+    /// Execution runtime (`libkrun`, `unkernel`, `cloud`, or `auto`).
+    #[arg(
+        long = "runtime",
+        alias = "vm-backend",
+        value_name = "RUNTIME",
+        value_parser = ["libkrun", "unkernel", "cloud", "auto"]
+    )]
+    pub runtime: Option<String>,
+
+    /// Shorthand for `--runtime libkrun` (local native VM).
+    #[arg(long = "libkrun")]
+    pub libkrun: bool,
+
+    /// Shorthand for `--runtime unkernel` (local portable WebAssembly VM).
+    #[arg(long = "unkernel")]
+    pub unkernel: bool,
+
+    /// Shorthand for `--runtime cloud` (remote cloud backend).
+    #[arg(long = "cloud")]
+    pub cloud: bool,
+}
+
+impl RuntimeSelectArgs {
+    /// Return the explicitly requested runtime string from CLI flags, if any.
+    pub fn selected(&self) -> Option<&str> {
+        if self.libkrun {
+            Some("libkrun")
+        } else if self.unkernel {
+            Some("unkernel")
+        } else if self.cloud {
+            Some("cloud")
+        } else {
+            self.runtime.as_deref()
+        }
+    }
+
+    /// Return true when the user explicitly selected the cloud runtime (`--cloud` / `--runtime cloud`).
+    pub fn is_cloud(&self) -> bool {
+        self.selected()
+            .is_some_and(|runtime| runtime.eq_ignore_ascii_case("cloud"))
+    }
+
+    /// Return the requested local VM runtime (`libkrun`, `unkernel`, or `auto`),
+    /// returning `None` when unset or when `--cloud` / `--runtime cloud` was chosen.
+    pub fn local_runtime(&self) -> Option<&str> {
+        match self.selected() {
+            Some(runtime) if runtime.eq_ignore_ascii_case("cloud") => None,
+            other => other,
+        }
+    }
+
+    /// Return true when the user explicitly forced a concrete local runtime
+    /// (`--libkrun`, `--unkernel`, or `--runtime libkrun|unkernel`).
+    pub fn is_explicit_local(&self) -> bool {
+        self.selected().is_some_and(|runtime| {
+            runtime.eq_ignore_ascii_case("libkrun") || runtime.eq_ignore_ascii_case("unkernel")
+        })
+    }
+}
+
 /// Common sandbox configuration flags shared between `msb run` and `msb create`.
 #[derive(Debug, Default, Args)]
 #[cfg_attr(
@@ -202,13 +278,9 @@ pub struct SandboxOpts {
     #[arg(short, long)]
     pub name: Option<String>,
 
-    /// Host VMM backend to use (`libkrun`, `unkernel`, or `auto`).
-    #[arg(
-        long = "vm-backend",
-        value_name = "BACKEND",
-        value_parser = ["libkrun", "unkernel", "auto"]
-    )]
-    pub vm_backend: Option<String>,
+    /// Execution runtime selection (`--runtime`, `--libkrun`, `--unkernel`, `--cloud`).
+    #[command(flatten)]
+    pub runtime: RuntimeSelectArgs,
 
     /// Number of virtual CPUs to allocate.
     #[arg(short = 'c', long)]
@@ -1255,7 +1327,7 @@ impl SandboxOpts {
 
     /// Returns true if any creation-time configuration flag was set.
     pub fn has_creation_flags(&self) -> bool {
-        let base = self.vm_backend.is_some()
+        let base = self.runtime.local_runtime().is_some()
             || self.cpus.is_some()
             || self.max_cpus.is_some()
             || self.cpu_placement.is_some()
@@ -1534,8 +1606,8 @@ fn apply_sandbox_opts_inner(
     _apply_cli_network_policy: bool,
 ) -> anyhow::Result<SandboxBuilder> {
     // --- Basic resources ---
-    if let Some(ref vm_backend) = opts.vm_backend {
-        builder = builder.vm_backend(vm_backend);
+    if let Some(runtime) = opts.runtime.local_runtime() {
+        builder = builder.runtime(runtime);
     }
     if let Some(cpus) = opts.cpus {
         builder = builder.cpus(cpus);
@@ -4839,9 +4911,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_sandbox_opts_sets_vm_backend() {
+    async fn apply_sandbox_opts_sets_runtime() {
         let opts = SandboxOpts {
-            vm_backend: Some("unkernel".to_string()),
+            runtime: RuntimeSelectArgs {
+                unkernel: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(opts.has_creation_flags());
@@ -4853,6 +4928,17 @@ mod tests {
 
         assert_eq!(config.vm_backend.as_deref(), Some("unkernel"));
         assert_eq!(config.effective_vm_backend(), "unkernel");
+
+        let cloud_opts = SandboxOpts {
+            runtime: RuntimeSelectArgs {
+                cloud: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!cloud_opts.has_creation_flags());
+        assert!(cloud_opts.runtime.is_cloud());
+        assert_eq!(cloud_opts.runtime.local_runtime(), None);
     }
 
     #[tokio::test]

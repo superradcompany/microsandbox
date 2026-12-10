@@ -465,17 +465,97 @@ jobs:
 
       - name: Bundle self-contained unkernel worker
         run: |
+          npm --prefix packages/unkernel-runtime install --no-audit --no-fund
+          npm --prefix packages/unkernel-runtime run build
           npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
           node scripts/build-unkernel-worker.mjs --bundle-dir dist/unkernel --agentd dist/agentd-aarch64/agentd
+          chmod 755 dist/unkernel/agentd-aarch64
+          test -f dist/unkernel/unkernel.wasm
+          test -f dist/unkernel/unkernel-m64.wasm
           mkdir -p release-unkernel
-          tar -czf release-unkernel/msb-unkernel-bundle.tar.gz -C dist/unkernel runner.mjs unkernel.wasm agentd-aarch64
-          (cd dist/unkernel && zip -q ../../release-unkernel/msb-unkernel-bundle.zip runner.mjs unkernel.wasm agentd-aarch64)
+          tar -czf release-unkernel/msb-unkernel-bundle.tar.gz -C dist/unkernel runner.mjs unkernel.wasm unkernel-m64.wasm agentd-aarch64
+          (cd dist/unkernel && zip -q ../../release-unkernel/msb-unkernel-bundle.zip runner.mjs unkernel.wasm unkernel-m64.wasm agentd-aarch64)
 
       - name: Upload unkernel bundle artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-unkernel-bundle
           path: release-unkernel/*
+          if-no-files-found: error
+
+  unkernel-sea:
+    name: Build unkernel standalone SEA (${{ matrix.target }})
+    needs: [release-context, agentd-aarch64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-latest
+            is_windows: false
+          - target: linux-aarch64
+            runner: ubuntu-24.04-arm
+            is_windows: false
+          - target: darwin-aarch64
+            runner: macos-15
+            is_windows: false
+          - target: windows-x86_64
+            runner: windows-latest
+            is_windows: true
+          - target: windows-aarch64
+            runner: windows-11-arm
+            is_windows: true
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-context.outputs.source_sha }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+
+      - name: Download aarch64 guest agentd
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agentd-aarch64-linux-musl
+          path: dist/agentd-aarch64/
+
+      - name: Build standalone unkernel worker (Unix)
+        if: ${{ !matrix.is_windows }}
+        run: |
+          set -euo pipefail
+          npm --prefix packages/unkernel-runtime install --no-audit --no-fund
+          npm --prefix packages/unkernel-runtime run build
+          npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
+          mkdir -p dist/unkernel-sea release-unkernel-sea
+          node scripts/build-unkernel-worker.mjs --output dist/unkernel-sea/unkernel-worker --agentd dist/agentd-aarch64/agentd
+          cp dist/agentd-aarch64/agentd dist/unkernel-sea/agentd-aarch64
+          chmod 755 dist/unkernel-sea/unkernel-worker dist/unkernel-sea/agentd-aarch64
+          tar -czf release-unkernel-sea/msb-unkernel-worker-${{ matrix.target }}.tar.gz \
+            -C dist/unkernel-sea unkernel-worker agentd-aarch64
+
+      - name: Build standalone unkernel worker (Windows)
+        if: ${{ matrix.is_windows }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm --prefix packages/unkernel-runtime install --no-audit --no-fund
+          npm --prefix packages/unkernel-runtime run build
+          npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
+          New-Item -ItemType Directory -Force -Path dist\unkernel-sea, release-unkernel-sea | Out-Null
+          node scripts/build-unkernel-worker.mjs --output dist/unkernel-sea/unkernel-worker.exe --agentd dist/agentd-aarch64/agentd
+          Copy-Item dist\agentd-aarch64\agentd dist\unkernel-sea\agentd-aarch64 -Force
+          Compress-Archive -Path dist\unkernel-sea\unkernel-worker.exe, dist\unkernel-sea\agentd-aarch64 `
+            -DestinationPath release-unkernel-sea\msb-unkernel-worker-${{ matrix.target }}.zip -Force
+          tar -czf release-unkernel-sea/msb-unkernel-worker-${{ matrix.target }}.tar.gz `
+            -C dist/unkernel-sea unkernel-worker.exe agentd-aarch64
+
+      - name: Upload standalone unkernel worker
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-unkernel-worker-${{ matrix.target }}
+          path: release-unkernel-sea/*
           if-no-files-found: error
 
   # Completeness barrier: no publisher may run until every platform and SDK
@@ -494,6 +574,7 @@ jobs:
       - windows-aarch64
       - ruby
       - unkernel-bundle
+      - unkernel-sea
     runs-on: ubuntu-latest
     steps:
       - name: Assert every platform build succeeded
@@ -506,6 +587,7 @@ jobs:
           test "${{ needs.windows-aarch64.result }}" = success
           test "${{ needs.ruby.result }}" = success
           test "${{ needs.unkernel-bundle.result }}" = success
+          test "${{ needs.unkernel-sea.result }}" = success
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

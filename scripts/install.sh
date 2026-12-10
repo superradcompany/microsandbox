@@ -357,13 +357,24 @@ check_linux_compatibility() {
 
 usage() {
     cat <<'USAGE'
-Usage: install.sh [--channel stable|rc | --version VERSION] [--with-unkernel]
+Usage: install.sh [--channel stable|rc | --version VERSION] [--runtime libkrun|unkernel|all]
 
 No selection installs the latest stable release. RC selection is opt-in.
 VERSION accepts a release tag or SemVer, for example v0.8.0-rc.1.
-Pass --with-unkernel (or MSB_INSTALL_UNKERNEL=1) to also install the portable
-WebAssembly unkernel backend bundle into $MSB_HOME/unkernel/.
-Environment: MSB_INSTALL_CHANNEL, MSB_INSTALL_VERSION, MSB_INSTALL_UNKERNEL, MSB_HOME.
+
+Runtime selection (--runtime or MSB_INSTALL_RUNTIME):
+  libkrun   Native hardware-virtualized runtime (msb + libkrunfw).
+  unkernel  Portable WebAssembly runtime only (skips libkrunfw; no KVM needed).
+            Installs the lean 13 MB bundle when Node.js >= 24 is on PATH, or
+            the standalone SEA worker otherwise.
+  all       Install both libkrun and unkernel.
+
+When omitted, defaults to libkrun on hosts with hardware virtualization
+(macOS arm64, Linux with /dev/kvm) and unkernel on Linux hosts without /dev/kvm.
+Legacy --with-unkernel (or MSB_INSTALL_UNKERNEL=1) is an alias for --runtime all.
+
+Environment: MSB_INSTALL_CHANNEL, MSB_INSTALL_VERSION, MSB_INSTALL_RUNTIME,
+             MSB_INSTALL_UNKERNEL, MSB_HOME.
 Flags override the corresponding environment variable. Do not combine a
 channel and an exact version. Selection applies only to this invocation.
 USAGE
@@ -372,12 +383,17 @@ USAGE
 parse_selection() {
     CHANNEL=${MSB_INSTALL_CHANNEL:-}
     VERSION=${MSB_INSTALL_VERSION:-}
+    RUNTIME=${MSB_INSTALL_RUNTIME:-}
     WITH_UNKERNEL=${MSB_INSTALL_UNKERNEL:-0}
     while [ "$#" -gt 0 ]; do
         case "$1" in
-            --channel|--version)
+            --channel|--version|--runtime)
                 [ "$#" -ge 2 ] && [ -n "$2" ] || error "$1 requires a value"
-                case "$1" in --channel) CHANNEL=$2 ;; --version) VERSION=$2 ;; esac
+                case "$1" in
+                    --channel) CHANNEL=$2 ;;
+                    --version) VERSION=$2 ;;
+                    --runtime) RUNTIME=$2 ;;
+                esac
                 shift 2 ;;
             --with-unkernel)
                 WITH_UNKERNEL=1
@@ -389,8 +405,51 @@ parse_selection() {
     [ -z "$CHANNEL" ] || [ -z "$VERSION" ] || error "Choose --channel or --version, not both"
     case "$CHANNEL" in ''|stable|rc) ;; *) error "Channel must be stable or rc" ;; esac
     CHANNEL=${CHANNEL:-stable}
+    if [ -z "$RUNTIME" ] && [ "${WITH_UNKERNEL:-0}" = "1" ]; then
+        RUNTIME="all"
+    fi
+    case "$RUNTIME" in
+        ''|libkrun|unkernel|all) ;;
+        *) error "Runtime must be libkrun, unkernel, or all" ;;
+    esac
     if [ -n "$VERSION" ]; then
         VERSION=$(normalize_version "$VERSION") || error "Invalid release version"
+    fi
+}
+
+resolve_runtime_choice() {
+    if [ -n "$RUNTIME" ]; then
+        return 0
+    fi
+    if [ "$OS" = "linux" ] && [ ! -e /dev/kvm ]; then
+        RUNTIME="unkernel"
+        info "No /dev/kvm detected; defaulting to portable unkernel runtime (override with --runtime libkrun|all)"
+    else
+        RUNTIME="libkrun"
+    fi
+}
+
+has_node_24() {
+    command -v node >/dev/null 2>&1 || return 1
+    _node_ver=$(node --version 2>/dev/null || true)
+    _node_major=$(printf '%s' "$_node_ver" | sed -n 's/^v\([0-9][0-9]*\)\..*/\1/p')
+    [ -n "$_node_major" ] && [ "$_node_major" -ge 24 ]
+}
+
+verify_checksum() {
+    _file="$1"
+    _checksums_file="$2"
+    if command -v sha256sum >/dev/null 2>&1; then
+        _line=$(awk -v f="$_file" '$2 == f || $2 == "*" f || $2 == "./" f { print $1 "  " f; exit }' "$_checksums_file")
+        [ -n "$_line" ] || error "Checksum entry missing for ${_file}"
+        printf '%s\n' "$_line" | sha256sum -c --quiet - || error "Checksum verification failed for ${_file}"
+    else
+        _expected=$(awk -v f="$_file" '$2 == f || $2 == "*" f || $2 == "./" f { print $1; exit }' "$_checksums_file")
+        [ -n "$_expected" ] || error "Checksum entry missing for ${_file}"
+        _actual=$(shasum -a 256 "$_file" | awk '{print $1}')
+        if [ "$_expected" != "$_actual" ]; then
+            error "Checksum verification failed for ${_file}"
+        fi
     fi
 }
 
@@ -606,88 +665,97 @@ main() {
         check_linux_compatibility
     fi
 
+    resolve_runtime_choice
+    info "Selected runtime: $RUNTIME"
+
     resolve_version
     info "Selected version: $VERSION"
 
     _base_url="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}"
-    _bundle="microsandbox-${TARGET}.tar.gz"
     _checksums="checksums.sha256"
     _tmp_dir=$(mktemp -d)
     trap 'rm -rf "$_tmp_dir"' EXIT
 
-    # Download bundle and checksums
-    info "Downloading microsandbox..."
-    download "${_base_url}/${_bundle}" "${_tmp_dir}/${_bundle}"
     download "${_base_url}/${_checksums}" "${_tmp_dir}/${_checksums}"
-
-    # Verify checksum
-    info "Verifying checksum..."
     cd "$_tmp_dir"
-    if command -v sha256sum > /dev/null 2>&1; then
-        grep -F "$_bundle" "$_checksums" | sha256sum -c --quiet - || error "Checksum verification failed"
-    else
-        _expected=$(grep -F "$_bundle" "$_checksums" | awk '{print $1}')
-        _actual=$(shasum -a 256 "$_bundle" | awk '{print $1}')
-        if [ "$_expected" != "$_actual" ]; then
-            error "Checksum verification failed"
-        fi
-    fi
-    success "Checksum verified"
-
-    # Extract
-    info "Extracting..."
-    tar -xzf "$_bundle"
-    resolve_libkrunfw_artifact
 
     prepare_install_dir
-
-    # Install binaries.
-    # install(1) unlinks the target first, so the binary gets a fresh inode
-    # even if a previous version is running. Bound newly created bin/lib dirs
-    # to 0755 so a permissive umask or inherited ACL cannot make them
-    # group-writable inside an existing 0755 install root.
     (umask 022; mkdir -p -m 755 "$BIN_DIR")
-    install -m 755 msb "$BIN_DIR/msb"
 
-    # Also expose the binary as `microsandbox` so users can invoke it under
-    # either name (matches the entry point shipped by the SDK packages).
-    ln -sf msb "$BIN_DIR/microsandbox"
+    if [ "$RUNTIME" = "unkernel" ]; then
+        # Exclusive unkernel install: fetch standalone msb binary only (skip libkrunfw).
+        _msb_asset="msb-${TARGET}"
+        info "Downloading msb (${_msb_asset})..."
+        download "${_base_url}/${_msb_asset}" "${_tmp_dir}/${_msb_asset}"
+        info "Verifying checksum..."
+        verify_checksum "$_msb_asset" "$_checksums"
+        success "Checksum verified"
 
-    # Install libkrunfw. Use install(1) on Linux (handles running binaries).
-    # On macOS, cp+mv for a fresh inode — macOS caches code signatures on the
-    # vnode, so overwriting a running library in-place can cause issues.
-    (umask 022; mkdir -p -m 755 "$LIB_DIR")
-    if [ "$OS" = "linux" ]; then
-        install -m 644 "$LIBKRUNFW_FILE" "$LIB_DIR/$LIBKRUNFW_FILE"
-        ln -sf "$LIBKRUNFW_FILE" "$LIB_DIR/libkrunfw.so.${LIBKRUNFW_ABI}"
-        ln -sf "libkrunfw.so.${LIBKRUNFW_ABI}" "$LIB_DIR/libkrunfw.so"
-    elif [ "$OS" = "darwin" ]; then
-        cp "$LIBKRUNFW_FILE" "$LIB_DIR/${LIBKRUNFW_FILE}.tmp" && mv "$LIB_DIR/${LIBKRUNFW_FILE}.tmp" "$LIB_DIR/$LIBKRUNFW_FILE"
-        ln -sf "$LIBKRUNFW_FILE" "$LIB_DIR/libkrunfw.dylib"
+        install -m 755 "$_msb_asset" "$BIN_DIR/msb"
+        ln -sf msb "$BIN_DIR/microsandbox"
+        success "Installed msb to $BIN_DIR/msb"
+        success "Linked microsandbox -> msb in $BIN_DIR/"
+    else
+        _bundle="microsandbox-${TARGET}.tar.gz"
+        info "Downloading microsandbox..."
+        download "${_base_url}/${_bundle}" "${_tmp_dir}/${_bundle}"
+
+        info "Verifying checksum..."
+        verify_checksum "$_bundle" "$_checksums"
+        success "Checksum verified"
+
+        info "Extracting..."
+        tar -xzf "$_bundle"
+        resolve_libkrunfw_artifact
+
+        # Install binaries.
+        # install(1) unlinks the target first, so the binary gets a fresh inode
+        # even if a previous version is running. Bound newly created bin/lib dirs
+        # to 0755 so a permissive umask or inherited ACL cannot make them
+        # group-writable inside an existing 0755 install root.
+        install -m 755 msb "$BIN_DIR/msb"
+
+        # Also expose the binary as `microsandbox` so users can invoke it under
+        # either name (matches the entry point shipped by the SDK packages).
+        ln -sf msb "$BIN_DIR/microsandbox"
+
+        # Install libkrunfw. Use install(1) on Linux (handles running binaries).
+        # On macOS, cp+mv for a fresh inode — macOS caches code signatures on the
+        # vnode, so overwriting a running library in-place can cause issues.
+        (umask 022; mkdir -p -m 755 "$LIB_DIR")
+        if [ "$OS" = "linux" ]; then
+            install -m 644 "$LIBKRUNFW_FILE" "$LIB_DIR/$LIBKRUNFW_FILE"
+            ln -sf "$LIBKRUNFW_FILE" "$LIB_DIR/libkrunfw.so.${LIBKRUNFW_ABI}"
+            ln -sf "libkrunfw.so.${LIBKRUNFW_ABI}" "$LIB_DIR/libkrunfw.so"
+        elif [ "$OS" = "darwin" ]; then
+            cp "$LIBKRUNFW_FILE" "$LIB_DIR/${LIBKRUNFW_FILE}.tmp" && mv "$LIB_DIR/${LIBKRUNFW_FILE}.tmp" "$LIB_DIR/$LIBKRUNFW_FILE"
+            ln -sf "$LIBKRUNFW_FILE" "$LIB_DIR/libkrunfw.dylib"
+        fi
+
+        success "Installed msb to $BIN_DIR/msb"
+        success "Linked microsandbox -> msb in $BIN_DIR/"
+        success "Installed libkrunfw to $LIB_DIR/"
     fi
 
-    success "Installed msb to $BIN_DIR/msb"
-    success "Linked microsandbox -> msb in $BIN_DIR/"
-    success "Installed libkrunfw to $LIB_DIR/"
-
-    if [ "${WITH_UNKERNEL:-0}" = "1" ]; then
-        _uk_bundle="msb-unkernel-bundle.tar.gz"
-        info "Downloading unkernel backend bundle..."
-        download "${_base_url}/${_uk_bundle}" "${_tmp_dir}/${_uk_bundle}"
-        info "Verifying unkernel bundle checksum..."
-        if command -v sha256sum > /dev/null 2>&1; then
-            grep -F "$_uk_bundle" "$_checksums" | sha256sum -c --quiet - || error "Checksum verification failed for ${_uk_bundle}"
+    if [ "$RUNTIME" = "unkernel" ] || [ "$RUNTIME" = "all" ]; then
+        if has_node_24; then
+            _uk_bundle="msb-unkernel-bundle.tar.gz"
+            info "Node.js >= 24 detected; downloading lean unkernel bundle (${_uk_bundle})..."
         else
-            _uk_expected=$(grep -F "$_uk_bundle" "$_checksums" | awk '{print $1}')
-            _uk_actual=$(shasum -a 256 "$_uk_bundle" | awk '{print $1}')
-            if [ "$_uk_expected" != "$_uk_actual" ]; then
-                error "Checksum verification failed for ${_uk_bundle}"
-            fi
+            _uk_bundle="msb-unkernel-worker-${TARGET}.tar.gz"
+            info "Downloading standalone unkernel worker (${_uk_bundle})..."
         fi
+        download "${_base_url}/${_uk_bundle}" "${_tmp_dir}/${_uk_bundle}"
+        info "Verifying unkernel checksum..."
+        verify_checksum "$_uk_bundle" "$_checksums"
         _uk_dir="$INSTALL_DIR/unkernel"
-        (umask 022; mkdir -p -m 755 "$_uk_dir")
-        tar -xzf "$_uk_bundle" -C "$_uk_dir"
-        success "Installed unkernel backend bundle to $_uk_dir/"
+        _uk_stage="$INSTALL_DIR/.unkernel-stage-$$"
+        rm -rf "$_uk_stage"
+        (umask 022; mkdir -p -m 755 "$_uk_stage")
+        tar -xzf "$_uk_bundle" -C "$_uk_stage"
+        rm -rf "$_uk_dir"
+        mv "$_uk_stage" "$_uk_dir"
+        success "Installed unkernel runtime to $_uk_dir/"
     fi
 
     link_commands

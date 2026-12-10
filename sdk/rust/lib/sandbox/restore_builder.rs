@@ -317,10 +317,10 @@ impl RestoreBuilder {
         self
     }
 
-    /// Select the host VMM backend for the restored local sandbox (`"libkrun"`,
+    /// Select the local execution runtime for the restored sandbox (`"libkrun"`,
     /// `"unkernel"`, or `"auto"`).
-    pub fn vm_backend(mut self, backend: impl Into<String>) -> Self {
-        self.inner = self.inner.vm_backend(backend);
+    pub fn runtime(mut self, runtime: impl Into<String>) -> Self {
+        self.inner = self.inner.runtime(runtime);
         self
     }
 

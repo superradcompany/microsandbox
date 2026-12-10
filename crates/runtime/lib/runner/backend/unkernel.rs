@@ -623,7 +623,7 @@ impl UnkernelBackend {
         }
 
         Err(RuntimeError::Custom(format!(
-            "unkernel requires a static aarch64 Linux agentd binary; install the unkernel bundle (`install.sh --with-unkernel` / `just install-unkernel`) or set {ENV_UNKERNEL_AGENTD} to its path"
+            "unkernel requires a static aarch64 Linux agentd binary; install the unkernel runtime (`msb self runtime install unkernel` or `install.sh --runtime unkernel`) or set {ENV_UNKERNEL_AGENTD} to its path"
         )))
     }
 
@@ -1300,7 +1300,7 @@ impl VmBackend for UnkernelBackend {
 
         if vm.nested_virt {
             return Err(RuntimeError::Custom(
-                "unkernel backend does not support nested virtualization (use --vm-backend libkrun)"
+                "unkernel runtime does not support nested virtualization (use --runtime libkrun)"
                     .into(),
             ));
         }
@@ -1325,7 +1325,7 @@ impl VmBackend for UnkernelBackend {
 
         if vm.thp != TransparentHugePagePolicy::default() {
             return Err(RuntimeError::Custom(format!(
-                "unkernel backend does not support transparent huge-page policy {:?} (use --vm-backend libkrun or omit --thp)",
+                "unkernel runtime does not support transparent huge-page policy {:?} (use --runtime libkrun or omit --thp)",
                 vm.thp
             )));
         }
@@ -1684,8 +1684,7 @@ fn resolve_unkernel_checkpoint_dir(dir: &Path) -> RuntimeResult<PathBuf> {
     }
 
     Err(RuntimeError::Custom(
-        "unkernel backend cannot restore a libkrun full checkpoint (use --vm-backend libkrun)"
-            .into(),
+        "unkernel runtime cannot restore a libkrun full checkpoint (use --runtime libkrun)".into(),
     ))
 }
 

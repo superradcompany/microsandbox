@@ -22,7 +22,10 @@ use super::verify::verify_installation;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-/// Environment variable selecting the host VMM backend (`libkrun`, `unkernel`, or `auto`).
+/// Preferred environment variable selecting the execution runtime (`libkrun`, `unkernel`, or `auto`).
+pub const ENV_RUNTIME: &str = "MSB_RUNTIME";
+
+/// Legacy alias environment variable selecting the host VMM backend (`libkrun`, `unkernel`, or `auto`).
 pub const ENV_VM_BACKEND: &str = "MSB_VM_BACKEND";
 
 #[cfg(feature = "embed-binaries")]
@@ -104,14 +107,38 @@ pub struct InstallOptions {
     pub expected_archive_sha256: Option<String>,
 }
 
-/// Resolved host VMM backend selection for a sandbox.
+/// Resolved sandbox execution runtime selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedVmBackend {
-    /// Concrete backend name (`"libkrun"` or `"unkernel"`).
-    pub backend: &'static str,
+pub struct ResolvedSandboxRuntime {
+    /// Concrete local VM runtime name (`"libkrun"` or `"unkernel"`).
+    pub runtime: &'static str,
 
     /// Populated when `"auto"` could not use `libkrun` and fell back to `unkernel`.
     pub auto_fallback_reason: Option<String>,
+}
+
+/// Packaging preference when installing the `unkernel` runtime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UnkernelInstallMode {
+    /// Use the 13 MB lean JS+Wasm bundle if local Node.js >= 24 is available;
+    /// otherwise download the standalone SEA worker executable.
+    #[default]
+    Auto,
+    /// Force the lean JS+Wasm bundle (`msb-unkernel-bundle.tar.gz`, requires Node.js >= 24).
+    NodeBundle,
+    /// Force the standalone SEA worker executable (`msb-unkernel-worker-<os>-<arch>.tar.gz`).
+    Standalone,
+}
+
+/// Result of installing the `unkernel` runtime into `MSB_HOME/unkernel/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledUnkernelRuntime {
+    /// Target directory (`$MSB_HOME/unkernel`).
+    pub dir: PathBuf,
+    /// Installed packaging flavor (`NodeBundle` or `Standalone`).
+    pub mode: UnkernelInstallMode,
+    /// Release asset filename that was installed.
+    pub asset_name: String,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -134,45 +161,54 @@ impl Default for InstallOptions {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Resolve a requested VM backend (`"libkrun"`, `"unkernel"`, or `"auto"`) to a
-/// concrete backend name.
+/// Resolve a requested sandbox execution runtime (`"libkrun"`, `"unkernel"`, or `"auto"`) to a
+/// concrete local VM runtime name.
 ///
 /// Priority:
-/// 1. Explicit `requested` value (e.g. from `--vm-backend` or `SandboxBuilder::vm_backend`).
-/// 2. Ambient `MSB_VM_BACKEND` environment variable (when non-empty).
-/// 3. Default `"libkrun"`.
+/// 1. Explicit `requested` value (e.g. from `--runtime` / `--unkernel` / `--libkrun` or
+///    `SandboxBuilder::runtime`).
+/// 2. Ambient `MSB_RUNTIME` environment variable (falling back to legacy `MSB_VM_BACKEND`).
+/// 3. Persisted default from `config.sandbox_defaults.runtime` (set via `msb self runtime default`).
+/// 4. Zero-config auto-selection based on installed runtimes:
+///    - `libkrun` when host hardware virtualization and `libkrunfw` are available.
+///    - `unkernel` when `libkrun` is unavailable and an installed `unkernel` runtime is ready.
+///    - `libkrun` otherwise.
 ///
-/// `"auto"` selects `"libkrun"` when host hardware virtualization and the
+/// `"auto"` explicitly selects `"libkrun"` when host hardware virtualization and the
 /// `msb` + `libkrunfw` runtime pair are available, and falls back to `"unkernel"`
 /// otherwise.
-pub fn resolve_vm_backend(
+pub fn resolve_sandbox_runtime(
     requested: Option<&str>,
     config: &GlobalConfig,
-) -> MicrosandboxResult<ResolvedVmBackend> {
+) -> MicrosandboxResult<ResolvedSandboxRuntime> {
     let env_value = match requested {
         Some(_) => None,
-        None => std::env::var("MSB_VM_BACKEND")
-            .ok()
-            .filter(|value| !value.trim().is_empty()),
+        None => ambient_runtime_env(),
     };
-    let raw = requested
+    let configured = config
+        .sandbox_defaults
+        .runtime
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let selected = requested
         .or(env_value.as_deref())
-        .unwrap_or(microsandbox_protocol::AGENT_BACKEND_LIBKRUN)
-        .trim();
+        .or(configured)
+        .map(str::trim);
 
-    match raw {
-        microsandbox_protocol::AGENT_BACKEND_LIBKRUN => Ok(ResolvedVmBackend {
-            backend: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
+    match selected {
+        Some(microsandbox_protocol::AGENT_BACKEND_LIBKRUN) => Ok(ResolvedSandboxRuntime {
+            runtime: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
             auto_fallback_reason: None,
         }),
-        microsandbox_protocol::AGENT_BACKEND_UNKERNEL => Ok(ResolvedVmBackend {
-            backend: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+        Some(microsandbox_protocol::AGENT_BACKEND_UNKERNEL) => Ok(ResolvedSandboxRuntime {
+            runtime: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
             auto_fallback_reason: None,
         }),
-        "auto" => {
+        Some("auto") => {
             if !super::host::is_hardware_virt_available() {
-                return Ok(ResolvedVmBackend {
-                    backend: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+                return Ok(ResolvedSandboxRuntime {
+                    runtime: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
                     auto_fallback_reason: Some(
                         "host hardware virtualization is unavailable".to_string(),
                     ),
@@ -184,20 +220,56 @@ pub fn resolve_vm_backend(
             )
             .is_err()
             {
-                return Ok(ResolvedVmBackend {
-                    backend: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+                return Ok(ResolvedSandboxRuntime {
+                    runtime: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
                     auto_fallback_reason: Some("libkrunfw runtime is unavailable".to_string()),
                 });
             }
-            Ok(ResolvedVmBackend {
-                backend: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
+            Ok(ResolvedSandboxRuntime {
+                runtime: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
                 auto_fallback_reason: None,
             })
         }
-        other => Err(MicrosandboxError::InvalidConfig(format!(
-            "unsupported VM backend '{other}' (expected 'libkrun', 'unkernel', or 'auto')"
+        Some(other) => Err(MicrosandboxError::InvalidConfig(format!(
+            "unsupported runtime '{other}' (expected 'libkrun', 'unkernel', or 'auto')"
         ))),
+        None => {
+            if super::host::is_hardware_virt_available()
+                && resolve_runtime_for_backend(
+                    config,
+                    Some(microsandbox_protocol::AGENT_BACKEND_LIBKRUN),
+                )
+                .is_ok()
+            {
+                return Ok(ResolvedSandboxRuntime {
+                    runtime: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
+                    auto_fallback_reason: None,
+                });
+            }
+            if is_unkernel_runtime_installed(config) {
+                return Ok(ResolvedSandboxRuntime {
+                    runtime: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+                    auto_fallback_reason: None,
+                });
+            }
+            Ok(ResolvedSandboxRuntime {
+                runtime: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
+                auto_fallback_reason: None,
+            })
+        }
     }
+}
+
+/// Return whether an installed `unkernel` runtime (excluding repo-local dev scripts)
+/// is ready for `config`.
+pub fn is_unkernel_runtime_installed(config: &GlobalConfig) -> bool {
+    let Ok(runtime) =
+        resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_UNKERNEL))
+    else {
+        return false;
+    };
+    super::host::probe_unkernel_runtime(Some(&config.home()), Some(&runtime.msb_path), false)
+        .is_ready()
 }
 
 /// Resolve a complete `msb` and `libkrunfw` pair without network access.
@@ -226,7 +298,7 @@ pub fn resolve_runtime_for_backend(
             packaged_msb: crate::config::sdk_packaged_msb_path()?,
             ..Default::default()
         },
-        unkernel_backend_selected(vm_backend),
+        unkernel_backend_selected(vm_backend, config),
     )
 }
 
@@ -303,6 +375,138 @@ pub fn is_runtime_installed(config: &GlobalConfig) -> bool {
     resolve_runtime(config).is_ok()
 }
 
+/// Install only the standalone `msb` executable for `version` into `MSB_HOME/bin/`.
+///
+/// Used when updating an `unkernel`-only installation without pulling `libkrunfw`.
+pub async fn install_msb_binary(
+    config: &GlobalConfig,
+    version: &str,
+) -> MicrosandboxResult<PathBuf> {
+    let url = microsandbox_utils::msb_binary_download_url(
+        version,
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    );
+    let asset_name = asset_name_from_url(&url).to_string();
+    let expected_sha256 = fetch_release_checksum(version, &asset_name).await?;
+    let bytes = download_bytes(&url).await?;
+    if let Some(expected) = expected_sha256.as_deref() {
+        verify_archive_digest(&bytes, expected)?;
+    }
+    publish_msb_binary_bytes(config, &bytes)
+}
+
+/// Install only the `libkrunfw` library for `version` into `MSB_HOME/lib/`.
+pub async fn install_libkrun_runtime(
+    config: &GlobalConfig,
+    version: &str,
+) -> MicrosandboxResult<PathBuf> {
+    let url = microsandbox_utils::libkrunfw_download_url(
+        version,
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    );
+    let asset_name = asset_name_from_url(&url).to_string();
+    let expected_sha256 = fetch_release_checksum(version, &asset_name).await?;
+    let bytes = download_bytes(&url).await?;
+    if let Some(expected) = expected_sha256.as_deref() {
+        verify_archive_digest(&bytes, expected)?;
+    }
+    publish_libkrunfw_bytes(config, &bytes)
+}
+
+/// Install the `unkernel` runtime for `version` into `MSB_HOME/unkernel/`.
+///
+/// When `mode` is [`UnkernelInstallMode::Auto`], prefers the lean cross-platform
+/// JS+Wasm bundle if local Node.js >= 24 is found, and falls back to the standalone
+/// SEA worker executable otherwise.
+pub async fn install_unkernel_runtime(
+    config: &GlobalConfig,
+    version: &str,
+    mode: UnkernelInstallMode,
+) -> MicrosandboxResult<InstalledUnkernelRuntime> {
+    let resolved_mode = resolve_unkernel_install_mode(mode);
+    let url = match resolved_mode {
+        UnkernelInstallMode::NodeBundle => {
+            // Always fetch `.tar.gz` from Rust so Linux/macOS/Windows share one tar+gzip extractor.
+            microsandbox_utils::unkernel_bundle_download_url(version, "linux")
+        }
+        UnkernelInstallMode::Standalone => {
+            let target_os = match std::env::consts::OS {
+                "macos" => "darwin",
+                "windows" => "windows",
+                _ => "linux",
+            };
+            format!(
+                "https://github.com/{}/{}/releases/download/v{version}/msb-unkernel-worker-{target_os}-{}.tar.gz",
+                microsandbox_utils::GITHUB_ORG,
+                microsandbox_utils::MICROSANDBOX_REPO,
+                std::env::consts::ARCH,
+            )
+        }
+        UnkernelInstallMode::Auto => unreachable!("resolved above"),
+    };
+    let asset_name = asset_name_from_url(&url).to_string();
+    let expected_sha256 = fetch_release_checksum(version, &asset_name).await?;
+    let archive = download_bytes(&url).await?;
+    if let Some(expected) = expected_sha256.as_deref() {
+        verify_archive_digest(&archive, expected)?;
+    }
+    let dir = install_unkernel_archive_bytes(config, &archive)?;
+    Ok(InstalledUnkernelRuntime {
+        dir,
+        mode: resolved_mode,
+        asset_name,
+    })
+}
+
+/// Remove `libkrunfw` files and symlinks from `MSB_HOME/lib/`.
+///
+/// Returns `true` if at least one file or symlink was removed.
+pub fn remove_libkrun_runtime(config: &GlobalConfig) -> MicrosandboxResult<bool> {
+    with_install_lock(config, || {
+        let lib_dir = config.home().join(LIB_SUBDIR);
+        if !lib_dir.is_dir() {
+            return Ok(false);
+        }
+        let mut removed = false;
+        for entry in fs::read_dir(&lib_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("libkrunfw") {
+                fs::remove_file(entry.path())?;
+                removed = true;
+            }
+        }
+        Ok(removed)
+    })
+}
+
+/// Remove `MSB_HOME/unkernel/` if installed.
+///
+/// Returns `true` if the directory existed and was removed.
+pub fn remove_unkernel_runtime(config: &GlobalConfig) -> MicrosandboxResult<bool> {
+    with_install_lock(config, || {
+        let unkernel_dir = config.home().join("unkernel");
+        if !unkernel_dir.exists() {
+            return Ok(false);
+        }
+        fs::remove_dir_all(&unkernel_dir)?;
+        Ok(true)
+    })
+}
+
+/// Resolve [`UnkernelInstallMode::Auto`] into the concrete packaging mode for this host.
+pub fn resolve_unkernel_install_mode(mode: UnkernelInstallMode) -> UnkernelInstallMode {
+    match mode {
+        UnkernelInstallMode::Auto => match super::host::probe_default_node_version() {
+            Ok((major, _)) if major >= 24 => UnkernelInstallMode::NodeBundle,
+            _ => UnkernelInstallMode::Standalone,
+        },
+        explicit => explicit,
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
@@ -322,11 +526,30 @@ fn pair_presence(msb: &Path, library: &Path) -> PairPresence {
     }
 }
 
-fn unkernel_backend_selected(vm_backend: Option<&str>) -> bool {
+fn ambient_runtime_env() -> Option<String> {
+    for key in [ENV_RUNTIME, ENV_VM_BACKEND] {
+        if let Ok(value) = std::env::var(key)
+            && !value.trim().is_empty()
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn unkernel_backend_selected(vm_backend: Option<&str>, config: &GlobalConfig) -> bool {
     match vm_backend {
         Some(value) => value.trim() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
-        None => std::env::var("MSB_VM_BACKEND")
-            .is_ok_and(|value| value.trim() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL),
+        None => {
+            if let Some(env_value) = ambient_runtime_env() {
+                return env_value.trim() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL;
+            }
+            config
+                .sandbox_defaults
+                .runtime
+                .as_deref()
+                .is_some_and(|value| value.trim() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL)
+        }
     }
 }
 
@@ -374,7 +597,11 @@ fn resolve_runtime_candidates(
     config: &GlobalConfig,
     candidates: RuntimeCandidates,
 ) -> MicrosandboxResult<ResolvedRuntime> {
-    resolve_runtime_candidates_for_backend(config, candidates, unkernel_backend_selected(None))
+    resolve_runtime_candidates_for_backend(
+        config,
+        candidates,
+        unkernel_backend_selected(None, config),
+    )
 }
 
 fn resolve_runtime_candidates_for_backend(
@@ -791,6 +1018,176 @@ fn verify_archive_digest(bytes: &[u8], expected: &str) -> MicrosandboxResult<()>
         )));
     }
     Ok(())
+}
+
+fn asset_name_from_url(url: &str) -> &str {
+    url.rsplit('/').next().unwrap_or(url)
+}
+
+async fn fetch_release_checksum(
+    version: &str,
+    asset_name: &str,
+) -> MicrosandboxResult<Option<String>> {
+    let url = microsandbox_utils::checksums_download_url(version);
+    let response = reqwest::get(&url).await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let body = response.error_for_status()?.text().await?;
+    Ok(parse_checksums_entry(&body, asset_name))
+}
+
+fn parse_checksums_entry(body: &str, asset_name: &str) -> Option<String> {
+    for line in body.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(digest) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let clean = name.trim_start_matches('*');
+        let clean = clean.strip_prefix("./").unwrap_or(clean);
+        if clean == asset_name {
+            return Some(digest.to_string());
+        }
+    }
+    None
+}
+
+fn publish_msb_binary_bytes(config: &GlobalConfig, bytes: &[u8]) -> MicrosandboxResult<PathBuf> {
+    with_install_lock(config, || {
+        let runtime = runtime_in_home(config);
+        let bin_dir = runtime.msb_path.parent().expect("msb has parent");
+        fs::create_dir_all(bin_dir)?;
+        let staged = runtime
+            .msb_path
+            .with_extension(format!("stage-{}", std::process::id()));
+        fs::write(&staged, bytes)?;
+        set_executable(&staged)?;
+        fs::rename(&staged, &runtime.msb_path)?;
+        Ok(runtime.msb_path)
+    })
+}
+
+fn publish_libkrunfw_bytes(config: &GlobalConfig, bytes: &[u8]) -> MicrosandboxResult<PathBuf> {
+    with_install_lock(config, || {
+        let runtime = runtime_in_home(config);
+        let lib_dir = runtime.libkrunfw_path.parent().expect("library has parent");
+        fs::create_dir_all(lib_dir)?;
+        let staged = runtime
+            .libkrunfw_path
+            .with_extension(format!("stage-{}", std::process::id()));
+        fs::write(&staged, bytes)?;
+        set_executable(&staged)?;
+        fs::rename(&staged, &runtime.libkrunfw_path)?;
+        create_library_links(
+            lib_dir,
+            runtime
+                .libkrunfw_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default(),
+            None,
+        )?;
+        Ok(runtime.libkrunfw_path)
+    })
+}
+
+fn install_unkernel_archive_bytes(
+    config: &GlobalConfig,
+    archive: &[u8],
+) -> MicrosandboxResult<PathBuf> {
+    const ALLOWED_ENTRIES: &[&str] = &[
+        "runner.mjs",
+        "unkernel.wasm",
+        "unkernel-m64.wasm",
+        "unkernel-worker",
+        "unkernel-worker.exe",
+        "agentd-aarch64",
+    ];
+    const EXECUTABLE_ENTRIES: &[&str] =
+        &["unkernel-worker", "unkernel-worker.exe", "agentd-aarch64"];
+
+    with_install_lock(config, || {
+        let home = config.home();
+        fs::create_dir_all(&home)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".unkernel-stage-")
+            .tempdir_in(&home)?;
+
+        let mut tar = Archive::new(GzDecoder::new(archive));
+        let mut unpacked_count = 0usize;
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let path = entry.path()?;
+            let mut components = path.components();
+            let filename = match (components.next(), components.next()) {
+                (Some(Component::Normal(filename)), None)
+                    if entry.header().entry_type().is_file() =>
+                {
+                    filename
+                }
+                (Some(Component::CurDir), Some(Component::Normal(filename)))
+                    if components.next().is_none() && entry.header().entry_type().is_file() =>
+                {
+                    filename
+                }
+                _ => {
+                    return Err(MicrosandboxError::Custom(format!(
+                        "unkernel archive contains unexpected entry {}",
+                        path.display()
+                    )));
+                }
+            };
+            let Some(name_str) = filename.to_str() else {
+                return Err(MicrosandboxError::Custom(
+                    "unkernel archive contains non-UTF-8 entry name".into(),
+                ));
+            };
+            if !ALLOWED_ENTRIES.contains(&name_str) {
+                return Err(MicrosandboxError::Custom(format!(
+                    "unkernel archive contains unexpected entry {name_str}"
+                )));
+            }
+            let dest = stage.path().join(name_str);
+            let is_exec = EXECUTABLE_ENTRIES.contains(&name_str);
+            entry.unpack(&dest)?;
+            if is_exec {
+                set_executable(&dest)?;
+            }
+            unpacked_count += 1;
+        }
+
+        if unpacked_count == 0 {
+            return Err(MicrosandboxError::Custom(
+                "unkernel archive was empty".into(),
+            ));
+        }
+
+        let target_dir = home.join("unkernel");
+        let backup_dir = home.join(format!(".unkernel-backup-{}", std::process::id()));
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        let had_existing = target_dir.exists();
+        if had_existing {
+            fs::rename(&target_dir, &backup_dir)?;
+        }
+
+        let stage_path = stage.keep();
+        if let Err(error) = fs::rename(&stage_path, &target_dir) {
+            let _ = fs::remove_dir_all(&stage_path);
+            if had_existing {
+                let _ = fs::rename(&backup_dir, &target_dir);
+            }
+            return Err(error.into());
+        }
+        if had_existing {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        Ok(target_dir)
+    })
 }
 
 fn verify_home(config: &GlobalConfig) -> MicrosandboxResult<()> {
@@ -1526,60 +1923,132 @@ mod tests {
     }
 
     #[test]
-    fn resolve_vm_backend_handles_explicit_env_auto_and_invalid() {
+    fn resolve_sandbox_runtime_handles_explicit_env_config_auto_and_invalid() {
         let _env_guard = crate::test_support::lock_env();
         let dir = tempfile::tempdir().unwrap();
-        let config = GlobalConfig {
+        let mut config = GlobalConfig {
             home: Some(dir.path().to_path_buf()),
             ..Default::default()
         };
-        let previous = std::env::var_os("MSB_VM_BACKEND");
+        let previous = [
+            ENV_RUNTIME,
+            ENV_VM_BACKEND,
+            "MSB_UNKERNEL_BIN",
+            "MSB_UNKERNEL_RUNNER",
+        ]
+        .map(|name| (name, std::env::var_os(name)));
         let _restore = scopeguard::guard(previous, |previous| {
-            // SAFETY: shared environment lock is held by `_env_guard`.
-            unsafe {
-                match previous {
-                    Some(value) => std::env::set_var("MSB_VM_BACKEND", value),
-                    None => std::env::remove_var("MSB_VM_BACKEND"),
+            for (name, value) in previous {
+                // SAFETY: shared environment lock is held by `_env_guard`.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
                 }
             }
         });
 
         // SAFETY: shared environment lock is held by `_env_guard`.
         unsafe {
-            std::env::remove_var("MSB_VM_BACKEND");
+            std::env::remove_var(ENV_RUNTIME);
+            std::env::remove_var(ENV_VM_BACKEND);
+            std::env::remove_var("MSB_UNKERNEL_BIN");
+            std::env::remove_var("MSB_UNKERNEL_RUNNER");
         }
         assert_eq!(
-            resolve_vm_backend(None, &config).unwrap().backend,
+            resolve_sandbox_runtime(None, &config).unwrap().runtime,
             "libkrun"
         );
         assert_eq!(
-            resolve_vm_backend(Some("unkernel"), &config)
+            resolve_sandbox_runtime(Some("unkernel"), &config)
                 .unwrap()
-                .backend,
+                .runtime,
             "unkernel"
         );
-        assert!(resolve_vm_backend(Some("qemu"), &config).is_err());
+        assert!(resolve_sandbox_runtime(Some("qemu"), &config).is_err());
 
-        // Ambient env applies when explicit is None, and explicit overrides env.
+        // Persisted sandbox_defaults.runtime applies when no explicit/env override is set.
+        config.sandbox_defaults.runtime = Some("unkernel".to_string());
+        assert_eq!(
+            resolve_sandbox_runtime(None, &config).unwrap().runtime,
+            "unkernel"
+        );
+        assert_eq!(
+            resolve_sandbox_runtime(Some("libkrun"), &config)
+                .unwrap()
+                .runtime,
+            "libkrun"
+        );
+
+        // Env overrides persisted config.
         // SAFETY: shared environment lock is held by `_env_guard`.
         unsafe {
-            std::env::set_var("MSB_VM_BACKEND", "unkernel");
+            std::env::set_var(ENV_RUNTIME, "libkrun");
         }
         assert_eq!(
-            resolve_vm_backend(None, &config).unwrap().backend,
-            "unkernel"
-        );
-        assert_eq!(
-            resolve_vm_backend(Some("libkrun"), &config)
-                .unwrap()
-                .backend,
+            resolve_sandbox_runtime(None, &config).unwrap().runtime,
             "libkrun"
         );
+        config.sandbox_defaults.runtime = None;
+
+        // Legacy MSB_VM_BACKEND applies when MSB_RUNTIME is unset, and MSB_RUNTIME wins.
+        // SAFETY: shared environment lock is held by `_env_guard`.
+        unsafe {
+            std::env::remove_var(ENV_RUNTIME);
+            std::env::set_var(ENV_VM_BACKEND, "unkernel");
+        }
+        assert_eq!(
+            resolve_sandbox_runtime(None, &config).unwrap().runtime,
+            "unkernel"
+        );
+        // SAFETY: shared environment lock is held by `_env_guard`.
+        unsafe {
+            std::env::set_var(ENV_RUNTIME, "libkrun");
+        }
+        assert_eq!(
+            resolve_sandbox_runtime(None, &config).unwrap().runtime,
+            "libkrun"
+        );
+        assert_eq!(
+            resolve_sandbox_runtime(Some("unkernel"), &config)
+                .unwrap()
+                .runtime,
+            "unkernel"
+        );
+
+        // SAFETY: shared environment lock is held by `_env_guard`.
+        unsafe {
+            std::env::remove_var(ENV_RUNTIME);
+            std::env::remove_var(ENV_VM_BACKEND);
+        }
 
         // With no libkrunfw installed in this empty temp home, `auto` falls back to unkernel.
-        let auto = resolve_vm_backend(Some("auto"), &config).unwrap();
-        assert_eq!(auto.backend, "unkernel");
+        let auto = resolve_sandbox_runtime(Some("auto"), &config).unwrap();
+        assert_eq!(auto.runtime, "unkernel");
         assert!(auto.auto_fallback_reason.is_some());
+
+        // Exclusive unkernel install (msb + unkernel-worker, no libkrunfw) auto-selects unkernel
+        // with zero configuration.
+        let msb = dir
+            .path()
+            .join(BIN_SUBDIR)
+            .join(microsandbox_utils::msb_binary_filename(
+                std::env::consts::OS,
+            ));
+        fs::create_dir_all(msb.parent().unwrap()).unwrap();
+        fs::write(&msb, "msb").unwrap();
+        let worker = dir.path().join("unkernel").join(if cfg!(windows) {
+            "unkernel-worker.exe"
+        } else {
+            "unkernel-worker"
+        });
+        fs::create_dir_all(worker.parent().unwrap()).unwrap();
+        fs::write(&worker, "worker").unwrap();
+        assert_eq!(
+            resolve_sandbox_runtime(None, &config).unwrap().runtime,
+            "unkernel"
+        );
     }
 
     #[test]
@@ -1603,5 +2072,81 @@ mod tests {
         let resolved = resolve_runtime_for_backend(&config, Some("unkernel")).unwrap();
         assert_eq!(resolved.msb_path, msb);
         assert!(resolved.libkrunfw_path.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn parse_checksums_entry_matches_plain_binary_and_dot_slash_formats() {
+        let body = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  msb-unkernel-bundle.tar.gz\n\
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *./libkrunfw-darwin-aarch64.dylib\n";
+        assert_eq!(
+            parse_checksums_entry(body, "msb-unkernel-bundle.tar.gz").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            parse_checksums_entry(body, "libkrunfw-darwin-aarch64.dylib").as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(parse_checksums_entry(body, "missing.tar.gz"), None);
+    }
+
+    #[test]
+    fn install_unkernel_archive_validates_entries_swaps_atomically_and_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = GlobalConfig {
+            home: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        let make_tar_gz = |files: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            {
+                let mut builder = tar::Builder::new(&mut gz);
+                for (name, data) in files {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(data.len() as u64);
+                    header.set_mode(0o644);
+                    header.set_cksum();
+                    builder.append_data(&mut header, *name, *data).unwrap();
+                }
+                builder.finish().unwrap();
+            }
+            gz.finish().unwrap()
+        };
+
+        // Unexpected files are rejected before mutating MSB_HOME.
+        let bad_archive = make_tar_gz(&[("evil.sh", b"#!/bin/sh")]);
+        assert!(install_unkernel_archive_bytes(&config, &bad_archive).is_err());
+        assert!(!dir.path().join("unkernel").exists());
+
+        // Valid lean bundle installs cleanly.
+        let bundle = make_tar_gz(&[
+            ("runner.mjs", b"// runner"),
+            ("unkernel.wasm", b"wasm32"),
+            ("unkernel-m64.wasm", b"wasm64"),
+            ("agentd-aarch64", b"elf"),
+        ]);
+        let installed = install_unkernel_archive_bytes(&config, &bundle).unwrap();
+        assert_eq!(installed, dir.path().join("unkernel"));
+        assert!(installed.join("runner.mjs").is_file());
+        assert!(installed.join("unkernel-m64.wasm").is_file());
+
+        // Switching to standalone SEA replaces previous bundle files cleanly (no stale runner.mjs).
+        let sea = make_tar_gz(&[("unkernel-worker", b"sea"), ("agentd-aarch64", b"elf2")]);
+        install_unkernel_archive_bytes(&config, &sea).unwrap();
+        assert!(installed.join("unkernel-worker").is_file());
+        assert!(!installed.join("runner.mjs").exists());
+
+        // Removal cleans the directory and reports presence accurately.
+        assert!(remove_unkernel_runtime(&config).unwrap());
+        assert!(!installed.exists());
+        assert!(!remove_unkernel_runtime(&config).unwrap());
+
+        // libkrunfw publish & remove round-trip.
+        let lib_path = publish_libkrunfw_bytes(&config, b"libkrunfw-bytes").unwrap();
+        assert!(lib_path.is_file());
+        assert!(remove_libkrun_runtime(&config).unwrap());
+        assert!(!lib_path.exists());
+        assert!(!remove_libkrun_runtime(&config).unwrap());
     }
 }

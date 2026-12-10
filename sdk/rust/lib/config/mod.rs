@@ -364,6 +364,11 @@ pub struct SandboxDefaults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nested_virt: Option<bool>,
 
+    /// Default local sandbox execution runtime (`"libkrun"`, `"unkernel"`, or `"auto"`).
+    /// Omission auto-selects based on installed runtimes and host capabilities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+
     /// Default OCI rootfs settings.
     #[config_patch(nested)]
     pub oci: OciSandboxDefaults,
@@ -566,6 +571,19 @@ impl GlobalConfig {
 
         if let Some(profile_name) = &self.sandbox_defaults.placement_profile {
             self.resolve_placement_profile(profile_name)?;
+        }
+
+        if let Some(runtime) = self.sandbox_defaults.runtime.as_deref() {
+            match runtime.trim() {
+                microsandbox_protocol::AGENT_BACKEND_LIBKRUN
+                | microsandbox_protocol::AGENT_BACKEND_UNKERNEL
+                | "auto" => {}
+                other => {
+                    return Err(MicrosandboxError::InvalidConfig(format!(
+                        "sandbox_defaults.runtime must be 'libkrun', 'unkernel', or 'auto', got '{other}'"
+                    )));
+                }
+            }
         }
 
         Ok(())
@@ -783,6 +801,7 @@ impl Default for SandboxDefaults {
             placement_profile: None,
             thp: TransparentHugePagePolicy::Madvise,
             nested_virt: None,
+            runtime: None,
             oci: OciSandboxDefaults::default(),
             shell: "/bin/sh".into(),
             workdir: None,

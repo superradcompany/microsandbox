@@ -661,7 +661,7 @@ fn ensure_not_unkernel_execution_state(bytes: &[u8]) -> Result<(), String> {
             == Some(microsandbox_protocol::AGENT_BACKEND_UNKERNEL)
     {
         return Err(
-            "libkrun backend cannot restore an unkernel full checkpoint (use --vm-backend unkernel)"
+            "libkrun runtime cannot restore an unkernel full checkpoint (use --runtime unkernel)"
                 .into(),
         );
     }
@@ -1003,8 +1003,8 @@ mod tests {
             br#"{"version":1,"backend":"unkernel","memory_file":"sha256:abc"}"#,
         )
         .unwrap_err();
-        assert!(err.contains("libkrun backend cannot restore an unkernel full checkpoint"));
-        assert!(err.contains("--vm-backend unkernel"));
+        assert!(err.contains("libkrun runtime cannot restore an unkernel full checkpoint"));
+        assert!(err.contains("--runtime unkernel"));
 
         assert!(ensure_not_unkernel_execution_state(&[0x00, 0x01, 0x02]).is_ok());
     }
