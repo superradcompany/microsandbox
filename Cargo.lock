@@ -4410,6 +4410,7 @@ dependencies = [
  "sha2 0.11.1",
  "socket2",
  "system-configuration",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
