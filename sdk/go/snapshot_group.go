@@ -1,12 +1,15 @@
 package microsandbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
@@ -90,6 +93,68 @@ type SnapshotSourceBinding struct {
 	RecordedName string               `json:"recorded_name"`
 	CurrentName  *string              `json:"current_name"`
 	Status       SnapshotSourceStatus `json:"status"`
+}
+
+// UnmarshalJSON accepts both numeric local sandbox IDs from older native libraries
+// and string sandbox IDs used by remote backends.
+func (b *SnapshotSourceBinding) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	var raw struct {
+		DatabaseUUID *string              `json:"database_uuid"`
+		SandboxID    json.RawMessage      `json:"sandbox_id"`
+		RecordedName string               `json:"recorded_name"`
+		CurrentName  *string              `json:"current_name"`
+		Status       SnapshotSourceStatus `json:"status"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	sandboxID, err := unmarshalSnapshotSandboxID(raw.SandboxID)
+	if err != nil {
+		return err
+	}
+	*b = SnapshotSourceBinding{
+		DatabaseUUID: raw.DatabaseUUID,
+		SandboxID:    sandboxID,
+		RecordedName: raw.RecordedName,
+		CurrentName:  raw.CurrentName,
+		Status:       raw.Status,
+	}
+	return nil
+}
+
+func unmarshalSnapshotSandboxID(raw json.RawMessage) (*string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] == '"' {
+		var value string
+		if err := json.Unmarshal(trimmed, &value); err != nil {
+			return nil, err
+		}
+		if value == "" {
+			return nil, fmt.Errorf("invalid snapshot source sandbox_id: empty string")
+		}
+		return &value, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var token json.Number
+	if err := dec.Decode(&token); err != nil {
+		return nil, fmt.Errorf("invalid snapshot source sandbox_id: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("invalid snapshot source sandbox_id: trailing data")
+	}
+	parsed, err := strconv.ParseInt(token.String(), 10, 32)
+	if err != nil || parsed <= 0 {
+		return nil, fmt.Errorf("invalid snapshot source sandbox_id: %s", token.String())
+	}
+	formatted := strconv.FormatInt(parsed, 10)
+	return &formatted, nil
 }
 
 // SnapshotGroupInfo is one protected metadata observation. Source is nil when unbound.

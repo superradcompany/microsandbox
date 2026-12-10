@@ -17,6 +17,10 @@ describe("group inspection", () => {
     const info = await group({ ...empty, source: { database_uuid: "catalog", sandbox_id: "19", recorded_name: "old", current_name: status === "available" ? "renamed" : null, status } }).inspect();
     expect(info.source).toEqual({ databaseUuid: "catalog", sandboxId: "19", recordedName: "old", currentName: status === "available" ? "renamed" : null, status });
   });
+  it("accepts numeric local sandbox_id from existing native libraries", async () => {
+    const info = await group({ ...empty, source: { database_uuid: "catalog", sandbox_id: 19, recorded_name: "old", current_name: "renamed", status: "available" } }).inspect();
+    expect(info.source).toEqual({ databaseUuid: "catalog", sandboxId: "19", recordedName: "old", currentName: "renamed", status: "available" });
+  });
   it("preserves remote cloud group metadata without local path or catalog UUID", async () => {
     const info = await group({
       name: "app", path: null, head: "snap_0123456789abcdef0123456789abcdef", checkpoint_count: 1,
@@ -43,6 +47,10 @@ describe("group inspection", () => {
   it.each([
     { ...empty, source: undefined }, { ...empty, checkpoint_count: -1 },
     { ...empty, source: { database_uuid: "catalog", sandbox_id: "", recorded_name: "app", current_name: "app", status: "available" } },
+    { ...empty, source: { database_uuid: "catalog", sandbox_id: 0, recorded_name: "app", current_name: "app", status: "available" } },
+    { ...empty, source: { database_uuid: "catalog", sandbox_id: -1, recorded_name: "app", current_name: "app", status: "available" } },
+    { ...empty, source: { database_uuid: "catalog", sandbox_id: 1.5, recorded_name: "app", current_name: "app", status: "available" } },
+    { ...empty, source: { database_uuid: "catalog", sandbox_id: 2147483648, recorded_name: "app", current_name: "app", status: "available" } },
     { ...empty, source: { database_uuid: null, sandbox_id: null, recorded_name: "app", current_name: "app", status: "available" } },
     { ...empty, source: { database_uuid: "catalog", sandbox_id: "1", recorded_name: "app", current_name: null, status: "available" } },
     { ...empty, source: { database_uuid: "catalog", sandbox_id: "1", recorded_name: "app", current_name: null, status: "future" } },
