@@ -665,7 +665,12 @@ impl LocalContext {
                 // pull, archive decode, child materialization, a `--replace` deletion) has already
                 // happened, as with the runtime's own boot-time failure. Older runtimes follow
                 // root symlinks, so only a runtime that refuses them is checked.
-                if host_paths::runtime_refuses_symlinked_bind_roots(self.config()).await? {
+                if host_paths::runtime_refuses_symlinked_bind_roots(
+                    self.config(),
+                    config.vm_backend.as_deref(),
+                )
+                .await?
+                {
                     host_paths::check_bind_roots_do_not_follow_symlinks(&config)?;
                 }
 

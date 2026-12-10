@@ -788,8 +788,9 @@ pub(crate) async fn validate_runtime_config(
 pub(crate) async fn validate_runtime_workdir(
     workdir: &str,
     global: &GlobalConfig,
+    vm_backend: Option<&str>,
 ) -> MicrosandboxResult<()> {
-    let runtime = match crate::setup::resolve_runtime(global) {
+    let runtime = match crate::setup::resolve_runtime_for_backend(global, vm_backend) {
         Ok(runtime) => runtime,
         Err(MicrosandboxError::RuntimeNotInstalled(_)) => return Ok(()),
         Err(error) => return Err(error),

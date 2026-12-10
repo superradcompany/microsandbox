@@ -2112,7 +2112,8 @@ async fn workdir_preflight(
     let Some(change) = field_changes(plan, WORKDIR_FIELD).next() else {
         return Ok(());
     };
-    validate_runtime_workdir(workdir, local.config()).await?;
+    let vm_backend = handle.config().ok().and_then(|config| config.vm_backend);
+    validate_runtime_workdir(workdir, local.config(), vm_backend.as_deref()).await?;
     let applies_now = change.disposition == ModificationDisposition::Live;
     if running_status(status) && (applies_now || plan.policy == ModificationPolicy::Restart) {
         let sandbox = handle.connect().await.map_err(|cause| {
@@ -3224,6 +3225,7 @@ async fn preflight_mount_changes(
         &builder.backend,
         &saved.spec.mounts,
         running_mounts,
+        saved.vm_backend.as_deref(),
         &builder.patch,
     )
     .await?;
@@ -3288,6 +3290,7 @@ async fn mount_source_conflicts(
     backend: &Arc<dyn Context>,
     current: &[VolumeMount],
     running: Option<&[VolumeMount]>,
+    vm_backend: Option<&str>,
     patch: &SandboxModificationPatch,
 ) -> MicrosandboxResult<Vec<ModificationConflict>> {
     let mut conflicts = Vec::new();
@@ -3340,7 +3343,7 @@ async fn mount_source_conflicts(
     }
 
     if changed_binds.is_empty()
-        || !host_paths::runtime_refuses_symlinked_bind_roots(local.config()).await?
+        || !host_paths::runtime_refuses_symlinked_bind_roots(local.config(), vm_backend).await?
     {
         return Ok(conflicts);
     }

@@ -64,8 +64,9 @@ pub(crate) fn resolve_host_paths(config: &mut SandboxConfig) -> MicrosandboxResu
 /// installed runtime the check still applies: the runtime installed later will refuse it.
 pub(crate) async fn runtime_refuses_symlinked_bind_roots(
     global: &GlobalConfig,
+    vm_backend: Option<&str>,
 ) -> MicrosandboxResult<bool> {
-    let runtime = match setup::resolve_runtime(global) {
+    let runtime = match setup::resolve_runtime_for_backend(global, vm_backend) {
         Ok(runtime) => runtime,
         Err(MicrosandboxError::RuntimeNotInstalled(_)) => return Ok(true),
         Err(error) => return Err(error),
