@@ -290,6 +290,29 @@ pub fn diagnose() -> Diagnosis {
     let unkernel_status = probe_unkernel_runtime(msb_home.as_deref(), msb_bin.as_deref(), true);
     let unkernel_ready = msb_ok && unkernel_status.is_ready();
 
+    // Insert the `unkernel` file/worker path check right after `libkrunfw` so both
+    // runtimes display their resolved files in the same place and keep their status
+    // lines symmetrical below.
+    let unkernel_file_check = match &unkernel_status {
+        UnkernelRuntimeStatus::Ready { path, .. } => {
+            Check::pass("unkernel", &path.display().to_string())
+        }
+        UnkernelRuntimeStatus::Unavailable { path, reason } => {
+            Check::warn("unkernel", &format!("{} ({reason})", path.display()))
+        }
+        UnkernelRuntimeStatus::NotInstalled => Check::info(
+            "unkernel",
+            "not installed (optional; run `msb self runtime install unkernel`)",
+        ),
+    };
+    if let Some(libkrunfw_idx) = runtime.checks.iter().position(|c| c.label == "libkrunfw") {
+        runtime
+            .checks
+            .insert(libkrunfw_idx + 1, unkernel_file_check);
+    } else {
+        runtime.checks.push(unkernel_file_check);
+    }
+
     // Exclusive `unkernel` installs intentionally omit `libkrunfw`; do not fail
     // overall host readiness when `msb` + `unkernel` are ready.
     if unkernel_ready && !libkrunfw_ok {
@@ -493,10 +516,10 @@ fn resolve_libkrunfw_runtime_file(config: &GlobalConfig) -> Result<PathBuf, Stri
 
 fn backends_section(libkrun_ready: bool, unkernel_status: &UnkernelRuntimeStatus) -> Section {
     let libkrun_check = if libkrun_ready {
-        Check::pass("libkrun backend", "ready")
+        Check::pass("libkrun runtime", "ready")
     } else {
         Check::warn(
-            "libkrun backend",
+            "libkrun runtime",
             "unavailable (see host/runtime diagnostics; install with `msb self runtime install libkrun`)",
         )
     };
@@ -509,22 +532,22 @@ fn backends_section(libkrun_ready: bool, unkernel_status: &UnkernelRuntimeStatus
 }
 
 fn check_from_unkernel_status(status: &UnkernelRuntimeStatus) -> Check {
-    const LABEL: &str = "unkernel backend";
+    const LABEL: &str = "unkernel runtime";
     match status {
         UnkernelRuntimeStatus::Ready {
-            path,
             kind: UnkernelWorkerKind::Standalone,
-        } => Check::pass(LABEL, &format!("{} (standalone)", path.display())),
+            ..
+        } => Check::pass(LABEL, "ready (standalone)"),
         UnkernelRuntimeStatus::Ready {
-            path,
             kind: UnkernelWorkerKind::NodeBundle { node_version },
-        } => Check::pass(LABEL, &format!("{} (node {node_version})", path.display())),
-        UnkernelRuntimeStatus::Unavailable { path, reason } => {
-            Check::warn(LABEL, &format!("{} ({reason})", path.display()))
+            ..
+        } => Check::pass(LABEL, &format!("ready (node {node_version})")),
+        UnkernelRuntimeStatus::Unavailable { reason, .. } => {
+            Check::warn(LABEL, &format!("unavailable ({reason})"))
         }
         UnkernelRuntimeStatus::NotInstalled => Check::info(
             LABEL,
-            "not installed (optional; run `msb self runtime install unkernel` or set MSB_UNKERNEL_BIN)",
+            "not installed (optional; run `msb self runtime install unkernel`)",
         ),
     }
 }
@@ -907,10 +930,18 @@ mod tests {
         std::fs::create_dir_all(home_bin.parent().unwrap()).unwrap();
         std::fs::write(&home_bin, "").unwrap();
 
+        let status = probe_unkernel_runtime(Some(dir.path()), None, true);
+        assert_eq!(
+            status,
+            UnkernelRuntimeStatus::Ready {
+                path: home_bin.clone(),
+                kind: UnkernelWorkerKind::Standalone,
+            }
+        );
         let check = diagnose_unkernel_backend(Some(dir.path()), None);
         assert_eq!(check.state, CheckState::Pass);
-        assert!(check.value.contains("(standalone)"));
-        assert!(check.value.contains(&home_bin.display().to_string()));
+        assert_eq!(check.label, "unkernel runtime");
+        assert_eq!(check.value, "ready (standalone)");
     }
 
     #[test]

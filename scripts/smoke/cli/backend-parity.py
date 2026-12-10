@@ -138,9 +138,9 @@ class ParitySmoke:
         # 1. Doctor reports both backends cleanly (exit 0 or 1 depending on host libkrunfw).
         doc_out, doc_err, _ = self.run("doctor", "doctor", allow_nonzero=True)
         combined_doc = f"{doc_out}\n{doc_err}"
-        if "unkernel backend" not in combined_doc or "libkrun backend" not in combined_doc:
+        if "unkernel runtime" not in combined_doc or "libkrun runtime" not in combined_doc:
             raise AssertionError(
-                f"msb doctor output missing backend diagnostics:\n{combined_doc}"
+                f"msb doctor output missing runtime diagnostics:\n{combined_doc}"
             )
 
         # 2. Launch with `msb run -d --runtime` (no MSB_RUNTIME env var!)
