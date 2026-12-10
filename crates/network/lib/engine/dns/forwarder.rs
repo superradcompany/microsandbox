@@ -91,6 +91,9 @@ const HOST_DNS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(target_os = "macos")]
 const HOST_DNS_FILE_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Maximum wait for a connection's DNS identity check, including forwarder startup.
+pub(crate) const REVALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -258,6 +261,9 @@ impl DnsForwarder {
                 return false;
             };
             response = complete;
+        }
+        if response.metadata.truncation {
+            return false;
         }
 
         extract_addrs_and_ttl(&response, family, hostname).is_some_and(|(addresses, _)| {
@@ -493,10 +499,20 @@ impl DnsForwarder {
             return build_status_response(&query_msg, ResponseCode::NXDomain);
         }
 
+        // Preserve the guest's transaction id.
+        response_msg.metadata.id = guest_id;
+        let response_bytes = response_msg.to_bytes().ok()?;
+        let udp_truncated =
+            transport == Transport::Udp && response_bytes.len() > query_msg.max_payload() as usize;
+
         // Cache the resolved addresses so policy `Domain` /
         // `DomainSuffix` rules can later match when the guest connects
         // to one of them.
-        if let Some(family) = family_for_query_type(query_type) {
+        // Revalidation publishes only complete answers, after any TCP fallback.
+        if (matches!(purpose, DnsQueryPurpose::GuestLookup)
+            || (!response_msg.metadata.truncation && !udp_truncated))
+            && let Some(family) = family_for_query_type(query_type)
+        {
             if let Some((addrs, ttl)) = extract_addrs_and_ttl(&response_msg, family, &domain) {
                 if !self
                     .shared
@@ -511,10 +527,6 @@ impl DnsForwarder {
                 self.shared.clear_resolved_hostname(&domain, family);
             }
         }
-
-        // Preserve the guest's transaction id.
-        response_msg.metadata.id = guest_id;
-        let response_bytes = response_msg.to_bytes().ok()?;
 
         // UDP truncation: if the wire response exceeds the buffer the
         // guest advertised via EDNS (default 512 if no OPT), reply with
@@ -2116,57 +2128,99 @@ mod tests {
         use crate::policy::{EgressEvaluation, HostnameSource};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = udp.local_addr().unwrap();
-        let tcp = tokio::net::TcpListener::bind(address).await.unwrap();
-        let server = tokio::spawn(async move {
-            let mut buf = [0; 4096];
-            let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
-            let query = Message::from_bytes(&buf[..len]).unwrap();
-            udp.send_to(&build_truncated_response(&query).unwrap(), peer)
+        for outcome in ["same", "changed", "truncated", "failed"] {
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = udp.local_addr().unwrap();
+            let tcp = tokio::net::TcpListener::bind(address).await.unwrap();
+            let forwarder = forwarder_over(&[address]).await;
+            let shared = forwarder.shared.clone();
+            let target = Ipv4Addr::new(198, 51, 100, 23);
+            let server = tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+                let query = Message::from_bytes(&buf[..len]).unwrap();
+                let mut response = make_response(&query);
+                response.metadata.truncation = true;
+                response.add_answer(Record::from_rdata(
+                    query.queries[0].name().clone(),
+                    60,
+                    RData::A(A::from(target)),
+                ));
+                udp.send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let len = stream.read_u16().await.unwrap();
+                let mut raw = vec![0; usize::from(len)];
+                stream.read_exact(&mut raw).await.unwrap();
+                assert!(
+                    !shared.any_resolved_hostname(target.into(), |_| true),
+                    "{outcome}: incomplete UDP reply published a DNS pin"
+                );
+                if outcome == "failed" {
+                    return;
+                }
+                let query = Message::from_bytes(&raw).unwrap();
+                let mut response = make_response(&query);
+                response.metadata.truncation = outcome == "truncated";
+                response.add_answer(Record::from_rdata(
+                    query.queries[0].name().clone(),
+                    60,
+                    RData::A(A::from(if outcome == "changed" {
+                        Ipv4Addr::new(198, 51, 100, 24)
+                    } else {
+                        target
+                    })),
+                ));
+                let raw = response.to_bytes().unwrap();
+                stream.write_u16(raw.len() as u16).await.unwrap();
+                stream.write_all(&raw).await.unwrap();
+            });
+            let destination: SocketAddr = "198.51.100.23:443".parse().unwrap();
+            forwarder.shared.cache_resolved_hostname(
+                "example.com",
+                ResolvedHostnameFamily::Ipv4,
+                [destination.ip()],
+                Duration::ZERO,
+            );
+            let (_sender, handle) = watch::channel(Some(forwarder.clone()));
+            let policy = NetworkPolicy::none().allow_domain("example.com").unwrap();
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                policy.evaluate_tcp_egress(
+                    destination,
+                    &forwarder.shared,
+                    HostnameSource::Sni("example.com"),
+                    &handle,
+                ),
+            )
+            .await
+            .unwrap();
+
+            let complete = outcome == "same";
+            assert_eq!(
+                result,
+                if complete {
+                    (EgressEvaluation::Allow, true)
+                } else {
+                    (EgressEvaluation::Deny, false)
+                },
+                "{outcome}"
+            );
+            assert_eq!(
+                forwarder
+                    .shared
+                    .any_resolved_hostname(target.into(), |_| true),
+                complete,
+                "{outcome}"
+            );
+            tokio::time::timeout(Duration::from_secs(2), server)
                 .await
+                .unwrap_or_else(|_| panic!("{outcome}: DNS fixture did not complete"))
                 .unwrap();
-
-            let (mut stream, _) = tcp.accept().await.unwrap();
-            let len = stream.read_u16().await.unwrap();
-            let mut raw = vec![0; usize::from(len)];
-            stream.read_exact(&mut raw).await.unwrap();
-            let query = Message::from_bytes(&raw).unwrap();
-            let mut response = make_response(&query);
-            response.add_answer(Record::from_rdata(
-                query.queries[0].name().clone(),
-                60,
-                RData::A(A::from(Ipv4Addr::new(198, 51, 100, 23))),
-            ));
-            let raw = response.to_bytes().unwrap();
-            stream.write_u16(raw.len() as u16).await.unwrap();
-            stream.write_all(&raw).await.unwrap();
-        });
-        let forwarder = forwarder_over(&[address]).await;
-        let destination: SocketAddr = "198.51.100.23:443".parse().unwrap();
-        forwarder.shared.cache_resolved_hostname(
-            "example.com",
-            ResolvedHostnameFamily::Ipv4,
-            [destination.ip()],
-            Duration::ZERO,
-        );
-        let (_sender, handle) = watch::channel(Some(forwarder.clone()));
-        let policy = NetworkPolicy::none().allow_domain("example.com").unwrap();
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            policy.evaluate_tcp_egress(
-                destination,
-                &forwarder.shared,
-                HostnameSource::Sni("example.com"),
-                &handle,
-            ),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(result, (EgressEvaluation::Allow, true));
-        server.await.unwrap();
+        }
     }
 
     #[tokio::test]

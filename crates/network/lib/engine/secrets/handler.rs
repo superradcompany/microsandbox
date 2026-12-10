@@ -17,6 +17,7 @@ use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
 use super::hpack::check_header_block;
 use crate::engine::addr::normalize_ip_addr;
+use crate::engine::dns::forwarder::{DnsForwarder, DnsForwarderHandle, REVALIDATION_TIMEOUT};
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
@@ -558,6 +559,62 @@ impl SecretsHandler {
             Some(HttpAuthorityValidator::Sni(sni.to_string())),
             false,
         )
+    }
+
+    /// Refresh missing DNS evidence for a matching secret host before selecting credentials.
+    pub(crate) async fn new_tls_intercepted_with_dns(
+        config: &SecretsConfig,
+        sni: &str,
+        guest_ip: IpAddr,
+        shared: &SharedState,
+        forwarder: &DnsForwarderHandle,
+    ) -> Self {
+        let initial = Self::new_tls_intercepted(config, sni, guest_ip, shared);
+        let host = sni
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(sni);
+        let identity = SecretHostIdentity { guest_ip, shared };
+        let has_binding = |patterns: &[HostPattern]| {
+            patterns
+                .iter()
+                .any(|pattern| host_pattern_allowed(pattern, sni, Some(&identity)))
+        };
+        let needs_binding = |patterns: &[HostPattern]| {
+            patterns.iter().any(|pattern| pattern.matches(sni)) && !has_binding(patterns)
+        };
+        let needs_dns = host.parse::<IpAddr>().is_err()
+            && !sni.eq_ignore_ascii_case(crate::HOST_ALIAS)
+            && config.secrets.iter().any(|secret| {
+                if secret_host_allowed(secret, sni, Some(&identity)) {
+                    return false;
+                }
+                let global = config
+                    .passthrough_hosts
+                    .as_deref()
+                    .filter(|_| secret.violation_action.is_none());
+                let passthrough_allowed =
+                    has_binding(&secret.passthrough_hosts) || global.is_some_and(has_binding);
+                needs_binding(&secret.allowed_hosts)
+                    || (!passthrough_allowed
+                        && (needs_binding(&secret.passthrough_hosts)
+                            || global.is_some_and(needs_binding)))
+            });
+        if needs_dns {
+            let refresh = async {
+                let Some(forwarder) = DnsForwarder::wait(forwarder.clone()).await else {
+                    return false;
+                };
+                forwarder.revalidate_hostname(sni, guest_ip).await
+            };
+            if tokio::time::timeout(REVALIDATION_TIMEOUT, refresh)
+                .await
+                .unwrap_or(false)
+            {
+                return Self::new_tls_intercepted(config, sni, guest_ip, shared);
+            }
+        }
+        initial
     }
 
     /// TLS-intercepted handler for connections tunnelled via HTTP CONNECT.
@@ -3731,6 +3788,42 @@ mod tests {
             secrets,
             violation_action: SecretViolationAction::Block,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tls_secret_identity_dns_wait_preserves_initial_permissions_on_timeout() {
+        let mut config = make_config(vec![
+            make_secret("$MSB_SCOPED", "scoped-value", "example.com"),
+            make_secret("$MSB_ANY", "any-value", "unused.example"),
+        ]);
+        config.secrets[1].allowed_hosts = vec![HostPattern::Any];
+        config.violation_action = SecretViolationAction::BlockAndTerminate;
+        let shared = SharedState::new(4);
+        let (_sender, forwarder) = tokio::sync::watch::channel(None);
+        let started = tokio::time::Instant::now();
+        let mut handler = SecretsHandler::new_tls_intercepted_with_dns(
+            &config,
+            "example.com",
+            "93.184.216.34".parse().unwrap(),
+            &shared,
+            &forwarder,
+        )
+        .await;
+        assert_eq!(started.elapsed(), REVALIDATION_TIMEOUT);
+        let allowed = handler
+            .substitute(b"GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: $MSB_ANY\r\n\r\n")
+            .unwrap();
+        assert!(
+            allowed
+                .windows(b"any-value".len())
+                .any(|part| part == b"any-value")
+        );
+        assert!(matches!(
+            handler.substitute(
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: $MSB_SCOPED\r\n\r\n"
+            ),
+            Err(SecretViolationAction::BlockAndTerminate)
+        ));
     }
 
     fn make_secret(placeholder: &str, value: &str, host: &str) -> SecretEntry {
