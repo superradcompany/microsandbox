@@ -1,0 +1,132 @@
+---
+title: VM Backends
+description: Choose between hardware microVMs (libkrun) and portable WebAssembly Linux VMs (unkernel)
+keywords: ["vm backend", "libkrun", "unkernel", "wasm vm", "kvm-less", "browser sandbox"]
+icon: "microchip"
+---
+
+Local sandboxes run on a hardware-virtualized microVM backend (`libkrun`, the default) or a portable WebAssembly Linux kernel backend (`unkernel`) that requires no KVM, Hypervisor.framework, or Windows Hypervisor Platform.
+
+Both backends run the same in-guest `agentd` protocol, OCI images, qcow2/EROFS storage, networking, secrets, logs, metrics, snapshots, and forks.
+
+## Select a backend
+
+Set `vm_backend` (`--vm-backend` on the CLI, or `MSB_VM_BACKEND` in the environment) when creating or restoring a local sandbox:
+
+- **`libkrun`** (default): native hardware virtualization (KVM on Linux, Hypervisor.framework on macOS, WHP on Windows).
+- **`unkernel`**: portable WebAssembly Linux VM running in a host worker process (no hardware virtualization required).
+- **`auto`**: selects `libkrun` when hardware virtualization and `libkrunfw` are available, and falls back to `unkernel` otherwise.
+
+<CodeGroup>
+```typescript TypeScript
+await using sb = await Sandbox.builder("worker")
+    .image("alpine")
+    .vmBackend("unkernel")
+    .create();
+```
+
+```rust Rust
+let sb = Sandbox::builder("worker")
+    .image("alpine")
+    .vm_backend("unkernel")
+    .create()
+    .await?;
+```
+
+```python Python
+sb = await Sandbox.create("worker", image="alpine", vm_backend="unkernel")
+```
+
+```go Go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("alpine"),
+    m.WithVMBackend("unkernel"),
+)
+```
+
+```ruby Ruby
+sb = Microsandbox::Sandbox.create("worker", image: "alpine", vm_backend: "unkernel")
+```
+
+```bash CLI
+msb run --name worker --vm-backend unkernel alpine -- uname -a
+```
+</CodeGroup>
+
+The resolved concrete backend (`libkrun` or `unkernel`) is persisted in the sandbox configuration. Subsequent `msb stop`, `msb start`, `msb restart`, `msb fork`, and `msb snap` commands automatically reuse that backend without needing `MSB_VM_BACKEND` set in the shell.
+
+## Inspect active runtimes
+
+Use `msb list`, `msb ps`, `msb inspect`, and `msb doctor` to see which backend each sandbox uses and which backends are ready on the host:
+
+```bash
+msb doctor
+msb list
+msb ps
+msb inspect worker --format json
+```
+
+- `msb list` and `msb ps` display a `RUNTIME` column (`libkrun`, `unkernel`, or `cloud`).
+- `msb inspect --format json` includes `"runtime": "unkernel"` (or `"libkrun"`).
+- `msb doctor` checks both `libkrun backend` and `unkernel backend` availability.
+
+## Install the unkernel backend
+
+The `unkernel` host worker is distributed as a self-contained bundle (`runner.mjs` + `unkernel.wasm`, requiring Node.js 24+) or as a standalone Node SEA executable (`unkernel-worker`) with no runtime Node.js dependency.
+
+Install it alongside `msb` with the release installer:
+
+```bash
+# macOS / Linux
+curl -fsSL https://install.microsandbox.dev | sh -s -- --with-unkernel
+
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm https://github.com/superradcompany/microsandbox/releases/latest/download/install.ps1))) -WithUnkernel
+```
+
+From a source checkout:
+
+```bash
+# Self-contained bundle in ~/.microsandbox/unkernel/
+just install-unkernel
+
+# Standalone zero-Node executable (requires Node >= 25.5 at build time)
+just install-unkernel standalone
+```
+
+Worker resolution searches, in order: `MSB_UNKERNEL_BIN`, `MSB_UNKERNEL_RUNNER`, `<msb-dir>/unkernel/`, `$MSB_HOME/unkernel/` (`~/.microsandbox/unkernel/`), and the repo development runner.
+
+## Backend comparison
+
+| Capability | `libkrun` | `unkernel` |
+|---|---|---|
+| Hardware virtualization required | Yes (KVM / HVF / WHP) | No (runs in Wasm) |
+| OCI images (EROFS + qcow2 upper) & bind rootfs | Supported | Supported |
+| Directory, single-file, tmpfs, & disk mounts | Supported | Supported (9P over vsock + block) |
+| Outbound networking, DNS, TLS secrets, published TCP ports, SSH | Supported | Supported |
+| Logs (`stdout`, `stderr`, `system`, `kernel.log`) & metrics | Supported | Supported |
+| Pause & resume | Supported | Supported (Unix & Windows) |
+| Disk-only snapshots & cross-backend disk restore | Supported | Supported |
+| Full snapshots (`--full`), verify, export/import, & live `fork` | Supported | Supported (same-backend restore) |
+| Live root disk grow & online compaction | Supported | Supported |
+| Live CPU / memory resize | True guest hot-plug / balloon | Updates persisted config & metrics ceiling |
+| Nested virtualization (`--nested-virt`) & `--thp` | Supported (host-dependent) | Rejected with clear error |
+| `AF_VSOCK` `dgram` routes | Supported | Stream routes only |
+
+<AccordionGroup>
+  <Accordion title="Full snapshot and fork backend affinity">
+    Disk-only snapshots (`msb snap create`) are portable between `libkrun` and `unkernel` — you can create a disk-only snapshot on one backend and restore it with `--vm-backend` on the other.
+
+    Full snapshots (`--full`) and live `msb fork` include backend-specific memory state. Restoring a full snapshot on the opposite backend is explicitly rejected with an error naming the required `--vm-backend`.
+  </Accordion>
+
+  <Accordion title="Resource limits and hardware-specific flags on unkernel">
+    - `unkernel` rejects `--nested-virt`, non-default `--thp`, `AF_VSOCK` datagram routes, custom in-process `virtiofs` Rust backends, and more than 16 total block devices.
+    - Live `msb modify --cpus` and `--memory` record the new target and persist it for the next boot without hot-plugging guest Wasm linear memory in place.
+    - On cloud contexts, setting `vm_backend` is rejected because host VMM selection is local-only.
+  </Accordion>
+
+  <Accordion title="Browser and mobile WebView runtime">
+    For browser tabs and mobile WebViews (iOS `WKWebView` / Android `WebView`), `@microsandbox/unkernel-runtime` wraps `unkernel` and `agentd` over pure Web APIs (OPFS / in-memory shares and a host bridge for networking and files) without Node.js APIs. Cross-origin isolation headers (`COOP: same-origin`, `COEP: require-corp`) are required where `SharedArrayBuffer` is used.
+  </Accordion>
+</AccordionGroup>

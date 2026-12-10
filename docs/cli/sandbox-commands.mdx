@@ -75,6 +75,7 @@ Common flags:
 | `-m`, `--memory` | Memory limit, such as `512M` or `1G` |
 | `--max-memory` | Boot-time maximum hotpluggable memory, such as `2G` or `8G` |
 | `--nested-virt`, `--nested-virt false` | Enable or disable local nested virtualization. Defaults to off unless configured. See [requirements](/sandboxes/snapshots#nested-vm-snapshots). |
+| `--vm-backend` | Local host VMM backend: `libkrun` (default), `unkernel` (portable Wasm VM, no KVM required), or `auto`. Persisted on the sandbox. See [VM backends](/sandboxes/vm-backends). |
 | `--thp` | Guest transparent huge-page policy: `always`, `madvise` (default), or `never` |
 | `--guest-clock` | `sync` (default) follows host time; `off` stops host clock updates after boot. Local-only. See [guest clock](/sandboxes/snapshots#keep-the-guest-clock) |
 | `--root-disk` | OCI root storage, such as `8G`, `tmpfs:2G`, `flat:8G,clone=auto`, or `./rootfs.qcow2:format=qcow2,fstype=ext4` |

@@ -53,6 +53,7 @@
               "sandboxes/ssh",
               "sandboxes/snapshots",
               "sandboxes/tuning",
+              "sandboxes/vm-backends",
               "sandboxes/labels",
               "sandboxes/logs",
               "sandboxes/metrics",
