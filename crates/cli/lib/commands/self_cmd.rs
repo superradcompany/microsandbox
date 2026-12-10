@@ -611,10 +611,7 @@ fn render_check(check: &microsandbox::setup::Check) {
 /// Warn when the local catalog still contains legacy plaintext sandbox secrets without changing
 /// doctor's exit status or creating/modifying any catalog files.
 async fn render_legacy_secret_advisory() {
-    let Ok(base_dir) = resolve_base_dir() else {
-        return;
-    };
-    let Ok(inventory) = microsandbox::LegacySecretInventory::scan_home(&base_dir).await else {
+    let Ok(inventory) = microsandbox::LegacySecretInventory::scan_configured_local().await else {
         return;
     };
     if inventory.is_empty() {

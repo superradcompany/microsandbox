@@ -1,4 +1,4 @@
-//! Explicit, resumable migration of legacy plaintext sandbox secrets into the host secret store.
+//! Explicit, resumable migration of legacy plaintext sandbox secrets and store-to-store transfers.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,13 +8,16 @@ use std::{
 
 use chrono::Utc;
 use microsandbox_db::{
-    DbReadConnection, DbWriteConnection, catalog, entity::sandbox as sandbox_entity,
+    DbReadConnection, DbWriteConnection,
+    entity::sandbox::{self as sandbox_entity, SandboxStatus},
+    private_storage::validate_database_inspection,
 };
-use microsandbox_types::{SecretEntry, SecretSource};
-use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
+use microsandbox_types::{OutboundProxy, SecretEntry, SecretSource};
+use microsandbox_utils::{DB_FILENAME, DB_SUBDIR, SECRETS_SUBDIR, resolve_home};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder, Statement,
     sea_query::Expr,
+    sqlx::{self, Connection, Row, SqliteConnection, sqlite::SqliteConnectOptions},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,13 +25,18 @@ use tokio::task;
 use zeroize::Zeroizing;
 
 use super::{
-    backend::{SecretNamespace, SecretStore},
+    backend::{SecretNamespace, SecretStore, SecretStoreMode},
     managed::{
-        LocalManagedSecrets, ManagedSecretStore, StagedManagedSecrets, existing_owner_uuid,
-        format_managed_reference, random_uuid_v4,
+        LocalManagedSecrets, ManagedSecretStore, existing_owner_uuid, format_managed_reference,
+        random_uuid_v4,
     },
 };
-use crate::{MicrosandboxError, MicrosandboxResult, context::LocalContext, sandbox::SandboxConfig};
+use crate::{
+    MicrosandboxError, MicrosandboxResult,
+    config::{GlobalConfigPatch, layers::BackendConfig},
+    context::LocalContext,
+    sandbox::SandboxConfig,
+};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -39,6 +47,14 @@ use crate::{MicrosandboxError, MicrosandboxResult, context::LocalContext, sandbo
 pub struct SecretMigrationOptions {
     /// Migrate only the named sandbox when set; otherwise scan the entire local catalog.
     pub sandbox: Option<String>,
+
+    /// Explicit target store (`keyring` or `file`).
+    ///
+    /// When `None`, uses the active process store (`MSB_SECRET_STORE`, defaulting to `keyring`)
+    /// and converts legacy inline plaintext secrets only. When `Some(mode)`, converts legacy
+    /// inline plaintext secrets into `mode` and transfers sandbox-referenced store entries from
+    /// the alternate store into `mode` without modifying `config.json`.
+    pub to: Option<SecretStoreMode>,
 
     /// Inspect eligible sandboxes without writing to the host secret store or SQLite.
     pub dry_run: bool,
@@ -54,20 +70,20 @@ pub struct LegacySecretInventory {
     pub secrets: usize,
 }
 
-/// Outcome of migrating legacy literal secrets for a single sandbox row.
+/// Outcome of migrating secrets for a single sandbox row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretMigrationStatus {
-    /// Legacy literal secrets were migrated (or would be migrated in dry-run mode).
+    /// Legacy plaintext or store-backed secrets were migrated (or would be migrated in dry-run mode).
     Migrated,
 
-    /// No legacy literal secrets were present on the row.
+    /// No secrets needed migration or transfer on this row.
     Unchanged,
 
-    /// Row changed concurrently during migration; newly staged entries were rolled back.
+    /// Row changed concurrently or was starting during migration; newly written entries were rolled back.
     Skipped,
 
-    /// Row could not be parsed or staged; SQLite was left untouched and staged entries rolled back.
+    /// Row could not be parsed, staged, or transferred; SQLite was left untouched and new writes rolled back.
     Failed,
 }
 
@@ -80,10 +96,10 @@ pub struct SandboxSecretMigration {
     /// Outcome for this sandbox row.
     pub status: SecretMigrationStatus,
 
-    /// Distinct secret entries staged (or eligible in dry-run mode).
+    /// Distinct secret entries migrated or transferred (or eligible in dry-run mode).
     pub migrated_secrets: usize,
 
-    /// Sorted unique environment variable names whose literal secrets were migrated or eligible.
+    /// Sorted unique environment variable or credential names migrated or eligible.
     pub env_vars: Vec<String>,
 
     /// Whether a dead, digest-mismatched `caller_config_overrides` blob with plaintext was cleared.
@@ -94,13 +110,13 @@ pub struct SandboxSecretMigration {
     pub message: Option<String>,
 }
 
-/// Aggregate result of migrating legacy plaintext sandbox secrets in a local catalog.
+/// Aggregate result of migrating sandbox secrets in a local catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretMigrationReport {
     /// Whether this run was a non-mutating preview.
     pub dry_run: bool,
 
-    /// Host secret-store backend selected for migration (`keyring` or `file`).
+    /// Host secret-store backend selected as the destination (`keyring` or `file`).
     pub store_mode: String,
 
     /// Whether the catalog database was compacted afterward to reclaim historical pages.
@@ -116,16 +132,16 @@ pub struct SecretMigrationReport {
     /// Sandboxes migrated (or eligible in dry-run mode).
     pub sandboxes_migrated: usize,
 
-    /// Sandboxes that already had no legacy literal secrets.
+    /// Sandboxes that needed no secret migration or transfer.
     pub sandboxes_unchanged: usize,
 
-    /// Sandboxes skipped due to concurrent catalog changes.
+    /// Sandboxes skipped due to concurrent catalog changes or active startup.
     pub sandboxes_skipped: usize,
 
     /// Sandboxes that failed migration without modifying SQLite.
     pub sandboxes_failed: usize,
 
-    /// Total distinct secret entries staged (or eligible in dry-run mode).
+    /// Total distinct secret entries migrated or transferred (or eligible in dry-run mode).
     pub secrets_migrated: usize,
 
     /// Per-sandbox outcomes in ascending name order.
@@ -139,16 +155,28 @@ struct PreparedRowMigration {
     active_has_literals: bool,
     overrides_have_literals: bool,
     cleared_stale_overrides: bool,
-    env_vars: Vec<String>,
-    distinct_secret_count: usize,
+    env_vars: BTreeSet<String>,
+    distinct_literal_count: usize,
+    transfer_refs: Vec<TransferCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TransferCandidate {
+    namespace: SecretNamespace,
+    reference: String,
+    label: String,
 }
 
 struct StagedRowUpdate {
+    needs_db_update: bool,
     new_config_json: String,
     new_active_json: Option<String>,
     new_overrides_json: Option<String>,
-    staged: StagedManagedSecrets,
-    staged_count: usize,
+    target_store: SecretStore,
+    written_target_entries: Vec<(SecretNamespace, String)>,
+    source_managed_to_cleanup: Vec<String>,
+    migrated_count: usize,
+    env_vars: Vec<String>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -161,47 +189,79 @@ impl LegacySecretInventory {
         self.sandboxes == 0
     }
 
+    /// Resolve the configured local home without opening or migrating the database, then scan it
+    /// strictly read-only for legacy plaintext sandbox secrets.
+    ///
+    /// Falls back to `MSB_HOME` / default home if configuration files are unreadable so diagnostics
+    /// remain usable on broken setups.
+    pub async fn scan_configured_local() -> MicrosandboxResult<Self> {
+        let home = resolve_configured_local_home();
+        Self::scan_home(&home).await
+    }
+
     /// Scan `<home>/db/msb.db` strictly read-only for legacy plaintext sandbox secrets.
     ///
-    /// Returns an empty inventory without creating files when the catalog does not exist yet.
+    /// Never creates files, runs migrations, or repairs file permissions.
     pub async fn scan_home(home: &Path) -> MicrosandboxResult<Self> {
         let db_path = home.join(DB_SUBDIR).join(DB_FILENAME);
         if !db_path.exists() {
             return Ok(Self::default());
         }
 
-        let timeout = Duration::from_secs(2);
-        let read_db = DbReadConnection::open_read_only(&db_path, timeout, timeout)
+        let validated = validate_database_inspection(&db_path)?;
+        let options = SqliteConnectOptions::new()
+            .filename(validated)
+            .read_only(true)
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_secs(2));
+        let mut conn = SqliteConnection::connect_with(&options)
             .await
             .map_err(|error| MicrosandboxError::Custom(error.to_string()))?;
 
-        if !catalog::has_column(&read_db, "sandbox", "config").await? {
+        let columns: BTreeSet<String> = sqlx::query("PRAGMA table_info(sandbox)")
+            .fetch_all(&mut conn)
+            .await
+            .map_err(|error| MicrosandboxError::Custom(error.to_string()))?
+            .into_iter()
+            .filter_map(|row| row.try_get::<String, _>(1).ok())
+            .collect();
+
+        if !columns.contains("config") {
+            let _ = conn.close().await;
             return Ok(Self::default());
         }
 
-        let has_active = catalog::has_column(&read_db, "sandbox", "active_config").await?;
-        let has_overrides =
-            catalog::has_column(&read_db, "sandbox", "caller_config_overrides").await?;
-
-        let sql = format!(
-            "SELECT name, config, {}, {} FROM sandbox ORDER BY name ASC",
-            if has_active { "active_config" } else { "NULL" },
-            if has_overrides {
-                "caller_config_overrides"
-            } else {
-                "NULL"
-            },
-        );
-        let rows = read_db
-            .query_all_raw(Statement::from_string(DbBackend::Sqlite, sql))
-            .await?;
+        let sql = match (
+            columns.contains("active_config"),
+            columns.contains("caller_config_overrides"),
+        ) {
+            (true, true) => {
+                "SELECT name, config, active_config, caller_config_overrides FROM sandbox ORDER BY name ASC"
+            }
+            (true, false) => {
+                "SELECT name, config, active_config, NULL FROM sandbox ORDER BY name ASC"
+            }
+            (false, true) => {
+                "SELECT name, config, NULL, caller_config_overrides FROM sandbox ORDER BY name ASC"
+            }
+            (false, false) => "SELECT name, config, NULL, NULL FROM sandbox ORDER BY name ASC",
+        };
+        let rows = sqlx::query(sql)
+            .fetch_all(&mut conn)
+            .await
+            .map_err(|error| MicrosandboxError::Custom(error.to_string()))?;
+        let _ = conn.close().await;
 
         let mut inventory = Self::default();
         for row in rows {
-            let name: String = row.try_get_by_index(0)?;
-            let config: String = row.try_get_by_index(1)?;
-            let active_config: Option<String> = row.try_get_by_index(2).ok().flatten();
-            let caller_config_overrides: Option<String> = row.try_get_by_index(3).ok().flatten();
+            let name: String = row
+                .try_get(0)
+                .map_err(|error| MicrosandboxError::Custom(error.to_string()))?;
+            let config: String = row
+                .try_get(1)
+                .map_err(|error| MicrosandboxError::Custom(error.to_string()))?;
+            let active_config: Option<String> = row.try_get(2).ok().flatten();
+            let caller_config_overrides: Option<String> = row.try_get(3).ok().flatten();
 
             let model = sandbox_entity::Model {
                 id: 0,
@@ -209,16 +269,16 @@ impl LegacySecretInventory {
                 config,
                 caller_config_overrides,
                 active_config,
-                status: sandbox_entity::SandboxStatus::Stopped,
+                status: SandboxStatus::Stopped,
                 network_slot: None,
                 ephemeral: false,
                 created_at: None,
                 updated_at: None,
             };
 
-            if let Ok(Some(prepared)) = prepare_row_migration(&model) {
+            if let Ok(Some(prepared)) = prepare_row_migration(&model, false) {
                 inventory.sandboxes += 1;
-                inventory.secrets += prepared.distinct_secret_count;
+                inventory.secrets += prepared.distinct_literal_count;
             }
         }
 
@@ -253,17 +313,25 @@ impl SecretMigrationReport {
 }
 
 impl<'a> LocalManagedSecrets<'a> {
-    /// Migrate legacy plaintext secrets persisted in the local catalog into the host secret store.
+    /// Migrate legacy plaintext secrets persisted in the local catalog into the host secret store,
+    /// optionally transferring sandbox-referenced entries to an explicit target backend.
     ///
-    /// Each sandbox row is migrated atomically: literal values are written and read-back verified
-    /// in the configured store before updating the row with an optimistic compare-and-swap. Failed
-    /// or concurrently modified rows roll back only their newly staged managed entries.
+    /// Acquires each sandbox's shared transition guard and reloads its row before mutating so a
+    /// concurrent `Sandbox::start` cannot restore plaintext into `active_config`.
     pub(crate) async fn migrate(
         &self,
         options: &SecretMigrationOptions,
     ) -> MicrosandboxResult<SecretMigrationReport> {
-        let store = self.local.secret_store()?;
-        let store_mode = store.mode().to_string();
+        let secrets_dir = self.local.config().home().join(SECRETS_SUBDIR);
+        let target_store = match options.to {
+            Some(mode) => SecretStore::for_mode_with_secrets_dir(mode, secrets_dir.clone())?,
+            None => self.local.secret_store()?,
+        };
+        let source_store = options
+            .to
+            .map(|mode| SecretStore::for_mode_with_secrets_dir(mode.other(), secrets_dir))
+            .transpose()?;
+        let store_mode = target_store.mode().to_string();
 
         let pools = self.local.db().await?;
         let rows = load_candidate_rows(pools.read(), options.sandbox.as_deref()).await?;
@@ -291,8 +359,10 @@ impl<'a> LocalManagedSecrets<'a> {
         for row in rows {
             let outcome = self
                 .migrate_row(
+                    pools.read(),
                     pools.write(),
-                    &store,
+                    &target_store,
+                    source_store.as_ref(),
                     catalog_uuid.as_deref(),
                     &row,
                     options.dry_run,
@@ -311,29 +381,65 @@ impl<'a> LocalManagedSecrets<'a> {
         Ok(report)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn migrate_row(
         &self,
+        read_db: &DbReadConnection,
         write_db: &DbWriteConnection,
-        store: &SecretStore,
+        target_store: &SecretStore,
+        source_store: Option<&SecretStore>,
         catalog_uuid: Option<&str>,
-        row: &sandbox_entity::Model,
+        initial_row: &sandbox_entity::Model,
         dry_run: bool,
     ) -> SandboxSecretMigration {
-        let prepared = match prepare_row_migration(row) {
-            Ok(Some(prepared)) => prepared,
+        let include_transfers = source_store.is_some();
+
+        if dry_run {
+            return preview_row_migration(initial_row, target_store, source_store).await;
+        }
+
+        // Hold the sandbox transition guard and reload the row so concurrent starts cannot save a
+        // pre-migration plaintext `active_config` after this migration commits.
+        let run_dir = self.local.config().run_dir();
+        let _transition_guard =
+            match LocalContext::acquire_sandbox_transition_guard(&run_dir, &initial_row.name).await
+            {
+                Ok(guard) => guard,
+                Err(error) => {
+                    return SandboxSecretMigration {
+                        name: initial_row.name.clone(),
+                        status: SecretMigrationStatus::Failed,
+                        migrated_secrets: 0,
+                        env_vars: Vec::new(),
+                        cleared_stale_overrides: false,
+                        message: Some(error.to_string()),
+                    };
+                }
+            };
+
+        let row = match sandbox_entity::Entity::find()
+            .filter(sandbox_entity::Column::Id.eq(initial_row.id))
+            .filter(sandbox_entity::Column::Name.eq(&initial_row.name))
+            .one(read_db)
+            .await
+        {
+            Ok(Some(fresh)) => fresh,
             Ok(None) => {
                 return SandboxSecretMigration {
-                    name: row.name.clone(),
-                    status: SecretMigrationStatus::Unchanged,
+                    name: initial_row.name.clone(),
+                    status: SecretMigrationStatus::Skipped,
                     migrated_secrets: 0,
                     env_vars: Vec::new(),
                     cleared_stale_overrides: false,
-                    message: None,
+                    message: Some(
+                        "sandbox was removed or replaced concurrently; rerun migration if needed"
+                            .to_string(),
+                    ),
                 };
             }
             Err(error) => {
                 return SandboxSecretMigration {
-                    name: row.name.clone(),
+                    name: initial_row.name.clone(),
                     status: SecretMigrationStatus::Failed,
                     migrated_secrets: 0,
                     env_vars: Vec::new(),
@@ -343,74 +449,127 @@ impl<'a> LocalManagedSecrets<'a> {
             }
         };
 
-        if dry_run {
+        if row.status == SandboxStatus::Starting {
             return SandboxSecretMigration {
-                name: row.name.clone(),
-                status: SecretMigrationStatus::Migrated,
-                migrated_secrets: prepared.distinct_secret_count,
-                env_vars: prepared.env_vars,
-                cleared_stale_overrides: prepared.cleared_stale_overrides,
-                message: None,
+                name: row.name,
+                status: SecretMigrationStatus::Skipped,
+                migrated_secrets: 0,
+                env_vars: Vec::new(),
+                cleared_stale_overrides: false,
+                message: Some(
+                    "sandbox is currently starting; rerun migration after startup completes"
+                        .to_string(),
+                ),
             };
         }
 
+        let prepared = match prepare_row_migration(&row, include_transfers) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                return SandboxSecretMigration {
+                    name: row.name,
+                    status: SecretMigrationStatus::Unchanged,
+                    migrated_secrets: 0,
+                    env_vars: Vec::new(),
+                    cleared_stale_overrides: false,
+                    message: None,
+                };
+            }
+            Err(error) => {
+                return SandboxSecretMigration {
+                    name: row.name,
+                    status: SecretMigrationStatus::Failed,
+                    migrated_secrets: 0,
+                    env_vars: Vec::new(),
+                    cleared_stale_overrides: false,
+                    message: Some(error.to_string()),
+                };
+            }
+        };
+
         let catalog_uuid = catalog_uuid.expect("catalog UUID loaded for non-dry-run migration");
-        let env_vars = prepared.env_vars.clone();
         let cleared_stale_overrides = prepared.cleared_stale_overrides;
 
-        let mut update =
-            match stage_and_verify_row(store.clone(), catalog_uuid.to_owned(), prepared, row).await
-            {
-                Ok(update) => update,
-                Err(error) => {
+        let update = match stage_and_verify_row(
+            target_store.clone(),
+            source_store.cloned(),
+            catalog_uuid.to_owned(),
+            prepared,
+            &row,
+        )
+        .await
+        {
+            Ok(Some(update)) => update,
+            Ok(None) => {
+                return SandboxSecretMigration {
+                    name: row.name,
+                    status: SecretMigrationStatus::Unchanged,
+                    migrated_secrets: 0,
+                    env_vars: Vec::new(),
+                    cleared_stale_overrides: false,
+                    message: None,
+                };
+            }
+            Err(error) => {
+                return SandboxSecretMigration {
+                    name: row.name,
+                    status: SecretMigrationStatus::Failed,
+                    migrated_secrets: 0,
+                    env_vars: Vec::new(),
+                    cleared_stale_overrides: false,
+                    message: Some(error.to_string()),
+                };
+            }
+        };
+
+        if update.needs_db_update {
+            match commit_row_cas(write_db, &row, &update).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    rollback_target_writes(update.target_store, update.written_target_entries)
+                        .await;
                     return SandboxSecretMigration {
-                        name: row.name.clone(),
+                        name: row.name,
+                        status: SecretMigrationStatus::Skipped,
+                        migrated_secrets: 0,
+                        env_vars: update.env_vars,
+                        cleared_stale_overrides: false,
+                        message: Some(
+                            "sandbox configuration changed concurrently; rerun migration to retry"
+                                .to_string(),
+                        ),
+                    };
+                }
+                Err(error) => {
+                    rollback_target_writes(update.target_store, update.written_target_entries)
+                        .await;
+                    return SandboxSecretMigration {
+                        name: row.name,
                         status: SecretMigrationStatus::Failed,
                         migrated_secrets: 0,
-                        env_vars,
+                        env_vars: update.env_vars,
                         cleared_stale_overrides: false,
                         message: Some(error.to_string()),
                     };
                 }
-            };
+            }
+        }
 
-        match commit_row_cas(write_db, row, &update).await {
-            Ok(true) => {
-                update.staged.disarm();
-                SandboxSecretMigration {
-                    name: row.name.clone(),
-                    status: SecretMigrationStatus::Migrated,
-                    migrated_secrets: update.staged_count,
-                    env_vars,
-                    cleared_stale_overrides,
-                    message: None,
-                }
-            }
-            Ok(false) => {
-                update.staged.rollback().await;
-                SandboxSecretMigration {
-                    name: row.name.clone(),
-                    status: SecretMigrationStatus::Skipped,
-                    migrated_secrets: 0,
-                    env_vars,
-                    cleared_stale_overrides: false,
-                    message: Some(
-                        "sandbox configuration changed concurrently; rerun migration to retry"
-                            .to_string(),
-                    ),
-                }
-            }
-            Err(error) => {
-                update.staged.rollback().await;
-                SandboxSecretMigration {
-                    name: row.name.clone(),
-                    status: SecretMigrationStatus::Failed,
-                    migrated_secrets: 0,
-                    env_vars,
-                    cleared_stale_overrides: false,
-                    message: Some(error.to_string()),
-                }
-            }
+        if let Some(source) = source_store
+            && !update.source_managed_to_cleanup.is_empty()
+        {
+            ManagedSecretStore::new(source.clone())
+                .delete(update.source_managed_to_cleanup)
+                .await;
+        }
+
+        SandboxSecretMigration {
+            name: row.name,
+            status: SecretMigrationStatus::Migrated,
+            migrated_secrets: update.migrated_count,
+            env_vars: update.env_vars,
+            cleared_stale_overrides,
+            message: None,
         }
     }
 }
@@ -418,6 +577,141 @@ impl<'a> LocalManagedSecrets<'a> {
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
+
+fn resolve_configured_local_home() -> std::path::PathBuf {
+    BackendConfig::load()
+        .and_then(|sources| sources.prepare_for_local_backend(GlobalConfigPatch::new()))
+        .map(|sources| sources.resolved_config().home())
+        .unwrap_or_else(|_| resolve_home())
+}
+
+async fn preview_row_migration(
+    row: &sandbox_entity::Model,
+    target_store: &SecretStore,
+    source_store: Option<&SecretStore>,
+) -> SandboxSecretMigration {
+    let prepared = match prepare_row_migration(row, source_store.is_some()) {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => {
+            return SandboxSecretMigration {
+                name: row.name.clone(),
+                status: SecretMigrationStatus::Unchanged,
+                migrated_secrets: 0,
+                env_vars: Vec::new(),
+                cleared_stale_overrides: false,
+                message: None,
+            };
+        }
+        Err(error) => {
+            return SandboxSecretMigration {
+                name: row.name.clone(),
+                status: SecretMigrationStatus::Failed,
+                migrated_secrets: 0,
+                env_vars: Vec::new(),
+                cleared_stale_overrides: false,
+                message: Some(error.to_string()),
+            };
+        }
+    };
+
+    let mut env_vars = prepared.env_vars;
+    let mut eligible_count = prepared.distinct_literal_count;
+
+    if let Some(source_store) = source_store.cloned()
+        && !prepared.transfer_refs.is_empty()
+    {
+        let target = target_store.clone();
+        let candidates = prepared.transfer_refs;
+        let check = task::spawn_blocking(move || {
+            let mut to_transfer = Vec::new();
+            for candidate in candidates {
+                let already_present = target
+                    .get(candidate.namespace, &candidate.reference)
+                    .map_err(|error| {
+                        MicrosandboxError::Custom(format!(
+                            "failed to inspect `{}` in target {} store: {error}",
+                            candidate.reference,
+                            target.mode()
+                        ))
+                    })?
+                    .is_some();
+                if already_present {
+                    continue;
+                }
+
+                let in_source = source_store
+                    .get(candidate.namespace, &candidate.reference)
+                    .map_err(|error| {
+                        MicrosandboxError::Custom(format!(
+                            "failed to inspect `{}` in source {} store: {error}",
+                            candidate.reference,
+                            source_store.mode()
+                        ))
+                    })?
+                    .is_some();
+                if !in_source {
+                    return Err(MicrosandboxError::Custom(format!(
+                        "secret store reference `{}` was not found in either {} or {} store",
+                        candidate.reference,
+                        target.mode(),
+                        source_store.mode()
+                    )));
+                }
+
+                to_transfer.push(candidate.label);
+            }
+            Ok::<_, MicrosandboxError>(to_transfer)
+        })
+        .await;
+
+        match check {
+            Ok(Ok(labels)) => {
+                eligible_count += labels.len();
+                env_vars.extend(labels);
+            }
+            Ok(Err(error)) => {
+                return SandboxSecretMigration {
+                    name: row.name.clone(),
+                    status: SecretMigrationStatus::Failed,
+                    migrated_secrets: 0,
+                    env_vars: env_vars.into_iter().collect(),
+                    cleared_stale_overrides: false,
+                    message: Some(error.to_string()),
+                };
+            }
+            Err(error) => {
+                return SandboxSecretMigration {
+                    name: row.name.clone(),
+                    status: SecretMigrationStatus::Failed,
+                    migrated_secrets: 0,
+                    env_vars: env_vars.into_iter().collect(),
+                    cleared_stale_overrides: false,
+                    message: Some(format!("secret preview task failed: {error}")),
+                };
+            }
+        }
+    }
+
+    if eligible_count == 0 && !prepared.cleared_stale_overrides {
+        return SandboxSecretMigration {
+            name: row.name.clone(),
+            status: SecretMigrationStatus::Unchanged,
+            migrated_secrets: 0,
+            env_vars: Vec::new(),
+            cleared_stale_overrides: false,
+            message: None,
+        };
+    }
+
+    SandboxSecretMigration {
+        name: row.name.clone(),
+        status: SecretMigrationStatus::Migrated,
+        migrated_secrets: eligible_count,
+        env_vars: env_vars.into_iter().collect(),
+        cleared_stale_overrides: prepared.cleared_stale_overrides,
+        message: None,
+    }
+}
 
 async fn load_candidate_rows(
     read_db: &DbReadConnection,
@@ -441,6 +735,7 @@ async fn load_candidate_rows(
 
 fn prepare_row_migration(
     row: &sandbox_entity::Model,
+    include_transfers: bool,
 ) -> MicrosandboxResult<Option<PreparedRowMigration>> {
     let config = SandboxConfig::from_stored(&row.config, row.caller_config_overrides.as_deref())?;
     let active_config = row
@@ -464,7 +759,13 @@ fn prepare_row_migration(
     let overrides_have_literals =
         collect_override_literal_secrets(&config, &mut env_vars, &mut distinct_pairs)?;
 
-    if distinct_pairs.is_empty() && !cleared_stale_overrides {
+    let transfer_refs = if include_transfers {
+        collect_transfer_candidates(&config, active_config.as_ref())
+    } else {
+        Vec::new()
+    };
+
+    if distinct_pairs.is_empty() && !cleared_stale_overrides && transfer_refs.is_empty() {
         return Ok(None);
     }
 
@@ -475,9 +776,91 @@ fn prepare_row_migration(
         active_has_literals,
         overrides_have_literals,
         cleared_stale_overrides,
-        env_vars: env_vars.into_iter().collect(),
-        distinct_secret_count: distinct_pairs.len(),
+        env_vars,
+        distinct_literal_count: distinct_pairs.len(),
+        transfer_refs,
     }))
+}
+
+fn collect_transfer_candidates(
+    config: &SandboxConfig,
+    active_config: Option<&SandboxConfig>,
+) -> Vec<TransferCandidate> {
+    let mut by_key = BTreeMap::<(u8, String), TransferCandidate>::new();
+
+    for candidate_cfg in [Some(config), active_config].into_iter().flatten() {
+        if let Some(secrets) = &candidate_cfg.spec.network.secrets {
+            for entry in &secrets.secrets {
+                if let Some(SecretSource::Store { reference }) = &entry.source {
+                    insert_transfer_candidate(&mut by_key, reference, &entry.env_var);
+                }
+            }
+        }
+        if let Some(proxy) = &candidate_cfg.spec.network.outbound_proxy {
+            collect_proxy_transfer_candidate(&mut by_key, proxy);
+        }
+    }
+
+    if let Some(overrides) = &config.caller_config_overrides {
+        if let Some(entries) = overrides
+            .spec
+            .network
+            .secrets
+            .as_ref()
+            .and_then(|secrets| secrets.get_secrets())
+        {
+            for entry in entries {
+                if let Some(SecretSource::Store { reference }) = &entry.source {
+                    insert_transfer_candidate(&mut by_key, reference, &entry.env_var);
+                }
+            }
+        }
+        if let Some(Some(proxy)) = &overrides.spec.network.outbound_proxy {
+            collect_proxy_transfer_candidate(&mut by_key, proxy);
+        }
+    }
+
+    by_key.into_values().collect()
+}
+
+fn collect_proxy_transfer_candidate(
+    by_key: &mut BTreeMap<(u8, String), TransferCandidate>,
+    proxy: &OutboundProxy,
+) {
+    let password = match proxy {
+        OutboundProxy::HttpConnect {
+            credentials: Some(credentials),
+            ..
+        } => Some(&credentials.password),
+        OutboundProxy::Socks5 {
+            credentials: Some(credentials),
+            ..
+        } => Some(&credentials.password),
+        _ => None,
+    };
+
+    if let Some(SecretSource::Store { reference }) = password {
+        insert_transfer_candidate(by_key, reference, "outbound_proxy");
+    }
+}
+
+fn insert_transfer_candidate(
+    by_key: &mut BTreeMap<(u8, String), TransferCandidate>,
+    reference: &str,
+    label: &str,
+) {
+    let namespace = SecretNamespace::for_reference(reference);
+    let ns_key = match namespace {
+        SecretNamespace::User => 0,
+        SecretNamespace::Managed => 1,
+    };
+    by_key
+        .entry((ns_key, reference.to_owned()))
+        .or_insert_with(|| TransferCandidate {
+            namespace,
+            reference: reference.to_owned(),
+            label: label.to_owned(),
+        });
 }
 
 fn collect_literal_secrets(
@@ -575,11 +958,12 @@ fn json_value_contains_literal_secret(value: &Value) -> bool {
 }
 
 async fn stage_and_verify_row(
-    store: SecretStore,
+    target_store: SecretStore,
+    source_store: Option<SecretStore>,
     catalog_uuid: String,
     mut prepared: PreparedRowMigration,
     row: &sandbox_entity::Model,
-) -> MicrosandboxResult<StagedRowUpdate> {
+) -> MicrosandboxResult<Option<StagedRowUpdate>> {
     let owner_uuid = existing_owner_uuid(
         &prepared.config,
         prepared.active_config.as_ref(),
@@ -587,21 +971,30 @@ async fn stage_and_verify_row(
     )
     .unwrap_or_else(random_uuid_v4);
 
-    let (prepared, staged, staged_count) = task::spawn_blocking(move || {
-        let mut staged_refs = Vec::new();
+    let (
+        prepared,
+        target_store,
+        written_target_entries,
+        source_managed_to_cleanup,
+        env_vars,
+        migrated_count,
+    ) = task::spawn_blocking(move || {
+        let mut written_target_entries = Vec::<(SecretNamespace, String)>::new();
+        let mut source_managed_to_cleanup = Vec::<String>::new();
         let mut ref_by_pair = BTreeMap::<(String, String), String>::new();
+        let mut env_vars = prepared.env_vars.clone();
 
         let result = (|| -> MicrosandboxResult<()> {
             if prepared.config_has_literals
                 && let Some(secrets) = prepared.config.spec.network.secrets.as_mut()
             {
                 stage_and_verify_entries(
-                    &store,
+                    &target_store,
                     &catalog_uuid,
                     &owner_uuid,
                     &mut secrets.secrets,
                     &mut ref_by_pair,
-                    &mut staged_refs,
+                    &mut written_target_entries,
                 )?;
             }
 
@@ -610,12 +1003,12 @@ async fn stage_and_verify_row(
                 && let Some(secrets) = active.spec.network.secrets.as_mut()
             {
                 stage_and_verify_entries(
-                    &store,
+                    &target_store,
                     &catalog_uuid,
                     &owner_uuid,
                     &mut secrets.secrets,
                     &mut ref_by_pair,
-                    &mut staged_refs,
+                    &mut written_target_entries,
                 )?;
             }
 
@@ -626,32 +1019,122 @@ async fn stage_and_verify_row(
             {
                 let mut updated = existing.to_vec();
                 stage_and_verify_entries(
-                    &store,
+                    &target_store,
                     &catalog_uuid,
                     &owner_uuid,
                     &mut updated,
                     &mut ref_by_pair,
-                    &mut staged_refs,
+                    &mut written_target_entries,
                 )?;
                 *secrets_patch = secrets_patch.clone().replace_secrets(updated);
+            }
+
+            if let Some(source) = &source_store {
+                for candidate in &prepared.transfer_refs {
+                    let already_in_target = target_store
+                        .get(candidate.namespace, &candidate.reference)
+                        .map_err(|error| {
+                            MicrosandboxError::Custom(format!(
+                                "failed to check `{}` in target {} store: {error}",
+                                candidate.reference,
+                                target_store.mode()
+                            ))
+                        })?
+                        .is_some();
+                    if already_in_target {
+                        continue;
+                    }
+
+                    let value = source
+                        .get(candidate.namespace, &candidate.reference)
+                        .map_err(|error| {
+                            MicrosandboxError::Custom(format!(
+                                "failed to read `{}` from source {} store: {error}",
+                                candidate.reference,
+                                source.mode()
+                            ))
+                        })?
+                        .ok_or_else(|| {
+                            MicrosandboxError::Custom(format!(
+                                "secret store reference `{}` was not found in either {} or {} store",
+                                candidate.reference,
+                                target_store.mode(),
+                                source.mode()
+                            ))
+                        })?;
+
+                    written_target_entries.push((candidate.namespace, candidate.reference.clone()));
+
+                    target_store
+                        .set(candidate.namespace, &candidate.reference, value.as_slice())
+                        .map_err(|error| {
+                            MicrosandboxError::Custom(format!(
+                                "failed to write `{}` to target {} store: {error}",
+                                candidate.reference,
+                                target_store.mode()
+                            ))
+                        })?;
+
+                    let readback = target_store
+                        .get(candidate.namespace, &candidate.reference)
+                        .map_err(|error| {
+                            MicrosandboxError::Custom(format!(
+                                "failed to verify `{}` in target {} store: {error}",
+                                candidate.reference,
+                                target_store.mode()
+                            ))
+                        })?
+                        .ok_or_else(|| {
+                            MicrosandboxError::Custom(format!(
+                                "transferred secret `{}` was missing on read-back verification",
+                                candidate.reference
+                            ))
+                        })?;
+                    if readback.as_slice() != value.as_slice() {
+                        return Err(MicrosandboxError::Custom(format!(
+                            "transferred secret `{}` failed read-back verification",
+                            candidate.reference
+                        )));
+                    }
+
+                    env_vars.insert(candidate.label.clone());
+                    if candidate.namespace == SecretNamespace::Managed {
+                        source_managed_to_cleanup.push(candidate.reference.clone());
+                    }
+                }
             }
 
             Ok(())
         })();
 
         if let Err(error) = result {
-            ManagedSecretStore::new(store).remove_sync(&staged_refs);
+            remove_target_entries_sync(&target_store, &written_target_entries);
             return Err(error);
         }
 
-        let staged_count = staged_refs.len();
-        let staged = StagedManagedSecrets::new(store, staged_refs);
-        Ok((prepared, staged, staged_count))
+        let migrated_count = written_target_entries.len();
+        Ok((
+            prepared,
+            target_store,
+            written_target_entries,
+            source_managed_to_cleanup,
+            env_vars.into_iter().collect::<Vec<_>>(),
+            migrated_count,
+        ))
     })
     .await
     .map_err(|error| {
         MicrosandboxError::Runtime(format!("secret migration staging task failed: {error}"))
     })??;
+
+    let needs_db_update = prepared.config_has_literals
+        || prepared.active_has_literals
+        || prepared.overrides_have_literals
+        || prepared.cleared_stale_overrides;
+
+    if !needs_db_update && migrated_count == 0 {
+        return Ok(None);
+    }
 
     let new_config_json = if prepared.config_has_literals {
         serde_json::to_string(&prepared.config)?
@@ -681,13 +1164,17 @@ async fn stage_and_verify_row(
         row.caller_config_overrides.clone()
     };
 
-    Ok(StagedRowUpdate {
+    Ok(Some(StagedRowUpdate {
+        needs_db_update,
         new_config_json,
         new_active_json,
         new_overrides_json,
-        staged,
-        staged_count,
-    })
+        target_store,
+        written_target_entries,
+        source_managed_to_cleanup,
+        migrated_count,
+        env_vars,
+    }))
 }
 
 fn stage_and_verify_entries(
@@ -696,7 +1183,7 @@ fn stage_and_verify_entries(
     owner_uuid: &str,
     entries: &mut [SecretEntry],
     ref_by_pair: &mut BTreeMap<(String, String), String>,
-    staged_refs: &mut Vec<String>,
+    written_target_entries: &mut Vec<(SecretNamespace, String)>,
 ) -> MicrosandboxResult<()> {
     for entry in entries.iter_mut() {
         if entry.value.is_empty() {
@@ -718,7 +1205,7 @@ fn stage_and_verify_entries(
 
         let reference = format_managed_reference(catalog_uuid, owner_uuid, &random_uuid_v4());
         // Track before writing so rollback removes any file left behind if post-publish sync fails.
-        staged_refs.push(reference.clone());
+        written_target_entries.push((SecretNamespace::Managed, reference.clone()));
 
         store
             .set(SecretNamespace::Managed, &reference, entry.value.as_bytes())
@@ -748,6 +1235,29 @@ fn stage_and_verify_entries(
     }
 
     Ok(())
+}
+
+async fn rollback_target_writes(store: SecretStore, entries: Vec<(SecretNamespace, String)>) {
+    if entries.is_empty() {
+        return;
+    }
+
+    let _ = task::spawn_blocking(move || {
+        remove_target_entries_sync(&store, &entries);
+    })
+    .await;
+}
+
+fn remove_target_entries_sync(store: &SecretStore, entries: &[(SecretNamespace, String)]) {
+    for (namespace, reference) in entries {
+        if let Err(error) = store.remove(*namespace, reference) {
+            tracing::warn!(
+                reference = %reference,
+                %error,
+                "failed to roll back newly written secret entry"
+            );
+        }
+    }
 }
 
 async fn commit_row_cas(
@@ -859,7 +1369,9 @@ async fn compact_catalog(write_db: &DbWriteConnection) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::{fs, path::Path, time::Duration};
 
     use microsandbox_db::entity::sandbox::{self as sandbox_entity, SandboxStatus};
     use microsandbox_types::{
@@ -870,10 +1382,12 @@ mod tests {
 
     use super::{
         LegacySecretInventory, SecretMigrationOptions, SecretMigrationStatus, commit_row_cas,
-        prepare_row_migration, stage_and_verify_row,
+        prepare_row_migration, rollback_target_writes, stage_and_verify_row,
     };
     use crate::{
-        context::LocalContext, sandbox::SandboxConfig, secret_store::backend::SecretStore,
+        context::LocalContext,
+        sandbox::SandboxConfig,
+        secret_store::backend::{SecretStore, SecretStoreMode},
     };
 
     fn literal_entry(env_var: &str, value: &str) -> SecretEntry {
@@ -937,9 +1451,10 @@ mod tests {
             updated_at: None,
         };
 
-        let prepared = prepare_row_migration(&row).unwrap().unwrap();
+        let prepared = prepare_row_migration(&row, false).unwrap().unwrap();
         let err = stage_and_verify_row(
             store,
+            None,
             "00000000-0000-4000-8000-000000000001".to_string(),
             prepared,
             &row,
@@ -975,7 +1490,7 @@ mod tests {
 
         let inserted = sandbox_entity::ActiveModel {
             name: Set("cas-race".to_string()),
-            config: Set(config_json.clone()),
+            config: Set(config_json),
             status: Set(SandboxStatus::Stopped),
             ..Default::default()
         }
@@ -983,14 +1498,16 @@ mod tests {
         .await
         .unwrap();
 
-        let prepared = prepare_row_migration(&inserted).unwrap().unwrap();
+        let prepared = prepare_row_migration(&inserted, false).unwrap().unwrap();
         let update = stage_and_verify_row(
             store,
+            None,
             local.catalog_uuid().await.unwrap(),
             prepared,
             &inserted,
         )
         .await
+        .unwrap()
         .unwrap();
         assert_eq!(count_managed_files(&secrets_dir), 1);
 
@@ -1012,23 +1529,97 @@ mod tests {
             .unwrap();
         assert!(!committed);
 
-        update.staged.rollback().await;
+        rollback_target_writes(update.target_store, update.written_target_entries).await;
         assert_eq!(count_managed_files(&secrets_dir), 0);
-
-        // Sanity-check options defaults and empty-catalog dry-run behavior.
-        let opts = SecretMigrationOptions {
-            sandbox: Some("missing".to_string()),
-            dry_run: true,
-        };
-        assert_eq!(opts.sandbox.as_deref(), Some("missing"));
-        assert_ne!(
-            SecretMigrationStatus::Skipped,
-            SecretMigrationStatus::Migrated
-        );
     }
 
     #[tokio::test]
-    async fn legacy_inventory_scan_is_read_only_and_counts_legacy_rows() {
+    async fn migration_waits_for_sandbox_transition_guard_and_reloads_post_start_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let local = LocalContext::builder()
+            .home(&home)
+            .config_path(dir.path().join("config.json"))
+            .build()
+            .unwrap();
+        let pools = local.db().await.unwrap();
+
+        let mut config = SandboxConfig::default();
+        config.spec.name = "booting-box".to_string();
+        config.spec.network.secrets = Some(SecretsConfig {
+            secrets: vec![literal_entry("API_KEY", "boot-race-secret")],
+            ..Default::default()
+        });
+        let config_json = serde_json::to_string(&config).unwrap();
+
+        let inserted = sandbox_entity::ActiveModel {
+            name: Set("booting-box".to_string()),
+            config: Set(config_json.clone()),
+            status: Set(SandboxStatus::Stopped),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+
+        // Hold the sandbox transition guard just like `Sandbox::start` does during boot.
+        let guard = LocalContext::acquire_sandbox_transition_guard(
+            &local.config().run_dir(),
+            "booting-box",
+        )
+        .await
+        .unwrap();
+
+        let local_for_task = local.clone();
+        let migrate_task = tokio::spawn(async move {
+            local_for_task
+                .migrate_secrets(&SecretMigrationOptions {
+                    sandbox: Some("booting-box".to_string()),
+                    to: Some(SecretStoreMode::File),
+                    dry_run: false,
+                })
+                .await
+        });
+
+        // Migration must remain blocked while start holds the transition guard.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!migrate_task.is_finished());
+
+        // Simulate start finishing and writing plaintext `active_config`, then releasing the guard.
+        sandbox_entity::Entity::update_many()
+            .col_expr(
+                sandbox_entity::Column::ActiveConfig,
+                sea_orm::sea_query::Expr::value(Some(config_json)),
+            )
+            .col_expr(
+                sandbox_entity::Column::Status,
+                sea_orm::sea_query::Expr::value(SandboxStatus::Running),
+            )
+            .filter(sandbox_entity::Column::Id.eq(inserted.id))
+            .exec(pools.write())
+            .await
+            .unwrap();
+        drop(guard);
+
+        let report = migrate_task.await.unwrap().unwrap();
+        assert_eq!(report.sandboxes_migrated, 1);
+        assert_eq!(report.sandboxes[0].status, SecretMigrationStatus::Migrated);
+
+        // Reloaded row migrated BOTH `config` and the newly written `active_config`.
+        let final_row = sandbox_entity::Entity::find_by_id(inserted.id)
+            .one(pools.read())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!final_row.config.contains("boot-race-secret"));
+        let active = final_row.active_config.as_deref().unwrap();
+        assert!(active.contains("msb-managed/"));
+        assert!(!active.contains("boot-race-secret"));
+    }
+
+    #[tokio::test]
+    async fn legacy_inventory_scan_is_read_only_and_does_not_repair_permissions() {
         let empty = tempfile::tempdir().unwrap();
         let inventory = LegacySecretInventory::scan_home(empty.path())
             .await
@@ -1064,9 +1655,22 @@ mod tests {
         .insert(pools.write())
         .await
         .unwrap();
+        drop(local);
+
+        #[cfg(unix)]
+        let db_path = home.join("db").join("msb.db");
+        #[cfg(unix)]
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
 
         let inventory = LegacySecretInventory::scan_home(&home).await.unwrap();
         assert_eq!(inventory.sandboxes, 1);
         assert_eq!(inventory.secrets, 2);
+
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "read-only legacy scan must not mutate catalog file permissions"
+        );
     }
 }

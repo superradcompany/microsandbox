@@ -45,14 +45,6 @@ pub(crate) struct LocalManagedSecrets<'a> {
 //--------------------------------------------------------------------------------------------------
 
 impl StagedManagedSecrets {
-    /// Create a staged set armed to roll back `references` in `store` on drop or explicit rollback.
-    pub(super) fn new(store: SecretStore, references: Vec<String>) -> Self {
-        Self {
-            store: Some(store),
-            references,
-        }
-    }
-
     /// Create an empty staged set that performs no store writes or cleanup.
     pub(crate) const fn empty() -> Self {
         Self {
@@ -125,7 +117,7 @@ impl ManagedSecretStore {
         .await;
     }
 
-    pub(super) fn remove_sync(&self, refs: &[String]) {
+    fn remove_sync(&self, refs: &[String]) {
         for reference in refs {
             if !SecretStore::is_managed_reference(reference) {
                 continue;

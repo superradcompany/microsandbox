@@ -17,6 +17,7 @@ mod resolver;
 // Re-Exports
 //--------------------------------------------------------------------------------------------------
 
+pub use backend::SecretStoreMode;
 pub use host::HostSecretStore;
 #[cfg(feature = "local")]
 #[doc(hidden)]
@@ -28,7 +29,7 @@ pub use migrate::{
 };
 
 #[cfg(feature = "local")]
-pub(crate) use backend::{SecretStore, SecretStoreMode};
+pub(crate) use backend::SecretStore;
 #[cfg(feature = "local")]
 pub(crate) use managed::{LocalManagedSecrets, ManagedSecretStore, StagedManagedSecrets};
 #[cfg(feature = "local")]

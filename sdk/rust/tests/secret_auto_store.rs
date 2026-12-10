@@ -661,6 +661,7 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
     let preview = local
         .migrate_secrets(&SecretMigrationOptions {
             sandbox: None,
+            to: None,
             dry_run: true,
         })
         .await
@@ -680,6 +681,7 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
     let single = local
         .migrate_secrets(&SecretMigrationOptions {
             sandbox: Some("a-legacy-stopped".to_string()),
+            to: None,
             dry_run: false,
         })
         .await
@@ -707,6 +709,7 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
     let full = local
         .migrate_secrets(&SecretMigrationOptions {
             sandbox: None,
+            to: None,
             dry_run: false,
         })
         .await
@@ -743,6 +746,7 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
     let missing_err = local
         .migrate_secrets(&SecretMigrationOptions {
             sandbox: Some("does-not-exist".to_string()),
+            to: None,
             dry_run: false,
         })
         .await
@@ -758,6 +762,7 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
     let compacted = local
         .migrate_secrets(&SecretMigrationOptions {
             sandbox: None,
+            to: None,
             dry_run: false,
         })
         .await

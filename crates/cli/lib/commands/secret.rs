@@ -3,9 +3,10 @@
 use std::io::Read;
 
 use anyhow::Context;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use microsandbox::{
     HostSecretStore, SecretMigrationOptions, SecretMigrationReport, SecretMigrationStatus,
+    SecretStoreMode,
 };
 use zeroize::Zeroizing;
 
@@ -57,12 +58,28 @@ pub struct SecretRemoveArgs {
     pub reference: String,
 }
 
+/// Target host secret-store backend for `msb secret migrate --to`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SecretStoreArg {
+    /// OS credential store (macOS Keychain, Windows Credential Manager, Linux Secret Service).
+    Keyring,
+
+    /// Owner-private file store under `$MSB_HOME/secrets/`.
+    File,
+}
+
 /// Arguments for `msb secret migrate`.
 #[derive(Debug, Args)]
 pub struct SecretMigrateArgs {
     /// Migrate only the named sandbox instead of the entire local catalog.
     #[arg(long, value_name = "NAME")]
     pub sandbox: Option<String>,
+
+    /// Target host secret store (`keyring` or `file`); defaults to the active store.
+    ///
+    /// Does not modify `config.json`.
+    #[arg(long, value_name = "STORE", value_enum)]
+    pub to: Option<SecretStoreArg>,
 
     /// Preview eligible sandboxes and secret entries without modifying the store or catalog.
     #[arg(long)]
@@ -71,6 +88,19 @@ pub struct SecretMigrateArgs {
     /// Output a structured report (json).
     #[arg(long, value_name = "FORMAT", value_enum)]
     pub format: Option<OutputFormat>,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl From<SecretStoreArg> for SecretStoreMode {
+    fn from(arg: SecretStoreArg) -> Self {
+        match arg {
+            SecretStoreArg::Keyring => Self::Keyring,
+            SecretStoreArg::File => Self::File,
+        }
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -108,8 +138,10 @@ fn run_remove(args: SecretRemoveArgs) -> anyhow::Result<()> {
 async fn run_migrate(args: SecretMigrateArgs) -> anyhow::Result<()> {
     let backend = common::resolve_local_backend()?;
     let local = common::local_backend_ref(&backend)?;
+    let requested_to = args.to.map(SecretStoreMode::from);
     let options = SecretMigrationOptions {
         sandbox: args.sandbox,
+        to: requested_to,
         dry_run: args.dry_run,
     };
 
@@ -118,7 +150,7 @@ async fn run_migrate(args: SecretMigrateArgs) -> anyhow::Result<()> {
     if args.format == Some(OutputFormat::Json) {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        render_migration_report(&report);
+        render_migration_report(&report, requested_to);
     }
 
     if report.has_failures() {
@@ -131,7 +163,7 @@ async fn run_migrate(args: SecretMigrateArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn render_migration_report(report: &SecretMigrationReport) {
+fn render_migration_report(report: &SecretMigrationReport, requested_to: Option<SecretStoreMode>) {
     let summary = format!(
         "{} sandbox(es) scanned, {} {}, {} unchanged, {} skipped, {} failed ({} secret(s), store: {})",
         report.sandboxes_scanned,
@@ -201,6 +233,22 @@ fn render_migration_report(report: &SecretMigrationReport) {
                 "stop running sandboxes and re-run `msb secret migrate` to finish compacting",
             )],
         );
+    }
+
+    if let Some(target) = requested_to
+        && !report.dry_run
+        && report.secrets_migrated > 0
+        && SecretStoreMode::from_env().ok() != Some(target)
+    {
+        let hint = match target {
+            SecretStoreMode::File => {
+                "set MSB_SECRET_STORE=file when running sandboxes that use these secrets"
+            }
+            SecretStoreMode::Keyring => {
+                "unset MSB_SECRET_STORE (or set MSB_SECRET_STORE=keyring) when running sandboxes that use these secrets"
+            }
+        };
+        ui::notice("Next step", hint);
     }
 }
 

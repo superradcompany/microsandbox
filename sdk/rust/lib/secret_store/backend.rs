@@ -8,6 +8,7 @@ use std::{
 };
 
 use microsandbox_utils::{SECRETS_SUBDIR, resolve_home};
+use serde::{Deserialize, Serialize};
 #[cfg(feature = "local")]
 use zeroize::Zeroizing;
 
@@ -36,8 +37,9 @@ pub(crate) const MANAGED_REFERENCE_PREFIX: &str = "msb-managed/";
 //--------------------------------------------------------------------------------------------------
 
 /// Host secret-store backend selected for the process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SecretStoreMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretStoreMode {
     /// OS credential store (macOS Keychain, Linux Secret Service, Windows Credential Manager).
     Keyring,
 
@@ -77,13 +79,22 @@ enum SecretStoreBackend {
 
 impl SecretStoreMode {
     /// Parse the selected mode from `MSB_SECRET_STORE`, defaulting to OS keyring.
-    pub(crate) fn from_env() -> MicrosandboxResult<Self> {
+    pub fn from_env() -> MicrosandboxResult<Self> {
         match env::var(SECRET_STORE_ENV_VAR) {
             Ok(value) => value.parse(),
             Err(VarError::NotPresent) => Ok(Self::Keyring),
             Err(VarError::NotUnicode(_)) => Err(MicrosandboxError::InvalidConfig(format!(
                 "{SECRET_STORE_ENV_VAR} must be valid UTF-8 (`keyring` or `file`)"
             ))),
+        }
+    }
+
+    /// Return the alternate host secret-store backend.
+    #[cfg(feature = "local")]
+    pub(crate) const fn other(self) -> Self {
+        match self {
+            Self::Keyring => Self::File,
+            Self::File => Self::Keyring,
         }
     }
 }
@@ -140,7 +151,16 @@ impl SecretStore {
     /// Construct a store using `MSB_SECRET_STORE` and an explicit `secrets/` directory.
     #[cfg(feature = "local")]
     pub(crate) fn from_env_with_secrets_dir(secrets_dir: PathBuf) -> MicrosandboxResult<Self> {
-        let backend = match SecretStoreMode::from_env()? {
+        Self::for_mode_with_secrets_dir(SecretStoreMode::from_env()?, secrets_dir)
+    }
+
+    /// Construct a store for an explicit backend `mode` and `secrets/` directory.
+    #[cfg(feature = "local")]
+    pub(crate) fn for_mode_with_secrets_dir(
+        mode: SecretStoreMode,
+        secrets_dir: PathBuf,
+    ) -> MicrosandboxResult<Self> {
+        let backend = match mode {
             SecretStoreMode::Keyring => SecretStoreBackend::Keyring {
                 secrets_dir: anchor_secrets_dir(secrets_dir).ok(),
             },
