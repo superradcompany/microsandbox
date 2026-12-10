@@ -5,15 +5,13 @@ keywords: ["sandbox services", "public URL", "expose port", "microsandbox cloud"
 icon: "globe"
 ---
 
-<Tooltip tip="Available only on microsandbox cloud; on the local backend, every Service call and msb service command fails with an unsupported error (`ErrCloudOnly` in Go)."><span className="msb-badge-cloud">Cloud-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+A Service gives a port on a managed cloud sandbox a public HTTPS URL. The URL stays the same when you move the Service to another sandbox or port.
 
-A Service gives a sandbox port a public HTTPS URL. Requests to the URL go to the Service's target: one sandbox and port. The URL is `https://<slug>.<domain>` and stays the same when you change the target.
+To reach an application in a local sandbox from your host, use [port mapping](/networking/overview#port-mapping).
 
 ## Create a Service
 
-Select a remote destination with `MSB_BACKEND=remote` or a remote profile.
-
-Start the target sandbox, then create the Service:
+[Connect to managed cloud](/cloud/overview) and start your application in a running sandbox. In this example, the sandbox is named `my-sandbox` and the application listens on port `8080` at `0.0.0.0` or `127.0.0.1`.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -62,9 +60,11 @@ msb service create my-app --target my-sandbox:8080
 ```
 </CodeGroup>
 
-Slugs contain 3–63 lowercase letters, digits, and single hyphens, and cannot start or end with a hyphen. Repeating a create with the same slug and target returns the existing Service while it is enabled.
+Open the returned HTTPS URL to check that your application responds. If you see a browser notice on the Free plan, continue through it to reach your application.
 
-Service URLs are public, so add authentication in your application when needed.
+The slug (`my-app` in this example) becomes part of the URL. Use 3–63 lowercase letters, digits, and single hyphens. Start and end with a letter or digit. Repeating a create with the same slug and target returns the existing Service while it is enabled.
+
+Service URLs are public. Add authentication in your application if access should be restricted.
 
 ## Move, disable, or enable a Service
 
@@ -122,259 +122,46 @@ msb service enable my-app
 ```
 </CodeGroup>
 
-Enabling or disabling a detached Service fails with [`service_detached`](/sdk/errors#service-changes); set a target instead.
+Set a new target to enable a detached Service.
 
 If the target sandbox stops or fails, an enabled Service is disabled automatically and keeps its target. It stays disabled when the sandbox starts again until you enable it or set a new target. If the target sandbox is removed, the Service becomes detached and keeps its slug.
 
-## Handle requests
+## Inspect, list, or remove a Service
 
-In the sandbox, your application must listen on the target port at `0.0.0.0` or `127.0.0.1`. Services support HTTP, WebSocket, and server-sent events (SSE). Set your own timeouts for slow responses, and keep long-lived connections active. Your application receives the original method, path, query, and body, plus these headers:
+<span id="get-a-service" />
 
-- `Host`: the Service hostname
-- `X-Forwarded-Host`: the Service hostname
-- `X-Forwarded-Proto`: `https`
-- `X-Forwarded-For`: the client IP address
+Inspect a Service by slug to see its URL, status, target, and timestamps. SDK Service objects reflect the state when they were fetched. Refresh the object to get a current copy.
 
-Microsandbox sets these headers itself and replaces any copies the client sent, so your application can trust them. Header names starting with `msb-` or `x-msb-`, and cookies named `msb_*` or `__Host-msb_*`, are reserved for Microsandbox: they never reach your application, and your responses cannot set those cookies.
+<span id="list-services" />
 
-On the Free plan, a browser's first visit shows a notice page before your application. Automated browsers, such as end-to-end tests, can skip it by sending an `msb-skip-browser-warning` header with any value.
+Lists include disabled and detached Services in slug order. Filter by sandbox to see its Services. SDK lists use cursor pagination. The CLI lists all matching Services.
 
-## Error responses
-
-When Microsandbox answers instead of your application, the response has an `x-msb-error` header. Microsandbox removes this header from your application's responses, so it always means Microsandbox answered. The body is JSON with the same code in `error.code`, or an HTML page when the client asks for `text/html`.
-
-| Status | `x-msb-error` | Meaning | What to do |
-|--------|---------------|---------|------------|
-| `404` | `not_found` | The Service does not exist, or is disabled or detached. | Check the URL. Enable the Service or set a target. |
-| `429` | `service_busy_inflight` | The target sandbox has too many requests in progress. | Retry with backoff, or spread traffic across more sandboxes. |
-| `431` | `request_header_too_large` | The request headers are too large. | Send fewer or smaller headers. |
-| `502` | `port_closed` | Nothing is listening on the target port. | Start your application on that port. |
-| `502` | `guest_closed` | Your application closed the connection or sent an invalid HTTP response. | Check your application's logs. |
-| `503` | `no_target` | The target sandbox was removed. | Set a new target. |
-| `503` | `sandbox_not_running` | The target sandbox is not running. | Start the sandbox, then enable the Service. |
-| `503` | `service_unavailable` | Microsandbox cannot serve the request right now. | Retry. If `Retry-After` is set, wait that many seconds first. |
-| `504` | `upstream_timeout` | The target port did not accept the connection within 10 seconds. | Retry. If it persists, check that your application is running and not overloaded. |
-
-## Get a Service
-
-Get a Service by its slug to read its URL, status, target, and when it was created and last changed. A Service object holds the state from the response that returned it; `refresh` returns a current copy.
-
-<CodeGroup>
-```typescript TypeScript
-let svc = await Service.get("my-app");
-console.log(svc.url, svc.status, svc.updatedAt);
-svc = await svc.refresh();
-```
-
-```rust Rust
-let svc = Service::get("my-app").await?;
-println!("{} {:?} {}", svc.url(), svc.status(), svc.updated_at());
-let svc = svc.refresh().await?;
-```
-
-```python Python
-svc = await Service.get("my-app")
-print(svc.url, svc.status, svc.updated_at)
-svc = await svc.refresh()
-```
-
-```go Go
-svc, err := m.GetService(ctx, "my-app")
-if err != nil {
-    return err
-}
-fmt.Println(svc.URL(), svc.Status(), svc.UpdatedAt())
-if svc, err = svc.Refresh(ctx); err != nil {
-    return err
-}
-```
-
-```ruby Ruby
-svc = Microsandbox::Service.get("my-app")
-puts [svc.url, svc.status, svc.updated_at]
-svc = svc.refresh
-```
-
-```bash CLI
+```bash
 msb service inspect my-app
-msb service inspect my-app --format json
-```
-</CodeGroup>
-
-## List Services
-
-Lists are in slug order and include disabled and detached Services. Filter by sandbox to find its Services.
-
-<CodeGroup>
-```typescript TypeScript
-const page = await Service.listWith((l) => l.sandbox("new-sandbox"));
+msb service ls --sandbox my-sandbox
 ```
 
-```rust Rust
-let page = Service::list_with(|l| l.sandbox("new-sandbox")).await?;
-```
+<span id="remove-a-service" />
 
-```python Python
-page = await Service.list_with(sandbox="new-sandbox")
-```
+Run `msb service remove my-app` to remove the Service and release its slug. See the [CLI reference](/cli/service-commands) and the SDK references for [TypeScript](/sdk/typescript/services), [Rust](/sdk/rust/services), [Python](/sdk/python/services), [Go](/sdk/go/services), and [Ruby](/sdk/ruby/services) for options and signatures.
 
-```go Go
-page, err := m.ListServicesWith(ctx, m.WithServiceListSandbox("new-sandbox"))
-```
+## Troubleshoot a Service
 
-```ruby Ruby
-page = Microsandbox::Service.list(sandbox: "new-sandbox")
-```
+<span id="when-a-change-fails" />
 
-```bash CLI
-msb service ls --sandbox new-sandbox
-```
-</CodeGroup>
+If a command times out while changing a Service, inspect it before retrying. The change may already have taken effect. See [handling Service changes](/sdk/errors#service-changes) for SDK and CLI errors.
 
-The SDKs return one page at a time: 20 Services by default, up to 100 with a limit. Pass a page's next cursor to get the following page; the last page has none. `msb service ls` lists every Service.
+<span id="error-responses" />
 
-<CodeGroup>
-```typescript TypeScript
-let cursor: string | undefined;
-do {
-  const page = await Service.listWith((l) => (cursor ? l.cursor(cursor) : l));
-  for (const svc of page.services) console.log(svc.slug, svc.url);
-  cursor = page.nextCursor;
-} while (cursor);
-```
+If the public URL fails, check that the Service is enabled, the sandbox is running, and the application is listening on the target port. An `x-msb-error` response header means Microsandbox returned the error. Look up the code in [Service gateway errors](/api-reference/overview#service-gateway-errors).
 
-```rust Rust
-let mut cursor: Option<String> = None;
-loop {
-    let page = Service::list_with(|l| match cursor.take() {
-        Some(next) => l.cursor(next),
-        None => l,
-    })
-    .await?;
-    for svc in &page.services {
-        println!("{} {}", svc.slug(), svc.url());
-    }
-    cursor = page.next_cursor;
-    if cursor.is_none() {
-        break;
-    }
-}
-```
+## Cloud details
 
-```python Python
-cursor = None
-while True:
-    page = await Service.list_with(cursor=cursor)
-    for svc in page.services:
-        print(svc.slug, svc.url)
-    cursor = page.next_cursor
-    if cursor is None:
-        break
-```
+<span id="handle-requests" />
+<span id="limits" />
 
-```go Go
-var opts []m.ServiceListOption
-for {
-    page, err := m.ListServicesWith(ctx, opts...)
-    if err != nil {
-        return err
-    }
-    for _, svc := range page.Services {
-        fmt.Println(svc.Slug(), svc.URL())
-    }
-    if page.NextCursor == nil {
-        break
-    }
-    opts = []m.ServiceListOption{m.WithServiceListCursor(*page.NextCursor)}
-}
-```
+See [Managed Cloud Services](/cloud/services) for supported protocols, request forwarding, and quotas.
 
-```ruby Ruby
-cursor = nil
-loop do
-  page = Microsandbox::Service.list(cursor: cursor)
-  page.fetch("services").each { |svc| puts [svc.slug, svc.url] }
-  cursor = page.fetch("next_cursor")
-  break unless cursor
-end
-```
+<span id="audit-events" />
 
-```bash CLI
-msb service ls --format json
-```
-</CodeGroup>
-
-## Remove a Service
-
-Removing a Service releases its slug.
-
-<CodeGroup>
-```typescript TypeScript
-await svc.remove();
-```
-
-```rust Rust
-svc.remove().await?;
-```
-
-```python Python
-await svc.remove()
-```
-
-```go Go
-err := svc.Remove(ctx)
-```
-
-```ruby Ruby
-svc.remove
-```
-
-```bash CLI
-msb service remove my-app
-```
-</CodeGroup>
-
-## When a change fails
-
-Service changes do not retry automatically. See [Service changes](/sdk/errors#service-changes) for error handling and unknown outcomes.
-
-## Audit events
-
-Each committed Service change records one event in the organization's audit log. A change that is already in effect records nothing.
-
-Read Service events with the audit-log API. Authenticate with an API key.
-
-```http
-GET /v1/events?event_type=service_created
-```
-
-You can also filter with `since`, `until`, `cursor`, and `limit`. Each event has `id`, `org_id`, `category` (`audit`), `event_type`, `actor`, `payload`, and `timestamp`.
-
-| Event type | Payload keys |
-| --- | --- |
-| `service_created` | `slug`, `sandbox_id`, `port` |
-| `service_rotated` | `slug`, `from_sandbox_id`, `to_sandbox_id`, `port` |
-| `service_disabled` | `slug`, `sandbox_id` |
-| `service_enabled` | `slug`, `sandbox_id` |
-| `service_deleted` | `slug`, `sandbox_id` |
-
-Every payload also has `org_id`. A `service_rotated` event means the Service was pointed at a new target. Its `from_sandbox_id` is `null` when the Service had no target.
-
-On `service_deleted`, `sandbox_id` is `null` when the Service was detached.
-
-Events contain sandbox IDs, not sandbox names. Automatically disabling a Service when its target sandbox stops or fails records a `service_disabled` event. Deleting a target sandbox automatically detaches its Service without recording a `service_*` event.
-
-## Limits
-
-<Accordion title="Service limits">
-
-| Limit | Free plan | Paid plans |
-| --- | --- | --- |
-| Services per organization | 100 | 1,000 |
-| Services per sandbox | 20 | 20 |
-
-You can request a higher limit for your organization. If a limit drops below your current usage, existing Services keep working; creating a Service, or moving one to a sandbox at its limit, is refused until you are under it.
-
-Going over these limits fails with `service_quota_exceeded` or `sandbox_service_limit_exceeded` (see [Service changes](/sdk/errors#service-changes)). Disabled Services count toward both limits, and detached Services count toward the organization limit.
-
-</Accordion>
+See [Audit logs](/cloud/audit-logs) to review changes in your organization.

@@ -393,6 +393,179 @@
         ]
       }
     },
+    "/v1/sandboxes/by-name/{name}/restart": {
+      "post": {
+        "description": "Restart a running sandbox, selected by its organization-scoped name, in place on the worker that runs it.",
+        "operationId": "restart_by_name",
+        "parameters": [
+          {
+            "description": "Sandbox name (unique within the org)",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Kill the sandbox instead of requesting a graceful shutdown.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Stop budget in seconds (1-60). A graceful stop that runs out leaves the sandbox running\nand not restarted, unless its shutdown completes; with force, a kill not confirmed in\ntime fails the restart and the sandbox stops once its VM is down.",
+            "in": "query",
+            "name": "timeout",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxResponse"
+                }
+              }
+            },
+            "description": "Sandbox restarted"
+          },
+          "400": {
+            "description": "Invalid timeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "invalid request",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_api_key",
+                    "message": "unauthorized",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Sandbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "sandbox_not_found",
+                    "message": "resource not found",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Sandbox is not running, another restart or snapshot of it is in progress, it did not stop in time, or it did not come back after the restart; the message says where the sandbox ended up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "sandbox_not_running",
+                    "message": "sandbox is not running on its worker",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Status wait capacity exhausted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "rate_limited",
+                    "message": "too many requests",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Orchestrator unreachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "orchestrator_unreachable",
+                    "message": "orchestrator unreachable",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Restart outcome unconfirmed, or another lifecycle change is in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Restart a sandbox by name",
+        "tags": [
+          "Sandboxes"
+        ]
+      }
+    },
     "/v1/sandboxes/by-name/{name}/start": {
       "post": {
         "description": "Start a sandbox selected by its organization-scoped name.",
@@ -796,7 +969,7 @@
         ]
       },
       "patch": {
-        "description": "Rename a sandbox by updating its display name or slug.",
+        "description": "Rename a sandbox, save next-start resources, or change secrets. Submit one kind of change per request. Resource edits require created or stopped status; disk growth is supported only before the first start. Secrets honor the requested live or next-start policy and return a modification plan.",
         "operationId": "update_sandbox",
         "parameters": [
           {
@@ -814,7 +987,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/UpdateSandboxRequest"
+                "$ref": "#/components/schemas/PatchSandboxRequest"
               }
             }
           },
@@ -825,14 +998,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SandboxResponse"
+                  "$ref": "#/components/schemas/PatchSandboxResponse"
                 }
               }
             },
-            "description": "Updated sandbox"
+            "description": "Updated sandbox or accepted secret modification plan"
           },
           "400": {
-            "description": "Invalid name/slug",
+            "description": "Invalid or mixed change request",
             "content": {
               "application/json": {
                 "schema": {
@@ -883,7 +1056,7 @@
             }
           },
           "409": {
-            "description": "Name or slug already taken",
+            "description": "Conflicting name, stale resources, unsupported change, or another modification in progress",
             "content": {
               "application/json": {
                 "schema": {
@@ -891,10 +1064,30 @@
                 },
                 "example": {
                   "error": {
-                    "code": "name_already_exists",
-                    "message": "'name' already exists",
+                    "code": "invalid_state_transition",
+                    "message": "Resources changed since this editor was opened. Refresh and try again.",
                     "details": null
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The change could not be confirmed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -906,6 +1099,142 @@
           }
         ],
         "summary": "Update a sandbox",
+        "tags": [
+          "Sandboxes"
+        ]
+      },
+      "put": {
+        "deprecated": true,
+        "description": "Compatibility alias for secret changes. Use PATCH on the same URL; live changes are applied asynchronously.",
+        "operationId": "apply_modification",
+        "parameters": [
+          {
+            "description": "Sandbox ID",
+            "in": "path",
+            "name": "sandbox_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudSandboxModificationApplyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudSandboxModificationPlan"
+                }
+              }
+            },
+            "description": "The change was saved and live application may be pending"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "invalid request",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_api_key",
+                    "message": "unauthorized",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Sandbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "sandbox_not_found",
+                    "message": "resource not found",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another modification is in progress, the plan cannot be applied, or modification is not supported",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "modification_in_progress",
+                    "message": "another change to this sandbox is in progress",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The change could not be confirmed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Accept a sandbox configuration modification",
         "tags": [
           "Sandboxes"
         ]
@@ -1040,6 +1369,307 @@
           }
         ],
         "summary": "Get sandbox metrics",
+        "tags": [
+          "Sandboxes"
+        ]
+      }
+    },
+    "/v1/sandboxes/{sandbox_id}/plan": {
+      "post": {
+        "description": "Classify a secret change against the sandbox without applying it. The request carries no secret value.",
+        "operationId": "plan_modification",
+        "parameters": [
+          {
+            "description": "Sandbox ID",
+            "in": "path",
+            "name": "sandbox_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudSandboxModificationPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudSandboxModificationPlan"
+                }
+              }
+            },
+            "description": "The plan; nothing was changed"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "invalid request",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_api_key",
+                    "message": "unauthorized",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Sandbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "sandbox_not_found",
+                    "message": "resource not found",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Secret modification is not supported",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "modification_unsupported",
+                    "message": "sandbox modification is not supported",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Plan a sandbox secret modification",
+        "tags": [
+          "Sandboxes"
+        ]
+      }
+    },
+    "/v1/sandboxes/{sandbox_id}/restart": {
+      "post": {
+        "description": "Restart a running sandbox in place on the worker that runs it. Start a stopped sandbox instead.",
+        "operationId": "restart_sandbox",
+        "parameters": [
+          {
+            "description": "Sandbox ID",
+            "in": "path",
+            "name": "sandbox_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Kill the sandbox instead of requesting a graceful shutdown.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Stop budget in seconds (1-60). A graceful stop that runs out leaves the sandbox running\nand not restarted, unless its shutdown completes; with force, a kill not confirmed in\ntime fails the restart and the sandbox stops once its VM is down.",
+            "in": "query",
+            "name": "timeout",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxResponse"
+                }
+              }
+            },
+            "description": "Sandbox restarted"
+          },
+          "400": {
+            "description": "Invalid timeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "invalid request",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_api_key",
+                    "message": "unauthorized",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Sandbox not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "sandbox_not_found",
+                    "message": "resource not found",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Sandbox is not running, another restart or snapshot of it is in progress, it did not stop in time, or it did not come back after the restart; the message says where the sandbox ended up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "sandbox_not_running",
+                    "message": "sandbox is not running on its worker",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Status wait capacity exhausted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "rate_limited",
+                    "message": "too many requests",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Orchestrator unreachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "orchestrator_unreachable",
+                    "message": "orchestrator unreachable",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Restart outcome unconfirmed, or another lifecycle change is in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Restart a sandbox",
         "tags": [
           "Sandboxes"
         ]
@@ -2190,6 +2820,165 @@
         ]
       }
     },
+    "/v1/volumes/by-name/{name}": {
+      "delete": {
+        "description": "Schedule an unused named volume for deletion by its organization-scoped name.",
+        "operationId": "delete_volume_by_name",
+        "parameters": [
+          {
+            "description": "Volume name (unique within the org)",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            },
+            "description": "Volume scheduled for deletion"
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_api_key",
+                    "message": "unauthorized",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Volume not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "volume_not_found",
+                    "message": "volume not found",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The volume is in use by a sandbox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "volume is in use by an active sandbox; stop it before deleting",
+                    "details": null
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Delete a volume by name",
+        "tags": [
+          "Volumes"
+        ]
+      },
+      "get": {
+        "description": "Retrieve one named persistent volume by its organization-scoped name, including current usage.",
+        "operationId": "get_volume_by_name",
+        "parameters": [
+          {
+            "description": "Volume name (unique within the org)",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeResponse"
+                }
+              }
+            },
+            "description": "The volume"
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_api_key",
+                    "message": "unauthorized",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Volume not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "volume_not_found",
+                    "message": "volume not found",
+                    "details": null
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Get a volume by name",
+        "tags": [
+          "Volumes"
+        ]
+      }
+    },
     "/v1/volumes/default": {
       "get": {
         "operationId": "get_default",
@@ -2296,8 +3085,8 @@
                 },
                 "example": {
                   "error": {
-                    "code": "sandbox_not_found",
-                    "message": "resource not found",
+                    "code": "volume_not_found",
+                    "message": "volume not found",
                     "details": null
                   }
                 }
@@ -2328,6 +3117,94 @@
           }
         ],
         "summary": "Delete a volume",
+        "tags": [
+          "Volumes"
+        ]
+      },
+      "get": {
+        "description": "Retrieve one persistent volume by its UUID, including current usage.",
+        "operationId": "get_volume",
+        "parameters": [
+          {
+            "description": "Volume id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeResponse"
+                }
+              }
+            },
+            "description": "The volume"
+          },
+          "400": {
+            "description": "Invalid volume id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "invalid request",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_api_key",
+                    "message": "unauthorized",
+                    "details": null
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Volume not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "volume_not_found",
+                    "message": "volume not found",
+                    "details": null
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Get a volume",
         "tags": [
           "Volumes"
         ]
@@ -2411,8 +3288,8 @@
                 },
                 "example": {
                   "error": {
-                    "code": "sandbox_not_found",
-                    "message": "resource not found",
+                    "code": "volume_not_found",
+                    "message": "volume not found",
                     "details": null
                   }
                 }
@@ -3691,8 +4568,8 @@
                 },
                 "example": {
                   "error": {
-                    "code": "sandbox_not_found",
-                    "message": "resource not found",
+                    "code": "volume_not_found",
+                    "message": "volume not found",
                     "details": null
                   }
                 }
@@ -3737,7 +4614,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/QuotaUsage"
+                  "$ref": "#/components/schemas/QuotaUsageResponse"
                 }
               }
             },
@@ -3997,8 +4874,28 @@
     },
     "/v1/billing/usage": {
       "get": {
-        "description": "Return billable usage for the organization.",
+        "description": "Return the upcoming invoice preview and recorded usage costs from the billing provider.",
         "operationId": "get_usage",
+        "parameters": [
+          {
+            "description": "Usage cost window start (RFC 3339)",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Usage cost window end (RFC 3339)",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -4440,7 +5337,7 @@
         "type": "string"
       },
       "BillingPlan": {
-        "description": "Billing plan definition with resource quotas.\n\n`name` is the plan's identity, an arbitrary catalog string (no fixed enum) -\n\"free\"/\"builder\"/… are just the names we ship. Every quota is `Option`:\n`None` = unlimited (counts/budgets) or the platform default (per-sandbox\nvCPU/memory/disk). There is no magic 0.",
+        "description": "Billing plan definition with resource quotas.\n\n`name` and `version` identify a pricing revision. The name is an arbitrary catalog string -\n\"free\"/\"builder\"/… are just the names we ship. Every quota is `Option`:\n`None` = unlimited (counts/budgets) or the platform default (per-sandbox\nvCPU/memory/disk). There is no magic 0.",
         "properties": {
           "created_at": {
             "format": "date-time",
@@ -4480,8 +5377,16 @@
               "null"
             ]
           },
+          "included_usage_credit_cents": {
+            "description": "Monthly usage allowance defined by the catalog, not a remaining balance.\nAutumn owns consumption, reset dates and any additional credit grants.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "included_vcpu_hours": {
-            "description": "Monthly included allowances bundled into the flat fee (pool of vCPU-hours /\nmemory GiB-hours / writable-disk GiB-hours / durable-storage GiB). Usage\nbeyond the pool is metered overage on priced plans; on an unpriced (free)\nplan the compute pool is a hard wall.",
+            "description": "Monthly included resource-pool allowances bundled into the flat fee on\npricing revisions that include them (vCPU-hours, memory GiB-hours,\nwritable-disk GiB-hours, durable-storage GiB). Usage beyond the pool is\nmetered overage on priced plans. Credit-based plans - including Free,\nwhich spends signup credit - use usage credit instead of resource pools.",
             "format": "int32",
             "type": [
               "integer",
@@ -4492,16 +5397,8 @@
             "description": "The plan new orgs are assigned. Exactly one row is the default.",
             "type": "boolean"
           },
-          "max_concurrent_ephemeral_running": {
-            "description": "Max simultaneously-running *ephemeral* sandboxes (cheap, self-cleaning).",
-            "format": "int32",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "max_concurrent_persistent_running": {
-            "description": "Max simultaneously-running *persistent* sandboxes (snapshot/restore cost).",
+          "max_concurrent_running": {
+            "description": "Maximum running sandboxes across both lifecycle kinds.",
             "format": "int32",
             "type": [
               "integer",
@@ -4529,6 +5426,16 @@
               "integer",
               "null"
             ]
+          },
+          "max_services": {
+            "description": "Services an org on this plan can hold, disabled and detached ones\nincluded. Never unlimited.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "max_services_per_sandbox": {
+            "description": "Services that can target one sandbox. Never unlimited.",
+            "format": "int32",
+            "type": "integer"
           },
           "max_snapshot_storage_gib": {
             "description": "Per-org managed-snapshot storage hard cap (GiB), compared against the\nsummed compressed archive size of the org's managed snapshots.",
@@ -4561,7 +5468,7 @@
             ]
           },
           "monthly_sandbox_minutes": {
-            "description": "Deprecated wall-clock minutes budget (NULL). The compute wall is now\n`included_vcpu_hours` on unpriced plans.",
+            "description": "Deprecated wall-clock minutes budget (`null`). Compute on Free is gated\nby usage credit rather than a monthly minutes budget.",
             "format": "int32",
             "type": [
               "integer",
@@ -4608,6 +5515,28 @@
               "null"
             ]
           },
+          "usage_shared_disk_gib_hour_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "usage_shared_memory_gib_hour_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "usage_shared_vcpu_hour_usd": {
+            "description": "Shared-compute rates. `None` on revisions published before Shared existed.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "usage_snapshot_storage_gib_month_usd": {
             "description": "Managed-snapshot storage rate (USD/GiB-month), separate from volumes.",
             "format": "double",
@@ -4630,12 +5559,20 @@
               "number",
               "null"
             ]
+          },
+          "version": {
+            "description": "Provider-confirmed pricing revision, independent of the public plan name.",
+            "format": "int32",
+            "type": "integer"
           }
         },
         "required": [
           "id",
           "name",
+          "version",
           "display_name",
+          "max_services",
+          "max_services_per_sandbox",
           "self_serve",
           "is_default",
           "created_at",
@@ -4652,103 +5589,38 @@
           "has_custom_billing_terms": {
             "type": "boolean"
           },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
           "name": {
             "type": "string"
+          },
+          "version": {
+            "format": "int32",
+            "type": "integer"
           }
         },
         "required": [
+          "id",
+          "version",
           "name",
           "display_name",
           "has_custom_billing_terms"
         ],
         "type": "object"
       },
-      "BillingPricingTerms": {
-        "description": "Pricing fields which may be inherited from a plan or negotiated per customer.",
-        "properties": {
-          "included_disk_gib_hours": {
-            "format": "int32",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "included_memory_gib_hours": {
-            "format": "int32",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "included_storage_gib": {
-            "format": "int32",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "included_vcpu_hours": {
-            "format": "int32",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "subscription_price_cents": {
-            "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "usage_disk_gib_hour_usd": {
-            "format": "double",
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "usage_memory_gib_hour_usd": {
-            "format": "double",
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "usage_snapshot_storage_gib_month_usd": {
-            "format": "double",
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "usage_storage_gib_month_usd": {
-            "format": "double",
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "usage_vcpu_hour_usd": {
-            "format": "double",
-            "type": [
-              "number",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
       "BillingSummaryResponse": {
         "description": "Billing summary response for an organization.",
         "properties": {
-          "available_credit_cents": {
-            "description": "Positive USD credit Stripe will apply automatically to future invoices.",
-            "format": "int64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
+          "account_credit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CreditBalanceResponse"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "billing_terms_override": {
@@ -4769,6 +5641,10 @@
               "null"
             ]
           },
+          "credit_issuance": {
+            "$ref": "#/components/schemas/CreditIssuanceStatus",
+            "description": "Pending grant amounts are issuance intent, not spendable credit."
+          },
           "current_period_ends_at": {
             "format": "date-time",
             "type": [
@@ -4776,14 +5652,15 @@
               "null"
             ]
           },
-          "effective_pricing": {
-            "$ref": "#/components/schemas/BillingPricingTerms",
-            "description": "Effective commercial terms after applying any org-specific agreement."
-          },
           "effective_state": {
             "$ref": "#/components/schemas/BillingEffectiveState"
           },
-          "is_suspended": {
+          "has_payment_method": {
+            "description": "Whether the org has a verified payment method on file in Autumn/Stripe.",
+            "type": "boolean"
+          },
+          "outbound_internet_enabled": {
+            "description": "Whether sandboxes in this org are allowed outbound internet access.",
             "type": "boolean"
           },
           "pending_plan": {
@@ -4799,13 +5676,27 @@
           },
           "plan": {
             "$ref": "#/components/schemas/BillingPlanSummary"
+          },
+          "plan_discount_cents": {
+            "description": "One-time waitlist discount on a plan fee; separate from usage credit.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "usage_rates": {
+            "$ref": "#/components/schemas/BillingUsageRates",
+            "description": "Effective resource rates for launch and daily usage estimates."
           }
         },
         "required": [
           "plan",
-          "effective_pricing",
+          "usage_rates",
           "effective_state",
-          "is_suspended"
+          "credit_issuance",
+          "has_payment_method",
+          "outbound_internet_enabled"
         ],
         "type": "object"
       },
@@ -4848,6 +5739,69 @@
         ],
         "type": "object"
       },
+      "BillingUsageRates": {
+        "description": "Effective resource rates for display estimates, including custom rates.",
+        "properties": {
+          "disk_gib_hour_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "memory_gib_hour_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "shared_disk_gib_hour_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "shared_memory_gib_hour_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "shared_vcpu_hour_usd": {
+            "description": "Shared-compute rates; Shared sandboxes bill CPU, memory and disk at these.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "snapshot_storage_gib_month_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "storage_gib_month_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vcpu_hour_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "CertCacheConfig": {
         "description": "Per-domain certificate cache configuration.",
         "properties": {
@@ -4881,6 +5835,81 @@
         "required": [
           "checkpoint_id",
           "manifest"
+        ],
+        "type": "object"
+      },
+      "CloudChangeKind": {
+        "description": "Natural config change type.",
+        "enum": [
+          "added",
+          "updated",
+          "removed"
+        ],
+        "type": "string"
+      },
+      "CloudCompute": {
+        "additionalProperties": false,
+        "description": "Compute options chosen when a sandbox is created.",
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/CloudComputeType",
+            "description": "The kind of machine the sandbox runs on."
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      "CloudComputeType": {
+        "description": "The kind of machine a sandbox runs on.",
+        "enum": [
+          "shared",
+          "performance"
+        ],
+        "type": "string"
+      },
+      "CloudConfigPlannedChange": {
+        "description": "Planned config change.",
+        "properties": {
+          "after": {
+            "description": "New safe visible state.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "Previous safe visible state.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "change": {
+            "$ref": "#/components/schemas/CloudChangeKind",
+            "description": "Natural change type for table rendering."
+          },
+          "disposition": {
+            "$ref": "#/components/schemas/CloudModificationDisposition",
+            "description": "When or whether the change can take effect."
+          },
+          "field": {
+            "description": "Config field being changed.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Human-readable reason for this classification, when useful.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "field",
+          "change",
+          "disposition"
         ],
         "type": "object"
       },
@@ -5208,6 +6237,52 @@
           }
         ]
       },
+      "CloudModificationConflict": {
+        "description": "Conflict that blocks applying a modification.",
+        "properties": {
+          "field": {
+            "description": "Field with the conflict.",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable conflict description.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "message"
+        ],
+        "type": "object"
+      },
+      "CloudModificationDisposition": {
+        "description": "When or whether a planned change can take effect.",
+        "enum": [
+          "live",
+          "next_start",
+          "requires_restart",
+          "unsupported"
+        ],
+        "type": "string"
+      },
+      "CloudModificationWarning": {
+        "description": "Warning emitted while planning a modification.",
+        "properties": {
+          "field": {
+            "description": "Field associated with the warning.",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable warning description.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "message"
+        ],
+        "type": "object"
+      },
       "CloudNetworkSpec": {
         "description": "Cloud network specification: a subset of the domain [`crate::domain::NetworkSpec`].\nInterface overrides, host port mapping, DNS, TLS interception, rate limits,\nand host-CA trust are not part of this type. Unknown fields are ignored for\ncompatibility with newer clients; accepting them does not enable their behavior.",
         "properties": {
@@ -5527,6 +6602,57 @@
           }
         ]
       },
+      "CloudPlannedChange": {
+        "description": "One planned modification entry.",
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CloudConfigPlannedChange",
+                "description": "Ordinary config change."
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "config"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "Ordinary config change."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CloudSecretPlannedChange",
+                "description": "Secret change. Values are omitted by construction."
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "secret"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "Secret change. Values are omitted by construction."
+          }
+        ]
+      },
       "CloudPullPolicy": {
         "description": "Cloud pull policy. Twin of domain [`PullPolicy`] with a snake_case wire.",
         "enum": [
@@ -5535,6 +6661,58 @@
           "never"
         ],
         "type": "string"
+      },
+      "CloudResourceConvergenceState": {
+        "description": "Convergence state for an accepted resource resize.",
+        "enum": [
+          "accepted",
+          "converging",
+          "applied",
+          "guest_refused",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "CloudResourceKind": {
+        "description": "Resource kind used by live resize reporting.",
+        "enum": [
+          "cpus",
+          "memory"
+        ],
+        "type": "string"
+      },
+      "CloudResourceResizeStatus": {
+        "description": "Status for a live resource resize.",
+        "properties": {
+          "actual": {
+            "description": "Actual value observed in the sandbox.",
+            "type": "string"
+          },
+          "enforced": {
+            "description": "Enforced value.",
+            "type": "string"
+          },
+          "requested": {
+            "description": "Requested value.",
+            "type": "string"
+          },
+          "resource": {
+            "$ref": "#/components/schemas/CloudResourceKind",
+            "description": "Resource being resized."
+          },
+          "state": {
+            "$ref": "#/components/schemas/CloudResourceConvergenceState",
+            "description": "Convergence state."
+          }
+        },
+        "required": [
+          "resource",
+          "requested",
+          "actual",
+          "enforced",
+          "state"
+        ],
+        "type": "object"
       },
       "CloudRlimit": {
         "description": "A POSIX resource limit. Twin of [`Rlimit`] using [`CloudRlimitResource`].",
@@ -5601,6 +6779,115 @@
             "format": "int32",
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "CloudSandboxModificationApplyRequest": {
+        "additionalProperties": false,
+        "description": "Body of a Cloud modification apply.\n\n`Debug` redacts the secret value through [`CloudSecretValue`].",
+        "properties": {
+          "policy": {
+            "$ref": "#/components/schemas/ModificationPolicy",
+            "description": "Policy the change is applied under."
+          },
+          "secrets": {
+            "description": "Secret changes, in patch order.",
+            "items": {
+              "$ref": "#/components/schemas/CloudSecretApplyEntry"
+            },
+            "type": "array"
+          },
+          "secrets_remove": {
+            "description": "Names of secrets to remove.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "CloudSandboxModificationPlan": {
+        "description": "Response body of a Cloud modification dry run or apply.",
+        "properties": {
+          "applied": {
+            "description": "Whether the changes were applied.",
+            "type": "boolean"
+          },
+          "changes": {
+            "description": "Planned changes.",
+            "items": {
+              "$ref": "#/components/schemas/CloudPlannedChange"
+            },
+            "type": "array"
+          },
+          "conflicts": {
+            "description": "Conflicts that must be resolved before the patch can apply.",
+            "items": {
+              "$ref": "#/components/schemas/CloudModificationConflict"
+            },
+            "type": "array"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/ModificationPolicy",
+            "description": "Modification policy used to produce the plan."
+          },
+          "resize_status": {
+            "description": "Live resource resize outcomes, populated by apply when a live change ran.",
+            "items": {
+              "$ref": "#/components/schemas/CloudResourceResizeStatus"
+            },
+            "type": "array"
+          },
+          "sandbox": {
+            "description": "Sandbox being modified.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Sandbox status used for classification.",
+            "type": "string"
+          },
+          "warnings": {
+            "description": "Non-fatal warnings about the patch or current runtime capabilities.",
+            "items": {
+              "$ref": "#/components/schemas/CloudModificationWarning"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sandbox",
+          "status",
+          "applied",
+          "policy",
+          "changes",
+          "conflicts",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "CloudSandboxModificationPlanRequest": {
+        "additionalProperties": false,
+        "description": "Request body for a Cloud modification dry run. It never carries a secret value.",
+        "properties": {
+          "policy": {
+            "$ref": "#/components/schemas/ModificationPolicy",
+            "description": "Policy the plan is classified under."
+          },
+          "secrets": {
+            "description": "Secret changes, in patch order.",
+            "items": {
+              "$ref": "#/components/schemas/CloudSecretPlanEntry"
+            },
+            "type": "array"
+          },
+          "secrets_remove": {
+            "description": "Names of secrets to remove.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -5806,6 +7093,99 @@
         ],
         "type": "object"
       },
+      "CloudSecretApplyEntry": {
+        "additionalProperties": false,
+        "description": "A change to one secret, with its new value when the secret is added or rotated,\nthe apply request's entry. Its value-free plan counterpart is\n[`CloudSecretPlanEntry`].\n\nA `None` field keeps the current setting (the create default for a new\nsecret) and is omitted from the JSON.",
+        "properties": {
+          "allowed_hosts": {
+            "description": "New hosts allowed to receive the secret.",
+            "items": {
+              "$ref": "#/components/schemas/CloudHostPattern"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Name of the secret, the env var it is exposed as.",
+            "type": "string"
+          },
+          "passthrough_hosts": {
+            "description": "New hosts allowed to receive the placeholder unchanged.",
+            "items": {
+              "$ref": "#/components/schemas/CloudHostPattern"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "placeholder": {
+            "description": "New guest-visible placeholder.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "require_tls_identity": {
+            "description": "New verified-TLS-identity requirement.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "substitution": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretSubstitution",
+                "description": "New substitution locations."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "value": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CloudSecretValue",
+                "description": "New secret value. Present when the secret is added or rotated."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "violation_action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CloudViolationAction",
+                "description": "New per-secret violation action."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "CloudSecretChangeKind": {
+        "description": "Natural secret change type.",
+        "enum": [
+          "added",
+          "rotated",
+          "removed",
+          "renamed",
+          "hosts_updated",
+          "placeholder_updated"
+        ],
+        "type": "string"
+      },
       "CloudSecretEntry": {
         "description": "A single cloud secret entry. Twin of domain [`SecretEntry`].",
         "properties": {
@@ -5840,7 +7220,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/CloudSecretSource",
-                "description": "Host-side source resolved into `value` at spawn time."
+                "description": "Host-side source, read into `value` when a local sandbox starts or a\ncloud sandbox is created."
               },
               {
                 "type": "null"
@@ -5870,6 +7250,170 @@
         "required": [
           "env_var",
           "placeholder"
+        ],
+        "type": "object"
+      },
+      "CloudSecretMaterial": {
+        "description": "Presence of new secret material in a change. It carries nothing derived\nfrom the value, such as a hash, length, or source name.",
+        "oneOf": [
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "provided"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "absent"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "CloudSecretPlanEntry": {
+        "additionalProperties": false,
+        "description": "A value-free change to one secret, the plan request's entry. Its apply\ncounterpart is [`CloudSecretApplyEntry`].\n\nA `None` field keeps the current setting (the create default for a new\nsecret) and is omitted from the JSON.",
+        "properties": {
+          "allowed_hosts": {
+            "description": "New hosts allowed to receive the secret.",
+            "items": {
+              "$ref": "#/components/schemas/CloudHostPattern"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "material": {
+            "$ref": "#/components/schemas/CloudSecretMaterial",
+            "description": "New secret material: provided when the secret is added or rotated, absent for a\nmetadata-only change."
+          },
+          "name": {
+            "description": "Name of the secret, the env var it is exposed as.",
+            "type": "string"
+          },
+          "passthrough_hosts": {
+            "description": "New hosts allowed to receive the placeholder unchanged.",
+            "items": {
+              "$ref": "#/components/schemas/CloudHostPattern"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "placeholder": {
+            "description": "New guest-visible placeholder.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "require_tls_identity": {
+            "description": "New verified-TLS-identity requirement.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "substitution": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretSubstitution",
+                "description": "New substitution locations."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "violation_action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CloudViolationAction",
+                "description": "New per-secret violation action."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "material"
+        ],
+        "type": "object"
+      },
+      "CloudSecretPlannedChange": {
+        "description": "Planned secret change.",
+        "properties": {
+          "after_ref": {
+            "description": "New guest-visible reference or placeholder.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "allow_hosts": {
+            "description": "Allowed hosts after the requested change.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "before_ref": {
+            "description": "Previous guest-visible reference or placeholder.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "change": {
+            "$ref": "#/components/schemas/CloudSecretChangeKind",
+            "description": "Natural change type for table rendering."
+          },
+          "disposition": {
+            "$ref": "#/components/schemas/CloudModificationDisposition",
+            "description": "When or whether the change can take effect."
+          },
+          "field": {
+            "description": "Table field name. This is always `secret`.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Stable secret identity, usually the environment variable name.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Human-readable reason for this classification, when useful.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "field",
+          "name",
+          "change",
+          "disposition"
         ],
         "type": "object"
       },
@@ -5917,6 +7461,10 @@
             "type": "object"
           }
         ]
+      },
+      "CloudSecretValue": {
+        "description": "Secret plaintext carried by an apply request.\n\nZeroized on drop, redacted by `Debug`, and without `Display`. Serializes as\na plain string because the apply body carries it.",
+        "type": "string"
       },
       "CloudSecretsConfig": {
         "description": "Secret-substitution config for the cloud API. Twin of domain [`SecretsConfig`].",
@@ -6453,29 +8001,39 @@
         ]
       },
       "CreateSandboxRequest": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/CloudCreateSandboxRequest",
-            "description": "The microsandbox create request - source, resources, runtime, env,\nmounts, network, and lifecycle - flattened onto the request body."
-          },
-          {
-            "properties": {
-              "registry": {
-                "$ref": "#/components/schemas/RegistrySelection",
-                "description": "Registry-credential selection for the image pull. Absent ⇒ `Auto`\n(infer the credential from the image's registry host). Credential-only:\nthis never changes *where* the image is pulled from - the image string\ncontrols that - only *which* stored credential, if any, is presented."
+        "description": "What the user sends in `POST /v1/sandboxes`.\n\nThe shared microsandbox [`CloudCreateSandboxRequest`] sits under `spec`,\nwith the cloud-only SSH `slug`, registry-credential selection and compute\noptions beside it. The older flat body, with the spec fields at the top\nlevel, is still accepted but not documented.",
+        "properties": {
+          "compute": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CloudCompute",
+                "description": "The kind of machine to run on. Omitted defaults to `shared`, or to\n`performance` where the organization's plan has no Shared rates. Fixed\nafter creation."
               },
-              "slug": {
-                "description": "Optional globally-unique slug - the SSH username token. Lowercase\nletters, digits, and single hyphens; 3-63 chars. Omitted ⇒ a dictionary\nslug is generated. Must be globally unique (409 on conflict).",
-                "type": [
-                  "string",
-                  "null"
-                ]
+              {
+                "type": "null"
               }
-            },
-            "type": "object"
+            ]
+          },
+          "registry": {
+            "$ref": "#/components/schemas/RegistrySelection",
+            "description": "Registry-credential selection for the image pull. Absent ⇒ `Auto`\n(infer the credential from the image's registry host). Credential-only:\nthis never changes *where* the image is pulled from - the image string\ncontrols that - only *which* stored credential, if any, is presented."
+          },
+          "slug": {
+            "description": "Optional globally-unique slug - the SSH username token. Lowercase\nletters, digits, and single hyphens; 3-63 chars. Omitted ⇒ a slug is\ngenerated from the sandbox name. Must be globally unique (409 on conflict).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spec": {
+            "$ref": "#/components/schemas/CloudCreateSandboxRequest",
+            "description": "The microsandbox create request: source, resources, runtime, env,\nmounts, network, and lifecycle."
           }
+        },
+        "required": [
+          "spec"
         ],
-        "description": "What the user sends in `POST /v1/sandboxes`.\n\nThe body carries the shared microsandbox [`CloudCreateSandboxRequest`] union.\nIts source-specific and common [`CloudSandboxSpec`] fields stay flat on the\nwire beside the cloud-only SSH `slug` and registry-credential selection."
+        "type": "object"
       },
       "CreateVolumeRequest": {
         "description": "POST /v1/orgs/{slug}/volumes",
@@ -6519,6 +8077,112 @@
           "name"
         ],
         "type": "object"
+      },
+      "CreditBalanceEntryResponse": {
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "remaining_cents": {
+            "format": "double",
+            "type": "number"
+          },
+          "resets_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/CreditSource"
+          }
+        },
+        "required": [
+          "id",
+          "source",
+          "remaining_cents"
+        ],
+        "type": "object"
+      },
+      "CreditBalanceResponse": {
+        "description": "Provider balance details useful to a customer, without internal plan references.",
+        "properties": {
+          "breakdown": {
+            "items": {
+              "$ref": "#/components/schemas/CreditBalanceEntryResponse"
+            },
+            "type": "array"
+          },
+          "remaining_cents": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "remaining_cents",
+          "breakdown"
+        ],
+        "type": "object"
+      },
+      "CreditIssuanceStatus": {
+        "description": "Saved issuance intent, separate from the provider's spendable balance.",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "ready"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "amount_cents": {
+                "description": "Unknown if a saved request cannot be read; never guess a zero balance.",
+                "format": "int64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "status": {
+                "enum": [
+                  "pending"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "CreditSource": {
+        "description": "Customer-facing category without exposing provider plan identifiers.",
+        "enum": [
+          "monthly",
+          "purchased",
+          "granted",
+          "usage"
+        ],
+        "type": "string"
       },
       "Destination": {
         "description": "Traffic destination matched by a network rule, such as an IP range or domain name.",
@@ -7156,6 +8820,15 @@
         ],
         "type": "object"
       },
+      "ModificationPolicy": {
+        "description": "Policy selected for applying or planning a modification.",
+        "enum": [
+          "no_restart",
+          "next_start",
+          "restart"
+        ],
+        "type": "string"
+      },
       "MountOptions": {
         "description": "Guest mount behavior shared by every volume mount kind.",
         "properties": {
@@ -7528,42 +9201,59 @@
           }
         }
       },
-      "PoolUsage": {
-        "description": "An org's monthly pool usage against its hard-cap pools - the shared home of\nthe exhaustion predicates, whether read per-org (embedded in `QuotaUsage`)\nor in the quota monitor's batched sweep (`OrgPoolUsage`).",
-        "properties": {
-          "hard_cap": {
-            "description": "Whether the plan hard-stops at its included pools (no overflow).\nDERIVED (not a stored column): true iff the resolved plan is unpriced -\nan unpriced plan has no overage path, so its pools become walls.",
-            "type": "boolean"
+      "PatchSandboxRequest": {
+        "description": "Change secrets, rename a sandbox, or save next-start resources.\nSubmit one kind of change per request. Secret changes return a modification\nplan; rename and resource edits return the updated sandbox.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/CloudSandboxModificationApplyRequest",
+            "description": "Secret changes retain the shared SDK's strict, value-redacted types."
           },
+          {
+            "$ref": "#/components/schemas/UpdateSandboxRequest",
+            "description": "Saved configuration; legacy rename requests may contain ignored keys."
+          }
+        ]
+      },
+      "PatchSandboxResponse": {
+        "description": "The result corresponding to the submitted kind of change.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/SandboxResponse",
+            "description": "Updated saved configuration."
+          },
+          {
+            "$ref": "#/components/schemas/CloudSandboxModificationPlan",
+            "description": "Accepted secret changes and their application status."
+          }
+        ]
+      },
+      "PoolUsage": {
+        "description": "Assigned plan allowances and measured month-to-date resource usage.",
+        "properties": {
           "included_memory_gib_hours": {
-            "description": "Included memory GiB-hours/month; `None` = unlimited.",
+            "description": "Included memory GiB-hours/month on the assigned pricing revision; omitted when unused.",
             "format": "int32",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "minimum": 1,
+            "type": "integer"
           },
           "included_vcpu_hours": {
-            "description": "Included vCPU-hours/month; `None` = unlimited. On `hard_cap` plans this\nis the compute wall; on priced plans, usage beyond it is metered overage.",
+            "description": "Included vCPU-hours/month on the assigned pricing revision; omitted when unused.",
             "format": "int32",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "minimum": 1,
+            "type": "integer"
           },
           "memory_gib_hours_used": {
-            "description": "Memory GiB-hours consumed this billing month (compute-on-read from `sandbox_runs`).",
+            "description": "Memory GiB-hours consumed this billing month (compute-on-read from `sandbox_metering_intervals`).",
             "format": "double",
             "type": "number"
           },
           "vcpu_hours_used": {
-            "description": "vCPU-hours consumed this billing month (compute-on-read from `sandbox_runs`).",
+            "description": "vCPU-hours consumed this billing month (compute-on-read from `sandbox_metering_intervals`).",
             "format": "double",
             "type": "number"
           }
         },
         "required": [
-          "hard_cap",
           "vcpu_hours_used",
           "memory_gib_hours_used"
         ],
@@ -7647,46 +9337,42 @@
           },
           {
             "properties": {
+              "billing_blocked": {
+                "description": "Whether billing suspension or the saved credit-access decision blocks compute.",
+                "type": "boolean"
+              },
               "concurrent_ephemeral_running": {
-                "description": "Currently running/starting ephemeral sandboxes.",
+                "description": "Ephemeral sandboxes occupying running slots, including recovery states.",
                 "format": "int64",
                 "type": "integer"
               },
               "concurrent_persistent_running": {
-                "description": "Currently running/starting persistent sandboxes.",
+                "description": "Persistent sandboxes occupying running slots, including recovery states.",
                 "format": "int64",
                 "type": "integer"
               },
+              "ephemeral_only": {
+                "description": "This plan permits ephemeral sandboxes only.",
+                "type": "boolean"
+              },
               "included_disk_gib_hours": {
-                "description": "Included writable-disk GiB-hours/month (display/billing only - never a wall).",
+                "description": "Included writable-disk GiB-hours/month (display/billing only - omitted when unused).",
                 "format": "int32",
-                "type": [
-                  "integer",
-                  "null"
-                ]
+                "minimum": 1,
+                "type": "integer"
               },
               "included_storage_gib": {
-                "description": "Included durable-storage GiB/month.",
+                "description": "Included durable-storage GiB/month (omitted when unused).",
                 "format": "int32",
-                "type": [
-                  "integer",
-                  "null"
-                ]
+                "minimum": 1,
+                "type": "integer"
               },
               "is_suspended": {
                 "description": "Whether sandbox usage has been manually suspended for the organization.",
                 "type": "boolean"
               },
-              "max_concurrent_ephemeral_running": {
-                "description": "Maximum simultaneously-running ephemeral sandboxes.",
-                "format": "int32",
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "max_concurrent_persistent_running": {
-                "description": "Maximum simultaneously-running persistent sandboxes.",
+              "max_concurrent_running": {
+                "description": "Maximum running sandboxes across both lifecycle kinds.",
                 "format": "int32",
                 "type": [
                   "integer",
@@ -7716,6 +9402,16 @@
                   "integer",
                   "null"
                 ]
+              },
+              "max_services": {
+                "description": "Maximum Services the org can hold, disabled and detached ones included.",
+                "format": "int32",
+                "type": "integer"
+              },
+              "max_services_per_sandbox": {
+                "description": "Maximum Services that can target one sandbox.",
+                "format": "int32",
+                "type": "integer"
               },
               "max_snapshot_storage_gib": {
                 "description": "Per-org managed-snapshot storage hard cap (GiB).",
@@ -7749,10 +9445,6 @@
                   "null"
                 ]
               },
-              "pool_exhausted": {
-                "description": "Snapshot of [`PoolUsage::pool_exhausted`] at read time, for API\nconsumers - true when this org's sandboxes are being stopped and starts\nrefused.",
-                "type": "boolean"
-              },
               "snapshot_storage_bytes": {
                 "description": "Exact summed compressed archive size (bytes) of the org's managed\nsnapshots - the value snapshot quota enforcement compares.",
                 "format": "int64",
@@ -7765,7 +9457,9 @@
               }
             },
             "required": [
-              "pool_exhausted",
+              "ephemeral_only",
+              "max_services",
+              "max_services_per_sandbox",
               "total_sandboxes",
               "concurrent_ephemeral_running",
               "concurrent_persistent_running",
@@ -7775,7 +9469,36 @@
             "type": "object"
           }
         ],
-        "description": "Resolved quota limits and current usage for an organization.\n\nLimits are resolved via COALESCE: per-org override > plan. Every limit is\n`Option`: `None` = unlimited (counts/budgets) or the platform default\n(per-sandbox vCPU/memory/disk). The API materializes resource defaults in\nresponses. There is no magic 0."
+        "description": "Resolved quota limits and current usage for an organization.\n\nLimits are resolved via COALESCE: per-org override > plan. Every limit but\nthe Services ones is `Option`: `None` = unlimited (counts/budgets) or the\nplatform default (per-sandbox vCPU/memory/disk). The API materializes\nresource defaults in responses. There is no magic 0. The Services limits\nare never unlimited, so they are plain values."
+      },
+      "QuotaUsageResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/QuotaUsage"
+          },
+          {
+            "properties": {
+              "compute_types": {
+                "description": "Resolved by the same policy that authorizes sandbox creation.",
+                "items": {
+                  "$ref": "#/components/schemas/CloudComputeType"
+                },
+                "type": "array"
+              },
+              "total_services": {
+                "description": "Total Services the organization holds, including disabled and detached Services.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total_services",
+              "compute_types"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Quota data and the compute types this organization may create."
       },
       "RegistrySelection": {
         "description": "Registry credential selection accepted on sandbox-create requests.\n\n`Inline` is deliberately request-only: its plaintext fields must be vaulted\nbefore persistence and must never enter the sandbox row, a worker launch\ndefinition, a log, or an API response.",
@@ -7946,8 +9669,12 @@
         "type": "object"
       },
       "SandboxDailyUsage": {
-        "description": "Compute usage for one sandbox on one UTC day, across both billed dimensions.\n\nComputed on read from `sandbox_runs` (not from the billing provider) - open runs accrue\nagainst `now()`, so a *running* sandbox shows live usage. Quantities are\nseconds-based (vCPU-seconds, MiB-seconds), the same units the metering events\ncarry; display converts to vCPU-hours / GiB-hours. Sum over days for a\nsandbox's period total; sum over sandboxes for the daily series.",
+        "description": "Compute usage for one sandbox on one UTC day, across both billed dimensions.\n\nComputed on read from `sandbox_metering_intervals` (not from the billing provider) - open runs accrue\nagainst `now()`, so a *running* sandbox shows live usage. Quantities are\nseconds-based (vCPU-seconds, MiB-seconds), the same units the metering events\ncarry; display converts to vCPU-hours / GiB-hours. Sum over days for a\nsandbox's period total; sum over sandboxes for the daily series.",
         "properties": {
+          "compute_type": {
+            "$ref": "#/components/schemas/CloudComputeType",
+            "description": "The sandbox's compute type, which decides the rates its usage is billed at."
+          },
           "day": {
             "description": "UTC midnight of the day this usage falls in.",
             "format": "date-time",
@@ -7975,6 +9702,7 @@
         },
         "required": [
           "sandbox_id",
+          "compute_type",
           "day",
           "vcpu_seconds",
           "mem_mib_seconds",
@@ -7989,6 +9717,10 @@
             "format": "uuid",
             "type": "string"
           },
+          "live": {
+            "description": "Whether the sandbox still exists and can be opened.",
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -7999,7 +9731,8 @@
         "required": [
           "id",
           "name",
-          "slug"
+          "slug",
+          "live"
         ],
         "type": "object"
       },
@@ -8015,7 +9748,7 @@
         "type": "string"
       },
       "SandboxMetricsResponse": {
-        "description": "Per-sandbox metrics over a time range, keyed by metric (`cpu`,\n`memory_bytes`, `net_rx_bytes_rate`, …). See `plans/monitoring-plan.md`\n§ B for the catalog.",
+        "description": "Per-sandbox metrics over a time range, keyed by metric (`cpu`,\n`memory_bytes`, `net_rx_bytes_rate`, …). See `plans/archive/monitoring-plan.md`\n§ B for the catalog.",
         "properties": {
           "metrics": {
             "additionalProperties": {
@@ -8046,6 +9779,91 @@
           "metrics"
         ],
         "type": "object"
+      },
+      "SandboxModificationError": {
+        "description": "Value-free explanation of the latest modification failure.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "SandboxModificationStatus": {
+        "description": "Application status of the latest live modification. Failed changes continue\nretrying automatically; this describes the latest observed outcome.",
+        "oneOf": [
+          {
+            "description": "Saved configuration differs from what this run will apply.",
+            "properties": {
+              "status": {
+                "enum": [
+                  "next_start"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pending"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "applied"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "error": {
+                "$ref": "#/components/schemas/SandboxModificationError"
+              },
+              "status": {
+                "enum": [
+                  "failed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "error",
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "SandboxMountResponse": {
         "description": "A mount, projected for the user: guest path + options, never the resolved\nvolume id / source.",
@@ -8310,6 +10128,85 @@
         },
         "type": "object"
       },
+      "SandboxResourceEdit": {
+        "additionalProperties": false,
+        "description": "Complete new shape and the shape the caller read, for optimistic concurrency.\nCloud-owned until the shared SDK supports next-start resource modifications.",
+        "properties": {
+          "desired": {
+            "$ref": "#/components/schemas/SandboxResourceValues",
+            "description": "Resources to use from the next explicit start."
+          },
+          "expected": {
+            "$ref": "#/components/schemas/SandboxResourceValues",
+            "description": "Saved resources the caller read."
+          },
+          "expected_run_generation": {
+            "description": "Run generation the caller read; any start attempt since then is a conflict.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_run_generation",
+          "desired",
+          "expected"
+        ],
+        "type": "object"
+      },
+      "SandboxResourceEditAccess": {
+        "description": "A hint for the editor; save always rechecks under lifecycle and row locks.",
+        "properties": {
+          "can_edit": {
+            "type": "boolean"
+          },
+          "can_grow_disk": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_generation": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_generation",
+          "can_edit",
+          "can_grow_disk"
+        ],
+        "type": "object"
+      },
+      "SandboxResourceValues": {
+        "additionalProperties": false,
+        "description": "A complete saved resource shape.",
+        "properties": {
+          "disk_size_mib": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_mib": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vcpus": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "vcpus",
+          "memory_mib",
+          "disk_size_mib"
+        ],
+        "type": "object"
+      },
       "SandboxResponse": {
         "description": "Sandbox details and resolved configuration.",
         "properties": {
@@ -8320,6 +10217,10 @@
               "string",
               "null"
             ]
+          },
+          "compute": {
+            "$ref": "#/components/schemas/CloudCompute",
+            "description": "The kind of machine this sandbox runs on."
           },
           "created_at": {
             "format": "date-time",
@@ -8339,12 +10240,41 @@
               "null"
             ]
           },
+          "modification_status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SandboxModificationStatus",
+                "description": "Application status of the latest live modification, on the detail endpoint."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string"
           },
           "org_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "resource_edit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SandboxResourceEditAccess",
+                "description": "Authoritative next-start resource eligibility, populated by detail reads."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "secret_changes": {
+            "description": "Secrets with outstanding changes, including removals absent from the saved spec.",
+            "items": {
+              "$ref": "#/components/schemas/SandboxSecretChange"
+            },
+            "type": "array"
           },
           "slug": {
             "type": "string"
@@ -8405,6 +10335,7 @@
           "name",
           "slug",
           "status",
+          "compute",
           "ephemeral",
           "created_at"
         ],
@@ -8519,6 +10450,29 @@
           }
         },
         "type": "object"
+      },
+      "SandboxSecretChange": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SandboxModificationStatus"
+          },
+          {
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "removed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "removed"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Progress for one secret. Names and status only; never values or Vault references."
       },
       "SandboxSecretResponse": {
         "description": "A network secret, projected for the user: the env var, placeholder, and its\nallow-list / injection policy. The value isn't in the resolved spec at all,\nand the OpenBao vault path is never exposed.",
@@ -8635,6 +10589,7 @@
           "temporarily_unavailable",
           "recovery_decision_required",
           "stopping",
+          "saving_state",
           "stopped",
           "failed"
         ],
@@ -8763,6 +10718,24 @@
           "restricted"
         ],
         "type": "string"
+      },
+      "SnapshotDailyUsage": {
+        "description": "Measured snapshot storage for one UTC day, across all snapshots in the org.",
+        "properties": {
+          "day": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "mib_seconds": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "day",
+          "mib_seconds"
+        ],
+        "type": "object"
       },
       "SnapshotDestinationKind": {
         "description": "Type of storage used by a snapshot.",
@@ -8968,11 +10941,45 @@
       "StorageBreakdown": {
         "description": "Per-volume durable-storage usage breakdown for an org over a window:\nper-(volume, day) rows plus a directory of the volumes they reference. The\nstorage sibling of [`UsageBreakdown`](crate::UsageBreakdown). Deleted volumes'\nintervals persist, so `rows` may reference `volume_id`s absent from `volumes`;\nthe client labels those as deleted.",
         "properties": {
+          "history_incomplete_before": {
+            "description": "Storage history before this cutoff may have been pruned; absent for recent windows.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "rows": {
             "items": {
               "$ref": "#/components/schemas/StorageDailyUsage"
             },
             "type": "array"
+          },
+          "snapshot_rows": {
+            "items": {
+              "$ref": "#/components/schemas/SnapshotDailyUsage"
+            },
+            "type": "array"
+          },
+          "snapshot_storage_gib": {
+            "description": "Current managed-snapshot storage, independent of the history query window.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "storage_gib": {
+            "description": "Current volume-storage usage, independent of the history query window.\nNone means no measurement is available; it is distinct from measured zero.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "storage_usage_incomplete": {
+            "description": "Invalid storage observations were omitted; valid storage remains available.",
+            "type": "boolean"
           },
           "volumes": {
             "items": {
@@ -8983,6 +10990,8 @@
         },
         "required": [
           "rows",
+          "snapshot_rows",
+          "storage_usage_incomplete",
           "volumes"
         ],
         "type": "object"
@@ -9076,20 +11085,25 @@
         "type": "object"
       },
       "UpdateSandboxRequest": {
-        "description": "Request body for `PATCH /v1/orgs/:slug/sandboxes/:id` - rename a sandbox.\nEach field updates only when present; omit one to leave it unchanged.\n`name` is the per-org display label; `slug` is the globally-unique SSH\naddress handle (changing it breaks existing `ssh <old-slug>@msb.run`).",
+        "additionalProperties": false,
+        "description": "Rename or edit the resources used by the next explicit start.\nThe globally unique SSH slug is fixed after creation.",
         "properties": {
           "name": {
-            "description": "New per-org display name. Omit to leave unchanged.",
+            "description": "New per-org display name.",
             "type": [
               "string",
               "null"
             ]
           },
-          "slug": {
-            "description": "New globally-unique slug (the SSH username token). Omit to leave unchanged.",
-            "type": [
-              "string",
-              "null"
+          "resources": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SandboxResourceEdit",
+                "description": "A resource edit cannot be combined with a rename."
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         },
@@ -9234,6 +11248,28 @@
         ],
         "type": "object"
       },
+      "UsageAllowance": {
+        "description": "Published usage against an Autumn resource allowance, in that feature's units.",
+        "properties": {
+          "included": {
+            "format": "double",
+            "type": "number"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "used": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "resource",
+          "used",
+          "included"
+        ],
+        "type": "object"
+      },
       "UsageBreakdown": {
         "description": "Compute-on-read usage breakdown for an org over a window: per-(sandbox, day)\nquantity rows plus a directory of the sandboxes they reference. The frontend\ngroups `rows` by sandbox (for the per-sandbox table) or by day (for the\nchart) and labels them via `sandboxes`.",
         "properties": {
@@ -9256,113 +11292,109 @@
         ],
         "type": "object"
       },
-      "UsageDailyPoint": {
-        "description": "One day's metered quantity for a single billable metric - the unit of a\nusage time-series chart. Cost is intentionally omitted: invoices are\nperiod-aggregated, so a per-day dollar figure would have to be derived.",
+      "UsageCostPoint": {
         "properties": {
+          "amount_usd": {
+            "format": "double",
+            "type": "number"
+          },
           "date": {
-            "description": "Start of the day window (UTC).",
             "format": "date-time",
             "type": "string"
           },
-          "metric": {
-            "description": "Billable-metric name this quantity belongs to.",
+          "resource": {
             "type": "string"
-          },
-          "quantity": {
-            "format": "double",
-            "type": "number"
           }
         },
         "required": [
           "date",
-          "metric",
-          "quantity"
+          "resource",
+          "amount_usd"
         ],
         "type": "object"
       },
-      "UsageLineItem": {
-        "description": "A single line item in a usage summary.",
+      "UsageCosts": {
         "properties": {
-          "amount_cents": {
-            "format": "int64",
-            "type": "integer"
+          "daily": {
+            "items": {
+              "$ref": "#/components/schemas/UsageCostPoint"
+            },
+            "type": "array"
           },
-          "name": {
-            "type": "string"
+          "incomplete": {
+            "description": "Older provider events may lack deductions or measurement identities.",
+            "type": "boolean"
           },
-          "quantity": {
-            "format": "double",
-            "type": "number"
-          },
-          "unit": {
-            "type": "string"
+          "workloads": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "object"
           }
         },
         "required": [
-          "name",
-          "quantity",
-          "unit",
-          "amount_cents"
+          "daily",
+          "workloads",
+          "incomplete"
         ],
         "type": "object"
       },
       "UsageSummary": {
-        "description": "Usage summary from the billing provider.",
+        "description": "Provider-owned upcoming invoice estimate and current subscription dates.",
         "properties": {
-          "daily": {
-            "description": "Per-day metered quantities for charting. One entry per (day, metric).\nEmpty when no daily series is available (e.g. provider error).",
+          "allowances": {
+            "description": "Provider-recorded resource allowances on plans predating shared credits.",
             "items": {
-              "$ref": "#/components/schemas/UsageDailyPoint"
+              "$ref": "#/components/schemas/UsageAllowance"
             },
             "type": "array"
           },
-          "line_items": {
-            "description": "Period-aggregated breakdown - one entry per billable metric / charge.",
-            "items": {
-              "$ref": "#/components/schemas/UsageLineItem"
-            },
-            "type": "array"
+          "costs": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UsageCosts",
+                "description": "Recorded monetary usage, distinct from the invoice (fees, taxes and credits)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
-          "period_end": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "period_start": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "projected_spend_cents": {
-            "description": "End-of-period spend projection: `total_cents` linearly extrapolated over\nthe billing period. Equals `total_cents` when the period can't be\nextrapolated (no future end, or zero elapsed). Never below `total_cents`.",
-            "format": "int64",
-            "type": "integer"
-          },
-          "snapshot_storage_gib": {
-            "description": "Current managed-snapshot storage (GiB), or `None` when never metered.",
-            "format": "double",
+          "currency": {
             "type": [
-              "number",
+              "string",
               "null"
             ]
           },
-          "storage_gib": {
-            "description": "Current volume-storage usage (GiB), or `None` when never metered.",
-            "format": "double",
+          "period_end": {
+            "format": "date-time",
             "type": [
-              "number",
+              "string",
+              "null"
+            ]
+          },
+          "period_start": {
+            "description": "Current subscription period. Unpriced subscriptions may have no period.",
+            "format": "date-time",
+            "type": [
+              "string",
               "null"
             ]
           },
           "total_cents": {
+            "description": "Upcoming invoice total in hundredths of the provider currency.\nNone means no preview is available, which is distinct from a zero invoice.",
             "format": "int64",
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
-        "required": [
-          "period_start",
-          "period_end",
-          "line_items",
-          "total_cents"
-        ],
         "type": "object"
       },
       "VolumeFileContent": {
@@ -9420,6 +11452,10 @@
               "null"
             ]
           },
+          "ownership": {
+            "$ref": "#/components/schemas/VolumeFileOwnership",
+            "description": "explicit: persisted guest ids; sandbox_default: the mounting sandbox's\ndefault user (or uid/gid mount options); host: unmapped/overflow identity."
+          },
           "path": {
             "description": "Volume-relative path.",
             "type": "string"
@@ -9434,6 +11470,7 @@
             "type": "integer"
           },
           "uid": {
+            "description": "Guest uid when ownership is explicit; zero is a placeholder for sandbox_default.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
@@ -9446,7 +11483,8 @@
           "mode",
           "uid",
           "gid",
-          "readonly"
+          "readonly",
+          "ownership"
         ],
         "type": "object"
       },
@@ -9484,6 +11522,15 @@
           "ok"
         ],
         "type": "object"
+      },
+      "VolumeFileOwnership": {
+        "description": "Interpretation of the owner ids returned by the files API.",
+        "enum": [
+          "sandbox_default",
+          "explicit",
+          "host"
+        ],
+        "type": "string"
       },
       "VolumeFileStatResponse": {
         "description": "Metadata for the requested path.",

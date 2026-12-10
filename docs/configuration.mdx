@@ -164,7 +164,7 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `snapshots` | [reference](#snapshots) | Full snapshot capture and restore limits |
 | `active_profile` | `null` | Default [backend profile](#profiles) name |
 | `allowed_backends` | `null` | Permitted backends: `["local"]`, `["remote"]`, or both; `null` allows both and an empty list is invalid |
-| `profiles` | [reference](#profiles) | Named [backend profiles](/cloud/connect#profiles) |
+| `profiles` | [reference](#profiles) | Named [backend profiles](/cloud/overview#profiles) |
 
 ## `supervisor`
 
@@ -574,7 +574,7 @@ Restart multi-tenant sandboxes after changing the list.
 
 ## `profiles`
 
-Save local or remote connections by name. `active_profile` selects the CLI connection; SDK code loads profiles explicitly. See [remote connections](/cloud/connect) for examples and CLI precedence.
+Save local or remote connections by name. `active_profile` selects the CLI connection; SDK code loads profiles explicitly. See [remote connections](/cloud/overview) for examples and CLI precedence.
 
 | Field | Default | Description |
 |-------|---------|-------------|

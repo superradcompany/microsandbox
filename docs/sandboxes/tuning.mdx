@@ -6,7 +6,7 @@ icon: "pen-to-square"
 
 <Tooltip tip="On our managed cloud, modify changes secrets only: a value, allowed hosts and removal can apply live; other secret changes need the next-start policy."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
-Use `modify` to resize a local sandbox, update its metadata, rotate secrets, or change defaults for future commands. On our managed cloud, `modify` changes secrets only; recreate the sandbox for other configuration changes.
+Use `modify` to resize a local sandbox, update its metadata, rotate secrets, or change defaults for future commands. On our managed cloud, `modify` changes secrets. Use the dashboard to [change cloud sandbox resources](#change-cloud-sandbox-resources).
 
 <span id="what-can-modify-change" />
 
@@ -30,6 +30,12 @@ When a change takes effect depends on the setting:
 The default policy applies only changes that can complete without restarting. If a patch contains one restart-required change, microsandbox rejects the whole patch and the old configuration stays intact.
 
 On our managed cloud, `modify` changes secrets only. A secret's value, allowed hosts, and removal can apply live; any other secret change applies at the next start, so use the next-start policy, then stop and start the sandbox. The restart policy cannot apply those changes on cloud. On a running sandbox, a live change reads `live` or fails with a [not-confirmed error](/sdk/errors#modification-not-confirmed); it reads `next start` only when the sandbox is stopped or the next-start policy is used.
+
+## Change cloud sandbox resources
+
+In the dashboard, open the sandbox's **Settings** while it is created or stopped. Change the CPU or memory and select **Save resources**. The changes take effect at the next start.
+
+For a sandbox created from an OCI image, you can increase the root disk size before the first start attempt. To use a larger disk after the first start attempt, create a new sandbox.
 
 <span id="modify-a-running-sandbox" />
 

@@ -232,16 +232,25 @@
         ]
       },
       {
-        "tab": "Managed Cloud",
+        "tab": "Cloud",
         "groups": [
           {
-            "group": "Managed Cloud",
-            "icon": "cloud",
+            "group": "Get started",
+            "icon": "rocket",
             "pages": [
               "cloud/overview",
-              "cloud/connect",
               "cloud/pricing",
               "cloud/limitations"
+            ]
+          },
+          {
+            "group": "Operate",
+            "icon": "server",
+            "pages": [
+              "cloud/services",
+              "cloud/monitoring",
+              "cloud/team-access",
+              "cloud/audit-logs"
             ]
           },
           {
@@ -541,16 +550,36 @@
   },
   "redirects": [
     {
+      "source": "/api-reference/personal/sandboxes/suggest-a-sandbox-name",
+      "destination": "/api-reference/personal/sandboxes/suggest-a-sandbox-slug"
+    },
+    {
+      "source": "/api-reference/personal/billing/get-estimated-usage-costs",
+      "destination": "/api-reference/personal/billing/get-the-upcoming-invoice-preview-from-the-billing-provider"
+    },
+    {
+      "source": "/api-reference/service-gateway-errors",
+      "destination": "/api-reference/overview#service-gateway-errors"
+    },
+    {
+      "source": "/api-reference/service-audit-events",
+      "destination": "/api-reference/overview#service-audit-events"
+    },
+    {
       "source": "/getting-started/managed-cloud",
       "destination": "/cloud/overview"
     },
     {
+      "source": "/cloud/connect",
+      "destination": "/cloud/overview"
+    },
+    {
       "source": "/operations/backends",
-      "destination": "/cloud/connect"
+      "destination": "/cloud/overview"
     },
     {
       "source": "/cloud/compute-types",
-      "destination": "/cloud/pricing#standard-or-shared"
+      "destination": "/cloud/pricing#shared-or-performance"
     },
     {
       "source": "/cloud/supported-features",
@@ -590,11 +619,11 @@
     },
     {
       "source": "/getting-started/backends",
-      "destination": "/cloud/connect"
+      "destination": "/cloud/overview"
     },
     {
       "source": "/operations/backend-selection",
-      "destination": "/cloud/connect"
+      "destination": "/cloud/overview"
     },
     {
       "source": "/observability/deep-dive",
