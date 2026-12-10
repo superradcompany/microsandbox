@@ -155,8 +155,12 @@ class ParitySmoke:
             src,
             "--cpus",
             "2",
+            "--max-cpus",
+            "4",
             "--memory",
             "512M",
+            "--max-memory",
+            "1024M",
             self.args.image,
             "--",
             "sh",
@@ -188,7 +192,7 @@ class ParitySmoke:
                 f"msb inspect --format json expected runtime={backend}, got {inspect_obj.get('runtime')}"
             )
 
-        # 4. Exec + persistent filesystem write.
+        # 4. Exec + persistent disk write + in-RAM tmpfs write.
         exec_out, _, _ = self.run(
             "exec-write",
             "exec",
@@ -196,10 +200,14 @@ class ParitySmoke:
             "--",
             "sh",
             "-ec",
-            "echo hello-parity > /marker.txt && cat /marker.txt",
+            "echo hello-parity > /marker.txt && echo ram-parity > /tmp/ram-parity.txt && cat /marker.txt",
         )
         if exec_out != "hello-parity":
             raise AssertionError(f"unexpected exec output: {exec_out!r}")
+
+        # 4b. Live CPU/RAM resize + root disk grow.
+        self.run("modify-live-cpu-ram", "modify", src, "--cpus", "3", "--memory", "768M")
+        self.run("modify-grow-root", "modify", src, "--oci-upper-size", "5G")
 
         # 5. Logs: kernel.log + `msb logs --source system` + `msb logs --source stdout`.
         kernel_log = self.home / "sandboxes" / src / "logs" / "kernel.log"
@@ -268,7 +276,8 @@ class ParitySmoke:
                 f"runtime changed after stop/start: {inspect_after_start.get('runtime')}"
             )
 
-        # 9. Live snapshot create & restore with --vm-backend.
+        # 9. Live disk-only snapshot (guest syncfs + rollover) & restore.
+        self.run("exec-write-v2", "exec", src, "--", "sh", "-ec", "echo v2-parity > /marker2.txt")
         self.run("snap-create", "snap", "create", "--sandbox", src, snap)
         self.sandboxes.append(dst)
         self.run(
@@ -281,9 +290,11 @@ class ParitySmoke:
             dst,
             snap,
         )
-        restored_out, _, _ = self.run("exec-restored", "exec", dst, "--", "cat", "/marker.txt")
-        if restored_out != "hello-parity":
-            raise AssertionError(f"marker missing in restored sandbox: {restored_out!r}")
+        restored_out, _, _ = self.run(
+            "exec-restored", "exec", dst, "--", "sh", "-ec", "cat /marker.txt && cat /marker2.txt"
+        )
+        if "hello-parity" not in restored_out or "v2-parity" not in restored_out:
+            raise AssertionError(f"markers missing in restored sandbox: {restored_out!r}")
 
         inspect_dst = json.loads(
             self.run("inspect-dst", "inspect", dst, "--format", "json")[0]
@@ -292,6 +303,65 @@ class ParitySmoke:
             raise AssertionError(
                 f"restored sandbox expected runtime={backend}, got {inspect_dst.get('runtime')}"
             )
+
+        # 10. Full snapshot (memory + disk) create, verify, and restore.
+        full_snap = "parity-full-snap"
+        full_dst = "parity-full-dst"
+        self.run("exec-refresh-ram", "exec", src, "--", "sh", "-ec", "echo ram-parity > /tmp/ram-parity.txt")
+        self.run("snap-full-create", "snap", "create", "--full", "--sandbox", src, full_snap)
+        self.run("snap-full-verify", "snap", "verify", full_snap)
+        self.sandboxes.append(full_dst)
+        self.run(
+            "snap-full-restore",
+            "snap",
+            "restore",
+            "--vm-backend",
+            backend,
+            "--name",
+            full_dst,
+            full_snap,
+        )
+        full_out, _, _ = self.run(
+            "exec-full-restored",
+            "exec",
+            full_dst,
+            "--",
+            "sh",
+            "-ec",
+            "cat /marker.txt && cat /marker2.txt && cat /tmp/ram-parity.txt",
+        )
+        if "hello-parity" not in full_out or "v2-parity" not in full_out or "ram-parity" not in full_out:
+            raise AssertionError(f"full snapshot state mismatch: {full_out!r}")
+
+        # 11. Live VM fork (disk + RAM + CoW isolation).
+        fork_dst = "parity-fork"
+        self.sandboxes.append(fork_dst)
+        self.run("fork", "fork", "--name", fork_dst, src)
+        fork_out, _, _ = self.run(
+            "exec-fork",
+            "exec",
+            fork_dst,
+            "--",
+            "sh",
+            "-ec",
+            "cat /marker.txt && cat /marker2.txt && cat /tmp/ram-parity.txt",
+        )
+        if "hello-parity" not in fork_out or "v2-parity" not in fork_out or "ram-parity" not in fork_out:
+            raise AssertionError(f"fork state mismatch: {fork_out!r}")
+
+        # 12. Restart after rollover/grow/fork verifies durable root-disk chain persistence.
+        self.run("restart-after-rollover", "restart", src)
+        post_restart, _, _ = self.run(
+            "exec-after-rollover-restart",
+            "exec",
+            src,
+            "--",
+            "sh",
+            "-ec",
+            "cat /marker.txt && cat /marker2.txt",
+        )
+        if "hello-parity" not in post_restart or "v2-parity" not in post_restart:
+            raise AssertionError(f"writes lost across restart after rollover: {post_restart!r}")
 
         print(f"PASS: cross-backend CLI parity smoke succeeded on '{backend}'!", flush=True)
 

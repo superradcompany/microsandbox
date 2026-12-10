@@ -21,11 +21,17 @@ use std::time::Instant;
 
 use microsandbox_db::DbWriteConnection;
 use microsandbox_image::checkpoint::{
-    CompactLayer, create_qcow2_overlay, layer_capacities, materialize_compact_prefix,
-    relocate_qcow2_backing, sparse_file_integrity,
+    CaptureIntent, CheckpointGeometry, CheckpointManifest, CompactLayer, ContentRef,
+    LocalObjectStore, MemoryCaptureMode, MemoryExtent, MemoryExtentContent, MemoryManifest,
+    ObjectId, ResourceDescriptor, ResourceTreatment, create_qcow2_overlay, layer_capacities,
+    materialize_compact_prefix, relocate_qcow2_backing, sparse_file_integrity,
 };
 use microsandbox_protocol::AGENT_BACKEND_UNKERNEL;
 use microsandbox_protocol::control::*;
+use microsandbox_protocol::core::{
+    WorkloadFreeze, WorkloadFrozen, WorkloadThaw, WorkloadThawMode, WorkloadThawed,
+};
+use microsandbox_protocol::message::{Message, MessageType};
 use microsandbox_protocol::resize::{
     MAX_RETAINED_RESIZES, ResizeObservation, ResizeOperation, ResizeOutcome, ResizeRequest,
     ResizeResponse, ResizeTarget, ResizeTracking,
@@ -41,10 +47,12 @@ use crate::backend::{
     UNKERNEL_CHECKPOINT_MANIFEST, UNKERNEL_CHECKPOINT_MEMORY, UnkernelBackend,
     UnkernelCheckpointManifest, UnkernelDiskLayerSpec, UnkernelDiskSpec,
 };
+use crate::checkpoint::{CachedMemoryRegion, LocalBranchState, LocalMemory};
 use crate::retention::{
     ConfigurationCaptureContext, FrozenAllocation, FrozenCapacity, MountedStorageEvidence,
     RetentionJournal,
 };
+use crate::runner::workload_control::WorkloadControl;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -67,7 +75,13 @@ pub(crate) struct UnkernelCaptureAuthority {
 /// checkpoints, direct local branches, monotonic root-disk growth, and
 /// live multi-layer `qcow2` compaction through `worker-control.sock`.
 pub(crate) struct UnkernelDiskAuthority {
+    /// Root directory containing all local sandboxes (`<MSB_HOME>/sandboxes`).
+    pub(crate) sandboxes_dir: PathBuf,
+    /// Name of the source sandbox owning this runtime.
+    pub(crate) source_name: String,
     pub(crate) runtime_dir: PathBuf,
+    /// Original launch base path of the writable root disk (retained across compaction).
+    pub(crate) launch_base: Option<PathBuf>,
     pub(crate) tokio_handle: tokio::runtime::Handle,
     /// Guest block device name (`"wda"` or `"wdb"`) for the writable root/upper disk.
     pub(crate) root_guest_name: Option<String>,
@@ -88,6 +102,7 @@ struct ResizeHistory {
 
 /// Host-only control handler for an `unkernel` sandbox process.
 pub(crate) struct UnkernelControlHandler {
+    boot_vcpus: u8,
     max_vcpus: u8,
     target_vcpus: AtomicU32,
     boot_memory_mib: u32,
@@ -103,6 +118,9 @@ pub(crate) struct UnkernelControlHandler {
     paused: Mutex<bool>,
     capture_authority: Option<UnkernelCaptureAuthority>,
     disk_authority: Option<UnkernelDiskAuthority>,
+    workload_control: Option<Arc<WorkloadControl>>,
+    branch_resources: Vec<ResourceDescriptor>,
+    captured_agent_ready: Mutex<Option<String>>,
     #[cfg(feature = "net")]
     secrets: Option<microsandbox_network::secrets::handle::SecretsHandle>,
 }
@@ -126,6 +144,8 @@ impl UnkernelControlHandler {
         worker_pid: Arc<AtomicU32>,
         capture_authority: Option<UnkernelCaptureAuthority>,
         disk_authority: Option<UnkernelDiskAuthority>,
+        workload_control: Option<Arc<WorkloadControl>>,
+        branch_resources: Vec<ResourceDescriptor>,
         #[cfg(feature = "net")] secrets: Option<
             microsandbox_network::secrets::handle::SecretsHandle,
         >,
@@ -133,6 +153,7 @@ impl UnkernelControlHandler {
         let effective_max_vcpus = max_vcpus.max(vcpus);
         let effective_max_memory_mib = max_memory_mib.max(memory_mib);
         Self {
+            boot_vcpus: vcpus,
             max_vcpus: effective_max_vcpus,
             target_vcpus: AtomicU32::new(u32::from(vcpus)),
             boot_memory_mib: memory_mib,
@@ -147,9 +168,42 @@ impl UnkernelControlHandler {
             paused: Mutex::new(false),
             capture_authority,
             disk_authority,
+            workload_control,
+            branch_resources,
+            captured_agent_ready: Mutex::new(None),
             #[cfg(feature = "net")]
             secrets,
         }
+    }
+
+    /// Record the guest's observed `core.ready` JSON payload so full snapshots and
+    /// branches include the canonical `guest:agentd` resource descriptor.
+    pub(crate) fn set_captured_agent_ready(&self, ready_json: String) {
+        let mut guard = self
+            .captured_agent_ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(ready_json);
+    }
+
+    fn captured_resources(&self) -> Vec<ResourceDescriptor> {
+        let mut resources = self.branch_resources.clone();
+        let ready_json = self
+            .captured_agent_ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| {
+                serde_json::to_string(&microsandbox_protocol::core::Ready::default())
+                    .unwrap_or_else(|_| "{}".into())
+            });
+        resources.push(ResourceDescriptor {
+            id: "guest:agentd".into(),
+            kind: "agent".into(),
+            treatment: ResourceTreatment::Serialize,
+            binding: BTreeMap::from([("ready".into(), ready_json)]),
+        });
+        resources
     }
 
     fn secrets_update_supported(&self) -> bool {
@@ -283,7 +337,10 @@ impl UnkernelControlHandler {
         while history.operations.len() > MAX_RETAINED_RESIZES {
             history.operations.pop_front();
         }
-        op
+        let mut accepted = op;
+        accepted.outcome = ResizeOutcome::Pending;
+        accepted.status.state = ResourceConvergenceState::Accepted;
+        accepted
     }
 
     fn capture_configuration_receipt(
@@ -366,15 +423,8 @@ impl UnkernelControlHandler {
             request.checkpoint_id
         };
 
-        if checkpoint_id.is_empty()
-            || checkpoint_id.contains('/')
-            || checkpoint_id.contains('\\')
-            || checkpoint_id.contains("..")
-        {
-            return Response::error(
-                ControlError::rejected("invalid_request", "invalid checkpoint id"),
-                "invalid checkpoint id",
-            );
+        if let Err(msg) = Self::validate_safe_id(&checkpoint_id, "checkpoint id") {
+            return Response::error(ControlError::rejected("invalid_request", &msg), msg);
         }
 
         let dir = self.checkpoints_dir.join(&checkpoint_id);
@@ -383,7 +433,10 @@ impl UnkernelControlHandler {
             return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
         }
 
-        let memory_path = dir.join(UNKERNEL_CHECKPOINT_MEMORY);
+        let memory_tmp = dir.join(format!(
+            "{UNKERNEL_CHECKPOINT_MEMORY}.tmp.{}",
+            std::process::id()
+        ));
         let stop = matches!(request.intent, CheckpointCaptureIntent::Park);
         let mut paused_guard = self.paused.lock().unwrap_or_else(|e| e.into_inner());
         let was_paused = *paused_guard;
@@ -391,8 +444,27 @@ impl UnkernelControlHandler {
             return Response::error(ControlError::rejected("checkpoint_failed", &err), err);
         }
 
-        let snapshot_result =
-            UnkernelBackend::request_worker_snapshot(worker_sock, &memory_path, stop);
+        let capture_res: Result<(u64, Vec<DiskGenerationManifest>, u64), String> = (|| {
+            let _ = UnkernelBackend::request_worker_flush_disks(worker_sock);
+            let bytes = UnkernelBackend::request_worker_snapshot(worker_sock, &memory_tmp, stop)
+                .map_err(|e| e.to_string())?;
+            let mut disks = Vec::new();
+            let pause_generation = if let Some(disk_auth) = &self.disk_authority
+                && disk_auth.root_guest_name.is_some()
+            {
+                let (manifest, generation) = Self::rollover_and_stage_root_disk(
+                    worker_sock,
+                    disk_auth,
+                    &checkpoint_id,
+                    &dir,
+                )?;
+                disks.push(manifest);
+                generation
+            } else {
+                1
+            };
+            Ok((bytes, disks, pause_generation))
+        })();
 
         if was_paused && !stop {
             if let Err(err) = self.signal_worker_stop() {
@@ -404,37 +476,156 @@ impl UnkernelControlHandler {
         }
         drop(paused_guard);
 
-        let bytes = match snapshot_result {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let msg = err.to_string();
+        let (bytes, disks, pause_generation) = match capture_res {
+            Ok(v) => v,
+            Err(msg) => {
+                let _ = fs::remove_file(&memory_tmp);
                 return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
             }
         };
 
-        let manifest = UnkernelCheckpointManifest {
+        // Publish a canonical content-addressed `CheckpointClosure` (`checkpoint.json` + `objects/`
+        // + `layers/`) so `snap create --full`, `snap verify`, `snap export/import`, and `snap restore`
+        // all work through the standard Microsandbox checkpoint pipeline.
+        let store = match LocalObjectStore::open(&dir) {
+            Ok(store) => store,
+            Err(err) => {
+                let _ = fs::remove_file(&memory_tmp);
+                let msg = format!("open checkpoint object store: {err}");
+                return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
+            }
+        };
+        let memory_bytes = match fs::read(&memory_tmp) {
+            Ok(data) => {
+                let _ = fs::remove_file(&memory_tmp);
+                data
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&memory_tmp);
+                let msg = format!("read captured unkernel snapshot: {err}");
+                return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
+            }
+        };
+        let memory_object_id = match store.put_bytes(&memory_bytes) {
+            Ok(id) => id,
+            Err(err) => {
+                let msg = format!("store unkernel memory snapshot object: {err}");
+                return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
+            }
+        };
+
+        let memory_manifest = MemoryManifest {
+            schema: "microsandbox.memory/1".into(),
+            architecture: std::env::consts::ARCH.into(),
+            guest_page_size: 4096,
+            topology_generation: 1,
+            generation: pause_generation.max(1),
+            capture_mode: MemoryCaptureMode::Full,
+            pause_generation,
+            extents: vec![MemoryExtent {
+                start: 0,
+                length: memory_bytes.len() as u64,
+                content: MemoryExtentContent::Object(ContentRef {
+                    object: memory_object_id.clone(),
+                    object_offset: 0,
+                }),
+            }],
+        };
+        let memory_manifest_id = match memory_manifest
+            .to_canonical_bytes()
+            .map_err(|e| e.to_string())
+            .and_then(|b| store.put_bytes(&b).map_err(|e| e.to_string()))
+        {
+            Ok(id) => id,
+            Err(msg) => {
+                return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
+            }
+        };
+
+        let uk_manifest = UnkernelCheckpointManifest {
             backend: AGENT_BACKEND_UNKERNEL.to_owned(),
             version: 1,
             checkpoint_id: checkpoint_id.clone(),
-            memory_file: UNKERNEL_CHECKPOINT_MEMORY.to_owned(),
+            memory_file: memory_object_id.to_string(),
             memory_bytes: bytes,
             cpus: self.max_vcpus,
             memory_mib: self.max_memory_mib,
         };
-        let manifest_path = dir.join(UNKERNEL_CHECKPOINT_MANIFEST);
-        let manifest_tmp = dir.join(format!("{UNKERNEL_CHECKPOINT_MANIFEST}.tmp"));
-        let write_result = serde_json::to_vec_pretty(&manifest)
-            .map_err(|err| err.to_string())
-            .and_then(|json| fs::write(&manifest_tmp, json).map_err(|err| err.to_string()))
-            .and_then(|()| {
-                fs::rename(&manifest_tmp, &manifest_path).map_err(|err| err.to_string())
-            });
-        if let Err(err) = write_result {
-            let msg = format!("write unkernel checkpoint manifest: {err}");
+        let execution_id = match serde_json::to_vec_pretty(&uk_manifest)
+            .map_err(|e| e.to_string())
+            .and_then(|b| store.put_bytes(&b).map_err(|e| e.to_string()))
+        {
+            Ok(id) => id,
+            Err(msg) => {
+                return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
+            }
+        };
+
+        let mut disk_ids = Vec::with_capacity(disks.len());
+        for disk in &disks {
+            match disk
+                .to_canonical_bytes()
+                .map_err(|e| e.to_string())
+                .and_then(|b| store.put_bytes(&b).map_err(|e| e.to_string()))
+            {
+                Ok(id) => disk_ids.push(id),
+                Err(msg) => {
+                    return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
+                }
+            }
+        }
+
+        let intent = match request.intent {
+            CheckpointCaptureIntent::FullSnapshot => CaptureIntent::FullSnapshot,
+            CheckpointCaptureIntent::Park => CaptureIntent::Park,
+            CheckpointCaptureIntent::TransparentTransfer => CaptureIntent::TransparentTransfer,
+        };
+        let checkpoint_manifest = CheckpointManifest {
+            schema: "microsandbox.checkpoint/1".into(),
+            checkpoint_id: checkpoint_id.clone(),
+            capture_intent: intent,
+            architecture: std::env::consts::ARCH.into(),
+            geometry: CheckpointGeometry {
+                vcpus: self.boot_vcpus,
+                max_vcpus: self.max_vcpus.max(self.boot_vcpus),
+                memory_mib: self.boot_memory_mib,
+                max_memory_mib: self.max_memory_mib.max(self.boot_memory_mib),
+            },
+            pause_generation,
+            execution_state: execution_id,
+            memory: memory_manifest_id,
+            disks: disk_ids,
+            owned_volumes: Vec::new(),
+            devices: Vec::new(),
+            resources: self.captured_resources(),
+            requires: Vec::new(),
+        };
+        let checkpoint_bytes = match checkpoint_manifest.to_canonical_bytes() {
+            Ok(b) => b,
+            Err(err) => {
+                let msg = format!("serialize canonical checkpoint manifest: {err}");
+                return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
+            }
+        };
+        let checkpoint_root = match store.put_bytes(&checkpoint_bytes) {
+            Ok(id) => id,
+            Err(err) => {
+                let msg = format!("store checkpoint root object: {err}");
+                return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
+            }
+        };
+        let checkpoint_json_path = dir.join("checkpoint.json");
+        if let Err(err) = fs::write(&checkpoint_json_path, &checkpoint_bytes) {
+            let msg = format!(
+                "write checkpoint manifest {}: {err}",
+                checkpoint_json_path.display()
+            );
             return Response::error(ControlError::rejected("checkpoint_failed", &msg), msg);
         }
 
-        let configuration = match self.capture_configuration_receipt(&checkpoint_id, &checkpoint_id)
+        let checkpoint_root_str = checkpoint_root.to_string();
+        let configuration = match self
+            .capture_configuration_receipt(&checkpoint_id, &format!("full:{checkpoint_root_str}"))
         {
             Ok(receipt) => receipt,
             Err(err) => {
@@ -444,10 +635,10 @@ impl UnkernelControlHandler {
 
         let state = CheckpointState {
             configuration,
-            checkpoint_id: checkpoint_id.clone(),
-            checkpoint_root: checkpoint_id,
+            checkpoint_id,
+            checkpoint_root: checkpoint_root_str,
             path: dir,
-            memory_mode: "unkernel-snapshot".into(),
+            memory_mode: "full".into(),
             memory_logical_bytes: self.target_memory_mib.load(Ordering::Acquire) << 20,
             memory_emitted_bytes: bytes,
         };
@@ -569,6 +760,89 @@ impl UnkernelControlHandler {
         Ok(())
     }
 
+    /// Flush the guest root filesystem (`syncfs("/")`) through `agentd`'s private
+    /// `WorkloadFreeze` / `WorkloadThaw` channel so dirty Linux page-cache writes reach
+    /// `kwblk` before the host seals a disk-only snapshot layer.
+    fn flush_guest_root(
+        &self,
+        tokio_handle: &tokio::runtime::Handle,
+        attempt_id: &str,
+        policy: Option<microsandbox_types::GuestFlush>,
+    ) -> Result<(), String> {
+        if policy == Some(microsandbox_types::GuestFlush::Skip) {
+            return Ok(());
+        }
+        let Some(workload) = &self.workload_control else {
+            return Ok(());
+        };
+        let required = policy.is_some_and(|p| p.requires_writeback(true));
+        let timeout = std::time::Duration::from_secs(15);
+
+        let res: Result<(), String> = tokio_handle.block_on(async {
+            let gate = workload.gate();
+            let host_input = match tokio::time::timeout(timeout, workload.parked_position()).await {
+                Ok(Ok(pos)) => pos,
+                Ok(Err(err)) => {
+                    gate.release();
+                    return Err(format!("park workload input: {err}"));
+                }
+                Err(_) => {
+                    gate.release();
+                    return Err("timed out parking workload input".into());
+                }
+            };
+
+            let freeze_req = WorkloadFreeze {
+                external_mount_tags: vec!["path:/".to_string()],
+                attempt_id: attempt_id.to_string(),
+                host_input,
+            };
+            let freeze_msg = Message::with_payload(MessageType::WorkloadFreeze, 0, &freeze_req)
+                .map_err(|e| e.to_string())?;
+            let freeze_reply =
+                match tokio::time::timeout(timeout, workload.request(freeze_msg, attempt_id)).await
+                {
+                    Ok(Ok(msg)) => msg,
+                    Ok(Err(err)) => {
+                        gate.release();
+                        return Err(format!("guest freeze request failed: {err}"));
+                    }
+                    Err(_) => {
+                        gate.release();
+                        return Err("guest freeze timed out".into());
+                    }
+                };
+            if freeze_reply.t == MessageType::WorkloadFrozen
+                && let Ok(frozen) = freeze_reply.payload::<WorkloadFrozen>()
+            {
+                let _ = workload.update_credit(frozen.input_credit);
+            }
+
+            let thaw_req = WorkloadThaw {
+                attempt_id: attempt_id.to_string(),
+                mode: WorkloadThawMode::Continue,
+            };
+            if let Ok(thaw_msg) = Message::with_payload(MessageType::WorkloadThaw, 0, &thaw_req)
+                && let Ok(Ok(thaw_reply)) =
+                    tokio::time::timeout(timeout, workload.request(thaw_msg, attempt_id)).await
+                && thaw_reply.t == MessageType::WorkloadThawed
+            {
+                let _ = thaw_reply.payload::<WorkloadThawed>();
+            }
+            gate.release();
+            Ok(())
+        });
+
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) if required => Err(err),
+            Err(err) => {
+                tracing::warn!(%err, "best-effort guest root flush unavailable before unkernel disk snapshot");
+                Ok(())
+            }
+        }
+    }
+
     fn handle_disk_checkpoint_create(&self, request: DiskCheckpointCreate) -> Response {
         let (Some(worker_sock), Some(disk_auth)) =
             (&self.worker_control_sock, &self.disk_authority)
@@ -624,6 +898,16 @@ impl UnkernelControlHandler {
         let was_paused = *paused_guard;
         if was_paused && let Err(err) = self.signal_worker_cont() {
             return Response::error(ControlError::rejected("disk_checkpoint_failed", &err), err);
+        }
+
+        // Flush dirty guest ext4 page cache down to kwblk before flushing host fds and sealing.
+        if let Err(err) =
+            self.flush_guest_root(&disk_auth.tokio_handle, &checkpoint_id, request.guest_flush)
+        {
+            if was_paused {
+                let _ = self.signal_worker_stop();
+            }
+            return Response::error(ControlError::rejected("guest_flush_required", &err), err);
         }
 
         let flush_res = UnkernelBackend::request_worker_flush_disks(worker_sock);
@@ -717,6 +1001,23 @@ impl UnkernelControlHandler {
             let msg = err.to_string();
             return Response::error(ControlError::rejected("disk_checkpoint_failed", &msg), msg);
         }
+        let persisted_layers: Vec<(PathBuf, String)> = next_spec
+            .layers
+            .iter()
+            .map(|l| (l.path.clone(), l.format.clone()))
+            .collect();
+        let canonical_device = match root_guest_name {
+            "wdb" => "vdb",
+            "wda" => "vda",
+            other => other,
+        };
+        let _ = crate::checkpoint::persist_runtime_owned_root_chain(
+            &disk_auth.runtime_dir,
+            canonical_device,
+            disk_auth.launch_base.clone(),
+            generation,
+            &persisted_layers,
+        );
         disks_guard[root_idx] = next_spec;
         drop(disks_guard);
 
@@ -835,74 +1136,387 @@ impl UnkernelControlHandler {
         }
     }
 
+    /// Roll over the active writable root disk onto a fresh qcow2 overlay and stage the sealed
+    /// layers into `<dest_dir>/layers/<layer_id>.<format>`, returning the canonical
+    /// [`DiskGenerationManifest`].
+    ///
+    /// Caller must hold `paused_guard` with the worker resumed and flushed before invoking this
+    /// when coordinating with a memory capture.
+    fn rollover_and_stage_root_disk(
+        worker_sock: &std::path::Path,
+        disk_auth: &UnkernelDiskAuthority,
+        capture_id: &str,
+        dest_dir: &std::path::Path,
+    ) -> Result<(DiskGenerationManifest, u64), String> {
+        let Some(root_guest_name) = disk_auth.root_guest_name.as_deref() else {
+            return Err("no writable root disk attached to unkernel sandbox".into());
+        };
+
+        let mut disks_guard = disk_auth.disks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(root_idx) = disks_guard
+            .iter()
+            .position(|d| d.guest_name == root_guest_name && !d.readonly)
+        else {
+            return Err("writable root disk slot not found".into());
+        };
+
+        let current_layers = Self::effective_layers(&disks_guard[root_idx]);
+        let compact_inputs: Vec<CompactLayer> = current_layers
+            .iter()
+            .map(|l| CompactLayer {
+                path: l.path.clone(),
+                qcow2: l.format == "qcow2",
+            })
+            .collect();
+        let capacities = layer_capacities(compact_inputs)
+            .map_err(|err| format!("inspect root disk chain capacities: {err}"))?;
+        let virtual_size = *capacities.last().unwrap_or(&0);
+        let head_layer = current_layers.last().expect("non-empty layer chain");
+
+        let generation = disk_auth.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let next_head_path = disk_auth
+            .runtime_dir
+            .join(format!("unkernel-root-gen-{generation}.qcow2"));
+        let backing_fmt = if head_layer.format == "qcow2" {
+            "qcow2"
+        } else {
+            "raw"
+        };
+        disk_auth
+            .tokio_handle
+            .block_on(create_qcow2_overlay(
+                &next_head_path,
+                virtual_size,
+                &head_layer.path,
+                backing_fmt,
+            ))
+            .map_err(|err| {
+                format!(
+                    "create next qcow2 overlay {}: {err}",
+                    next_head_path.display()
+                )
+            })?;
+
+        let mut next_layers = current_layers.clone();
+        next_layers.push(UnkernelDiskLayerSpec {
+            path: next_head_path.clone(),
+            format: "qcow2".into(),
+        });
+        let next_spec = UnkernelDiskSpec {
+            guest_name: root_guest_name.to_owned(),
+            path: next_head_path,
+            format: "qcow2".into(),
+            readonly: false,
+            layers: next_layers,
+        };
+
+        if let Err(err) =
+            UnkernelBackend::request_worker_rebind_disk(worker_sock, root_guest_name, &next_spec)
+        {
+            let _ = fs::remove_file(&next_spec.path);
+            return Err(err.to_string());
+        }
+        let persisted_layers: Vec<(PathBuf, String)> = next_spec
+            .layers
+            .iter()
+            .map(|l| (l.path.clone(), l.format.clone()))
+            .collect();
+        let canonical_device = match root_guest_name {
+            "wdb" => "vdb",
+            "wda" => "vda",
+            other => other,
+        };
+        let _ = crate::checkpoint::persist_runtime_owned_root_chain(
+            &disk_auth.runtime_dir,
+            canonical_device,
+            disk_auth.launch_base.clone(),
+            generation,
+            &persisted_layers,
+        );
+        disks_guard[root_idx] = next_spec;
+        drop(disks_guard);
+
+        let layers_dir = dest_dir.join("layers");
+        fs::create_dir_all(&layers_dir).map_err(|err| {
+            format!(
+                "create disk checkpoint layers dir {}: {err}",
+                layers_dir.display()
+            )
+        })?;
+
+        let mut layer_refs = Vec::with_capacity(current_layers.len());
+        let mut prev_id: Option<String> = None;
+        for (idx, layer) in current_layers.iter().enumerate() {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(format!("{capture_id}:{generation}:{idx}").as_bytes());
+            let layer_id = format!("layer_{}", hex::encode(&digest[..16]));
+            let staged_path = layers_dir.join(format!("{layer_id}.{}", layer.format));
+            if let Err(link_err) = fs::hard_link(&layer.path, &staged_path)
+                && let Err(copy_err) =
+                    microsandbox_utils::copy::fast_copy(&layer.path, &staged_path)
+            {
+                return Err(format!(
+                    "stage sealed disk layer {} -> {}: link={link_err}, copy={copy_err}",
+                    layer.path.display(),
+                    staged_path.display()
+                ));
+            }
+            let file_size = fs::metadata(&staged_path).map(|m| m.len()).unwrap_or(0);
+            let integrity_root = sparse_file_integrity(&staged_path)
+                .ok()
+                .map(|digest| digest.root);
+            layer_refs.push(DiskLayerRef {
+                layer_id: layer_id.clone(),
+                format: layer.format.clone(),
+                virtual_size: capacities.get(idx).copied().unwrap_or(virtual_size),
+                file_size,
+                predecessor: prev_id.clone(),
+                integrity_root,
+            });
+            prev_id = Some(layer_id);
+        }
+        let head_id = prev_id.expect("current_layers is non-empty");
+        let canonical_device_id = match root_guest_name {
+            "wdb" => "vdb".to_owned(),
+            "wda" => "vda".to_owned(),
+            other => other.to_owned(),
+        };
+        let manifest = DiskGenerationManifest {
+            schema: "microsandbox.disk-generation/1".into(),
+            volume_id: format!("unkernel-{root_guest_name}"),
+            device_id: canonical_device_id,
+            generation,
+            layers: layer_refs,
+            head: head_id,
+            pause_generation: generation,
+        };
+        Ok((manifest, generation))
+    }
+
     fn handle_branch_create(&self, request: BranchCreate) -> Response {
-        let Some(worker_sock) = &self.worker_control_sock else {
+        let (Some(worker_sock), Some(disk_auth)) =
+            (&self.worker_control_sock, &self.disk_authority)
+        else {
             return Response::error(
                 ControlError::rejected(
                     "unsupported_operation",
-                    "unkernel worker control socket is unavailable for branching",
+                    "unkernel backend: worker control and disk authority are required for branching",
                 ),
-                "unkernel worker control socket is unavailable for branching",
+                "unkernel backend: worker control and disk authority are required for branching",
             );
         };
         if let Err(msg) = Self::validate_safe_id(&request.branch_id, "branch id") {
             return Response::error(ControlError::rejected("invalid_request", &msg), msg);
         }
-        if !request.memory_cache_dir.is_dir() {
-            let msg = format!(
-                "branch handoff cache directory does not exist: {}",
-                request.memory_cache_dir.display()
-            );
+        if let Err(err) = microsandbox_types::validate_sandbox_name(&request.child_name) {
+            let msg = err.to_string();
             return Response::error(ControlError::rejected("invalid_request", &msg), msg);
         }
 
-        let branch_dir = request.memory_cache_dir.join(&request.branch_id);
-        if let Err(err) = fs::create_dir_all(&branch_dir) {
-            let msg = format!("create branch handoff dir {}: {err}", branch_dir.display());
+        // Validate the SDK-reserved child directory and `.branch-reservation` token,
+        // matching `CheckpointCoordinator::branch` (`<sandboxes_dir>/<child>/.branch-restore`).
+        let source_dir = disk_auth.sandboxes_dir.join(&disk_auth.source_name);
+        let child_dir = disk_auth.sandboxes_dir.join(&request.child_name);
+        if child_dir == source_dir
+            || !fs::symlink_metadata(&child_dir).is_ok_and(|m| m.file_type().is_dir())
+        {
+            let msg = "branch requires a reserved child directory".to_string();
             return Response::error(ControlError::rejected("branch_failed", &msg), msg);
         }
+        let reservation = child_dir.join(".branch-reservation");
+        let reservation_ok = fs::symlink_metadata(&reservation)
+            .is_ok_and(|m| m.file_type().is_file() && m.len() <= 128)
+            && fs::read_to_string(&reservation)
+                .map(|contents| contents == request.branch_id)
+                .unwrap_or(false);
+        if !reservation_ok {
+            let msg = "child reservation does not match branch attempt".to_string();
+            return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+        }
+        let destination = child_dir.join(".branch-restore");
+        if fs::symlink_metadata(&destination).is_ok() {
+            let msg = "child already has a branch handoff".to_string();
+            return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+        }
+
+        let branches_cache_dir = request.memory_cache_dir.join("branches");
+        if let Err(err) =
+            microsandbox_utils::private_file::create_private_dir_all(&branches_cache_dir)
+        {
+            let msg = format!(
+                "create branch memory cache dir {}: {err}",
+                branches_cache_dir.display()
+            );
+            return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+        }
+        #[cfg(unix)]
+        let page_size: u64 = {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&branches_cache_dir, fs::Permissions::from_mode(0o700));
+            // SAFETY: Standard POSIX sysconf query for native page size.
+            let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if ps > 0 { ps as u64 } else { 4096 }
+        };
+        #[cfg(not(unix))]
+        let page_size: u64 = 4096;
+
+        let staging = child_dir.join(format!(
+            ".branch-restore.staging.{}.{}",
+            std::process::id(),
+            disk_auth.generation.load(Ordering::Acquire)
+        ));
+        if let Err(err) = fs::create_dir_all(&staging) {
+            let msg = format!("create branch staging dir {}: {err}", staging.display());
+            return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+        }
+
+        let ram_path = branches_cache_dir.join(format!("{}-{page_size}.ram", request.branch_id));
+        let ram_tmp = branches_cache_dir.join(format!(
+            "{}-{page_size}.ram.tmp.{}",
+            request.branch_id,
+            std::process::id()
+        ));
 
         let paused_guard = self.paused.lock().unwrap_or_else(|e| e.into_inner());
         let was_paused = *paused_guard;
         if was_paused && let Err(err) = self.signal_worker_cont() {
+            let _ = fs::remove_dir_all(&staging);
             return Response::error(ControlError::rejected("branch_failed", &err), err);
         }
 
-        let _ = UnkernelBackend::request_worker_flush_disks(worker_sock);
-        let memory_path = branch_dir.join(UNKERNEL_CHECKPOINT_MEMORY);
-        let snapshot_result =
-            UnkernelBackend::request_worker_snapshot(worker_sock, &memory_path, false);
+        let capture_result: Result<(u64, Vec<DiskGenerationManifest>, u64), String> = (|| {
+            UnkernelBackend::request_worker_flush_disks(worker_sock).map_err(|e| e.to_string())?;
+            let bytes = UnkernelBackend::request_worker_snapshot(worker_sock, &ram_tmp, false)
+                .map_err(|e| e.to_string())?;
+
+            let mut disks = Vec::new();
+            let pause_generation = if disk_auth.root_guest_name.is_some() {
+                let (disk_manifest, generation) = Self::rollover_and_stage_root_disk(
+                    worker_sock,
+                    disk_auth,
+                    &request.branch_id,
+                    &staging,
+                )?;
+                disks.push(disk_manifest);
+                generation
+            } else {
+                disk_auth.generation.fetch_add(1, Ordering::AcqRel) + 1
+            };
+
+            Ok((bytes, disks, pause_generation))
+        })();
 
         if was_paused {
             let _ = self.signal_worker_stop();
         }
         drop(paused_guard);
 
-        let bytes = match snapshot_result {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let msg = err.to_string();
+        let (bytes, disks, pause_generation) = match capture_result {
+            Ok(v) => v,
+            Err(msg) => {
+                let _ = fs::remove_file(&ram_tmp);
+                let _ = fs::remove_dir_all(&staging);
                 return Response::error(ControlError::rejected("branch_failed", &msg), msg);
             }
         };
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&ram_tmp, fs::Permissions::from_mode(0o400));
+        }
+        if let Err(err) = fs::rename(&ram_tmp, &ram_path) {
+            let _ = fs::remove_file(&ram_tmp);
+            let _ = fs::remove_dir_all(&staging);
+            let msg = format!("publish branch memory {}: {err}", ram_path.display());
+            return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+        }
+
+        // Link/copy the encoded unkernel memory snapshot inside `<staging>/unkernel-memory.bin`
+        // so `UnkernelBackend::resolve_restore_snapshot` discovers it directly in `restore.closure`.
+        let closure_memory = staging.join(UNKERNEL_CHECKPOINT_MEMORY);
+        if let Err(link_err) = fs::hard_link(&ram_path, &closure_memory)
+            && let Err(copy_err) = microsandbox_utils::copy::fast_copy(&ram_path, &closure_memory)
+        {
+            let _ = fs::remove_dir_all(&staging);
+            let msg = format!(
+                "stage unkernel branch memory {} -> {}: link={link_err}, copy={copy_err}",
+                ram_path.display(),
+                closure_memory.display()
+            );
+            return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+        }
+
         let manifest = UnkernelCheckpointManifest {
             backend: AGENT_BACKEND_UNKERNEL.to_owned(),
             version: 1,
-            checkpoint_id: request.branch_id,
+            checkpoint_id: request.branch_id.clone(),
             memory_file: UNKERNEL_CHECKPOINT_MEMORY.to_owned(),
             memory_bytes: bytes,
             cpus: self.max_vcpus,
             memory_mib: self.max_memory_mib,
         };
-        let manifest_path = branch_dir.join(UNKERNEL_CHECKPOINT_MANIFEST);
-        let manifest_tmp = branch_dir.join(format!("{UNKERNEL_CHECKPOINT_MANIFEST}.tmp"));
-        if let Err(err) = serde_json::to_vec_pretty(&manifest)
-            .map_err(|e| e.to_string())
-            .and_then(|json| fs::write(&manifest_tmp, json).map_err(|e| e.to_string()))
-            .and_then(|()| fs::rename(&manifest_tmp, &manifest_path).map_err(|e| e.to_string()))
-        {
+        let manifest_bytes = match serde_json::to_vec_pretty(&manifest) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging);
+                let msg = format!("serialize unkernel branch manifest: {err}");
+                return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+            }
+        };
+        if let Err(err) = fs::write(staging.join(UNKERNEL_CHECKPOINT_MANIFEST), &manifest_bytes) {
+            let _ = fs::remove_dir_all(&staging);
             let msg = format!("write unkernel branch manifest: {err}");
+            return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+        }
+
+        let execution_state = match ObjectId::from_bytes(&manifest_bytes) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging);
+                let msg = format!("compute branch execution state digest: {err}");
+                return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+            }
+        };
+        let branch_state = LocalBranchState {
+            id: request.branch_id,
+            architecture: std::env::consts::ARCH.to_string(),
+            pause_generation,
+            execution_state,
+            devices: Vec::new(),
+            resources: self.captured_resources(),
+            disks,
+            owned_volumes: Vec::new(),
+            memory: LocalMemory {
+                path: ram_path,
+                memfd_lease: None,
+                regions: vec![CachedMemoryRegion {
+                    guest_address: 0,
+                    file_offset: 0,
+                    length: bytes,
+                }],
+                generation: pause_generation,
+                topology: 1,
+            },
+            vcpus: self.boot_vcpus,
+            max_cpus: self.max_vcpus,
+            memory_mib: self.boot_memory_mib,
+            max_memory_mib: self.max_memory_mib,
+        };
+        let branch_json_res = serde_json::to_vec_pretty(&branch_state)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                fs::write(staging.join("branch.json"), json).map_err(|e| e.to_string())
+            });
+        if let Err(err) = branch_json_res {
+            let _ = fs::remove_dir_all(&staging);
+            let msg = format!("write branch.json: {err}");
+            return Response::error(ControlError::rejected("branch_failed", &msg), msg);
+        }
+
+        if let Err(err) = fs::rename(&staging, &destination) {
+            let _ = fs::remove_dir_all(&staging);
+            let msg = format!("publish branch handoff {}: {err}", destination.display());
             return Response::error(ControlError::rejected("branch_failed", &msg), msg);
         }
 
@@ -911,7 +1525,7 @@ impl UnkernelControlHandler {
                 ok: true,
                 ..Default::default()
             },
-            framed: Reply::Branch(BranchResult { path: branch_dir }),
+            framed: Reply::Branch(BranchResult { path: destination }),
         }
     }
 
@@ -1067,6 +1681,23 @@ impl UnkernelControlHandler {
                 return Response::error(ControlError::rejected("root_disk_grow_failed", &msg), msg);
             }
         };
+        let persisted_layers: Vec<(PathBuf, String)> = next_spec
+            .layers
+            .iter()
+            .map(|l| (l.path.clone(), l.format.clone()))
+            .collect();
+        let canonical_device = match root_guest_name {
+            "wdb" => "vdb",
+            "wda" => "vda",
+            other => other,
+        };
+        let _ = crate::checkpoint::persist_runtime_owned_root_chain(
+            &disk_auth.runtime_dir,
+            canonical_device,
+            disk_auth.launch_base.clone(),
+            disk_auth.generation.load(Ordering::Acquire),
+            &persisted_layers,
+        );
         disks_guard[root_idx] = next_spec;
         drop(disks_guard);
 
@@ -1299,6 +1930,25 @@ impl UnkernelControlHandler {
                 }
                 let msg = err.to_string();
                 return Response::error(ControlError::rejected("disk_compact_failed", &msg), msg);
+            }
+            let persisted_layers: Vec<(PathBuf, String)> = next_spec
+                .layers
+                .iter()
+                .map(|l| (l.path.clone(), l.format.clone()))
+                .collect();
+            let canonical_device = match guest_name.as_str() {
+                "wdb" => "vdb",
+                "wda" => "vda",
+                other => other,
+            };
+            if disk_auth.root_guest_name.as_deref() == Some(guest_name.as_str()) {
+                let _ = crate::checkpoint::persist_runtime_owned_root_chain(
+                    &disk_auth.runtime_dir,
+                    canonical_device,
+                    disk_auth.launch_base.clone(),
+                    generation,
+                    &persisted_layers,
+                );
             }
             disks_guard[idx] = next_spec;
 
@@ -1585,6 +2235,35 @@ impl Handler for UnkernelControlHandler {
             return bytes;
         }
 
+        if matches!(
+            value.get("op").and_then(serde_json::Value::as_str),
+            Some("branch_create" | "branch_create_memfd")
+        ) {
+            let payload = match serde_json::from_value::<BranchCreate>(value) {
+                Ok(request) => match self.handle_branch_create(request).framed {
+                    Reply::Branch(res) => serde_json::json!({
+                        "ok": true,
+                        "branch": res.path,
+                    }),
+                    Reply::Error(err) => serde_json::json!({
+                        "ok": false,
+                        "error": err.message,
+                    }),
+                    _ => serde_json::json!({
+                        "ok": false,
+                        "error": "unexpected branch control reply",
+                    }),
+                },
+                Err(err) => serde_json::json!({
+                    "ok": false,
+                    "error": format!("invalid branch request: {err}"),
+                }),
+            };
+            let mut bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            bytes.push(b'\n');
+            return bytes;
+        }
+
         let response = match serde_json::from_value(value) {
             Ok(request) => {
                 self.handle(ControlOperation::GenerationOne(request), 1)
@@ -1632,6 +2311,8 @@ mod tests {
             pid,
             None,
             None,
+            None,
+            Vec::new(),
             #[cfg(feature = "net")]
             None,
         );
@@ -1673,12 +2354,16 @@ mod tests {
         use std::os::unix::net::UnixListener;
 
         let dir = tempfile::tempdir().unwrap();
-        let runtime_dir = dir.path().join("runtime");
-        let checkpoints_dir = dir.path().join("checkpoints");
+        let sandboxes_dir = dir.path().join("sandboxes");
+        let runtime_dir = sandboxes_dir.join("parent-sbx").join("runtime");
+        let checkpoints_dir = sandboxes_dir.join("parent-sbx").join("checkpoints");
         let branch_cache_dir = dir.path().join("branch-cache");
+        let child_dir = sandboxes_dir.join("child-sbx");
         fs::create_dir_all(&runtime_dir).unwrap();
         fs::create_dir_all(&checkpoints_dir).unwrap();
         fs::create_dir_all(&branch_cache_dir).unwrap();
+        fs::create_dir_all(&child_dir).unwrap();
+        fs::write(child_dir.join(".branch-reservation"), "branch-1").unwrap();
 
         // Create a 128 KiB raw base root disk.
         let base_raw = runtime_dir.join("root.raw");
@@ -1725,7 +2410,10 @@ mod tests {
             .build()
             .unwrap();
         let disk_authority = UnkernelDiskAuthority {
+            sandboxes_dir: sandboxes_dir.clone(),
+            source_name: "parent-sbx".into(),
             runtime_dir: runtime_dir.clone(),
+            launch_base: Some(base_raw.clone()),
             tokio_handle: rt.handle().clone(),
             root_guest_name: Some("wda".into()),
             disks: Mutex::new(vec![UnkernelDiskSpec {
@@ -1754,6 +2442,8 @@ mod tests {
             Arc::new(AtomicU32::new(std::process::id())),
             None,
             Some(disk_authority),
+            None,
+            Vec::new(),
             #[cfg(feature = "net")]
             None,
         );
@@ -1852,7 +2542,8 @@ mod tests {
             _ => panic!("unexpected reply"),
         }
 
-        // 5. Direct local branch writes unkernel-checkpoint.json + unkernel-memory.bin.
+        // 5. Direct local branch stages canonical `.branch-restore` (`branch.json`, sealed layers,
+        //    `unkernel-checkpoint.json`, `unkernel-memory.bin`) matching `LocalBranchState::open`.
         match handler
             .handle(
                 ControlOperation::BranchCreate(BranchCreate {
@@ -1867,8 +2558,14 @@ mod tests {
             .framed
         {
             Reply::Branch(res) => {
+                assert_eq!(res.path, child_dir.join(".branch-restore"));
                 assert!(res.path.join(UNKERNEL_CHECKPOINT_MANIFEST).is_file());
                 assert!(res.path.join(UNKERNEL_CHECKPOINT_MEMORY).is_file());
+                let state = LocalBranchState::open(&res.path).expect("open LocalBranchState");
+                assert_eq!(state.id, "branch-1");
+                assert_eq!(state.disks.len(), 1);
+                assert_eq!(state.disks[0].device_id, "vda");
+                let _pinned = state.memory.pin().expect("pin branch memory");
             }
             Reply::Error(err) => panic!("branch create failed: {err:?}"),
             _ => panic!("unexpected reply"),
@@ -1895,6 +2592,8 @@ mod tests {
             Arc::new(AtomicU32::new(std::process::id())),
             None,
             None,
+            None,
+            Vec::new(),
             #[cfg(feature = "net")]
             None,
         );

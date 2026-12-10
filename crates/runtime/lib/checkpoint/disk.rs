@@ -859,6 +859,80 @@ pub(super) fn seed_local_root_disk(
     Ok(())
 }
 
+/// Persist a runtime-owned root-disk chain update (used by backends that perform
+/// crash-forward qcow2 rollover, growth, or compaction outside `libkrun`).
+#[cfg(feature = "runner")]
+pub(crate) fn persist_runtime_owned_root_chain(
+    runtime_dir: &Path,
+    device_id: &str,
+    launch_base: Option<PathBuf>,
+    published_generation: u64,
+    layers: &[(PathBuf, String)],
+) -> Result<(), String> {
+    let layout = match device_id {
+        MANAGED_ROOT_DEVICE_ID => RootDiskLayout::ManagedUpper,
+        FLAT_ROOT_DEVICE_ID => RootDiskLayout::FlatRoot,
+        other => {
+            return Err(format!(
+                "unsupported root disk device id '{other}' for runtime chain persistence"
+            ));
+        }
+    };
+    let state_path = super::layout::host_root(runtime_dir)?.join(ROOT_DISK_STATE_FILE);
+    let existing = if state_path.exists() {
+        read_state(&state_path).ok()
+    } else {
+        None
+    };
+    let volume_id = existing
+        .as_ref()
+        .map(|s| s.volume_id.clone())
+        .unwrap_or_else(|| new_id("vol"));
+    let launch_base = existing
+        .as_ref()
+        .and_then(|s| s.launch_base.clone())
+        .or(launch_base)
+        .or_else(|| layers.first().map(|(path, _)| path.clone()));
+
+    let mut parsed_layers = Vec::with_capacity(layers.len());
+    for (path, format) in layers {
+        let existing_id = existing.as_ref().and_then(|s| {
+            s.layers
+                .iter()
+                .find(|l| l.path == *path)
+                .map(|l| l.layer_id.clone())
+        });
+        let parsed_format = match format.as_str() {
+            "raw" => RootDiskFormat::Raw,
+            "qcow2" => RootDiskFormat::Qcow2,
+            other => {
+                return Err(format!(
+                    "unsupported root disk layer format '{other}' for runtime chain persistence"
+                ));
+            }
+        };
+        parsed_layers.push(RootDiskLayer {
+            layer_id: existing_id.unwrap_or_else(|| new_id("layer")),
+            path: path.clone(),
+            format: parsed_format,
+            integrity_root: None,
+        });
+    }
+
+    let state = RootDiskState {
+        schema: ROOT_DISK_STATE_SCHEMA.into(),
+        volume_id,
+        device_id: layout.device_id().into(),
+        layout,
+        published_generation,
+        launch_base,
+        growth_target: None,
+        layers: parsed_layers,
+    };
+    state.validate()?;
+    write_state(&state_path, &state)
+}
+
 /// Apply the durable forward chain before VM construction after a runtime restart.
 #[cfg(feature = "runner")]
 pub(crate) fn recover_runtime_owned_root(

@@ -2365,6 +2365,8 @@ pub(crate) fn stage_local_branch_closure(source: &Path, destination: &Path) -> s
         "layers",
         "owned",
         "local-disk-admission.json",
+        "unkernel-checkpoint.json",
+        "unkernel-memory.bin",
         "branch.json",
     ] {
         let path = source.join(member);

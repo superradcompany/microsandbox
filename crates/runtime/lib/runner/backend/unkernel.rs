@@ -1356,28 +1356,74 @@ fn fold_internet_checksum(mut sum: u32) -> u16 {
 
 fn resolve_unkernel_checkpoint_dir(dir: &Path) -> RuntimeResult<PathBuf> {
     let manifest_path = dir.join(UNKERNEL_CHECKPOINT_MANIFEST);
-    if !manifest_path.is_file() {
-        return Err(RuntimeError::Custom(
-            "unkernel backend cannot restore a libkrun checkpoint".into(),
-        ));
+    if manifest_path.is_file() {
+        let raw = fs::read_to_string(&manifest_path).map_err(|err| {
+            RuntimeError::Custom(format!(
+                "read unkernel checkpoint manifest {}: {err}",
+                manifest_path.display()
+            ))
+        })?;
+        let manifest: UnkernelCheckpointManifest = serde_json::from_str(&raw).map_err(|err| {
+            RuntimeError::Custom(format!(
+                "parse unkernel checkpoint manifest {}: {err}",
+                manifest_path.display()
+            ))
+        })?;
+        return resolve_unkernel_manifest_memory(dir, &manifest);
     }
-    let raw = fs::read_to_string(&manifest_path).map_err(|err| {
-        RuntimeError::Custom(format!(
-            "read unkernel checkpoint manifest {}: {err}",
-            manifest_path.display()
-        ))
-    })?;
-    let manifest: UnkernelCheckpointManifest = serde_json::from_str(&raw).map_err(|err| {
-        RuntimeError::Custom(format!(
-            "parse unkernel checkpoint manifest {}: {err}",
-            manifest_path.display()
-        ))
-    })?;
+
+    // Full snapshots published through `CheckpointClosure` store the `UnkernelCheckpointManifest`
+    // as the content-addressed `execution_state` object and the encoded VM snapshot under `objects/`.
+    let canonical_manifest = dir.join("checkpoint.json");
+    if canonical_manifest.is_file() {
+        let raw = fs::read(&canonical_manifest).map_err(|err| {
+            RuntimeError::Custom(format!(
+                "read checkpoint manifest {}: {err}",
+                canonical_manifest.display()
+            ))
+        })?;
+        let checkpoint = microsandbox_image::checkpoint::CheckpointManifest::from_bytes(&raw)
+            .map_err(|err| RuntimeError::Custom(format!("parse checkpoint manifest: {err}")))?;
+        let store = microsandbox_image::checkpoint::LocalObjectStore::open(dir)
+            .map_err(|err| RuntimeError::Custom(format!("open checkpoint object store: {err}")))?;
+        let exec_bytes =
+            fs::read(store.object_path(&checkpoint.execution_state)).map_err(|err| {
+                RuntimeError::Custom(format!("read checkpoint execution state: {err}"))
+            })?;
+        if let Ok(manifest) = serde_json::from_slice::<UnkernelCheckpointManifest>(&exec_bytes) {
+            return resolve_unkernel_manifest_memory(dir, &manifest);
+        }
+    }
+
+    Err(RuntimeError::Custom(
+        "unkernel backend cannot restore a libkrun checkpoint".into(),
+    ))
+}
+
+fn resolve_unkernel_manifest_memory(
+    dir: &Path,
+    manifest: &UnkernelCheckpointManifest,
+) -> RuntimeResult<PathBuf> {
     if manifest.backend != AGENT_BACKEND_UNKERNEL || manifest.version != 1 {
         return Err(RuntimeError::Custom(format!(
             "unsupported unkernel checkpoint manifest (backend={}, version={})",
             manifest.backend, manifest.version
         )));
+    }
+    if manifest.memory_file.starts_with("sha256:") {
+        let id = microsandbox_image::checkpoint::ObjectId::new(&manifest.memory_file).map_err(
+            |err| RuntimeError::Custom(format!("invalid unkernel memory object id: {err}")),
+        )?;
+        let store = microsandbox_image::checkpoint::LocalObjectStore::open(dir)
+            .map_err(|err| RuntimeError::Custom(format!("open checkpoint object store: {err}")))?;
+        let object_path = store.object_path(&id);
+        if !object_path.is_file() {
+            return Err(RuntimeError::Custom(format!(
+                "unkernel checkpoint is missing memory object {}",
+                object_path.display()
+            )));
+        }
+        return Ok(object_path);
     }
     if manifest.memory_file.contains('/')
         || manifest.memory_file.contains('\\')

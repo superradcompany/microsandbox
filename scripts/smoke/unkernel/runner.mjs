@@ -189,8 +189,14 @@ function listenAndBridge(vsock, port, sockPath, label, singleShot = false) {
  * `snapshotState`, `snapshotSeal`, `directRead`, and every other `BlockDevice`
  * contract expected by `unkernel`.
  */
-function createSwappableBlockDevice(initial) {
+function createSwappableBlockDevice(initial, guestName) {
   let current = initial;
+  const slotIdentity = () => ({
+    name: guestName,
+    identity: `msb:${guestName}`,
+    gen: 0,
+    stamp: "",
+  });
   const control = {
     flush() {
       current?.flush?.();
@@ -216,11 +222,30 @@ function createSwappableBlockDevice(initial) {
       get(_target, prop) {
         if (prop === "close") return () => control.close();
         if (prop === "flush") return () => control.flush();
+        // Microsandbox owns disk sealing, CoW overlays, and cryptographic integrity
+        // across snapshots and forks. Expose a stable guest-slot identity so
+        // restored/forked sandboxes with fresh qcow2 overlay paths match cleanly.
+        if (prop === "snapshotState") return () => slotIdentity();
+        if (prop === "snapshotSeal") {
+          return () => {
+            current?.flush?.();
+            return {
+              state: slotIdentity(),
+              done: Promise.resolve(),
+            };
+          };
+        }
         const val = Reflect.get(current, prop, current);
         return typeof val === "function" ? val.bind(current) : val;
       },
       has(_target, prop) {
-        return prop === "close" || prop === "flush" || Reflect.has(current, prop);
+        return (
+          prop === "close" ||
+          prop === "flush" ||
+          prop === "snapshotState" ||
+          prop === "snapshotSeal" ||
+          Reflect.has(current, prop)
+        );
       },
       ownKeys() {
         return Reflect.ownKeys(current);
@@ -411,8 +436,15 @@ async function main() {
 
   const disks = [];
   const diskRegistry = new Map();
-  for (const diskSpec of spec.disks ?? []) {
-    const { device, control } = createSwappableBlockDevice(await openSpecDisk(diskSpec));
+  for (const [idx, diskSpec] of (spec.disks ?? []).entries()) {
+    const guestName =
+      typeof diskSpec.guest_name === "string" && diskSpec.guest_name.length > 0
+        ? diskSpec.guest_name
+        : `wd${String.fromCharCode(97 + idx)}`;
+    const { device, control } = createSwappableBlockDevice(
+      await openSpecDisk(diskSpec),
+      guestName,
+    );
     disks.push(device);
     if (typeof diskSpec.guest_name === "string") {
       diskRegistry.set(diskSpec.guest_name, control);

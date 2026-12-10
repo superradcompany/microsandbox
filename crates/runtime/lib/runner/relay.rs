@@ -1424,6 +1424,14 @@ impl AgentRelay {
         self
     }
 
+    /// Return the captured guest `core.ready` payload encoded as JSON once `wait_ready` has succeeded.
+    pub(crate) fn captured_ready_json(&self) -> Option<String> {
+        let frame = self.ready_frame.as_deref()?;
+        let msg = codec::decode_message_frame(frame).ok()?;
+        let ready = msg.payload::<Ready>().ok()?;
+        serde_json::to_string(&ready).ok()
+    }
+
     #[cfg(unix)]
     fn install_bind_identity_map(&self, resolved: InitResolved) -> RuntimeResult<()> {
         let Some(handle) = &self.bind_identity_map else {

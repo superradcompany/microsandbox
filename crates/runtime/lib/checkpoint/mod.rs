@@ -52,12 +52,12 @@ pub use compaction::compact_stopped_disks;
 pub(crate) use coordinator::{
     CheckpointCoordinator, CheckpointDeviceBindings, CheckpointResult, UserPause,
 };
-#[cfg(feature = "runner")]
-pub(crate) use disk::recover_runtime_owned_root;
 pub use disk::{
     DiskCompactionResult, RuntimeOwnedRootChain, RuntimeOwnedRootLayer, compact_stopped_root,
     grow_stopped_root, load_runtime_owned_root_chain, recover_stopped_root_growth,
 };
+#[cfg(feature = "runner")]
+pub(crate) use disk::{persist_runtime_owned_root_chain, recover_runtime_owned_root};
 pub use execution::captured_nested_virt;
 pub use external_mounts::ExternalMountAuthorization;
 pub use local::LocalBranchState;

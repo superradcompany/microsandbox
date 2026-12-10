@@ -758,10 +758,13 @@ fn run(
     let shutdown_flush_timeout = guest_shutdown_flush_timeout(config.vm.init_path.is_some());
 
     // Each physical port gets an independent byte budget and wake domain.
+    // On `unkernel`, `Auto` selects the combined vsock transport so live forks and
+    // snapshot restores (where `kwvsock` resets host streams and `agentd` reconnects
+    // its control port) resume cleanly without an unbound secondary bulk stream.
     let shared = Arc::new(ConsoleSharedState::new());
-    let bulk_shared = config
-        .agent_transport
-        .offers_dual_port()
+    let bulk_shared = (config.agent_transport.offers_dual_port()
+        && !(config.backend == crate::backend::VmBackendKind::Unkernel
+            && config.agent_transport == AgentTransportProfile::Auto))
         .then(|| Arc::new(ConsoleSharedState::new()));
     let console_backends = AgentConsoleBackends {
         control: AgentConsoleBackend::new(Arc::clone(&shared)),
@@ -806,7 +809,9 @@ fn run(
     let boot_id = super::control::RuntimeControlExecutor::new_boot_identity();
     let (mut relay, db, run_db_id) = tokio_rt.block_on(async {
         let relay = async {
-            if config.vm.checkpoint_restore.is_some() {
+            if config.vm.checkpoint_restore.is_some()
+                && config.backend != crate::backend::VmBackendKind::Unkernel
+            {
                 Ok(AgentRelay::new_deferred(
                     &config.agent_sock_path,
                     Arc::clone(&shared),
@@ -968,7 +973,8 @@ fn run(
     }
 
     #[cfg(unix)]
-    if config.vm.checkpoint_restore.is_none()
+    if (config.vm.checkpoint_restore.is_none()
+        || config.backend == crate::backend::VmBackendKind::Unkernel)
         && let Err(error) = socket_paths.publish_legacy_agent_link(&config.agent_sock_path)
     {
         if let Err(release_error) = tokio_rt.block_on(writeback_guard.release(&db)) {
@@ -3471,7 +3477,7 @@ fn run_unkernel_backend(
 
     // Serve the host control socket (capabilities, CPU/memory state, pause/resume, live secrets,
     // configuration capture, and unkernel checkpoints).
-    {
+    let control_handler = {
         let host_control_sock = crate::control::control_socket_path_for(&config.agent_sock_path);
         let checkpoints_dir = config
             .runtime_dir
@@ -3515,8 +3521,23 @@ fn run_unkernel_backend(
                     Some((guest_path, guest_name))
                 })
                 .collect();
+            let root_launch_base = root_guest_name.as_deref().and_then(|guest_name| {
+                plan.spec
+                    .disks
+                    .iter()
+                    .find(|d| d.guest_name == guest_name)
+                    .and_then(|d| {
+                        d.layers
+                            .first()
+                            .map(|l| l.path.clone())
+                            .or_else(|| Some(d.path.clone()))
+                    })
+            });
             super::control::UnkernelDiskAuthority {
+                sandboxes_dir: config.sandboxes_dir.clone(),
+                source_name: config.sandbox_name.clone(),
                 runtime_dir: config.runtime_dir.clone(),
+                launch_base: root_launch_base,
                 tokio_handle: tokio_rt.handle().clone(),
                 root_guest_name,
                 disks: std::sync::Mutex::new(plan.spec.disks.clone()),
@@ -3524,6 +3545,35 @@ fn run_unkernel_backend(
                 generation: std::sync::atomic::AtomicU64::new(0),
             }
         };
+
+        let mut branch_resources = Vec::new();
+        #[cfg(feature = "net")]
+        if let Some(network) = &plan.bootstrap.network {
+            let gateway = config
+                .vm
+                .checkpoint_restore
+                .as_ref()
+                .and_then(|restore| restore.network_gateway_mac)
+                .unwrap_or_else(|| {
+                    microsandbox_network::network::SmoltcpNetwork::default_gateway_mac(
+                        config.vm.sandbox_slot,
+                    )
+                });
+            if let (Ok(guest_network), Ok(gateway_mac)) = (
+                serde_json::to_string(network),
+                serde_json::to_string(&gateway),
+            ) {
+                branch_resources.push(microsandbox_image::checkpoint::ResourceDescriptor {
+                    id: "net:eth0".into(),
+                    kind: "network".into(),
+                    treatment: microsandbox_image::checkpoint::ResourceTreatment::Reconnect,
+                    binding: std::collections::BTreeMap::from([
+                        ("guest_network".into(), guest_network),
+                        ("gateway_mac".into(), gateway_mac),
+                    ]),
+                });
+            }
+        }
 
         let control_handler = Arc::new(super::control::UnkernelControlHandler::new(
             config.vm.vcpus,
@@ -3537,9 +3587,12 @@ fn run_unkernel_backend(
             Arc::clone(&worker_pid_atomic),
             Some(capture_authority),
             Some(disk_authority),
+            Some(Arc::clone(&shared.workload_control)),
+            branch_resources,
             #[cfg(feature = "net")]
             network_secrets_handle.clone(),
         ));
+        let control_handler_ref = Arc::clone(&control_handler);
         if let Err(error) = super::control::spawn_control_listener_with_handler(
             host_control_sock.clone(),
             control_handler,
@@ -3559,7 +3612,8 @@ fn run_unkernel_backend(
                 );
             }
         }
-    }
+        control_handler_ref
+    };
 
     if plan.spec.restore_snapshot.is_none() {
         let bootstrap_frame = encode_bootstrap_frame(&plan.bootstrap)?;
@@ -3704,16 +3758,23 @@ fn run_unkernel_backend(
 
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel(1);
+    let relay_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let relay_ready_flag = Arc::clone(&relay_ready);
     let relay_log_dir = config.log_dir.clone();
     let relay_exit = exit_handle.clone();
     let relay_reason = Arc::clone(&exit_reason);
     let relay_sandbox_name = config.sandbox_name.clone();
     let relay_retention = Arc::clone(&retention);
     let relay_retention_source = config.retention_source.clone();
+    let relay_control_handler = Arc::clone(&control_handler);
     tokio_rt.spawn(async move {
         let ready = tokio::task::spawn_blocking(move || {
             let mut relay = relay;
             relay.wait_ready()?;
+            if let Some(ready_json) = relay.captured_ready_json() {
+                relay_control_handler.set_captured_agent_ready(ready_json);
+            }
+            relay_ready_flag.store(true, std::sync::atomic::Ordering::Release);
             let mut journal = relay_retention.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(err) = journal.confirm_start(
                 relay_retention_source.map(|source| source.configuration),
@@ -3964,6 +4025,14 @@ fn run_unkernel_backend(
             .unwrap_or(if exit_handle.was_triggered() { 0 } else { 1 }),
         Err(_) => 1,
     };
+    if !relay_ready.load(std::sync::atomic::Ordering::Acquire) {
+        super::progress::publish_failure(
+            &config.log_dir,
+            &RuntimeError::Custom(format!(
+                "unkernel worker exited before guest became ready (exit code {exit_code})"
+            )),
+        );
+    }
     let reason_tag = exit_reason.load(std::sync::atomic::Ordering::SeqCst);
     let term_reason = termination_reason(reason_tag, exit_code, false);
 
@@ -4036,6 +4105,10 @@ fn run_unkernel_backend(
     if let Some(ref writer) = metrics_writer {
         let _ = writer.clone().release(ReleaseMode::Stale);
     }
+
+    // Do not block indefinitely on background wait_ready blocking tasks when the
+    // unkernel worker has already terminated.
+    tokio_rt.shutdown_timeout(Duration::from_millis(250));
 
     match worker_result {
         Ok(status) if status.success() || exit_handle.was_triggered() => {
