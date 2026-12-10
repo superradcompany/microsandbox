@@ -52,6 +52,10 @@ pub(crate) const PEEK_BUF_SIZE: usize = 16384;
 /// is pending; beyond it the server is not read until the check completes.
 const PENDING_OBSERVE_LIMIT: usize = 1024 * 1024;
 
+/// How long an ending relay waits for a guest that is not reading to accept the
+/// last reply chunk it already read.
+const HELD_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Upper bound on time spent buffering the first flight before
 /// falling back to a cache-only egress decision.
 pub(crate) const PEEK_BUDGET: Duration = Duration::from_secs(5);
@@ -632,6 +636,11 @@ impl TcpProxy {
                                         None => break,
                                         Some(Ok(cow)) => cow,
                                         Some(Err(action)) => {
+                                            let _ = tokio::time::timeout(
+                                                HELD_REPLY_TIMEOUT,
+                                                flush_held(pending_to_guest.take(), &to_smoltcp, &shared),
+                                            )
+                                            .await;
                                             if matches!(action, SecretViolationAction::BlockAndTerminate)
                                             {
                                                 shared.trigger_termination();
@@ -648,15 +657,22 @@ impl TcpProxy {
                                 }
                                 None => Cow::Borrowed(&bytes),
                             };
-                            if !out.is_empty() {
-                                if let Err(e) = server_tx.write_all(&out).await {
-                                    tracing::debug!(dst = %connect_dst, error = %e, "write to server failed");
-                                    break;
+                            let forwarded = async {
+                                if !out.is_empty() {
+                                    server_tx.write_all(&out).await?;
+                                    server_tx.flush().await?;
                                 }
-                                if let Err(e) = server_tx.flush().await {
-                                    tracing::debug!(dst = %connect_dst, error = %e, "flush to server failed");
-                                    break;
-                                }
+                                Ok::<(), io::Error>(())
+                            }
+                            .await;
+                            if let Err(e) = forwarded {
+                                tracing::debug!(dst = %connect_dst, error = %e, "forward to server failed");
+                                let _ = tokio::time::timeout(
+                                    HELD_REPLY_TIMEOUT,
+                                    flush_held(pending_to_guest.take(), &to_smoltcp, &shared),
+                                )
+                                .await;
+                                break;
                             }
                         }
                         // Channel closed — the guest half-closed (FIN) or the
@@ -800,6 +816,23 @@ pub fn spawn_tcp_proxy(
     );
 
     handle.spawn(proxy.run());
+}
+
+/// Send the reply chunk held back for lack of room in the guest channel, if any.
+/// Returns `false` if the guest side is gone.
+async fn flush_held(
+    held: Option<Bytes>,
+    to_smoltcp: &mpsc::Sender<Bytes>,
+    shared: &SharedState,
+) -> bool {
+    let Some(chunk) = held else {
+        return true;
+    };
+    if to_smoltcp.send(chunk).await.is_err() {
+        return false;
+    }
+    shared.proxy_wake.wake();
+    true
 }
 
 /// Turn one server read into the chunk to forward to the guest, noting that the

@@ -359,6 +359,86 @@ async fn large_reply_then_upgrade_during_pending_dns(body_len: usize, before_dns
     relay.abort();
 }
 
+/// A reply of two server reads reaches a guest that is not reading (its channel
+/// holds one chunk) while its next request waits on DNS, and the relay then
+/// ends: `deny` makes the DNS answer private so the request is blocked, else the
+/// upstream resets the connection so forwarding the request fails. The guest
+/// starts reading only after that, and must still get the whole reply.
+async fn reply_survives_relay_end_during_pending_dns(deny: bool) {
+    // Small enough that each write is one segment and so one proxy read.
+    const FIRST: usize = 1000;
+    const SECOND: usize = 1000;
+    let fixture = TtlZeroFixture::new().await;
+    if deny {
+        fixture
+            .answer
+            .store(u32::from(Ipv4Addr::new(10, 0, 0, 9)), Ordering::SeqCst);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let (request_seen, seen) = oneshot::channel();
+    let (send_reply, reply_gate) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = vec![0; REQUEST.len()];
+        stream.read_exact(&mut request).await.unwrap();
+        request_seen.send(()).unwrap();
+        reply_gate.await.unwrap();
+        let mut first = b"HTTP/1.1 200 OK\r\nContent-Length: 1950\r\n\r\n".to_vec();
+        first.resize(FIRST, b'x');
+        stream.write_all(&first).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        stream.write_all(&[b'y'; SECOND]).await.unwrap();
+        if deny {
+            // Keep the connection open; the proxy ends it.
+            let _ = stream.read_u8().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Closing then sends a reset, so the proxy's next write fails.
+            #[allow(deprecated)]
+            stream.set_linger(Some(Duration::ZERO)).unwrap();
+        }
+    });
+    let (from_guest, guest_rx) = mpsc::channel(8);
+    let (guest_tx, mut to_guest) = mpsc::channel(1);
+    from_guest.send(Bytes::from_static(REQUEST)).await.unwrap();
+    let relay = proxy(&fixture, target, guest_rx, guest_tx);
+    seen.await.unwrap();
+
+    fixture.expire().await;
+    fixture.delay.store(200, Ordering::SeqCst);
+    from_guest.send(Bytes::from_static(REQUEST)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.hits.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    send_reply.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.answers.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Let the relay act on the answer before the guest reads anything.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut received = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = to_guest.recv().await {
+            received += chunk.len();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(received, FIRST + SECOND);
+    relay.await.unwrap();
+    server.abort();
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -804,4 +884,14 @@ async fn http_authority_pending_dns_completes_while_guest_leaves_reply_unread() 
     .unwrap();
     server.await.unwrap();
     relay.abort();
+}
+
+#[tokio::test]
+async fn http_authority_pending_dns_denial_still_delivers_the_earlier_reply() {
+    reply_survives_relay_end_during_pending_dns(true).await;
+}
+
+#[tokio::test]
+async fn http_authority_pending_dns_upstream_write_failure_still_delivers_the_earlier_reply() {
+    reply_survives_relay_end_during_pending_dns(false).await;
 }
