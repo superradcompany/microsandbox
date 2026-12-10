@@ -90,7 +90,7 @@ use crate::runtime::handle::{ProcessHandle, StartupProcess};
 use crate::runtime::launch_contract;
 use crate::sandbox::SecurityProfile;
 #[cfg(feature = "net")]
-use crate::secret_store::LocalSecretResolver;
+use crate::secret_store::{LocalSecretResolver, SecretStore};
 use crate::{
     MicrosandboxError, MicrosandboxResult,
     config::{BlockWritebackConfig, RuntimeConfig},
@@ -370,7 +370,8 @@ impl LocalContext {
             network.http =
                 launch_contract::select_http_deny_response(&resolved_runtime.msb_path, config)
                     .await?;
-            LocalSecretResolver::from_secrets_dir(global.home().join(SECRETS_SUBDIR))?
+            let store = SecretStore::from_env_with_secrets_dir(global.home().join(SECRETS_SUBDIR))?;
+            LocalSecretResolver::new(store)
                 .resolve_network(network)
                 .await?
         };

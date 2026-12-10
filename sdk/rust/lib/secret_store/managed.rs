@@ -262,7 +262,6 @@ impl<'a> LocalManagedSecrets<'a> {
         }
 
         let store = self.local.secret_store()?;
-        let alternate = self.local.alternate_secret_store(store.mode());
         let mut entries = config
             .spec
             .network
@@ -276,14 +275,12 @@ impl<'a> LocalManagedSecrets<'a> {
                 if let Some(SecretSource::Store { reference }) = &entry.source
                     && SecretStore::is_managed_reference(reference)
                 {
-                    let value = store
-                        .resolve_reference_with_hint(reference, alternate.as_ref())
-                        .map_err(|error| {
-                            MicrosandboxError::Custom(format!(
-                                "failed to clone inherited managed secret `{}` for branch: {error}",
-                                entry.env_var
-                            ))
-                        })?;
+                    let value = store.resolve_reference(reference).map_err(|error| {
+                        MicrosandboxError::Custom(format!(
+                            "failed to clone inherited managed secret `{}` for branch: {error}",
+                            entry.env_var
+                        ))
+                    })?;
                     entry.value = value;
                     entry.source = None;
                 }

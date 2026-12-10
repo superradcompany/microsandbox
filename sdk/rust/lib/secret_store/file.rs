@@ -2,22 +2,18 @@
 
 #[cfg(unix)]
 use std::ffi::CString;
-#[cfg(any(test, feature = "local"))]
-use std::io::Read;
 #[cfg(unix)]
 use std::mem;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-#[cfg(all(unix, any(test, feature = "local")))]
-use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     fmt::Write as _,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -28,7 +24,6 @@ use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE},
     Storage::FileSystem::WRITE_DAC,
 };
-#[cfg(any(test, feature = "local"))]
 use zeroize::Zeroizing;
 
 use super::backend::SecretNamespace;
@@ -139,7 +134,6 @@ impl FileSecretStore {
 
     /// Returns true if a verified regular secret file exists for `(namespace, reference)` without
     /// creating directories or reading the secret bytes.
-    #[cfg(any(test, feature = "local"))]
     pub(crate) fn contains(&self, namespace: SecretNamespace, reference: &str) -> bool {
         let Ok(Some((_root_dir, ns_dir))) = self.open_existing_verified_namespace_dir(namespace)
         else {
@@ -160,7 +154,6 @@ impl FileSecretStore {
     }
 
     /// Read `reference` from `secrets_dir/<namespace>/`, refusing symlinks and unsafe permissions.
-    #[cfg(any(test, feature = "local"))]
     pub(crate) fn get(
         &self,
         namespace: SecretNamespace,
@@ -403,7 +396,7 @@ fn open_directory_no_follow(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(all(not(unix), any(test, feature = "local")))]
+#[cfg(not(unix))]
 fn open_regular_no_follow(path: &Path) -> io::Result<Option<File>> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -644,7 +637,7 @@ fn unix_sync_parent_dir(path: &Path) -> Result<(), String> {
     })
 }
 
-#[cfg(all(unix, any(test, feature = "local")))]
+#[cfg(unix)]
 fn unix_open_regular_in_dir(ns_dir: &File, target_name: &str) -> io::Result<Option<File>> {
     let c_target = CString::new(target_name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid entry filename"))?;

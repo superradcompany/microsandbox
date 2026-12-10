@@ -1,7 +1,5 @@
 //! Host-side network secret resolution at local sandbox launch and live rotation.
 
-use std::path::PathBuf;
-
 use microsandbox_network::{
     ResolvedNetworkConfig,
     config::{
@@ -9,7 +7,6 @@ use microsandbox_network::{
     },
 };
 use microsandbox_types::SecretSource;
-use microsandbox_utils::{SECRETS_SUBDIR, resolve_home};
 use tokio::task;
 use zeroize::Zeroizing;
 
@@ -24,7 +21,6 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 #[derive(Debug, Clone)]
 pub(crate) struct LocalSecretResolver {
     store: SecretStore,
-    alternate: Option<SecretStore>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -32,28 +28,9 @@ pub(crate) struct LocalSecretResolver {
 //--------------------------------------------------------------------------------------------------
 
 impl LocalSecretResolver {
-    /// Creates a resolver backed by `store` without alternate-backend mismatch hints.
-    #[cfg(test)]
+    /// Creates a resolver backed by `store`.
     pub(crate) fn new(store: SecretStore) -> Self {
-        Self {
-            store,
-            alternate: None,
-        }
-    }
-
-    /// Creates a resolver for the ambient `MSB_SECRET_STORE` and default home's `secrets/` dir,
-    /// wiring the alternate store for fail-closed mismatch hints.
-    pub(crate) fn from_env() -> MicrosandboxResult<Self> {
-        Self::from_secrets_dir(resolve_home().join(SECRETS_SUBDIR))
-    }
-
-    /// Creates a resolver for the ambient `MSB_SECRET_STORE` scoped to `secrets_dir`, wiring the
-    /// alternate store for fail-closed mismatch hints.
-    pub(crate) fn from_secrets_dir(secrets_dir: PathBuf) -> MicrosandboxResult<Self> {
-        let store = SecretStore::from_env_with_secrets_dir(secrets_dir.clone())?;
-        let alternate =
-            SecretStore::for_mode_with_secrets_dir(store.mode().other(), secrets_dir).ok();
-        Ok(Self { store, alternate })
+        Self { store }
     }
 
     /// Resolve network secret sources without blocking async worker threads on secret-store I/O.
@@ -83,17 +60,14 @@ impl LocalSecretResolver {
             SecretSource::Env { .. } => EnvNetworkSecretResolver.resolve(source),
             SecretSource::Store { reference } => {
                 let store = self.store.clone();
-                let alternate = self.alternate.clone();
                 let reference = reference.clone();
 
-                task::spawn_blocking(move || {
-                    store.resolve_reference_with_hint(&reference, alternate.as_ref())
-                })
-                .await
-                .map_err(|error| NetworkSecretResolveError::ResolutionFailed {
-                    message: format!("secret resolution task failed: {error}"),
-                })?
-                .map_err(|message| NetworkSecretResolveError::ResolutionFailed { message })
+                task::spawn_blocking(move || store.resolve_reference(&reference))
+                    .await
+                    .map_err(|error| NetworkSecretResolveError::ResolutionFailed {
+                        message: format!("secret resolution task failed: {error}"),
+                    })?
+                    .map_err(|message| NetworkSecretResolveError::ResolutionFailed { message })
             }
         }
     }
@@ -112,7 +86,7 @@ impl NetworkSecretResolver for LocalSecretResolver {
             SecretSource::Env { .. } => EnvNetworkSecretResolver.resolve(source),
             SecretSource::Store { reference } => self
                 .store
-                .resolve_reference_with_hint(reference, self.alternate.as_ref())
+                .resolve_reference(reference)
                 .map_err(|message| NetworkSecretResolveError::ResolutionFailed { message }),
         }
     }
