@@ -30,9 +30,9 @@ use microsandbox_protocol::{
     control::{CONTROL_PROTOCOL, ControlHello, ControlWelcome},
     core::{ClockSync, CoreError, CoreErrorKind, Ready},
     exec::{
-        ExecExited, ExecFailed, ExecFailureKind, ExecLimits, ExecOutputAck, ExecRequest,
-        ExecResize, ExecRlimit, ExecSignal, ExecStarted, ExecStderr, ExecStdin, ExecStdinAck,
-        ExecStdinError, ExecStdout,
+        ExecDefaultsUpdateRequest, ExecDefaultsUpdated, ExecExited, ExecFailed, ExecFailureKind,
+        ExecLimits, ExecOutputAck, ExecRequest, ExecResize, ExecRlimit, ExecSignal, ExecStarted,
+        ExecStderr, ExecStdin, ExecStdinAck, ExecStdinError, ExecStdout,
     },
     fs::{FsData, FsReadFileRequest, FsResponse, FsResponseData, FsWriteFileRequest},
     message::PROTOCOL_VERSION,
@@ -105,7 +105,6 @@ fn render_payload_shapes() -> String {
             soft: 1024,
             hard: 4096,
         }],
-        replace_default_env: true,
     };
 
     let ready = Ready {
@@ -117,7 +116,6 @@ fn render_payload_shapes() -> String {
         relay_lease: Some(RelayLeaseReady::range_lease_v1()),
         local_transport: Some(LocalTransportReady { max_format: 1 }),
         workload_transport_barrier_version: Some(2),
-        replace_default_env_version: Some(1),
         exec_limits: Some(sample_exec_limits()),
         fs_inline_max_bytes: Some(256 * 1024),
     };
@@ -202,7 +200,6 @@ fn render_payload_shapes() -> String {
             key: "MODE".into(),
             value: "prod".into(),
         }],
-        secret_env_keys: Some(vec!["API_KEY".into()]),
         security_profile: BootstrapSecurityProfile::Restricted,
         handoff_init: Some(BootstrapHandoffInit {
             cmd: "/sbin/init".into(),
@@ -240,6 +237,14 @@ fn render_payload_shapes() -> String {
                 init_failure: None,
                 workload_failure: None,
             }),
+            "ExecDefaultsUpdateRequest": entry(&ExecDefaultsUpdateRequest {
+                env_set: vec!["K=V".into()],
+                env_remove: vec!["OLD".into()],
+                cwd: Some("/work".into()),
+                clear_cwd: true,
+                validate_only: true,
+            }),
+            "ExecDefaultsUpdated": entry(&ExecDefaultsUpdated {}),
             "ExecExited": entry(&ExecExited { code: 0 }),
             "ExecFailed": entry(&ExecFailed {
                 kind: ExecFailureKind::NotFound,
