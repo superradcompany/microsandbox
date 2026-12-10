@@ -357,11 +357,13 @@ check_linux_compatibility() {
 
 usage() {
     cat <<'USAGE'
-Usage: install.sh [--channel stable|rc | --version VERSION]
+Usage: install.sh [--channel stable|rc | --version VERSION] [--with-unkernel]
 
 No selection installs the latest stable release. RC selection is opt-in.
 VERSION accepts a release tag or SemVer, for example v0.8.0-rc.1.
-Environment: MSB_INSTALL_CHANNEL, MSB_INSTALL_VERSION, MSB_HOME.
+Pass --with-unkernel (or MSB_INSTALL_UNKERNEL=1) to also install the portable
+WebAssembly unkernel backend bundle into $MSB_HOME/unkernel/.
+Environment: MSB_INSTALL_CHANNEL, MSB_INSTALL_VERSION, MSB_INSTALL_UNKERNEL, MSB_HOME.
 Flags override the corresponding environment variable. Do not combine a
 channel and an exact version. Selection applies only to this invocation.
 USAGE
@@ -370,12 +372,16 @@ USAGE
 parse_selection() {
     CHANNEL=${MSB_INSTALL_CHANNEL:-}
     VERSION=${MSB_INSTALL_VERSION:-}
+    WITH_UNKERNEL=${MSB_INSTALL_UNKERNEL:-0}
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --channel|--version)
                 [ "$#" -ge 2 ] && [ -n "$2" ] || error "$1 requires a value"
                 case "$1" in --channel) CHANNEL=$2 ;; --version) VERSION=$2 ;; esac
                 shift 2 ;;
+            --with-unkernel)
+                WITH_UNKERNEL=1
+                shift ;;
             --help|-h) usage; exit 0 ;;
             *) error "Unknown option: $1 (see --help)" ;;
         esac
@@ -663,6 +669,26 @@ main() {
     success "Installed msb to $BIN_DIR/msb"
     success "Linked microsandbox -> msb in $BIN_DIR/"
     success "Installed libkrunfw to $LIB_DIR/"
+
+    if [ "${WITH_UNKERNEL:-0}" = "1" ]; then
+        _uk_bundle="msb-unkernel-bundle.tar.gz"
+        info "Downloading unkernel backend bundle..."
+        download "${_base_url}/${_uk_bundle}" "${_tmp_dir}/${_uk_bundle}"
+        info "Verifying unkernel bundle checksum..."
+        if command -v sha256sum > /dev/null 2>&1; then
+            grep -F "$_uk_bundle" "$_checksums" | sha256sum -c --quiet - || error "Checksum verification failed for ${_uk_bundle}"
+        else
+            _uk_expected=$(grep -F "$_uk_bundle" "$_checksums" | awk '{print $1}')
+            _uk_actual=$(shasum -a 256 "$_uk_bundle" | awk '{print $1}')
+            if [ "$_uk_expected" != "$_uk_actual" ]; then
+                error "Checksum verification failed for ${_uk_bundle}"
+            fi
+        fi
+        _uk_dir="$INSTALL_DIR/unkernel"
+        (umask 022; mkdir -p -m 755 "$_uk_dir")
+        tar -xzf "$_uk_bundle" -C "$_uk_dir"
+        success "Installed unkernel backend bundle to $_uk_dir/"
+    fi
 
     link_commands
 

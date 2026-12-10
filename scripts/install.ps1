@@ -20,12 +20,14 @@ Environment overrides:
   MSB_INSTALL_NO_DOCTOR=1  Do not run the post-install doctor check.
   MSB_INSTALL_NO_FIX=1     Do not offer to run msb doctor --fix after a failed doctor check.
   MSB_INSTALL_ASSUME_YES=1 Run the setup fix without prompting if the doctor check fails.
+  MSB_INSTALL_UNKERNEL=1   Also install the portable WebAssembly unkernel backend bundle.
 #>
 
 [CmdletBinding()]
 param(
     [string]$Channel = $env:MSB_INSTALL_CHANNEL,
-    [string]$Version = $env:MSB_INSTALL_VERSION
+    [string]$Version = $env:MSB_INSTALL_VERSION,
+    [switch]$WithUnkernel = ($env:MSB_INSTALL_UNKERNEL -eq "1")
 )
 
 Set-StrictMode -Version 2.0
@@ -464,6 +466,17 @@ try {
     Expand-Archive -LiteralPath $bundlePath -DestinationPath $extractDir -Force
 
     $msbPath = Install-Bundle -ExtractDir $extractDir -BinDir $binDir -LibDir $libDir
+    if ($WithUnkernel) {
+        $ukBundleName = "msb-unkernel-bundle.zip"
+        $ukBundlePath = Join-Path $tempDir $ukBundleName
+        $ukDir = Join-Path $installRoot "unkernel"
+        Write-Info "Downloading unkernel backend bundle..."
+        Invoke-Download -Url "$baseUrl/$ukBundleName" -Destination $ukBundlePath
+        Test-Checksum -BundlePath $ukBundlePath -ChecksumsPath $checksumsPath
+        New-Item -ItemType Directory -Force -Path $ukDir | Out-Null
+        Expand-Archive -LiteralPath $ukBundlePath -DestinationPath $ukDir -Force
+        Write-Success "Installed unkernel backend bundle to $ukDir"
+    }
     Add-UserPath -BinDir $binDir
     Invoke-Doctor -MsbPath $msbPath
 

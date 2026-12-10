@@ -444,6 +444,40 @@ jobs:
       source_sha: ${{ needs.release-context.outputs.source_sha }}
       release_tag: ${{ needs.release-context.outputs.tag }}
 
+  unkernel-bundle:
+    name: Build unkernel worker bundle
+    needs: [release-context, agentd-aarch64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-context.outputs.source_sha }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Download aarch64 guest agentd
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agentd-aarch64-linux-musl
+          path: dist/agentd-aarch64/
+
+      - name: Bundle self-contained unkernel worker
+        run: |
+          npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
+          node scripts/build-unkernel-worker.mjs --bundle-dir dist/unkernel --agentd dist/agentd-aarch64/agentd
+          mkdir -p release-unkernel
+          tar -czf release-unkernel/msb-unkernel-bundle.tar.gz -C dist/unkernel runner.mjs unkernel.wasm agentd-aarch64
+          (cd dist/unkernel && zip -q ../../release-unkernel/msb-unkernel-bundle.zip runner.mjs unkernel.wasm agentd-aarch64)
+
+      - name: Upload unkernel bundle artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-unkernel-bundle
+          path: release-unkernel/*
+          if-no-files-found: error
+
   # Completeness barrier: no publisher may run until every platform and SDK
   # payload has been built and the exact release manifest has been verified.
   # Ruby's registry-locked source gem is finalized only after crates-publish
@@ -459,6 +493,7 @@ jobs:
       - windows-x86_64
       - windows-aarch64
       - ruby
+      - unkernel-bundle
     runs-on: ubuntu-latest
     steps:
       - name: Assert every platform build succeeded
@@ -470,6 +505,7 @@ jobs:
           test "${{ needs.windows-x86_64.result }}" = success
           test "${{ needs.windows-aarch64.result }}" = success
           test "${{ needs.ruby.result }}" = success
+          test "${{ needs.unkernel-bundle.result }}" = success
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

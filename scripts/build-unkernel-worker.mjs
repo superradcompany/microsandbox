@@ -21,6 +21,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -39,6 +40,7 @@ function parseArgs(argv) {
     process.platform === "win32" ? "unkernel-worker.exe" : "unkernel-worker",
   );
   let bundleDir = null;
+  let agentdPath = null;
 
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--output" || argv[i] === "-o") {
@@ -51,11 +53,42 @@ function parseArgs(argv) {
         throw new Error(`${argv[i]} requires a directory path`);
       }
       bundleDir = resolve(argv[++i]);
+    } else if (argv[i] === "--agentd") {
+      if (!argv[i + 1]) {
+        throw new Error(`${argv[i]} requires a path`);
+      }
+      agentdPath = resolve(argv[++i]);
     } else {
       throw new Error(`unknown argument: ${argv[i]}`);
     }
   }
-  return { outputPath, bundleDir };
+  return { outputPath, bundleDir, agentdPath };
+}
+
+function isAarch64Elf(path) {
+  if (!existsSync(path)) {
+    return false;
+  }
+  const bytes = readFileSync(path);
+  return (
+    bytes.length >= 20 &&
+    bytes[0] === 0x7f &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0x4c &&
+    bytes[3] === 0x46 &&
+    (bytes[18] | (bytes[19] << 8)) === 183
+  );
+}
+
+function findAarch64Agentd(explicitPath) {
+  if (explicitPath) {
+    if (!isAarch64Elf(explicitPath)) {
+      throw new Error(`${explicitPath} is not a valid aarch64 Linux ELF agentd binary`);
+    }
+    return explicitPath;
+  }
+  const candidate = resolve(repoRoot, "build/agentd");
+  return isAarch64Elf(candidate) ? candidate : null;
 }
 
 function findUnkernelWasm() {
@@ -114,9 +147,10 @@ function atomicInstall(src, dest) {
 }
 
 function main() {
-  const { outputPath, bundleDir } = parseArgs(process.argv.slice(2));
+  const { outputPath, bundleDir, agentdPath } = parseArgs(process.argv.slice(2));
   const [major] = process.versions.node.split(".").map(Number);
   const wasmPath = findUnkernelWasm();
+  const aarch64Agentd = findAarch64Agentd(agentdPath);
   ensureRuntimeBuilt();
 
   const tmpDir = mkdtempSync(join(tmpdir(), "msb-unkernel-build-"));
@@ -138,6 +172,11 @@ function main() {
       console.log(`Installed self-contained unkernel bundle -> ${bundleDir}`);
       console.log(`  - ${runnerDest}`);
       console.log(`  - ${wasmDest}`);
+      if (aarch64Agentd) {
+        const agentdDest = join(bundleDir, "agentd-aarch64");
+        atomicInstall(aarch64Agentd, agentdDest);
+        console.log(`  - ${agentdDest}`);
+      }
       return;
     }
 
