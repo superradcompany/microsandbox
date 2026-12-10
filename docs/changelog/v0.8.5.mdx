@@ -1,0 +1,64 @@
+---
+title: "v0.8.5"
+sidebarTitle: "v0.8.5"
+description: "Host secret store with automatic literal storage and migration, live env/workdir and mount modifications, offline Sandboxfile checks, and faster boot and file RPCs."
+icon: "bolt"
+---
+
+December 10, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.8.5) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.8.4...v0.8.5)
+
+## Highlights
+
+### Host secret store, auto-storage, and migration
+
+Local sandboxes now store literal secrets in the host secret store under the reserved `msb-managed/` namespace instead of writing plaintext values into SQLite. The store uses the OS credential store by default (`keyring`) and supports an owner-private file store (`MSB_SECRET_STORE=file`) for headless or CI hosts.
+
+Manage user-owned credentials with `msb secret set` and `msb secret remove`, and move legacy plaintext catalog rows—or transfer sandbox-referenced secrets between `keyring` and `file`—with `msb secret migrate`. `msb doctor` reports remaining legacy plaintext rows without modifying the catalog.
+
+```bash
+msb secret set openai-key --value-stdin
+msb secret migrate --dry-run
+msb secret migrate
+```
+
+See [Secrets](/security/secrets) and [Secret commands](/cli/secret-commands).
+
+### Live environment/workdir updates and mount modifications
+
+Environment variable and working-directory changes now apply live to running local sandboxes without a restart, with automatic restart fallback on older agents. `msb modify` and the SDKs can also add, replace, and remove mounts with `--next-start` or `--restart`.
+
+```bash
+msb modify worker -v /host/apps:/opt/apps:ro --next-start
+msb modify worker --volume-rm /opt/apps --restart
+```
+
+### Offline Sandboxfile checks
+
+Validate a Sandboxfile in CI or before creation without touching a backend or starting a sandbox:
+
+```bash
+msb check sandboxfile Sandboxfile
+```
+
+### Cloud `performance` compute tier
+
+The dedicated Cloud compute tier is renamed from `standard` to `performance` across all five SDKs. `standard` remains accepted as a compatibility alias.
+
+## Performance
+
+- Added inline `ReadFile` and `WriteFile` agent RPCs for faster file transfers.
+- Reused Cloud agent connections and skipped per-exec lookups, and switched Cloud volume lookups to direct by-name routes.
+- Trimmed boot `fsync` calls, sealed Linux init `memfd`, and eliminated unnecessary launch-probe spawns.
+
+## Fixes
+
+- **Runtime and exec:** prevented exec stalls during continuous output, ended metrics streams on sandbox stop, read rotated `runtime.log` files in log streams, guarded session config refreshes by run ID, and closed teardown races in stop and checkpoint cleanup.
+- **Storage and images:** deleted superseded disk layers after compaction and stopped-disk growth, recovered legacy local-archive provenance after v0.8 upgrades, canonicalized unordered OCI config sets in the cache, and fixed flat-root patch and snapshot support.
+- **Networking and security:** added ICMP echo relay on Windows, allowed explicit IP literals in plain HTTP secret matching, preserved IPv6 zones on host nameservers, discarded queued ingress on full restore, let snapshot restore set DNS rebind protection, rejected ICMP rules with port filters, accepted `network.tls.intercepted_ports` in YAML configs, and kept server-first lines out of CONNECT tunnels.
+- **Linux, macOS, and Windows:** enabled non-root guest `/dev/kvm` access, supported musl `ioctl` and control-message types, fixed hidden xattr reads on mounts, skipped host-deleted files during macOS snapshot capture, enforced private storage permissions regardless of umask, honored redirected stdout during Windows exec attach, kept detached Windows runtimes in a job object, accepted TrustedInstaller grants for Windows TLS storage, and fixed Windows root-inode, rename, and unsupported-name edge cases.
+- **Distribution:** added RubyGems publishing for source and platform gems and switched Python wheels to PEP 440 versions.
+
+## Upgrade notes
+
+- Existing local sandboxes with legacy plaintext secrets continue to work unchanged. Run `msb secret migrate` to move them into the host secret store and compact the local catalog, or run `msb doctor` to check whether any legacy rows remain.
+- Set `MSB_SECRET_STORE=file` on headless Linux or CI environments without a desktop keyring daemon.

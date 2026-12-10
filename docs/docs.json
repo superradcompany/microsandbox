@@ -433,6 +433,7 @@
             "group": "Releases",
             "icon": "tag",
             "pages": [
+              "changelog/v0.8.5",
               "changelog/v0.8.0",
               {
                 "group": "v0.7",
