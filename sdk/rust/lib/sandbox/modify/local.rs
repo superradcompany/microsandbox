@@ -4,6 +4,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -22,6 +23,7 @@ use microsandbox_types::{
     RootDisk, RootfsSource, StatVirtualization, VolumeKind, VolumeMount,
     canonical_guest_mount_path,
 };
+use microsandbox_utils::SECRETS_SUBDIR;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, sea_query::Expr};
 
 #[cfg(feature = "local")]
@@ -46,7 +48,7 @@ use crate::runtime::spawn::{
 use crate::sandbox::resize;
 #[cfg(feature = "net")]
 use crate::secret_store::LocalSecretResolver;
-use crate::secret_store::{ManagedSecretRefs, SecretStore, StagedManagedSecrets};
+use crate::secret_store::{ManagedSecretRefs, StagedManagedSecrets};
 use crate::volume::{lock_volume_name, validate_volume_name};
 use crate::{LocalContext, MicrosandboxError, MicrosandboxResult};
 
@@ -948,9 +950,9 @@ pub(super) async fn apply(
         }
     }
     if !restart_required {
-        let secret_store = local.map(LocalContext::secret_store).transpose()?;
+        let secrets_dir = local.map(|ctx| ctx.config().home().join(SECRETS_SUBDIR));
         let updates =
-            live_secret_updates_with_store(&plan, &builder.patch, secret_store.as_ref()).await?;
+            live_secret_updates_with_dir(&plan, &builder.patch, secrets_dir.as_deref()).await?;
         if !updates.is_empty() {
             control_secrets_update(control_session(&session)?, updates).await?;
             // The running network layer changed: mirror the secret patch
@@ -1883,13 +1885,13 @@ async fn live_secret_updates(
     plan: &SandboxModificationPlan,
     patch: &SandboxModificationPatch,
 ) -> MicrosandboxResult<Vec<SecretLiveChange>> {
-    live_secret_updates_with_store(plan, patch, None).await
+    live_secret_updates_with_dir(plan, patch, None).await
 }
 
-async fn live_secret_updates_with_store(
+async fn live_secret_updates_with_dir(
     plan: &SandboxModificationPlan,
     patch: &SandboxModificationPatch,
-    store: Option<&SecretStore>,
+    secrets_dir: Option<&Path>,
 ) -> MicrosandboxResult<Vec<SecretLiveChange>> {
     let spec_for = |name: &str| {
         patch
@@ -1914,7 +1916,7 @@ async fn live_secret_updates_with_store(
         match planned.change {
             SecretChangeKind::Rotated => {
                 let spec = spec_for(&planned.name)?;
-                let value = resolve_secret_value(spec, store).await?;
+                let value = resolve_secret_value(spec, secrets_dir).await?;
                 updates.push(SecretLiveChange::Rotate {
                     name: spec.name.clone(),
                     value: SecretValue(value),
@@ -1955,12 +1957,12 @@ async fn live_secret_updates_with_store(
 /// host-side. Errors name the secret and the source reference only.
 async fn resolve_secret_value(
     spec: &SecretModificationPatch,
-    store: Option<&SecretStore>,
+    secrets_dir: Option<&Path>,
 ) -> MicrosandboxResult<String> {
     if !spec.value.is_empty() {
         return Ok(spec.value.as_str().to_owned());
     }
-    resolve_secret_source_value_with_store(&spec.name, spec.source.as_ref(), store).await
+    resolve_secret_source_value_with_dir(&spec.name, spec.source.as_ref(), secrets_dir).await
 }
 
 /// Resolve a secret source into its value at apply time. Errors name the
@@ -1970,22 +1972,22 @@ async fn resolve_secret_source_value(
     name: &str,
     source: Option<&SecretSource>,
 ) -> MicrosandboxResult<String> {
-    resolve_secret_source_value_with_store(name, source, None).await
+    resolve_secret_source_value_with_dir(name, source, None).await
 }
 
-async fn resolve_secret_source_value_with_store(
+async fn resolve_secret_source_value_with_dir(
     name: &str,
     source: Option<&SecretSource>,
-    store: Option<&SecretStore>,
+    secrets_dir: Option<&Path>,
 ) -> MicrosandboxResult<String> {
     match source {
         #[cfg(feature = "net")]
         Some(source) => {
-            let store = match store {
-                Some(store) => store.clone(),
-                None => SecretStore::from_env()?,
+            let resolver = match secrets_dir {
+                Some(dir) => LocalSecretResolver::from_secrets_dir(dir.to_path_buf())?,
+                None => LocalSecretResolver::from_env()?,
             };
-            LocalSecretResolver::new(store)
+            resolver
                 .resolve_source(source)
                 .await
                 .map(|value| value.as_str().to_owned())
@@ -1995,7 +1997,7 @@ async fn resolve_secret_source_value_with_store(
         }
         #[cfg(not(feature = "net"))]
         Some(_) => {
-            let _ = store;
+            let _ = secrets_dir;
             Err(MicrosandboxError::Custom(
                 SECRETS_UNAVAILABLE_WITHOUT_NET.into(),
             ))
