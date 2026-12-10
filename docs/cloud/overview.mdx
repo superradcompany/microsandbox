@@ -1,7 +1,7 @@
 ---
 title: Managed cloud
 sidebarTitle: Overview
-description: Your existing CLI and SDK workflows on managed infrastructure
+description: Run sandboxes without managing the machines that host them
 keywords: ["managed cloud", "hosted sandboxes", "cloud API keys"]
 icon: "compass"
 ---
@@ -12,17 +12,17 @@ icon: "compass"
 <span id="keep-the-same-sandbox-code" />
 <span id="use-the-same-cli-commands" />
 
+Use Managed Cloud to run sandboxes from CI, keep a workload running after you disconnect, or give a sandboxed app a public URL. You can switch between local and cloud execution using the same CLI and SDKs.
+
 <span id="get-started" />
 <span id="connect" />
 <span id="switch-connections" />
 <span id="connect-remotely" />
 <span id="switch-to-cloud" />
-
-## Run a cloud sandbox
-
+<span id="run-a-cloud-sandbox" />
 <span id="sdk-contexts" />
 
-[Sign up](https://microsandbox.dev/signup) and [create an API key](https://dashboard.microsandbox.dev/api-keys). Replace `msb_...` with your key.
+To try it, [sign up](https://microsandbox.dev/signup) and [create an API key](https://dashboard.microsandbox.dev/api-keys). Replace `msb_...` below with your key.
 
 ```bash
 export MSB_API_KEY="msb_..."
@@ -40,7 +40,7 @@ This works on the Free plan. The sandbox is removed when it stops.
 
 Before moving a workload, check [pricing](/cloud/pricing) and [cloud limitations](/cloud/limitations).
 
-### Create a named sandbox
+## Create a named sandbox
 
 Use a plan that supports persistent sandboxes to keep a named sandbox after it stops. For ephemeral SDK examples, see the [quickstart](/getting-started/quickstart).
 
