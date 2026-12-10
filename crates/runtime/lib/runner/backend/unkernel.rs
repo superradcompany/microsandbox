@@ -770,7 +770,7 @@ impl UnkernelBackend {
         }
 
         Err(RuntimeError::Custom(format!(
-            "unkernel worker not found; set {ENV_UNKERNEL_BIN} (standalone executable) or {ENV_UNKERNEL_RUNNER} (path to runner.mjs)"
+            "unkernel backend: worker not found; run 'just install-unkernel', set {ENV_UNKERNEL_BIN} or {ENV_UNKERNEL_RUNNER}, or run 'msb doctor' to inspect runtime availability"
         )))
     }
 
@@ -1021,7 +1021,8 @@ impl VmBackend for UnkernelBackend {
 
         if vm.nested_virt {
             return Err(RuntimeError::Custom(
-                "unkernel backend does not support nested virtualization".into(),
+                "unkernel backend does not support nested virtualization (use --vm-backend libkrun)"
+                    .into(),
             ));
         }
 
@@ -1045,7 +1046,7 @@ impl VmBackend for UnkernelBackend {
 
         if vm.thp != TransparentHugePagePolicy::default() {
             return Err(RuntimeError::Custom(format!(
-                "unkernel backend does not support transparent huge-page policy {:?}",
+                "unkernel backend does not support transparent huge-page policy {:?} (use --vm-backend libkrun or omit --thp)",
                 vm.thp
             )));
         }
@@ -1101,7 +1102,7 @@ impl VmBackend for UnkernelBackend {
         for route in &vm.vsock {
             if route.socket_type != VsockSocketType::Stream {
                 return Err(RuntimeError::Custom(format!(
-                    "unkernel backend only supports AF_VSOCK stream routes (port {} requested {:?})",
+                    "unkernel backend only supports AF_VSOCK stream routes (port {} requested {:?}; use --vm-backend libkrun for dgram)",
                     route.port, route.socket_type
                 )));
             }
@@ -1648,11 +1649,14 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn minimal_config(dir: &Path) -> Config {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let run_dir = dir.join("run");
         fs::create_dir_all(&run_dir).unwrap();
-        let lifecycle_guard = crate::ipc::SandboxLifecycleGuard::try_acquire(&run_dir, "demo")
-            .unwrap()
-            .unwrap();
+        let lifecycle_guard =
+            crate::ipc::SandboxLifecycleGuard::try_acquire(&run_dir, &format!("demo-{id}"))
+                .unwrap()
+                .unwrap();
         Config {
             backend: VmBackendKind::Unkernel,
             retention_source: None,

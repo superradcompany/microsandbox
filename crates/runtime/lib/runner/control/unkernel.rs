@@ -497,7 +497,7 @@ impl UnkernelControlHandler {
 
     #[cfg(not(unix))]
     fn signal_worker_stop(&self) -> Result<(), String> {
-        Err("live VM pause is only supported on Unix hosts".into())
+        Err("unkernel backend: live VM pause is only supported on Unix hosts".into())
     }
 
     #[cfg(unix)]
@@ -519,7 +519,7 @@ impl UnkernelControlHandler {
 
     #[cfg(not(unix))]
     fn signal_worker_cont(&self) -> Result<(), String> {
-        Err("live VM resume is only supported on Unix hosts".into())
+        Err("unkernel backend: live VM resume is only supported on Unix hosts".into())
     }
 
     fn handle_pause(&self) -> Response {
@@ -1399,9 +1399,9 @@ impl Handler for UnkernelControlHandler {
                     Response::error(
                         ControlError::rejected(
                             "unsupported_operation",
-                            "secret updates require the net feature",
+                            "unkernel backend: secret updates require the net feature",
                         ),
-                        "live secret reconfiguration is unavailable",
+                        "unkernel backend: live secret reconfiguration is unavailable",
                     )
                 }
             }

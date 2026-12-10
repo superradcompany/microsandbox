@@ -133,7 +133,7 @@ impl ControlSession {
         let capabilities = self.capabilities();
         if !capabilities.disk_compact_owned {
             return Err(crate::MicrosandboxError::Runtime(
-                "this running sandbox does not support disk compaction; restart with the updated runtime".into(),
+                "this running sandbox does not support disk compaction; restart it (msb restart) to pick up the updated runtime".into(),
             ));
         }
         self.request(&CompactDisks(microsandbox_protocol::control::DiskCompact {
@@ -161,7 +161,7 @@ impl ControlSession {
             return Err(MicrosandboxError::unsupported(
                 Operation::SnapshotOps,
                 UnsupportedReason::NotAvailable(
-                    "this running sandbox does not support full checkpoint capture".into(),
+                    "this running sandbox does not support full checkpoint capture; restart it (msb restart) if it was started by an older runtime".into(),
                 ),
             ));
         }
@@ -208,7 +208,7 @@ impl ControlSession {
         let capabilities = self.capabilities();
         if !capabilities.disk_checkpoint_create {
             return Err(MicrosandboxError::unsupported(Operation::SnapshotOps,
-                UnsupportedReason::NotAvailable("this runtime does not support live disk-only snapshots; recreate the sandbox with the updated runtime".into())));
+                UnsupportedReason::NotAvailable("this running sandbox does not support live disk-only snapshots; restart it (msb restart) to pick up the updated runtime".into())));
         }
         let request = microsandbox_protocol::control::DiskCheckpointCreate {
             retain_configuration: retain_configuration.then_some(true),
@@ -255,7 +255,7 @@ impl ControlSession {
             return Ok(None);
         }
         Err(MicrosandboxError::unsupported(Operation::SnapshotOps,
-            UnsupportedReason::NotAvailable("source runtime does not support guest-flush policy; restart the sandbox with an updated runtime".into())))
+            UnsupportedReason::NotAvailable("source runtime does not support guest-flush policy; restart the sandbox (msb restart) to pick up the updated runtime".into())))
     }
 }
 
