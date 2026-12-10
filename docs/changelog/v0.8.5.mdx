@@ -25,7 +25,7 @@ See [Secrets](/security/secrets) and [Secret commands](/cli/secret-commands).
 
 ### Live environment/workdir updates and mount modifications
 
-Environment variable and working-directory changes now apply live to running local sandboxes without a restart, with automatic restart fallback on older agents. `msb modify` and the SDKs can also add, replace, and remove mounts with `--next-start` or `--restart`.
+Environment variable and working-directory changes now apply live to future commands in running local sandboxes without a restart; running processes keep their existing values. Removing environment variables on older agents requires an explicit `--restart` or `--next-start`. `msb modify` and the SDKs can also add, replace, and remove mounts with `--next-start` or `--restart`.
 
 ```bash
 msb modify worker -v /host/apps:/opt/apps:ro --next-start
@@ -53,7 +53,7 @@ The dedicated Cloud compute tier is renamed from `standard` to `performance` acr
 ## Fixes
 
 - **Runtime and exec:** prevented exec stalls during continuous output, ended metrics streams on sandbox stop, read rotated `runtime.log` files in log streams, guarded session config refreshes by run ID, and closed teardown races in stop and checkpoint cleanup.
-- **Storage and images:** deleted superseded disk layers after compaction and stopped-disk growth, recovered legacy local-archive provenance after v0.8 upgrades, canonicalized unordered OCI config sets in the cache, and fixed flat-root patch and snapshot support.
+- **Storage and images:** deleted superseded disk layers after compaction and stopped-disk growth, canonicalized unordered OCI config sets in the cache, and fixed flat-root patch and snapshot support.
 - **Networking and security:** added ICMP echo relay on Windows, allowed explicit IP literals in plain HTTP secret matching, preserved IPv6 zones on host nameservers, discarded queued ingress on full restore, let snapshot restore set DNS rebind protection, rejected ICMP rules with port filters, accepted `network.tls.intercepted_ports` in YAML configs, and kept server-first lines out of CONNECT tunnels.
 - **Linux, macOS, and Windows:** enabled non-root guest `/dev/kvm` access, supported musl `ioctl` and control-message types, fixed hidden xattr reads on mounts, skipped host-deleted files during macOS snapshot capture, enforced private storage permissions regardless of umask, honored redirected stdout during Windows exec attach, kept detached Windows runtimes in a job object, accepted TrustedInstaller grants for Windows TLS storage, and fixed Windows root-inode, rename, and unsupported-name edge cases.
 - **Distribution:** added RubyGems publishing for source and platform gems and switched Python wheels to PEP 440 versions.
@@ -62,3 +62,4 @@ The dedicated Cloud compute tier is renamed from `standard` to `performance` acr
 
 - Existing local sandboxes with legacy plaintext secrets continue to work unchanged. Run `msb secret migrate` to move them into the host secret store and compact the local catalog, or run `msb doctor` to check whether any legacy rows remain.
 - Set `MSB_SECRET_STORE=file` on headless Linux or CI environments without a desktop keyring daemon.
+- If you loaded images from local archives before v0.8.2, see [Images loaded from local archives](/migrations/v0.8#images-loaded-from-local-archives) for recovery steps.
