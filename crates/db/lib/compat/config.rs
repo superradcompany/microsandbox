@@ -117,7 +117,7 @@ pub fn to_previous_version(raw: &str, version: &Version) -> Result<Option<String
 pub fn requires_downgrade(version: &Version) -> bool {
     matches!(
         (version.major, version.minor, version.patch),
-        (0, 6, _) | (0, 7, _) | (0, 8, 0..=5)
+        (0, 6, _) | (0, 7, _) | (0, 8, 0..=4)
     )
 }
 
@@ -159,7 +159,7 @@ fn reject_store_secret_sources(raw: &str) -> Result<(), &'static str> {
         .and_then(Value::as_str)
         == Some("store");
     if secret_uses_store || proxy_uses_store {
-        return Err("host secret store references require v0.8.6 or later");
+        return Err("host secret store references require v0.8.5 or later");
     }
     Ok(())
 }
@@ -191,7 +191,7 @@ fn reject_store_secret_sources_in_caller_overrides(raw: &str) -> Result<(), &'st
         .pointer("/network/outbound_proxy")
         .is_some_and(value_has_store_source);
     if secret_uses_store || proxy_uses_store {
-        return Err("host secret store references require v0.8.6 or later");
+        return Err("host secret store references require v0.8.5 or later");
     }
     Ok(())
 }
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn current_rc_needs_no_historical_saved_config_projection() {
-        let version = Version::parse("0.8.6-rc.1").unwrap();
+        let version = Version::parse("0.8.5-rc.1").unwrap();
         assert!(!requires_downgrade(&version));
         assert!(!requires_rewrite(&version));
         assert!(to_previous_version("{}", &Version::parse("0.8.0-rc.1").unwrap()).is_err());
@@ -363,27 +363,27 @@ mod tests {
     }
 
     #[test]
-    fn downgrade_target_gates_cover_releases_before_0_8_6() {
+    fn downgrade_target_gates_cover_releases_before_0_8_5() {
         for version in [
             "0.6.0", "0.6.18", "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.7.6",
-            "0.7.7", "0.8.0", "0.8.1", "0.8.2", "0.8.5",
+            "0.7.7", "0.8.0", "0.8.1", "0.8.2", "0.8.4",
         ] {
             assert!(requires_downgrade(&Version::parse(version).unwrap()));
         }
         for version in [
             "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7", "0.8.0",
-            "0.8.1", "0.8.2", "0.8.5",
+            "0.8.1", "0.8.2", "0.8.4",
         ] {
             assert!(!requires_rewrite(&Version::parse(version).unwrap()));
         }
         assert!(requires_rewrite(&Version::parse("0.6.18").unwrap()));
-        for version in ["0.5.0", "0.8.6", "1.6.0"] {
+        for version in ["0.5.0", "0.8.5", "1.6.0"] {
             assert!(!requires_downgrade(&Version::parse(version).unwrap()));
         }
     }
 
     #[test]
-    fn downgrade_rejects_store_secret_and_proxy_sources_before_0_8_6() {
+    fn downgrade_rejects_store_secret_and_proxy_sources_before_0_8_5() {
         let with_secret_store = serde_json::json!({
             "name": "secret-sandbox",
             "network": {
@@ -416,14 +416,14 @@ mod tests {
 
         for raw in [&with_secret_store, &with_proxy_store] {
             for target in [
-                "0.6.0", "0.6.4", "0.6.18", "0.7.6", "0.7.7", "0.8.0", "0.8.5",
+                "0.6.0", "0.6.4", "0.6.18", "0.7.6", "0.7.7", "0.8.0", "0.8.4",
             ] {
                 let err = to_previous_version(raw, &Version::parse(target).unwrap())
                     .expect_err("store secret source must block downgrade");
-                assert!(err.contains("v0.8.6"), "{target}: {err}");
+                assert!(err.contains("v0.8.5"), "{target}: {err}");
             }
             assert!(
-                to_previous_version(raw, &Version::new(0, 8, 6))
+                to_previous_version(raw, &Version::new(0, 8, 5))
                     .unwrap()
                     .is_none()
             );

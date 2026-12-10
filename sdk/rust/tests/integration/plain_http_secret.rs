@@ -979,7 +979,7 @@ async fn migrated_legacy_literal_secret_boots_substitutes_and_cleans_up() {
             .unwrap()
             .expect("baseline sandbox row exists");
 
-        // Overwrite the stopped row with a legacy pre-v0.8.6 inline literal secret.
+        // Overwrite the stopped row with a legacy pre-v0.8.5 inline literal secret.
         let mut legacy_cfg: SandboxConfig = serde_json::from_str(&row.config).unwrap();
         legacy_cfg.spec.network.secrets = Some(SecretsConfig {
             secrets: vec![SecretEntry {
