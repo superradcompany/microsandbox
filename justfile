@@ -343,6 +343,36 @@ install:
 install:
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/dev-windows.ps1 install
 
+# Install the unkernel host worker into ~/.microsandbox/unkernel/ (or $MSB_HOME/unkernel/).
+# Modes:
+#   - bundle (default): self-contained {runner.mjs, unkernel.wasm} with zero node_modules (requires Node >= 24)
+#   - standalone: zero-Node SEA executable unkernel-worker (requires Node >= 25.5 at build time)
+install-unkernel mode="bundle":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    home_dir="${MSB_HOME:-$HOME/.microsandbox}"
+    dest_dir="${home_dir}/unkernel"
+    case "{{ mode }}" in
+        bundle)
+            node scripts/build-unkernel-worker.mjs --bundle-dir "${dest_dir}"
+            ;;
+        standalone)
+            node scripts/build-unkernel-worker.mjs --output "${dest_dir}/unkernel-worker"
+            ;;
+        *)
+            echo "error: unknown install-unkernel mode '{{ mode }}' (expected 'bundle' or 'standalone')" >&2
+            exit 2
+            ;;
+    esac
+
+# Remove installed unkernel host worker assets from ~/.microsandbox/unkernel/ (or $MSB_HOME/unkernel/).
+uninstall-unkernel:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    home_dir="${MSB_HOME:-$HOME/.microsandbox}"
+    rm -rf "${home_dir}/unkernel"
+    echo "Removed unkernel assets from ${home_dir}/unkernel"
+
 # Remove installed binaries from ~/.microsandbox/{bin,lib}/.
 [linux]
 uninstall: _uninstall-unix

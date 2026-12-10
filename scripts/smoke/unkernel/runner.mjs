@@ -4,10 +4,11 @@
 // guest AF_VSOCK streams directly to the Rust host's Unix sockets (`AgentRelay`
 // via `AgentConsoleStreamBridge` + user vsock routes).
 
-import { createWriteStream } from "node:fs";
+import { createWriteStream, existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { createKernel, decodeSnapshot, encodeSnapshot, openDisk, openDistroDisk } from "unkernel";
 
@@ -371,15 +372,26 @@ async function handleWorkerControlLine(line, vm, diskRegistry, socket) {
   }
 }
 
-async function loadEmbeddedSeaKernel() {
+async function loadBundledKernel() {
   try {
     const sea = await import("node:sea");
     if (typeof sea.isSea === "function" && sea.isSea()) {
       return new Uint8Array(sea.getRawAsset("unkernel.wasm"));
     }
   } catch {
-    // Running as a normal Node.js script; fall back to unkernel's bundled kernel URL.
+    // Not a Node SEA executable; check for a sibling unkernel.wasm bundle next.
   }
+
+  try {
+    const scriptDir = dirname(fileURLToPath(import.meta.url));
+    const siblingWasm = join(scriptDir, "unkernel.wasm");
+    if (existsSync(siblingWasm)) {
+      return new Uint8Array(await readFile(siblingWasm));
+    }
+  } catch {
+    // Fall back to unkernel's default node_modules resolution.
+  }
+
   return undefined;
 }
 
@@ -408,7 +420,7 @@ async function main() {
   }
 
   const netDevice = spec.net ? await connectFramedNetDevice(spec.net) : undefined;
-  const embeddedKernel = await loadEmbeddedSeaKernel();
+  const embeddedKernel = await loadBundledKernel();
 
   const vm = await createKernel({
     kernel: embeddedKernel,
