@@ -1221,7 +1221,7 @@ Set the sandbox to capture. Required; [`.create()`](#create) fails without it.
 group(name: string): this
 ```
 
-Set the snapshot group. Defaults to the source sandbox’s name. Direct archive capture does not accept a group.
+Local-only: set the snapshot group (defaults to the source sandbox’s name locally; direct archive capture rejects a group). On cloud, omitting `group()` creates a standalone checkpoint; use `sandbox.snapshotWith()` or `group.checkpointWith()` for cloud groups.
 
 #### <span className="msb-recv">.</span><span className="msb-hn">destDir()</span>
 <div className="msb-tags"><span className="msb-tag is-builder">builder</span></div>

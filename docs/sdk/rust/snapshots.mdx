@@ -1214,7 +1214,7 @@ Set the sandbox to capture. Required; [`build()`](#build) and [`create()`](#crea
 fn group(self, group: impl Into<String>) -> Self
 ```
 
-Set the snapshot group. Defaults to the source sandbox’s name. Direct archive capture does not accept a group.
+Local-only: set the snapshot group (defaults to the source sandbox’s name locally; direct archive capture rejects a group). On cloud, omitting `group()` creates a standalone checkpoint; use `sandbox.snapshot_with()` or `group.checkpoint_with()` for cloud groups.
 
 #### <span className="msb-recv">.</span><span className="msb-hn">dest_dir()</span>
 <div className="msb-tags"><span className="msb-tag is-builder">builder</span></div>
