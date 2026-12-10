@@ -1,6 +1,7 @@
 //! `msb status` command — show sandbox status.
 
 use clap::Args;
+use microsandbox::ContextKind;
 use microsandbox::sandbox::{SandboxConfig, SandboxRecord, SandboxStatus};
 
 use crate::ui::{self, OutputFormat};
@@ -38,6 +39,7 @@ pub struct PsArgs {
 struct StatusRow {
     name: String,
     image: String,
+    runtime: String,
     command: String,
     cpus: String,
     mem: String,
@@ -87,11 +89,14 @@ pub async fn run(args: PsArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut table = ui::Table::new(&["NAME", "IMAGE", "COMMAND", "CPUS", "MEM", "STATUS", "PORTS"]);
+    let mut table = ui::Table::new(&[
+        "NAME", "IMAGE", "RUNTIME", "COMMAND", "CPUS", "MEM", "STATUS", "PORTS",
+    ]);
     for row in handles.iter().map(status_row) {
         table.add_row(vec![
             row.name,
             row.image,
+            row.runtime,
             row.command,
             row.cpus,
             row.mem,
@@ -133,6 +138,7 @@ fn status_row(handle: &SandboxRecord) -> StatusRow {
         .as_ref()
         .map(format_ports)
         .unwrap_or_else(|| "-".to_string());
+    let runtime = extract_runtime(handle, config.as_ref());
     let status = format!("{:?}", handle.status_snapshot());
     let resources = resource_config(handle, config.as_ref());
     let (cpus, mem) = resources
@@ -143,6 +149,7 @@ fn status_row(handle: &SandboxRecord) -> StatusRow {
     StatusRow {
         name: handle.name().to_string(),
         image,
+        runtime,
         command,
         cpus,
         mem,
@@ -154,12 +161,14 @@ fn status_row(handle: &SandboxRecord) -> StatusRow {
 fn status_json(handle: &SandboxRecord) -> serde_json::Value {
     let config = serde_json::from_str::<SandboxConfig>(handle.config_json()).ok();
     let status = format!("{:?}", handle.status_snapshot());
+    let runtime = extract_runtime(handle, config.as_ref());
     let resources = resource_config(handle, config.as_ref());
     let resources = resources.as_ref().map(|c| &c.spec.resources);
 
     serde_json::json!({
         "name": handle.name(),
         "status": status,
+        "runtime": runtime,
         "image": config.as_ref().map(extract_image_raw).unwrap_or_else(|| "-".to_string()),
         "command": config.as_ref().map(format_command_raw).unwrap_or_else(|| "-".to_string()),
         "cpus": resources.map(|r| r.cpus),
@@ -169,6 +178,15 @@ fn status_json(handle: &SandboxRecord) -> serde_json::Value {
         "thp": resources.map(|r| r.thp.as_str()),
         "ports": config.as_ref().map(format_ports_raw).unwrap_or_default(),
     })
+}
+
+fn extract_runtime(handle: &SandboxRecord, config: Option<&SandboxConfig>) -> String {
+    if handle.context_kind() == ContextKind::Remote {
+        return "cloud".to_string();
+    }
+    config
+        .map(|c| c.effective_vm_backend().to_string())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 /// Resolve the config whose resource allocations describe the sandbox now:

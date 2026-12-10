@@ -75,10 +75,11 @@ pub async fn run(args: ListArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut table = ui::Table::new(&["NAME", "IMAGE", "STATUS", "CREATED"]);
+    let mut table = ui::Table::new(&["NAME", "IMAGE", "RUNTIME", "STATUS", "CREATED"]);
 
     for s in &filtered {
         let image = extract_image(s.config_json(), s.context_kind());
+        let runtime = extract_runtime(s.config_json(), s.context_kind());
         let status = format!("{:?}", s.status_snapshot());
         let created = s
             .created_at()
@@ -89,6 +90,7 @@ pub async fn run(args: ListArgs) -> anyhow::Result<()> {
         table.add_row(vec![
             s.name().to_string(),
             image,
+            runtime,
             ui::format_status(&status),
             created,
         ]);
@@ -126,6 +128,17 @@ fn extract_image(config_json: &str, backend: ContextKind) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
+/// Extract VM runtime backend name from config JSON.
+fn extract_runtime(config_json: &str, backend: ContextKind) -> String {
+    if backend == ContextKind::Remote {
+        return "cloud".to_string();
+    }
+    serde_json::from_str::<SandboxConfig>(config_json)
+        .ok()
+        .map(|c| c.effective_vm_backend().to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
 fn print_json(sandboxes: &[SandboxRecord]) -> anyhow::Result<()> {
     let entries: Vec<serde_json::Value> = sandboxes
         .iter()
@@ -133,6 +146,7 @@ fn print_json(sandboxes: &[SandboxRecord]) -> anyhow::Result<()> {
             serde_json::json!({
                 "name": s.name(),
                 "status": format!("{:?}", s.status_snapshot()),
+                "runtime": extract_runtime(s.config_json(), s.context_kind()),
                 "created_at": s.created_at().map(|dt| ui::format_json_datetime(&dt)),
                 "image": extract_image(s.config_json(), s.context_kind()),
             })
@@ -177,5 +191,29 @@ mod tests {
             extract_image(&serde_json::to_string(&config).unwrap(), ContextKind::Local),
             "node:22"
         );
+    }
+
+    #[test]
+    fn runtime_extraction_distinguishes_libkrun_unkernel_and_cloud() {
+        let default_cfg = SandboxConfig::default();
+        assert_eq!(
+            extract_runtime(
+                &serde_json::to_string(&default_cfg).unwrap(),
+                ContextKind::Local
+            ),
+            "libkrun"
+        );
+
+        let mut unkernel_cfg = SandboxConfig::default();
+        unkernel_cfg.vm_backend = Some("unkernel".to_string());
+        assert_eq!(
+            extract_runtime(
+                &serde_json::to_string(&unkernel_cfg).unwrap(),
+                ContextKind::Local
+            ),
+            "unkernel"
+        );
+
+        assert_eq!(extract_runtime("{}", ContextKind::Remote), "cloud");
     }
 }

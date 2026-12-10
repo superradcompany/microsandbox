@@ -2,6 +2,7 @@
 
 use clap::Args;
 use console::style;
+use microsandbox::ContextKind;
 use microsandbox::sandbox::{
     DeploymentProfile, HostPermissions, MountOptions, SandboxConfig, SandboxStatus,
     SecurityProfile, StatVirtualization, VolumeMount,
@@ -115,12 +116,22 @@ pub async fn run(args: InspectArgs) -> anyhow::Result<()> {
     );
     let storage = handle.storage_usage().await;
 
+    let runtime_backend = if handle.context_kind() == ContextKind::Remote {
+        "cloud".to_string()
+    } else {
+        desired_config
+            .as_ref()
+            .map(|c| c.effective_vm_backend().to_string())
+            .unwrap_or_else(|| "-".to_string())
+    };
+
     if args.format == Some(OutputFormat::Json) {
         let config: serde_json::Value =
             serde_json::from_str(handle.config_json()).unwrap_or(serde_json::Value::Null);
         let mut json = serde_json::json!({
             "name": handle.name(),
             "status": format!("{:?}", handle.status_snapshot()),
+            "runtime": runtime_backend,
             "pause": pause_state,
             "config": config,
             "created_at": handle.created_at().map(|dt| ui::format_json_datetime(&dt)),
@@ -144,6 +155,7 @@ pub async fn run(args: InspectArgs) -> anyhow::Result<()> {
 
     ui::detail_kv("Name", handle.name());
     ui::detail_kv("Status", &ui::format_status(&status));
+    ui::detail_kv("Runtime", &runtime_backend);
     if let Some(state) = &pause_state {
         if state.recovery_required {
             ui::detail_kv("Recovery", "Required; ordinary resume is fenced");
