@@ -91,19 +91,17 @@ function findAarch64Agentd(explicitPath) {
   return isAarch64Elf(candidate) ? candidate : null;
 }
 
-function findUnkernelWasm() {
+function findUnkernelWasm(filename = "unkernel.wasm") {
   const candidates = [
-    resolve(repoRoot, "scripts/smoke/unkernel/node_modules/unkernel/dist/unkernel.wasm"),
-    resolve(repoRoot, "packages/unkernel-runtime/node_modules/unkernel/dist/unkernel.wasm"),
+    resolve(repoRoot, `scripts/smoke/unkernel/node_modules/unkernel/dist/${filename}`),
+    resolve(repoRoot, `packages/unkernel-runtime/node_modules/unkernel/dist/${filename}`),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
       return candidate;
     }
   }
-  throw new Error(
-    "unkernel.wasm not found; run `npm install` in scripts/smoke/unkernel or packages/unkernel-runtime first",
-  );
+  return null;
 }
 
 function run(cmd, args, opts = {}) {
@@ -149,7 +147,13 @@ function atomicInstall(src, dest) {
 function main() {
   const { outputPath, bundleDir, agentdPath } = parseArgs(process.argv.slice(2));
   const [major] = process.versions.node.split(".").map(Number);
-  const wasmPath = findUnkernelWasm();
+  const wasmPath = findUnkernelWasm("unkernel.wasm");
+  if (!wasmPath) {
+    throw new Error(
+      "unkernel.wasm not found; run `npm install` in scripts/smoke/unkernel or packages/unkernel-runtime first",
+    );
+  }
+  const wasm64Path = findUnkernelWasm("unkernel-m64.wasm");
   const aarch64Agentd = findAarch64Agentd(agentdPath);
   ensureRuntimeBuilt();
 
@@ -172,6 +176,11 @@ function main() {
       console.log(`Installed self-contained unkernel bundle -> ${bundleDir}`);
       console.log(`  - ${runnerDest}`);
       console.log(`  - ${wasmDest}`);
+      if (wasm64Path) {
+        const wasm64Dest = join(bundleDir, "unkernel-m64.wasm");
+        atomicInstall(wasm64Path, wasm64Dest);
+        console.log(`  - ${wasm64Dest}`);
+      }
       if (aarch64Agentd) {
         const agentdDest = join(bundleDir, "agentd-aarch64");
         atomicInstall(aarch64Agentd, agentdDest);
@@ -198,6 +207,7 @@ function main() {
       useCodeCache: false,
       assets: {
         "unkernel.wasm": wasmPath,
+        ...(wasm64Path ? { "unkernel-m64.wasm": wasm64Path } : {}),
       },
     };
     writeFileSync(seaConfigPath, JSON.stringify(seaConfig, null, 2));

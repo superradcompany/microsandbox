@@ -270,7 +270,13 @@ impl UnkernelControlHandler {
                 "requested online CPUs {online} outside boot capacity 1..={max}"
             ));
         }
-        self.target_vcpus.store(online, Ordering::Release);
+        let applied = if let Some(worker_sock) = self.worker_control_sock.as_deref() {
+            UnkernelBackend::request_worker_set_cpus(worker_sock, online)
+                .map_err(|err| err.to_string())?
+        } else {
+            online
+        };
+        self.target_vcpus.store(applied, Ordering::Release);
         Ok(self.cpu_state())
     }
 
@@ -281,9 +287,15 @@ impl UnkernelControlHandler {
                 "requested memory {total_mib} MiB outside boot capacity 1..={max} MiB"
             ));
         }
-        self.target_memory_mib.store(total_mib, Ordering::Release);
+        let applied = if let Some(worker_sock) = self.worker_control_sock.as_deref() {
+            UnkernelBackend::request_worker_set_memory(worker_sock, total_mib)
+                .map_err(|err| err.to_string())?
+        } else {
+            total_mib
+        };
+        self.target_memory_mib.store(applied, Ordering::Release);
         self.shared_memory_limit_bytes
-            .store(total_mib.saturating_mul(1024 * 1024), Ordering::Release);
+            .store(applied.saturating_mul(1024 * 1024), Ordering::Release);
         Ok(self.memory_state())
     }
 
@@ -2185,10 +2197,18 @@ impl Handler for UnkernelControlHandler {
                         ),
                     ));
                 }
-                let _ = self.apply_cpu_target(online);
-                let _ = self.apply_memory_target(total_mib);
-                let cpu_op = self.record_resize_op(ResizeTarget::Cpus { online });
-                let mem_op = self.record_resize_op(ResizeTarget::Memory { total_mib });
+                let applied_cpu = self
+                    .apply_cpu_target(online)
+                    .map_err(|msg| ControlError::rejected("invalid_request", &msg))?;
+                let applied_mem = self
+                    .apply_memory_target(total_mib)
+                    .map_err(|msg| ControlError::rejected("invalid_request", &msg))?;
+                let cpu_op = self.record_resize_op(ResizeTarget::Cpus {
+                    online: applied_cpu.actual_online,
+                });
+                let mem_op = self.record_resize_op(ResizeTarget::Memory {
+                    total_mib: applied_mem.current_mib,
+                });
                 Ok(ResizeResponse {
                     tracking,
                     operations: vec![cpu_op, mem_op],

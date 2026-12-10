@@ -19,6 +19,88 @@ import { openVmdkExtentDisk } from "./vmdk.mjs";
 
 const decoder = new TextDecoder();
 const MAX_ETH_FRAME_BYTES = 65536;
+const MAX_DGRAM_FRAME_BYTES = 65536;
+
+/**
+ * Connect to the host Rust `VsockDgramStreamBridge` over a framed Unix stream
+ * socket (`[u32 BE host_port][u32 BE guest_port][u32 BE payload_len][payload]`)
+ * and bind each configured `SOCK_DGRAM` route on `vm.vsock`.
+ */
+async function connectDgramBridge(bridgeSockPath, vsock, dgramRoutes) {
+  if (!vsock || typeof vsock.bindDgram !== "function") {
+    throw new Error("unkernel instance does not support AF_VSOCK SOCK_DGRAM");
+  }
+
+  const sock = await new Promise((resolve, reject) => {
+    const s = createConnection(bridgeSockPath);
+    s.once("connect", () => resolve(s));
+    s.once("error", reject);
+  });
+
+  const socketsByPort = new Map();
+  let closed = false;
+  let rxBuf = Buffer.alloc(0);
+
+  for (const route of dgramRoutes) {
+    const bound = vsock.bindDgram(route.port, (dgram) => {
+      if (closed || sock.destroyed || dgram.data.length > MAX_DGRAM_FRAME_BYTES) {
+        return;
+      }
+      const hdr = Buffer.allocUnsafe(12);
+      hdr.writeUInt32BE(route.port >>> 0, 0);
+      hdr.writeUInt32BE(dgram.srcPort >>> 0, 4);
+      hdr.writeUInt32BE(dgram.data.length >>> 0, 8);
+      sock.write(hdr);
+      if (dgram.data.length > 0) {
+        sock.write(Buffer.from(dgram.data.buffer, dgram.data.byteOffset, dgram.data.byteLength));
+      }
+    });
+    socketsByPort.set(route.port, bound);
+  }
+
+  sock.on("data", (chunk) => {
+    if (closed) return;
+    rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
+    while (rxBuf.length >= 12) {
+      const hostPort = rxBuf.readUInt32BE(0);
+      const guestPort = rxBuf.readUInt32BE(4);
+      const len = rxBuf.readUInt32BE(8);
+      if (len > MAX_DGRAM_FRAME_BYTES) {
+        sock.destroy();
+        return;
+      }
+      if (rxBuf.length < 12 + len) break;
+      const payload = Uint8Array.from(rxBuf.subarray(12, 12 + len));
+      rxBuf = rxBuf.subarray(12 + len);
+      const target = socketsByPort.get(hostPort);
+      if (target) {
+        try {
+          target.send(guestPort, payload);
+        } catch (err) {
+          console.error(
+            `[unkernel-dgram:${hostPort}] host->guest send error: ${err?.message ?? err}`,
+          );
+        }
+      }
+    }
+  });
+
+  sock.on("error", () => {});
+
+  return {
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const bound of socketsByPort.values()) {
+        try {
+          bound.close();
+        } catch {}
+      }
+      socketsByPort.clear();
+      sock.destroy();
+    },
+  };
+}
 
 /**
  * Create an `unkernel` `NetDevice` (`kwnet`) that bridges raw L2 Ethernet frames
@@ -385,6 +467,39 @@ async function handleWorkerControlLine(line, vm, diskRegistry, socket) {
       return;
     }
 
+    if (req.op === "set_cpus") {
+      const target = Number(req.cpus);
+      if (!Number.isInteger(target) || target < 1) {
+        reply({ ok: false, error: `set_cpus requires a positive integer target, got ${req.cpus}` });
+        return;
+      }
+      if (typeof vm.setCpus !== "function") {
+        reply({ ok: false, error: "this unkernel runtime does not support live CPU hotplug" });
+        return;
+      }
+      const cpus = await vm.setCpus(target);
+      reply({ ok: true, cpus });
+      return;
+    }
+
+    if (req.op === "set_memory") {
+      const target = Number(req.memory_mib);
+      if (!Number.isInteger(target) || target < 1) {
+        reply({
+          ok: false,
+          error: `set_memory requires a positive integer memory_mib target, got ${req.memory_mib}`,
+        });
+        return;
+      }
+      if (typeof vm.setMemory !== "function") {
+        reply({ ok: false, error: "this unkernel runtime does not support live memory resize" });
+        return;
+      }
+      const memory_mib = await vm.setMemory(target);
+      reply({ ok: true, memory_mib });
+      return;
+    }
+
     if (req.op === "stop") {
       vm.stop();
       reply({ ok: true });
@@ -397,19 +512,20 @@ async function handleWorkerControlLine(line, vm, diskRegistry, socket) {
   }
 }
 
-async function loadBundledKernel() {
+async function loadBundledKernel(wantMemory64 = false) {
+  const filename = wantMemory64 ? "unkernel-m64.wasm" : "unkernel.wasm";
   try {
     const sea = await import("node:sea");
     if (typeof sea.isSea === "function" && sea.isSea()) {
-      return new Uint8Array(sea.getRawAsset("unkernel.wasm"));
+      return new Uint8Array(sea.getRawAsset(filename));
     }
   } catch {
-    // Not a Node SEA executable; check for a sibling unkernel.wasm bundle next.
+    // Not a Node SEA executable; check for a sibling wasm bundle next.
   }
 
   try {
     const scriptDir = dirname(fileURLToPath(import.meta.url));
-    const siblingWasm = join(scriptDir, "unkernel.wasm");
+    const siblingWasm = join(scriptDir, filename);
     if (existsSync(siblingWasm)) {
       return new Uint8Array(await readFile(siblingWasm));
     }
@@ -452,16 +568,28 @@ async function main() {
   }
 
   const netDevice = spec.net ? await connectFramedNetDevice(spec.net) : undefined;
-  const embeddedKernel = await loadBundledKernel();
+  const memoryMiB = spec.memory_mib ?? 256;
+  const maxMemoryMiB = Math.max(memoryMiB, spec.max_memory_mib ?? memoryMiB);
+  const wantMemory64 = maxMemoryMiB >= 4096 || Boolean(restore?.memory64);
+  const embeddedKernel = await loadBundledKernel(wantMemory64);
+  const bootCpus = spec.cpus ?? 1;
+  const maxCpus = Math.max(bootCpus, spec.max_cpus ?? bootCpus);
+  let cmdline = isRestore ? undefined : spec.cmdline;
+  if (cmdline && bootCpus > 1 && !cmdline.includes("kw.smp=")) {
+    cmdline = `${cmdline} kw.smp=boot`;
+  }
 
   const vm = await createKernel({
     kernel: embeddedKernel,
     initrd,
     disks,
     net: netDevice,
-    cpus: spec.cpus ?? 1,
-    memoryMiB: spec.memory_mib ?? 256,
-    cmdline: isRestore ? undefined : spec.cmdline,
+    cpus: bootCpus,
+    maxCpus,
+    memoryMiB,
+    maxMemoryMiB,
+    memory64: wantMemory64,
+    cmdline,
     restore,
   });
 
@@ -511,7 +639,12 @@ async function main() {
     cleanups.push(() => bulkBridge.close());
   }
 
+  const dgramRoutes = [];
   for (const route of spec.vsock_routes ?? []) {
+    if (route.socket_type === "dgram") {
+      dgramRoutes.push(route);
+      continue;
+    }
     const routeBridge = listenAndBridge(
       vm.vsock,
       route.port,
@@ -520,6 +653,14 @@ async function main() {
       false,
     );
     cleanups.push(() => routeBridge.close());
+  }
+
+  if (dgramRoutes.length > 0) {
+    if (typeof spec.dgram_bridge_sock !== "string" || spec.dgram_bridge_sock.length === 0) {
+      throw new Error("AF_VSOCK SOCK_DGRAM routes require dgram_bridge_sock in launch spec");
+    }
+    const dgramBridge = await connectDgramBridge(spec.dgram_bridge_sock, vm.vsock, dgramRoutes);
+    cleanups.push(() => dgramBridge.close());
   }
 
   if (spec.worker_control_sock) {

@@ -10,10 +10,14 @@ use std::env;
 use std::fs;
 #[cfg(all(unix, feature = "net"))]
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
+use std::os::unix::net::UnixDatagram as StdUnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(any(unix, feature = "net"))]
+use std::sync::Arc;
 #[cfg(feature = "net")]
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use microsandbox_protocol::bootstrap::{
     BootstrapBlockRoot, BootstrapBlockRootUpper, GuestBootstrap,
@@ -31,13 +35,15 @@ use msb_krun::DiskImageFormat;
 #[cfg(feature = "net")]
 use msb_krun::backends::net::{NetBackend, ReadError};
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "net")]
+#[cfg(any(unix, feature = "net"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(all(unix, feature = "net"))]
 use tokio::io::{Interest, unix::AsyncFd};
-#[cfg(all(unix, feature = "net"))]
-use tokio::net::UnixListener;
-#[cfg(feature = "net")]
+#[cfg(unix)]
+use tokio::net::{UnixDatagram, UnixListener};
+#[cfg(unix)]
+use tokio::sync::mpsc;
+#[cfg(any(unix, feature = "net"))]
 use tokio::task::JoinHandle;
 
 use super::{VmBackend, VmBackendKind};
@@ -87,6 +93,15 @@ const VIRTIO_NET_HDR_LEN: usize = 12;
 /// Upper bound on one framed L2 Ethernet packet transferred over `net.sock`.
 #[cfg(feature = "net")]
 const MAX_ETHERNET_FRAME_BYTES: usize = 65_536;
+
+/// Upper bound on one framed `AF_VSOCK` `SOCK_DGRAM` payload over `dgram-bridge.sock`.
+#[cfg(unix)]
+const MAX_DGRAM_FRAME_BYTES: usize = 65_536;
+
+/// Maximum concurrent `(host_port, guest_port)` Unix datagram peers held by
+/// [`VsockDgramStreamBridge`], matching `crates/vsock` peer-cap behavior.
+#[cfg(unix)]
+const MAX_DGRAM_ACTIVE_PEERS: usize = 256;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -143,6 +158,10 @@ pub struct UnkernelHostEndpoints {
 
     /// Optional host path where guest kernel console output (`hvc0`) is appended (`kernel.log`).
     pub kernel_log: Option<PathBuf>,
+
+    /// Optional local Unix stream socket bridging guest `AF_VSOCK` `SOCK_DGRAM` routes
+    /// to host Unix datagram sockets via [`VsockDgramStreamBridge`].
+    pub dgram_bridge_sock: Option<PathBuf>,
 }
 
 /// Complete translated launch plan: worker JSON spec + rewritten `GuestBootstrap`.
@@ -164,11 +183,19 @@ pub struct UnkernelLaunchSpec {
     /// Kernel command line passed to `unkernel`.
     pub cmdline: String,
 
-    /// Guest vCPU count (`1..=16`).
+    /// Guest vCPU count brought online at boot (`1..=16`).
     pub cpus: u8,
 
-    /// Guest memory size in MiB.
+    /// Maximum hotpluggable guest vCPUs reserved at boot (`cpus..=16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<u8>,
+
+    /// Guest memory size brought online at boot in MiB.
     pub memory_mib: u32,
+
+    /// Maximum hotpluggable guest memory ceiling in MiB (`memory_mib..`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mib: Option<u32>,
 
     /// Ordered `kwblk` disks exposed as `/dev/wda`, `/dev/wdb`, ...
     pub disks: Vec<UnkernelDiskSpec>,
@@ -212,6 +239,11 @@ pub struct UnkernelLaunchSpec {
     /// Optional host path where guest kernel console output (`hvc0`) is appended (`kernel.log`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_log: Option<PathBuf>,
+
+    /// Optional local Unix stream socket carrying framed `AF_VSOCK` `SOCK_DGRAM`
+    /// packets (`[u32 BE host_port][u32 BE guest_port][u32 BE len][payload]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dgram_bridge_sock: Option<PathBuf>,
 }
 
 /// On-disk metadata manifest written alongside `unkernel-memory.bin` inside an
@@ -302,14 +334,21 @@ pub enum UnkernelShareSpec {
     },
 }
 
-/// One user-configured `AF_VSOCK` stream route bridged to a host Unix socket.
+/// One user-configured `AF_VSOCK` route bridged to a host Unix socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnkernelVsockRoute {
     /// Guest-addressed port on `VMADDR_CID_HOST` (CID 2).
     pub port: u32,
 
-    /// Host Unix stream socket path.
+    /// Host Unix stream or datagram socket path.
     pub host_socket: PathBuf,
+
+    /// Socket type (`stream` or `dgram`; defaults to `stream` for backwards compatibility).
+    #[serde(
+        default = "default_stream_socket_type",
+        skip_serializing_if = "is_stream_socket_type"
+    )]
+    pub socket_type: VsockSocketType,
 }
 
 /// Host L2 Ethernet socket and guest MAC bridging `unkernel`'s `kwnet` device
@@ -333,6 +372,21 @@ pub struct UnkernelNetSpec {
 #[cfg(feature = "net")]
 pub struct NetFrameStreamBridge {
     task: JoinHandle<()>,
+}
+
+/// Bidirectional Unix-stream bridge connecting an out-of-process `unkernel`
+/// worker's `AF_VSOCK` `SOCK_DGRAM` bindings to host `AF_UNIX` `SOCK_DGRAM`
+/// service sockets.
+///
+/// Each datagram is framed as
+/// `[u32 BE host_port][u32 BE guest_port][u32 BE payload_len][payload]`.
+/// Each distinct `(host_port, guest_port)` peer receives its own bound
+/// `UnixDatagram` socket inside a short `/tmp/msb-uk-dgram-*` directory so
+/// host services can reply cleanly on macOS's 104-byte `sockaddr_un` limit.
+#[cfg(unix)]
+pub struct VsockDgramStreamBridge {
+    task: JoinHandle<()>,
+    _peer_dir: tempfile::TempDir,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -463,6 +517,7 @@ impl UnkernelBackend {
             .map(|route| UnkernelVsockRoute {
                 port: route.port,
                 host_socket: route.host_socket.clone(),
+                socket_type: route.socket_type,
             })
             .collect();
 
@@ -471,14 +526,18 @@ impl UnkernelBackend {
             None => Self::resolve_restore_snapshot(config)?,
         };
 
-        let effective_cpus = config.vm.max_cpus.max(config.vm.vcpus);
-        let effective_memory_mib = config.vm.max_memory_mib.max(config.vm.memory_mib);
+        let boot_cpus = config.vm.vcpus;
+        let max_cpus = config.vm.max_cpus.max(boot_cpus);
+        let boot_memory_mib = config.vm.memory_mib;
+        let max_memory_mib = config.vm.max_memory_mib.max(boot_memory_mib);
 
         let spec = UnkernelLaunchSpec {
             agentd_bin: endpoints.agentd_bin.clone(),
             cmdline: cmdline_parts.join(" "),
-            cpus: effective_cpus,
-            memory_mib: effective_memory_mib,
+            cpus: boot_cpus,
+            max_cpus: Some(max_cpus),
+            memory_mib: boot_memory_mib,
+            max_memory_mib: Some(max_memory_mib),
             disks,
             shares,
             control_port: AGENT_VSOCK_CONTROL_PORT_DEFAULT,
@@ -491,6 +550,7 @@ impl UnkernelBackend {
             worker_control_sock: endpoints.worker_control_sock.clone(),
             restore_snapshot,
             kernel_log: endpoints.kernel_log.clone(),
+            dgram_bridge_sock: endpoints.dgram_bridge_sock.clone(),
         };
 
         Ok(UnkernelLaunchPlan { spec, bootstrap })
@@ -722,6 +782,40 @@ impl UnkernelBackend {
             .get("size")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0))
+    }
+
+    /// Ask a running `unkernel` worker to live-resize the guest's online vCPU
+    /// count (`1..=max_cpus`) via Linux CPU hotplug without restarting.
+    pub fn request_worker_set_cpus(worker_control_sock: &Path, cpus: u32) -> RuntimeResult<u32> {
+        let request = serde_json::json!({
+            "op": "set_cpus",
+            "cpus": cpus,
+        });
+        let value = Self::send_worker_control_request(worker_control_sock, &request)?;
+        let actual = value
+            .get("cpus")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(cpus);
+        Ok(actual)
+    }
+
+    /// Ask a running `unkernel` worker to live-resize the guest's effective RAM
+    /// (`1..=max_memory_mib` MiB) via `kwballoon` without restarting.
+    pub fn request_worker_set_memory(
+        worker_control_sock: &Path,
+        memory_mib: u64,
+    ) -> RuntimeResult<u64> {
+        let request = serde_json::json!({
+            "op": "set_memory",
+            "memory_mib": memory_mib,
+        });
+        let value = Self::send_worker_control_request(worker_control_sock, &request)?;
+        let actual = value
+            .get("memory_mib")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(memory_mib);
+        Ok(actual)
     }
 
     /// Ask a running `unkernel` worker to stop cleanly over `worker_control_sock`.
@@ -1047,6 +1141,147 @@ impl Drop for NetFrameStreamBridge {
     }
 }
 
+#[cfg(unix)]
+impl VsockDgramStreamBridge {
+    /// Spawn the framed `AF_VSOCK` `SOCK_DGRAM` host bridge on `listener`.
+    pub fn spawn(listener: UnixListener, routes: HashMap<u32, PathBuf>) -> RuntimeResult<Self> {
+        let peer_dir = tempfile::Builder::new()
+            .prefix("msb-uk-dgram-")
+            .tempdir_in("/tmp")
+            .map_err(|err| {
+                RuntimeError::Custom(format!("create unkernel vsock dgram peer directory: {err}"))
+            })?;
+        let peer_dir_path = peer_dir.path().to_path_buf();
+
+        let task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (mut sock_rx, mut sock_tx) = stream.into_split();
+            let (reply_tx, mut reply_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(256);
+
+            let writer_task = tokio::spawn(async move {
+                let mut hdr = [0u8; 12];
+                while let Some((host_port, guest_port, payload)) = reply_rx.recv().await {
+                    hdr[0..4].copy_from_slice(&host_port.to_be_bytes());
+                    hdr[4..8].copy_from_slice(&guest_port.to_be_bytes());
+                    hdr[8..12].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+                    if sock_tx.write_all(&hdr).await.is_err()
+                        || sock_tx.write_all(&payload).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let mut peers: HashMap<(u32, u32), (Arc<UnixDatagram>, JoinHandle<()>)> =
+                HashMap::new();
+            let mut next_peer_id: u64 = 1;
+            let mut hdr = [0u8; 12];
+            let mut payload = Vec::new();
+
+            loop {
+                if sock_rx.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                let host_port = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let guest_port = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                let len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+                if len > MAX_DGRAM_FRAME_BYTES {
+                    tracing::debug!(len, "dropping oversized unkernel vsock dgram frame");
+                    break;
+                }
+                payload.resize(len, 0);
+                if len > 0 && sock_rx.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+
+                let Some(host_socket) = routes.get(&host_port) else {
+                    continue;
+                };
+
+                let key = (host_port, guest_port);
+                if !peers.contains_key(&key) {
+                    if peers.len() >= MAX_DGRAM_ACTIVE_PEERS {
+                        tracing::debug!(
+                            host_port,
+                            guest_port,
+                            "dropping unkernel vsock dgram peer beyond active limit"
+                        );
+                        continue;
+                    }
+                    let bound_path = peer_dir_path.join(format!("{next_peer_id:x}.sock"));
+                    next_peer_id += 1;
+                    let std_sock = match StdUnixDatagram::bind(&bound_path) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            tracing::debug!(
+                                path = %bound_path.display(),
+                                %err,
+                                "failed to bind unkernel vsock dgram peer socket"
+                            );
+                            continue;
+                        }
+                    };
+                    if let Err(err) = std_sock
+                        .set_nonblocking(true)
+                        .and_then(|()| std_sock.connect(host_socket))
+                    {
+                        let _ = fs::remove_file(&bound_path);
+                        tracing::debug!(
+                            host_socket = %host_socket.display(),
+                            %err,
+                            "failed to connect unkernel vsock dgram peer socket"
+                        );
+                        continue;
+                    }
+                    let Ok(tokio_sock) = UnixDatagram::from_std(std_sock) else {
+                        let _ = fs::remove_file(&bound_path);
+                        continue;
+                    };
+                    let sock_arc = Arc::new(tokio_sock);
+                    let rx_sock = Arc::clone(&sock_arc);
+                    let rx_reply_tx = reply_tx.clone();
+                    let rx_task = tokio::spawn(async move {
+                        let mut buf = vec![0u8; MAX_DGRAM_FRAME_BYTES];
+                        while let Ok(n) = rx_sock.recv(&mut buf).await {
+                            if rx_reply_tx
+                                .send((host_port, guest_port, buf[..n].to_vec()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    peers.insert(key, (sock_arc, rx_task));
+                }
+
+                if let Some((sock_arc, _)) = peers.get(&key) {
+                    let _ = sock_arc.send(&payload).await;
+                }
+            }
+
+            for (_, (_, rx_task)) in peers.drain() {
+                rx_task.abort();
+            }
+            writer_task.abort();
+        });
+
+        Ok(Self {
+            task,
+            _peer_dir: peer_dir,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for VsockDgramStreamBridge {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
@@ -1143,10 +1378,11 @@ impl VmBackend for UnkernelBackend {
             ));
         }
 
+        #[cfg(not(unix))]
         for route in &vm.vsock {
             if route.socket_type != VsockSocketType::Stream {
                 return Err(RuntimeError::Custom(format!(
-                    "unkernel backend only supports AF_VSOCK stream routes (port {} requested {:?}; use --vm-backend libkrun for dgram)",
+                    "unkernel backend only supports AF_VSOCK stream routes on this platform (port {} requested {:?})",
                     route.port, route.socket_type
                 )));
             }
@@ -1170,6 +1406,14 @@ impl VmBackend for UnkernelBackend {
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
+
+const fn default_stream_socket_type() -> VsockSocketType {
+    VsockSocketType::Stream
+}
+
+const fn is_stream_socket_type(ty: &VsockSocketType) -> bool {
+    matches!(ty, VsockSocketType::Stream)
+}
 
 #[cfg(all(unix, feature = "net"))]
 fn dup_cloexec(raw_fd: RawFd) -> RuntimeResult<OwnedFd> {
@@ -1861,6 +2105,7 @@ mod tests {
             worker_control_sock: None,
             restore_snapshot: None,
             kernel_log: None,
+            dgram_bridge_sock: None,
         }
     }
 
@@ -1950,7 +2195,8 @@ mod tests {
         soft_scale_cpu.vm.max_cpus = 4;
         assert!(backend.validate(&soft_scale_cpu).is_ok());
         let plan = backend.translate(&soft_scale_cpu, &endpoints()).unwrap();
-        assert_eq!(plan.spec.cpus, 4);
+        assert_eq!(plan.spec.cpus, 2);
+        assert_eq!(plan.spec.max_cpus, Some(4));
 
         let mut too_many_cpus = minimal_config(dir.path());
         too_many_cpus.vm.max_cpus = UNKERNEL_MAX_CPUS + 1;
@@ -1966,10 +2212,21 @@ mod tests {
         soft_scale_mem.vm.max_memory_mib = 1024;
         assert!(backend.validate(&soft_scale_mem).is_ok());
         let mem_plan = backend.translate(&soft_scale_mem, &endpoints()).unwrap();
-        assert_eq!(mem_plan.spec.memory_mib, 1024);
+        assert_eq!(mem_plan.spec.memory_mib, 512);
+        assert_eq!(mem_plan.spec.max_memory_mib, Some(1024));
 
         let mut dgram = minimal_config(dir.path());
         dgram.vm.vsock[0].socket_type = VsockSocketType::Dgram;
+        #[cfg(unix)]
+        {
+            assert!(backend.validate(&dgram).is_ok());
+            let dgram_plan = backend.translate(&dgram, &endpoints()).unwrap();
+            assert_eq!(
+                dgram_plan.spec.vsock_routes[0].socket_type,
+                VsockSocketType::Dgram
+            );
+        }
+        #[cfg(not(unix))]
         assert!(
             backend
                 .validate(&dgram)

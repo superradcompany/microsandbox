@@ -278,6 +278,7 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
                 worker_control_sock: None,
                 restore_snapshot: None,
                 kernel_log: None,
+                dgram_bridge_sock: None,
             },
         )
         .expect("translate LaunchConfig to UnkernelLaunchPlan");
@@ -584,6 +585,7 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
                 worker_control_sock: None,
                 restore_snapshot: None,
                 kernel_log: None,
+                dgram_bridge_sock: None,
             },
         )
         .expect("translate LaunchConfig with SmoltcpNetwork");
@@ -795,6 +797,7 @@ async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
                 worker_control_sock: None,
                 restore_snapshot: None,
                 kernel_log: None,
+                dgram_bridge_sock: None,
             },
         )
         .expect("translate DualPort LaunchConfig");
@@ -1021,6 +1024,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
                 worker_control_sock: Some(worker_ctl_sock_1.clone()),
                 restore_snapshot: None,
                 kernel_log: None,
+                dgram_bridge_sock: None,
             },
         )
         .unwrap();
@@ -1129,6 +1133,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
                 worker_control_sock: None,
                 restore_snapshot: Some(snapshot_bin),
                 kernel_log: None,
+                dgram_bridge_sock: None,
             },
         )
         .unwrap();

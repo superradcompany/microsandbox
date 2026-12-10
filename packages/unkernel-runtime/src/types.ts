@@ -93,8 +93,14 @@ export interface UnkernelSandboxOptions {
   upperTmpfsSizeMiB?: number;
   /** Guest memory in MiB (recommended 128-512 on mobile to stay under iOS Jetsam limits). */
   memoryMiB?: number;
-  /** Guest vCPU count (`1..=16`; default `1`). */
+  /** Maximum hotpluggable guest memory ceiling in MiB (`>= memoryMiB`; values >= 4096 auto-select `memory64`). */
+  maxMemoryMiB?: number;
+  /** Guest vCPU count brought online at boot (`1..=16`; default `1`). */
   cpus?: number;
+  /** Maximum hotpluggable guest vCPUs reserved at boot (`cpus..=16`; default `cpus`). */
+  maxCpus?: number;
+  /** Force the 64-bit `memory64` kernel bundle (automatically enabled when `memoryMiB >= 4096`). */
+  memory64?: boolean;
   /** Run kernel inside a Web Worker / worker_thread (recommended in browsers). */
   worker?: boolean;
   /** Guest hostname (default `"microsandbox"`). */

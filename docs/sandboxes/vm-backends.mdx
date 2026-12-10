@@ -101,6 +101,7 @@ Worker resolution searches, in order: `MSB_UNKERNEL_BIN`, `MSB_UNKERNEL_RUNNER`,
 | Capability | `libkrun` | `unkernel` |
 |---|---|---|
 | Hardware virtualization required | Yes (KVM / HVF / WHP) | No (runs in Wasm) |
+| Multi-vCPU (SMP) & guest memory | Up to host limits | Up to 16 vCPUs; > 4 GiB RAM via `memory64` |
 | OCI images (EROFS + qcow2 upper) & bind rootfs | Supported | Supported |
 | Directory, single-file, tmpfs, & disk mounts | Supported | Supported (9P over vsock + block) |
 | Outbound networking, DNS, TLS secrets, published TCP ports, SSH | Supported | Supported |
@@ -109,9 +110,10 @@ Worker resolution searches, in order: `MSB_UNKERNEL_BIN`, `MSB_UNKERNEL_RUNNER`,
 | Disk-only snapshots & cross-backend disk restore | Supported | Supported |
 | Full snapshots (`--full`), verify, export/import, & live `fork` | Supported | Supported (same-backend restore) |
 | Live root disk grow & online compaction | Supported | Supported |
-| Live CPU / memory resize | True guest hot-plug / balloon | Updates persisted config & metrics ceiling |
+| Live CPU resize (`--cpus` up to `--max-cpus`) | True guest hotplug | True guest hotplug |
+| Live memory resize (`--memory` up to `--max-memory`) | Balloon / hotplug | True guest balloon (grow & shrink) |
 | Nested virtualization (`--nested-virt`) & `--thp` | Supported (host-dependent) | Rejected with clear error |
-| `AF_VSOCK` `dgram` routes | Supported | Stream routes only |
+| `AF_VSOCK` `stream` & `dgram` routes | Supported (dgram Unix-only) | Supported (dgram Unix-only) |
 
 <AccordionGroup>
   <Accordion title="Full snapshot and fork backend affinity">
@@ -121,8 +123,8 @@ Worker resolution searches, in order: `MSB_UNKERNEL_BIN`, `MSB_UNKERNEL_RUNNER`,
   </Accordion>
 
   <Accordion title="Resource limits and hardware-specific flags on unkernel">
-    - `unkernel` rejects `--nested-virt`, non-default `--thp`, `AF_VSOCK` datagram routes, custom in-process `virtiofs` Rust backends, and more than 16 total block devices.
-    - Live `msb modify --cpus` and `--memory` record the new target and persist it for the next boot without hot-plugging guest Wasm linear memory in place.
+    - `unkernel` supports up to 16 vCPUs (with live hotplug up to `--max-cpus`) and live guest memory growth and shrink (up to `--max-memory`), automatically selecting the 64-bit `memory64` kernel (`unkernel-m64.wasm`) when configured with 4 GiB or more of RAM or `--max-memory`.
+    - `unkernel` rejects `--nested-virt`, non-default `--thp`, custom in-process `virtiofs` Rust backends, `AF_VSOCK` datagram routes on Windows, and more than 16 total block devices.
     - On cloud contexts, setting `vm_backend` is rejected because host VMM selection is local-only.
   </Accordion>
 

@@ -3400,6 +3400,37 @@ fn run_unkernel_backend(
         }
     };
 
+    #[cfg(unix)]
+    let mut _dgram_bridge: Option<crate::backend::VsockDgramStreamBridge> = None;
+    #[cfg(unix)]
+    let dgram_bridge_sock = {
+        let dgram_routes: std::collections::HashMap<u32, PathBuf> = config
+            .vm
+            .vsock
+            .iter()
+            .filter(|route| route.socket_type == microsandbox_types::VsockSocketType::Dgram)
+            .map(|route| (route.port, route.host_socket.clone()))
+            .collect();
+        if dgram_routes.is_empty() {
+            None
+        } else {
+            let sock_path = staging_dir.join("dgram-bridge.sock");
+            let bridge = tokio_rt.block_on(async {
+                let listener = tokio::net::UnixListener::bind(&sock_path).map_err(|err| {
+                    RuntimeError::Custom(format!(
+                        "bind unkernel vsock dgram bridge {}: {err}",
+                        sock_path.display()
+                    ))
+                })?;
+                crate::backend::VsockDgramStreamBridge::spawn(listener, dgram_routes)
+            })?;
+            _dgram_bridge = Some(bridge);
+            Some(sock_path)
+        }
+    };
+    #[cfg(not(unix))]
+    let dgram_bridge_sock: Option<PathBuf> = None;
+
     let plan = UnkernelBackend::new().translate(
         &config,
         &UnkernelHostEndpoints {
@@ -3411,6 +3442,7 @@ fn run_unkernel_backend(
             worker_control_sock: Some(worker_control_sock.clone()),
             restore_snapshot: None,
             kernel_log: Some(config.log_dir.join("kernel.log")),
+            dgram_bridge_sock,
         },
     )?;
 

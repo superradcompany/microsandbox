@@ -27,7 +27,7 @@
     "@microsandbox/agent-client": "file:../agent-client/typescript",
     "@microsandbox/protocol-client": "file:../protocol-client/typescript",
     "cbor-x": "^1.6.0",
-    "unkernel": "0.3.0-261208-e33fa0c"
+    "unkernel": "https://github.com/superradcompany/unkernel/releases/download/v0.3.0-superrad.2/unkernel-0.3.0-superrad.2.tgz"
   },
   "devDependencies": {
     "@types/node": "^25.5.2",

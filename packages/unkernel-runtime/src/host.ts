@@ -277,13 +277,19 @@ export class UnkernelSandbox {
     if (options.disableAslr ?? true) {
       cmdlineParts.push("microsandbox.aslr=0");
     }
+    if ((options.cpus ?? 1) > 1) {
+      cmdlineParts.push("kw.smp=boot");
+    }
 
     const kernelOpts: CreateKernelOptions = {
       kernel: options.kernel,
       initrd,
       disks,
       cpus: options.cpus ?? 1,
+      maxCpus: options.maxCpus,
       memoryMiB: options.memoryMiB ?? 256,
+      maxMemoryMiB: options.maxMemoryMiB,
+      memory64: options.memory64,
       cmdline: isRestore ? undefined : cmdlineParts.join(" "),
       net: options.net,
       restore: options.restore,
@@ -366,6 +372,22 @@ export class UnkernelSandbox {
       vm.stop();
       throw err;
     }
+  }
+
+  /** Live-resize the number of online guest vCPUs (`1..=maxCpus`) without restarting. */
+  async setCpus(target: number, opts?: { timeout?: number }): Promise<number> {
+    if (!this.vm.setCpus) {
+      throw new Error("unkernel instance does not support live CPU hotplug");
+    }
+    return this.vm.setCpus(target, opts);
+  }
+
+  /** Live-resize guest RAM (`1..=maxMemoryMiB` MiB) via `kwballoon` without restarting. */
+  async setMemory(targetMiB: number, opts?: { timeout?: number }): Promise<number> {
+    if (!this.vm.setMemory) {
+      throw new Error("unkernel instance does not support live memory resize");
+    }
+    return this.vm.setMemory(targetMiB, opts);
   }
 
   /** Execute a command inside the guest through `agentd`. */

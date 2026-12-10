@@ -176,7 +176,11 @@ describe("@microsandbox/unkernel-runtime", () => {
 
   it("boots agentd with pure-Web-API MemoryShare + SingleFileShare 9P mounts, runs exec+fs, and suspends+resumes via SnapshotStore", async () => {
     const agentdBytes = await readFile(agentdPath);
-    const distroPath = await fetchDistro("alpine");
+    const distroPath = await fetchDistro("alpine", {
+      releaseUrl:
+        process.env.UNKERNEL_RELEASE_URL ||
+        "https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/",
+    });
     const rootDisk = await openDistroDisk(distroPath);
 
     const runtimeShare = new MemoryShare({
