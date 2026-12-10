@@ -1,15 +1,30 @@
-// Node-specific adapters for `@microsandbox/unkernel-runtime/node`:
+// Node-specific adapters for `@microsandbox/unkernel/node`:
 // host filesystem 9P share (`NodeFsShare`) and flat VMDK extent BlockDevice.
 
 import * as fs from "node:fs";
 import { constants as fsConstants } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { F_RO, openDisk, openDistroDisk, type BlockDevice } from "unkernel";
 
+import { bundledAgentdUrl, registerLocalFileReader } from "./images.js";
 import { LINUX_ERRNO, ShareError } from "./p9-server.js";
 import { Qcow2BlockDevice, type RandomAccessStorage } from "./qcow2.js";
 import type { ShareBackend, ShareDirEntry, ShareFileHandle, ShareStat } from "./types.js";
+
+// Allow universal `resolveAgentdBytes` to read `file:` URLs (including the
+// bundled `agentd-aarch64` asset) when `@microsandbox/unkernel/node` is imported.
+registerLocalFileReader(async (url: URL) => {
+  const buf = await fsp.readFile(fileURLToPath(url));
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+});
+
+/** Load the staged `agentd-aarch64` binary shipped with this package (Node only). */
+export async function loadBundledAgentd(): Promise<Uint8Array> {
+  const buf = await fsp.readFile(fileURLToPath(bundledAgentdUrl));
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
 
 /**
  * Node host-directory [`ShareBackend`] with strict share-root containment

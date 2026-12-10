@@ -2,7 +2,7 @@ import Foundation
 import Network
 import WebKit
 
-/// Minimal iOS `WKScriptMessageHandler` host for `@microsandbox/unkernel-runtime`'s
+/// Minimal iOS `WKScriptMessageHandler` host for `@microsandbox/unkernel`'s
 /// `NativeBridgeClient`.
 ///
 /// Register on your `WKWebViewConfiguration`:

@@ -1,11 +1,14 @@
 import type {
   BlockDevice,
+  BootProgress,
   CreateKernelOptions,
+  DiskSpec,
   KernelHandle,
   KernelSnapshot,
   NetBackend,
   NetSpec,
   Vsock,
+  WorkerOption,
 } from "unkernel";
 
 /** Entry type reported by a [`ShareBackend`] to the 9P2000.L server. */
@@ -43,13 +46,16 @@ export interface ShareFileHandle {
  * - `MemoryShare` / `SingleFileShare` (universal: browsers, iOS WKWebView, Android, Node)
  * - `OpfsShare` (browser & mobile WebView persistent OPFS storage)
  * - `createNativeBridgeShare` (iOS `WKScriptMessageHandler` / Android bridge)
- * - `NodeFsShare` (`@microsandbox/unkernel-runtime/node`)
+ * - `NodeFsShare` (`@microsandbox/unkernel/node`)
  */
 export interface ShareBackend {
   readonly readonly?: boolean;
   stat(parts: readonly string[]): Promise<ShareStat>;
   readdir(parts: readonly string[]): Promise<ShareDirEntry[]>;
-  open(parts: readonly string[], opts: { read: boolean; write: boolean; create: boolean; truncate: boolean; append: boolean; mode?: number }): Promise<ShareFileHandle>;
+  open(
+    parts: readonly string[],
+    opts: { read: boolean; write: boolean; create: boolean; truncate: boolean; append: boolean; mode?: number },
+  ): Promise<ShareFileHandle>;
   mkdir(parts: readonly string[], mode: number): Promise<void>;
   unlink(parts: readonly string[], isDir: boolean): Promise<void>;
   rename(oldParts: readonly string[], newParts: readonly string[]): Promise<void>;
@@ -81,61 +87,84 @@ export interface SnapshotStore {
   remove(id: string): Promise<void>;
 }
 
-/** Typed options for booting or resuming an [`UnkernelSandbox`]. */
-export interface UnkernelSandboxOptions {
-  /** Static `aarch64-unknown-linux-musl` `agentd` binary bytes. */
-  agentdBytes: Uint8Array;
-  /** Primary rootfs disk (e.g., Alpine/Debian EROFS `BlockDevice`, URL, or file). */
-  rootDisk: BlockDevice;
-  /** Optional writable ext4 upper disk; omits to use RAM-backed `tmpfs` upper. */
-  upperDisk?: BlockDevice;
-  /** Size cap in MiB for the RAM-backed `tmpfs` upper when `upperDisk` is omitted. */
+/** Accepted inputs for supplying the static `aarch64` `agentd` binary. */
+export type AgentdSource = Uint8Array | ArrayBuffer | URL | string | Response;
+
+/** How a hosted EROFS `image` is fetched and cached in browsers. */
+export type ImageCacheMode = "range" | "opfs" | "memory";
+
+/** Progress event emitted when downloading `agentd` or a hosted rootfs image. */
+export interface AssetDownloadProgress {
+  asset: "agentd" | "image";
+  url: string;
+  loaded: number;
+  total: number | null;
+  fromCache?: boolean;
+}
+
+/** Pluggable persistence cache for downloaded rootfs images (e.g. `OpfsImageCache`). */
+export interface ImageCacheStore {
+  get(key: string): Promise<Uint8Array | null>;
+  put(key: string, bytes: Uint8Array): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+
+/** Feature-detection summary for browser & WebView hosts. */
+export interface RuntimeCapabilities {
+  isBrowser: boolean;
+  crossOriginIsolated: boolean;
+  sharedArrayBuffer: boolean;
+  webWorker: boolean;
+  opfs: boolean;
+  recommendedCpus: number;
+  recommendedWorker: boolean;
+}
+
+/** POSIX resource limit applied to a spawned guest process. */
+export interface ExecRlimit {
+  resource: string;
+  soft: number;
+  hard: number;
+}
+
+/** Internal/advanced options bag used by `SandboxBuilder` and `Sandbox.resume`. */
+export interface SandboxOptions {
+  name?: string;
+  agentdBytes?: Uint8Array;
+  agentd?: AgentdSource;
+  rootDisk?: BlockDevice | DiskSpec;
+  image?: string | URL;
+  imageBaseUrl?: string | URL;
+  imageCache?: ImageCacheMode;
+  imageCacheStore?: ImageCacheStore;
+  imageSha256?: string;
+  upperDisk?: BlockDevice | DiskSpec;
   upperTmpfsSizeMiB?: number;
-  /** Guest memory in MiB (recommended 128-512 on mobile to stay under iOS Jetsam limits). */
   memoryMiB?: number;
-  /** Maximum hotpluggable guest memory ceiling in MiB (`>= memoryMiB`; values >= 4096 auto-select `memory64`). */
   maxMemoryMiB?: number;
-  /** Guest vCPU count brought online at boot (`1..=16`; default `1`). */
   cpus?: number;
-  /** Maximum hotpluggable guest vCPUs reserved at boot (`cpus..=16`; default `cpus`). */
   maxCpus?: number;
-  /** Force the 64-bit `memory64` kernel bundle (automatically enabled when `memoryMiB >= 4096`). */
   memory64?: boolean;
-  /** Run kernel inside a Web Worker / worker_thread (recommended in browsers). */
   worker?: boolean;
-  /** Guest hostname (default `"microsandbox"`). */
+  shared?: boolean;
+  compileInWorker?: boolean;
   hostname?: string;
-  /** Optional protected runtime share exported as `/.msb` (defaults to an in-memory share). */
-  runtimeShare?: ShareBackend;
-  /** Additional host directory or single-file mounts served over 9P2000.L. */
-  mounts?: SandboxMount[];
-  /** Optional network backend (`wispBackend`, `policyBackend`, `directBackend`, or `createNativeBridgeNet`). */
-  net?: NetBackend | NetSpec;
-  /** Optional custom `unkernel.wasm` module/URL/bytes. */
-  kernel?: CreateKernelOptions["kernel"];
-  /** Disable guest ASLR for faster `kwemu` JIT reuse (default `true`). */
-  disableAslr?: boolean;
-  /** Optional kernel console output sink. */
-  onConsole?: (chunk: Uint8Array) => void;
-  /** Override `createKernel` (e.g., pass `unkernel/web` or `unkernel/node` explicitly). */
-  createKernelImpl?: (opts: CreateKernelOptions) => Promise<KernelHandle>;
-  /** Restore from a previously saved `KernelSnapshot` instead of cold-booting. */
-  restore?: KernelSnapshot;
-}
-
-/** Options for [`UnkernelSandbox.exec`]. */
-export interface ExecOptions {
-  cwd?: string;
-  env?: string[];
+  workdir?: string;
+  shell?: string;
   user?: string;
-}
-
-/** Result of [`UnkernelSandbox.exec`]. */
-export interface ExecResult {
-  pid: number | null;
-  stdout: string;
-  stderr: string;
-  exitCode: number;
+  env?: Record<string, string>;
+  runtimeShare?: ShareBackend;
+  mounts?: SandboxMount[];
+  net?: NetBackend | NetSpec;
+  kernel?: CreateKernelOptions["kernel"];
+  disableAslr?: boolean;
+  onConsole?: (chunk: Uint8Array) => void;
+  onProgress?: (progress: BootProgress) => void;
+  onAssetProgress?: (progress: AssetDownloadProgress) => void;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  createKernelImpl?: (opts: CreateKernelOptions & WorkerOption) => Promise<KernelHandle>;
+  restore?: KernelSnapshot;
 }
 
 /** Minimal `Vsock` surface required by the 9P2000.L server. */

@@ -1963,18 +1963,22 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Test @microsandbox/unkernel-runtime
-        working-directory: packages/unkernel-runtime
-        run: |
-          npm install --no-audit --no-fund
-          npm test
-          npm run typecheck
-
       - name: Download aarch64 guest agentd
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: agentd-aarch64-linux-musl
           path: build/agentd-aarch64/
+
+      - name: Test @microsandbox/unkernel
+        working-directory: packages/unkernel-runtime
+        env:
+          MSB_AGENTD_BIN: ${{ github.workspace }}/build/agentd-aarch64/agentd
+        run: |
+          npm --prefix ../microsandbox-types/typescript run build
+          npm install --no-audit --no-fund
+          npm run prepare:assets
+          npm test
+          npm run typecheck
 
       - name: Build self-contained unkernel worker bundle
         run: |

@@ -1,7 +1,51 @@
 // Universal browser, mobile WebView (iOS WKWebView / Android WebView), and Node
-// exports — guaranteed zero `node:` imports.
+// SDK (`@microsandbox/unkernel`) — identical `Sandbox` API as `microsandbox`,
+// guaranteed zero `node:` imports.
 
-export { UnkernelSandbox, SandboxFs } from "./host.js";
+// Core Microsandbox API (matching `microsandbox`)
+export { Sandbox, SandboxBuilder, type CommandArgs } from "./sandbox.js";
+export {
+  ExecHandle,
+  ExecOptionsBuilder,
+  ExecOutput,
+  ExecSink,
+  type ExecEvent,
+  type ExitStatus,
+} from "./exec.js";
+export {
+  FsReadStream,
+  FsWriteSink,
+  SandboxFsOps,
+  type FsEntry,
+  type FsEntryKind,
+  type FsMetadata,
+} from "./fs.js";
+export { KiB, MiB, GiB, TiB, type Mebibytes } from "@microsandbox/types/size";
+
+// Additive browser, WebView & unkernel APIs
+export {
+  attachTerminal,
+  attachXterm,
+  type AttachTerminalOptions,
+  type AttachXtermOptions,
+  type TerminalAttachment,
+  type XtermDisposable,
+  type XtermLike,
+} from "./xterm.js";
+export {
+  DEFAULT_IMAGE_BASE_URL,
+  KNOWN_IMAGES,
+  OpfsImageCache,
+  bundledAgentdUrl,
+  detectBrowserCapabilities,
+  isBrowserRuntime,
+  memoryRoDisk,
+  resolveAgentdBytes,
+  resolveImageDisk,
+  resolveImageUrl,
+  type ResolveAgentdOptions,
+  type ResolveImageDiskOptions,
+} from "./images.js";
 export { assertAarch64Elf, buildAgentdInitrd } from "./initrd.js";
 export {
   LINUX_ERRNO,
@@ -30,15 +74,19 @@ export {
   type NativeBridgeTransport,
 } from "./bridge.js";
 export type {
-  ExecOptions,
-  ExecResult,
+  AgentdSource,
+  AssetDownloadProgress,
+  ExecRlimit,
+  ImageCacheMode,
+  ImageCacheStore,
+  RuntimeCapabilities,
   SandboxMount,
+  SandboxOptions,
   ShareBackend,
   ShareDirEntry,
   ShareEntryKind,
   ShareFileHandle,
   ShareStat,
   SnapshotStore,
-  UnkernelSandboxOptions,
   VsockHostLike,
 } from "./types.js";

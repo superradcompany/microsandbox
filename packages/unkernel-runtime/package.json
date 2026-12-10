@@ -1,13 +1,18 @@
 {
-  "name": "@microsandbox/unkernel-runtime",
+  "name": "@microsandbox/unkernel",
   "version": "0.8.5",
-  "description": "Universal browser, mobile (iOS WKWebView / Android WebView), and Node runtime for Microsandbox agentd on unkernel (Linux-on-WebAssembly)",
+  "description": "Universal browser, mobile (iOS WKWebView / Android WebView), and Node Microsandbox SDK on unkernel (Linux-on-WebAssembly)",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
     "node": ">=24"
   },
+  "files": [
+    "dist",
+    "assets",
+    "README.md"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -16,9 +21,23 @@
     "./node": {
       "types": "./dist/node.d.ts",
       "import": "./dist/node.js"
-    }
+    },
+    "./xterm": {
+      "types": "./dist/xterm.d.ts",
+      "import": "./dist/xterm.js"
+    },
+    "./vite": {
+      "types": "./dist/vite.d.ts",
+      "import": "./dist/vite.js"
+    },
+    "./next": {
+      "types": "./dist/next.d.ts",
+      "import": "./dist/next.js"
+    },
+    "./agentd-aarch64": "./assets/agentd-aarch64"
   },
   "scripts": {
+    "prepare:assets": "node scripts/prepare-assets.mjs",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "npm run build && node --test tests/*.test.mjs"
@@ -26,6 +45,7 @@
   "dependencies": {
     "@microsandbox/agent-client": "file:../agent-client/typescript",
     "@microsandbox/protocol-client": "file:../protocol-client/typescript",
+    "@microsandbox/types": "file:../microsandbox-types/typescript",
     "cbor-x": "^1.6.0",
     "unkernel": "https://github.com/superradcompany/unkernel/releases/download/v0.3.0-superrad.2/unkernel-0.3.0-superrad.2.tgz"
   },

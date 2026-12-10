@@ -38,6 +38,9 @@ sdk/node-ts/npm/*/bin/
 sdk/node-ts/npm/*/lib/
 sdk/node-ts/npm/*/*.node
 
+# Staged aarch64 agentd payload for @microsandbox/unkernel-runtime — populated by prepare:assets.
+packages/unkernel-runtime/assets/
+
 # Ruby SDK platform-gem build outputs — staged per-ABI binaries, packaged gems,
 # and the CI-only cargo patch config written by `rake cargo:patch_workspace`.
 sdk/ruby/pkg/

@@ -465,6 +465,7 @@ jobs:
 
       - name: Bundle self-contained unkernel worker
         run: |
+          npm --prefix packages/microsandbox-types/typescript run build
           npm --prefix packages/unkernel-runtime install --no-audit --no-fund
           npm --prefix packages/unkernel-runtime run build
           npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
@@ -525,6 +526,7 @@ jobs:
         if: ${{ !matrix.is_windows }}
         run: |
           set -euo pipefail
+          npm --prefix packages/microsandbox-types/typescript run build
           npm --prefix packages/unkernel-runtime install --no-audit --no-fund
           npm --prefix packages/unkernel-runtime run build
           npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
@@ -540,6 +542,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          npm --prefix packages/microsandbox-types/typescript run build
           npm --prefix packages/unkernel-runtime install --no-audit --no-fund
           npm --prefix packages/unkernel-runtime run build
           npm --prefix scripts/smoke/unkernel install --no-audit --no-fund

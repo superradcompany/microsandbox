@@ -112,7 +112,7 @@ function ensureRuntimeBuilt() {
   const runtimeDir = resolve(repoRoot, "packages/unkernel-runtime");
   const runtimeDist = join(runtimeDir, "dist/node.js");
   if (!existsSync(runtimeDist)) {
-    console.log("==> Building @microsandbox/unkernel-runtime...");
+    console.log("==> Building @microsandbox/unkernel...");
     run("npm", ["run", "build"], { cwd: runtimeDir });
   }
 }

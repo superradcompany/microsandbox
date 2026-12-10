@@ -3,7 +3,7 @@
 Minimal starter showing how to run a real Linux Microsandbox (`agentd` PID 1 +
 `unkernel` Wasm Linux) inside an **iOS `WKWebView`** or **Android `WebView`**:
 
-- `web/` — Shared browser/WebView entrypoint built on `@microsandbox/unkernel-runtime`:
+- `web/` — Shared browser/WebView entrypoint built on `@microsandbox/unkernel`:
   - Detects iOS (`window.webkit.messageHandlers.msbBridge`), Android (`window.MsbBridge`), or pure-browser fallback.
   - Mounts host files over 9P2000.L (`createNativeBridgeShare`) and outbound TCP/DNS (`createNativeBridgeNet`).
   - Automatically suspends to OPFS (`OpfsSnapshotStore` + `attachPageLifecycle`) before iOS Jetsam or Android reclaims a backgrounded WebView, and resumes with all guest RAM and 9P mounts preserved.

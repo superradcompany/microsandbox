@@ -145,6 +145,10 @@ Worker resolution searches, in order: `MSB_UNKERNEL_BIN`, `MSB_UNKERNEL_RUNNER`,
   </Accordion>
 
   <Accordion title="Browser and mobile WebView runtime">
-    For browser tabs and mobile WebViews (iOS `WKWebView` / Android `WebView`), `@microsandbox/unkernel-runtime` wraps `unkernel` and `agentd` over pure Web APIs (OPFS / in-memory shares and a host bridge for networking and files) without Node.js APIs. Cross-origin isolation headers (`COOP: same-origin`, `COEP: require-corp`) are required where `SharedArrayBuffer` is used.
+    For browser tabs and mobile WebViews (iOS `WKWebView` / Android `WebView`), `@microsandbox/unkernel` exposes the same `Sandbox` API (`Sandbox.builder(...)`, `exec`, `shell`, `execStream`, `fs()`, `stop`) backed by `unkernel` and `agentd` over pure Web APIs without Node.js or native dependencies.
+
+    - **Quick browser boot**: `await Sandbox.builder("demo").image("alpine").create()` loads the bundled `agentd-aarch64` asset and streams the hosted EROFS image over HTTP Range requests (or caches it in OPFS via `.imageCache("opfs")`), running the kernel in a Web Worker by default.
+    - **Interactive terminal**: `attachXterm(sandbox, term)` (`@microsandbox/unkernel/xterm`) wires an `xterm.js` terminal directly to `sandbox.execStreamWith(...)` with PTY resize support.
+    - **Bundler setup**: Use `unkernelVitePlugin()` (`@microsandbox/unkernel/vite`) or `withUnkernel()` (`@microsandbox/unkernel/next`) to configure the Cross-Origin Isolation headers (`COOP: same-origin`, `COEP: require-corp`) required for `SharedArrayBuffer` (SMP) and keep `.wasm`/`.erofs` assets intact.
   </Accordion>
 </AccordionGroup>

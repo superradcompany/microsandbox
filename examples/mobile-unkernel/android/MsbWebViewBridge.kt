@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Minimal Android `WebView` `@JavascriptInterface` host for
- * `@microsandbox/unkernel-runtime`'s `NativeBridgeClient`.
+ * `@microsandbox/unkernel`'s `NativeBridgeClient`.
  *
  * Register on your WebView:
  * ```kotlin

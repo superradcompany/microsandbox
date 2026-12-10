@@ -5,19 +5,21 @@
 import {
   MemoryShare,
   MemorySnapshotStore,
+  MiB,
   NativeBridgeClient,
   OpfsSnapshotStore,
-  UnkernelSandbox,
+  Sandbox,
   attachPageLifecycle,
   createNativeBridgeNet,
   createNativeBridgeShare,
+  detectBrowserCapabilities,
+  memoryRoDisk,
   type NativeBridgeMessage,
   type NativeBridgeRequest,
   type NativeBridgeTransport,
+  type SandboxBuilder,
   type SnapshotStore,
-  type UnkernelSandboxOptions,
-} from "@microsandbox/unkernel-runtime";
-import { F_RO, type BlockDevice } from "unkernel";
+} from "@microsandbox/unkernel";
 
 declare global {
   interface Window {
@@ -28,7 +30,7 @@ declare global {
     };
     MsbBridge?: { postMessage(json: string): void };
     __msbNativeReceive?: (msg: NativeBridgeMessage | string) => void;
-    msbSandbox?: UnkernelSandbox | null;
+    msbSandbox?: Sandbox | null;
   }
 }
 
@@ -58,27 +60,6 @@ function detectNativeTransport(): NativeBridgeTransport | null {
   };
 }
 
-/** Wrap a fetched read-only EROFS image buffer as a synchronous `unkernel` BlockDevice. */
-function memoryRoDisk(bytes: Uint8Array): BlockDevice {
-  return {
-    size: bytes.length,
-    flags: F_RO,
-    read(off: number, views: Uint8Array[]) {
-      let cur = off;
-      for (const v of views) {
-        const end = Math.min(bytes.length, cur + v.length);
-        const copied = Math.max(0, end - cur);
-        if (copied > 0) v.set(bytes.subarray(cur, cur + copied), 0);
-        if (copied < v.length) v.fill(0, copied);
-        cur += v.length;
-      }
-    },
-    write() {
-      throw new Error("root EROFS disk is read-only");
-    },
-  };
-}
-
 async function createSnapshotStore(): Promise<SnapshotStore> {
   if (typeof navigator !== "undefined" && typeof navigator.storage?.getDirectory === "function") {
     const root = await navigator.storage.getDirectory();
@@ -92,67 +73,62 @@ const log = (line: string) => {
   if (outEl) outEl.textContent = `${outEl.textContent ?? ""}\n${line}`;
 };
 
-let activeSandbox: UnkernelSandbox | null = null;
+let activeSandbox: Sandbox | null = null;
 let detachLifecycle: (() => void) | null = null;
-let cachedOpts: UnkernelSandboxOptions | null = null;
+let cachedAssets: { agentdBytes: Uint8Array; rootfsBytes: Uint8Array } | null = null;
 let snapshotStore: SnapshotStore | null = null;
 
-/** Choose multi-vCPU SMP + worker mode automatically when COOP/COEP isolation is active. */
-function detectSmpPolicy(): { isolated: boolean; cpus: number; worker: boolean } {
-  const isolated =
-    Boolean(globalThis.crossOriginIsolated) && typeof SharedArrayBuffer !== "undefined";
-  const hw = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 2 : 2;
-  const cpus = isolated ? Math.min(4, Math.max(2, hw)) : 1;
-  return { isolated, cpus, worker: isolated };
-}
-
-async function buildOptions(): Promise<UnkernelSandboxOptions> {
-  if (cachedOpts) return cachedOpts;
-  const [agentdResp, rootfsResp] = await Promise.all([
-    fetch("./agentd"),
-    fetch("./alpine.erofs"),
-  ]);
-  const agentdBytes = new Uint8Array(await agentdResp.arrayBuffer());
-  const rootDisk = memoryRoDisk(new Uint8Array(await rootfsResp.arrayBuffer()));
+async function buildSandbox(): Promise<SandboxBuilder> {
+  if (!cachedAssets) {
+    const [agentdResp, rootfsResp] = await Promise.all([
+      fetch("./agentd"),
+      fetch("./alpine.erofs"),
+    ]);
+    cachedAssets = {
+      agentdBytes: new Uint8Array(await agentdResp.arrayBuffer()),
+      rootfsBytes: new Uint8Array(await rootfsResp.arrayBuffer()),
+    };
+  }
 
   const nativeTransport = detectNativeTransport();
   const bridge = nativeTransport ? new NativeBridgeClient(nativeTransport) : null;
-  const smp = detectSmpPolicy();
+  const caps = detectBrowserCapabilities();
 
   const workspaceShare = bridge
     ? createNativeBridgeShare(bridge, "workspace")
     : new MemoryShare({ "README.txt": "running in pure browser MemoryShare\n" });
 
   log(
-    `Isolation: crossOriginIsolated=${smp.isolated}, cpus=${smp.cpus}, worker=${smp.worker}`,
+    `Isolation: crossOriginIsolated=${caps.crossOriginIsolated}, cpus=${caps.recommendedCpus}, opfs=${caps.opfs}`,
   );
 
-  cachedOpts = {
-    agentdBytes,
-    rootDisk,
-    kernel: "./unkernel.wasm",
-    memoryMiB: 128,
-    cpus: smp.cpus,
-    worker: smp.worker,
-    hostname: "msb-mobile",
-    net: bridge ? createNativeBridgeNet(bridge) : undefined,
-    mounts: [{ tag: "work", guestPath: "/workspace", share: workspaceShare }],
-  };
-  return cachedOpts;
+  const builder = Sandbox.builder("msb-mobile")
+    .agentd(cachedAssets.agentdBytes)
+    .rootBlockDevice(memoryRoDisk(cachedAssets.rootfsBytes))
+    .kernel("./unkernel.wasm")
+    .memory(MiB(128))
+    .cpus(caps.recommendedCpus)
+    .worker(false)
+    .mount({ tag: "work", guestPath: "/workspace", share: workspaceShare });
+
+  if (bridge) {
+    builder.net(createNativeBridgeNet(bridge));
+  }
+  return builder;
 }
 
 async function bootOrResume(): Promise<void> {
   snapshotStore ??= await createSnapshotStore();
-  const opts = await buildOptions();
-  const existing = await UnkernelSandbox.loadSnapshot(snapshotStore, SNAPSHOT_ID);
+  const builder = await buildSandbox();
+  const existing = await Sandbox.loadSnapshot(snapshotStore, SNAPSHOT_ID);
 
   if (existing) {
     log("Resuming suspended sandbox from OPFS snapshot...");
-    activeSandbox = await UnkernelSandbox.resume(opts, snapshotStore, SNAPSHOT_ID);
+    activeSandbox = await builder.resume(snapshotStore, SNAPSHOT_ID);
     log("Resumed! All guest RAM and 9P mounts are live.");
   } else {
     log("Cold-booting agentd inside unkernel...");
-    activeSandbox = await UnkernelSandbox.boot(opts);
+    activeSandbox = await builder.create();
     log(`Ready! agentd=${activeSandbox.ready.agent_version}`);
   }
 
@@ -189,8 +165,8 @@ document.getElementById("exec")?.addEventListener("click", () => {
     return;
   }
   void activeSandbox
-    .exec("/bin/sh", ["-c", "uname -a; nproc; ls -la /workspace"])
-    .then((res) => log(`exit=${res.exitCode}\n${res.stdout}${res.stderr}`))
+    .shell("uname -a; nproc; ls -la /workspace")
+    .then((out) => log(`exit=${out.code}\n${out.stdout()}${out.stderr()}`))
     .catch((err) => log(`Exec error: ${String(err)}`));
 });
 

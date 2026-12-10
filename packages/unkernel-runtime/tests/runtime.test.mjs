@@ -9,10 +9,11 @@ import {
   MemoryBlockStorage,
   MemoryShare,
   MemorySnapshotStore,
+  MiB,
   NativeBridgeClient,
   Qcow2BlockDevice,
+  Sandbox,
   SingleFileShare,
-  UnkernelSandbox,
   createNativeBridgeNet,
   createNativeBridgeShare,
   createQcow2Image,
@@ -22,9 +23,22 @@ const pkgDir = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const repoRoot = resolve(pkgDir, "../..");
 const agentdPath = process.env.MSB_AGENTD_BIN ?? resolve(repoRoot, "build/agentd");
 
-describe("@microsandbox/unkernel-runtime", () => {
+describe("@microsandbox/unkernel", () => {
   it("universal entrypoints contain zero node:* imports (browser / iOS WKWebView safe)", async () => {
-    for (const file of ["index.js", "host.js", "p9-server.js", "initrd.js", "snapshot.js", "bridge.js", "qcow2.js"]) {
+    for (const file of [
+      "index.js",
+      "sandbox.js",
+      "exec.js",
+      "fs.js",
+      "p9-server.js",
+      "initrd.js",
+      "snapshot.js",
+      "bridge.js",
+      "qcow2.js",
+      "images.js",
+      "xterm.js",
+      "next.js",
+    ]) {
       const src = await readFile(resolve(pkgDir, "dist", file), "utf8");
       assert.doesNotMatch(src, /from\s+["']node:/, `unexpected node: import in dist/${file}`);
     }
@@ -35,7 +49,6 @@ describe("@microsandbox/unkernel-runtime", () => {
     const decoder = new TextDecoder();
     const virtualSize = 4 * 65536; // 256 KiB (4 clusters)
 
-    // Layer 0 (raw base): seed cluster 0 and cluster 1.
     const rawBase = new Uint8Array(virtualSize);
     rawBase.set(encoder.encode("BASE-CLUSTER-0"), 0);
     rawBase.set(encoder.encode("BASE-CLUSTER-1"), 65536);
@@ -50,27 +63,23 @@ describe("@microsandbox/unkernel-runtime", () => {
       },
     };
 
-    // Layer 1 (qcow2 middle overlay): override cluster 1, leave cluster 0 falling through to base.
     const midStorage = new MemoryBlockStorage();
     createQcow2Image(midStorage, virtualSize);
     const midDisk = new Qcow2BlockDevice(midStorage, { backing: baseDisk });
     midDisk.write(65536, [encoder.encode("MID--CLUSTER-1")]);
     midDisk.write(2 * 65536 + 100, [encoder.encode("MID-AT-C2")]);
 
-    // Freeze layer 1 and open a fresh read-only instance from its persisted bytes.
     const midReopened = new Qcow2BlockDevice(new MemoryBlockStorage(midStorage.toBytes()), {
       readOnly: true,
       backing: baseDisk,
     });
 
-    // Layer 2 (qcow2 writable head): write across cluster 1+2 boundary and cluster 3.
     const headStorage = new MemoryBlockStorage();
     createQcow2Image(headStorage, virtualSize);
     const headDisk = new Qcow2BlockDevice(headStorage, { backing: midReopened });
     headDisk.write(65536 + 5, [encoder.encode("HEAD-1")]);
     headDisk.write(3 * 65536, [encoder.encode("HEAD-CLUSTER-3")]);
 
-    // Reopen head from persisted bytes and verify full 3-layer reads (scatter-gather too!).
     const reopenedHead = new Qcow2BlockDevice(new MemoryBlockStorage(headStorage.toBytes()), {
       readOnly: true,
       backing: midReopened,
@@ -80,7 +89,6 @@ describe("@microsandbox/unkernel-runtime", () => {
     reopenedHead.read(0, [c0]);
     assert.equal(decoder.decode(c0), "BASE-CLUSTER-0");
 
-    // Partial CoW in cluster 1 must preserve prefix "MID--" from layer 1 and overlay "HEAD-1".
     const c1a = new Uint8Array(5);
     const c1b = new Uint8Array(6);
     reopenedHead.read(65536, [c1a, c1b]);
@@ -102,7 +110,6 @@ describe("@microsandbox/unkernel-runtime", () => {
     const openHandles = new Map();
     let nextHandle = 1;
 
-    // Mock native Swift/Kotlin/Rust host handler on the other side of WKScriptMessageHandler.
     const transport = {
       onMessage(fn) {
         handlers.add(fn);
@@ -118,7 +125,6 @@ describe("@microsandbox/unkernel-runtime", () => {
               reply({ id: req.id, result: { connId: 7 } });
             } else if (req.method === "net.write") {
               reply({ id: req.id, result: {} });
-              // Echo back to the guest connection.
               reply({ event: "net.data", params: { connId: 7, data: req.params.data } });
               reply({ event: "net.end", params: { connId: 7 } });
             } else if (req.method === "fs.stat") {
@@ -174,7 +180,7 @@ describe("@microsandbox/unkernel-runtime", () => {
     bridge.close();
   });
 
-  it("boots agentd with pure-Web-API MemoryShare + SingleFileShare 9P mounts, runs exec+fs, and suspends+resumes via SnapshotStore", async () => {
+  it("boots Sandbox with MemoryShare + SingleFileShare 9P mounts, runs shell+fs, and suspends+resumes", async () => {
     const agentdBytes = await readFile(agentdPath);
     const distroPath = await fetchDistro("alpine", {
       releaseUrl:
@@ -193,38 +199,61 @@ describe("@microsandbox/unkernel-runtime", () => {
     });
     const cfgShare = new SingleFileShare("app.toml", "target = \"mobile\"\n", { readonly: true });
 
-    const bootOpts = {
-      agentdBytes,
-      rootDisk,
-      memoryMiB: 256,
-      hostname: "msb-mobile-wasm",
-      runtimeShare,
-      mounts: [
-        { tag: "work", guestPath: "/workspace", share: workShare },
-        { tag: "cfg0", guestPath: "/etc/app.toml", share: cfgShare, singleFile: { filename: "app.toml" }, readonly: true },
-      ],
-    };
+    const makeBuilder = () =>
+      Sandbox.builder("msb-mobile-wasm")
+        .agentd(agentdBytes)
+        .rootBlockDevice(rootDisk)
+        .memory(MiB(256))
+        .runtimeShare(runtimeShare)
+        .mounts([
+          { tag: "work", guestPath: "/workspace", share: workShare },
+          {
+            tag: "cfg0",
+            guestPath: "/etc/app.toml",
+            share: cfgShare,
+            singleFile: { filename: "app.toml" },
+            readonly: true,
+          },
+        ]);
 
-    const sandbox = await UnkernelSandbox.boot(bootOpts);
+    const sandbox = await makeBuilder().create();
 
     try {
-      // 1. Exec + pure-memory 9P mounts (/.msb/scripts, /workspace rw, /etc/app.toml ro).
-      const res = await sandbox.exec("/bin/sh", [
-        "-c",
+      // 1. Standard Sandbox.shell() + pure-memory 9P mounts.
+      const out = await sandbox.shell(
         "set -e; hello.sh; cat /workspace/seed.txt; echo guest-wrote-it > /workspace/out.txt; cat /etc/app.toml; hostname",
-      ]);
-      assert.equal(res.exitCode, 0, `stderr=${res.stderr}`);
-      assert.match(res.stdout, /hello-from-memory-msb/);
-      assert.match(res.stdout, /seeded-in-memory/);
-      assert.match(res.stdout, /target = "mobile"/);
-      assert.match(res.stdout, /msb-mobile-wasm/);
+      );
+      assert.equal(out.code, 0, `stderr=${out.stderr()}`);
+      assert.equal(out.success, true);
+      assert.match(out.stdout(), /hello-from-memory-msb/);
+      assert.match(out.stdout(), /seeded-in-memory/);
+      assert.match(out.stdout(), /target = "mobile"/);
+      assert.match(out.stdout(), /msb-mobile-wasm/);
 
-      // Guest write through 9P is immediately visible in the host MemoryShare.
       assert.equal(workShare.readText("/out.txt"), "guest-wrote-it\n");
 
-      // 2. agentd fs protocol round-trip.
-      await sandbox.fs.writeFile("/tmp/note.txt", "via-agentd-fs\n");
-      assert.equal(await sandbox.fs.readText("/tmp/note.txt"), "via-agentd-fs\n");
+      // 2. Standard Sandbox.fs() API parity: write, readToString, mkdir, stat, exists, list, copy, rename, remove, removeDir.
+      const fs = sandbox.fs();
+      await fs.mkdir("/tmp/sub");
+      await fs.write("/tmp/sub/note.txt", "via-agentd-fs\n");
+      assert.equal(await fs.exists("/tmp/sub/note.txt"), true);
+      assert.equal(await fs.exists("/tmp/sub/missing.txt"), false);
+      assert.equal(await fs.readToString("/tmp/sub/note.txt"), "via-agentd-fs\n");
+
+      const meta = await fs.stat("/tmp/sub/note.txt");
+      assert.equal(meta.kind, "file");
+      assert.equal(meta.size, 14);
+
+      const entries = await fs.list("/tmp/sub");
+      assert.ok(entries.some((e) => e.path.endsWith("note.txt") && e.kind === "file"));
+
+      await fs.copy("/tmp/sub/note.txt", "/tmp/sub/copied.txt");
+      await fs.rename("/tmp/sub/copied.txt", "/tmp/sub/moved.txt");
+      assert.equal(await fs.readToString("/tmp/sub/moved.txt"), "via-agentd-fs\n");
+      await fs.remove("/tmp/sub/moved.txt");
+      assert.equal(await fs.exists("/tmp/sub/moved.txt"), false);
+      await fs.removeDir("/tmp/sub");
+      assert.equal(await fs.exists("/tmp/sub"), false);
 
       // 3. agentd heartbeat written back into /.msb MemoryShare.
       let sawHeartbeat = false;
@@ -237,30 +266,26 @@ describe("@microsandbox/unkernel-runtime", () => {
       }
       assert.equal(sawHeartbeat, true, "expected /.msb/heartbeat.json in MemoryShare");
 
-      // 4. Mobile background suspend -> SnapshotStore persistence + live resume
-      //    with full 9P host share preservation (/.msb, /workspace rw, /etc/app.toml ro)!
+      // 4. Mobile background suspend -> SnapshotStore persistence + live resume.
       const hbBefore = JSON.parse(runtimeShare.readText("/heartbeat.json")).heartbeat_seq;
-      await sandbox.fs.writeFile("/tmp/survived.txt", "survived-mobile-suspend\n");
+      await fs.write("/tmp/survived.txt", "survived-mobile-suspend\n");
       const store = new MemorySnapshotStore();
       const { bytes } = await sandbox.suspend(store, "mobile-bg");
       assert.ok(bytes > 1024, `expected non-trivial snapshot, got ${bytes} bytes`);
 
-      const resumed = await UnkernelSandbox.resume(bootOpts, store, "mobile-bg");
+      const resumed = await makeBuilder().resume(store, "mobile-bg");
       try {
-        // Guest RAM state + all 9P host mounts survive resume!
-        const after = await resumed.exec("/bin/sh", [
-          "-c",
+        const after = await resumed.shell(
           "set -e; cat /tmp/survived.txt; hello.sh; cat /workspace/out.txt; echo resumed-write > /workspace/after-resume.txt; cat /etc/app.toml",
-        ]);
-        assert.equal(after.exitCode, 0, `stderr=${after.stderr}`);
-        assert.match(after.stdout, /survived-mobile-suspend/);
-        assert.match(after.stdout, /hello-from-memory-msb/);
-        assert.match(after.stdout, /guest-wrote-it/);
-        assert.match(after.stdout, /target = "mobile"/);
+        );
+        assert.equal(after.code, 0, `stderr=${after.stderr()}`);
+        assert.match(after.stdout(), /survived-mobile-suspend/);
+        assert.match(after.stdout(), /hello-from-memory-msb/);
+        assert.match(after.stdout(), /guest-wrote-it/);
+        assert.match(after.stdout(), /target = "mobile"/);
         assert.equal(workShare.readText("/after-resume.txt"), "resumed-write\n");
-        assert.equal(await resumed.fs.readText("/tmp/survived.txt"), "survived-mobile-suspend\n");
+        assert.equal(await resumed.fs().readToString("/tmp/survived.txt"), "survived-mobile-suspend\n");
 
-        // Heartbeat resumes writing fresh pulses into /.msb/heartbeat.json over 9P!
         let hbAdvanced = false;
         for (let i = 0; i < 30; i++) {
           const hb = JSON.parse(runtimeShare.readText("/heartbeat.json"));
@@ -272,9 +297,7 @@ describe("@microsandbox/unkernel-runtime", () => {
         }
         assert.equal(hbAdvanced, true, "expected /.msb/heartbeat.json to advance after resume");
 
-        const exit = await resumed.shutdown();
-        assert.equal(exit.kind, "halt");
-        assert.equal(exit.code, 0);
+        await resumed.stop();
       } catch (err) {
         resumed.vm.stop();
         throw err;
