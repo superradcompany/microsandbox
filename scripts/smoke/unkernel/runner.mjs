@@ -4,6 +4,7 @@
 // guest AF_VSOCK streams directly to the Rust host's Unix sockets (`AgentRelay`
 // via `AgentConsoleStreamBridge` + user vsock routes).
 
+import { createWriteStream } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { dirname } from "node:path";
@@ -420,11 +421,32 @@ async function main() {
     restore,
   });
 
-  if (process.env.MSB_UNKERNEL_VERBOSE === "1") {
-    vm.onOutput((bytes) => process.stderr.write(decoder.decode(bytes)));
+  const cleanups = [];
+  let kernelLogStream = null;
+  if (typeof spec.kernel_log === "string" && spec.kernel_log.length > 0) {
+    await mkdir(dirname(spec.kernel_log), { recursive: true }).catch(() => {});
+    kernelLogStream = createWriteStream(spec.kernel_log, { flags: "a" });
+    kernelLogStream.on("error", () => {});
+    cleanups.push(
+      () =>
+        new Promise((resolve) => {
+          kernelLogStream.end(resolve);
+        }),
+    );
   }
 
-  const cleanups = [];
+  const verboseConsole = process.env.MSB_UNKERNEL_VERBOSE === "1";
+  if (kernelLogStream || verboseConsole) {
+    vm.onOutput((bytes) => {
+      if (kernelLogStream && !kernelLogStream.destroyed) {
+        kernelLogStream.write(bytes);
+      }
+      if (verboseConsole) {
+        process.stderr.write(decoder.decode(bytes));
+      }
+    });
+  }
+
   if (netDevice) {
     cleanups.push(() => netDevice.close());
   }

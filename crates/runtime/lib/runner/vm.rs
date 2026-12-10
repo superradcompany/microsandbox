@@ -3404,6 +3404,7 @@ fn run_unkernel_backend(
             net: net_spec,
             worker_control_sock: Some(worker_control_sock.clone()),
             restore_snapshot: None,
+            kernel_log: Some(config.log_dir.join("kernel.log")),
         },
     )?;
 

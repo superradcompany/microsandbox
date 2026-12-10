@@ -140,6 +140,9 @@ pub struct UnkernelHostEndpoints {
 
     /// Optional explicit `unkernel-memory.bin` snapshot path to restore instead of booting.
     pub restore_snapshot: Option<PathBuf>,
+
+    /// Optional host path where guest kernel console output (`hvc0`) is appended (`kernel.log`).
+    pub kernel_log: Option<PathBuf>,
 }
 
 /// Complete translated launch plan: worker JSON spec + rewritten `GuestBootstrap`.
@@ -205,6 +208,10 @@ pub struct UnkernelLaunchSpec {
     /// Optional encoded `unkernel` snapshot file to restore instead of cold-booting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_snapshot: Option<PathBuf>,
+
+    /// Optional host path where guest kernel console output (`hvc0`) is appended (`kernel.log`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_log: Option<PathBuf>,
 }
 
 /// On-disk metadata manifest written alongside `unkernel-memory.bin` inside an
@@ -483,6 +490,7 @@ impl UnkernelBackend {
             net: endpoints.net.clone(),
             worker_control_sock: endpoints.worker_control_sock.clone(),
             restore_snapshot,
+            kernel_log: endpoints.kernel_log.clone(),
         };
 
         Ok(UnkernelLaunchPlan { spec, bootstrap })
@@ -1757,6 +1765,7 @@ mod tests {
             net: None,
             worker_control_sock: None,
             restore_snapshot: None,
+            kernel_log: None,
         }
     }
 
