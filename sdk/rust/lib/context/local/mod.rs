@@ -48,6 +48,7 @@ use std::{
     time::Duration,
 };
 
+use microsandbox_db::DbWriteConnection;
 use microsandbox_db::pool::DbPools;
 use microsandbox_migration::schema_metadata;
 use microsandbox_migration::{Migrator, MigratorTrait};
@@ -112,6 +113,17 @@ pub struct LocalContextBuilder {
 
 struct MigrationLock {
     file: File,
+}
+
+/// Install-exclusive lease held by a catalog open.
+///
+/// A caller can drop the open at any await point. The guard then clears the
+/// lease in the background and keeps the migration lock until that is done, so
+/// the next opener never sees a lease left behind by this live process.
+struct InstallLeaseGuard {
+    db: DbWriteConnection,
+    lease: Option<microsandbox_runtime::maintenance::InstallExclusiveLease>,
+    migration_lock: Arc<MigrationLock>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -592,6 +604,42 @@ impl LocalContextBuilder {
     }
 }
 
+impl InstallLeaseGuard {
+    async fn acquire(
+        db: &DbWriteConnection,
+        migration_lock: &Arc<MigrationLock>,
+    ) -> MicrosandboxResult<Self> {
+        let db = db.clone();
+        let migration_lock = Arc::clone(migration_lock);
+        // The lease row is written before the acquiring future resolves. Run it
+        // as a task so a caller dropped in between still ends up with a guard.
+        tokio::spawn(async move {
+            let lease = microsandbox_runtime::maintenance::acquire_install_exclusive_lease(&db)
+                .await
+                .map_err(|err| MicrosandboxError::Runtime(err.to_string()))?;
+            Ok(Self {
+                db,
+                lease: Some(lease),
+                migration_lock,
+            })
+        })
+        .await
+        .map_err(|err| MicrosandboxError::Runtime(format!("install lease task failed: {err}")))?
+    }
+
+    async fn clear(mut self) -> MicrosandboxResult<()> {
+        let Some(lease) = self.lease else {
+            return Ok(());
+        };
+        let result =
+            microsandbox_runtime::maintenance::clear_install_exclusive_lease(&self.db, &lease)
+                .await
+                .map_err(|err| MicrosandboxError::Runtime(err.to_string()));
+        self.lease = None;
+        result
+    }
+}
+
 impl MigrationLock {
     fn acquire(path: PathBuf) -> MicrosandboxResult<Self> {
         let file = open_lock_file(&path).map_err(|err| {
@@ -633,6 +681,27 @@ impl Drop for MigrationLock {
     }
 }
 
+impl Drop for InstallLeaseGuard {
+    fn drop(&mut self) {
+        let Some(lease) = self.lease.take() else {
+            return;
+        };
+        // Without a runtime the lease is left to expire on its own.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let db = self.db.clone();
+        let migration_lock = Arc::clone(&self.migration_lock);
+        runtime.spawn(async move {
+            let _ = microsandbox_runtime::maintenance::clear_install_exclusive_lease_idempotent(
+                &db, &lease,
+            )
+            .await;
+            drop(migration_lock);
+        });
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
@@ -656,7 +725,7 @@ async fn connect_catalog(
     snapshots_dir: &Path,
 ) -> MicrosandboxResult<DbPools> {
     microsandbox_db::pool::ensure_private_database_directory(db_dir)?;
-    let _migration_lock = acquire_migration_lock(db_dir).await?;
+    let migration_lock = Arc::new(acquire_migration_lock(db_dir).await?);
     refuse_incomplete_self_downgrade(db_dir)?;
 
     let db_path = db_dir.join(microsandbox_utils::DB_FILENAME);
@@ -690,17 +759,9 @@ async fn connect_catalog(
     // Descriptor translation mutates the same installation state as schema
     // migration. Keep both gates held until every discovered artifact is
     // either canonical or durably journaled as blocked.
-    let install_lease =
-        microsandbox_runtime::maintenance::acquire_install_exclusive_lease(pools.write())
-            .await
-            .map_err(|err| MicrosandboxError::Runtime(err.to_string()))?;
+    let install_lease = InstallLeaseGuard::acquire(pools.write(), &migration_lock).await?;
     let reconcile_result = snapshot::migration::reconcile_managed(&pools, snapshots_dir).await;
-    let clear_result = microsandbox_runtime::maintenance::clear_install_exclusive_lease(
-        pools.write(),
-        &install_lease,
-    )
-    .await
-    .map_err(|err| MicrosandboxError::Runtime(err.to_string()));
+    let clear_result = install_lease.clear().await;
     reconcile_result?;
     clear_result?;
 
@@ -1328,6 +1389,62 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(error.to_string().contains("install operation in progress"));
+    }
+
+    #[tokio::test]
+    async fn test_connect_and_migrate_releases_install_lease_when_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path().join("db");
+        let snapshots_dir = tmp.path().join("snapshots");
+        let database = DatabaseConfig::default();
+
+        // A first open creates the catalog so the lease row can be observed
+        // from an independent pool while a later open is in flight.
+        let probe = connect_and_migrate(&db_dir, &database, &snapshots_dir)
+            .await
+            .unwrap();
+        let pid = i64::from(std::process::id());
+
+        let mut dropped_while_held = false;
+        for _ in 0..50 {
+            let open = connect_and_migrate(&db_dir, &database, &snapshots_dir);
+            tokio::pin!(open);
+            while futures::poll!(open.as_mut()).is_pending() {
+                let holder = probe
+                    .read()
+                    .query_one_raw(Statement::from_string(
+                        DatabaseBackend::Sqlite,
+                        "SELECT holder_pid FROM maintenance_lease WHERE name = 'install_exclusive'",
+                    ))
+                    .await
+                    .unwrap()
+                    .and_then(|row| row.try_get_by_index::<Option<i64>>(0).unwrap());
+                if holder == Some(pid) {
+                    dropped_while_held = true;
+                    break;
+                }
+            }
+            // Leaving the scope drops the open, as a cancelled caller would.
+            if dropped_while_held {
+                break;
+            }
+        }
+        assert!(
+            dropped_while_held,
+            "the open never yielded while holding the install lease"
+        );
+
+        // The same live process must be able to open the catalog again.
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            connect_and_migrate(&db_dir, &database, &snapshots_dir),
+        )
+        .await
+        .expect("a dropped open must release the migration lock")
+        .unwrap();
+        microsandbox_runtime::maintenance::refuse_if_install_exclusive_held(probe.write())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
