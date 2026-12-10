@@ -113,6 +113,8 @@ use microsandbox_image::progress_channel;
 
 #[cfg(feature = "local")]
 use crate::context::local::creation::{CreationStorage, RemovalMode};
+#[cfg(feature = "local")]
+use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxResult, agent::AgentClient, context::sandbox::SandboxIdentity};
 #[cfg(feature = "local")]
 use crate::{
@@ -1168,11 +1170,7 @@ pub(crate) fn create_spawn_mode(config: &SandboxConfig, requested: SpawnMode) ->
 }
 
 /// Build an `ExecRequest` by merging sandbox config with caller-provided overrides.
-///
-/// Whether the request asks agentd to drop boot env defaults that `config` no
-/// longer has depends on `backend` (see [`replaces_default_env`](exec::replaces_default_env)).
 pub(crate) struct ExecRequestSpec<'a> {
-    pub(crate) default_env: exec::DefaultEnvPolicy,
     pub(crate) config: &'a SandboxConfig,
     pub(crate) cmd: String,
     pub(crate) args: Vec<String>,
@@ -1187,7 +1185,6 @@ pub(crate) struct ExecRequestSpec<'a> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_exec_request(
-    backend: &dyn crate::context::Context,
     config: &SandboxConfig,
     cmd: String,
     args: Vec<String>,
@@ -1200,7 +1197,6 @@ pub(crate) fn build_exec_request(
     cols: u16,
 ) -> ExecRequest {
     build_exec_request_from_spec(ExecRequestSpec {
-        default_env: exec::DefaultEnvPolicy::for_context(backend),
         config,
         cmd,
         args,
@@ -1216,7 +1212,6 @@ pub(crate) fn build_exec_request(
 
 pub(crate) fn build_exec_request_from_spec(spec: ExecRequestSpec<'_>) -> ExecRequest {
     let ExecRequestSpec {
-        default_env,
         config,
         cmd,
         args,
@@ -1259,7 +1254,6 @@ pub(crate) fn build_exec_request_from_spec(spec: ExecRequestSpec<'_>) -> ExecReq
         rows,
         cols,
         rlimits,
-        replace_default_env: default_env.replaces_default_env(),
     }
 }
 
@@ -1531,9 +1525,15 @@ pub(super) async fn remove_local_persisted_sandbox(
     )
     .map_err(crate::MicrosandboxError::Runtime)?;
     remove_dir_if_exists(&local_backend.sandboxes_dir().join(name))?;
+    let managed_refs = ManagedSecretRefs::from_row(
+        Some(&current.config),
+        current.active_config.as_deref(),
+        current.caller_config_overrides.as_deref(),
+    );
     sandbox_entity::Entity::delete_by_id(expected_id)
         .exec(pools.write())
         .await?;
+    local_backend.managed_secrets().cleanup(managed_refs).await;
 
     Ok(())
 }
@@ -1979,13 +1979,8 @@ mod tests {
     #[cfg(feature = "local")]
     #[test]
     fn exec_request_leaves_cwd_to_the_sandbox_when_no_workdir_is_known() {
-        let dir = tempfile::tempdir().unwrap();
-        let backend = crate::test_support::local_backend_builder(dir.path())
-            .build()
-            .unwrap();
         let request = |config: &super::SandboxConfig, cwd: Option<&str>| {
             super::build_exec_request(
-                &backend,
                 config,
                 "pwd".into(),
                 Vec::new(),

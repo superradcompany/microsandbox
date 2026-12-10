@@ -1597,18 +1597,18 @@ security(profile: "default" | "restricted"): this
 
 Guest security profile. Disk boot only, including an explicit default profile.
 
-#### <span className="msb-recv">restore.</span><span className="msb-hn">maxDuration()</span>
+#### <span className="msb-recv">restore.</span><span className="msb-hn">maxDurationSeconds()</span>
 
 ```typescript
-maxDuration(secs: number): this
+maxDurationSeconds(secs: number): this
 ```
 
 Lifetime and idle limits. Omitted means unlimited; zero expires immediately.
 
-#### <span className="msb-recv">restore.</span><span className="msb-hn">idleTimeout()</span>
+#### <span className="msb-recv">restore.</span><span className="msb-hn">idleTimeoutSeconds()</span>
 
 ```typescript
-idleTimeout(secs: number): this
+idleTimeoutSeconds(secs: number): this
 ```
 
 Lifetime and idle limits. Omitted means unlimited; zero expires immediately.

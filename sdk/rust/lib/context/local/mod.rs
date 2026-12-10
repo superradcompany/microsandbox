@@ -24,6 +24,7 @@ mod dispatch;
 pub(crate) mod host_paths;
 mod metrics_lookup;
 mod sandbox;
+mod secrets;
 #[cfg(test)]
 mod sharing;
 pub(crate) mod snapshot;
@@ -63,6 +64,7 @@ use crate::config::{
 };
 use crate::context::SnapshotOps;
 use crate::sandbox::patch_sources::PatchStaging;
+use crate::secret_store::register_runtime_secret_cleaner;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -139,6 +141,7 @@ impl LocalContext {
         selection_source: ContextSelectionSource,
         profile: Option<String>,
     ) -> Self {
+        register_runtime_secret_cleaner();
         let mut metrics_registry_names = vec![config.resolved_config().metrics_registry_shm_name()];
         if let Some(legacy) = &config.legacy_metrics_registry
             && !metrics_registry_names.contains(legacy)

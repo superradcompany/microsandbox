@@ -15,7 +15,6 @@
 
 pub(crate) mod backend;
 mod dns;
-pub(crate) mod keyring;
 pub(crate) mod layers;
 mod persistence;
 mod registry;

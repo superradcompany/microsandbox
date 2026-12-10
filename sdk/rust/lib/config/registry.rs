@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 use super::layers::BackendConfig;
-use super::{GlobalConfig, GlobalConfigPatch, keyring::KeyringStore, layers::Overlay};
+use super::{GlobalConfig, GlobalConfigPatch, layers::Overlay};
+use crate::secret_store::keyring::KeyringStore;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------

@@ -407,6 +407,14 @@ pub(super) async fn prepare_branch(
             "source uses host-backed proxy, TLS or secret resources; explicit compatible authorization is required (or dangerously_inherit_resources for this local source)".into(),
         ));
     }
+    if options.restore_resources.inherit {
+        // Resolve inherited msb-managed/ entries once before spawning fork_many siblings so later
+        // queued children cannot fail if the parent rotates or deletes its secrets after capture.
+        local
+            .managed_secrets()
+            .materialize_branch(&mut config)
+            .await?;
+    }
 
     config.caller_config_overrides = options.caller_config_overrides.clone();
 
