@@ -1,7 +1,7 @@
 ---
 title: Managed cloud
 sidebarTitle: Overview
-description: Run your first cloud sandbox and configure CLI and SDK connections
+description: Your existing CLI and SDK workflows on managed infrastructure
 keywords: ["managed cloud", "hosted sandboxes", "cloud API keys"]
 icon: "compass"
 ---
@@ -11,8 +11,6 @@ icon: "compass"
 <span id="start-locally-switch-when-you-need-to" />
 <span id="keep-the-same-sandbox-code" />
 <span id="use-the-same-cli-commands" />
-
-Run sandboxes on our managed infrastructure with the same CLI and SDKs you use locally.
 
 <span id="get-started" />
 <span id="connect" />
@@ -24,7 +22,7 @@ Run sandboxes on our managed infrastructure with the same CLI and SDKs you use l
 
 <span id="sdk-contexts" />
 
-[Sign up for an account](https://microsandbox.dev/signup), then create an API key in the [dashboard](https://dashboard.microsandbox.dev/api-keys). Set the key and select the remote backend in your shell, then run a sandbox:
+[Sign up](https://microsandbox.dev/signup) and [create an API key](https://dashboard.microsandbox.dev/api-keys). Replace `msb_...` with your key.
 
 ```bash
 export MSB_API_KEY="msb_..."
@@ -32,7 +30,7 @@ export MSB_BACKEND=remote
 msb run python -- python -V
 ```
 
-This creates an ephemeral sandbox that runs the command and is removed when it stops. It works on the Free plan.
+This works on the Free plan. The sandbox is removed when it stops.
 
 <span id="plan-your-workload" />
 <span id="pricing" />
@@ -44,7 +42,7 @@ Before moving a workload, check [pricing](/cloud/pricing) and [cloud limitations
 
 ### Create a named sandbox
 
-The CLI and SDKs use the same connection settings. On a plan that supports persistent sandboxes, create a named sandbox with the following examples. On the Free plan, use the command above or set the sandbox to ephemeral as shown in the [quickstart](/getting-started/quickstart).
+Use a plan that supports persistent sandboxes to keep a named sandbox after it stops. For ephemeral SDK examples, see the [quickstart](/getting-started/quickstart).
 
 <CodeGroup>
 ```typescript TypeScript
