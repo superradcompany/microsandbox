@@ -80,6 +80,11 @@ pub struct LaunchCapabilities {
     #[serde(default)]
     pub tcp_accept_queue_size: bool,
 
+    /// Guest-facing TCP relays honor `network.tcp.nagle`. Older runtimes omit this
+    /// feature and would silently ignore the field, so the SDK refuses to send it to them.
+    #[serde(default)]
+    pub tcp_nagle: bool,
+
     /// Inbound TCP connection limits are supported. Older runtimes omit this capability.
     #[serde(default)]
     pub max_inbound_tcp_connections: bool,

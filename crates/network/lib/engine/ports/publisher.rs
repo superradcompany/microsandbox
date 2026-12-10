@@ -29,6 +29,7 @@ use crate::config::{ConnectionLimit, PortProtocol, PublishedPort, TcpAcceptQueue
 use crate::netstack::shared::SharedState;
 use crate::policy::{NetworkPolicy, Protocol};
 use crate::tcp::deferred_close::DeferredClose;
+use crate::tcp::socket::new_guest_socket;
 use crate::udp::relay::{construct_udp_response, extract_udp_payload};
 
 //--------------------------------------------------------------------------------------------------
@@ -519,14 +520,7 @@ impl PortPublisher {
                 break;
             }
 
-            // Create smoltcp TCP socket.
-            let rx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF_SIZE]);
-            let tx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUF_SIZE]);
-            let mut socket = tcp::Socket::new(rx_buf, tx_buf);
-            // The host client already chose how to batch its writes. Nagle
-            // here would hold a short tail until the guest ACKs the previous
-            // segment, which a delayed ACK postpones by tens of milliseconds.
-            socket.set_nagle_enabled(false);
+            let mut socket = new_guest_socket(TCP_RX_BUF_SIZE, TCP_TX_BUF_SIZE, shared.tcp_nagle);
 
             // Connect to the guest.
             let remote = IpEndpoint::new(guest_ip.into(), conn.guest_port);
@@ -1466,6 +1460,10 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::with_tcp_nagle(false)
+        }
+
+        fn with_tcp_nagle(tcp_nagle: bool) -> Self {
             let mut device = Loopback::new(Medium::Ethernet);
             let config = Config::new(EthernetAddress([0x02, 0, 0, 0, 0, 1]).into());
             let mut iface = Interface::new(config, &mut device, SmolInstant::from_millis(0));
@@ -1510,7 +1508,7 @@ mod tests {
                 sockets,
                 publisher,
                 guest,
-                shared: Arc::new(SharedState::new(4)),
+                shared: Arc::new(SharedState::builder(4).tcp_nagle(tcp_nagle).build()),
                 now: SmolInstant::from_millis(0),
                 periodic_cleanup: true,
                 step_millis: STEP_MILLIS,
@@ -2430,24 +2428,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_write_reaches_guest_before_it_acks_the_previous_one() {
-        let mut h = Harness::new();
-        // Freeze the stack clock so the guest's delayed ACK never fires.
-        h.step_millis = 0;
-        let mut client = h.connect_host().await;
-        h.wait_for_guest_accept().await;
+    async fn published_tcp_relay_honors_nagle_override() {
+        for nagle in [false, true] {
+            let mut h = Harness::with_tcp_nagle(nagle);
+            // Freeze the stack clock so the guest's delayed ACK never fires.
+            h.step_millis = 0;
+            let mut client = h.connect_host().await;
+            client.set_nodelay(true).unwrap();
+            h.wait_for_guest_accept().await;
 
-        client.write_all(b"first").await.unwrap();
-        h.run_until("guest to receive the first write", PROMPT_STEPS, |h| {
-            h.guest().recv_queue() == 5
-        })
-        .await;
+            client.write_all(b"first").await.unwrap();
+            h.run_until("guest to receive the first write", PROMPT_STEPS, |h| {
+                h.guest().recv_queue() == 5
+            })
+            .await;
 
-        client.write_all(b"second").await.unwrap();
-        h.run_until("guest to receive the second write", PROMPT_STEPS, |h| {
-            h.guest().recv_queue() == 11
-        })
-        .await;
+            client.write_all(b"second").await.unwrap();
+            if nagle {
+                let handle = h.publisher.connections[0].handle;
+                h.run_until("relay to queue the second write", PROMPT_STEPS, |h| {
+                    h.sockets.get::<tcp::Socket>(handle).send_queue() == 11
+                })
+                .await;
+                assert_eq!(h.guest().recv_queue(), 5);
+                h.step_millis = STEP_MILLIS;
+            }
+
+            h.run_until("guest to receive the second write", PROMPT_STEPS, |h| {
+                h.guest().recv_queue() == 11
+            })
+            .await;
+        }
     }
 
     /// Regression for #1705: close-delimited HTTP must deliver EOF.

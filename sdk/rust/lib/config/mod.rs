@@ -17,6 +17,7 @@ pub(crate) mod backend;
 mod dns;
 pub(crate) mod keyring;
 pub(crate) mod layers;
+mod network;
 mod persistence;
 mod registry;
 
@@ -226,6 +227,10 @@ pub struct GlobalConfig {
     /// Host-owned DNS settings.
     #[config_patch(nested)]
     pub dns: HostDnsConfig,
+
+    /// Host-owned network settings.
+    #[config_patch(nested)]
+    pub network: HostNetworkConfig,
 }
 
 /// Compatibility alias for the backend-owned global configuration.
@@ -906,6 +911,7 @@ fn resolve_default_home() -> PathBuf {
 
 pub use backend::{BackendContext, ContextProfile};
 pub use dns::{HostDnsConfig, HostDnsConfigPatch};
+pub use network::{HostNetworkConfig, HostNetworkConfigPatch, HostTcpConfig, HostTcpConfigPatch};
 pub(crate) use registry::RegistrySettingsPatch;
 pub use registry::{
     RegistriesConfig, RegistriesConfigPatch, RegistryAuthEntry, RegistryConfig,
@@ -1016,7 +1022,8 @@ mod tests {
             "ssh": {"inactivity_timeout_secs": 45},
             "metrics": {"capacity": 128},
             "snapshots": {"max_filesystem_state_mib": 64, "copy_files": true},
-            "dns": {"nameservers": ["9.9.9.9", "2620:fe::fe"]}
+            "dns": {"nameservers": ["9.9.9.9", "2620:fe::fe"]},
+            "network": {"tcp": {"nagle": true}}
         });
         let mut previous = expected.clone();
         previous["allowed_backends"] = serde_json::json!(["local", "cloud"]);

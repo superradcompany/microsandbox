@@ -280,6 +280,7 @@ impl LocalContext {
         Self::validate_completed_restore(&config)?;
         config.spec.deployment_profile =
             self.resolve_deployment_profile(&config.spec.name, config.spec.deployment_profile);
+        self.resolve_tcp_config(&mut config);
         config.apply_runtime_defaults();
         validate_hostname(config.spec.runtime.hostname.as_deref())?;
         self.validate_sandbox_name_for_runtime(&config.spec.name)?;
