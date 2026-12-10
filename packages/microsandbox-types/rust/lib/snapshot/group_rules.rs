@@ -46,7 +46,6 @@ pub fn validate_snapshot_selector_name(name: &str, kind: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Returns true when `value` has the canonical hyphenated UUID shape (`8-4-4-4-12` ASCII hex).
 fn looks_like_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| match index {
