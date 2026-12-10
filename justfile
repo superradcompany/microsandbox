@@ -290,6 +290,22 @@ test-snapshot-live *args:
     import runpy
     runpy.run_path("scripts/smoke/cli/snapshot-branch.py", run_name="__main__")
 
+# Run the cross-backend CLI parity smoke test (`--backend unkernel|libkrun --binary <msb>`).
+[unix]
+[script("python3")]
+[positional-arguments]
+test-backend-parity *args:
+    import runpy
+    runpy.run_path("scripts/smoke/cli/backend-parity.py", run_name="__main__")
+
+# Run the cross-backend CLI parity smoke test on Windows.
+[windows]
+[script("python")]
+[positional-arguments]
+test-backend-parity *args:
+    import runpy
+    runpy.run_path("scripts/smoke/cli/backend-parity.py", run_name="__main__")
+
 # Install msb and libkrunfw to ~/.microsandbox/{bin,lib}/ and configure shell paths. Requires: just build.
 [linux]
 install:
