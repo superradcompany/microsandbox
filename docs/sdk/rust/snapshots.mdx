@@ -75,7 +75,7 @@ Open an existing local history directory, including groups captured or imported 
 async fn get(name: impl AsRef<str>) -> MicrosandboxResult<Self>
 ```
 
-Open a named history, including a group with no selected head. Supported on both local and cloud backends.
+Open a named history, including a group with no selected head.
 
 #### <span className="msb-recv">Snapshot::</span><span className="msb-hn">list()</span>
 
@@ -91,7 +91,7 @@ List installed groups. Standalone artifacts are not invented into groups.
 fn name(&self) -> &str
 ```
 
-Return the retained local history name.
+Return the retained group name.
 
 #### <span className="msb-recv">group.</span><span className="msb-hn">head()</span>
 
@@ -200,7 +200,7 @@ A successful return confirms publication and catalog completion. Warnings descri
 async fn inspect(&self) -> MicrosandboxResult<SnapshotGroupInfo>
 ```
 
-Returns the group's name, backend path, optional head, member count and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpoint_count`, `source.recorded_name`, `source.current_name`, `source.database_uuid`, `source.sandbox_id`. The source is absent for an unbound history; otherwise its `SnapshotSourceStatus` is `Available`, `MissingSandbox` or `DifferentCatalog`. Saved and current names distinguish renames; identity is the catalog UUID plus sandbox row ID, so deleting and recreating the same name does not rebind the group.
+Returns the group's name, optional backend path (`None` on cloud), optional head, member count, and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpoint_count`, `source.recorded_name`, `source.current_name`, optional `source.database_uuid`, and optional `source.sandbox_id`. The source is absent for an unbound history; otherwise its `SnapshotSourceStatus` is `Available`, `MissingSandbox`, or `DifferentCatalog`. Saved and current names distinguish renames; deleting and recreating a sandbox with the same name does not rebind the group.
 
 Source availability is observed separately from group metadata and is not a guarantee of later capture readiness. Inspection does not change the selected head or create a missing catalog identity. Invalid metadata and database failures remain errors, rather than being reported as unbound. Obtain a member with `get_checkpoint` for its immutable metadata.
 
@@ -788,7 +788,7 @@ async fn group_head(group: &str) -> MicrosandboxResult<Option<SnapshotId>>
 async fn set_group_head(group: &str, id: &SnapshotId) -> MicrosandboxResult<HeadUpdate>
 ```
 
-Read the selected ID from a local group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
+Read the selected ID from a group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
 
 <span id="snapshot-groups" />
 
@@ -1214,7 +1214,7 @@ Set the sandbox to capture. Required; [`build()`](#build) and [`create()`](#crea
 fn group(self, group: impl Into<String>) -> Self
 ```
 
-Set the local snapshot group. Defaults to the source sandbox’s name. Direct archive capture does not accept a group.
+Set the snapshot group. Defaults to the source sandbox’s name. Direct archive capture does not accept a group.
 
 #### <span className="msb-recv">.</span><span className="msb-hn">dest_dir()</span>
 <div className="msb-tags"><span className="msb-tag is-builder">builder</span></div>
@@ -2103,7 +2103,7 @@ Results include aggregate counts and per-disk entries keyed by `guest_path`. `ma
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>group</code><span className="msb-type">String</span></div>
-    <div className="msb-param-desc">Local group name.</div>
+    <div className="msb-param-desc">Group name.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>previous</code><span className="msb-type">Option&lt;String&gt;</span></div>

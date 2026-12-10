@@ -200,7 +200,7 @@ msb exec worker -- python -c "import requests; print(requests.__version__)"
 </Step>
 </Steps>
 
-On the local CLI, `--from-snapshot baseline` selects the group head. Add `--checkpoint ready` to select that member even after the head changes. Cloud exposes individual disk checkpoints through the provider’s checkpoint collection.
+On the CLI, `--from-snapshot baseline` selects the group head. Add `--checkpoint ready` to select that member even after the head changes.
 
 ## Full snapshots
 
@@ -1662,7 +1662,7 @@ msb fork worker --name child --integrity
 
 | Problem | What to check |
 | --- | --- |
-| Cloud capture is rejected | Stop the source and use disk mode. Full snapshots and local archive options are unsupported. |
+| Cloud capture is rejected | Use a persistent sandbox in disk mode (running or stopped). Ephemeral sandboxes, full snapshots, and local archive options are unsupported. |
 | Full restore rejects resource settings | Keep the captured CPU and memory settings, or restore with `--disk-only`. A full snapshot with a tmpfs root must resume execution. |
 | A restored app loses its connection | Reconnect clients and retry application connections; live host connections are not captured. |
 | Capture fails after saving a snapshot | Inspect the saved snapshot before retrying. The error may mean capture succeeded but the source could not resume. |

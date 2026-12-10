@@ -9,7 +9,7 @@ keywords: ["Python SDK", "Python snapshots", "microsandbox snapshots"]
 
 See the [snapshot guide](/sandboxes/snapshots) for workflows and examples.
 
-Use snapshot objects or references on cloud. Local operations also accept a group head, `group:member`, or artifact path.
+Use snapshot objects, group names, `group:member` selectors, or managed IDs on cloud. Local operations also accept artifact paths.
 
 Export methods `save` and `save_to` accept the keyword `compatibility` (`"current"` by default, or `"0.7.8"`). The historical target writes archive extension names understood by 0.7.8 and refuses required behavior it cannot preserve. It does not convert checkpoint identity or VM state. See [archive targets](/cli/snapshot-commands#msb-snap-export).
 
@@ -74,7 +74,7 @@ Open an existing local history directory, including groups captured or imported 
 async def get(name: str) -> Snapshot
 ```
 
-Open a named history, including a headless group. Supported on both local and cloud backends.
+Open a named history, including a headless group.
 
 <span id="group-list" />
 
@@ -868,7 +868,7 @@ async def group_head(group: str) -> str | None
 async def set_group_head(group: str, id: str) -> dict[str, str | bool | None]
 ```
 
-Read the selected ID from a local group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
+Read the selected ID from a group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
 
 <span id="snapshot-groups" />
 

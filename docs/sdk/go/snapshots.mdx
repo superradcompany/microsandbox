@@ -9,7 +9,7 @@ keywords: ["Go SDK", "Go snapshots", "microsandbox snapshots"]
 
 See the [snapshot guide](/sandboxes/snapshots) for workflows and examples.
 
-Use snapshot objects or references on cloud. Local operations also accept a group head, `group:member`, or artifact path.
+Use snapshot objects, group names, `group:member` selectors, or managed IDs on cloud. Local operations also accept artifact paths.
 
 <span id="group-lifecycle-and-08-migration" />
 
@@ -75,7 +75,7 @@ Open an existing local history directory, including groups captured or imported 
 func (s *Snapshots) Get(ctx context.Context, name string) (*SnapshotGroup, error)
 ```
 
-Open a named history, including a headless group. Supported on both local and cloud backends.
+Open a named history, including a headless group.
 
 <span id="group-list" />
 
@@ -864,7 +864,7 @@ func SnapshotGroupHead(ctx context.Context, group string) (*string, error)
 func SetSnapshotGroupHead(ctx context.Context, group, id string) (*SnapshotHeadUpdate, error)
 ```
 
-Read the selected ID from a local group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
+Read the selected ID from a group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
 
 <span id="snapshot-groups" />
 
