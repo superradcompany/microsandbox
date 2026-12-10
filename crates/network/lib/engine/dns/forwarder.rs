@@ -43,6 +43,8 @@ use super::client::{Client, build_direct_client, build_tcp_client, build_udp_cli
 use super::common::config::NormalizedDnsConfig;
 use super::common::transport::Transport;
 use super::name_policy::NamePolicy;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::nameserver::HostDnsWatch;
 #[cfg(not(windows))]
 use super::nameserver::read_host_dns_servers;
 use super::nameserver::resolve_nameservers;
@@ -75,12 +77,16 @@ const RESOLVED_HOSTNAME_MIN_TTL_SECS: u32 = 1;
 /// the forwarder on each connection.
 const HOST_ALIAS_TTL_SECS: u32 = 60;
 
+/// Retry interval when a watcher or resolver configuration is temporarily unavailable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const HOST_DNS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Shared handle to the DNS forwarder, populated once the configured
-/// upstream connection succeeds. Both the UDP interceptor's per-query
+/// Shared handle to the DNS forwarder, populated once upstream selection
+/// is ready. Both the UDP interceptor's per-query
 /// tasks and the TCP/53 proxy clone this handle and `await` the
 /// forwarder before serving any query.
 ///
@@ -142,9 +148,11 @@ struct ConfiguredUpstream {
 
 /// Backend for queries addressed to the sandbox gateway.
 enum ConfiguredResolver {
-    /// Direct upstreams, tried in order. This covers operator-configured nameservers on every host
-    /// and host-discovered nameservers on Unix.
+    /// Direct upstreams, tried in order. Explicit nameservers always use this variant.
     Direct(Vec<ConfiguredUpstream>),
+    /// The latest host-discovered upstreams. Each query holds its own snapshot.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Host(watch::Receiver<Arc<[ConfiguredUpstream]>>),
     /// Native Windows DNS Client used only when no nameserver was explicitly configured.
     #[cfg(windows)]
     WindowsSystem(WindowsSystemResolver),
@@ -560,23 +568,14 @@ impl DnsForwarder {
     ) -> Option<Message> {
         match &self.configured {
             ConfiguredResolver::Direct(upstreams) => {
-                let total = upstreams.len();
-                for (index, upstream) in upstreams.iter().enumerate() {
-                    let Some(client) = self.client_for(upstream, transport).await else {
-                        continue;
-                    };
-                    if let Some(response) = self.send_query(&client, query_msg, domain).await {
-                        return Some(response);
-                    }
-                    if index + 1 < total {
-                        tracing::debug!(
-                            domain = %domain,
-                            upstream = %upstream.addr,
-                            "upstream DNS unusable, trying next configured nameserver",
-                        );
-                    }
-                }
-                None
+                self.query_upstreams(upstreams, query_msg, domain, transport)
+                    .await
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ConfiguredResolver::Host(upstreams) => {
+                let upstreams = Arc::clone(&upstreams.borrow());
+                self.query_upstreams(&upstreams, query_msg, domain, transport)
+                    .await
             }
             #[cfg(windows)]
             ConfiguredResolver::WindowsSystem(resolver) => {
@@ -606,6 +605,32 @@ impl DnsForwarder {
                 }
             }
         }
+    }
+
+    /// Walk the configured list until an upstream returns a response.
+    async fn query_upstreams(
+        &self,
+        upstreams: &[ConfiguredUpstream],
+        query_msg: &Message,
+        domain: &str,
+        transport: Transport,
+    ) -> Option<Message> {
+        for (index, upstream) in upstreams.iter().enumerate() {
+            let Some(client) = self.client_for(upstream, transport).await else {
+                continue;
+            };
+            if let Some(response) = self.send_query(&client, query_msg, domain).await {
+                return Some(response);
+            }
+            if index + 1 < upstreams.len() {
+                tracing::debug!(
+                    domain = %domain,
+                    upstream = %upstream.addr,
+                    "upstream DNS unusable, trying next configured nameserver",
+                );
+            }
+        }
+        None
     }
 
     /// Send one query to one upstream. `None` means this upstream did
@@ -712,9 +737,8 @@ impl DnsForwarder {
         forwarder_rx
     }
 
-    /// Build the forwarder with its configured upstream connected.
-    /// Returns `None` and logs on any failure (no nameservers, none
-    /// resolvable, connect error).
+    /// Build the forwarder. An invalid explicit resolver configuration fails
+    /// initialization. Host-discovered resolvers can become available later.
     async fn build(
         config: Arc<NormalizedDnsConfig>,
         gateway_ips: Arc<HashSet<IpAddr>>,
@@ -737,15 +761,16 @@ impl DnsForwarder {
                     return None;
                 }
             }
-        } else if cfg!(windows) {
+        } else {
             #[cfg(windows)]
             {
                 ConfiguredResolver::WindowsSystem(WindowsSystemResolver::new(config.query_timeout))
             }
-            #[cfg(not(windows))]
-            unreachable!()
-        } else {
-            #[cfg(not(windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                ConfiguredResolver::Host(Self::watch_host_upstreams(config.query_timeout).await)
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             match read_host_dns_servers().await {
                 Ok(upstreams) if !upstreams.is_empty() => ConfiguredResolver::Direct(
                     Self::build_direct_upstreams(upstreams, config.query_timeout).await?,
@@ -759,8 +784,6 @@ impl DnsForwarder {
                     return None;
                 }
             }
-            #[cfg(windows)]
-            unreachable!()
         };
 
         Some(Arc::new(Self {
@@ -772,6 +795,82 @@ impl DnsForwarder {
             gateway,
             config,
         }))
+    }
+
+    /// Subscribe before the first read so a change during startup is queued for a second read.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn watch_host_upstreams(
+        query_timeout: Duration,
+    ) -> watch::Receiver<Arc<[ConfiguredUpstream]>> {
+        let mut watcher = HostDnsWatch::new().inspect_err(|error| {
+            tracing::warn!(%error, "host DNS notifications unavailable; retrying in background");
+        }).ok();
+        let initial = Self::read_host_upstreams(query_timeout).await;
+        let mut retry_read = initial.is_err();
+        let (updates, upstreams) = watch::channel(initial.unwrap_or_default());
+
+        tokio::spawn(async move {
+            loop {
+                let changed = tokio::select! {
+                    _ = updates.closed() => break,
+                    result = async { watcher.as_mut().expect("watcher available").changed().await }, if watcher.is_some() => {
+                        match result {
+                            Ok(()) => true,
+                            Err(error) => {
+                                tracing::warn!(%error, "host DNS watcher stopped; retrying in background");
+                                watcher = None;
+                                false
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(HOST_DNS_RETRY_INTERVAL), if watcher.is_none() || retry_read => {
+                        if watcher.is_none() {
+                            watcher = HostDnsWatch::new().ok();
+                        }
+                        false
+                    }
+                };
+
+                match Self::read_host_upstreams(query_timeout).await {
+                    Ok(next) => {
+                        retry_read = false;
+                        let different = !updates
+                            .borrow()
+                            .iter()
+                            .map(|upstream| upstream.addr)
+                            .eq(next.iter().map(|upstream| upstream.addr));
+                        if changed || different {
+                            // A network change can invalidate an open TCP connection even when
+                            // the new network uses the same resolver address.
+                            tracing::debug!(count = next.len(), "refreshed host DNS upstreams");
+                            updates.send_replace(next);
+                        }
+                    }
+                    Err(_) => retry_read = true,
+                }
+            }
+        });
+
+        upstreams
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn read_host_upstreams(query_timeout: Duration) -> io::Result<Arc<[ConfiguredUpstream]>> {
+        let addresses = match read_host_dns_servers().await {
+            Ok(addresses) => addresses,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                tracing::debug!(%error, "could not read host DNS configuration");
+                return Err(error);
+            }
+        };
+        if addresses.is_empty() {
+            return Ok(Arc::default());
+        }
+        Ok(Self::build_direct_upstreams(addresses, query_timeout)
+            .await
+            .unwrap_or_default()
+            .into())
     }
 
     /// Build every direct upstream so the gateway path can fall over when one is unreachable.

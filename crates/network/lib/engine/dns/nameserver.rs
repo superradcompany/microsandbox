@@ -13,6 +13,8 @@ use resolv_conf::{Config as ResolvConfig, ScopedIp};
 
 use crate::dns::Nameserver;
 
+#[cfg(target_os = "linux")]
+mod resolv_conf_watch;
 #[cfg(target_os = "macos")]
 mod scdynamicstore;
 
@@ -230,6 +232,15 @@ fn resolv_conf_punctuated_zone(line: &[u8]) -> Option<(Ipv6Addr, &str)> {
 
     Some((address.parse().ok()?, zone))
 }
+
+//--------------------------------------------------------------------------------------------------
+// Re-Exports
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+pub(super) use resolv_conf_watch::HostDnsWatch;
+#[cfg(target_os = "macos")]
+pub(super) use scdynamicstore::HostDnsWatch;
 
 //--------------------------------------------------------------------------------------------------
 // Tests
