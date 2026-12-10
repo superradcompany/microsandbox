@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use oci_client::errors::{OciDistributionError, OciErrorCode};
+
 use crate::platform::{Arch, Os};
 
 //--------------------------------------------------------------------------------------------------
@@ -88,8 +90,88 @@ pub enum ImageError {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl ImageError {
+    /// Returns `true` when the registry definitively reported the requested manifest,
+    /// repository, or blob as absent (rather than an auth, config, platform-mismatch,
+    /// or transport failure).
+    pub fn is_registry_artifact_missing(&self) -> bool {
+        match self {
+            Self::Registry(OciDistributionError::ServerError { code: 404, .. }) => true,
+            Self::Registry(OciDistributionError::RegistryError { envelope, .. }) => {
+                envelope.errors.iter().any(|e| {
+                    matches!(
+                        e.code,
+                        OciErrorCode::ManifestUnknown
+                            | OciErrorCode::ManifestBlobUnknown
+                            | OciErrorCode::BlobUnknown
+                            | OciErrorCode::NameUnknown
+                            | OciErrorCode::NotFound
+                    )
+                })
+            }
+            _ => false,
+        }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Type Aliases
 //--------------------------------------------------------------------------------------------------
 
 /// Result type for image operations.
 pub type ImageResult<T> = Result<T, ImageError>;
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use oci_client::errors::{OciDistributionError, OciEnvelope, OciError, OciErrorCode};
+
+    use super::ImageError;
+
+    #[test]
+    fn registry_artifact_missing_classifies_only_definitive_absence() {
+        let missing_404 = ImageError::Registry(OciDistributionError::ServerError {
+            code: 404,
+            url: "https://registry.example/v2/repo/manifests/sha256:abc".into(),
+            message: "not found".into(),
+        });
+        assert!(missing_404.is_registry_artifact_missing());
+
+        let manifest_unknown = ImageError::Registry(OciDistributionError::RegistryError {
+            url: "https://registry.example/v2/repo/manifests/sha256:abc".into(),
+            envelope: OciEnvelope {
+                errors: vec![OciError {
+                    code: OciErrorCode::ManifestUnknown,
+                    message: "manifest unknown".into(),
+                    detail: serde_json::Value::Null,
+                }],
+            },
+        });
+        assert!(manifest_unknown.is_registry_artifact_missing());
+
+        // Platform mismatch in an OCI index is NOT upstream artifact absence/GC.
+        let platform_mismatch =
+            ImageError::Registry(OciDistributionError::ImageManifestNotFoundError(
+                "no entry found in image index manifest matching client's default platform".into(),
+            ));
+        assert!(!platform_mismatch.is_registry_artifact_missing());
+
+        let unauthorized = ImageError::Registry(OciDistributionError::UnauthorizedError {
+            url: "https://registry.example/v2/repo/manifests/sha256:abc".into(),
+        });
+        assert!(!unauthorized.is_registry_artifact_missing());
+
+        let server_500 = ImageError::Registry(OciDistributionError::ServerError {
+            code: 500,
+            url: "https://registry.example/v2/repo/manifests/sha256:abc".into(),
+            message: "internal".into(),
+        });
+        assert!(!server_500.is_registry_artifact_missing());
+    }
+}

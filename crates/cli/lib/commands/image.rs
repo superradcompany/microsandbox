@@ -259,8 +259,14 @@ async fn run_pull_inner(
         .is_some_and(|auth| !matches!(auth, microsandbox_image::RegistryAuth::Anonymous));
 
     if !has_explicit_auth
-        && let Some((result, metadata)) =
+        && let Some((result, metadata)) = if backend_config.registries.trust_authenticated_cache {
+            microsandbox_image::Registry::pull_cached_allow_restricted_async(
+                &cache, &image_ref, &options,
+            )
+            .await?
+        } else {
             microsandbox_image::Registry::pull_cached_async(&cache, &image_ref, &options).await?
+        }
     {
         Image::persist(backend, &reference, metadata).await?;
 
@@ -487,8 +493,14 @@ pub(crate) async fn pull_if_missing_with_auth(
         .is_some_and(|auth| !matches!(auth, microsandbox_image::RegistryAuth::Anonymous));
 
     if !has_explicit_auth
-        && let Some((_, metadata)) =
+        && let Some((_, metadata)) = if local.config().registries.trust_authenticated_cache {
+            microsandbox_image::Registry::pull_cached_allow_restricted_async(
+                &cache, &image_ref, &options,
+            )
+            .await?
+        } else {
             microsandbox_image::Registry::pull_cached_async(&cache, &image_ref, &options).await?
+        }
     {
         Image::persist(local, reference, metadata).await?;
         return Ok(());

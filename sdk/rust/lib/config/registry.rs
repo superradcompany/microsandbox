@@ -54,6 +54,16 @@ pub struct RegistriesConfig {
     /// Applies globally to all registry connections.
     pub ca_certs: Option<PathBuf>,
 
+    /// Trust cached authenticated images on this host for digest-pinned references
+    /// (`repo@sha256:...`) and snapshot restores without re-authenticating against
+    /// the registry.
+    ///
+    /// Defaults to `false` (fail-closed for shared multi-tenant caches). Only enable
+    /// on single-tenant hosts where all callers sharing the image cache are authorized
+    /// to use images already pulled into it.
+    #[serde(default)]
+    pub trust_authenticated_cache: bool,
+
     /// Per-registry settings keyed by hostname.
     #[serde(default)]
     #[config_patch(nested, merge)]
@@ -1264,5 +1274,14 @@ mod tests {
 
         let insecure = cfg.insecure_registries();
         assert_eq!(insecure, vec!["localhost:5050"]);
+    }
+
+    #[test]
+    fn test_trust_authenticated_cache_defaults_false_and_deserializes() {
+        assert!(!GlobalConfig::default().registries.trust_authenticated_cache);
+
+        let parsed: GlobalConfig =
+            serde_json::from_str(r#"{"registries":{"trust_authenticated_cache":true}}"#).unwrap();
+        assert!(parsed.registries.trust_authenticated_cache);
     }
 }

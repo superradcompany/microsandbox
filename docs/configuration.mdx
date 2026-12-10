@@ -404,6 +404,7 @@ See the [performance guide](/sandboxes/optimization) for choosing and measuring 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `ca_certs` | `null` | Path to a PEM file with additional CA root certificates trusted for registry pulls |
+| `trust_authenticated_cache` | `false` | Reuse locally cached authenticated images for digest-pinned references (`repo@sha256:...`) and snapshot restores without re-authenticating against the registry (tag-only references and `always` pulls still contact the registry). Rejected when `deployment_profile` is `"multi-tenant"`; enable only on single-tenant hosts where every caller sharing the cache is authorized to use already-cached images. |
 | `hosts` | `{}` | Per-registry settings keyed by registry hostname |
 
 ### `registries.hosts`

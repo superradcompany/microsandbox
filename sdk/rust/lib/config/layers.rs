@@ -89,6 +89,15 @@ impl GlobalConfig {
             )));
         }
 
+        if self.deployment_profile == Some(DeploymentProfile::MultiTenant)
+            && self.registries.trust_authenticated_cache
+        {
+            return Err(MicrosandboxError::InvalidConfig(
+                "registries.trust_authenticated_cache cannot be enabled under deployment_profile \"multi-tenant\""
+                    .into(),
+            ));
+        }
+
         Ok(())
     }
 
@@ -734,6 +743,51 @@ mod tests {
                     .strict_host_files()
             );
         }
+    }
+
+    #[test]
+    fn trust_authenticated_cache_rejected_under_multi_tenant_profile() {
+        for (user, managed) in [
+            (
+                r#"{"deployment_profile":"multi-tenant","registries":{"trust_authenticated_cache":true}}"#,
+                "{}",
+            ),
+            (
+                r#"{"registries":{"trust_authenticated_cache":true}}"#,
+                r#"{"deployment_profile":"multi-tenant"}"#,
+            ),
+        ] {
+            let layers = BackendConfig::new(
+                serde_json::from_str(user).unwrap(),
+                serde_json::from_str(managed).unwrap(),
+            );
+            let err = layers
+                .prepare_for_local_backend(Default::default())
+                .err()
+                .expect("expected multi-tenant rejection");
+            assert!(
+                err.to_string().contains("trust_authenticated_cache"),
+                "expected multi-tenant rejection, got: {err}"
+            );
+        }
+
+        // Managed override explicitly clearing trust_authenticated_cache remains valid.
+        let managed_override = BackendConfig::new(
+            serde_json::from_str(r#"{"registries":{"trust_authenticated_cache":true}}"#).unwrap(),
+            serde_json::from_str(
+                r#"{"deployment_profile":"multi-tenant","registries":{"trust_authenticated_cache":false}}"#,
+            )
+            .unwrap(),
+        );
+        let prepared = managed_override
+            .prepare_for_local_backend(Default::default())
+            .unwrap();
+        assert!(
+            !prepared
+                .resolved_config()
+                .registries
+                .trust_authenticated_cache
+        );
     }
 
     #[test]
