@@ -239,7 +239,6 @@
             "icon": "rocket",
             "pages": [
               "cloud/overview",
-              "cloud/connect",
               "cloud/pricing",
               "cloud/limitations"
             ]
@@ -571,8 +570,12 @@
       "destination": "/cloud/overview"
     },
     {
+      "source": "/cloud/connect",
+      "destination": "/cloud/overview"
+    },
+    {
       "source": "/operations/backends",
-      "destination": "/cloud/connect"
+      "destination": "/cloud/overview"
     },
     {
       "source": "/cloud/compute-types",
@@ -616,11 +619,11 @@
     },
     {
       "source": "/getting-started/backends",
-      "destination": "/cloud/connect"
+      "destination": "/cloud/overview"
     },
     {
       "source": "/operations/backend-selection",
-      "destination": "/cloud/connect"
+      "destination": "/cloud/overview"
     },
     {
       "source": "/observability/deep-dive",
