@@ -212,7 +212,7 @@ impl SecretStore {
             SecretStoreMode::Keyring => KeyringStore::new(namespace.keyring_service())
                 .set(reference, value)
                 .map_err(with_headless_hint),
-            SecretStoreMode::File => self.file_store().set(namespace, reference, value),
+            SecretStoreMode::File => self.file_store()?.set(namespace, reference, value),
         }
     }
 
@@ -226,7 +226,7 @@ impl SecretStore {
             SecretStoreMode::Keyring => KeyringStore::new(namespace.keyring_service())
                 .get(reference)
                 .map_err(with_headless_hint),
-            SecretStoreMode::File => self.file_store().get(namespace, reference),
+            SecretStoreMode::File => self.file_store()?.get(namespace, reference),
         }
     }
 
@@ -236,7 +236,7 @@ impl SecretStore {
             SecretStoreMode::Keyring => KeyringStore::new(namespace.keyring_service())
                 .remove(reference)
                 .map_err(with_headless_hint),
-            SecretStoreMode::File => self.file_store().remove(namespace, reference),
+            SecretStoreMode::File => self.file_store()?.remove(namespace, reference),
         }
     }
 
@@ -258,10 +258,10 @@ impl SecretStore {
         Ok(Zeroizing::new(value.to_owned()))
     }
 
-    fn file_store(&self) -> &FileSecretStore {
+    fn file_store(&self) -> Result<&FileSecretStore, String> {
         self.file_store
             .as_ref()
-            .expect("file secret store always anchors its secrets directory")
+            .ok_or_else(|| "file secret store directory is not initialized".to_string())
     }
 
     fn missing_hint(&self, namespace: SecretNamespace, reference: &str) -> Option<String> {
