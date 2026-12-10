@@ -45,12 +45,25 @@ pub(crate) struct LocalManagedSecrets<'a> {
 //--------------------------------------------------------------------------------------------------
 
 impl StagedManagedSecrets {
+    /// Create a staged set armed to roll back `references` in `store` on drop or explicit rollback.
+    pub(super) fn new(store: SecretStore, references: Vec<String>) -> Self {
+        Self {
+            store: Some(store),
+            references,
+        }
+    }
+
     /// Create an empty staged set that performs no store writes or cleanup.
     pub(crate) const fn empty() -> Self {
         Self {
             store: None,
             references: Vec::new(),
         }
+    }
+
+    /// Arm an additional freshly minted managed reference before writing it to the store.
+    pub(super) fn push(&mut self, reference: String) {
+        self.references.push(reference);
     }
 
     /// References currently armed for rollback.
@@ -61,6 +74,20 @@ impl StagedManagedSecrets {
     /// Disarm rollback once SQLite owns the references.
     pub(crate) fn disarm(&mut self) {
         self.references.clear();
+    }
+
+    /// Best-effort synchronous rollback for blocking worker paths so cleanup completes before
+    /// returning an error.
+    pub(super) fn rollback_sync(mut self) {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        let references = mem::take(&mut self.references);
+        if references.is_empty() {
+            return;
+        }
+
+        ManagedSecretStore::new(store).remove_sync(&references);
     }
 
     /// Best-effort delete all newly staged managed entries after an uncommitted failure.
