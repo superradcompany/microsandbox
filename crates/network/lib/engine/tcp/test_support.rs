@@ -79,6 +79,10 @@ impl TestNetwork {
         self.sockets.get::<tcp::Socket>(self.guest).state()
     }
 
+    pub(crate) fn guest_recv_queue(&self) -> usize {
+        self.sockets.get::<tcp::Socket>(self.guest).recv_queue()
+    }
+
     /// Exercise actual TCP flow control, payload delivery, FIN, and timeout RST.
     pub(crate) async fn check_drain(
         &mut self,

@@ -388,9 +388,18 @@ impl SmoltcpNetwork {
         };
         let gateway_ipv6 = guest_ipv6.map(gateway_from_guest_ipv6);
 
+        let tcp_nagle = config.tcp.nagle.unwrap_or(false);
+        if tcp_nagle {
+            tracing::info!("Nagle enabled for guest-facing TCP relays");
+        }
+
         // Packet queue capacity is independent of the optional connection cap:
         // a large cap must not allocate a correspondingly large packet queue.
-        let shared = Arc::new(SharedState::new(DEFAULT_QUEUE_CAPACITY));
+        let shared = Arc::new(
+            SharedState::builder(DEFAULT_QUEUE_CAPACITY)
+                .tcp_nagle(tcp_nagle)
+                .build(),
+        );
         shared.set_host_networks(
             host_routes.host_ipv4.clone(),
             host_routes.host_ipv4_networks.clone(),
