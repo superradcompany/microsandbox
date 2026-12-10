@@ -255,6 +255,21 @@ impl LocalContext {
         )?;
         config.apply_rootfs_defaults(&self.config().sandbox_defaults.oci)?;
         super::super::host_paths::resolve_host_paths(&mut config)?;
+        let resolved_backend =
+            crate::setup::resolve_vm_backend(config.vm_backend.as_deref(), self.config())?;
+        if let Some(reason) = resolved_backend.auto_fallback_reason {
+            tracing::info!(
+                sandbox = %config.spec.name,
+                reason = %reason,
+                "vm_backend=auto: falling back to unkernel"
+            );
+        }
+        config.vm_backend =
+            if resolved_backend.backend == microsandbox_protocol::AGENT_BACKEND_UNKERNEL {
+                Some(resolved_backend.backend.to_string())
+            } else {
+                None
+            };
 
         let timing_name = config.spec.name.clone();
         tracing::debug!(
@@ -451,7 +466,10 @@ impl LocalContext {
         }
 
         if edit_child {
-            let runtime = crate::setup::resolve_runtime(self.config())?;
+            let runtime = crate::setup::resolve_runtime_for_backend(
+                self.config(),
+                config.vm_backend.as_deref(),
+            )?;
             let image = resolved_image.take().ok_or_else(|| {
                 MicrosandboxError::InvalidConfig(
                     "snapshot edits require the captured OCI root".into(),

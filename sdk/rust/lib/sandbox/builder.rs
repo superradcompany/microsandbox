@@ -827,6 +827,17 @@ impl SandboxBuilder {
         self
     }
 
+    /// Select the host VMM backend for this local sandbox (`"libkrun"`,
+    /// `"unkernel"`, or `"auto"`).
+    ///
+    /// `"auto"` uses `libkrun` when host hardware virtualization and `libkrunfw`
+    /// are available, and falls back to `unkernel` otherwise. The resolved
+    /// concrete backend is persisted on the sandbox so later starts remember it.
+    pub fn vm_backend(mut self, backend: impl Into<String>) -> Self {
+        self.config.vm_backend = Some(Some(backend.into()));
+        self
+    }
+
     /// Request a globally-unique slug for the sandbox (cloud backends only).
     ///
     /// Lowercase letters, digits, and single hyphens. When unset, the cloud

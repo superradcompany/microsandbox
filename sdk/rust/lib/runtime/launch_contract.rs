@@ -730,30 +730,32 @@ pub(crate) async fn validate_runtime_config(
     })?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
-    let runtime = match crate::setup::resolve_runtime(global) {
-        Ok(runtime) => runtime,
-        #[cfg(feature = "embed-binaries")]
-        Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt == Some(true) || needs_guard =>
-        {
-            // Keep first-use installation working, but discover host support
-            // before replacement can remove the existing sandbox.
-            crate::setup::ensure_runtime(
-                global,
-                crate::setup::InstallOptions {
-                    source: crate::setup::InstallSource::EmbeddedArchive,
-                    ..Default::default()
-                },
-            )
-            .await?
-        }
-        Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt != Some(true) && !needs_guard =>
-        {
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
+    let runtime =
+        match crate::setup::resolve_runtime_for_backend(global, config.vm_backend.as_deref()) {
+            Ok(runtime) => runtime,
+            #[cfg(feature = "embed-binaries")]
+            Err(MicrosandboxError::RuntimeNotInstalled(_))
+                if config.spec.resources.nested_virt == Some(true) || needs_guard =>
+            {
+                // Keep first-use installation working, but discover host support
+                // before replacement can remove the existing sandbox.
+                crate::setup::ensure_runtime_for_backend(
+                    global,
+                    config.vm_backend.as_deref(),
+                    crate::setup::InstallOptions {
+                        source: crate::setup::InstallSource::EmbeddedArchive,
+                        ..Default::default()
+                    },
+                )
+                .await?
+            }
+            Err(MicrosandboxError::RuntimeNotInstalled(_))
+                if config.spec.resources.nested_virt != Some(true) && !needs_guard =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
     require_protected_guest_state(&runtime.msb_path).await?;
     if needs_guard {
         let advertisement = capabilities(&runtime.msb_path).await?;

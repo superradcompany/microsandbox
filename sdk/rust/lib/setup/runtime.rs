@@ -22,6 +22,9 @@ use super::verify::verify_installation;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
+/// Environment variable selecting the host VMM backend (`libkrun`, `unkernel`, or `auto`).
+pub const ENV_VM_BACKEND: &str = "MSB_VM_BACKEND";
+
 #[cfg(feature = "embed-binaries")]
 const EMBEDDED_RUNTIME_ARCHIVE: Option<&[u8]> = Some(include_bytes!(concat!(
     env!("OUT_DIR"),
@@ -101,6 +104,16 @@ pub struct InstallOptions {
     pub expected_archive_sha256: Option<String>,
 }
 
+/// Resolved host VMM backend selection for a sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedVmBackend {
+    /// Concrete backend name (`"libkrun"` or `"unkernel"`).
+    pub backend: &'static str,
+
+    /// Populated when `"auto"` could not use `libkrun` and fell back to `unkernel`.
+    pub auto_fallback_reason: Option<String>,
+}
+
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
@@ -121,6 +134,72 @@ impl Default for InstallOptions {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Resolve a requested VM backend (`"libkrun"`, `"unkernel"`, or `"auto"`) to a
+/// concrete backend name.
+///
+/// Priority:
+/// 1. Explicit `requested` value (e.g. from `--vm-backend` or `SandboxBuilder::vm_backend`).
+/// 2. Ambient `MSB_VM_BACKEND` environment variable (when non-empty).
+/// 3. Default `"libkrun"`.
+///
+/// `"auto"` selects `"libkrun"` when host hardware virtualization and the
+/// `msb` + `libkrunfw` runtime pair are available, and falls back to `"unkernel"`
+/// otherwise.
+pub fn resolve_vm_backend(
+    requested: Option<&str>,
+    config: &GlobalConfig,
+) -> MicrosandboxResult<ResolvedVmBackend> {
+    let env_value = match requested {
+        Some(_) => None,
+        None => std::env::var("MSB_VM_BACKEND")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+    };
+    let raw = requested
+        .or(env_value.as_deref())
+        .unwrap_or(microsandbox_protocol::AGENT_BACKEND_LIBKRUN)
+        .trim();
+
+    match raw {
+        microsandbox_protocol::AGENT_BACKEND_LIBKRUN => Ok(ResolvedVmBackend {
+            backend: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
+            auto_fallback_reason: None,
+        }),
+        microsandbox_protocol::AGENT_BACKEND_UNKERNEL => Ok(ResolvedVmBackend {
+            backend: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+            auto_fallback_reason: None,
+        }),
+        "auto" => {
+            if !super::host::is_hardware_virt_available() {
+                return Ok(ResolvedVmBackend {
+                    backend: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+                    auto_fallback_reason: Some(
+                        "host hardware virtualization is unavailable".to_string(),
+                    ),
+                });
+            }
+            if resolve_runtime_for_backend(
+                config,
+                Some(microsandbox_protocol::AGENT_BACKEND_LIBKRUN),
+            )
+            .is_err()
+            {
+                return Ok(ResolvedVmBackend {
+                    backend: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+                    auto_fallback_reason: Some("libkrunfw runtime is unavailable".to_string()),
+                });
+            }
+            Ok(ResolvedVmBackend {
+                backend: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
+                auto_fallback_reason: None,
+            })
+        }
+        other => Err(MicrosandboxError::InvalidConfig(format!(
+            "unsupported VM backend '{other}' (expected 'libkrun', 'unkernel', or 'auto')"
+        ))),
+    }
+}
+
 /// Resolve a complete `msb` and `libkrunfw` pair without network access.
 ///
 /// Uses the already-layered runtime paths, followed by the resolved home and then
@@ -130,12 +209,24 @@ impl Default for InstallOptions {
 /// This operation never creates directories, extracts archives, or accesses
 /// the network. A partial installation is never repaired implicitly.
 pub fn resolve_runtime(config: &GlobalConfig) -> MicrosandboxResult<ResolvedRuntime> {
-    resolve_runtime_candidates(
+    resolve_runtime_for_backend(config, None)
+}
+
+/// Resolve the host runtime for a specific VM backend without network access.
+///
+/// When `vm_backend` selects `"unkernel"` (or is `None` while `MSB_VM_BACKEND=unkernel`),
+/// `libkrunfw` is optional because `unkernel` runs its own WebAssembly Linux kernel.
+pub fn resolve_runtime_for_backend(
+    config: &GlobalConfig,
+    vm_backend: Option<&str>,
+) -> MicrosandboxResult<ResolvedRuntime> {
+    resolve_runtime_candidates_for_backend(
         config,
         RuntimeCandidates {
             packaged_msb: crate::config::sdk_packaged_msb_path()?,
             ..Default::default()
         },
+        unkernel_backend_selected(vm_backend),
     )
 }
 
@@ -189,7 +280,16 @@ pub async fn ensure_runtime(
     config: &GlobalConfig,
     install_options: InstallOptions,
 ) -> MicrosandboxResult<ResolvedRuntime> {
-    match resolve_runtime(config) {
+    ensure_runtime_for_backend(config, None, install_options).await
+}
+
+/// Resolve or install the host runtime for a specific VM backend.
+pub async fn ensure_runtime_for_backend(
+    config: &GlobalConfig,
+    vm_backend: Option<&str>,
+    install_options: InstallOptions,
+) -> MicrosandboxResult<ResolvedRuntime> {
+    match resolve_runtime_for_backend(config, vm_backend) {
         Ok(runtime) => Ok(runtime),
         Err(MicrosandboxError::RuntimeNotInstalled(_)) => {
             install_runtime(config, install_options).await
@@ -222,17 +322,21 @@ fn pair_presence(msb: &Path, library: &Path) -> PairPresence {
     }
 }
 
-fn unkernel_backend_selected() -> bool {
-    std::env::var("MSB_VM_BACKEND")
-        .is_ok_and(|value| value.trim() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL)
+fn unkernel_backend_selected(vm_backend: Option<&str>) -> bool {
+    match vm_backend {
+        Some(value) => value.trim() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+        None => std::env::var("MSB_VM_BACKEND")
+            .is_ok_and(|value| value.trim() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL),
+    }
 }
 
 fn require_pair(
     msb: PathBuf,
     library: Option<PathBuf>,
     origin: RuntimeOrigin,
+    unkernel_selected: bool,
 ) -> MicrosandboxResult<ResolvedRuntime> {
-    if unkernel_backend_selected() {
+    if unkernel_selected {
         if msb.is_file() {
             let libkrunfw_path = library.filter(|path| path.is_file()).unwrap_or_default();
             return Ok(ResolvedRuntime {
@@ -265,9 +369,18 @@ fn require_pair(
     }
 }
 
+#[cfg(test)]
 fn resolve_runtime_candidates(
     config: &GlobalConfig,
     candidates: RuntimeCandidates,
+) -> MicrosandboxResult<ResolvedRuntime> {
+    resolve_runtime_candidates_for_backend(config, candidates, unkernel_backend_selected(None))
+}
+
+fn resolve_runtime_candidates_for_backend(
+    config: &GlobalConfig,
+    candidates: RuntimeCandidates,
+    unkernel_selected: bool,
 ) -> MicrosandboxResult<ResolvedRuntime> {
     if candidates.env_library.is_some() && candidates.env_msb.is_none() {
         return Err(MicrosandboxError::RuntimeIncomplete(
@@ -277,7 +390,7 @@ fn resolve_runtime_candidates(
 
     if let Some(msb) = candidates.env_msb {
         let library = candidates.env_library.or_else(|| adjacent_library(&msb));
-        return require_pair(msb, library, RuntimeOrigin::Environment);
+        return require_pair(msb, library, RuntimeOrigin::Environment, unkernel_selected);
     }
 
     if let Some(msb) = candidates.explicit_msb {
@@ -285,7 +398,7 @@ fn resolve_runtime_candidates(
             .explicit_library
             .clone()
             .or_else(|| adjacent_library(&msb));
-        return require_pair(msb, library, RuntimeOrigin::SdkPackage);
+        return require_pair(msb, library, RuntimeOrigin::SdkPackage, unkernel_selected);
     }
 
     if let Some(msb) = config.paths.msb.clone() {
@@ -294,7 +407,12 @@ fn resolve_runtime_candidates(
             .clone()
             .or_else(|| config.paths.libkrunfw.clone())
             .or_else(|| adjacent_library(&msb));
-        return require_pair(msb, library, RuntimeOrigin::Configuration);
+        return require_pair(
+            msb,
+            library,
+            RuntimeOrigin::Configuration,
+            unkernel_selected,
+        );
     }
     if config.paths.libkrunfw.is_some() {
         return Err(MicrosandboxError::RuntimeIncomplete(
@@ -312,9 +430,10 @@ fn resolve_runtime_candidates(
             home_runtime.msb_path,
             Some(library),
             RuntimeOrigin::Configuration,
+            unkernel_selected,
         );
     }
-    if unkernel_backend_selected() && home_runtime.msb_path.is_file() {
+    if unkernel_selected && home_runtime.msb_path.is_file() {
         let libkrunfw_path = if home_runtime.libkrunfw_path.is_file() {
             home_runtime.libkrunfw_path
         } else {
@@ -344,7 +463,7 @@ fn resolve_runtime_candidates(
         let library = candidates
             .explicit_library
             .or_else(|| adjacent_library(&msb));
-        return require_pair(msb, library, RuntimeOrigin::SdkPackage);
+        return require_pair(msb, library, RuntimeOrigin::SdkPackage, unkernel_selected);
     }
 
     if candidates.explicit_library.is_some() {
@@ -687,6 +806,7 @@ fn resolved_installed(config: &GlobalConfig) -> MicrosandboxResult<ResolvedRunti
         runtime.msb_path,
         Some(runtime.libkrunfw_path),
         RuntimeOrigin::Installed,
+        false,
     )
 }
 
@@ -1403,5 +1523,85 @@ mod tests {
             std::io::Read::read_to_end(&mut entry, &mut expected).unwrap();
             assert_eq!(fs::read(destination).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn resolve_vm_backend_handles_explicit_env_auto_and_invalid() {
+        let _env_guard = crate::test_support::lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let config = GlobalConfig {
+            home: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let previous = std::env::var_os("MSB_VM_BACKEND");
+        let _restore = scopeguard::guard(previous, |previous| {
+            // SAFETY: shared environment lock is held by `_env_guard`.
+            unsafe {
+                match previous {
+                    Some(value) => std::env::set_var("MSB_VM_BACKEND", value),
+                    None => std::env::remove_var("MSB_VM_BACKEND"),
+                }
+            }
+        });
+
+        // SAFETY: shared environment lock is held by `_env_guard`.
+        unsafe {
+            std::env::remove_var("MSB_VM_BACKEND");
+        }
+        assert_eq!(
+            resolve_vm_backend(None, &config).unwrap().backend,
+            "libkrun"
+        );
+        assert_eq!(
+            resolve_vm_backend(Some("unkernel"), &config)
+                .unwrap()
+                .backend,
+            "unkernel"
+        );
+        assert!(resolve_vm_backend(Some("qemu"), &config).is_err());
+
+        // Ambient env applies when explicit is None, and explicit overrides env.
+        // SAFETY: shared environment lock is held by `_env_guard`.
+        unsafe {
+            std::env::set_var("MSB_VM_BACKEND", "unkernel");
+        }
+        assert_eq!(
+            resolve_vm_backend(None, &config).unwrap().backend,
+            "unkernel"
+        );
+        assert_eq!(
+            resolve_vm_backend(Some("libkrun"), &config)
+                .unwrap()
+                .backend,
+            "libkrun"
+        );
+
+        // With no libkrunfw installed in this empty temp home, `auto` falls back to unkernel.
+        let auto = resolve_vm_backend(Some("auto"), &config).unwrap();
+        assert_eq!(auto.backend, "unkernel");
+        assert!(auto.auto_fallback_reason.is_some());
+    }
+
+    #[test]
+    fn resolve_runtime_for_backend_allows_unkernel_without_libkrunfw() {
+        let _env_guard = crate::test_support::lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let msb = dir
+            .path()
+            .join(BIN_SUBDIR)
+            .join(microsandbox_utils::msb_binary_filename(
+                std::env::consts::OS,
+            ));
+        fs::create_dir_all(msb.parent().unwrap()).unwrap();
+        fs::write(&msb, "msb").unwrap();
+        let config = GlobalConfig {
+            home: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        assert!(resolve_runtime_for_backend(&config, Some("libkrun")).is_err());
+        let resolved = resolve_runtime_for_backend(&config, Some("unkernel")).unwrap();
+        assert_eq!(resolved.msb_path, msb);
+        assert!(resolved.libkrunfw_path.as_os_str().is_empty());
     }
 }

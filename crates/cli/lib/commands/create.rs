@@ -71,6 +71,12 @@ pub async fn run(
         Ok(Ok(sandbox)) => {
             display.finish();
             super::common::display_restore_warnings(&sandbox).await;
+            super::common::display_auto_backend_notice(
+                &sandbox,
+                args.sandbox.vm_backend.as_deref(),
+                args.sandbox.quiet,
+            )
+            .await;
             sandbox.detach().await?;
             // Print auto-generated name to stdout so it's scriptable.
             if !is_named {

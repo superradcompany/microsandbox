@@ -317,6 +317,13 @@ impl RestoreBuilder {
         self
     }
 
+    /// Select the host VMM backend for the restored local sandbox (`"libkrun"`,
+    /// `"unkernel"`, or `"auto"`).
+    pub fn vm_backend(mut self, backend: impl Into<String>) -> Self {
+        self.inner = self.inner.vm_backend(backend);
+        self
+    }
+
     /// Select the destination proxy before disk boot or full-memory resume.
     /// This does not replace the captured guest interface or inject guest trust material.
     /// Proxy credentials use the existing destination secret-source resolution.

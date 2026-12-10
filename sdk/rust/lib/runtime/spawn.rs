@@ -225,8 +225,9 @@ impl LocalContext {
         // Unlike offline configuration validation, a start must select a real runtime before
         // layout admission. Preserve first-use installation for bundled SDKs.
         #[cfg(feature = "embed-binaries")]
-        crate::setup::ensure_runtime(
+        crate::setup::ensure_runtime_for_backend(
             self.config(),
+            config.vm_backend.as_deref(),
             crate::setup::InstallOptions {
                 source: crate::setup::InstallSource::EmbeddedArchive,
                 ..Default::default()
@@ -234,7 +235,7 @@ impl LocalContext {
         )
         .await?;
         #[cfg(not(feature = "embed-binaries"))]
-        crate::setup::resolve_runtime(self.config())?;
+        crate::setup::resolve_runtime_for_backend(self.config(), config.vm_backend.as_deref())?;
         launch_contract::validate_runtime_config(config, self.config()).await?;
         protected_state::prepare_launch(self, config, storage, preparation).await?;
         let runtime_storage = storage.clone();
@@ -338,8 +339,9 @@ impl LocalContext {
         // Resolve the already-layered runtime paths as one compatible pair before launch.
         let global = self.config();
         #[cfg(feature = "embed-binaries")]
-        let resolved_runtime = crate::setup::ensure_runtime(
+        let resolved_runtime = crate::setup::ensure_runtime_for_backend(
             global,
+            config.vm_backend.as_deref(),
             crate::setup::InstallOptions {
                 source: crate::setup::InstallSource::EmbeddedArchive,
                 ..Default::default()
@@ -347,7 +349,8 @@ impl LocalContext {
         )
         .await?;
         #[cfg(not(feature = "embed-binaries"))]
-        let resolved_runtime = crate::setup::resolve_runtime(global)?;
+        let resolved_runtime =
+            crate::setup::resolve_runtime_for_backend(global, config.vm_backend.as_deref())?;
         ensure_sigchld_handler_uses_alt_stack_before_spawn().await?;
         launch_contract::require_protected_guest_state(&resolved_runtime.msb_path).await?;
         let launch_contract = launch_contract::resolve(&resolved_runtime.msb_path).await?;
@@ -426,7 +429,9 @@ impl LocalContext {
             ));
         }
         #[cfg(windows)]
-        crate::setup::verify_windows_host_prerequisites()?;
+        if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_UNKERNEL {
+            crate::setup::verify_windows_host_prerequisites()?;
+        }
         tracing::debug!(
             msb = %msb_path.display(),
             libkrunfw = %libkrunfw_path.display(),
@@ -719,6 +724,15 @@ impl LocalContext {
             && let Some(path) = &global.paths.agentd
         {
             cmd.env("MSB_AGENTD_PATH", path);
+        }
+
+        // Pin the child runtime's VMM backend to this sandbox's persisted backend so
+        // starts and restarts are unaffected by ambient shell environment variables.
+        cmd.env_remove(crate::setup::ENV_VM_BACKEND);
+        if config.storage_reader.is_none()
+            && let Some(backend) = config.vm_backend.as_deref()
+        {
+            cmd.env(crate::setup::ENV_VM_BACKEND, backend);
         }
 
         // Prevent the sandbox process from inheriting the parent's terminal on

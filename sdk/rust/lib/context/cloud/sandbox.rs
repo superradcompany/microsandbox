@@ -698,6 +698,12 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
                 UnsupportedReason::ConfigField("image_cache_dir"),
             ));
         }
+        if config.vm_backend.is_some() {
+            return Err(MicrosandboxError::unsupported(
+                Operation::SandboxCreate,
+                UnsupportedReason::ConfigField("vm_backend"),
+            ));
+        }
         reject_dropped_cloud_create_fields(&config)?;
         #[cfg(feature = "net")]
         {

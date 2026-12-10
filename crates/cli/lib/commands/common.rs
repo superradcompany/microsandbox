@@ -75,6 +75,38 @@ pub fn resolve_local_backend() -> anyhow::Result<Arc<dyn Context>> {
     Ok(backend)
 }
 
+/// Display a notice when `--vm-backend auto` (or `MSB_VM_BACKEND=auto`) fell back
+/// from `libkrun` to `unkernel`.
+pub(crate) async fn display_auto_backend_notice(
+    sandbox: &Sandbox,
+    requested_backend: Option<&str>,
+    quiet: bool,
+) {
+    if quiet {
+        return;
+    }
+    let auto_requested = requested_backend.is_some_and(|b| b.eq_ignore_ascii_case("auto"))
+        || (requested_backend.is_none()
+            && std::env::var("MSB_VM_BACKEND")
+                .is_ok_and(|b| b.trim().eq_ignore_ascii_case("auto")));
+    if !auto_requested {
+        return;
+    }
+    if sandbox_record(sandbox.name())
+        .await
+        .ok()
+        .and_then(|record| record.config().ok())
+        .is_some_and(|config| {
+            config.effective_vm_backend() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL
+        })
+    {
+        ui::notice(
+            "runtime",
+            "vm-backend=auto fell back to unkernel (libkrun hardware virtualization or libkrunfw unavailable)",
+        );
+    }
+}
+
 /// Display relaxed-restore diagnostics even when ordinary progress is quiet.
 pub(crate) async fn display_restore_warnings(sandbox: &Sandbox) {
     if !sandbox
@@ -169,6 +201,14 @@ pub struct SandboxOpts {
     /// Name for the sandbox. Auto-generated if omitted. Maximum 128 UTF-8 bytes.
     #[arg(short, long)]
     pub name: Option<String>,
+
+    /// Host VMM backend to use (`libkrun`, `unkernel`, or `auto`).
+    #[arg(
+        long = "vm-backend",
+        value_name = "BACKEND",
+        value_parser = ["libkrun", "unkernel", "auto"]
+    )]
+    pub vm_backend: Option<String>,
 
     /// Number of virtual CPUs to allocate.
     #[arg(short = 'c', long)]
@@ -1215,7 +1255,8 @@ impl SandboxOpts {
 
     /// Returns true if any creation-time configuration flag was set.
     pub fn has_creation_flags(&self) -> bool {
-        let base = self.cpus.is_some()
+        let base = self.vm_backend.is_some()
+            || self.cpus.is_some()
             || self.max_cpus.is_some()
             || self.cpu_placement.is_some()
             || self.placement_profile.is_some()
@@ -1493,6 +1534,9 @@ fn apply_sandbox_opts_inner(
     _apply_cli_network_policy: bool,
 ) -> anyhow::Result<SandboxBuilder> {
     // --- Basic resources ---
+    if let Some(ref vm_backend) = opts.vm_backend {
+        builder = builder.vm_backend(vm_backend);
+    }
     if let Some(cpus) = opts.cpus {
         builder = builder.cpus(cpus);
     }
@@ -4792,6 +4836,23 @@ mod tests {
             ),
             other => panic!("expected Oci, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn apply_sandbox_opts_sets_vm_backend() {
+        let opts = SandboxOpts {
+            vm_backend: Some("unkernel".to_string()),
+            ..Default::default()
+        };
+        assert!(opts.has_creation_flags());
+        let config = apply_sandbox_opts(SandboxBuilder::new("test").image("alpine"), &opts)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        assert_eq!(config.vm_backend.as_deref(), Some("unkernel"));
+        assert_eq!(config.effective_vm_backend(), "unkernel");
     }
 
     #[tokio::test]

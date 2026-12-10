@@ -244,6 +244,12 @@ async fn run_new(
         .map_err(|e| anyhow::anyhow!("create task panicked: {e}"))??;
 
     common::display_restore_warnings(&sandbox).await;
+    common::display_auto_backend_notice(
+        &sandbox,
+        args.sandbox.vm_backend.as_deref(),
+        args.sandbox.quiet,
+    )
+    .await;
 
     // Detach mode: just print the name and exit.
     if args.detach {

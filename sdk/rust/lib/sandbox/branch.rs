@@ -477,6 +477,9 @@ fn fork_source_config(active: Option<SandboxConfig>, desired: SandboxConfig) -> 
     if child.image_cache_dir.is_none() {
         child.image_cache_dir = desired.image_cache_dir;
     }
+    if child.vm_backend.is_none() {
+        child.vm_backend = desired.vm_backend;
+    }
     child
 }
 

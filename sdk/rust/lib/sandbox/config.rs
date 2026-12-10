@@ -230,6 +230,15 @@ pub struct SandboxConfig {
     #[config_patch(nullable)]
     pub image_cache_dir: Option<PathBuf>,
 
+    /// Host VMM backend selected for this local sandbox (`"libkrun"` or `"unkernel"`).
+    ///
+    /// Persisted so subsequent restarts, inspection, and listing remember the
+    /// sandbox's runtime backend without relying on ambient environment variables.
+    /// `None` represents the default `libkrun` backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[config_patch(nullable)]
+    pub vm_backend: Option<String>,
+
     /// Replace an existing sandbox with the same name during create.
     ///
     /// If the existing sandbox is still active, microsandbox stops it and
@@ -856,6 +865,17 @@ impl SandboxConfig {
                 .metrics_sample_interval_ms
                 .and_then(NonZero::new)
         }
+    }
+
+    /// Return the effective host VMM backend name (`"libkrun"` or `"unkernel"`).
+    ///
+    /// Records created without an explicit backend default to `"libkrun"`.
+    pub fn effective_vm_backend(&self) -> &str {
+        self.vm_backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(microsandbox_protocol::AGENT_BACKEND_LIBKRUN)
     }
 
     /// Return the config shape that should be persisted for future starts.
@@ -1543,6 +1563,7 @@ impl Default for SandboxConfig {
             insecure: false,
             ca_certs: Vec::new(),
             image_cache_dir: None,
+            vm_backend: None,
             replace_existing: false,
             replace_with_timeout: DEFAULT_REPLACE_TIMEOUT,
             slug: None,
@@ -3449,6 +3470,28 @@ mod layering_tests {
                 .root_disk,
             None
         );
+    }
+
+    #[test]
+    fn vm_backend_omits_default_and_round_trips_unkernel() {
+        let default_cfg = SandboxConfig::default();
+        assert_eq!(default_cfg.effective_vm_backend(), "libkrun");
+        let default_json = serde_json::to_string(&default_cfg).unwrap();
+        assert!(!default_json.contains("vm_backend"));
+
+        let decoded_legacy: SandboxConfig = serde_json::from_str(&default_json).unwrap();
+        assert_eq!(decoded_legacy.vm_backend, None);
+        assert_eq!(decoded_legacy.effective_vm_backend(), "libkrun");
+
+        let unkernel_cfg = SandboxConfig {
+            vm_backend: Some("unkernel".to_string()),
+            ..Default::default()
+        };
+        let unkernel_json = serde_json::to_string(&unkernel_cfg).unwrap();
+        assert!(unkernel_json.contains("\"vm_backend\":\"unkernel\""));
+        let decoded_unkernel: SandboxConfig = serde_json::from_str(&unkernel_json).unwrap();
+        assert_eq!(decoded_unkernel.vm_backend.as_deref(), Some("unkernel"));
+        assert_eq!(decoded_unkernel.effective_vm_backend(), "unkernel");
     }
 
     #[test]

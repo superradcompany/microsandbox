@@ -214,6 +214,12 @@ impl Diagnosis {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Return whether the local host satisfies hardware virtualization prerequisites
+/// for the default `libkrun` backend.
+pub fn is_hardware_virt_available() -> bool {
+    host_section().1.is_empty()
+}
+
 /// Diagnose runtime installation and host virtualization prerequisites.
 ///
 /// Always returns a populated [`Diagnosis`]; problems are reported as data
