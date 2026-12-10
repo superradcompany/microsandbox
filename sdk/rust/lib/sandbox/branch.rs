@@ -1,14 +1,14 @@
 //! Direct local execution forking through the existing control and restore paths.
 
 #[cfg(feature = "local")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "local")]
 use std::sync::Mutex;
 #[cfg(feature = "local")]
 use std::time::{Duration, Instant};
 
-#[cfg(all(feature = "local", not(target_os = "linux")))]
+#[cfg(feature = "local")]
 use microsandbox_control_client::CreateBranch;
 #[cfg(feature = "local")]
 use microsandbox_runtime::checkpoint::LocalBranchState;
@@ -450,7 +450,9 @@ pub(super) async fn prepare_branch(
         ));
     }
     #[cfg(target_os = "linux")]
-    if !capabilities.branch_memfd {
+    if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_UNKERNEL
+        && !capabilities.branch_memfd
+    {
         return Err(MicrosandboxError::Runtime("source runtime lacks the memory-descriptor branch handoff; restart with the matching runtime".into()));
     }
     config.spec.name = name;
@@ -541,51 +543,57 @@ pub(crate) async fn capture_child(
     .await
     .map_err(|error| MicrosandboxError::Runtime(format!("branch reservation: {error}")))??;
 
+    #[cfg(target_os = "linux")]
+    let use_memfd = config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_UNKERNEL;
     #[cfg(not(target_os = "linux"))]
-    let request = microsandbox_protocol::control::BranchCreate {
-        guest_flush: source.guest_flush,
-        record_integrity,
-        branch_id: id.clone(),
-        child_name: config.spec.name.clone(),
-        memory_cache_dir: local.cache_dir().join("memory"),
+    let use_memfd = false;
+
+    let (memory, response_path): (Option<std::fs::File>, Option<PathBuf>) = if use_memfd {
+        #[cfg(target_os = "linux")]
+        {
+            let memory = Some(microsandbox_runtime::memory_handoff::create()?);
+            let request = ControlRequest::BranchCreateMemfd {
+                guest_flush: source.guest_flush,
+                record_integrity,
+                branch_id: id.clone(),
+                child_name: config.spec.name.clone(),
+                memory_cache_dir: local.cache_dir().join("memory"),
+                backing: None,
+            };
+            let response = local
+                .control_request_for_run_with_memory(
+                    &source.name,
+                    source.run,
+                    format!("{}\n", serde_json::to_string(&request)?),
+                    memory.as_ref(),
+                )
+                .await?;
+            (memory, response.branch)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            unreachable!()
+        }
+    } else {
+        let request = microsandbox_protocol::control::BranchCreate {
+            guest_flush: source.guest_flush,
+            record_integrity,
+            branch_id: id.clone(),
+            child_name: config.spec.name.clone(),
+            memory_cache_dir: local.cache_dir().join("memory"),
+        };
+        let response = local
+            .control_session_for_run(&source.name, source.run)
+            .await?
+            .capture(&CreateBranch(request))
+            .await
+            .map_err(MicrosandboxError::ControlClient)?;
+        (None, Some(response.path))
     };
-    #[cfg(target_os = "linux")]
-    let memory = Some(microsandbox_runtime::memory_handoff::create()?);
-    #[cfg(not(target_os = "linux"))]
-    let memory: Option<std::fs::File> = None;
-    #[cfg(target_os = "linux")]
-    let request = ControlRequest::BranchCreateMemfd {
-        guest_flush: source.guest_flush,
-        record_integrity,
-        branch_id: id.clone(),
-        child_name: config.spec.name.clone(),
-        memory_cache_dir: local.cache_dir().join("memory"),
-        backing: None,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let response = local
-        .control_session_for_run(&source.name, source.run)
-        .await?
-        .capture(&CreateBranch(request))
-        .await
-        .map_err(MicrosandboxError::ControlClient)?;
-    #[cfg(target_os = "linux")]
-    let response = local
-        .control_request_for_run_with_memory(
-            &source.name,
-            source.run,
-            format!("{}\n", serde_json::to_string(&request)?),
-            memory.as_ref(),
-        )
-        .await?;
     local.validate_control_run(&source.name, source.run).await?;
     lineage.validate_source(local, &source.name).await?;
     let closure = child.join(".branch-restore");
-    #[cfg(target_os = "linux")]
-    let response_path = response.branch.as_ref();
-    #[cfg(not(target_os = "linux"))]
-    let response_path = Some(&response.path);
-    if response_path != Some(&closure) {
+    if response_path.as_ref() != Some(&closure) {
         return Err(MicrosandboxError::Runtime(
             "branch returned an unexpected handoff path".into(),
         ));

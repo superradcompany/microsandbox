@@ -497,6 +497,13 @@ impl UnkernelBackend {
     }
 
     /// Resolve a static `aarch64` `agentd` binary for `unkernel`, verifying its ELF machine header.
+    ///
+    /// Search order:
+    /// 1. `MSB_UNKERNEL_AGENTD` explicit override
+    /// 2. Embedded `agentd` when compiled for an `aarch64` host
+    /// 3. `agentd-aarch64` sibling next to the resolved worker (`MSB_UNKERNEL_BIN` / `MSB_UNKERNEL_RUNNER`)
+    /// 4. `<msb-exe-dir>/unkernel/agentd-aarch64` and `$MSB_HOME/unkernel/agentd-aarch64`
+    /// 5. Repo development fallback (`build/agentd` if `aarch64`)
     pub fn resolve_agentd_bin(staging_dir: &Path) -> RuntimeResult<PathBuf> {
         if let Ok(explicit) = env::var(ENV_UNKERNEL_AGENTD)
             && !explicit.trim().is_empty()
@@ -506,20 +513,57 @@ impl UnkernelBackend {
             return Ok(path);
         }
 
-        let embedded = microsandbox_filesystem::agentd::agentd_bytes();
-        if !embedded.is_empty() && is_aarch64_elf(embedded) {
-            let path = staging_dir.join("agentd-aarch64");
-            fs::write(&path, embedded).map_err(|err| {
-                RuntimeError::Custom(format!(
-                    "failed to stage embedded aarch64 agentd at {}: {err}",
-                    path.display()
-                ))
-            })?;
-            return Ok(path);
+        if let Some(payload) = microsandbox_filesystem::agentd::embedded_agentd_payload() {
+            let embedded = payload.as_bytes();
+            if !embedded.is_empty() && is_aarch64_elf(embedded) {
+                let path = staging_dir.join("agentd-aarch64");
+                fs::write(&path, embedded).map_err(|err| {
+                    RuntimeError::Custom(format!(
+                        "failed to stage embedded aarch64 agentd at {}: {err}",
+                        path.display()
+                    ))
+                })?;
+                return Ok(path);
+            }
+        }
+
+        let mut candidates = Vec::new();
+        for env_key in [ENV_UNKERNEL_BIN, ENV_UNKERNEL_RUNNER] {
+            if let Ok(val) = env::var(env_key)
+                && !val.trim().is_empty()
+                && let Some(parent) = PathBuf::from(val).parent()
+            {
+                candidates.push(parent.join("agentd-aarch64"));
+            }
+        }
+        if let Ok(exe) = env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            candidates.push(exe_dir.join("unkernel").join("agentd-aarch64"));
+        }
+        if let Ok(home) = env::var("MSB_HOME")
+            && !home.trim().is_empty()
+        {
+            candidates.push(PathBuf::from(home).join("unkernel").join("agentd-aarch64"));
+        }
+        if let Some(user_home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+            candidates.push(
+                PathBuf::from(user_home)
+                    .join(".microsandbox")
+                    .join("unkernel")
+                    .join("agentd-aarch64"),
+            );
+        }
+        candidates.push(PathBuf::from("build/agentd"));
+
+        for candidate in candidates {
+            if candidate.is_file() && verify_aarch64_elf(&candidate).is_ok() {
+                return Ok(candidate);
+            }
         }
 
         Err(RuntimeError::Custom(format!(
-            "unkernel requires a static aarch64 Linux agentd binary; set {ENV_UNKERNEL_AGENTD} to its path"
+            "unkernel requires a static aarch64 Linux agentd binary; install the unkernel bundle (`install.sh --with-unkernel` / `just install-unkernel`) or set {ENV_UNKERNEL_AGENTD} to its path"
         )))
     }
 
@@ -1396,7 +1440,8 @@ fn resolve_unkernel_checkpoint_dir(dir: &Path) -> RuntimeResult<PathBuf> {
     }
 
     Err(RuntimeError::Custom(
-        "unkernel backend cannot restore a libkrun checkpoint".into(),
+        "unkernel backend cannot restore a libkrun full checkpoint (use --vm-backend libkrun)"
+            .into(),
     ))
 }
 

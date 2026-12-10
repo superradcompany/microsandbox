@@ -131,11 +131,10 @@ impl PreparedCheckpointRestore {
         let read = |id: &ObjectId, limit| {
             super::LocalBranchState::read_object(&root, id, limit).map_err(|e| e.to_string())
         };
-        let execution = msb_krun::ExecutionState::decode(&read(
-            &state.execution_state,
-            MAX_EXECUTION_STATE_BYTES,
-        )?)
-        .map_err(|e| e.to_string())?;
+        let execution_bytes = read(&state.execution_state, MAX_EXECUTION_STATE_BYTES)?;
+        ensure_not_unkernel_execution_state(&execution_bytes)?;
+        let execution =
+            msb_krun::ExecutionState::decode(&execution_bytes).map_err(|e| e.to_string())?;
         if execution.pause_generation() != state.pause_generation {
             return Err("branch execution epoch differs".into());
         }
@@ -218,10 +217,6 @@ impl PreparedCheckpointRestore {
             .map_err(|error| format!("validate checkpoint closure: {error}"))?;
         let closure_open_us = closure_started.elapsed().as_micros();
         let pause_generation = closure.checkpoint().pause_generation;
-        let agent_started = Instant::now();
-        let agent = parse_restored_agent(&closure)?;
-        let agent_parse_us = agent_started.elapsed().as_micros();
-
         let execution_started = Instant::now();
         let execution_bytes = closure
             .read_object(
@@ -229,12 +224,17 @@ impl PreparedCheckpointRestore {
                 MAX_EXECUTION_STATE_BYTES,
             )
             .map_err(|error| format!("read checkpoint execution state: {error}"))?;
+        ensure_not_unkernel_execution_state(&execution_bytes)?;
         let execution = msb_krun::ExecutionState::decode(&execution_bytes)
             .map_err(|error| format!("decode checkpoint execution state: {error}"))?;
         if execution.pause_generation() != pause_generation {
             return Err("execution state does not belong to the checkpoint epoch".into());
         }
         let execution_us = execution_started.elapsed().as_micros();
+
+        let agent_started = Instant::now();
+        let agent = parse_restored_agent(&closure)?;
+        let agent_parse_us = agent_started.elapsed().as_micros();
 
         let devices_started = Instant::now();
         let devices = decode_devices(
@@ -654,6 +654,20 @@ fn parse_restored_agent_resource(
     })
 }
 
+fn ensure_not_unkernel_execution_state(bytes: &[u8]) -> Result<(), String> {
+    if bytes.first() == Some(&b'{')
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
+        && value.get("backend").and_then(serde_json::Value::as_str)
+            == Some(microsandbox_protocol::AGENT_BACKEND_UNKERNEL)
+    {
+        return Err(
+            "libkrun backend cannot restore an unkernel full checkpoint (use --vm-backend unkernel)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -981,5 +995,17 @@ mod tests {
                 .unwrap()
                 .contains("dedicated guest bulk counter")
         );
+    }
+
+    #[test]
+    fn libkrun_restore_rejects_unkernel_execution_state_with_clear_error() {
+        let err = ensure_not_unkernel_execution_state(
+            br#"{"version":1,"backend":"unkernel","memory_file":"sha256:abc"}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("libkrun backend cannot restore an unkernel full checkpoint"));
+        assert!(err.contains("--vm-backend unkernel"));
+
+        assert!(ensure_not_unkernel_execution_state(&[0x00, 0x01, 0x02]).is_ok());
     }
 }

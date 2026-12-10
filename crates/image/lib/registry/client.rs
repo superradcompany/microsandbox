@@ -178,12 +178,32 @@ impl Registry {
         reference: &oci_client::Reference,
         options: &PullOptions,
     ) -> ImageResult<Option<(PullResult, CachedImageMetadata)>> {
+        Self::pull_cached_for_platform_async(cache, reference, options, Platform::host_linux())
+            .await
+    }
+
+    /// Resolve a cached image for an explicit target [`Platform`] without blocking the async executor.
+    ///
+    /// Entries cached for a different OS or CPU architecture are treated as cache misses so
+    /// cross-architecture backends (such as `unkernel`, which always runs `linux/arm64` guests)
+    /// never reuse an incompatible host-architecture entry.
+    pub async fn pull_cached_for_platform_async(
+        cache: &GlobalCache,
+        reference: &oci_client::Reference,
+        options: &PullOptions,
+        platform: Platform,
+    ) -> ImageResult<Option<(PullResult, CachedImageMetadata)>> {
         let cache = cache.clone();
         let reference = reference.clone();
         let options = options.clone();
-        tokio::task::spawn_blocking(move || Self::pull_cached(&cache, &reference, &options))
-            .await
-            .map_err(|error| ImageError::Io(io::Error::other(error)))?
+        tokio::task::spawn_blocking(move || {
+            Ok(
+                resolve_cached_pull_result_for_platform(&cache, &reference, &options, &platform)?
+                    .map(|cached| (cached.result, cached.metadata)),
+            )
+        })
+        .await
+        .map_err(|error| ImageError::Io(io::Error::other(error)))?
     }
 
     /// Resolve a pull from any complete cached image metadata matching a manifest digest.
@@ -1760,6 +1780,33 @@ fn read_erofs_layer_metadata(path: &Path) -> io::Result<(FileTree, erofs::ErofsD
     ))
 }
 
+fn cached_metadata_matches_platform(raw_config_json: &str, platform: &Platform) -> bool {
+    #[derive(serde::Deserialize)]
+    struct MinimalConfig {
+        os: Option<String>,
+        architecture: Option<String>,
+    }
+    let Ok(cfg) = serde_json::from_str::<MinimalConfig>(raw_config_json) else {
+        return true;
+    };
+    if let Some(os) = cfg.os.as_deref()
+        && !os.eq_ignore_ascii_case(&platform.os.to_string())
+    {
+        return false;
+    }
+    if let Some(arch) = cfg.architecture.as_deref() {
+        let norm = |value: &str| match value.to_ascii_lowercase().as_str() {
+            "x86_64" | "amd64" => "amd64".to_string(),
+            "aarch64" | "arm64" => "arm64".to_string(),
+            other => other.to_string(),
+        };
+        if norm(arch) != norm(&platform.arch.to_string()) {
+            return false;
+        }
+    }
+    true
+}
+
 fn resolve_cached_pull_result(
     cache: &GlobalCache,
     reference: &oci_client::Reference,
@@ -1785,6 +1832,9 @@ fn resolve_cached_pull_result_for_platform(
         return Ok(None);
     }
     let metadata = metadata.metadata;
+    if !cached_metadata_matches_platform(&metadata.raw_config_json, platform) {
+        return Ok(None);
+    }
 
     let _leases = match cache.metadata_paths(&metadata) {
         Ok(paths) => cache.lease_paths(paths)?,
@@ -1880,6 +1930,9 @@ async fn resolve_cached_pull_result_async(
         return Ok(None);
     }
     let metadata = metadata.metadata;
+    if !cached_metadata_matches_platform(&metadata.raw_config_json, platform) {
+        return Ok(None);
+    }
 
     resolve_cached_metadata_pull_result_async(cache, metadata, options.materialization, platform)
         .await
@@ -2787,9 +2840,10 @@ mod tests {
                 "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                     .to_string(),
             raw_manifest_json: r#"{"schemaVersion":2,"layers":[]}"#.to_string(),
-            raw_config_json:
-                r#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#
-                    .to_string(),
+            raw_config_json: format!(
+                r#"{{"architecture":"{}","os":"linux","rootfs":{{"type":"layers","diff_ids":[]}}}}"#,
+                Platform::host_linux().arch
+            ),
             config: ImageConfig {
                 env: vec!["PATH=/usr/bin".into()],
                 ..Default::default()

@@ -232,8 +232,13 @@ impl LocalContext {
                 ca_certs: options.ca_certs.clone().unwrap_or_default(),
                 ..Default::default()
             };
+            let early_backend = crate::setup::resolve_vm_backend(
+                options.vm_backend.as_ref().and_then(Option::as_deref),
+                self.config(),
+            )?;
+            let target_platform = target_oci_platform(Some(early_backend.backend));
             resolved_image = Some(
-                self.resolve_oci_image_for_create(
+                self.resolve_oci_image_for_create_with_platform(
                     &oci.reference,
                     options.spec.pull_policy.unwrap_or_default(),
                     registry,
@@ -241,6 +246,7 @@ impl LocalContext {
                     None,
                     false,
                     materialization,
+                    target_platform,
                     progress.clone(),
                 )
                 .await?,
@@ -449,7 +455,7 @@ impl LocalContext {
             let image = timing::measure(
                 &timing_name,
                 "image_resolution",
-                self.resolve_oci_image_for_create(
+                self.resolve_oci_image_for_create_with_platform(
                     &oci.reference,
                     config.spec.pull_policy,
                     registry,
@@ -457,11 +463,15 @@ impl LocalContext {
                     config.manifest_digest.as_deref(),
                     archive_bundled_image,
                     materialization,
+                    target_oci_platform(config.vm_backend.as_deref()),
                     progress.clone(),
                 ),
             )
             .await?;
-            validate_snapshot_image_architecture(&image.metadata.raw_config_json)?;
+            validate_snapshot_image_architecture_for(
+                &image.metadata.raw_config_json,
+                expected_guest_arch(config.vm_backend.as_deref()),
+            )?;
             resolved_image = Some(image);
         }
 
@@ -757,7 +767,7 @@ impl LocalContext {
                         timing::measure(
                             &timing_name,
                             "image_resolution",
-                            self.resolve_oci_image_for_create(
+                            self.resolve_oci_image_for_create_with_platform(
                                 &reference,
                                 if branch_image && config.spec.pull_policy == PullPolicy::Always {
                                     PullPolicy::IfMissing
@@ -769,6 +779,7 @@ impl LocalContext {
                                 expected_snapshot_manifest_digest.as_deref(),
                                 archive_bundled_image || branch_image,
                                 image_materialization,
+                                target_oci_platform(config.vm_backend.as_deref()),
                                 progress,
                             ),
                         )
@@ -1766,6 +1777,7 @@ impl LocalContext {
     /// Resolve a fresh create by tag, but restore a snapshot by its captured
     /// manifest digest so a moved tag cannot change the snapshot's base.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn resolve_oci_image_for_create(
         &self,
         reference: &str,
@@ -1775,6 +1787,33 @@ impl LocalContext {
         expected_snapshot_manifest_digest: Option<&str>,
         owns_cached_image: bool,
         materialization: RootfsMaterialization,
+        progress: Option<PullProgressSender>,
+    ) -> MicrosandboxResult<ResolvedOciImage> {
+        self.resolve_oci_image_for_create_with_platform(
+            reference,
+            pull_policy,
+            registry_overrides,
+            image_cache_dir,
+            expected_snapshot_manifest_digest,
+            owns_cached_image,
+            materialization,
+            microsandbox_image::Platform::host_linux(),
+            progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_oci_image_for_create_with_platform(
+        &self,
+        reference: &str,
+        pull_policy: PullPolicy,
+        registry_overrides: RegistryOptions,
+        image_cache_dir: Option<&Path>,
+        expected_snapshot_manifest_digest: Option<&str>,
+        owns_cached_image: bool,
+        materialization: RootfsMaterialization,
+        platform: microsandbox_image::Platform,
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<ResolvedOciImage> {
         let Some(pinned_digest) = expected_snapshot_manifest_digest else {
@@ -1787,6 +1826,7 @@ impl LocalContext {
                     pull_policy,
                     registry_overrides,
                     materialization,
+                    platform,
                     progress,
                 )
                 .await?;
@@ -1798,7 +1838,7 @@ impl LocalContext {
             });
         };
 
-        self.resolve_snapshot_oci_image(
+        self.resolve_snapshot_oci_image_with_platform(
             reference,
             pinned_digest,
             pull_policy,
@@ -1806,6 +1846,7 @@ impl LocalContext {
             image_cache_dir,
             owns_cached_image,
             materialization,
+            platform,
             progress,
         )
         .await
@@ -1813,6 +1854,7 @@ impl LocalContext {
 
     /// Resolve the immutable image backing a snapshot from cache or registry.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn resolve_snapshot_oci_image(
         &self,
         reference: &str,
@@ -1822,6 +1864,33 @@ impl LocalContext {
         image_cache_dir: Option<&Path>,
         owns_cached_image: bool,
         materialization: microsandbox_image::RootfsMaterialization,
+        progress: Option<PullProgressSender>,
+    ) -> MicrosandboxResult<ResolvedOciImage> {
+        self.resolve_snapshot_oci_image_with_platform(
+            reference,
+            pinned_digest,
+            pull_policy,
+            registry_overrides,
+            image_cache_dir,
+            owns_cached_image,
+            materialization,
+            microsandbox_image::Platform::host_linux(),
+            progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_snapshot_oci_image_with_platform(
+        &self,
+        reference: &str,
+        pinned_digest: &str,
+        pull_policy: PullPolicy,
+        registry_overrides: RegistryOptions,
+        image_cache_dir: Option<&Path>,
+        owns_cached_image: bool,
+        materialization: microsandbox_image::RootfsMaterialization,
+        platform: microsandbox_image::Platform,
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<ResolvedOciImage> {
         let manifest_digest: Digest = pinned_digest.parse().map_err(|e| {
@@ -1903,12 +1972,11 @@ impl LocalContext {
             let config = self
                 .registry_config(pinned_ref.registry(), registry_overrides)
                 .await?;
-            let registry =
-                Registry::builder(microsandbox_image::Platform::host_linux(), cache.clone())
-                    .auth(config.auth)
-                    .extra_ca_certs(config.ca_certs)
-                    .add_insecure_registries(config.insecure_registries)
-                    .build()?;
+            let registry = Registry::builder(platform.clone(), cache.clone())
+                .auth(config.auth)
+                .extra_ca_certs(config.ca_certs)
+                .add_insecure_registries(config.insecure_registries)
+                .build()?;
             let (pull_result, metadata) = registry
                 .pull_snapshot_metadata_with_metadata(&pinned_ref)
                 .await?;
@@ -1929,6 +1997,7 @@ impl LocalContext {
                 pull_policy,
                 registry_overrides,
                 RootfsMaterialization::Layered,
+                platform,
                 progress,
             )
             .await
@@ -2005,6 +2074,7 @@ impl LocalContext {
     /// 5. Anonymous fallback
     ///
     /// The caller must consume the matching progress handle when a sender is supplied.
+    #[allow(clippy::too_many_arguments)]
     async fn pull_oci_image(
         &self,
         cache: &GlobalCache,
@@ -2012,9 +2082,9 @@ impl LocalContext {
         pull_policy: PullPolicy,
         registry_overrides: RegistryOptions,
         materialization: RootfsMaterialization,
+        platform: microsandbox_image::Platform,
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<(PullResult, CachedImageMetadata)> {
-        let platform = microsandbox_image::Platform::host_linux();
         let image_ref = crate::sandbox::validation::parse_image_reference(reference)?;
         let options = PullOptions {
             pull_policy: Self::image_pull_policy(pull_policy),
@@ -2025,15 +2095,21 @@ impl LocalContext {
         // Warm public/anonymous runs spend most of their time outside the guest,
         // so avoid constructing the registry client when an unauthenticated image
         // is already complete in the selected cache. Skip this fast path whenever
-        // explicit credentials are supplied; `pull_cached_async` also refuses any
-        // cached entry that was pulled with authentication.
+        // explicit credentials are supplied; `pull_cached_for_platform_async` also
+        // refuses any cached entry that was pulled with authentication or for a
+        // different CPU architecture.
         let explicit_auth = registry_overrides
             .auth
             .as_ref()
             .is_some_and(|auth| !matches!(auth, microsandbox_image::RegistryAuth::Anonymous));
         if !explicit_auth
-            && let Some((result, metadata)) =
-                Registry::pull_cached_async(cache, &image_ref, &options).await?
+            && let Some((result, metadata)) = Registry::pull_cached_for_platform_async(
+                cache,
+                &image_ref,
+                &options,
+                platform.clone(),
+            )
+            .await?
         {
             Self::emit_cached_pull_progress(progress.as_ref(), reference, &metadata);
             return Ok((result, metadata));
@@ -2759,9 +2835,41 @@ impl LocalContext {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Target OCI image platform for the selected VM backend.
+///
+/// `unkernel` always executes `aarch64` (`linux/arm64`) Linux guests in WebAssembly,
+/// even on `x86_64` Linux and Windows hosts.
+fn target_oci_platform(vm_backend: Option<&str>) -> microsandbox_image::Platform {
+    if vm_backend
+        .is_some_and(|b| b.eq_ignore_ascii_case(microsandbox_protocol::AGENT_BACKEND_UNKERNEL))
+    {
+        microsandbox_image::Platform::new("linux", "arm64")
+    } else {
+        microsandbox_image::Platform::host_linux()
+    }
+}
+
+fn expected_guest_arch(vm_backend: Option<&str>) -> &'static str {
+    if vm_backend
+        .is_some_and(|b| b.eq_ignore_ascii_case(microsandbox_protocol::AGENT_BACKEND_UNKERNEL))
+    {
+        "aarch64"
+    } else {
+        std::env::consts::ARCH
+    }
+}
+
 /// Historical file checkpoints can carry architecture only in the pinned OCI config.
 /// Without recognizable source evidence, preserve their existing launch behavior.
+#[cfg_attr(not(test), allow(dead_code))]
 fn validate_snapshot_image_architecture(raw_config: &str) -> MicrosandboxResult<()> {
+    validate_snapshot_image_architecture_for(raw_config, std::env::consts::ARCH)
+}
+
+fn validate_snapshot_image_architecture_for(
+    raw_config: &str,
+    expected_arch: &str,
+) -> MicrosandboxResult<()> {
     let Ok(ImagePlatform {
         architecture: Some(arch),
     }) = serde_json::from_str(raw_config)
@@ -2781,10 +2889,9 @@ fn validate_snapshot_image_architecture(raw_config: &str) -> MicrosandboxResult<
         }
         other => other,
     };
-    let host = std::env::consts::ARCH;
-    if source != host {
+    if source != expected_arch {
         return Err(MicrosandboxError::SnapshotIntegrity(format!(
-            "checkpoint architecture {source} cannot restore on {host}"
+            "checkpoint architecture {source} cannot restore on {expected_arch}"
         )));
     }
     Ok(())

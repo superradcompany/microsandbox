@@ -463,7 +463,11 @@ fn main() {
                     );
                     std::process::exit(2);
                 }
-            } else if let Err(error) = microsandbox_filesystem::agentd::initialize_agentd_payload()
+            } else if !matches!(
+                microsandbox_runtime::backend::VmBackendKind::from_env(),
+                Ok(microsandbox_runtime::backend::VmBackendKind::Unkernel)
+            ) && let Err(error) =
+                microsandbox_filesystem::agentd::initialize_agentd_payload()
             {
                 eprintln!("msb: failed to select agentd payload: {error}");
                 std::process::exit(1);

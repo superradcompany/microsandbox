@@ -253,13 +253,17 @@ class ParitySmoke:
         if not metrics_ok:
             raise AssertionError(f"expected live metrics telemetry, got:\n{last_metrics}")
 
-        # 7. Pause & resume (Unix hosts).
-        if os.name == "posix":
-            self.run("pause", "pause", src)
-            self.run("resume", "resume", src)
-            after_resume, _, _ = self.run("exec-after-resume", "exec", src, "--", "cat", "/marker.txt")
-            if after_resume != "hello-parity":
-                raise AssertionError(f"marker lost after pause/resume: {after_resume!r}")
+        # 7. Pause & resume (Unix and Windows hosts).
+        self.run("pause", "pause", src)
+        self.run("resume", "resume", src)
+        after_resume, _, _ = self.run("exec-after-resume", "exec", src, "--", "cat", "/marker.txt")
+        if after_resume != "hello-parity":
+            raise AssertionError(f"marker lost after pause/resume: {after_resume!r}")
+
+        # 7b. Interactive/non-interactive SSH into running sandbox.
+        ssh_out, _, _ = self.run("ssh", "ssh", src, "--", "echo", "ssh-parity-ok")
+        if ssh_out != "ssh-parity-ok":
+            raise AssertionError(f"unexpected ssh output: {ssh_out!r}")
 
         # 8. Stop & start WITHOUT MSB_VM_BACKEND env var (proves persisted vm_backend!).
         self.run("stop", "stop", src)

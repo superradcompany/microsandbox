@@ -232,7 +232,7 @@ impl UnkernelControlHandler {
             optional_disk_integrity: disk_ops_enabled,
             branch_create: self.worker_control_sock.is_some(),
             branch_memfd: false,
-            pause_resume: cfg!(unix),
+            pause_resume: cfg!(any(unix, windows)),
             disk_compact: disk_ops_enabled,
             disk_compact_owned: disk_ops_enabled,
             cpu_resize: true,
@@ -686,9 +686,18 @@ impl UnkernelControlHandler {
         Ok(())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     fn signal_worker_stop(&self) -> Result<(), String> {
-        Err("unkernel backend: live VM pause is only supported on Unix hosts".into())
+        let pid = self.worker_pid.load(Ordering::Acquire);
+        if pid == 0 {
+            return Err("unkernel worker is not running".into());
+        }
+        windows_suspend_or_resume_process(pid, true)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn signal_worker_stop(&self) -> Result<(), String> {
+        Err("unkernel backend: live VM pause is only supported on Unix and Windows hosts".into())
     }
 
     #[cfg(unix)]
@@ -708,9 +717,18 @@ impl UnkernelControlHandler {
         Ok(())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     fn signal_worker_cont(&self) -> Result<(), String> {
-        Err("unkernel backend: live VM resume is only supported on Unix hosts".into())
+        let pid = self.worker_pid.load(Ordering::Acquire);
+        if pid == 0 {
+            return Err("unkernel worker is not running".into());
+        }
+        windows_suspend_or_resume_process(pid, false)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn signal_worker_cont(&self) -> Result<(), String> {
+        Err("unkernel backend: live VM resume is only supported on Unix and Windows hosts".into())
     }
 
     fn handle_pause(&self) -> Response {
@@ -2279,6 +2297,58 @@ impl Handler for UnkernelControlHandler {
         bytes.push(b'\n');
         bytes
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn windows_suspend_or_resume_process(pid: u32, suspend: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process_handle: HANDLE) -> i32;
+        fn NtResumeProcess(process_handle: HANDLE) -> i32;
+    }
+
+    // SAFETY: `pid` is our direct unkernel worker child process; the returned handle is
+    // checked for null and closed before returning.
+    let handle = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
+    if handle.is_null() {
+        return Err(format!(
+            "OpenProcess(PROCESS_SUSPEND_RESUME, {pid}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // SAFETY: `handle` is a valid process handle opened with `PROCESS_SUSPEND_RESUME`.
+    let status = unsafe {
+        if suspend {
+            NtSuspendProcess(handle)
+        } else {
+            NtResumeProcess(handle)
+        }
+    };
+    // SAFETY: `handle` was returned by `OpenProcess` and is not used after this call.
+    unsafe {
+        CloseHandle(handle);
+    }
+
+    if status < 0 {
+        let op = if suspend {
+            "NtSuspendProcess"
+        } else {
+            "NtResumeProcess"
+        };
+        return Err(format!(
+            "{op} unkernel worker {pid} failed with NTSTATUS 0x{:08x}",
+            status as u32
+        ));
+    }
+    Ok(())
 }
 
 //--------------------------------------------------------------------------------------------------
