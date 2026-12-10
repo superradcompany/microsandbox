@@ -300,7 +300,9 @@ impl SecretStore {
                 }) =>
             {
                 format!(
-                    "secret store reference `{reference}` was not found in the OS keyring, but an entry exists in the file secret store; set {SECRET_STORE_ENV_VAR}=file to use the file store"
+                    "secret store reference `{reference}` was not found in the OS keyring, \
+                     but an entry exists in the file secret store; \
+                     set {SECRET_STORE_ENV_VAR}=file to use the file store"
                 )
             }
             SecretStoreBackend::File(_)
@@ -310,7 +312,10 @@ impl SecretStore {
                 ) =>
             {
                 format!(
-                    "secret store reference `{reference}` was not found in the file secret store, but an entry exists in the OS keyring; unset {SECRET_STORE_ENV_VAR} or set {SECRET_STORE_ENV_VAR}=keyring to use the OS keyring"
+                    "secret store reference `{reference}` was not found in the file secret store, \
+                     but an entry exists in the OS keyring; \
+                     unset {SECRET_STORE_ENV_VAR} or set {SECRET_STORE_ENV_VAR}=keyring \
+                     to use the OS keyring"
                 )
             }
             _ => format!("secret store reference `{reference}` was not found"),
@@ -361,7 +366,9 @@ fn anchor_secrets_dir(dir: PathBuf) -> MicrosandboxResult<PathBuf> {
 
 fn with_headless_hint(error: String) -> String {
     format!(
-        "{error} (if no OS credential store is available in this environment, set {SECRET_STORE_ENV_VAR}=file to opt into owner-private file storage under $MSB_HOME/secrets/)"
+        "{error} (if no OS credential store is available in this environment, \
+         set {SECRET_STORE_ENV_VAR}=file to opt into owner-private file storage \
+         under $MSB_HOME/secrets/)"
     )
 }
 
