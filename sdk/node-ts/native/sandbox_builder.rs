@@ -209,6 +209,17 @@ impl JsSandboxBuilder {
         self
     }
 
+    /// Select the local host VMM backend: `"libkrun" | "unkernel" | "auto"`.
+    #[napi(
+        js_name = "vmBackend",
+        ts_args_type = "backend: 'libkrun' | 'unkernel' | 'auto'"
+    )]
+    pub fn vm_backend(&mut self, backend: String) -> &Self {
+        let prev = self.take_inner();
+        self.inner = Some(prev.vm_backend(backend));
+        self
+    }
+
     /// Guest transparent huge-page policy selected at boot.
     #[napi(ts_args_type = "policy: 'always' | 'madvise' | 'never'")]
     pub fn thp(&mut self, policy: String) -> Result<&Self> {

@@ -190,6 +190,16 @@ impl JsRestoreBuilder {
         Ok(self)
     }
 
+    /// Select the local host VMM backend: `"libkrun" | "unkernel" | "auto"`.
+    #[napi(
+        js_name = "vmBackend",
+        ts_args_type = "backend: 'libkrun' | 'unkernel' | 'auto'"
+    )]
+    pub fn vm_backend(&mut self, backend: String) -> Result<&Self> {
+        self.inner = Some(self.take_inner()?.vm_backend(backend));
+        Ok(self)
+    }
+
     /// Annotate the destination sandbox without changing its snapshot.
     #[napi]
     pub fn label(&mut self, key: String, value: String) -> Result<&Self> {

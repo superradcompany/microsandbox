@@ -1139,7 +1139,7 @@ func TestFFIWireShape_EmptyConfigOmitsOptionalFields(t *testing.T) {
 
 	for _, key := range []string{
 		"image", "snapshot", "memory_mib", "cpus", "max_memory_mib", "max_cpus", "workdir", "shell",
-		"thp", "nested_virt",
+		"thp", "nested_virt", "vm_backend",
 		"hostname", "user", "replace", "detached", "env", "scripts",
 		"ports", "ports_udp", "vsock", "network", "secrets", "patches", "volumes",
 		"proxy", "init", "registry_auth", "registry_anonymous", "registry_insecure", "registry_ca_certs", "root_disk",
@@ -1156,6 +1156,15 @@ func TestFFIWireShape_NestedVirt(t *testing.T) {
 		got := marshalCreateOptions(t, WithNestedVirt(enabled))
 		if value, ok := got["nested_virt"].(bool); !ok || value != enabled {
 			t.Fatalf("nested_virt = %v, want %v", got["nested_virt"], enabled)
+		}
+	}
+}
+
+func TestFFIWireShape_VMBackend(t *testing.T) {
+	for _, backend := range []string{"libkrun", "unkernel", "auto"} {
+		got := marshalCreateOptions(t, WithVMBackend(backend))
+		if value, ok := got["vm_backend"].(string); !ok || value != backend {
+			t.Fatalf("vm_backend = %v, want %q", got["vm_backend"], backend)
 		}
 	}
 }

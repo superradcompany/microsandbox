@@ -186,6 +186,7 @@ func buildFFICreateOptions(o SandboxConfig) ffi.CreateOptions {
 		PlacementProfile:  o.PlacementProfile,
 		THP:               string(o.THP),
 		NestedVirt:        o.NestedVirt,
+		VMBackend:         o.VMBackend,
 		Workdir:           o.Workdir,
 		Shell:             o.Shell,
 		SecurityProfile:   string(o.SecurityProfile),

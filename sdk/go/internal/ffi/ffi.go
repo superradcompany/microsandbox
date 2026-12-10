@@ -2164,6 +2164,7 @@ type CreateOptions struct {
 	CPUPlacement         string               `json:"cpu_placement,omitempty"`
 	PlacementProfile     string               `json:"placement_profile,omitempty"`
 	NestedVirt           *bool                `json:"nested_virt,omitempty"`
+	VMBackend            string               `json:"vm_backend,omitempty"`
 	THP                  string               `json:"thp,omitempty"`
 	Workdir              string               `json:"workdir,omitempty"`
 	Shell                string               `json:"shell,omitempty"`

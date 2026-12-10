@@ -1063,6 +1063,7 @@ struct SandboxCreateOpts {
     placement_profile: Option<String>,
     thp: Option<String>,
     nested_virt: Option<bool>,
+    vm_backend: Option<String>,
     workdir: Option<String>,
     shell: Option<String>,
     env: Option<HashMap<String, String>>,
@@ -2538,6 +2539,9 @@ pub unsafe extern "C" fn msb_sandbox_create(
             }
             if let Some(enabled) = opts.nested_virt {
                 builder = builder.nested_virt(enabled);
+            }
+            if let Some(vm_backend) = opts.vm_backend {
+                builder = builder.vm_backend(vm_backend);
             }
             if let Some(thp) = opts.thp {
                 let policy = thp

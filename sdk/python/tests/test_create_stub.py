@@ -17,6 +17,7 @@ EXPECTED_KWARGS = [
     "placement_profile",
     "thp",
     "nested_virt",
+    "vm_backend",
     "workdir",
     "shell",
     "security",

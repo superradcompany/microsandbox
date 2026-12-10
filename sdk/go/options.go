@@ -32,6 +32,7 @@ type SandboxConfig struct {
 	CPUPlacement      CPUPlacement
 	PlacementProfile  string
 	NestedVirt        *bool
+	VMBackend         string
 	THP               THPPolicy
 	Workdir           string
 	Shell             string
@@ -746,6 +747,11 @@ func WithPlacementProfile(profile string) SandboxOption {
 // WithNestedVirt enables or disables nested virtualization for local sandboxes.
 func WithNestedVirt(enabled bool) SandboxOption {
 	return func(o *SandboxConfig) { o.NestedVirt = &enabled }
+}
+
+// WithVMBackend selects the local host VMM backend ("libkrun", "unkernel", or "auto").
+func WithVMBackend(backend string) SandboxOption {
+	return func(o *SandboxConfig) { o.VMBackend = backend }
 }
 
 // WithTHP selects the guest transparent huge-page policy applied at boot.

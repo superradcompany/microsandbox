@@ -37,6 +37,8 @@ type RestoreConfig struct {
 	// Explicit ceilings apply to disk boot; full resume requires captured maxima.
 	MaxCPUs      *uint8
 	MaxMemoryMiB *uint32
+	// VMBackend selects the local host VMM backend ("libkrun", "unkernel", or "auto").
+	VMBackend string
 	// Labels annotate the new sandbox, never its source snapshot.
 	Labels map[string]string
 	// Init and Hostname apply only to disk boot. Full-memory resume refuses either override.
@@ -199,6 +201,11 @@ func WithRestoreMaxCPUs(cpus uint8) RestoreOption {
 // WithRestoreMaxMemory selects the memory ceiling in MiB; full resume requires the captured maximum.
 func WithRestoreMaxMemory(mebibytes uint32) RestoreOption {
 	return func(o *RestoreConfig) { o.MaxMemoryMiB = &mebibytes }
+}
+
+// WithRestoreVMBackend selects the local host VMM backend ("libkrun", "unkernel", or "auto").
+func WithRestoreVMBackend(backend string) RestoreOption {
+	return func(o *RestoreConfig) { o.VMBackend = backend }
 }
 
 // WithRestoreLabel annotates the destination sandbox, replacing an earlier value for this key.
@@ -365,7 +372,8 @@ func buildFFIRestoreOptions[T SnapshotSeed](snapshot T, config RestoreConfig) ff
 		CPUs: config.CPUs, MemoryMiB: config.MemoryMiB, NetworkPolicy: policy,
 		Init: resources.Init, Hostname: config.Hostname, Proxy: buildFFIOutboundProxy(config.Proxy),
 		MaxCPUs: config.MaxCPUs, MaxMemoryMiB: config.MaxMemoryMiB,
-		Labels:  config.Labels,
+		VMBackend: config.VMBackend,
+		Labels:    config.Labels,
 		Workdir: config.Workdir, Shell: config.Shell, Entrypoint: restoreArgv(config.Entrypoint), Cmd: restoreArgv(config.Cmd), Env: config.Env,
 		MaxConnections:      config.MaxConnections,
 		MaxTCPConnections:   config.MaxTCPConnections,
