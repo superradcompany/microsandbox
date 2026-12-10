@@ -1115,6 +1115,7 @@ pub(super) async fn apply(
     if restart_required {
         let backend = &builder.backend;
         let handle = &handle;
+        let reserved_named_volumes = named_volume_locks.as_deref();
         start_or_restore_inner(
             backend,
             handle,
@@ -1131,6 +1132,7 @@ pub(super) async fn apply(
                         transition_timeout,
                         disk_reservations: reservations,
                         expected_config: Some(&expected_config),
+                        named_volume_locks: reserved_named_volumes,
                     },
                 )
                 .await?;

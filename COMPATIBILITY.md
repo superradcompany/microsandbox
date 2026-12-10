@@ -642,6 +642,8 @@ Batch startup is bounded and concurrent after the designated producer publishes 
 
 Named-volume provisioning now enforces that same name exclusion on Windows through the existing process-held file-lock primitive. Previously that platform's name lock was a no-op; concurrent batch children must wait for the first provisioner rather than race to create a volume or its catalog row. Unix locking and measured Linux startup behavior are unchanged.
 
+Persisted-sandbox starts hold the existing volume-name locks through mount resolution and launch. Mounts are resolved before the `Starting` claim, and modification restarts reuse the caller's locks for both the requested configuration and rollback. Lock paths, catalog schemas, saved mounts, and launcher/runtime payloads remain unchanged.
+
 ### v0.6 secret policy translation
 
 The catalog migration, previous launch codecs, and downgrade conversion share JSON field remapping, validated against the current types, in `microsandbox_types::compat::v0_5_0::local::secrets`. Unknown saved fields remain visible to preservation checks; the codec does not silently discard them. They translate `query_params` to `query` and merge previous `headers` and `basic_auth` into `headers` using logical OR. This approved mapping broadens substitution when the old switches differed. Explicit global passthrough defaults remain in `SecretsConfig.passthrough_hosts`; explicit per-secret passthrough remains in `SecretEntry.passthrough_hosts`. A per-secret blocking action overrides the global passthrough default. Changing the default violation action preserves passthrough settings.
