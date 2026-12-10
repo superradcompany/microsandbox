@@ -68,10 +68,10 @@ Compatibility-sensitive elements include the header size, byte order, maximum fr
 Evolution rules:
 
 - Keep the outer frame shape stable.
-- Add message types; never remove, rename, or redefine shipped wire types.
+- Add message types; never remove, rename, or redefine shipped wire types (including types or fields shipped in `v*-rc.*` release candidates).
 - Assign every new message type an introduction generation and bump the protocol generation.
-- Make new payload fields optional or defaultable.
-- Do not change a shipped field's meaning or type in place; use a version-specific type and converter for a genuine format break.
+- Prefer additive, generation-bumped messages over mutating existing core payloads (`ExecRequest`, `Ready`, `GuestBootstrap`); any field addition to an existing payload must be optional/defaultable and explicitly approved by a human.
+- Never remove, rename, or change a shipped field's meaning or type in place; use a version-specific type and converter for a genuine format break.
 - Negotiate the lower peer generation and capability-gate every newer operation before sending it.
 - Keep an old codec until the supported compatibility horizon deliberately moves; the current host still understands the pre-0.5 codec and handshake.
 - Make any new flag bit safe for an old relay to ignore, or use a capability-gated message instead.
@@ -82,7 +82,8 @@ Sources and checks:
 - [`crates/protocol/lib/codec.rs`](crates/protocol/lib/codec.rs) defines current framing and validation.
 - [`packages/agent-client/rust/lib/client.rs`](packages/agent-client/rust/lib/client.rs) performs codec detection, version negotiation, and host-side send gating.
 - [`crates/runtime/lib/runner/relay.rs`](crates/runtime/lib/runner/relay.rs) depends on ID ranges and flag semantics without decoding message bodies.
-- [`crates/protocol/tests/schema_snapshot.rs`](crates/protocol/tests/schema_snapshot.rs) freezes the versioned surface and checks append-only message evolution.
+- [`crates/protocol/tests/schema_snapshot.rs`](crates/protocol/tests/schema_snapshot.rs) freezes the versioned message inventory and checks append-only message evolution.
+- [`crates/protocol/tests/payload_schema_snapshot.rs`](crates/protocol/tests/payload_schema_snapshot.rs) freezes core payload struct field names and checks append-only payload evolution.
 - [`scripts/smoke/cli/pre05-running-sandbox-compat.sh`](scripts/smoke/cli/pre05-running-sandbox-compat.sh) exercises a current host against a real pre-0.5 running sandbox.
 
 Required review should include golden encoded payload bytes when serialization changes. Schema snapshots protect the protocol inventory, but they do not freeze every payload's encoded representation.
