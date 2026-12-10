@@ -331,6 +331,10 @@ impl<'a> LocalManagedSecrets<'a> {
         Ok(report)
     }
 
+    /// Migrate a single sandbox row under its transition guard: reload the row after acquiring
+    /// the guard, skip `Starting` rows, stage and read-back verify target store entries, commit
+    /// the SQLite update with compare-and-swap, roll back freshly minted managed entries on
+    /// conflict or error, and delete transferred source managed entries only after commit succeeds.
     async fn migrate_row(
         &self,
         read_db: &DbReadConnection,
@@ -528,6 +532,8 @@ fn resolve_configured_local_home() -> std::path::PathBuf {
         .unwrap_or_else(|_| resolve_home())
 }
 
+/// Preview migration and optional store-transfer eligibility for a single row without writing to
+/// SQLite or either host secret store.
 async fn preview_row_migration(
     row: &sandbox_entity::Model,
     target_store: &SecretStore,
@@ -656,6 +662,10 @@ async fn preview_row_migration(
     }
 }
 
+/// Open `<home>/db/msb.db` strictly read-only (`read_only(true)`, `create_if_missing(false)`)
+/// after private-storage inspection validation, tolerating pre-v0.8 schemas that lack
+/// `active_config` or `caller_config_overrides` without creating files, running migrations, or
+/// altering file permissions.
 async fn load_rows_read_only(
     home: &Path,
     sandbox_name: Option<&str>,
@@ -791,6 +801,10 @@ async fn load_candidate_rows(
     Ok(rows)
 }
 
+/// Normalize historical saved-config JSON (e.g. v0.6.5 `image.oci`, `vcpus`, `pull_policy`,
+/// and v0.5.0 `secrets.entries`) in memory via `microsandbox_db::compat::config::to_current`.
+/// Returns `Ok(None)` when the JSON already matches the current schema so callers can reuse
+/// exact persisted bytes for `caller_config_overrides` digest verification.
 fn convert_legacy_config_json(raw: &str) -> MicrosandboxResult<Option<String>> {
     let mut value: Value = serde_json::from_str(raw)?;
     let original = value.clone();
@@ -803,6 +817,9 @@ fn convert_legacy_config_json(raw: &str) -> MicrosandboxResult<Option<String>> {
     }
 }
 
+/// Decode a sandbox row's desired config, active config, and caller overrides to determine
+/// whether legacy plaintext secrets, stale plaintext overrides, or store-transfer candidates
+/// require work. Set `normalize_legacy_schema` on read-only paths that bypassed SeaORM migrations.
 fn prepare_row_migration(
     row: &sandbox_entity::Model,
     include_transfers: bool,
@@ -1044,6 +1061,14 @@ fn json_value_contains_literal_secret(value: &Value) -> bool {
     }
 }
 
+/// Stage and read-back verify all newly minted `msb-managed/` entries (from legacy plaintext)
+/// and any missing `--to` store-transfer entries on a blocking thread.
+///
+/// Freshly minted managed entries are armed in a [`StagedManagedSecrets`] guard before each write
+/// so blocking errors roll back synchronously and async task cancellation cleans them up via
+/// `Drop`. Existing `Store` entries transferred during `--to` (including shared user secrets) are
+/// intentionally excluded from rollback so a failed or conflicting row cannot delete a secret
+/// already referenced by another sandbox or concurrent migration.
 async fn stage_and_verify_row(
     target_store: SecretStore,
     source_store: Option<SecretStore>,
@@ -1260,6 +1285,10 @@ async fn stage_and_verify_row(
     }))
 }
 
+/// Convert inline literal secrets in `entries` into freshly minted `msb-managed/` references,
+/// deduplicating identical `(env_var, value)` pairs within the same row, arming each new
+/// reference in `staged` before writing, and verifying read-back equality before clearing the
+/// in-memory literal.
 fn stage_and_verify_entries(
     store: &SecretStore,
     catalog_uuid: &str,
@@ -1320,6 +1349,10 @@ fn stage_and_verify_entries(
     Ok(())
 }
 
+/// Commit migrated config columns in a single transaction only if the sandbox has no pending
+/// replacement and `config`, `active_config`, and `caller_config_overrides` still match the exact
+/// snapshot reloaded under the transition guard. Returns `Ok(false)` on concurrent modification
+/// so the caller skips the row and rolls back freshly staged managed entries.
 async fn commit_row_cas(
     write_db: &DbWriteConnection,
     row: &sandbox_entity::Model,
@@ -1388,6 +1421,10 @@ async fn commit_row_cas(
         .await
 }
 
+/// Reclaim historical SQLite pages containing pre-migration plaintext by running `VACUUM`
+/// followed by `PRAGMA wal_checkpoint(TRUNCATE)`. Failures are non-fatal and returned as a
+/// user-facing message when another process holds the database busy; migrated rows remain
+/// durably committed and re-running migration completes compaction.
 async fn compact_catalog(write_db: &DbWriteConnection) -> Result<(), String> {
     write_db.execute_unprepared("VACUUM").await.map_err(|error| {
         format!(
