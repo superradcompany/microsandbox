@@ -2147,9 +2147,17 @@ impl LocalContext {
             creation::require_complete(pools.read(), model.id, name).await?;
         }
 
-        if existing.is_some() || sandbox_dir.exists() {
+        if existing.is_some() {
             return Err(MicrosandboxError::SandboxAlreadyExists(format!(
                 "sandbox '{name}' already exists; remove it, start the stopped sandbox, or recreate with .replace()"
+            )));
+        }
+        if sandbox_dir.exists() {
+            // A directory without a catalog row cannot be started or removed by
+            // name, so point at the leftover state instead of those remedies.
+            return Err(MicrosandboxError::SandboxAlreadyExists(format!(
+                "sandbox '{name}' has no catalog record, but its directory {} was left behind by an earlier create; delete that directory, or recreate with .replace() to clear it",
+                sandbox_dir.display()
             )));
         }
         Ok(())
@@ -3187,10 +3195,22 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-            assert!(
-                matches!(error, crate::MicrosandboxError::SandboxAlreadyExists(_)),
-                "{error}"
-            );
+            let crate::MicrosandboxError::SandboxAlreadyExists(message) = &error else {
+                panic!("expected SandboxAlreadyExists, got {error}");
+            };
+            if persisted {
+                assert!(message.contains("start the stopped sandbox"), "{message}");
+            } else {
+                // Only the directory exists, so `remove` and `start` cannot find
+                // it by name; the error must point at the leftover directory.
+                let leftover = home.join("sandboxes/existing");
+                assert!(message.contains("no catalog record"), "{message}");
+                assert!(
+                    message.contains(&leftover.display().to_string()),
+                    "{message}"
+                );
+                assert!(!message.contains("start the stopped sandbox"), "{message}");
+            }
         }
     }
 

@@ -77,6 +77,20 @@ pub async fn run(
                 println!("{name}");
             }
         }
+        Ok(Err(e @ microsandbox::MicrosandboxError::SandboxAlreadyExists(_)))
+            if common::selected_context().is_ok_and(|context| context.as_local().is_some()) =>
+        {
+            display.finish();
+            // The SDK message names the builder method; give the CLI flag too.
+            // Cloud creation rejects replacement, so only local creates get the hint.
+            ui::error_with_lines(
+                &e.to_string(),
+                &[ui::ErrorLine::Hint(&format!(
+                    "rerun with --replace to recreate '{name}'"
+                ))],
+            );
+            return Err(ui::AlreadyRenderedError.into());
+        }
         Ok(Err(e)) => {
             display.finish();
             return Err(e.into());
