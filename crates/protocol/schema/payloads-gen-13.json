@@ -21,6 +21,18 @@
       "message": "string",
       "offending_type": "string"
     },
+    "ExecDefaultsUpdateRequest": {
+      "clear_cwd": "bool",
+      "cwd": "string",
+      "env_remove": [
+        "string"
+      ],
+      "env_set": [
+        "string"
+      ],
+      "validate_only": "bool"
+    },
+    "ExecDefaultsUpdated": {},
     "ExecExited": {
       "code": "number"
     },
@@ -44,7 +56,6 @@
       "env": [
         "string"
       ],
-      "replace_default_env": "bool",
       "rlimits": [
         {
           "hard": "number",
@@ -218,9 +229,6 @@
           "soft": "number"
         }
       ],
-      "secret_env_keys": [
-        "string"
-      ],
       "security_profile": "string",
       "storage_preview_oci": "bool",
       "tmpfs_mounts": [
@@ -264,7 +272,6 @@
       "relay_lease": {
         "max_format": "number"
       },
-      "replace_default_env_version": "number",
       "workload_transport_barrier_version": "number"
     },
     "TcpConnect": {
@@ -285,5 +292,5 @@
       "error": "string"
     }
   },
-  "protocol_version": 12
+  "protocol_version": 13
 }
