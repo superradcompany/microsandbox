@@ -156,6 +156,9 @@ pub(super) fn import_credentials(
     }
 }
 
+// Classic X25519 recipients are deprecated in age 0.13 in favor of PQ recipients;
+// keep supporting existing `age1...` recipient keys for archive compatibility.
+#[allow(deprecated)]
 pub(super) fn encryptor(recipients: &[String]) -> MicrosandboxResult<age::Encryptor> {
     let keys = recipients
         .iter()
@@ -286,6 +289,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
     fn authenticates_the_entire_archive_before_returning_plaintext() {
         let staging = tempfile::tempdir().unwrap();
         let path = staging.path().join("checkpoint.msb");

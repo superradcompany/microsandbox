@@ -126,7 +126,7 @@ test-utils = { path = "crates/testing/utils" }
 anyhow = "1.0"
 astral-tokio-tar = "0.6"
 base64 = "0.23"
-age = { version = "0.11", default-features = false, features = ["async"] }
+age = { version = "0.13", default-features = false, features = ["async", "legacy"] }
 async-compression = "0.4"
 blake3 = "1.8"
 bytes = "1.9"

@@ -5856,6 +5856,7 @@ mod tests {
         let local = crate::test_support::local_backend_builder(root.path().join("home"))
             .build()
             .unwrap();
+        #[allow(deprecated)]
         let identity = age::x25519::Identity::generate();
         let identity_path = root.path().join("identity");
         std::fs::write(&identity_path, identity.to_string().expose_secret()).unwrap();
