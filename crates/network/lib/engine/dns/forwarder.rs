@@ -43,11 +43,11 @@ use super::client::{Client, build_direct_client, build_tcp_client, build_udp_cli
 use super::common::config::NormalizedDnsConfig;
 use super::common::transport::Transport;
 use super::name_policy::NamePolicy;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use super::nameserver::HostDnsWatch;
 #[cfg(not(windows))]
-use super::nameserver::read_host_dns_servers;
+use super::nameserver::read_host_dns_config;
 use super::nameserver::resolve_nameservers;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::nameserver::{HostDnsConfig, HostDnsWatch};
 use super::response_policy::filter_response;
 #[cfg(windows)]
 use super::windows_resolver::WindowsSystemResolver;
@@ -80,6 +80,11 @@ const HOST_ALIAS_TTL_SECS: u32 = 60;
 /// Retry interval when a watcher or resolver configuration is temporarily unavailable.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const HOST_DNS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Reconcile file-backed DNS when native notifications miss an update,
+/// for example an edit through the source path of a bind-mounted file.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const HOST_DNS_FILE_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -771,9 +776,9 @@ impl DnsForwarder {
                 ConfiguredResolver::Host(Self::watch_host_upstreams(config.query_timeout).await)
             }
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-            match read_host_dns_servers().await {
-                Ok(upstreams) if !upstreams.is_empty() => ConfiguredResolver::Direct(
-                    Self::build_direct_upstreams(upstreams, config.query_timeout).await?,
+            match read_host_dns_config().await {
+                Ok(host) if !host.addresses.is_empty() => ConfiguredResolver::Direct(
+                    Self::build_direct_upstreams(host.addresses, config.query_timeout).await?,
                 ),
                 Ok(_) => {
                     tracing::error!("no upstream DNS servers discovered from host");
@@ -805,12 +810,22 @@ impl DnsForwarder {
         let mut watcher = HostDnsWatch::new().inspect_err(|error| {
             tracing::warn!(%error, "host DNS notifications unavailable; retrying in background");
         }).ok();
-        let initial = Self::read_host_upstreams(query_timeout).await;
-        let mut retry_read = initial.is_err();
-        let (updates, upstreams) = watch::channel(initial.unwrap_or_default());
+        let (initial, mut recheck_interval) = match Self::read_host_config().await {
+            Ok(host) => (
+                Self::build_host_upstreams(host.addresses, query_timeout).await,
+                host.file_backed.then_some(HOST_DNS_FILE_RECHECK_INTERVAL),
+            ),
+            Err(_) => (Arc::default(), Some(HOST_DNS_RETRY_INTERVAL)),
+        };
+        let (updates, upstreams) = watch::channel(initial);
 
         tokio::spawn(async move {
             loop {
+                let delay = if watcher.is_none() {
+                    Some(HOST_DNS_RETRY_INTERVAL)
+                } else {
+                    recheck_interval
+                };
                 let changed = tokio::select! {
                     _ = updates.closed() => break,
                     result = async { watcher.as_mut().expect("watcher available").changed().await }, if watcher.is_some() => {
@@ -823,7 +838,7 @@ impl DnsForwarder {
                             }
                         }
                     }
-                    _ = tokio::time::sleep(HOST_DNS_RETRY_INTERVAL), if watcher.is_none() || retry_read => {
+                    _ = tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some() => {
                         if watcher.is_none() {
                             watcher = HostDnsWatch::new().ok();
                         }
@@ -831,22 +846,28 @@ impl DnsForwarder {
                     }
                 };
 
-                match Self::read_host_upstreams(query_timeout).await {
+                match Self::read_host_config().await {
                     Ok(next) => {
-                        retry_read = false;
+                        recheck_interval =
+                            next.file_backed.then_some(HOST_DNS_FILE_RECHECK_INTERVAL);
                         let different = !updates
                             .borrow()
                             .iter()
                             .map(|upstream| upstream.addr)
-                            .eq(next.iter().map(|upstream| upstream.addr));
+                            .eq(next.addresses.iter().copied());
                         if changed || different {
                             // A network change can invalidate an open TCP connection even when
                             // the new network uses the same resolver address.
-                            tracing::debug!(count = next.len(), "refreshed host DNS upstreams");
-                            updates.send_replace(next);
+                            let upstreams =
+                                Self::build_host_upstreams(next.addresses, query_timeout).await;
+                            tracing::debug!(
+                                count = upstreams.len(),
+                                "refreshed host DNS upstreams"
+                            );
+                            updates.send_replace(upstreams);
                         }
                     }
-                    Err(_) => retry_read = true,
+                    Err(_) => recheck_interval = Some(HOST_DNS_RETRY_INTERVAL),
                 }
             }
         });
@@ -855,22 +876,32 @@ impl DnsForwarder {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    async fn read_host_upstreams(query_timeout: Duration) -> io::Result<Arc<[ConfiguredUpstream]>> {
-        let addresses = match read_host_dns_servers().await {
-            Ok(addresses) => addresses,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+    async fn read_host_config() -> io::Result<HostDnsConfig> {
+        match read_host_dns_config().await {
+            Ok(host) => Ok(host),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(HostDnsConfig {
+                addresses: Vec::new(),
+                file_backed: true,
+            }),
             Err(error) => {
                 tracing::debug!(%error, "could not read host DNS configuration");
-                return Err(error);
+                Err(error)
             }
-        };
-        if addresses.is_empty() {
-            return Ok(Arc::default());
         }
-        Ok(Self::build_direct_upstreams(addresses, query_timeout)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn build_host_upstreams(
+        addresses: Vec<SocketAddr>,
+        query_timeout: Duration,
+    ) -> Arc<[ConfiguredUpstream]> {
+        if addresses.is_empty() {
+            return Arc::default();
+        }
+        Self::build_direct_upstreams(addresses, query_timeout)
             .await
             .unwrap_or_default()
-            .into())
+            .into()
     }
 
     /// Build every direct upstream so the gateway path can fall over when one is unreachable.

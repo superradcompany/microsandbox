@@ -32,6 +32,18 @@ const DNS_PORT: u16 = 53;
 const RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
 
 //--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+/// Host DNS addresses and whether they come from the resolver file.
+#[cfg(not(windows))]
+pub(super) struct HostDnsConfig {
+    pub(super) addresses: Vec<SocketAddr>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) file_backed: bool,
+}
+
+//--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
 
@@ -82,13 +94,21 @@ pub(crate) async fn resolve_nameservers(
 
 /// Read the host's configured DNS servers.
 #[cfg(not(windows))]
-pub(crate) async fn read_host_dns_servers() -> std::io::Result<Vec<SocketAddr>> {
+pub(super) async fn read_host_dns_config() -> std::io::Result<HostDnsConfig> {
     #[cfg(target_os = "macos")]
-    if let Some(servers) = try_read_scdynamicstore() {
-        return Ok(servers);
+    if let Some(addresses) = try_read_scdynamicstore() {
+        return Ok(HostDnsConfig {
+            addresses,
+            file_backed: false,
+        });
     }
 
-    read_resolv_conf(Path::new(RESOLV_CONF_PATH)).await
+    let addresses = read_resolv_conf(Path::new(RESOLV_CONF_PATH)).await?;
+    Ok(HostDnsConfig {
+        addresses,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        file_backed: true,
+    })
 }
 
 /// Split an optional RFC 4007 zone identifier off a textual address.
