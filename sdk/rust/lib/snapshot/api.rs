@@ -26,6 +26,7 @@ pub struct Checkpoint {
     pub(crate) reference: SnapshotReference,
     pub(crate) snapshot_id: String,
     pub(crate) group: Option<String>,
+    pub(crate) group_id: Option<String>,
     pub(crate) head_update: Option<HeadUpdate>,
     pub(crate) digest: String,
     pub(crate) name: Option<String>,

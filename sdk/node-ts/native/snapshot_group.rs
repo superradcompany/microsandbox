@@ -78,7 +78,7 @@ impl JsSnapshotGroup {
     #[napi]
     pub async fn inspect_json(&self) -> Result<String> {
         let info = self.inner.inspect().await.map_err(to_napi_error)?;
-        serde_json::to_string(&info).map_err(|error| to_napi_error(error.into()))
+        inspect_group_json(info).map_err(|error| to_napi_error(error.into()))
     }
 
     /// Return the committed member set and head outcome without a later catalog read.
@@ -377,4 +377,71 @@ pub(crate) fn load_in<'env>(
             warnings: result.warnings,
         })
     })
+}
+
+/// Preserve numeric local `source.sandbox_id` on the JSON bridge so older JS wrappers
+/// expecting an integer ID continue reading local group inspections unchanged.
+fn inspect_group_json(info: microsandbox::SnapshotGroupInfo) -> serde_json::Result<String> {
+    let mut value = serde_json::to_value(&info)?;
+    if info.path.is_some()
+        && let Some(source) = info.source.as_ref()
+        && source.database_uuid.is_some()
+        && let Some(id) = source
+            .sandbox_id
+            .as_deref()
+            .and_then(|raw| raw.parse::<i32>().ok())
+            .filter(|&id| id > 0)
+        && let Some(source_obj) = value
+            .get_mut("source")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        source_obj.insert("sandbox_id".into(), serde_json::Value::from(id));
+    }
+    serde_json::to_string(&value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inspect_group_json;
+    use std::path::PathBuf;
+
+    #[test]
+    fn inspect_group_json_preserves_numeric_local_sandbox_id() {
+        let local = microsandbox::SnapshotGroupInfo {
+            name: "app".into(),
+            path: Some(PathBuf::from("/store/app")),
+            head: None,
+            checkpoint_count: 1,
+            source: Some(microsandbox::SnapshotSourceBinding {
+                database_uuid: Some("12345678-1234-4234-8234-123456789012".into()),
+                sandbox_id: Some("19".into()),
+                recorded_name: "web".into(),
+                current_name: Some("web".into()),
+                status: microsandbox::SnapshotSourceStatus::Available,
+            }),
+        };
+        let local_value: serde_json::Value =
+            serde_json::from_str(&inspect_group_json(local).unwrap()).unwrap();
+        assert_eq!(local_value["source"]["sandbox_id"], serde_json::json!(19));
+
+        let remote = microsandbox::SnapshotGroupInfo {
+            name: "app".into(),
+            path: None,
+            head: None,
+            checkpoint_count: 1,
+            source: Some(microsandbox::SnapshotSourceBinding {
+                database_uuid: None,
+                sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
+                recorded_name: "web".into(),
+                current_name: Some("web".into()),
+                status: microsandbox::SnapshotSourceStatus::Available,
+            }),
+        };
+        let remote_value: serde_json::Value =
+            serde_json::from_str(&inspect_group_json(remote).unwrap()).unwrap();
+        assert_eq!(
+            remote_value["source"]["sandbox_id"],
+            serde_json::json!("00000000-0000-0000-0000-000000000010")
+        );
+    }
 }

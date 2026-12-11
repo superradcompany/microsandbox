@@ -184,6 +184,16 @@ pub trait SnapshotOps: Send + Sync {
         })
     }
 
+    /// Append to a retained group handle, preserving backend-specific group identity.
+    fn checkpoint_group<'a>(
+        &'a self,
+        backend: Arc<dyn Context>,
+        _reference: &'a SnapshotReference,
+        config: SnapshotConfig,
+    ) -> BoxFuture<'a, MicrosandboxResult<Snapshot>> {
+        self.checkpoint(backend, config)
+    }
+
     /// Atomically import an archive set and report the group, all members, and commit facts.
     fn load_group<'a>(
         &'a self,

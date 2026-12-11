@@ -479,7 +479,7 @@ async fn checkpoint(args: SnapshotCheckpointArgs) -> anyhow::Result<()> {
                     report_head_update(update);
                 }
                 println!("{}", checkpoint.id());
-                println!("{}", checkpoint.path()?.display());
+                println!("{}", format_reference(&checkpoint.reference()));
             }
             Ok(())
         }
@@ -728,7 +728,9 @@ async fn inspect(args: SnapshotInspectArgs) -> anyhow::Result<()> {
     let Some(member) = args.checkpoint else {
         let info = group.inspect().await?;
         ui::detail_kv("Group", &info.name);
-        ui::detail_kv("Path", &info.path.display().to_string());
+        if let Some(path) = &info.path {
+            ui::detail_kv("Path", &path.display().to_string());
+        }
         ui::detail_kv(
             "Head",
             info.head.as_ref().map(|head| head.as_str()).unwrap_or("-"),
@@ -746,8 +748,10 @@ async fn inspect(args: SnapshotInspectArgs) -> anyhow::Result<()> {
                 "Current Source",
                 source.current_name.as_deref().unwrap_or("-"),
             );
-            ui::detail_kv("Source ID", &source.sandbox_id.to_string());
-            ui::detail_kv("Source Catalog", &source.database_uuid);
+            ui::detail_kv("Source ID", source.sandbox_id.as_deref().unwrap_or("-"));
+            if let Some(catalog) = &source.database_uuid {
+                ui::detail_kv("Source Catalog", catalog);
+            }
         } else {
             ui::detail_kv("Source", "unbound");
         }

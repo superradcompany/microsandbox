@@ -10,7 +10,7 @@ Export methods `save` and `save_to` accept the keyword `compatibility` (`"curren
 
 <span id="group-lifecycle-and-08-migration" />
 
-Use `ctx.snapshots.get(name)` for a history and `ctx.checkpoints.get(id)` for one checkpoint. Both collections retain the selected provider. Cloud supports individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID. An explicit host-volume path restore selects the contents currently at that path.
+Use `ctx.snapshots.get(name)` for a history and `ctx.checkpoints.get(id)` for one checkpoint. Both collections retain the selected provider. Cloud supports disk snapshot groups and individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID or a `group:member` selector. An explicit host-volume path restore selects the contents currently at that path.
 
 ## Sandbox capture
 
@@ -42,7 +42,7 @@ reopened = Microsandbox::Snapshot.get("history")
 
 </Accordion>
 
-Artifact helpers formerly owned by `Snapshot` are now accessed through `Checkpoint`. Existing `Checkpoint`, builder, archive, ID, and verification type names remain; this public object rename does not rewrite persisted artifact IDs. Retained artifact helpers below also cover supported cloud workflows, where local group operations return unsupported.
+Artifact helpers formerly owned by `Snapshot` are now accessed through `Checkpoint`. Existing `Checkpoint`, builder, archive, ID, and verification type names remain; this public object rename does not rewrite persisted artifact IDs. Retained artifact helpers below also cover supported cloud workflows.
 
 ## Snapshot group methods
 
@@ -63,7 +63,7 @@ Open an existing local history directory, including groups captured or imported 
 Microsandbox::Snapshot.get(name) # => Microsandbox::Snapshot
 ```
 
-Open a named local history, including a headless group. Group operations on cloud return unsupported.
+Open a named history, including a headless group.
 
 <span id="group-list" />
 
@@ -313,7 +313,7 @@ A successful return confirms publication and catalog completion. Warnings descri
 group.info # => Hash
 ```
 
-Returns `name`, `path`, optional `head`, `checkpoint_count` and optional `source` as string-keyed hash fields. Head and count come from one protected read. Source fields are `database_uuid`, `sandbox_id`, `recorded_name`, `current_name` and `status`. An unbound group has no source; other statuses are `available`, `missing_sandbox` or `different_catalog`. Availability is observed separately and does not guarantee future capture readiness. A replacement sandbox with the old name never replaces the recorded identity.
+Returns `name`, optional `path` (`nil` on cloud), optional `head`, `checkpoint_count`, and optional `source` as string-keyed hash fields. Head and count come from one protected read. Source fields are optional `database_uuid`, optional `sandbox_id`, `recorded_name`, `current_name`, and `status`. An unbound group has no source; other statuses are `available`, `missing_sandbox`, or `different_catalog`. Availability is observed separately and does not guarantee future capture readiness. A replacement sandbox with the old name never replaces the recorded identity.
 
 `info` preserves Ruby's standard `Object#inspect` diagnostic. Invalid metadata or database failures raise errors; inspection does not change head or manufacture a missing catalog identity. Use `group.get_checkpoint(member)` for immutable checkpoint metadata.
 
