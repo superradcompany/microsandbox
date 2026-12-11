@@ -809,12 +809,13 @@ jobs:
           $ErrorActionPreference = "Stop"
           cargo +stable test -p microsandbox-utils --lib --target ${{ matrix.rust_target }} private_file::
 
-      - name: Test runtime bind rootfs, checkpoints, and storage permissions
+      - name: Test runtime bind rootfs, directory mounts, checkpoints, and storage permissions
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           cargo +stable test --no-default-features --features net,runner -p microsandbox-runtime --lib --target ${{ matrix.rust_target }} -- `
             test_bind_rootfs_backend_exposes_host_file_and_init `
+            test_host_directory_mount_replies_expire_at_once `
             checkpoint::coordinator::tests `
             checkpoint::local_memory::tests `
             checkpoint::migration::namespace::tests `
