@@ -68,10 +68,10 @@ Compatibility-sensitive elements include the header size, byte order, maximum fr
 Evolution rules:
 
 - Keep the outer frame shape stable.
-- Add message types; never remove, rename, or redefine shipped wire types.
+- Add message types; never remove, rename, or redefine shipped wire types (including types or fields shipped in `v*-rc.*` release candidates).
 - Assign every new message type an introduction generation and bump the protocol generation.
-- Make new payload fields optional or defaultable.
-- Do not change a shipped field's meaning or type in place; use a version-specific type and converter for a genuine format break.
+- Prefer additive, generation-bumped messages over mutating existing core payloads (`ExecRequest`, `Ready`, `GuestBootstrap`); any field addition to an existing payload must be optional/defaultable and explicitly approved by a human.
+- Never remove, rename, or change a shipped field's meaning or type in place; use a version-specific type and converter for a genuine format break.
 - Negotiate the lower peer generation and capability-gate every newer operation before sending it.
 - Keep an old codec until the supported compatibility horizon deliberately moves; the current host still understands the pre-0.5 codec and handshake.
 - Make any new flag bit safe for an old relay to ignore, or use a capability-gated message instead.
@@ -82,7 +82,8 @@ Sources and checks:
 - [`crates/protocol/lib/codec.rs`](crates/protocol/lib/codec.rs) defines current framing and validation.
 - [`packages/agent-client/rust/lib/client.rs`](packages/agent-client/rust/lib/client.rs) performs codec detection, version negotiation, and host-side send gating.
 - [`crates/runtime/lib/runner/relay.rs`](crates/runtime/lib/runner/relay.rs) depends on ID ranges and flag semantics without decoding message bodies.
-- [`crates/protocol/tests/schema_snapshot.rs`](crates/protocol/tests/schema_snapshot.rs) freezes the versioned surface and checks append-only message evolution.
+- [`crates/protocol/tests/schema_snapshot.rs`](crates/protocol/tests/schema_snapshot.rs) freezes the versioned message inventory and checks append-only message evolution.
+- [`crates/protocol/tests/payload_schema_snapshot.rs`](crates/protocol/tests/payload_schema_snapshot.rs) freezes core payload struct field names and checks append-only payload evolution.
 - [`scripts/smoke/cli/pre05-running-sandbox-compat.sh`](scripts/smoke/cli/pre05-running-sandbox-compat.sh) exercises a current host against a real pre-0.5 running sandbox.
 
 Required review should include golden encoded payload bytes when serialization changes. Schema snapshots protect the protocol inventory, but they do not freeze every payload's encoded representation.
@@ -311,7 +312,7 @@ SDK/CLI processes from v0.6.4 through v0.6.18 that opened the catalog before an 
 
 Env and workdir changes apply live the same way, so the same race covers them: such an older modify can drop a concurrent live env or workdir change from the copies it rewrites, and recovery requires setting the value again. Older SDK/CLI processes also build exec requests from the saved `config` they read at connect. In their execs a `next_start` env or workdir change still shows before the next start, and a variable removed live stays visible until the sandbox restarts, because they never ask agentd to drop it. Current processes build exec requests from `active_config`, falling back to `config` for sandboxes started without one.
 
-Live env removal needs the guest agent to drop removed variables from new execs. Agents that support it advertise `replace_default_env_version` in their ready frame, and current local SDKs set `ExecRequest.replace_default_env` on every exec. An older agent ignores that unknown field, so a VM started by an older runtime keeps its earlier behavior, and modify plans a removal there as `requires restart` while sets and changes stay live. The runtime lists the secret placeholder keys of the boot environment in the bootstrap, so agentd never drops a placeholder. The capability is a ready-frame field, not a new agent generation, and the launch JSON is unchanged.
+Live exec-default updates use the generation-13 agent RPC `core.exec.defaults.update` / `core.exec.defaults.updated` over the runtime's private guest channel. The runtime advertises this support after the guest handshake. Older runtimes and guests continue to use catalog-backed env sets and workdir changes, and removal of an active boot variable requires restart. The runtime validates the delta with the guest, commits desired and active configuration, and then publishes the same delta to the guest. A failed catalog write sends no guest mutation. An interrupted caller cannot cancel a dispatched runtime update. New execs wait behind the update or receive a retryable refusal if guest acknowledgement is delayed. Unconfirmed publication also prevents pause and capture from recording inconsistent state. Local SDK executions read the selected run's current env and workdir from the active catalog, including destination defaults supplied on full-memory restore. No catalog schema or launch JSON changes are required.
 
 The guest-clock migration adds only a compatibility marker, so older SDKs/CLIs refuse the catalog before dropping `runtime.guest_clock`. It does not change tables, saved settings, or running VM behavior. Rolling back the marker checks raw JSON in both `config` and `active_config`; only absent, null, or explicit `sync` policies are representable by older readers. A non-default or unrecognized policy, or invalid JSON, refuses rollback without rewriting settings or removing the marker. The existing downgrade preflight runs this check before live state is changed.
 
@@ -507,9 +508,13 @@ Observable network behavior is an effective compatibility contract. It includes 
 
 TLS reconnects may use SNI to revalidate an expired DNS binding. A fresh policy-filtered answer must contain the chosen IP before connection policy is rechecked; no prior guest lookup is required. Deferring SYN admission never dials upstream. Non-SNI connections, UDP, ICMP, and ingress still require live bindings. No launch fields, persisted formats, protocols, SDK contracts, or agent/kernel requirements change. Older runtimes retain their previous TTL-expiry behavior.
 
+For local secret substitution on direct plain HTTP or intercepted HTTPS connections, an exact IP allow entry requires the request host to match the original guest destination IP. DNS cache entries cannot authorize a different IP. Plain HTTP still requires per-secret opt-in. Intercepted HTTPS follows the configured upstream certificate verification policy. This check runs in `msb` and uses existing secret configuration. Running sandboxes pick it up when restarted with the updated runtime.
+
 Omitted HTTP denial settings now default to enabled + JSON, including in older payloads and saved configs. Denied requests may return `403` instead of a connection error; callers must check status. Set `deny_response: false` for silent closure or `deny_response_format: text` for legacy bodies and `{host}` substitution. JSON requires the `http_deny_json` runtime capability. Cloud behavior is unchanged. See [denial responses](docs/networking/overview.mdx#what-a-denied-http-request-sees) for message settings and protocol limits.
 
 Network idle sleep is bounded by the existing one-second cleanup deadline and any earlier stack or deferred-close deadline, with packet and proxy events still waking it immediately.
+
+Guest-facing smoltcp TCP relays disable Nagle by default to avoid waiting for a delayed ACK before sending a short segment. Host operators can re-enable Nagle through `network.tcp.nagle` in `config.json` or `managed.json`, which `LocalContext` resolves onto `NetworkSpec.tcp_nagle` / `NetworkConfig.tcp_nagle` on create and restart without baking the host override into persisted sandbox configs. Removing the host setting therefore restores the default on the next restart. The `tcp_nagle` field is omitted when unset/false or when networking is disabled, keeping default launches and saved configs byte-identical for older runtimes. Enabling `network.tcp.nagle` for a networked sandbox requires launch protocol 2 and the `tcp_nagle` runtime capability; older `machine` runtimes and v0.6.x launch contracts refuse the override before launch instead of silently ignoring it. Cloud creation rejects explicit `network.tcp_nagle` overrides rather than dropping them. Older SDKs omit `tcp_nagle`, so supporting runtimes disable Nagle. Agent formats are unchanged.
 
 Sources: [`crates/network/lib/lib.rs`](crates/network/lib/lib.rs), [`crates/network/lib/engine/network.rs`](crates/network/lib/engine/network.rs), and the remaining modules under [`crates/network/lib`](crates/network/lib).
 
@@ -940,25 +945,31 @@ an `UnsupportedError` before restore starts.
 ## Remote context compute selection
 
 The SDK exposes `ComputeType`; `CloudComputeType` remains a deprecated SDK
-re-export for existing callers. The shared HTTP contract type and its serialized
-values are unchanged.
+re-export for existing callers. The canonical serialized compute types are
+`shared` and `performance`; readers and language bindings still accept
+`standard` as an alias for `performance` and emit `performance` on the wire.
+In Rust, `ComputeType::Standard` remains a deprecated associated constant for
+qualified expressions and patterns. `use ComputeType::Standard` imports must
+switch to `Performance`.
 
 Remote contexts optionally capture `ComputeType` for new sandbox creates
-and snapshot restores. The HTTP create body sends `compute: {"type": "standard"}`
-or `compute: {"type": "shared"}` beside the nested `spec`. Unset contexts omit
-`compute`, preserving the server default. Derivation retains the captured choice
-unless explicitly overridden. Existing sandboxes, local launch contracts, saved
-sandbox configuration, catalogs, and snapshot formats are unchanged.
+and snapshot restores. The HTTP create body sends `compute: {"type": "shared"}`
+or `compute: {"type": "performance"}` beside the nested `spec`. Unset contexts
+omit `compute` to use the server default. `CloudCompute` and `CloudComputeType`
+no longer implement `Default`, so `compute: {}` fails `CloudCompute`
+deserialization. Derivation retains the captured choice unless explicitly
+overridden. Existing sandboxes, local launch contracts, saved sandbox
+configuration, catalogs, and snapshot formats are unchanged.
 
 This uses #2058's nested create contract, already supported by the Cloud request
-reader alongside previous flat requests. Servers that only accept flat requests
-cannot accept this candidate's nested create body; deploy the matching server
-first. There is no retry with a flat request or silently omitted compute choice.
-Binding JSON accepts only `standard` and `shared` and rejects compute options on
-local contexts. Older native bindings reject the new `computeType` option as an
-unknown field rather than dropping it. Local SDK/runtime compatibility is
-unaffected by this option; historical runtime validation is separate from the
-HTTP request tests.
+reader alongside previous flat requests. Servers that do not recognize
+`performance` reject explicit `performance` requests, including requests built
+from the legacy `standard` alias. Deploy the matching server first. There is no retry with a flat request or silently
+omitted compute choice. Binding JSON accepts `shared`, `performance`, and the
+legacy `standard` alias, and rejects compute options on local contexts. Older
+native bindings reject the new `computeType` option as an unknown field rather
+than dropping it. Local SDK/runtime compatibility is unaffected by this option;
+historical runtime validation is separate from the HTTP request tests.
 
 ## Remote destination naming
 
@@ -1015,3 +1026,19 @@ New clients and runtimes negotiate `configuration_freeze_resources` before reque
 Snapshot import options accept an optional `maximum_disk_bytes`. The caller chooses the limit; the SDK supplies no default. It counts logical extracted payload and metadata bytes, archive dependencies, sparse holes, and extra installed copies of shared layers. Each declared file-disk capacity must also fit the same limit. Existing parser bounds remain unchanged. Restore and launch preparation remain unlimited. No archive, catalog, or runtime wire format changes.
 
 The released group-based API and legacy `LoadOpts` entry points remain available. Language bindings pass the limit through their existing options. Node and Go reject older native providers before dispatch when a requested limit cannot be enforced; Python and Ruby reject the new keyword on older bindings.
+
+## Automatic host storage for new local literal secrets
+
+New local sandbox creations, restores, branches, and secret modifications automatically stage literal secret values into the host secret store before writing to SQLite, persisting only `SecretSource::Store { reference: "msb-managed/<catalog_uuid>/<owner_uuid>/<entry_uuid>" }` with an empty `value` in `config`, `active_config`, and `caller_config_overrides`. Environment references (`SecretSource::Env`) and user-owned store references remain untouched. Cloud sandboxes are unaffected.
+
+The OS credential store remains the default (`dev.microsandbox.secret` for user-owned references and `dev.microsandbox.managed-secret` for SDK-managed references). Setting `MSB_SECRET_STORE=file` opts into owner-private file storage (`0700` directories, `0600` SHA-256-named files, symlink/reparse-point refusal) under `$MSB_HOME/secrets/{user,managed}/`, outside `sandboxes/*/guest-state/`. Unknown `MSB_SECRET_STORE` values fail closed, and missing or locked stores fail before durable mutation with no plaintext fallback. Public `HostSecretStore`, `msb secret`, non-branch creates, and modifications reject caller-supplied `msb-managed/` references.
+
+Branches clone inherited `msb-managed/` entries into fresh child-owned entries so deleting either sandbox does not break the other. Failed creates and modifications roll back newly staged entries; successful rotations, removals, deferred-rotation restarts, sandbox deletions, and published replacements best-effort delete superseded `msb-managed/` entries once neither desired `config` nor `active_config` references them. User-owned references are never deleted automatically.
+
+Cross-version behavior: no SQLite migration, launch JSON change, or agent protocol change is added. Newer SDKs continue launching older `msb` binaries (v0.6.0+) because `SecretSource::Store` resolves host-side before launch JSON is encoded. Older SDKs and CLIs from `v0.6.4–v0.8.4` that reopen a catalog with `SecretSource::Store` entries fail cleanly (unknown `SecretSource` tag `"store"`), whereas `v0.6.0–v0.6.3` predate `SecretEntry.source` and would deserialize `value: ""` while ignoring `"source"` if they reopened the catalog without downgrade preflight. `crates/db/lib/compat/config.rs` (`requires_downgrade` / `to_previous_version`) now refuses `kind: "store"` secret and proxy references for all downgrade targets `<= 0.8.4`. Existing plaintext rows written by earlier releases remain readable until rotated or explicitly converted with `msb secret migrate` (`LocalContext::migrate_secrets`).
+
+## Explicit migration of legacy local plaintext secrets
+
+`msb secret migrate` (`LocalContext::migrate_secrets`) provides an explicit, idempotent, resumable conversion for pre-existing local catalog rows that still contain inline literal secrets in `config`, `active_config`, or `caller_config_overrides`. Each sandbox row is locked with the shared sandbox transition guard and reloaded before mutating so a concurrent `Sandbox::start` cannot restore plaintext into `active_config`. Each legacy literal entry is written to the destination host secret store (`dev.microsandbox.managed-secret` in OS keyring mode or `$MSB_HOME/secrets/managed/` under `MSB_SECRET_STORE=file`), read-back verified, and persisted via a per-sandbox compare-and-swap SQLite update that recomputes the `caller_config_overrides` config digest (and clears dead, digest-mismatched override blobs that retain plaintext). Failed or concurrently modified rows roll back only their newly written entries and leave SQLite untouched; `SecretSource::Env`, user-owned `SecretSource::Store`, and already-migrated `msb-managed/` entries are preserved untouched unless `--to <keyring|file>` is explicitly requested to target or transfer sandbox-referenced entries to a specific store (without modifying `config.json`).
+
+`--dry-run` previews eligible rows without mutating the store or catalog. Non-dry-run migrations automatically compact the catalog (`VACUUM` followed by `PRAGMA wal_checkpoint(TRUNCATE)`) to reclaim historical pages from `msb.db` and `msb.db-wal`; if an active reader blocks compaction while sandboxes are running, row migrations stay committed and the report sets `compacted: false` with a warning so re-running `msb secret migrate` after stopping sandboxes finishes compaction. Rewriting or compacting the live catalog does not alter external backups, filesystem snapshots, or previously exported artifacts. Converted rows carry standard `kind: "store"` references and remain subject to the `<= 0.8.4` downgrade refusal above. `msb secret migrate` requires a local context and rejects cloud contexts; `msb secret set`, `msb secret remove`, and `msb doctor`'s strictly read-only legacy-secret advisory (resolving the configured local home without repairing file permissions) remain context-independent. Missing-reference lookups stay fail-closed and hint if the reference exists in the alternate host store.

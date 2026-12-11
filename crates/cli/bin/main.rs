@@ -811,7 +811,8 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         header_fields: Some(cfg!(feature = "net")),
         protocols: vec![2, 1],
         required_restore_backing: true,
-        tcp_accept_queue_size: true,
+        tcp_accept_queue_size: cfg!(feature = "net"),
+        tcp_nagle: cfg!(feature = "net"),
         max_inbound_tcp_connections: cfg!(feature = "net"),
         http_deny_message: cfg!(feature = "net"),
         http_deny_json: cfg!(feature = "net"),
@@ -982,9 +983,9 @@ fn supports_destination_selector(command: &Commands) -> bool {
 fn is_backend_independent_command(command: &Commands) -> bool {
     match command {
         Commands::Context(args) => args.command.is_some(),
+        Commands::Secret(args) => !matches!(args.command, secret::SecretCommands::Migrate(_)),
         Commands::SchemaBaseline(_)
         | Commands::Check { .. }
-        | Commands::Secret(_)
         | Commands::Doctor(_)
         | Commands::Update(_)
         | Commands::Downgrade(_)
@@ -1270,6 +1271,9 @@ mod command_tests {
             Cli::try_parse_from(["msb", "completion", "bash"])
                 .unwrap()
                 .command,
+            Cli::try_parse_from(["msb", "secret", "set", "proxy/production"])
+                .unwrap()
+                .command,
             Cli::try_parse_from(["msb", "secret", "remove", "proxy/production"])
                 .unwrap()
                 .command,
@@ -1281,8 +1285,11 @@ mod command_tests {
 
         let context = Cli::try_parse_from(["msb", "context"]).unwrap();
         let create = Cli::try_parse_from(["msb", "create", "alpine:3.19"]).unwrap();
+        let secret_migrate =
+            Cli::try_parse_from(["msb", "secret", "migrate", "--dry-run"]).unwrap();
         assert!(!is_backend_independent_command(&context.command));
         assert!(!is_backend_independent_command(&create.command));
+        assert!(!is_backend_independent_command(&secret_migrate.command));
     }
 
     #[test]

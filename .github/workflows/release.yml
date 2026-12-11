@@ -1164,7 +1164,7 @@ jobs:
   mcp-publish:
     name: Publish MCP server
     needs: [release-context, npm-publish]
-    if: needs.release-context.outputs.publish == 'true'
+    if: needs.release-context.outputs.publish == 'true' && needs.release-context.outputs.channel == 'stable'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

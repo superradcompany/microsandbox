@@ -122,6 +122,10 @@ impl LaunchContract {
             require_tcp_accept_queue_size(msb_path).await?;
         }
 
+        if self.machine && network.tcp_nagle == Some(true) {
+            require_tcp_nagle(msb_path).await?;
+        }
+
         if self.machine
             && matches!(
                 network.outbound_proxy,
@@ -197,6 +201,9 @@ impl LaunchContract {
         }
         if network.tcp_accept_queue_size.is_some() {
             return unsupported("TCP accept queue size");
+        }
+        if network.tcp_nagle == Some(true) {
+            return unsupported("network.tcp_nagle");
         }
         if let Some(limit) = network.max_tcp_connections {
             let Some(cap) = limit.cap() else {
@@ -428,6 +435,7 @@ impl LaunchContract {
             if let Some(fields) = network.as_object_mut() {
                 fields.remove("max_udp_connections");
                 fields.remove("tcp_accept_queue_size");
+                fields.remove("tcp_nagle");
             }
             // Pin the previous default at the boundary; omission on the current contract
             // intentionally has a different meaning and must not broaden an old launch.
@@ -1133,6 +1141,18 @@ async fn require_tcp_accept_queue_size(path: &Path) -> MicrosandboxResult<()> {
         path,
         |capabilities| capabilities.tcp_accept_queue_size,
         "a configurable TCP accept queue size",
+    )
+    .await
+}
+
+/// Probe only when Nagle batching is enabled. `machine` runtimes that predate the field decode
+/// network JSON leniently and would ignore it.
+#[cfg(feature = "net")]
+async fn require_tcp_nagle(path: &Path) -> MicrosandboxResult<()> {
+    require_capability(
+        path,
+        |capabilities| capabilities.tcp_nagle,
+        "network.tcp_nagle",
     )
     .await
 }
@@ -2205,6 +2225,62 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(all(unix, feature = "net"))]
+    #[tokio::test]
+    async fn tcp_nagle_requires_an_explicit_runtime_capability() {
+        use microsandbox_network::config::NetworkConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let machine = LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        };
+        let mut network = NetworkConfig::default();
+        // The default avoids probing, including on an older runtime.
+        machine
+            .require_network_capabilities(&dir.path().join("no-probe"), &network)
+            .await
+            .unwrap();
+
+        network.tcp_nagle = Some(false);
+        machine
+            .require_network_capabilities(&dir.path().join("no-probe"), &network)
+            .await
+            .unwrap();
+
+        network.tcp_nagle = Some(true);
+        let probe_fail = script(dir.path(), "probe-fail-tcp-nagle", "exit 1");
+        assert!(
+            machine
+                .require_network_capabilities(&probe_fail, &network)
+                .await
+                .is_err()
+        );
+        for response in [
+            r#"printf '%s' '{"protocols":[2,1],"multi_tenant":true}'"#,
+            r#"printf '%s' '{"protocols":[2,1],"tcp_nagle":false}'"#,
+            r#"printf '%s' '{"protocols":[1],"tcp_nagle":true}'"#,
+        ] {
+            let path = script(dir.path(), "unsupported-tcp-nagle", response);
+            let error = machine
+                .require_network_capabilities(&path, &network)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("network.tcp_nagle"), "{error}");
+        }
+
+        let path = script(
+            dir.path(),
+            "supports-tcp-nagle",
+            r#"printf '%s' '{"protocols":[2,1],"tcp_nagle":true}'"#,
+        );
+        machine
+            .require_network_capabilities(&path, &network)
+            .await
+            .unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn fs_state_limit_requires_an_explicit_runtime_capability() {
@@ -2370,6 +2446,7 @@ mod tests {
             "storage_reader": true,
             "required_restore_backing": true,
             "tcp_accept_queue_size": true,
+            "tcp_nagle": true,
             "http_deny_message": true,
             "http_deny_json": true,
             "guest_clock": true,
@@ -2450,6 +2527,7 @@ mod tests {
                 "require_tcp_accept_queue_size",
                 require_tcp_accept_queue_size(&path).await.is_ok(),
             );
+            check("require_tcp_nagle", require_tcp_nagle(&path).await.is_ok());
 
             config.spec.network.enabled = true;
             config.spec.network.http.deny_response = true;
@@ -3855,6 +3933,49 @@ mod protocol {
                 .as_object()
                 .unwrap()
                 .contains_key("multi_tenant")
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn legacy_codec_refuses_tcp_nagle_settings() {
+        use microsandbox_network::{ResolvedNetworkConfig, config::NetworkConfig};
+
+        let config = LaunchConfig {
+            network: Some(ResolvedNetworkConfig::new(
+                NetworkConfig {
+                    tcp_nagle: Some(true),
+                    ..Default::default()
+                },
+                None,
+            )),
+            ..Default::default()
+        };
+        assert!(
+            encode_bytes(&config, LEGACY)
+                .unwrap_err()
+                .contains("requires a newer runtime launch contract")
+        );
+        let current = LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&encode_bytes(&config, current).unwrap()).unwrap()["network"]
+                ["config"]["tcp_nagle"],
+            json!(true)
+        );
+        let default = LaunchConfig {
+            network: Some(ResolvedNetworkConfig::new(NetworkConfig::default(), None)),
+            ..Default::default()
+        };
+        let encoded_default = encode_bytes(&default, current).unwrap();
+        assert!(
+            !serde_json::from_slice::<Value>(&encoded_default).unwrap()["network"]["config"]
+                .as_object()
+                .unwrap()
+                .contains_key("tcp_nagle")
         );
     }
 

@@ -324,42 +324,6 @@ pub(crate) fn validate_rlimits(rlimits: &[Rlimit]) -> MicrosandboxResult<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DefaultEnvPolicy {
-    Keep,
-    Replace,
-}
-
-impl DefaultEnvPolicy {
-    pub(crate) fn for_context(backend: &dyn crate::context::Context) -> Self {
-        if replaces_default_env(backend) {
-            Self::Replace
-        } else {
-            Self::Keep
-        }
-    }
-
-    pub(crate) fn replaces_default_env(self) -> bool {
-        matches!(self, Self::Replace)
-    }
-}
-
-/// Whether exec requests from a [`Sandbox`](crate::Sandbox) of this backend ask agentd to drop
-/// boot env defaults the config no longer has. Only local: its config is the one
-/// the VM runs, so its env is complete; a cloud config is the curated spec, which
-/// can leave env out.
-pub(crate) fn replaces_default_env(backend: &dyn crate::context::Context) -> bool {
-    #[cfg(feature = "local")]
-    {
-        backend.as_local().is_some()
-    }
-    #[cfg(not(feature = "local"))]
-    {
-        let _ = backend;
-        false
-    }
-}
-
 impl ExecOutput {
     /// Exit code and success flag of the completed process.
     pub fn status(&self) -> ExitStatus {
@@ -759,7 +723,6 @@ pub(crate) mod agent {
     ) -> MicrosandboxResult<ExecHandle> {
         let client = backend.dial_agent(name, AGENT_CONNECT_TIMEOUT).await?;
         exec_stream_on_connection(
-            backend,
             AgentConnection::fresh(client),
             name,
             config,
@@ -775,35 +738,24 @@ pub(crate) mod agent {
 
     #[cfg(feature = "ssh")]
     pub(crate) async fn exec_stream_on_client(
-        backend: &dyn crate::context::Context,
         client: Arc<AgentClient>,
         name: &str,
         config: &SandboxConfig,
         spec: ExecSessionSpec,
     ) -> MicrosandboxResult<ExecHandle> {
-        exec_stream_on_connection(backend, AgentConnection::shared(client), name, config, spec)
-            .await
+        exec_stream_on_connection(AgentConnection::shared(client), name, config, spec).await
     }
 
     pub(crate) async fn exec_stream_on_connection(
-        backend: &dyn crate::context::Context,
         connection: AgentConnection,
         name: &str,
         config: &SandboxConfig,
         spec: ExecSessionSpec,
     ) -> MicrosandboxResult<ExecHandle> {
-        start_session(
-            super::DefaultEnvPolicy::for_context(backend),
-            connection,
-            name,
-            config,
-            spec,
-        )
-        .await
+        start_session(connection, name, config, spec).await
     }
 
     async fn start_session(
-        default_env: super::DefaultEnvPolicy,
         connection: AgentConnection,
         name: &str,
         config: &SandboxConfig,
@@ -874,7 +826,6 @@ pub(crate) mod agent {
         );
 
         let req = crate::sandbox::build_exec_request_from_spec(crate::sandbox::ExecRequestSpec {
-            default_env,
             config,
             cmd,
             args,
@@ -1947,7 +1898,6 @@ pub(crate) mod agent {
             let config = SandboxConfig::default();
 
             start_session(
-                super::super::DefaultEnvPolicy::Keep,
                 connection,
                 "sandbox",
                 &config,
@@ -2058,7 +2008,6 @@ pub(crate) mod agent {
                 ..Default::default()
             };
             let mut starting = Box::pin(start_session(
-                super::super::DefaultEnvPolicy::Keep,
                 connection,
                 "sandbox",
                 &config,

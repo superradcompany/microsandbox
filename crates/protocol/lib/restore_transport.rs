@@ -22,6 +22,9 @@ pub struct GuestReady {
     /// Private freeze requests may ask for a capacity observation at the acknowledged cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze_resources_version: Option<u8>,
+    /// Supports uncharged private validation and publication of exec defaults.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_exec_defaults: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_observation: Option<InitObservation>,
 }
@@ -97,6 +100,7 @@ impl From<Ready> for GuestReady {
             applied_security_profile: None,
             restore_tcp_reset_version: None,
             freeze_resources_version: None,
+            private_exec_defaults: false,
             init_observation: None,
         }
     }
@@ -121,12 +125,14 @@ mod tests {
         ciborium::into_writer(&legacy, &mut wire).unwrap();
         let decoded: GuestReady = ciborium::from_reader(wire.as_slice()).unwrap();
         assert_eq!(decoded.restore_tcp_reset_version, None);
+        assert!(!decoded.private_exec_defaults);
         assert_eq!(decoded.applied_security_profile, None);
         let capable = GuestReady {
             applied_security_profile: Some(crate::bootstrap::BootstrapSecurityProfile::Restricted),
             public: legacy,
             restore_tcp_reset_version: Some(1),
             freeze_resources_version: Some(1),
+            private_exec_defaults: true,
             init_observation: Some(InitObservation::Builtin),
         };
         wire.clear();

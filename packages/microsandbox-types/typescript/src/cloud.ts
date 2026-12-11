@@ -309,7 +309,7 @@ export type CloudCompute = {
   type: CloudComputeType;
 };
 
-export type CloudComputeType = "standard" | "shared";
+export type CloudComputeType = "shared" | "performance";
 
 export type CloudRootfsSource = {
   "type": "bind";

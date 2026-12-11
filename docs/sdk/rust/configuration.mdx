@@ -216,14 +216,14 @@ let other = remote.to_builder().api_key(other_key).build()?;
 fn compute_type(self, compute_type: ComputeType) -> Self
 ```
 
-Choose `Standard` or `Shared` for new sandboxes and snapshot restores. Omission uses the server default. Existing sandboxes keep their type. See [compute types](/cloud/pricing#choose-a-compute-type).
+Choose `Shared` or `Performance` for new sandboxes and snapshot restores. Omission uses the server default. Existing sandboxes keep their type. See [compute types](/cloud/pricing#choose-a-compute-type).
 
 <Accordion title="Example">
 ```rust
 use microsandbox::{ComputeType, RemoteContext};
 
 let remote = RemoteContext::builder()
-    .compute_type(ComputeType::Shared)
+    .compute_type(ComputeType::Performance)
     .build()?;
 ```
 </Accordion>

@@ -74,9 +74,10 @@ struct BootstrapMobilityState {
 
 impl AgentBootstrapFs {
     pub(crate) fn new() -> io::Result<Self> {
+        // An unlinked init backing cannot survive a host crash, so syncing it
+        // to disk only burns boot latency.
         let mut init_file = tempfile::tempfile()?;
         init_file.write_all(agentd_bytes())?;
-        init_file.sync_data()?;
 
         // The kernel mounts devtmpfs before executing PID 1. Rust may need
         // /dev/null before main when the console has not supplied stdio yet.
