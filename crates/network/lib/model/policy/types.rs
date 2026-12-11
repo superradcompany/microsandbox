@@ -21,28 +21,18 @@
 
 #[cfg(feature = "engine")]
 use std::net::{IpAddr, SocketAddr};
-#[cfg(feature = "engine")]
-use std::time::Duration;
 
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "engine")]
-use crate::engine::dns::forwarder::{DnsForwarder, DnsForwarderHandle};
+use crate::engine::dns::forwarder::{DnsForwarder, DnsForwarderHandle, REVALIDATION_TIMEOUT};
 #[cfg(feature = "engine")]
 use crate::netstack::shared::SharedState;
 
 #[cfg(feature = "engine")]
 use super::destination::{matches_cidr, matches_group};
 use super::name::{DomainName, DomainNameError};
-
-//--------------------------------------------------------------------------------------------------
-// Constants
-//--------------------------------------------------------------------------------------------------
-
-/// How long a reconnect can wait for its DNS check.
-#[cfg(feature = "engine")]
-const REVALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 //--------------------------------------------------------------------------------------------------
 // Types
