@@ -158,6 +158,12 @@ pub struct SandboxConfig {
     /// The existing runtime CMD is unchanged; older records have no such evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) command_provenance: Option<CommandProvenance>,
+    /// One-shot foreground CMD override recorded only in `active_config` for live status display.
+    ///
+    /// Stripped by `clone_for_persistence()` so it never mutates durable sandbox configs,
+    /// snapshot saved configs, forks, or default `msb exec` resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_foreground_command: Option<Vec<String>>,
     /// Reconstruction from a record without command evidence cannot recover original intent.
     /// This guard is local to building; omission in persisted data is still represented by None.
     #[serde(skip)]
@@ -634,6 +640,11 @@ impl SandboxConfig {
         self.manifest_digest.as_deref()
     }
 
+    /// Return the one-shot foreground command override recorded for an active `msb run`, if any.
+    pub fn active_foreground_command(&self) -> Option<&[String]> {
+        self.active_foreground_command.as_deref()
+    }
+
     /// Only a proven omission with unchanged defaults may select a legacy response behavior.
     #[cfg(feature = "net")]
     pub(crate) fn has_implicit_http_defaults(&self) -> bool {
@@ -918,6 +929,7 @@ impl SandboxConfig {
         }
         // Caller overrides are persisted separately from the resolved configuration.
         config.restore_boot_overrides = Default::default();
+        config.active_foreground_command = None;
         config.launch_intent = LaunchIntent::None;
         config.launch_cmd_before_override = None;
         if let Some(tcp_nagle) = config.network_tcp_nagle_before_host_override.take() {
@@ -939,6 +951,20 @@ impl SandboxConfig {
                 *create = None;
             }
         }
+        config
+    }
+
+    /// Return the active-config snapshot persisted while the sandbox is running.
+    ///
+    /// Preserves a one-shot foreground command override so `msb status` reports the command
+    /// actually launched by `msb run` without mutating the durable `config` row.
+    #[cfg(feature = "local")]
+    pub(crate) fn clone_for_active_persistence(&self) -> Self {
+        let mut config = self.clone_for_persistence();
+        config.active_foreground_command = match &self.launch_intent {
+            LaunchIntent::Foreground { command } => command.clone(),
+            _ => self.active_foreground_command.clone(),
+        };
         config
     }
 
@@ -1151,6 +1177,12 @@ impl SandboxConfig {
             .args
             .extend(command.args);
         self.init_owns_workload = true;
+
+        // Preserve a foreground command override for active-config status display before clearing
+        // launch intent, since PID 1 now owns the workload argv.
+        if let LaunchIntent::Foreground { command } = &self.launch_intent {
+            self.active_foreground_command = command.clone();
+        }
 
         // The startup command is now part of PID 1's argv. Clearing launch intent prevents the
         // direct runtime from issuing a duplicate agent exec for a detached invocation.
@@ -1511,6 +1543,7 @@ impl Default for SandboxConfig {
             restored_exec_limits: None,
             init_provenance_unknown: false,
             command_provenance: None,
+            active_foreground_command: None,
             command_provenance_unknown: false,
             environment_provenance: None,
             environment_provenance_unknown: false,
@@ -3526,5 +3559,43 @@ mod layering_tests {
                 .unwrap()
                 .insert(path.to_owned(), value);
         }
+    }
+
+    #[cfg(feature = "local")]
+    #[test]
+    fn active_persistence_retains_foreground_command_without_mutating_durable_config() {
+        let mut config = SandboxConfig::default();
+        config.spec.runtime.entrypoint = Some(vec!["omp".into()]);
+        config.spec.runtime.cmd = Some(vec!["--config".into(), "/default.yml".into()]);
+        config.launch_intent = LaunchIntent::Foreground {
+            command: Some(vec!["acp".into(), "--config".into(), "/overlay.yml".into()]),
+        };
+
+        let durable = config.clone_for_persistence();
+        assert_eq!(durable.active_foreground_command(), None);
+        assert_eq!(
+            durable.spec.runtime.cmd,
+            Some(vec!["--config".into(), "/default.yml".into()])
+        );
+
+        let active = config.clone_for_active_persistence();
+        assert_eq!(
+            active.active_foreground_command(),
+            Some(
+                &[
+                    "acp".to_string(),
+                    "--config".to_string(),
+                    "/overlay.yml".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(
+            active.spec.runtime.cmd,
+            Some(vec!["--config".into(), "/default.yml".into()])
+        );
+        assert_eq!(
+            active.clone_for_persistence().active_foreground_command(),
+            None
+        );
     }
 }
