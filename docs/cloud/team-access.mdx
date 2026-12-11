@@ -1,0 +1,36 @@
+---
+title: Team access
+description: Invite teammates, choose credentials, and configure sign-in for your organization
+icon: "users"
+---
+
+Give each teammate their own account and choose a role for what they need to do. Create organization API keys for workloads that need their own credentials.
+
+## Invite teammates
+
+Admins and owners can invite teammates from [Access → Members](https://dashboard.microsandbox.dev/members). Select **Invite Member**, enter your teammate's email, and choose **Member** or **Admin**.
+
+| Role | Access |
+| --- | --- |
+| Owner | Manage the organization, including other owners and organization deletion. |
+| Admin | Manage members and invitations, revoke API keys, and configure organization security. |
+| Member | Work with sandboxes and other resources, and create organization API keys. |
+| Viewer | Has the lowest access level. Most resource API operations require Member or higher, including listing sandboxes. |
+
+Only owners can change another owner's role or promote an existing member to Owner.
+
+## Choose credentials
+
+| Task | Credential |
+| --- | --- |
+| Connect the SDK or CLI, or run workload automation | Create an organization key in [API Keys](https://dashboard.microsandbox.dev/api-keys). The key represents the organization on endpoints that accept API keys. Copy it when you create it and store it securely. |
+| Make API calls as yourself | Create a token in [Personal access tokens](https://dashboard.microsandbox.dev/account/personal-access-tokens). It follows your current organization memberships and roles. You can set an expiration when you create it. |
+| Open a shell with an SSH client | Register a public key for the sandbox or organization. See [Hosted SSH](/sandboxes/ssh#hosted-ssh) for setup. |
+
+See [Run a cloud sandbox](/cloud/overview#run-a-cloud-sandbox) for CLI and SDK setup and the [API reference](/api-reference/overview#credentials) for bearer authentication and endpoint access.
+
+## Manage sign-in
+
+Admins and owners can open [Settings → Security](https://dashboard.microsandbox.dev/settings/security) to require two-factor authentication for user access to the organization.
+
+To set up single sign-on with an OpenID Connect provider, enter the provider's issuer URL, client ID, client secret, and allowed email domains. Use the redirect URI shown in the dashboard when configuring the provider, and share the organization's SSO login link with your team. People who sign in through SSO with an allowed email domain can join as Members.

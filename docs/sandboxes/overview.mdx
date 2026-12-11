@@ -11,7 +11,7 @@ The security boundary is hardware virtualization, not Linux namespaces. That mak
 
 ## Create a sandbox
 
-The SDK examples use the configured backend and run locally when unset. To run the same examples on cloud, [select the remote backend](/cloud/connect). Existing sandboxes and data stay where you created them.
+The SDK examples use the configured backend and run locally when unset. To run the same examples on cloud, [select the remote backend](/cloud/overview). Existing sandboxes and data stay where you created them.
 
 At minimum, a sandbox needs a name and an image. Everything else has defaults: 1 vCPU, 512 MiB memory, public-only networking, and `/bin/sh` as the default shell.
 
@@ -50,7 +50,7 @@ Sandbox names must be non-empty and no longer than 128 UTF-8 bytes.
 
 ## Common configuration
 
-<Tooltip tip="max_cpus and max_memory are not carried on managed cloud; set the CPU and memory you need at creation and recreate the sandbox to resize."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Managed Cloud does not carry max_cpus or max_memory. Change CPU and memory in the dashboard before the next start."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 <CodeGroup>
 ```typescript TypeScript

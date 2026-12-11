@@ -653,7 +653,7 @@ After a successful apply, this sandbox object uses the config the running VM now
 
 `cpus` and `memory` resize live within the `max_cpus` / `max_memory` ceilings; raising a ceiling requires a restart.
 
-`root_disk_size` grows owned managed and flat ext4 roots live, including checkpoint-backed roots, tmpfs root disks can change in either direction on the next boot, and user-supplied disk images are rejected.
+`root_disk_size` grows owned managed and flat ext4 roots live, including checkpoint-backed roots. Tmpfs root disks can change in either direction on the next boot. User-supplied disk images are rejected.
 
 Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 

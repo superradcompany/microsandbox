@@ -1,0 +1,27 @@
+---
+title: "v0.9.0-rc.2"
+description: "Try the local supervisor and Linux jailer, with fixes for jailed snapshots and clearer setup diagnostics."
+icon: "bolt"
+---
+
+December 8, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.9.0-rc.2) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.9.0-rc.1...v0.9.0-rc.2)
+
+## Highlights
+
+- **Local supervisor.** Keep sandboxes running after the client exits and recover lifecycle work after a supervisor restart. See [Supervisor](/operations/supervisor).
+- **Linux jailer.** Opt into `linux-jail-v1` to confine the host process that runs a microVM. RC.2 improves jailed snapshot and checkpoint handling, recovers exited runs whose cgroups have disappeared, and reports more specific host setup errors. See [Jailer](/operations/jailer).
+
+## Try it
+
+On Apple Silicon macOS or Linux with KVM, use Node.js 22 or later to run the RC in a separate home. Your usual sandbox data and CLI shortcuts stay in place.
+
+```bash
+rc_home=$(mktemp -d "$HOME/.msb-rc.XXXXXX") &&
+  env -u MSB_PATH -u MSB_LIBKRUNFW_PATH \
+  MSB_HOME="$rc_home" \
+  MSB_CONFIG_PATH="$rc_home/config.json" \
+  npx -y microsandbox@0.9.0-rc.2 --local run alpine \
+    -- echo "Hello from a microVM"
+```
+
+The command prints `Hello from a microVM` and removes the sandbox when it exits. The image cache stays in the new directory. For the standalone CLI or Windows, see [Install an exact version](/getting-started/versions#install-an-exact-version).
