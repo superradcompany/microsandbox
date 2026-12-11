@@ -299,6 +299,34 @@ The protected storage layout was introduced in v0.7.12. It is not a new v0.8 mig
 
 When using a release with mount modification, remove or replace the last saved mount of an active named directory volume with a restart, or stop the sandbox before editing it. On Windows, follow the same rule for named disk volumes. Older tools use saved configuration to check whether a volume is in use. Retaining the saved mount until the guest stops protects the volume during a mixed-version upgrade.
 
+## Migrating legacy plaintext secrets
+
+Local sandboxes created before `v0.8.5` persisted literal secret values inline in `msb.db`. Starting in `v0.8.5`, new local literal secrets are stored automatically in the host secret store under the reserved `msb-managed/` namespace, and existing rows continue to work until rotated or migrated.
+
+Use `msb secret migrate` (local backend only; also available via `LocalContext::migrate_secrets` in the Rust SDK) to convert legacy plaintext rows into managed store references and compact `msb.db`:
+
+1. Check whether legacy rows remain without modifying SQLite or the store.
+
+   ```bash
+   msb doctor
+   msb secret migrate --dry-run
+   ```
+
+2. Run the migration (use `--sandbox <NAME>` to migrate one sandbox, or `--to <keyring|file>` to target an explicit store without editing `config.json`).
+
+   ```bash
+   msb secret migrate
+   ```
+
+On headless Linux or CI hosts without a desktop keyring daemon, set `MSB_SECRET_STORE=file` before running `msb secret migrate` and subsequent sandbox operations.
+
+**Data-preservation and compatibility limits:**
+
+- Each migrated entry is written and read-back verified in the host store before its SQLite row is updated; if a sandbox row changes concurrently or is starting, its row is skipped and newly staged managed entries are rolled back.
+- Catalog compaction (`VACUUM` and WAL truncation) runs automatically after migration to reclaim historical pages. If a running sandbox holds the database busy, migrated rows stay committed; stop running sandboxes and re-run `msb secret migrate` to finish compaction.
+- External database backups, snapshots, and exported artifacts created before migration are not modified. Host secret-store entries belong to the local host user and are not transferred by snapshot exports.
+- Pre-`v0.8.5` SDKs and CLIs cannot resolve `SecretSource::Store` references; keep the updated `v0.8.5+` runtime and SDKs once rows are migrated.
+
 ## Returning to an older release
 
 Keep the original backup and runtime pair until the upgrade is verified. Older tools may refuse the catalog, saved settings, or snapshots written by a newer release. Follow the CLI's compatibility checks; replacing a binary alone does not convert stored data.

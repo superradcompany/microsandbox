@@ -786,6 +786,40 @@ mod tests {
     }
 
     #[test]
+    fn local_preparation_applies_user_and_managed_tcp_nagle_policy() {
+        for (user, managed, expected) in [
+            ("{}", "{}", None),
+            (r#"{"network":{"tcp":{"nagle":true}}}"#, "{}", Some(true)),
+            ("{}", r#"{"network":{"tcp":{"nagle":true}}}"#, Some(true)),
+            (
+                r#"{"network":{"tcp":{"nagle":true}}}"#,
+                r#"{"network":{"tcp":{"nagle":false}}}"#,
+                Some(false),
+            ),
+            (
+                r#"{"network":{"tcp":{"nagle":true}}}"#,
+                r#"{"network":{"tcp":{"nagle":null}}}"#,
+                None,
+            ),
+            (
+                r#"{"network":{"tcp":{"nagle":false}}}"#,
+                r#"{"network":{"tcp":{"nagle":true}}}"#,
+                Some(true),
+            ),
+        ] {
+            let layers = BackendConfig::new(
+                serde_json::from_str(user).unwrap(),
+                serde_json::from_str(managed).unwrap(),
+            );
+            let resolved = layers
+                .prepare_for_local_backend(Default::default())
+                .unwrap();
+
+            assert_eq!(resolved.resolved_config().network.tcp.nagle, expected);
+        }
+    }
+
+    #[test]
     fn local_preparation_accepts_private_metrics_and_writeback_leases_only_on_linux() {
         for (field, expected_error) in [
             (

@@ -108,6 +108,12 @@ pub struct NetworkConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_accept_queue_size: Option<TcpAcceptQueueSize>,
 
+    /// Enable Nagle batching on guest-facing TCP relays.
+    /// `None` disables Nagle by default to avoid delayed-ACK stalls.
+    // Omitted when unset so launches that do not ask for it stay byte-identical for older runtimes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_nagle: Option<bool>,
+
     /// Egress and ingress rate limits. `None` means unlimited in both directions.
     #[serde(default)]
     pub rate_limiter: Option<NetworkRateLimiterConfig>,
@@ -348,6 +354,7 @@ impl Default for NetworkConfig {
             max_tcp_connections: None,
             max_udp_connections: None,
             tcp_accept_queue_size: None,
+            tcp_nagle: None,
             max_inbound_tcp_connections: None,
             rate_limiter: None,
             nat64_prefixes: default_nat64_prefixes(),
@@ -993,6 +1000,29 @@ mod connection_limit_tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn tcp_nagle_is_omitted_when_unset_and_round_trips_when_set() {
+        let default = NetworkConfig::default();
+        assert_eq!(default.tcp_nagle, None);
+        assert!(
+            serde_json::to_value(&default)
+                .unwrap()
+                .get("tcp_nagle")
+                .is_none()
+        );
+
+        for value in [false, true] {
+            let config = NetworkConfig {
+                tcp_nagle: Some(value),
+                ..Default::default()
+            };
+            let wire = serde_json::to_value(&config).unwrap();
+            assert_eq!(wire["tcp_nagle"], serde_json::json!(value));
+            let decoded: NetworkConfig = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded.tcp_nagle, Some(value));
         }
     }
 }

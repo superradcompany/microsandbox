@@ -965,6 +965,10 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
         return Err(unsupported("network.nat64_prefixes"));
     }
 
+    if config.spec.network.tcp_nagle.is_some() {
+        return Err(unsupported("network.tcp_nagle (local-only)"));
+    }
+
     let http = &config.spec.network.http;
     // Cloud has no HTTP denial-response configuration. Accept the local defaults
     // so ordinary creation still works; reject enabled custom/legacy settings.
@@ -1582,6 +1586,12 @@ mod tests {
                 }
                 assert_unsupported_config_field(config, "network.http.deny_response (local-only)");
             }
+        }
+
+        for nagle in [true, false] {
+            let mut config = base_cloud_config();
+            config.spec.network.tcp_nagle = Some(nagle);
+            assert_unsupported_config_field(config, "network.tcp_nagle (local-only)");
         }
     }
 

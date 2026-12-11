@@ -161,6 +161,8 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `ssh` | [reference](#ssh) | Host-side SSH session defaults |
 | `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
 | `snapshots` | [reference](#snapshots) | Full snapshot capture and restore limits |
+| `dns` | [reference](#dns) | Host-owned multi-tenant DNS resolvers |
+| `network` | [reference](#network) | Host-owned network settings |
 | `active_profile` | `null` | Default [backend profile](#profiles) name |
 | `allowed_backends` | `null` | Permitted backends: `["local"]`, `["remote"]`, or both; `null` allows both and an empty list is invalid |
 | `profiles` | [reference](#profiles) | Named [backend profiles](/cloud/connect#profiles) |
@@ -515,6 +517,30 @@ Choose resolvers that cannot answer private infrastructure names. An omitted or 
 Single-tenant sandboxes use their existing per-sandbox DNS configuration and overlay precedence. The operator's list applies only in multi-tenant mode.
 
 Restart multi-tenant sandboxes after changing the list.
+
+## `network`
+
+<Tooltip tip="Local runtime networking policy; microsandbox cloud applies its own host network settings."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+By default, guest-facing TCP relays send short segments without waiting for an ACK of earlier data when the TCP window permits, avoiding delayed-ACK stalls. To re-enable Nagle batching for new sandbox starts, set `network.tcp.nagle` in `config.json` or [managed configuration](/enterprise/managed-configuration):
+
+<CodeGroup>
+```json JSON
+{
+  "network": {
+    "tcp": {
+      "nagle": true
+    }
+  }
+}
+```
+</CodeGroup>
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `tcp.nagle` | `null` (`false`) | Enable Nagle batching on guest-facing TCP relays for outbound replies and locally published TCP ports. Requires a runtime that supports `tcp_nagle` when set to `true`. |
+
+Restart running sandboxes after changing this setting so new networks pick it up.
 
 ## `profiles`
 

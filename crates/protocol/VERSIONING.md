@@ -120,7 +120,7 @@ Retiring JSON operations requires a separate supported-version decision. Even af
 
 1. **One version number** (the generation), agreed once at the handshake.
 2. **The binary frame header never changes shape.** A negotiated generation may add a body format selected by an exclusive flag, but old peers are never sent that format.
-3. **New fields on an existing message are optional**, so old and new can ignore or default what they don't know. A message introduced in a new generation may define its own required fields.
+3. **Prefer additive, generation-bumped message types over modifying existing payload shapes.** Do not remove, rename, retype, or repurpose fields on shipped payloads — including any field that has appeared in a `v*` or `v*-rc.*` release-candidate tag. Adding even an optional field (`#[serde(default)]`) to an existing core payload (`ExecRequest`, `Ready`, `GuestBootstrap`, control, or supervisor payloads) requires explicit human approval and must never piggyback cross-cutting state onto a per-operation message. A message introduced in a new generation may define its own required fields.
 4. **New kinds of message and body format are only ever added, never removed or redefined**, and each records the generation it arrived in.
 5. **The host checks the agreed version before sending** anything new, so unsupported features
    fail cleanly and alone.

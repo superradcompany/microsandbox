@@ -259,6 +259,7 @@ impl LocalContext {
         // Reject caller-supplied msb-managed/ references before any restore staging or catalog work.
         ManagedSecretRefs::verify_create_inputs(&config, config.branch_source.is_some())?;
         config.apply_rootfs_defaults(&self.config().sandbox_defaults.oci)?;
+        self.resolve_tcp_config(&mut config);
         super::super::host_paths::resolve_host_paths(&mut config)?;
 
         let timing_name = config.spec.name.clone();
@@ -593,8 +594,13 @@ impl LocalContext {
 
                     // Capture resolves automatic nesting to its actual execution mode. Recheck
                     // managed policy before publishing or launching the child, as for archives.
+                    let caller_tcp_nagle = config.network_tcp_nagle_before_host_override;
                     config = SandboxBuilder::from(config.clone())
                         .finish(Some(&self.inner.config), None)?;
+                    if let Some(tcp_nagle) = caller_tcp_nagle {
+                        config.spec.network.tcp_nagle = tcp_nagle;
+                    }
+                    self.resolve_tcp_config(&mut config);
                     launch_contract::validate_runtime_config(&config, self.config()).await?;
 
                     Some(pin)

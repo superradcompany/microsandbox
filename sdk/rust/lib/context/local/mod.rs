@@ -23,6 +23,7 @@ mod database;
 mod dispatch;
 pub(crate) mod host_paths;
 mod metrics_lookup;
+mod network_policy;
 mod sandbox;
 mod secrets;
 #[cfg(test)]
