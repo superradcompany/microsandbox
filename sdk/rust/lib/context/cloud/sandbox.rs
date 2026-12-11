@@ -957,8 +957,8 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
         return Err(unsupported("network.nat64_prefixes"));
     }
 
-    if config.spec.network.tcp.nagle.is_some() {
-        return Err(unsupported("network.tcp.nagle (local-only)"));
+    if config.spec.network.tcp_nagle.is_some() {
+        return Err(unsupported("network.tcp_nagle (local-only)"));
     }
 
     let http = &config.spec.network.http;
@@ -1580,8 +1580,8 @@ mod tests {
 
         for nagle in [true, false] {
             let mut config = base_cloud_config();
-            config.spec.network.tcp.nagle = Some(nagle);
-            assert_unsupported_config_field(config, "network.tcp.nagle (local-only)");
+            config.spec.network.tcp_nagle = Some(nagle);
+            assert_unsupported_config_field(config, "network.tcp_nagle (local-only)");
         }
     }
 
