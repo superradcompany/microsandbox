@@ -98,7 +98,7 @@ Running sandboxes pick up changes to the host's default DNS servers. Set `namese
 
 On Linux, a running sandbox checks the host's resolver file on demand, up to once every five seconds. It can check sooner if all current resolvers stop responding.
 
-Nameservers can be IP addresses, hostnames, or either form with a port. microsandbox resolves hostnames once when the sandbox starts.
+Nameservers can be IP addresses, hostnames, or either form with a port from 1 to 65535. microsandbox resolves hostnames once when the sandbox starts.
 
 microsandbox tries resolvers in order. A timeout or connection failure moves to the next resolver. DNS responses such as `SERVFAIL` and `REFUSED` do not. Each unreachable resolver can delay the query by up to `query_timeout_ms`.
 
