@@ -1599,16 +1599,16 @@ fn apply_network(
 
     // Connection ceiling.
     if let Some(max) = net.max_tcp_connections {
-        builder = builder.network(move |n| n.max_tcp_connections(max));
+        builder = builder.network(move |n| n.tcp(move |t| t.max_connections(max)));
     }
     if let Some(max) = net.max_udp_connections {
-        builder = builder.network(move |n| n.max_udp_connections(max));
+        builder = builder.network(move |n| n.udp(move |u| u.max_connections(max)));
     }
     if let Some(value) = net.max_inbound_tcp_connections {
-        builder = builder.network(move |n| n.max_inbound_tcp_connections(value));
+        builder = builder.network(move |n| n.tcp(move |t| t.max_inbound_connections(value)));
     }
     if let Some(size) = net.tcp_accept_queue_size {
-        builder = builder.network(move |n| n.tcp_accept_queue_size(size));
+        builder = builder.network(move |n| n.tcp(move |t| t.accept_queue_size(size)));
     }
 
     // Strict hostname policy.
@@ -8154,8 +8154,8 @@ mod tests {
             panic!("apply_network rejected a valid accept queue size");
         };
         let config = builder.build().await.unwrap();
-        assert_eq!(config.spec.network.tcp_accept_queue_size, Some(4096));
-        assert_eq!(config.spec.network.max_inbound_tcp_connections, Some(0));
+        assert_eq!(config.spec.network.tcp.accept_queue_size, Some(4096));
+        assert_eq!(config.spec.network.tcp.max_inbound_connections, Some(0));
     }
 
     #[tokio::test]

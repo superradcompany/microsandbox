@@ -24,7 +24,7 @@ use crate::domain::{
     RootfsSource, SandboxPolicy, SandboxResources, SandboxRuntimeOptions, SandboxSpec,
     SecurityProfile, TransparentHugePagePolicy, VsockSpec,
 };
-use crate::{TypesError, TypesResult};
+use crate::{TcpConfig, TypesError, TypesResult, UdpConfig};
 
 mod modify;
 mod modify_plan;
@@ -567,12 +567,16 @@ impl CloudSandboxSpec {
             tls: None,
             strict: self.network.strict,
             secrets: self.network.secrets.map(Into::into),
-            max_tcp_connections: self.network.max_tcp_connections,
-            max_udp_connections: self.network.max_udp_connections,
-            // Tunes published-port listeners, and the cloud spec publishes no ports.
-            tcp_accept_queue_size: None,
-            tcp_nagle: None,
-            max_inbound_tcp_connections: None,
+            // Inbound caps, accept queue size, and Nagle are local-only.
+            tcp: TcpConfig {
+                max_connections: self.network.max_tcp_connections,
+                max_inbound_connections: None,
+                accept_queue_size: None,
+                nagle: None,
+            },
+            udp: UdpConfig {
+                max_connections: self.network.max_udp_connections,
+            },
             rate_limiter: None,
             nat64_prefixes: NetworkSpec::default().nat64_prefixes,
             trust_host_cas: false,
@@ -642,8 +646,8 @@ impl From<SandboxSpec> for CloudCreateSandboxRequest {
                 policy: spec.network.policy,
                 secrets: spec.network.secrets.map(Into::into),
                 strict: spec.network.strict,
-                max_tcp_connections: spec.network.max_tcp_connections,
-                max_udp_connections: spec.network.max_udp_connections,
+                max_tcp_connections: spec.network.tcp.max_connections,
+                max_udp_connections: spec.network.udp.max_connections,
             },
             init: spec.init,
             security_profile: spec.security_profile,

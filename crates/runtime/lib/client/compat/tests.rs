@@ -264,10 +264,10 @@ fn legacy_connection_limits_keep_previous_version_budgets_and_refuse_ambiguous_z
                 };
                 let network = launch.network.unwrap();
                 assert_eq!(
-                    network.config().max_tcp_connections,
+                    network.config().tcp.max_connections,
                     Some(ConnectionLimit::from(expected)),
                 );
-                assert_eq!(network.config().max_udp_connections, Some(256.into()));
+                assert_eq!(network.config().udp.max_connections, Some(256.into()));
             }
         }
         for requested in [json!(0), json!(4097), json!(-1), json!("unlimited")] {
@@ -300,11 +300,11 @@ fn current_launch_keeps_new_connection_limit_semantics() {
         let launch = decode(&value).unwrap();
         let network = launch.network.unwrap();
         assert_eq!(
-            network.config().max_tcp_connections,
+            network.config().tcp.max_connections,
             requested.map(ConnectionLimit::from),
         );
         assert_eq!(
-            network.config().max_udp_connections,
+            network.config().udp.max_connections,
             requested.map(ConnectionLimit::from)
         );
     }
@@ -318,7 +318,7 @@ fn resolved_network_preserves_policy_and_refuses_unavailable_features() {
         json!({"config":{"enabled":false,"max_connections":12},"outbound_proxy":null});
     let net = decode(&value).unwrap().network.unwrap();
     assert!(!net.config().enabled);
-    assert_eq!(net.config().max_tcp_connections, Some(12.into()));
+    assert_eq!(net.config().tcp.max_connections, Some(12.into()));
     value["network"]["outbound_proxy"] = json!({"secret":"secret-marker"});
     let err = decode(&value).unwrap_err();
     assert!(!err.contains("secret-marker"));

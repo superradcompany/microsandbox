@@ -532,18 +532,38 @@ impl PatchField {
         })
     }
 
-    fn serde_attributes(&self, patch: &Ident) -> proc_macro2::TokenStream {
+    fn serde_attributes(
+        &self,
+        patch: &Ident,
+        custom_deserialize: bool,
+    ) -> proc_macro2::TokenStream {
         if self.transient {
             return quote! { #[serde(skip)] };
         }
-        let attrs = &self.serde_attrs;
+        let attrs: Vec<_> = if custom_deserialize {
+            self.serde_attrs
+                .iter()
+                .filter(|attr| {
+                    attr.parse_args::<syn::Meta>()
+                        .is_ok_and(|meta| !meta.path().is_ident("alias"))
+                })
+                .collect()
+        } else {
+            self.serde_attrs.iter().collect()
+        };
         if self.serde_lossless && self.merge.is_some() {
+            if custom_deserialize {
+                return quote! { #(#attrs)* #[serde(skip_serializing_if = "Option::is_none")] };
+            }
             return quote! { #(#attrs)* #[serde(default, skip_serializing_if = "Option::is_none")] };
         }
         if let Some(nested) = &self.nested_patch
             && !self.nested_optional
         {
             let is_empty = format!("{nested}::is_empty");
+            if custom_deserialize {
+                return quote! { #(#attrs)* #[serde(skip_serializing_if = #is_empty)] };
+            }
             return quote! { #(#attrs)* #[serde(default, skip_serializing_if = #is_empty)] };
         }
         let serialize = if self.adapter.is_some() {
@@ -554,6 +574,13 @@ impl PatchField {
         } else {
             quote! {}
         };
+        if custom_deserialize {
+            return quote! {
+                #(#attrs)*
+                #serialize
+                #[serde(skip_serializing_if = "Option::is_none")]
+            };
+        }
         let function = if self.adapter.is_some() {
             format!("{patch}::deserialize_{}", self.ident)
         } else if self.merge.is_some() {
@@ -577,28 +604,33 @@ impl PatchField {
         }
     }
 
-    fn serde_adapter(&self) -> Option<proc_macro2::TokenStream> {
+    fn serde_adapter(&self, custom_deserialize: bool) -> Option<proc_macro2::TokenStream> {
         let adapter = self.adapter.as_ref()?;
         let ty = &self.ty;
         let method = format_ident!("deserialize_{}", self.ident);
         let serialize = format_ident!("serialize_{}", self.ident);
         // Adapters belong to the original value; the outer option records field presence.
         // Wrapping nullable values allows null even when the wire adapter uses a sentinel (e.g. 0).
-        let decode = if self.option_inner.is_some() {
-            let path = quote!(#adapter).to_string();
+        let decode_fn = (!custom_deserialize).then(|| {
+            let decode = if self.option_inner.is_some() {
+                let path = quote!(#adapter).to_string();
+                quote! {
+                    #[derive(::serde::Deserialize)]
+                    struct Adapted(#[serde(with = #path)] #ty);
+                    <Option<Adapted> as ::serde::Deserialize>::deserialize(deserializer)
+                        .map(|value| Some(value.and_then(|value| value.0)))
+                }
+            } else {
+                quote! { #adapter::deserialize(deserializer).map(Some) }
+            };
             quote! {
-                #[derive(::serde::Deserialize)]
-                struct Adapted(#[serde(with = #path)] #ty);
-                <Option<Adapted> as ::serde::Deserialize>::deserialize(deserializer)
-                    .map(|value| Some(value.and_then(|value| value.0)))
+                fn #method<'de, D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Option<#ty>, D::Error> {
+                    #decode
+                }
             }
-        } else {
-            quote! { #adapter::deserialize(deserializer).map(Some) }
-        };
+        });
         Some(quote! {
-            fn #method<'de, D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Option<#ty>, D::Error> {
-                #decode
-            }
+            #decode_fn
 
             fn #serialize<S: ::serde::Serializer>(value: &Option<#ty>, serializer: S) -> Result<S::Ok, S::Error> {
                 match value {
@@ -625,6 +657,7 @@ pub(crate) fn expand_config_patch(input: DeriveInput) -> syn::Result<proc_macro2
     let patch_ident = format_ident!("{}Patch", input.ident);
     let mut deserialize = false;
     let mut serde_lossless = false;
+    let mut custom_deserialize = false;
     for attr in &input.attrs {
         if !attr.path().is_ident("config_patch") {
             continue;
@@ -637,6 +670,10 @@ pub(crate) fn expand_config_patch(input: DeriveInput) -> syn::Result<proc_macro2
             }
             if meta.path.is_ident("serde") {
                 deserialize = true;
+                return Ok(());
+            }
+            if meta.path.is_ident("custom_deserialize") {
+                custom_deserialize = true;
                 return Ok(());
             }
             Err(meta.error("unsupported struct-level config_patch option"))
@@ -665,13 +702,20 @@ pub(crate) fn expand_config_patch(input: DeriveInput) -> syn::Result<proc_macro2
         .collect::<syn::Result<Vec<_>>>()?;
 
     let patch_fields = fields.iter().map(|field| {
-        let attrs = deserialize.then(|| field.serde_attributes(&patch_ident));
+        let attrs = deserialize.then(|| field.serde_attributes(&patch_ident, custom_deserialize));
         let declaration = field.declaration();
         quote! { #attrs #declaration }
     });
-    let serde_derive =
-        deserialize.then(|| quote! { #[derive(::serde::Serialize, ::serde::Deserialize)] });
-    let adapters = fields.iter().filter_map(PatchField::serde_adapter);
+    let serde_derive = deserialize.then(|| {
+        if custom_deserialize {
+            quote! { #[derive(::serde::Serialize)] }
+        } else {
+            quote! { #[derive(::serde::Serialize, ::serde::Deserialize)] }
+        }
+    });
+    let adapters = fields
+        .iter()
+        .filter_map(|field| field.serde_adapter(custom_deserialize));
     let is_empty = deserialize.then(|| {
         let checks = fields.iter().map(PatchField::is_empty);
         quote! {

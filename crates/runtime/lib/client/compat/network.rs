@@ -72,7 +72,7 @@ impl Network {
         if limit > 4096 {
             return Err("legacy network connection limit exceeds 4096".into());
         }
-        if config.max_udp_connections.is_some() {
+        if config.max_udp_connections.is_some() || config.network.udp.max_connections.is_some() {
             return Err("UDP connection limits require the current launch contract".into());
         }
         let mut network = config.network;
@@ -86,8 +86,8 @@ impl Network {
         } else {
             limit
         };
-        network.max_tcp_connections = Some((limit as usize).into());
-        network.max_udp_connections = Some(256.into());
+        network.tcp.max_connections = Some((limit as usize).into());
+        network.udp.max_connections = Some(256.into());
         Ok(ResolvedNetworkConfig::new(network, outbound_proxy))
     }
 }

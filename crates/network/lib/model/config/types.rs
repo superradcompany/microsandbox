@@ -49,77 +49,83 @@ pub struct InvalidTcpAcceptQueueSize {
     pub value: u32,
 }
 
+/// TCP relay and connection settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TcpConfig {
+    /// TCP connection cap. `None` uses the deployment profile's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<ConnectionLimit>,
+
+    /// Active inbound TCP connection cap across published ports. Omitted uses the runtime default; zero is unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_inbound_connections: Option<ConnectionLimit>,
+
+    /// Accept-queue depth for published TCP port listeners. `None` uses [`TcpAcceptQueueSize::DEFAULT`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accept_queue_size: Option<TcpAcceptQueueSize>,
+
+    /// Enable Nagle batching on guest-facing TCP relays.
+    /// `None` disables Nagle by default to avoid delayed-ACK stalls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nagle: Option<bool>,
+}
+
+/// UDP relay settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UdpConfig {
+    /// UDP relay session cap. Omitted is unlimited for single-tenant and 1024 for multi-tenant; zero means unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<ConnectionLimit>,
+}
+
 /// Complete network configuration for a sandbox.
 ///
 /// Narrowed for the smoltcp in-process engine. Gateway, prefix length, and
 /// other host-backend details are engine internals derived from the sandbox
 /// slot — the user only specifies what matters: interface overrides, ports,
 /// policy, DNS, TLS, and connection limits.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct NetworkConfig {
     /// Whether networking is enabled for this sandbox.
-    #[serde(default = "default_true")]
     pub enabled: bool,
 
     /// Guest interface overrides. Unset fields derived from sandbox slot.
-    #[serde(default)]
     pub interface: InterfaceOverrides,
 
     /// Host → guest port mappings.
-    #[serde(default)]
     pub ports: Vec<PublishedPort>,
 
     /// Egress/ingress policy rules.
-    #[serde(default)]
     pub policy: NetworkPolicy,
 
     /// DNS interception and filtering settings.
-    #[serde(default)]
     pub dns: DnsConfig,
 
     /// TLS interception settings.
-    #[serde(default)]
     pub tls: TlsConfig,
 
     /// Require hostname-based policy allows to use inspectable application authority. Enabled by default.
-    #[serde(default = "default_true")]
     pub strict: bool,
 
     /// Secret injection settings.
-    #[serde(default)]
     pub secrets: SecretsConfig,
 
-    /// TCP connection cap. `None` uses the deployment profile's default.
-    #[serde(default)]
-    // Keep saved configurations readable by releases that predate the TCP-specific name.
-    #[serde(rename = "max_connections", alias = "max_tcp_connections")]
-    pub max_tcp_connections: Option<ConnectionLimit>,
-
-    /// Active inbound TCP connection cap across published ports. Omitted uses the runtime default; zero is unlimited.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_inbound_tcp_connections: Option<ConnectionLimit>,
-
-    /// UDP relay session cap. Omitted is unlimited for single-tenant and 1024 for multi-tenant; zero means unlimited.
-    #[serde(default)]
-    pub max_udp_connections: Option<ConnectionLimit>,
-
-    /// Accept-queue depth for published TCP port listeners. `None` uses [`TcpAcceptQueueSize::DEFAULT`].
+    /// TCP relay and connection settings.
     // Omitted when unset so launches that do not ask for it stay byte-identical for older runtimes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tcp_accept_queue_size: Option<TcpAcceptQueueSize>,
+    #[serde(skip_serializing_if = "TcpConfig::is_default")]
+    pub tcp: TcpConfig,
 
-    /// Enable Nagle batching on guest-facing TCP relays.
-    /// `None` disables Nagle by default to avoid delayed-ACK stalls.
+    /// UDP relay settings.
     // Omitted when unset so launches that do not ask for it stay byte-identical for older runtimes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tcp_nagle: Option<bool>,
+    #[serde(skip_serializing_if = "UdpConfig::is_default")]
+    pub udp: UdpConfig,
 
     /// Egress and ingress rate limits. `None` means unlimited in both directions.
-    #[serde(default)]
     pub rate_limiter: Option<NetworkRateLimiterConfig>,
 
     /// NAT64 `/96` prefixes for policy classification.
-    #[serde(default = "default_nat64_prefixes")]
     pub nat64_prefixes: Vec<Ipv6Network>,
 
     /// Ship the host's trusted root CAs into the guest at boot so outbound
@@ -128,18 +134,15 @@ pub struct NetworkConfig {
     /// the host but not shipped in the Mozilla root bundle the guest OS
     /// uses. Opt-in: host trust is not copied into the guest unless
     /// this is explicitly enabled. Default: false.
-    #[serde(default)]
     pub trust_host_cas: bool,
 
     /// HTTP denial response settings.
-    #[serde(default)]
     pub http: HttpConfig,
 
     /// Proxy that all outbound sandbox connections are dialed through.
     ///
     /// Applies to TLS-intercepted and bypassed/plain TCP traffic. SOCKS5 also
     /// relays non-DNS UDP; SOCKS4 and HTTP CONNECT block it.
-    #[serde(default)]
     pub outbound_proxy: Option<OutboundProxy>,
 }
 
@@ -277,6 +280,20 @@ impl TcpAcceptQueueSize {
     }
 }
 
+impl TcpConfig {
+    /// Whether every TCP setting uses its built-in default.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+impl UdpConfig {
+    /// Whether every UDP setting uses its built-in default.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 impl MultiTenantConfig {
     /// Whether every operator setting uses its built-in default.
     pub fn is_default(&self) -> bool {
@@ -351,17 +368,129 @@ impl Default for NetworkConfig {
             tls: TlsConfig::default(),
             strict: true,
             secrets: SecretsConfig::default(),
-            max_tcp_connections: None,
-            max_udp_connections: None,
-            tcp_accept_queue_size: None,
-            tcp_nagle: None,
-            max_inbound_tcp_connections: None,
+            tcp: TcpConfig::default(),
+            udp: UdpConfig::default(),
             rate_limiter: None,
             nat64_prefixes: default_nat64_prefixes(),
             trust_host_cas: false,
             http: HttpConfig::default(),
             outbound_proxy: None,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for NetworkConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawNetworkConfig {
+            #[serde(default = "default_true")]
+            enabled: bool,
+            #[serde(default)]
+            interface: InterfaceOverrides,
+            #[serde(default)]
+            ports: Vec<PublishedPort>,
+            #[serde(default)]
+            policy: NetworkPolicy,
+            #[serde(default)]
+            dns: DnsConfig,
+            #[serde(default)]
+            tls: TlsConfig,
+            #[serde(default = "default_true")]
+            strict: bool,
+            #[serde(default)]
+            secrets: SecretsConfig,
+            // Legacy flat transport fields accepted from older SDKs and saved configs.
+            #[serde(default, rename = "max_connections", alias = "max_tcp_connections")]
+            legacy_max_connections: Option<ConnectionLimit>,
+            #[serde(default, rename = "max_inbound_tcp_connections")]
+            legacy_max_inbound_connections: Option<ConnectionLimit>,
+            #[serde(default, rename = "max_udp_connections")]
+            legacy_max_udp_connections: Option<ConnectionLimit>,
+            #[serde(default, rename = "tcp_accept_queue_size")]
+            legacy_accept_queue_size: Option<TcpAcceptQueueSize>,
+            #[serde(default, rename = "tcp_nagle")]
+            legacy_tcp_nagle: Option<bool>,
+            #[serde(default)]
+            tcp: TcpConfig,
+            #[serde(default)]
+            udp: UdpConfig,
+            #[serde(default)]
+            rate_limiter: Option<NetworkRateLimiterConfig>,
+            #[serde(default = "default_nat64_prefixes")]
+            nat64_prefixes: Vec<Ipv6Network>,
+            #[serde(default)]
+            trust_host_cas: bool,
+            #[serde(default)]
+            http: HttpConfig,
+            #[serde(default)]
+            outbound_proxy: Option<OutboundProxy>,
+        }
+
+        let raw = RawNetworkConfig::deserialize(deserializer)?;
+        let mut tcp = raw.tcp;
+        let mut udp = raw.udp;
+
+        if let Some(legacy) = raw.legacy_max_connections {
+            if tcp.max_connections.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `max_connections` and `tcp.max_connections`",
+                ));
+            }
+            tcp.max_connections = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_max_inbound_connections {
+            if tcp.max_inbound_connections.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `max_inbound_tcp_connections` and `tcp.max_inbound_connections`",
+                ));
+            }
+            tcp.max_inbound_connections = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_accept_queue_size {
+            if tcp.accept_queue_size.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `tcp_accept_queue_size` and `tcp.accept_queue_size`",
+                ));
+            }
+            tcp.accept_queue_size = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_tcp_nagle {
+            if tcp.nagle.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `tcp_nagle` and `tcp.nagle`",
+                ));
+            }
+            tcp.nagle = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_max_udp_connections {
+            if udp.max_connections.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `max_udp_connections` and `udp.max_connections`",
+                ));
+            }
+            udp.max_connections = Some(legacy);
+        }
+
+        Ok(Self {
+            enabled: raw.enabled,
+            interface: raw.interface,
+            ports: raw.ports,
+            policy: raw.policy,
+            dns: raw.dns,
+            tls: raw.tls,
+            strict: raw.strict,
+            secrets: raw.secrets,
+            tcp,
+            udp,
+            rate_limiter: raw.rate_limiter,
+            nat64_prefixes: raw.nat64_prefixes,
+            trust_host_cas: raw.trust_host_cas,
+            http: raw.http,
+            outbound_proxy: raw.outbound_proxy,
+        })
     }
 }
 
@@ -812,57 +941,80 @@ mod connection_limit_tests {
     #[test]
     fn published_tcp_limits_preserve_intent_through_saved_spec() {
         for cap in [None, Some(0), Some(4096)] {
-            let wire = serde_json::json!({"max_inbound_tcp_connections": cap});
-            let config: NetworkConfig = serde_json::from_value(wire).unwrap();
-            let spec: microsandbox_types::NetworkSpec =
-                serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
-            assert_eq!(spec.max_inbound_tcp_connections, cap);
-            let back: NetworkConfig =
-                serde_json::from_value(serde_json::to_value(spec).unwrap()).unwrap();
-            assert_eq!(
-                back.max_inbound_tcp_connections,
-                cap.map(ConnectionLimit::from)
-            );
+            for wire in [
+                serde_json::json!({"max_inbound_tcp_connections": cap}),
+                serde_json::json!({"tcp": {"max_inbound_connections": cap}}),
+            ] {
+                let config: NetworkConfig = serde_json::from_value(wire).unwrap();
+                let spec: microsandbox_types::NetworkSpec =
+                    serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+                assert_eq!(spec.tcp.max_inbound_connections, cap);
+                let back: NetworkConfig =
+                    serde_json::from_value(serde_json::to_value(spec).unwrap()).unwrap();
+                assert_eq!(
+                    back.tcp.max_inbound_connections,
+                    cap.map(ConnectionLimit::from)
+                );
+            }
         }
 
         let omitted = serde_json::to_value(NetworkConfig::default()).unwrap();
+        assert!(omitted.get("tcp").is_none());
         assert!(omitted.get("max_inbound_tcp_connections").is_none());
     }
 
     #[test]
     fn wire_connection_limits_preserve_default_and_unlimited_through_spec() {
         for requested in [None, Some(0), Some(64), Some(4096)] {
-            let config: NetworkConfig =
-                serde_json::from_value(serde_json::json!({"max_connections": requested})).unwrap();
-            assert_eq!(
-                config.max_tcp_connections,
-                requested.map(ConnectionLimit::from)
-            );
-            let spec: microsandbox_types::NetworkSpec =
-                serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
-            assert_eq!(spec.max_tcp_connections, requested);
-            let back: NetworkConfig =
-                serde_json::from_value(serde_json::to_value(spec).unwrap()).unwrap();
-            assert_eq!(back.max_tcp_connections, config.max_tcp_connections);
+            for wire in [
+                serde_json::json!({"max_connections": requested}),
+                serde_json::json!({"tcp": {"max_connections": requested}}),
+            ] {
+                let config: NetworkConfig = serde_json::from_value(wire).unwrap();
+                assert_eq!(
+                    config.tcp.max_connections,
+                    requested.map(ConnectionLimit::from)
+                );
+                let spec: microsandbox_types::NetworkSpec =
+                    serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+                assert_eq!(spec.tcp.max_connections, requested);
+                let back: NetworkConfig =
+                    serde_json::from_value(serde_json::to_value(spec).unwrap()).unwrap();
+                assert_eq!(back.tcp.max_connections, config.tcp.max_connections);
+            }
         }
     }
 
     #[test]
     fn wire_udp_connection_limits_preserve_default_and_unlimited_through_spec() {
         for requested in [None, Some(0), Some(64), Some(4096)] {
-            let config: NetworkConfig =
-                serde_json::from_value(serde_json::json!({"max_udp_connections": requested}))
-                    .unwrap();
-            assert_eq!(
-                config.max_udp_connections,
-                requested.map(ConnectionLimit::from)
-            );
-            let spec: microsandbox_types::NetworkSpec =
-                serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
-            assert_eq!(spec.max_udp_connections, requested);
-            let back: NetworkConfig =
-                serde_json::from_value(serde_json::to_value(spec).unwrap()).unwrap();
-            assert_eq!(back.max_udp_connections, config.max_udp_connections);
+            for wire in [
+                serde_json::json!({"max_udp_connections": requested}),
+                serde_json::json!({"udp": {"max_connections": requested}}),
+            ] {
+                let config: NetworkConfig = serde_json::from_value(wire).unwrap();
+                assert_eq!(
+                    config.udp.max_connections,
+                    requested.map(ConnectionLimit::from)
+                );
+                let serialized = serde_json::to_value(&config).unwrap();
+                match requested {
+                    Some(value) => {
+                        assert_eq!(serialized["udp"]["max_connections"], value);
+                        assert!(serialized.get("max_udp_connections").is_none());
+                    }
+                    None => {
+                        assert!(serialized.get("udp").is_none());
+                        assert!(serialized.get("max_udp_connections").is_none());
+                    }
+                }
+                let spec: microsandbox_types::NetworkSpec =
+                    serde_json::from_value(serialized).unwrap();
+                assert_eq!(spec.udp.max_connections, requested);
+                let back: NetworkConfig =
+                    serde_json::from_value(serde_json::to_value(spec).unwrap()).unwrap();
+                assert_eq!(back.udp.max_connections, config.udp.max_connections);
+            }
         }
     }
 
@@ -885,40 +1037,46 @@ mod connection_limit_tests {
     fn wire_tcp_accept_queue_size_is_omitted_when_unset_and_validated_when_set() {
         // Unset must not reach the wire at all: older runtimes then see the payload they know.
         let unset = serde_json::to_value(NetworkConfig::default()).unwrap();
+        assert!(unset.get("tcp").is_none());
         assert!(unset.get("tcp_accept_queue_size").is_none());
         let spec: microsandbox_types::NetworkSpec = serde_json::from_value(unset).unwrap();
-        assert_eq!(spec.tcp_accept_queue_size, None);
-        assert!(
-            serde_json::to_value(&spec)
-                .unwrap()
-                .get("tcp_accept_queue_size")
-                .is_none()
-        );
+        assert_eq!(spec.tcp.accept_queue_size, None);
+        assert!(serde_json::to_value(&spec).unwrap().get("tcp").is_none());
 
-        let config: NetworkConfig =
-            serde_json::from_value(serde_json::json!({"tcp_accept_queue_size": 4096})).unwrap();
-        assert_eq!(
-            config.tcp_accept_queue_size.map(TcpAcceptQueueSize::get),
-            Some(4096)
-        );
-        let spec: microsandbox_types::NetworkSpec =
-            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
-        assert_eq!(spec.tcp_accept_queue_size, Some(4096));
-        let back: NetworkConfig =
-            serde_json::from_value(serde_json::to_value(spec).unwrap()).unwrap();
-        assert_eq!(back.tcp_accept_queue_size, config.tcp_accept_queue_size);
+        for wire in [
+            serde_json::json!({"tcp_accept_queue_size": 4096}),
+            serde_json::json!({"tcp": {"accept_queue_size": 4096}}),
+        ] {
+            let config: NetworkConfig = serde_json::from_value(wire).unwrap();
+            assert_eq!(
+                config.tcp.accept_queue_size.map(TcpAcceptQueueSize::get),
+                Some(4096)
+            );
+            let serialized = serde_json::to_value(&config).unwrap();
+            assert_eq!(serialized["tcp"]["accept_queue_size"], 4096);
+            assert!(serialized.get("tcp_accept_queue_size").is_none());
+            let spec: microsandbox_types::NetworkSpec = serde_json::from_value(serialized).unwrap();
+            assert_eq!(spec.tcp.accept_queue_size, Some(4096));
+            let back: NetworkConfig =
+                serde_json::from_value(serde_json::to_value(spec).unwrap()).unwrap();
+            assert_eq!(back.tcp.accept_queue_size, config.tcp.accept_queue_size);
+        }
 
         // The wire type is a plain integer, so the engine type is what refuses a bad value.
         for invalid in [0, TcpAcceptQueueSize::MAX + 1] {
-            let wire = serde_json::json!({"tcp_accept_queue_size": invalid});
-            let spec: microsandbox_types::NetworkSpec =
-                serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(spec.tcp_accept_queue_size, Some(invalid));
-            let error = serde_json::from_value::<NetworkConfig>(wire).unwrap_err();
-            assert!(
-                error.to_string().contains("TCP accept queue size"),
-                "{invalid}: {error}"
-            );
+            for wire in [
+                serde_json::json!({"tcp_accept_queue_size": invalid}),
+                serde_json::json!({"tcp": {"accept_queue_size": invalid}}),
+            ] {
+                let spec: microsandbox_types::NetworkSpec =
+                    serde_json::from_value(wire.clone()).unwrap();
+                assert_eq!(spec.tcp.accept_queue_size, Some(invalid));
+                let error = serde_json::from_value::<NetworkConfig>(wire).unwrap_err();
+                assert!(
+                    error.to_string().contains("TCP accept queue size"),
+                    "{invalid}: {error}"
+                );
+            }
         }
     }
 
@@ -931,16 +1089,17 @@ mod connection_limit_tests {
                 }))
                 .unwrap();
                 assert_eq!(
-                    config.max_tcp_connections,
+                    config.tcp.max_connections,
                     Some(ConnectionLimit::from(value))
                 );
-                assert_eq!(config.max_udp_connections, Some(ConnectionLimit::from(7)));
+                assert_eq!(config.udp.max_connections, Some(ConnectionLimit::from(7)));
                 let serialized = serde_json::to_value(&config).unwrap();
-                assert_eq!(serialized["max_connections"], value);
+                assert_eq!(serialized["tcp"]["max_connections"], value);
+                assert!(serialized.get("max_connections").is_none());
                 assert!(serialized.get("max_tcp_connections").is_none());
                 let spec: microsandbox_types::NetworkSpec =
                     serde_json::from_value(serialized).unwrap();
-                assert_eq!(spec.max_tcp_connections, Some(value));
+                assert_eq!(spec.tcp.max_connections, Some(value));
             }
         }
         for value in [serde_json::json!(0), serde_json::Value::Null] {
@@ -949,29 +1108,35 @@ mod connection_limit_tests {
             assert!(serde_json::from_value::<NetworkConfig>(duplicate.clone()).is_err());
             assert!(serde_json::from_value::<microsandbox_types::NetworkSpec>(duplicate).is_err());
         }
-    }
-
-    #[test]
-    fn older_readers_retain_persisted_tcp_caps() {
-        // The relevant field from the pre-rename NetworkSpec/NetworkConfig schema.
-        // Older serde readers ignore unknown fields, making a changed key unsafe.
-        #[derive(serde::Deserialize)]
-        struct LegacyNetworkConfig {
-            max_connections: Option<usize>,
-        }
-        for limit in [0, 7, 1024] {
-            let config = NetworkConfig {
-                max_tcp_connections: Some(ConnectionLimit::from(limit)),
-                max_udp_connections: Some(ConnectionLimit::from(9)),
-                ..Default::default()
-            };
-            let wire = serde_json::to_value(&config).unwrap();
-            let legacy: LegacyNetworkConfig = serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(legacy.max_connections, Some(limit));
-            let spec: microsandbox_types::NetworkSpec = serde_json::from_value(wire).unwrap();
-            let legacy: LegacyNetworkConfig =
-                serde_json::from_value(serde_json::to_value(spec).unwrap()).unwrap();
-            assert_eq!(legacy.max_connections, Some(limit));
+        for duplicate in [
+            serde_json::json!({"max_connections": 64, "tcp": {"max_connections": 64}}),
+            serde_json::json!({"max_tcp_connections": 64, "tcp": {"max_connections": 32}}),
+            serde_json::json!({
+                "max_inbound_tcp_connections": 16,
+                "tcp": {"max_inbound_connections": 16}
+            }),
+            serde_json::json!({
+                "tcp_accept_queue_size": 2048,
+                "tcp": {"accept_queue_size": 2048}
+            }),
+            serde_json::json!({
+                "tcp_nagle": true,
+                "tcp": {"nagle": true}
+            }),
+            serde_json::json!({
+                "max_udp_connections": 7,
+                "udp": {"max_connections": 7}
+            }),
+        ] {
+            assert!(
+                serde_json::from_value::<NetworkConfig>(duplicate.clone()).is_err(),
+                "{duplicate}"
+            );
+            assert!(
+                serde_json::from_value::<microsandbox_types::NetworkSpec>(duplicate.clone())
+                    .is_err(),
+                "{duplicate}"
+            );
         }
     }
 
@@ -980,23 +1145,33 @@ mod connection_limit_tests {
         for value in [
             serde_json::json!({}),
             serde_json::json!({"max_connections": null}),
+            serde_json::json!({"tcp": {"max_connections": null}}),
         ] {
             let config: NetworkConfig = serde_json::from_value(value).unwrap();
-            assert_eq!(config.max_tcp_connections, None);
+            assert_eq!(config.tcp.max_connections, None);
         }
 
         let config: NetworkConfig =
             serde_json::from_value(serde_json::json!({"max_connections": 64})).unwrap();
         assert_eq!(
-            config.max_tcp_connections,
+            config.tcp.max_connections,
             Some(ConnectionLimit::Limited(NonZeroUsize::new(64).unwrap()))
         );
-        assert_eq!(serde_json::to_value(config).unwrap()["max_connections"], 64);
+        assert_eq!(
+            serde_json::to_value(config).unwrap()["tcp"]["max_connections"],
+            64
+        );
 
         for value in [serde_json::json!(-1), serde_json::json!("unlimited")] {
             assert!(
                 serde_json::from_value::<NetworkConfig>(
                     serde_json::json!({"max_connections": value})
+                )
+                .is_err()
+            );
+            assert!(
+                serde_json::from_value::<NetworkConfig>(
+                    serde_json::json!({"tcp": {"max_connections": value}})
                 )
                 .is_err()
             );
@@ -1006,23 +1181,28 @@ mod connection_limit_tests {
     #[test]
     fn tcp_nagle_is_omitted_when_unset_and_round_trips_when_set() {
         let default = NetworkConfig::default();
-        assert_eq!(default.tcp_nagle, None);
-        assert!(
-            serde_json::to_value(&default)
-                .unwrap()
-                .get("tcp_nagle")
-                .is_none()
-        );
+        assert_eq!(default.tcp.nagle, None);
+        assert!(serde_json::to_value(&default).unwrap().get("tcp").is_none());
 
         for value in [false, true] {
             let config = NetworkConfig {
-                tcp_nagle: Some(value),
+                tcp: TcpConfig {
+                    nagle: Some(value),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let wire = serde_json::to_value(&config).unwrap();
-            assert_eq!(wire["tcp_nagle"], serde_json::json!(value));
+            assert_eq!(wire["tcp"]["nagle"], serde_json::json!(value));
             let decoded: NetworkConfig = serde_json::from_value(wire).unwrap();
-            assert_eq!(decoded.tcp_nagle, Some(value));
+            assert_eq!(decoded.tcp.nagle, Some(value));
+
+            let legacy: NetworkConfig =
+                serde_json::from_value(serde_json::json!({"tcp_nagle": value})).unwrap();
+            assert_eq!(legacy.tcp.nagle, Some(value));
+            let legacy_spec: microsandbox_types::NetworkSpec =
+                serde_json::from_value(serde_json::json!({"tcp_nagle": value})).unwrap();
+            assert_eq!(legacy_spec.tcp.nagle, Some(value));
         }
     }
 }

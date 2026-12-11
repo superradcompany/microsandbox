@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use microsandbox_types::{
     HostPermissions, MountOptions, NetworkSpecPatch, SandboxPolicyPatch, SandboxResources,
     SandboxResourcesPatch, SandboxRuntimeOptionsPatch, SandboxSpec, SandboxSpecPatch,
-    SecurityProfile, StatVirtualization, VolumeMount,
+    SecurityProfile, StatVirtualization, UdpConfigPatch, VolumeMount,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -54,7 +54,7 @@ fn destination_inputs_compose_families_without_reapplying_the_raw_patch() {
         .runtime(SandboxRuntimeOptionsPatch::new().entrypoint(vec!["/explicit".into()]))
         .resources(SandboxResourcesPatch::new().cpus(3))
         .lifecycle(SandboxPolicyPatch::new().ephemeral(true))
-        .network(NetworkSpecPatch::new().max_udp_connections(0))
+        .network(NetworkSpecPatch::new().udp(UdpConfigPatch::new().max_connections(0)))
         .mounts(vec![VolumeMount::Bind {
             host: "/missing/MOUNT_SENTINEL".into(),
             guest: "/data".into(),
@@ -82,7 +82,7 @@ fn destination_inputs_compose_families_without_reapplying_the_raw_patch() {
     assert_eq!(spec.runtime.entrypoint, Some(vec!["/explicit".into()]));
     assert_eq!(spec.runtime.cmd, Some(vec![]));
     assert_eq!(spec.env[0].value, "ENV_SENTINEL");
-    assert_eq!(spec.network.max_udp_connections, Some(0));
+    assert_eq!(spec.network.udp.max_connections, Some(0));
     assert_eq!(spec.mounts[0].guest(), "/data");
     // Exact scripts must never flow through the ordinary script-string writer.
     assert!(spec.runtime.scripts.is_empty());
