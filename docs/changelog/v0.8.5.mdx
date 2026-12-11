@@ -11,9 +11,9 @@ December 10, 2026 · [GitHub release](https://github.com/superradcompany/microsa
 
 ### Host secret store, auto-storage, and migration
 
-Local sandboxes now store literal secrets in the host secret store under the reserved `msb-managed/` namespace instead of writing plaintext values into SQLite. The store uses the OS credential store by default (`keyring`) and supports an owner-private file store (`MSB_SECRET_STORE=file`) for headless or CI hosts.
+New local sandboxes and secret updates now store literal secret values in the host secret store instead of inline in the local SQLite catalog. The store uses the OS credential store (`keyring`) by default. For headless or CI hosts without a keyring daemon, set `MSB_SECRET_STORE=file` to opt into an owner-private file backend (`0700` directories and `0600` files on Unix, owner-only ACLs on Windows, and symlink refusal; values are stored unencrypted on disk).
 
-Manage user-owned credentials with `msb secret set` and `msb secret remove`, and move legacy plaintext catalog rows—or transfer sandbox-referenced secrets between `keyring` and `file`—with `msb secret migrate`. `msb doctor` reports remaining legacy plaintext rows without modifying the catalog.
+Manage user-owned credentials with `msb secret set` and `msb secret remove`. If you have existing local sandboxes with inline secrets, we recommend running `msb secret migrate` to move them into the host store (you can also use it to transfer sandbox-referenced secrets between `keyring` and `file`). `msb doctor` reports any remaining inline secrets without modifying the catalog.
 
 ```bash
 msb secret set openai-key --value-stdin
@@ -61,6 +61,6 @@ The dedicated Cloud compute tier is renamed from `standard` to `performance` acr
 
 ## Upgrade notes
 
-- Existing local sandboxes with legacy plaintext secrets continue to work unchanged. Run `msb secret migrate` to move them into the host secret store and compact the local catalog, or run `msb doctor` to check whether any legacy rows remain.
+- Existing local sandboxes continue to work unchanged after upgrading. We recommend running `msb secret migrate` to move inline secrets into the host secret store and rebuild `msb.db` to clear historical pages, or running `msb doctor` first to check whether any remain. Migration does not modify external backups or copies; rotate credentials if an older catalog was copied or shared.
 - Set `MSB_SECRET_STORE=file` on headless Linux or CI environments without a desktop keyring daemon.
 - If you loaded images from local archives before v0.8.2, see [Images loaded from local archives](/migrations/v0.8#images-loaded-from-local-archives) for recovery steps.

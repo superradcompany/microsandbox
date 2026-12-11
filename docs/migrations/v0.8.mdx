@@ -301,9 +301,9 @@ When using a release with mount modification, remove or replace the last saved m
 
 ## Migrating legacy plaintext secrets
 
-Local sandboxes created before `v0.8.5` persisted literal secret values inline in `msb.db`. Starting in `v0.8.5`, new local literal secrets are stored automatically in the host secret store under the reserved `msb-managed/` namespace, and existing rows continue to work until rotated or migrated.
+Local sandboxes created before `v0.8.5` persisted literal secret values inline in `msb.db`. Starting in `v0.8.5`, new local literal secrets are stored automatically in the host secret store under the reserved `msb-managed/` namespace, and existing rows continue to work unchanged.
 
-Use `msb secret migrate` (local backend only; also available via `LocalContext::migrate_secrets` in the Rust SDK) to convert legacy plaintext rows into managed store references and compact `msb.db`:
+After upgrading, we recommend running `msb secret migrate` (local backend only; also available via `LocalContext::migrate_secrets` in the Rust SDK) to move existing inline secrets into the host store and rebuild `msb.db` to clear historical pages:
 
 1. Check whether legacy rows remain without modifying SQLite or the store.
 
