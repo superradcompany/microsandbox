@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -141,5 +143,29 @@ func TestRestorePullPolicyRefusesOlderNativeLibrary(t *testing.T) {
 	err := CheckRestoreBootOptions(context.Background(), RestoreOptions{PullPolicy: "never"})
 	if !errors.As(err, &unsupported) || unsupported.Kind != KindUnsupportedOperation {
 		t.Fatalf("pull policy not refused before dispatch: %v", err)
+	}
+}
+
+// A provider that understands restore can still predate the DNS override.
+func TestRestoreDNSRebindProtectionRefusesOlderNativeLibrary(t *testing.T) {
+	path := os.Getenv("MSB_OLD_SNAPSHOT_NATIVE")
+	if path == "" {
+		t.Skip("requires a native library predating restore DNS rebind protection")
+	}
+	if err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	snapshot := filepath.Join(t.TempDir(), "missing.msb")
+	for _, enabled := range []bool{false, true} {
+		options := RestoreOptions{Snapshot: snapshot, DNSRebindProtection: &enabled}
+		_, err := defaultLibrary().RestoreSandbox(ctx, "old-native-restore", options)
+
+		var unsupported *Error
+		if !errors.As(err, &unsupported) || unsupported.Kind != KindUnsupportedOperation ||
+			!strings.Contains(unsupported.Message, "dns_rebind_protection") {
+			t.Fatalf("explicit %t: expected unsupported DNS override, got %v", enabled, err)
+		}
 	}
 }

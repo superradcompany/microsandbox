@@ -18,22 +18,27 @@
 //! row. That keeps filesystem failures retryable: if directory removal fails,
 //! the row remains for a later self-clean or maintenance sweep.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Instant;
 
-use microsandbox_db::DbWriteConnection;
-use microsandbox_db::entity::sandbox::SandboxStatus;
-use microsandbox_db::entity::{
-    maintenance_lease as lease_entity, run as run_entity, sandbox as sandbox_entity,
+use microsandbox_db::{
+    DbWriteConnection,
+    catalog::has_column,
+    entity::{
+        maintenance_lease as lease_entity, run as run_entity,
+        sandbox::{self as sandbox_entity, SandboxStatus},
+    },
 };
+use microsandbox_utils::{SECRETS_SUBDIR, resolve_home};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter,
-    QueryOrder, QuerySelect, Select, Set, UpdateMany,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, FromQueryResult,
+    QueryFilter, QueryOrder, QuerySelect, Select, Set, Statement, UpdateMany,
 };
-
-#[cfg(test)]
-use sea_orm::{DbBackend, Statement};
+use serde_json::Value;
+use tokio::task;
 
 use crate::ipc::SandboxSocketPaths;
 #[cfg(unix)]
@@ -43,6 +48,13 @@ use crate::{RuntimeError, RuntimeResult};
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
+
+/// Reserved prefix for SDK-managed secret store references.
+const MANAGED_SECRET_PREFIX: &str = "msb-managed/";
+
+/// Optional process-wide hook installed by the SDK/CLI to delete SDK-managed secret entries when
+/// the runtime clears `active_config` or deletes an ephemeral sandbox row.
+static MANAGED_SECRET_CLEANER: OnceLock<fn(&Path, Vec<String>)> = OnceLock::new();
 
 /// How long an acquired lifecycle-maintenance lease is held before another
 /// runtime may reclaim it, even if the holder died mid-sweep.
@@ -454,6 +466,8 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
         return Ok(CleanupOutcome::DirRemoveFailed);
     }
 
+    let managed_refs = load_all_managed_refs(db, sandbox.id).await;
+
     // Delete only while still ephemeral + terminal. Deleting the sandbox row
     // cascades to its run rows (FK ON DELETE CASCADE).
     let rows = sandbox_entity::Entity::delete_many()
@@ -469,6 +483,8 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
     if rows == 0 {
         return Ok(CleanupOutcome::AlreadyClaimed);
     }
+
+    cleanup_managed_secrets(run_dir, managed_refs).await;
 
     Ok(CleanupOutcome::Removed)
 }
@@ -825,6 +841,7 @@ async fn reconcile_stale_active(
             remove_bootstrap_trampoline(&sandboxes_dir.join(&sandbox.name))?;
             let now = chrono::Utc::now().naive_utc();
             let (terminal_status, _) = stale_runtime_terminal_state(sandbox.status);
+            let superseded_refs = load_superseded_active_managed_refs(db, sandbox.id).await;
             let result = terminal_sandbox_update(db)
                 .await?
                 .col_expr(sandbox_entity::Column::Status, Expr::value(terminal_status))
@@ -833,6 +850,9 @@ async fn reconcile_stale_active(
                 .filter(sandbox_entity::Column::Status.eq(sandbox.status))
                 .exec(db)
                 .await?;
+            if result.rows_affected > 0 {
+                cleanup_managed_secrets(run_dir, superseded_refs).await;
+            }
             return Ok(result.rows_affected > 0);
         }
 
@@ -890,6 +910,7 @@ async fn reconcile_stale_active(
 
     // Reconcile only while still active so a concurrent lifecycle transition
     // is not clobbered.
+    let superseded_refs = load_superseded_active_managed_refs(db, sandbox.id).await;
     let result = terminal_sandbox_update(db)
         .await?
         .col_expr(sandbox_entity::Column::Status, Expr::value(terminal_status))
@@ -902,8 +923,151 @@ async fn reconcile_stale_active(
         ]))
         .exec(db)
         .await?;
+    if result.rows_affected > 0 {
+        cleanup_managed_secrets(run_dir, superseded_refs).await;
+    }
 
     Ok(result.rows_affected > 0)
+}
+
+/// Register the host secret-store cleaner invoked when runtime maintenance clears `active_config`
+/// or deletes an ephemeral sandbox row.
+pub fn register_managed_secret_cleaner(cleaner: fn(&Path, Vec<String>)) {
+    let _ = MANAGED_SECRET_CLEANER.set(cleaner);
+}
+
+/// Load `msb-managed/` references present in `active_config` that are no longer referenced by the
+/// sandbox's desired `config` or `caller_config_overrides`.
+pub(crate) async fn load_superseded_active_managed_refs(
+    db: &impl ConnectionTrait,
+    sandbox_id: i32,
+) -> Vec<String> {
+    let Some((config, active_config, overrides)) = load_sandbox_secret_jsons(db, sandbox_id).await
+    else {
+        return Vec::new();
+    };
+    let Some(active_json) = active_config.as_deref() else {
+        return Vec::new();
+    };
+    let active_refs = collect_managed_refs_from_json(active_json);
+    if active_refs.is_empty() {
+        return Vec::new();
+    }
+    let mut retained = collect_managed_refs_from_json(&config);
+    if let Some(overrides_json) = overrides.as_deref() {
+        retained.extend(collect_managed_refs_from_json(overrides_json));
+    }
+    active_refs.difference(&retained).cloned().collect()
+}
+
+/// Load every `msb-managed/` reference across `config`, `active_config`, and
+/// `caller_config_overrides` for a sandbox about to be deleted.
+pub(crate) async fn load_all_managed_refs(
+    db: &impl ConnectionTrait,
+    sandbox_id: i32,
+) -> Vec<String> {
+    let Some((config, active_config, overrides)) = load_sandbox_secret_jsons(db, sandbox_id).await
+    else {
+        return Vec::new();
+    };
+    let mut refs = collect_managed_refs_from_json(&config);
+    if let Some(active_json) = active_config.as_deref() {
+        refs.extend(collect_managed_refs_from_json(active_json));
+    }
+    if let Some(overrides_json) = overrides.as_deref() {
+        refs.extend(collect_managed_refs_from_json(overrides_json));
+    }
+    refs.into_iter().collect()
+}
+
+/// Best-effort delete SDK-managed secret references using the registered host cleaner.
+pub(crate) async fn cleanup_managed_secrets(run_dir: &Path, refs: Vec<String>) {
+    if refs.is_empty() {
+        return;
+    }
+    let Some(&cleaner) = MANAGED_SECRET_CLEANER.get() else {
+        return;
+    };
+
+    let secrets_dir = run_dir
+        .parent()
+        .map(|home| home.join(SECRETS_SUBDIR))
+        .unwrap_or_else(|| resolve_home().join(SECRETS_SUBDIR));
+
+    let _ = task::spawn_blocking(move || cleaner(&secrets_dir, refs)).await;
+}
+
+async fn load_sandbox_secret_jsons(
+    db: &impl ConnectionTrait,
+    sandbox_id: i32,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let has_active = has_column(db, "sandbox", "active_config").await.ok()?;
+    let has_overrides = has_column(db, "sandbox", "caller_config_overrides")
+        .await
+        .ok()?;
+    let sql = match (has_active, has_overrides) {
+        (true, true) => {
+            "SELECT config, active_config, caller_config_overrides FROM sandbox WHERE id = ?"
+        }
+        (true, false) => {
+            "SELECT config, active_config, NULL AS caller_config_overrides FROM sandbox WHERE id = ?"
+        }
+        (false, true) => {
+            "SELECT config, NULL AS active_config, caller_config_overrides FROM sandbox WHERE id = ?"
+        }
+        (false, false) => {
+            "SELECT config, NULL AS active_config, NULL AS caller_config_overrides FROM sandbox WHERE id = ?"
+        }
+    };
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            sql,
+            [sandbox_id.into()],
+        ))
+        .await
+        .ok()??;
+    let config = row.try_get::<String>("", "config").ok()?;
+    let active_config = row
+        .try_get::<Option<String>>("", "active_config")
+        .ok()
+        .flatten();
+    let overrides = row
+        .try_get::<Option<String>>("", "caller_config_overrides")
+        .ok()
+        .flatten();
+    Some((config, active_config, overrides))
+}
+
+fn collect_managed_refs_from_json(raw: &str) -> BTreeSet<String> {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return BTreeSet::new();
+    };
+    let mut refs = BTreeSet::new();
+    collect_managed_refs_from_value(&value, &mut refs);
+    refs
+}
+
+fn collect_managed_refs_from_value(value: &Value, refs: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if map.get("kind").and_then(Value::as_str) == Some("store")
+                && let Some(reference) = map.get("reference").and_then(Value::as_str)
+                && reference.starts_with(MANAGED_SECRET_PREFIX)
+            {
+                refs.insert(reference.to_owned());
+            }
+            for child in map.values() {
+                collect_managed_refs_from_value(child, refs);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_managed_refs_from_value(item, refs);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn stale_runtime_terminal_state(

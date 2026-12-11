@@ -23,7 +23,9 @@ mod database;
 mod dispatch;
 pub(crate) mod host_paths;
 mod metrics_lookup;
+mod network_policy;
 mod sandbox;
+mod secrets;
 #[cfg(test)]
 mod sharing;
 pub(crate) mod snapshot;
@@ -36,6 +38,7 @@ pub use snapshot::archive::fuzz_unpack_local_snapshot_archive;
 pub use snapshot::downgrade as snapshot_downgrade;
 
 pub(crate) use control::ControlSession;
+pub(crate) use sandbox::SandboxStartOptions;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -62,6 +65,7 @@ use crate::config::{
 };
 use crate::context::SnapshotOps;
 use crate::sandbox::patch_sources::PatchStaging;
+use crate::secret_store::register_runtime_secret_cleaner;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -138,6 +142,7 @@ impl LocalContext {
         selection_source: ContextSelectionSource,
         profile: Option<String>,
     ) -> Self {
+        register_runtime_secret_cleaner();
         let mut metrics_registry_names = vec![config.resolved_config().metrics_registry_shm_name()];
         if let Some(legacy) = &config.legacy_metrics_registry
             && !metrics_registry_names.contains(legacy)

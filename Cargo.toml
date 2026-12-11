@@ -52,7 +52,7 @@ members = [
 [workspace.package]
 authors = ["Super Rad Company <development@superrad.company>"]
 repository = "https://github.com/superradcompany/microsandbox"
-version = "0.8.4"
+version = "0.8.5"
 license = "Apache-2.0"
 edition = "2024"
 
@@ -100,22 +100,22 @@ strip = false
 # Exact (`=`) pins: these crates share private, unstable APIs across patch
 # releases, so every published version must resolve its siblings to the same
 # version. Caret would let an older release pull newer siblings and break.
-microsandbox = { version = "=0.8.4", path = "sdk/rust", default-features = false }
-microsandbox-agent-client = { version = "=0.8.4", path = "packages/agent-client/rust" }
-microsandbox-control-client = { version = "=0.8.4", path = "packages/control-client/rust" }
-microsandbox-protocol-client = { version = "=0.8.4", path = "packages/protocol-client/rust" }
-microsandbox-db = { version = "=0.8.4", path = "crates/db" }
-microsandbox-filesystem = { version = "=0.8.4", path = "crates/filesystem", default-features = false }
-microsandbox-image = { version = "=0.8.4", path = "crates/image" }
-microsandbox-metrics = { version = "=0.8.4", path = "crates/metrics" }
-microsandbox-types-macros = { version = "=0.8.4", path = "packages/microsandbox-types/macros" }
-microsandbox-types = { version = "=0.8.4", path = "packages/microsandbox-types/rust" }
-microsandbox-migration = { version = "=0.8.4", path = "crates/migration" }
-microsandbox-network = { version = "=0.8.4", path = "crates/network", default-features = false }
-microsandbox-protocol = { version = "=0.8.4", path = "crates/protocol" }
-microsandbox-runtime = { version = "=0.8.4", path = "crates/runtime", default-features = false }
-microsandbox-utils = { version = "=0.8.4", path = "crates/utils" }
-microsandbox-vsock = { version = "=0.8.4", path = "crates/vsock" }
+microsandbox = { version = "=0.8.5", path = "sdk/rust", default-features = false }
+microsandbox-agent-client = { version = "=0.8.5", path = "packages/agent-client/rust" }
+microsandbox-control-client = { version = "=0.8.5", path = "packages/control-client/rust" }
+microsandbox-protocol-client = { version = "=0.8.5", path = "packages/protocol-client/rust" }
+microsandbox-db = { version = "=0.8.5", path = "crates/db" }
+microsandbox-filesystem = { version = "=0.8.5", path = "crates/filesystem", default-features = false }
+microsandbox-image = { version = "=0.8.5", path = "crates/image" }
+microsandbox-metrics = { version = "=0.8.5", path = "crates/metrics" }
+microsandbox-types-macros = { version = "=0.8.5", path = "packages/microsandbox-types/macros" }
+microsandbox-types = { version = "=0.8.5", path = "packages/microsandbox-types/rust" }
+microsandbox-migration = { version = "=0.8.5", path = "crates/migration" }
+microsandbox-network = { version = "=0.8.5", path = "crates/network", default-features = false }
+microsandbox-protocol = { version = "=0.8.5", path = "crates/protocol" }
+microsandbox-runtime = { version = "=0.8.5", path = "crates/runtime", default-features = false }
+microsandbox-utils = { version = "=0.8.5", path = "crates/utils" }
+microsandbox-vsock = { version = "=0.8.5", path = "crates/vsock" }
 # Keep runtime APIs and shared metrics types on the same published release.
 msb_krun = "=0.1.47"
 msb_krun_utils = "=0.1.47"
@@ -171,7 +171,7 @@ scc = "~3.8.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
 serde_ignored = "0.1"
-serde_json = "1.0"
+serde_json = "1.0.157"
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["comments", "deserialize"] }
 sha2 = "0.11.0"
 # Temporary scheduling fix for smoltcp-rs/smoltcp#1214, based on v0.14.0.

@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use microsandbox_db::catalog::sandbox_query;
 use microsandbox_runtime::checkpoint::LocalMemory;
 use microsandbox_runtime::ipc::try_acquire_lifecycle_guard;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
@@ -17,6 +18,7 @@ use tokio::sync::watch;
 use crate::context::local::snapshot::deletion::{StoreCleanup, release_store_objects};
 use crate::db::entity::{run, sandbox};
 use crate::sandbox::SandboxStatus;
+use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig};
 
 use super::LocalContext;
@@ -99,7 +101,7 @@ impl LocalContext {
         id: i32,
         ephemeral: bool,
     ) -> MicrosandboxResult<()> {
-        self.stop_complete_generation(name, id, ephemeral, None)
+        self.stop_selected_generation(name, id, ephemeral, None, false, None)
             .await
     }
 
@@ -112,7 +114,20 @@ impl LocalContext {
         ephemeral: bool,
         expected_run: Option<i32>,
     ) -> MicrosandboxResult<()> {
-        self.stop_selected_generation(name, id, ephemeral, expected_run, false)
+        self.stop_complete_generation_with_timeout(name, id, ephemeral, expected_run, None)
+            .await
+    }
+
+    /// Stop the selected generation, bounding only acquisition of the transition guard.
+    pub(crate) async fn stop_complete_generation_with_timeout(
+        &self,
+        name: &str,
+        id: i32,
+        ephemeral: bool,
+        expected_run: Option<i32>,
+        transition_timeout: Option<Duration>,
+    ) -> MicrosandboxResult<()> {
+        self.stop_selected_generation(name, id, ephemeral, expected_run, false, transition_timeout)
             .await
     }
 
@@ -124,7 +139,7 @@ impl LocalContext {
         ephemeral: bool,
         run: i32,
     ) -> MicrosandboxResult<()> {
-        self.stop_selected_generation(name, id, ephemeral, Some(run), true)
+        self.stop_selected_generation(name, id, ephemeral, Some(run), true, None)
             .await
     }
 
@@ -135,9 +150,12 @@ impl LocalContext {
         ephemeral: bool,
         expected_run: Option<i32>,
         owner_cleanup: bool,
+        transition_timeout: Option<Duration>,
     ) -> MicrosandboxResult<()> {
         let run_dir = self.config().run_dir();
-        let transition = Self::acquire_sandbox_transition_guard(&run_dir, name).await?;
+        let transition =
+            Self::acquire_sandbox_transition_guard_with_timeout(&run_dir, name, transition_timeout)
+                .await?;
         let (model, _) = match self.sandbox_handle_state_owned(name, Some(id), true).await {
             Ok(state) => state,
             // An old group's authority ends with its resource. Never follow a
@@ -155,6 +173,7 @@ impl LocalContext {
                         id,
                         None,
                         true,
+                        transition_timeout,
                         #[cfg(windows)]
                         None,
                     )
@@ -172,7 +191,7 @@ impl LocalContext {
                 && (run_id != Some(expected) || !model.status.has_active_runtime_state())
             {
                 return Err(MicrosandboxError::InvalidConfig(
-                    "the selected runtime generation changed; inspect its storage blockers again"
+                    "the selected runtime generation changed; inspect the sandbox before retrying"
                         .into(),
                 ));
             }
@@ -273,10 +292,74 @@ impl LocalContext {
             id,
             run_id,
             model.ephemeral,
+            transition_timeout,
             #[cfg(windows)]
             owner,
         )
-        .await
+        .await?;
+        self.reclaim_terminal_managed_secrets(
+            model.id,
+            &model.config,
+            model.active_config.as_deref(),
+            model.caller_config_overrides.as_deref(),
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Best-effort reclaim SDK-managed secrets after a sandbox reaches a terminal state or its
+    /// ephemeral row is deleted (covers both current runtimes and older `msb` binaries).
+    pub(super) async fn reclaim_terminal_managed_secrets(
+        &self,
+        sandbox_id: i32,
+        before_config: &str,
+        before_active_config: Option<&str>,
+        before_caller_overrides: Option<&str>,
+    ) {
+        let before_all = ManagedSecretRefs::from_row(
+            Some(before_config),
+            before_active_config,
+            before_caller_overrides,
+        );
+        if before_all.is_empty() {
+            return;
+        }
+
+        let Ok(pools) = self.db().await else {
+            return;
+        };
+        let current = match sandbox_query(pools.read()).await {
+            Ok(query) => query
+                .filter(sandbox::Column::Id.eq(sandbox_id))
+                .one(pools.read())
+                .await
+                .ok(),
+            Err(_) => None,
+        };
+        let stale = match current {
+            // Ephemeral row was removed by runtime teardown.
+            Some(None) => before_all,
+            // Persistent row is now terminal: reclaim any active_config refs superseded by desired config.
+            Some(Some(row)) if !row.status.has_active_runtime_state() => {
+                let Some(active_json) = before_active_config else {
+                    return;
+                };
+                let before_active = ManagedSecretRefs::from_json(active_json);
+                if before_active.is_empty() {
+                    return;
+                }
+
+                let retained = ManagedSecretRefs::from_row(
+                    Some(&row.config),
+                    row.active_config.as_deref(),
+                    row.caller_config_overrides.as_deref(),
+                );
+                before_active.difference(&retained)
+            }
+            _ => return,
+        };
+
+        self.managed_secrets().cleanup(stale).await;
     }
 
     /// Distinguish a genuinely unreachable live runtime from one already in its
@@ -359,12 +442,18 @@ impl LocalContext {
         id: i32,
         run_id: Option<i32>,
         ephemeral: bool,
+        transition_timeout: Option<Duration>,
         #[cfg(windows)] owner: Option<crate::runtime::ownership::RecordedOwner>,
     ) -> MicrosandboxResult<()> {
         let run_dir = self.config().run_dir();
         // Retain the pre-dispatch process object even if ephemeral teardown deletes its record.
         loop {
-            let transition = Self::acquire_sandbox_transition_guard(&run_dir, name).await?;
+            let transition = Self::acquire_sandbox_transition_guard_with_timeout(
+                &run_dir,
+                name,
+                transition_timeout,
+            )
+            .await?;
             // Reconcile a crashed owner using the existing recovery rules before inspecting the
             // selected run. A reused name or restarted run must never redirect this operation.
             let model = match self.sandbox_handle_state_owned(name, Some(id), true).await {
@@ -758,6 +847,7 @@ mod tests {
                 id,
                 Some(run_id),
                 false,
+                None,
                 #[cfg(windows)]
                 None,
             )
@@ -1370,6 +1460,7 @@ mod tests {
                     id,
                     Some(run_id),
                     false,
+                    None,
                     #[cfg(windows)]
                     None,
                 )
@@ -1396,6 +1487,7 @@ mod tests {
                 id,
                 Some(run_id),
                 false,
+                None,
                 #[cfg(windows)]
                 None,
             )
@@ -1459,6 +1551,7 @@ mod tests {
                 id,
                 Some(run_id),
                 false,
+                None,
                 #[cfg(windows)]
                 None,
             )
@@ -1621,8 +1714,14 @@ mod tests {
         process.publish(&directory, &run, false).unwrap();
         let owner = crate::runtime::ownership::recorded_owner(&directory, &run).unwrap();
         std::fs::remove_file(directory.join("sdk-process.json")).unwrap();
-        let mut wait =
-            Box::pin(backend.wait_stop_complete("legacy-exit", id, Some(run_id), false, owner));
+        let mut wait = Box::pin(backend.wait_stop_complete(
+            "legacy-exit",
+            id,
+            Some(run_id),
+            false,
+            None,
+            owner,
+        ));
         let pending = tokio::time::timeout(Duration::from_millis(80), &mut wait)
             .await
             .is_err();
@@ -1671,8 +1770,14 @@ mod tests {
         let run = backend.latest_stop_run(id).await.unwrap().unwrap();
         process.publish(&directory, &run, true).unwrap();
         let owner = crate::runtime::ownership::recorded_owner(&directory, &run).unwrap();
-        let mut wait =
-            Box::pin(backend.wait_stop_complete("modern-exit", id, Some(run_id), false, owner));
+        let mut wait = Box::pin(backend.wait_stop_complete(
+            "modern-exit",
+            id,
+            Some(run_id),
+            false,
+            None,
+            owner,
+        ));
         let pending = tokio::time::timeout(Duration::from_millis(80), &mut wait)
             .await
             .is_err();

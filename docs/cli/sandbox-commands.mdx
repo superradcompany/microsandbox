@@ -102,10 +102,12 @@ Common flags:
 | `--net-rule` | Add a network policy rule |
 | `--net-nat64-prefix` | Add a NAT64 `/96` prefix for network policy classification |
 | `--net-strict[=BOOL]` | Enabled by default; use `--net-strict false` to opt out. Require hostname-based network allows to use inspectable request authority. Non-intercepted HTTPS fails closed when only a hostname rule allows it |
+| `--tls-intercept` | Enable TLS interception for HTTPS traffic |
+| `--tls-intercept-port` | TCP port to apply TLS interception on (default: `443`). Repeatable; enables TLS interception and replaces `network.tls.intercepted_ports` |
 | `--proxy` | Route eligible outbound traffic through an `http://IP:PORT`, `socks4://IP:PORT`, or `socks5://IP:PORT` proxy. Local-only. See [Proxies](#outbound-proxy) |
 | `--socks4-user-id` | Optional SOCKS4 user ID. Requires a `socks4://` proxy |
-| `--socks5-username`, `--socks5-password-env` | SOCKS5 username and the host environment variable containing its password. Both flags are required together |
-| `--http-connect-username`, `--http-connect-password-env` | HTTP CONNECT username and the host environment variable containing its password. Both flags are required together and require an `http://` proxy |
+| `--socks5-username`, `--socks5-password-env`, `--socks5-password-store` | SOCKS5 username and exactly one password source: a host environment variable or a host secret-store reference |
+| `--http-connect-username`, `--http-connect-password-env`, `--http-connect-password-store` | HTTP CONNECT username and exactly one password source: a host environment variable or a host secret-store reference; requires an `http://` proxy |
 | `--secret` | Configure `NAME[:OPTIONS]@HOST[,HOST...]`; options control substitution and placeholder passthrough |
 | `--secret-violation-action` | Set `block`, `block-and-log`, or `block-and-terminate` for blocked placeholders |
 | `--tmpfs` | Mount an in-memory filesystem |
@@ -261,10 +263,15 @@ msb run alpine --proxy socks5://127.0.0.1:1080
 msb run alpine --proxy socks5://127.0.0.1:1080 \
   --socks5-username sandbox \
   --socks5-password-env SOCKS5_PASSWORD
+
+msb secret set proxy/production
+msb run alpine --proxy socks5://127.0.0.1:1080 \
+  --socks5-username sandbox \
+  --socks5-password-store proxy/production
 ```
 </CodeGroup>
 
-HTTP CONNECT and SOCKS4 support TCP; SOCKS5 also supports non-DNS UDP. HTTP CONNECT and SOCKS5 authentication each require both flags and read the password from the host environment at startup. Pass `--http-connect-username ""` when the proxy authenticates with a token and no username. Proxy URLs cannot contain credentials, paths, queries, or fragments. See [Proxies](/networking/outbound-proxy).
+HTTP CONNECT and SOCKS4 support TCP; SOCKS5 also supports non-DNS UDP. HTTP CONNECT and SOCKS5 authentication each require a username and exactly one password source (`--*-password-env` or `--*-password-store`). The password is resolved on the host at startup. Pass `--http-connect-username ""` when the proxy authenticates with a token and no username. Proxy URLs cannot contain credentials, paths, queries, or fragments. See [Proxies](/networking/outbound-proxy).
 
 ### Network rule syntax
 
@@ -280,7 +287,7 @@ HTTP CONNECT and SOCKS4 support TCP; SOCKS5 also supports non-DNS UDP. HTTP CONN
 | `direction` | `egress` (default), `ingress`, `any` |
 | `target` | See *Targets* below |
 | `proto` | `tcp`, `udp`, `icmpv4`, `icmpv6`, `any` (default) |
-| `ports` | `<port>`, `<lo>-<hi>`, or `any` (default) |
+| `ports` | `<port>`, `<lo>-<hi>`, or `any` (default). ICMP rules take no ports; omit the field or use `any` |
 
 **Targets**
 
@@ -645,10 +652,12 @@ msb modify api -e MODE=prod                 # New commands see MODE=prod
 msb modify api -e MODE=prod --restart       # Restart so every process sees it
 msb modify api --max-memory 16G --next-start # Raise the ceiling on next start
 msb modify api --cpus 8 --dry-run           # Show the plan, apply nothing
+msb modify api -v /host/apps:/opt/apps:ro --next-start # Add a mount on next start
+msb modify api --volume-rm /opt/apps --restart         # Remove a mount now
 ```
 </CodeGroup>
 
-Like create/run, modify accepts `-c`/`--cpus`, `-m`/`--memory`, `-e`/`--env`, and `-w`/`--workdir`. Use `--wait` to wait for resize completion and `-t`/`--timeout SECS` to bound that wait (default 60 seconds). The timeout option requires `--wait`.
+Like create/run, modify accepts `-c`/`--cpus`, `-m`/`--memory`, `-e`/`--env`, `-w`/`--workdir`, `-v`/`--volume`, and `-p`/`--port`. Use `--wait` to wait for resize completion and `-t`/`--timeout SECS` to bound that wait (default 60 seconds). The timeout option requires `--wait`.
 
 Before lowering a live memory target, a capable runtime asks the guest how much memory is available. If the guest clearly cannot release enough memory, the request fails before unplugging. The previous target stays in effect. Free memory or request a larger target and retry. A process can still allocate memory after the check, and the guest can run out of memory during an accepted shrink. Older guests without pressure reporting retain their existing shrink behavior.
 
@@ -679,6 +688,8 @@ Env and workdir changes on a running sandbox apply to commands started afterward
 | `--env`, `--env-rm` | Set (`KEY=VALUE`) or remove an environment variable for new commands |
 | `--label`, `--label-rm` | Set (`KEY=VALUE`) or remove a label |
 | `--workdir` | Working directory for new commands |
+| `-v`, `--volume` | Add a mount (`SOURCE:DEST[:OPTIONS]`, same syntax as create). A mount at a guest path that already has one replaces it. A named volume must already exist, so `quota=` is rejected for it. Restart-backed |
+| `--volume-rm` | Remove the mount at a guest path. Private volumes (`--mount-owned`) cannot be removed. A running sandbox needs `--restart` to remove the last saved mount of a named directory volume it still uses. This also applies to named disk volumes on Windows |
 | `--secret`, `--secret-rm` | Add or rotate a secret (`NAME[:OPTIONS]@HOST[,HOST...]`), or remove one |
 | `--secret-violation-action` | Set the sandbox-wide blocking action for placeholder violations |
 | `-p`, `--port` | Add or update `[BIND_ADDR:]HOST[-END]:GUEST[-END][/tcp\|udp]`; ranges must have equal lengths and other mappings stay unchanged |
@@ -753,7 +764,9 @@ msb exec --user 1000:1000 --rlimit memlock=67108864 devbox -- ./worker
 </CodeGroup>
 
 <Tip>
-  The CLI auto-detects whether stdin is a terminal. When interactive, `msb exec` uses `attach` mode (TTY, line editing). When piped, it forwards input while the command runs and captures output until the command exits. Use `--no-tty` to force captured, non-interactive execution even from a terminal; terminal input is not forwarded in that mode.
+  The CLI auto-detects whether stdin is a terminal. When interactive, `msb exec` uses `attach` mode (TTY, line editing). When stdin is piped, it forwards input while the command runs and captures output until the command exits. Use `--no-tty` to capture output in non-interactive mode while leaving terminal input untouched.
+
+  In attach mode, redirect stdout to a file or pipe to capture guest output while keeping terminal input interactive.
 </Tip>
 
 Use `--stream` for an ongoing conversation with a guest process, such as an ACP agent. It returns output as it arrives instead of waiting for command completion. Piped commands can exit or time out while the host input pipe is still open. Commands that read until EOF, such as `cat`, still need their input closed to finish normally.

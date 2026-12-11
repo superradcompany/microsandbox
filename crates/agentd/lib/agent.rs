@@ -1,6 +1,6 @@
 //! Main agent loop: serial I/O, session management, heartbeat.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -32,11 +32,14 @@ use microsandbox_protocol::core::{
     WorkloadFrozen, WorkloadThawed, WorkloadTransportCredit, WorkloadTransportPosition,
 };
 use microsandbox_protocol::exec::{
-    ExecExited, ExecFailed, ExecFailureKind, ExecOutputAck, ExecRequest, ExecResize, ExecSignal,
-    ExecStarted, ExecStderr, ExecStdin, ExecStdinAck, ExecStdinError, ExecStdout,
-    MAX_EXEC_CONTROL_BYTES,
+    ExecDefaultsUpdateRequest, ExecDefaultsUpdated, ExecExited, ExecFailed, ExecFailureKind,
+    ExecOutputAck, ExecRequest, ExecResize, ExecSignal, ExecStarted, ExecStderr, ExecStdin,
+    ExecStdinAck, ExecStdinError, ExecStdout, MAX_EXEC_CONTROL_BYTES,
 };
-use microsandbox_protocol::fs::{FS_CHUNK_SIZE, FsData, FsRequest, FsResponse};
+use microsandbox_protocol::fs::{
+    FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsReadFileRequest, FsRequest, FsResponse,
+    FsWriteFileRequest,
+};
 use microsandbox_protocol::heartbeat::{ActivityCounters, Heartbeat};
 use microsandbox_protocol::init_observation::InitObservation;
 use microsandbox_protocol::message::{FRAME_HEADER_SIZE, Message, MessageType};
@@ -169,6 +172,16 @@ struct AgentState {
     bulk_received_offsets: HashMap<u32, u64>,
     pending_bulk_finishes: HashMap<u32, BulkFinish>,
     fs: FsState,
+    exec_defaults: LiveExecDefaults,
+}
+
+/// Live exec defaults updated via generation-13 `core.exec.defaults.update`.
+#[derive(Default)]
+struct LiveExecDefaults {
+    default_cwd: Option<String>,
+    clear_cwd: bool,
+    env_overrides: BTreeMap<String, String>,
+    removed_env: BTreeSet<String>,
 }
 
 /// Bounded command path for one filesystem bulk write, isolated from the control loop.
@@ -303,7 +316,77 @@ impl Default for AgentState {
             bulk_received_offsets: HashMap::new(),
             pending_bulk_finishes: HashMap::new(),
             fs: FsState::default(),
+            exec_defaults: LiveExecDefaults::default(),
         }
+    }
+}
+
+impl LiveExecDefaults {
+    fn apply(&mut self, request: ExecDefaultsUpdateRequest) -> Result<(), String> {
+        let mut parsed_set = Vec::with_capacity(request.env_set.len());
+        for entry in request.env_set {
+            let Some((key, value)) = entry.split_once('=') else {
+                return Err("env_set entries must have KEY=VALUE format".into());
+            };
+            if key.is_empty() || key.contains('\0') || value.contains('\0') {
+                return Err("env_set key must be non-empty and NUL-free".into());
+            }
+            parsed_set.push((key.to_string(), value.to_string()));
+        }
+        for key in &request.env_remove {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err("env_remove keys must be non-empty and contain no '=' or NUL".into());
+            }
+        }
+        if request.clear_cwd && request.cwd.is_some() {
+            return Err("cwd cannot be set and cleared in the same update".into());
+        }
+        if let Some(ref cwd) = request.cwd
+            && (cwd.is_empty() || !cwd.starts_with('/') || cwd.contains('\0'))
+        {
+            return Err("cwd must be an absolute path without NUL bytes".into());
+        }
+
+        if request.validate_only {
+            return Ok(());
+        }
+
+        let agentd_owned = tls::installed_env_keys();
+        for key in request.env_remove {
+            self.env_overrides.remove(&key);
+            if !agentd_owned.contains(&key.as_str()) {
+                self.removed_env.insert(key);
+            }
+        }
+        for (key, value) in parsed_set {
+            self.removed_env.remove(&key);
+            self.env_overrides.insert(key, value);
+        }
+        if request.clear_cwd || request.cwd.is_some() {
+            self.default_cwd = request.cwd;
+            self.clear_cwd = request.clear_cwd;
+        }
+        Ok(())
+    }
+
+    fn prepare_exec(&self, config: &AgentdConfig, req: &mut ExecRequest) -> Vec<String> {
+        if req.cwd.is_none() && !self.clear_cwd {
+            req.cwd = self
+                .default_cwd
+                .clone()
+                .or_else(|| config.default_cwd().map(str::to_string));
+        }
+        if !self.env_overrides.is_empty() {
+            let mut merged = Vec::with_capacity(self.env_overrides.len() + req.env.len());
+            for (key, value) in &self.env_overrides {
+                merged.push(format!("{key}={value}"));
+            }
+            merged.append(&mut req.env);
+            req.env = merged;
+        }
+        let path_removed = self.removed_env.contains("PATH");
+        prepend_scripts_to_path(req, path_removed);
+        self.removed_env.iter().cloned().collect()
     }
 }
 
@@ -573,8 +656,8 @@ pub async fn run(
                 // the runtime over the guest consoles, so the runtime injects this capability later.
                 local_transport: None,
                 workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
-                replace_default_env_version: config.replace_default_env_version(),
                 exec_limits: config.exec_limits,
+                fs_inline_max_bytes: Some(FS_INLINE_MAX_BYTES as u32),
             },
             applied_security_profile: Some(match config.security_profile {
                 crate::config::SecurityProfile::Default => {
@@ -587,6 +670,7 @@ pub async fn run(
             init_observation: boot_console.init_observation,
             restore_tcp_reset_version: crate::network_reset::supported().then_some(1),
             freeze_resources_version: Some(1),
+            private_exec_defaults: true,
         },
     )
     .map_err(|e| AgentdError::ExecSession(format!("encode ready: {e}")))?;
@@ -2779,7 +2863,9 @@ async fn handle_message_with_charge(
                         let external_mount_tags = request.external_mount_tags.clone();
                         let external_mounts_synced = if external_mount_tags.is_empty() {
                             true
-                        } else if state.bulk_write_workers.is_empty() {
+                        } else if state.bulk_write_workers.is_empty()
+                            && !state.fs.has_active_inline_writes()
+                        {
                             let permit = crate::mount_checkpoint::try_start_sync();
                             if let Some(permit) = permit {
                                 matches!(
@@ -2982,6 +3068,53 @@ async fn handle_message_with_charge(
             }
         }
 
+        MessageType::ExecDefaultsUpdate => {
+            if !MessageType::ExecDefaultsUpdated.is_available_at(msg.v) {
+                return encode_core_error_if_supported(
+                    &msg,
+                    msg.id,
+                    CoreErrorKind::UnsupportedProtocolGeneration,
+                    "exec default updates require protocol generation 13".into(),
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            let Some(request) =
+                decode_payload_or_core_error::<ExecDefaultsUpdateRequest>(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            if workload.is_frozen() {
+                return encode_core_error_if_supported(
+                    &msg,
+                    msg.id,
+                    CoreErrorKind::InvalidSession,
+                    "sandbox workload is frozen for checkpoint activation".into(),
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            if let Err(message) = state.exec_defaults.apply(request) {
+                return encode_core_error_if_supported(
+                    &msg,
+                    msg.id,
+                    CoreErrorKind::InvalidPayload,
+                    message,
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            let reply = Message::with_payload(
+                MessageType::ExecDefaultsUpdated,
+                msg.id,
+                &ExecDefaultsUpdated {},
+            )
+            .map_err(|e| AgentdError::ExecSession(format!("encode exec defaults updated: {e}")))?;
+            codec::encode_to_buf(&reply, out_buf).map_err(|e| {
+                AgentdError::ExecSession(format!("encode exec defaults updated frame: {e}"))
+            })?;
+        }
+
         MessageType::ExecRequest => {
             let Some(mut req) = decode_payload_or_core_error::<ExecRequest>(&msg, out_buf)? else {
                 return Ok(());
@@ -3005,11 +3138,7 @@ async fn handle_message_with_charge(
                 )?;
                 return Ok(());
             }
-            if req.cwd.is_none() {
-                req.cwd = config.default_cwd().map(str::to_string);
-            }
-            let removed_env = take_removed_default_env(config, &mut req);
-            prepend_scripts_to_path(&mut req);
+            let removed_env = state.exec_defaults.prepare_exec(config, &mut req);
             if workload.is_frozen() {
                 encode_exec_failed(
                     msg.id,
@@ -3158,6 +3287,38 @@ async fn handle_message_with_charge(
                 Ok(None) => {}
                 Err(e) => {
                     eprintln!("fs request error for {}: {e}", msg.id);
+                }
+            }
+        }
+
+        MessageType::FsReadFile => {
+            let Some(req) = decode_payload_or_core_error::<FsReadFileRequest>(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            let rs = fs::handle_read_file(msg.id, req, &session_tx);
+            state.read_sessions.insert(msg.id, rs);
+        }
+
+        MessageType::FsWriteFile => {
+            let Some(req) = decode_payload_or_core_error::<FsWriteFileRequest>(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            match fs::handle_write_file(
+                msg.id,
+                req,
+                &state.fs,
+                out_buf,
+                &session_tx,
+                input_charge.take(),
+            ) {
+                Ok(Some(rs)) => {
+                    state.read_sessions.insert(msg.id, rs);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("fs write_file error for {}: {e}", msg.id);
                 }
             }
         }
@@ -3585,7 +3746,9 @@ fn private_lifecycle_message(message: &Message) -> bool {
     message.id == u32::MAX
         && matches!(
             message.t,
-            MessageType::WorkloadFreeze | MessageType::WorkloadThaw
+            MessageType::WorkloadFreeze
+                | MessageType::WorkloadThaw
+                | MessageType::ExecDefaultsUpdate
         )
         && message.flags == message.t.flags()
 }
@@ -4049,26 +4212,13 @@ fn errno_name(code: i32) -> Option<String> {
     Some(name.to_string())
 }
 
-/// Boot defaults the child of `req` must not inherit. An agentd that does not
-/// advertise the capability clears the flag, since the host sets it unchecked.
-fn take_removed_default_env(config: &AgentdConfig, req: &mut ExecRequest) -> Vec<String> {
-    if config.replace_default_env_version().is_none() {
-        req.replace_default_env = false;
-    }
-    if !req.replace_default_env {
-        return Vec::new();
-    }
-    config.omitted_default_env(&req.env, tls::installed_env_keys(), |key| env::var_os(key))
-}
-
-fn prepend_scripts_to_path(req: &mut microsandbox_protocol::exec::ExecRequest) {
+fn prepend_scripts_to_path(req: &mut microsandbox_protocol::exec::ExecRequest, path_removed: bool) {
     // Entries apply in order, so the child sees the request's last PATH.
     if let Some(entry) = req.env.iter_mut().rfind(|e| e.starts_with("PATH=")) {
         let existing = &entry["PATH=".len()..];
         *entry = format!("PATH={}", scripts_path(Some(existing)));
-    } else if req.replace_default_env {
-        // The request's defaults have no PATH, so the boot one is not inherited
-        // either: start from the default guest PATH, as boot does without one.
+    } else if path_removed {
+        // Boot PATH was removed and not replaced: start from the default guest PATH.
         req.env.push(format!("PATH={}", scripts_path(None)));
     } else {
         let inherited = env::var("PATH").ok();
@@ -4466,7 +4616,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let mut workload = WorkloadLatch::unavailable("test process has no workload cgroup");
             let heartbeat = heartbeat::HeartbeatControl::default();
@@ -4765,7 +4914,6 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
-            secret_env_keys: None,
         };
         let heartbeat = heartbeat::HeartbeatControl::default();
         let mut workload = crate::workload::tests::fake_latch();
@@ -4892,7 +5040,6 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
-            secret_env_keys: None,
         };
         let heartbeat = heartbeat::HeartbeatControl::default();
         let mut workload = crate::workload::tests::fake_latch();
@@ -5132,7 +5279,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let mut workload = crate::workload::tests::fake_latch();
             let heartbeat = heartbeat::HeartbeatControl::default();
@@ -6605,7 +6751,6 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
-            secret_env_keys: None,
         };
         let mut workload = crate::workload::tests::fake_latch();
         let owner = [0x51; CLIENT_INCARNATION_SIZE];
@@ -6758,7 +6903,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let mut workload = crate::workload::tests::fake_latch();
             workload.freeze("stdin-cut").unwrap();
@@ -6780,7 +6924,6 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
-                replace_default_env: false,
             };
             let session = ExecSession::spawn(
                 1,
@@ -6970,7 +7113,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let request = ExecRequest {
                 cmd: "/bin/sh".into(),
@@ -6982,7 +7124,6 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
-                replace_default_env: false,
             };
             let mut encoded = Vec::new();
             handle_message(
@@ -7065,7 +7206,6 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
-                replace_default_env: false,
             };
             let session = ExecSession::spawn(
                 id,
@@ -7384,63 +7524,198 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_secret_placeholders_make_agentd_ignore_default_env_replacement() {
-        let request = || ExecRequest {
-            cmd: "/bin/true".into(),
-            args: vec![],
-            env: vec![],
-            cwd: None,
-            user: None,
-            tty: false,
-            rows: 24,
-            cols: 80,
-            rlimits: vec![],
-            replace_default_env: true,
-        };
-        let config = |secret_env_keys| AgentdConfig {
+    fn live_exec_defaults_applies_env_set_remove_cwd_and_rejects_invalid_atomically() {
+        let config = AgentdConfig {
             exec_limits: None,
             user: None,
             security_profile: Default::default(),
-            default_cwd: None,
-            default_env: vec![microsandbox_protocol::bootstrap::BootstrapEnvVar {
-                key: "API_KEY".into(),
-                value: "$MSB_API_KEY".into(),
-            }],
-            secret_env_keys,
+            default_cwd: Some("/boot".into()),
+            default_env: Vec::new(),
         };
+        let mut defaults = LiveExecDefaults::default();
 
-        // An older runtime appended the placeholder without naming it.
-        let older = config(None);
-        assert_eq!(older.replace_default_env_version(), None);
-        let mut req = request();
-        assert!(take_removed_default_env(&older, &mut req).is_empty());
-        assert!(!req.replace_default_env);
-
-        let current = config(Some(vec!["API_KEY".into()]));
-        assert_eq!(
-            current.replace_default_env_version(),
-            Some(microsandbox_protocol::core::REPLACE_DEFAULT_ENV_VERSION)
+        // Invalid entry must leave state untouched.
+        assert!(
+            defaults
+                .apply(ExecDefaultsUpdateRequest {
+                    env_set: vec!["GOOD=1".into(), "MISSING_EQUALS".into()],
+                    env_remove: vec!["OLD".into()],
+                    cwd: Some("/next".into()),
+                    ..Default::default()
+                })
+                .is_err()
         );
-        let mut req = request();
-        take_removed_default_env(&current, &mut req);
-        assert!(req.replace_default_env);
+        assert!(defaults.env_overrides.is_empty());
+        assert!(defaults.removed_env.is_empty());
+        assert_eq!(defaults.default_cwd, None);
+
+        // Apply live set, removal, and workdir update.
+        defaults
+            .apply(ExecDefaultsUpdateRequest {
+                env_set: vec!["MODE=prod".into()],
+                env_remove: vec!["LEGACY".into(), "PATH".into()],
+                cwd: Some("/workspace".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut req = ExecRequest {
+            cmd: "/bin/true".into(),
+            env: vec!["MODE=override".into(), "CALLER=1".into()],
+            ..ExecRequest::default()
+        };
+        let removed = defaults.prepare_exec(&config, &mut req);
+        assert_eq!(req.cwd.as_deref(), Some("/workspace"));
+        assert!(removed.contains(&"LEGACY".to_string()));
+        assert!(removed.contains(&"PATH".to_string()));
+        // Live default precedes per-exec override so per-exec wins, and removed PATH resets to guest default + scripts dir.
+        assert_eq!(
+            req.env,
+            vec![
+                "MODE=prod".to_string(),
+                "MODE=override".to_string(),
+                "CALLER=1".to_string(),
+                format!("PATH={}", scripts_path(None)),
+            ]
+        );
+
+        // Re-setting a previously removed key clears it from removed_env.
+        defaults
+            .apply(ExecDefaultsUpdateRequest {
+                env_set: vec!["LEGACY=restored".into()],
+                env_remove: Vec::new(),
+                cwd: None,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!defaults.removed_env.contains("LEGACY"));
+        assert_eq!(
+            defaults.env_overrides.get("LEGACY").map(String::as_str),
+            Some("restored")
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_defaults_update_message_validates_generation_and_payload() {
+        use microsandbox_protocol::core::CoreErrorKind;
+
+        let mut state = AgentState::default();
+        let (mut sender, _output) = SessionOutputSender::channel();
+        let mut activity = ActivityTracker::new();
+        let config = AgentdConfig {
+            exec_limits: None,
+            user: None,
+            security_profile: Default::default(),
+            default_cwd: Some("/boot".into()),
+            default_env: Vec::new(),
+        };
+        let heartbeat = heartbeat::HeartbeatControl::default();
+        let mut workload = crate::workload::tests::fake_latch();
+
+        // Generation 12 is rejected before mutating state.
+        let mut old_msg = Message::with_payload(
+            MessageType::ExecDefaultsUpdate,
+            10,
+            &ExecDefaultsUpdateRequest {
+                env_set: vec!["A=1".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        old_msg.v = 12;
+        let mut out = Vec::new();
+        handle_message(
+            old_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let reply = codec::try_decode_from_buf(&mut out).unwrap().unwrap();
+        assert_eq!(reply.t, MessageType::CoreError);
+        assert_eq!(
+            reply.payload::<CoreError>().unwrap().kind,
+            CoreErrorKind::UnsupportedProtocolGeneration
+        );
+        assert!(state.exec_defaults.env_overrides.is_empty());
+
+        // Generation 13 succeeds and updates live defaults.
+        let ok_msg = Message::with_payload(
+            MessageType::ExecDefaultsUpdate,
+            11,
+            &ExecDefaultsUpdateRequest {
+                env_set: vec!["MODE=prod".into()],
+                env_remove: vec!["OLD".into()],
+                cwd: Some("/srv".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        out.clear();
+        handle_message(
+            ok_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let reply = codec::try_decode_from_buf(&mut out).unwrap().unwrap();
+        assert_eq!(reply.t, MessageType::ExecDefaultsUpdated);
+        assert_eq!(reply.id, 11);
+        assert_eq!(reply.v, microsandbox_protocol::message::PROTOCOL_VERSION);
+        assert_eq!(state.exec_defaults.default_cwd.as_deref(), Some("/srv"));
+        assert!(state.exec_defaults.removed_env.contains("OLD"));
+
+        // Invalid payload is rejected without disturbing previous defaults.
+        let bad_msg = Message::with_payload(
+            MessageType::ExecDefaultsUpdate,
+            12,
+            &ExecDefaultsUpdateRequest {
+                cwd: Some("relative/dir".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        out.clear();
+        handle_message(
+            bad_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let reply = codec::try_decode_from_buf(&mut out).unwrap().unwrap();
+        assert_eq!(reply.t, MessageType::CoreError);
+        assert_eq!(
+            reply.payload::<CoreError>().unwrap().kind,
+            CoreErrorKind::InvalidPayload
+        );
+        assert_eq!(state.exec_defaults.default_cwd.as_deref(), Some("/srv"));
     }
 
     #[test]
     fn scripts_dir_goes_on_the_last_path_entry() {
         let mut req = ExecRequest {
             cmd: "/bin/true".into(),
-            args: vec![],
             env: vec!["PATH=/first".into(), "PATH=/last".into()],
-            cwd: None,
-            user: None,
-            tty: false,
-            rows: 24,
-            cols: 80,
-            rlimits: vec![],
-            replace_default_env: false,
+            ..ExecRequest::default()
         };
-        prepend_scripts_to_path(&mut req);
+        prepend_scripts_to_path(&mut req, false);
         assert_eq!(
             req.env,
             vec![
@@ -7448,5 +7723,268 @@ mod tests {
                 format!("PATH={}:/last", microsandbox_protocol::SCRIPTS_PATH),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn inline_write_retains_bulk_input_charge_and_blocks_external_mount_sync_on_freeze() {
+        use microsandbox_protocol::fs::{FS_INLINE_MAX_BYTES, FsResponse, FsWriteFileRequest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("queued.bin");
+        let file_str = file_path.to_string_lossy().into_owned();
+        let payload = vec![0x3C; FS_INLINE_MAX_BYTES];
+
+        let mut state = AgentState::default();
+        let (mut sender, mut output) = SessionOutputSender::channel();
+        let mut activity = ActivityTracker::new();
+        let config = AgentdConfig {
+            exec_limits: None,
+            user: None,
+            security_profile: Default::default(),
+            default_cwd: None,
+            default_env: Vec::new(),
+        };
+        let heartbeat = heartbeat::HeartbeatControl::default();
+        let mut workload = crate::workload::tests::fake_latch();
+
+        // Saturate the outbound control budget so the FsWriteFile task stays queued.
+        let saturated_budget = sender.reserve(32 * 1024 * 1024).await.unwrap();
+        let ledger = state.input_window.clone();
+        let initial_credit = ledger.credit().unwrap();
+        let initial_position = ledger.position();
+        let req = Message::with_payload(
+            MessageType::FsWriteFile,
+            1,
+            &FsWriteFileRequest {
+                path: file_str,
+                data: payload.clone(),
+            },
+        )
+        .unwrap();
+        assert!(req.t.uses_workload_data_credit());
+        let lane = if req.t.uses_workload_data_credit() {
+            InputLane::Bulk
+        } else {
+            InputLane::Control
+        };
+        assert!(matches!(lane, InputLane::Bulk));
+        let charge_bytes = payload.len() + 64;
+        let charge = ledger.admit(lane, charge_bytes).unwrap();
+
+        let mut out = Vec::new();
+        handle_message_with_charge(
+            req,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+            Some(charge),
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
+        assert!(state.fs.has_active_inline_writes());
+        // Bulk input credit is cumulative and held until completion; control lane is untouched.
+        assert_eq!(
+            ledger.position().control_bytes,
+            initial_position.control_bytes
+        );
+        assert_eq!(
+            ledger.position().bulk_bytes,
+            initial_position.bulk_bytes + charge_bytes as u64
+        );
+        assert_eq!(
+            ledger.credit().unwrap().bulk_bytes,
+            initial_credit.bulk_bytes
+        );
+        assert_eq!(
+            ledger.credit().unwrap().control_bytes,
+            initial_credit.control_bytes
+        );
+
+        let freeze_msg = Message::with_payload(
+            MessageType::WorkloadFreeze,
+            u32::MAX,
+            &WorkloadFreeze {
+                external_mount_tags: vec!["ext0".into()],
+                attempt_id: "inline-write-gate".into(),
+                host_input: state.input_window.position(),
+            },
+        )
+        .unwrap();
+        let mut freeze_out = Vec::new();
+        handle_message(
+            freeze_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut freeze_out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let mut freeze_bytes = BytesMut::from(freeze_out.as_slice());
+        let frozen: WorkloadFrozen = decode_reply_skipping_credit(&mut freeze_bytes)
+            .payload()
+            .unwrap();
+        assert!(!frozen.external_mounts_synced);
+
+        // Release the output budget so the queued inline write finishes and refunds bulk credit.
+        drop(saturated_budget);
+        let envelope = test_timeout(output.recv()).await.unwrap();
+        let SessionOutput::Raw(mut raw) = envelope.output else {
+            panic!("expected raw response for inline write");
+        };
+        let reply = codec::try_decode_from_buf(&mut raw.frame).unwrap().unwrap();
+        let resp: FsResponse = reply.payload().unwrap();
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(std::fs::read(&file_path).unwrap(), payload);
+        assert!(!state.fs.has_active_inline_writes());
+        assert_eq!(
+            ledger.credit().unwrap().bulk_bytes,
+            initial_credit.bulk_bytes + charge_bytes as u64
+        );
+        assert_eq!(
+            ledger.credit().unwrap().control_bytes,
+            initial_credit.control_bytes
+        );
+    }
+
+    #[test]
+    fn aborting_in_flight_inline_write_keeps_guard_and_bulk_charge_until_blocking_write_finishes() {
+        use std::sync::{Arc, Barrier};
+
+        use microsandbox_protocol::fs::{FS_INLINE_MAX_BYTES, FsWriteFileRequest};
+
+        // Single blocking thread lets us deterministically hold `write_file_inline`'s
+        // `spawn_blocking` closure in flight across outer `FsReadSession` abort.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let file_path = dir.path().join("aborted.bin");
+            let file_str = file_path.to_string_lossy().into_owned();
+            let payload = vec![0x9A; FS_INLINE_MAX_BYTES];
+
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let blocker = tokio::task::spawn_blocking({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move || {
+                    entered.wait();
+                    release.wait();
+                }
+            });
+            // Wait on an OS thread so the single-threaded runtime stays responsive.
+            let wait_entered = std::thread::spawn(move || entered.wait());
+            while !wait_entered.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            wait_entered.join().unwrap();
+
+            let mut state = AgentState::default();
+            let (mut sender, _output) = SessionOutputSender::channel();
+            let mut activity = ActivityTracker::new();
+            let config = AgentdConfig {
+                exec_limits: None,
+                user: None,
+                security_profile: Default::default(),
+                default_cwd: None,
+                default_env: Vec::new(),
+            };
+            let heartbeat = heartbeat::HeartbeatControl::default();
+            let mut workload = crate::workload::tests::fake_latch();
+
+            let ledger = state.input_window.clone();
+            let initial_credit = ledger.credit().unwrap();
+            let req = Message::with_payload(
+                MessageType::FsWriteFile,
+                10,
+                &FsWriteFileRequest {
+                    path: file_str,
+                    data: payload.clone(),
+                },
+            )
+            .unwrap();
+            let charge_bytes = payload.len() + 64;
+            let charge = ledger.admit(InputLane::Bulk, charge_bytes).unwrap();
+
+            let mut out = Vec::new();
+            handle_message_with_charge(
+                req,
+                &mut state,
+                &mut activity,
+                &mut sender,
+                &mut out,
+                &config,
+                &mut workload,
+                &heartbeat,
+                Some(charge),
+            )
+            .await
+            .unwrap();
+            assert!(out.is_empty());
+            assert!(state.read_sessions.contains_key(&10));
+            assert!(state.fs.has_active_inline_writes());
+
+            // Let the spawned task reserve output capacity and enqueue `spawn_blocking`.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            // Abort the session as if the owning relay client disconnected.
+            abort_read_sessions_in_owner_range(&mut state.read_sessions, 10, 20);
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            // No leaked read_sessions, yet both the freeze guard and bulk InputCharge
+            // stay held while the detached blocking write is still pending/running.
+            assert!(state.read_sessions.is_empty());
+            assert!(state.fs.has_active_inline_writes());
+            assert_eq!(
+                ledger.credit().unwrap().bulk_bytes,
+                initial_credit.bulk_bytes
+            );
+
+            // Release the blocking pool so the detached blocking write completes.
+            let release_thread = std::thread::spawn(move || release.wait());
+            while !release_thread.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            release_thread.join().unwrap();
+            blocker.await.unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while state.fs.has_active_inline_writes() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "active_inline_writes did not release after blocking write finished"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            assert!(!state.fs.has_active_inline_writes());
+            assert!(state.read_sessions.is_empty());
+            assert_eq!(std::fs::read(&file_path).unwrap(), payload);
+            assert_eq!(
+                ledger.credit().unwrap().bulk_bytes,
+                initial_credit.bulk_bytes + charge_bytes as u64
+            );
+            assert_eq!(
+                ledger.credit().unwrap().control_bytes,
+                initial_credit.control_bytes
+            );
+        });
     }
 }

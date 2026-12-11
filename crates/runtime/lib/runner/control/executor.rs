@@ -521,6 +521,22 @@ impl RuntimeControlExecutor {
                 "resize generation cannot advance",
             );
         }
+        if self.signal_workload.exec_defaults_pending()
+            && matches!(
+                request,
+                ControlRequest::CheckpointCreate { .. }
+                    | ControlRequest::DiskCheckpointCreate { .. }
+                    | ControlRequest::BranchCreate { .. }
+                    | ControlRequest::BranchCreateMemfd { .. }
+                    | ControlRequest::Pause
+                    | ControlRequest::PauseWithGuestFlush { .. }
+            )
+        {
+            return control_error(
+                "runtime_busy",
+                "sandbox exec defaults are still being applied",
+            );
+        }
         // Capturing an active job without its host ownership would restore an unattachable
         // process. Gate every full-capture entry point, including legacy and descriptor forms.
         if matches!(

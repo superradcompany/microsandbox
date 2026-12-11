@@ -803,14 +803,24 @@ jobs:
           # targets in one pass without running a separate `cargo check`.
           cargo +stable clippy --no-default-features --features net,ssh,keyring -p microsandbox-cli --target ${{ matrix.rust_target }} --all-targets -- -D warnings
 
-      - name: Test runtime bind rootfs, checkpoint, and branch publication
+      - name: Test Windows private file permissions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo +stable test -p microsandbox-utils --lib --target ${{ matrix.rust_target }} private_file::
+
+      - name: Test runtime bind rootfs, checkpoints, and storage permissions
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           cargo +stable test --no-default-features --features net,runner -p microsandbox-runtime --lib --target ${{ matrix.rust_target }} -- `
             test_bind_rootfs_backend_exposes_host_file_and_init `
             checkpoint::coordinator::tests `
-            checkpoint::local_memory::tests
+            checkpoint::local_memory::tests `
+            checkpoint::migration::namespace::tests `
+            checkpoint::tls_identity::tests `
+            checkpoint::tls_receipt::tests `
+            checkpoint::launch_staging::tests
 
       - name: Test SDK patches, paths, metrics, volumes, lifecycle, and storage recovery
         shell: pwsh
@@ -832,9 +842,11 @@ jobs:
             external_import_alias_has_one_row_and_preserves_distinct_copies `
             import_requires_durable_ownership_and_recovers_failed_completion `
             storage::usage::local_usage::tests `
+            secret_store:: `
             stopped_memory_sweep_registration_clears_on_runtime_shutdown `
             legacy_terminal_row_waits_for_exact_process_even_without_its_sidecar `
             modern_lifecycle_lock_release_still_waits_for_recorded_process_exit
+          cargo +stable test --no-default-features --features local,net -p microsandbox --test secret_auto_store --target ${{ matrix.rust_target }}
 
       - name: Test vsock named-pipe relay
         shell: pwsh
@@ -1978,6 +1990,8 @@ jobs:
           path: build/
 
       - name: Run CLI KVM smoke tests
+        env:
+          MSB_SECRET_STORE: "file"
         run: |
           chmod +x build/msb
           ln -sf libkrunfw.so.${{ env.LIBKRUNFW_VERSION }} build/libkrunfw.so.${{ env.LIBKRUNFW_ABI }}
@@ -2129,6 +2143,7 @@ jobs:
         if: matrix.suite == 'standard' || startsWith(matrix.suite, 'standard-')
         env:
           MSB_TEST_ISOLATE_HOME: "1"
+          MSB_SECRET_STORE: "file"
           # Self-provisioning fixtures may select a fresh backend home. Resolve the
           # downloaded runtime explicitly instead of looking inside that empty home.
           MSB_PATH: ${{ github.workspace }}/build/msb
@@ -2171,6 +2186,9 @@ jobs:
           # Portable-defaults qualification requires an external archive; this
           # self-provisioning batch cannot supply that fixture.
           # The six saved-config assertions consume records produced by the dedicated step below.
+          # OS-keyring unit tests write disposable entries to the host user's credential store and
+          # require an active Secret Service session on Linux, which headless CI runners do not run.
+          # Integration tests use MSB_SECRET_STORE=file inside their per-test isolated MSB_HOME.
           saved_config_tests="$(python3 scripts/smoke/cli/saved-config-integration.py --nextest-filter)"
           # Keep the extraction inside job-owned build output. An interrupted
           # nextest run can leave its automatic /tmp archive behind; build/ is
@@ -2197,7 +2215,7 @@ jobs:
             --workspace-remap "${{ github.workspace }}" \
             --run-ignored=only \
             "${partition_args[@]}" \
-            -E "not ((binary(=integration) & (test(/^jobs::/) or test(/^creation_progress_live::/) or test(/^eager_lifecycle_live::/) or test(/^portable_defaults_live::/))) or test(/^context::local::control::.*::live_/) or test(=context::local::control::database_tests::database_child) or test(=runtime::handle::reap_tests::reaping_performance) or test(=runtime::owned_volumes::tests::disk_teardown_probe_worker) or test(/^runtime::launch_contract::tests::released_/) or test(/^context::local::snapshot::/) or test(/^context::local::database::tests::live_sdk_upgrades_catalog_with_previous_version_runtime$/)) and not ($saved_config_tests)" \
+            -E "not ((binary(=integration) & (test(/^jobs::/) or test(/^creation_progress_live::/) or test(/^eager_lifecycle_live::/) or test(/^portable_defaults_live::/))) or test(=secret_store::resolver::tests::stored_secrets_resolve_for_launch_and_rotation_without_changing_saved_config) or test(=context::profile::tests::api_key_ref_keyring_reads_credentials_and_reports_invalid_entries) or test(/^context::local::control::.*::live_/) or test(=context::local::control::database_tests::database_child) or test(=runtime::handle::reap_tests::reaping_performance) or test(=runtime::owned_volumes::tests::disk_teardown_probe_worker) or test(/^runtime::launch_contract::tests::released_/) or test(/^context::local::snapshot::/) or test(/^context::local::database::tests::live_sdk_upgrades_catalog_with_previous_version_runtime$/)) and not ($saved_config_tests)" \
             --test-threads "$test_threads"
 
       - name: Extract nextest archive once for fixture suites
@@ -2450,6 +2468,8 @@ jobs:
       - name: Run SDK live tests (Node)
         if: matrix.runtime == 'node'
         working-directory: sdk/node-ts
+        env:
+          MSB_SECRET_STORE: "file"
         # Linux unix-socket paths are 108 bytes — anchor MSB_HOME under
         # /tmp with a cleanup-friendly prefix so sandboxes/<long-name>/runtime/agent.sock fits.
         # Unit tests already ran on ubuntu-latest in node-sdk-build.
@@ -2475,6 +2495,8 @@ jobs:
       - name: Run SDK live tests (Bun)
         if: matrix.runtime == 'bun'
         working-directory: sdk/node-ts
+        env:
+          MSB_SECRET_STORE: "file"
         # Linux unix-socket paths are 108 bytes — anchor MSB_HOME under
         # /tmp with a cleanup-friendly prefix so sandboxes/<long-name>/runtime/agent.sock fits.
         # Unit tests already ran on ubuntu-latest in node-sdk-build.
@@ -2548,6 +2570,7 @@ jobs:
       - name: Run Python integration tests
         env:
           MSB_PATH: ${{ github.workspace }}/build/msb
+          MSB_SECRET_STORE: "file"
           LD_LIBRARY_PATH: ${{ github.workspace }}/build
         run: |
           chmod +x "${MSB_PATH}"
@@ -2695,6 +2718,7 @@ jobs:
           # Force the SDK to spawn the freshly-built msb (mirrors node-sdk-test
           # reasoning: avoid running against a stale bundled binary).
           MSB_PATH: ${{ github.workspace }}/build/msb
+          MSB_SECRET_STORE: "file"
         # Linux unix-socket paths are 108 bytes — anchor MSB_HOME under
         # /tmp with a cleanup-friendly prefix so sandboxes/<long-name>/runtime/agent.sock fits.
         run: |

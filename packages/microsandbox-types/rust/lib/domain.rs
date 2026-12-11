@@ -680,6 +680,11 @@ pub struct NetworkSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_accept_queue_size: Option<u32>,
 
+    /// Enable Nagle batching on guest-facing TCP relays.
+    /// `None` disables Nagle by default to avoid delayed-ACK stalls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_nagle: Option<bool>,
+
     /// Local network rate limits. Missing means unlimited in both directions.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[config_patch(nested)]
@@ -1692,7 +1697,8 @@ pub fn canonicalize_volume_mounts(mounts: &mut [VolumeMount]) -> TypesResult<()>
     Ok(())
 }
 
-fn canonical_guest_mount_path(guest: &str) -> TypesResult<String> {
+/// Validates a guest mount path and returns its canonical form.
+pub fn canonical_guest_mount_path(guest: &str) -> TypesResult<String> {
     let path = Utf8UnixPath::new(guest);
 
     if !path.is_valid() {
@@ -1994,6 +2000,7 @@ impl Default for NetworkSpec {
             max_tcp_connections: None,
             max_udp_connections: None,
             tcp_accept_queue_size: None,
+            tcp_nagle: None,
             max_inbound_tcp_connections: None,
             rate_limiter: None,
             nat64_prefixes: default_nat64_prefixes(),

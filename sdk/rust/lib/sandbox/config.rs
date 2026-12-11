@@ -394,6 +394,12 @@ pub struct SandboxConfig {
     #[serde(skip)]
     pub(crate) launch_cmd_before_override: Option<Option<Vec<String>>>,
 
+    /// Caller's `spec.network.tcp_nagle` before a host `network.tcp.nagle` override was applied.
+    /// Restored by [`Self::clone_for_persistence`] so removing a host override restores
+    /// the caller's choice on the next restart.
+    #[serde(skip)]
+    pub(crate) network_tcp_nagle_before_host_override: Option<Option<bool>>,
+
     /// Whether image-init routing consumed the requested boot workload.
     #[serde(skip)]
     pub(crate) init_owns_workload: bool,
@@ -914,6 +920,9 @@ impl SandboxConfig {
         config.restore_boot_overrides = Default::default();
         config.launch_intent = LaunchIntent::None;
         config.launch_cmd_before_override = None;
+        if let Some(tcp_nagle) = config.network_tcp_nagle_before_host_override.take() {
+            config.spec.network.tcp_nagle = tcp_nagle;
+        }
         config.init_owns_workload = false;
         if config.init_workload_arg_count > 0 {
             if let Some(init) = config.spec.init.as_mut() {
@@ -1577,6 +1586,7 @@ impl Default for SandboxConfig {
             restore_boot_overrides: Default::default(),
             launch_intent: LaunchIntent::None,
             launch_cmd_before_override: None,
+            network_tcp_nagle_before_host_override: None,
             init_owns_workload: false,
             init_workload_arg_count: 0,
         }
@@ -3240,6 +3250,7 @@ mod layering_tests {
             metrics: _,
             snapshots: _,
             dns: _,
+            network: _,
         } = crate::config::GlobalConfig::default();
         // Every global field is mapped here, excluded below, or handled separately.
         // Each mapped field has its own null semantics; omission always stays sparse.
@@ -3373,6 +3384,7 @@ mod layering_tests {
             json!({"metrics":{"capacity":128}}),
             json!({"snapshots":{"max_filesystem_state_mib":64}}),
             json!({"dns":{"nameservers":["9.9.9.9"]}}),
+            json!({"network":{"tcp":{"nagle":true}}}),
             json!({"sandbox_defaults":{"oci":{"root_disk":{"kind":"tmpfs"},"upper_size_mib":null}}}),
         ] {
             let global: GlobalConfigPatch = serde_json::from_value(input.clone()).unwrap();

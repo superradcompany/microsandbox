@@ -146,7 +146,7 @@ impl Source {
 /// Install the optional identity atomically without extending the catalog migration ledger.
 /// Older readers ignore this table. No runtime SQL or existing table is changed, and no
 /// connection to the database file is opened outside the existing pools (important on macOS).
-async fn database_uuid(db: &DbWriteConnection) -> MicrosandboxResult<String> {
+pub(crate) async fn database_uuid(db: &DbWriteConnection) -> MicrosandboxResult<String> {
     db.transaction(|txn| async move {
         // Acquire SQLite's writer before testing for the table. Two processes must not
         // observe absence and subsequently create competing identities. This also avoids

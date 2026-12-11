@@ -2,29 +2,53 @@
 //! config and applies it live, to the persisted config, or through a restart.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
+    time::Duration,
 };
 
 use microsandbox_control_client::{
     GrowRootDisk, SecretsResult, SetCpuTarget, SetMemoryTarget, UpdateSecrets,
 };
-use microsandbox_protocol::core::REPLACE_DEFAULT_ENV_VERSION;
 use microsandbox_protocol::resize::ResizeTarget;
+use microsandbox_runtime::control::{SecretLiveChange, SecretValue};
 use microsandbox_types::secret_plan::{
     self, DesiredSecret, RunningSecret, SecretPlanCapability, SecretPlanInput, SecretPlanStatus,
     SecretSettings,
 };
-use microsandbox_types::{EnvVar, RootDisk, RootfsSource};
+use microsandbox_types::{
+    EnvVar, HostPermissions, MountOptions, NamedVolumeCreate, NamedVolumeMode, OwnedVolumeStorage,
+    RootDisk, RootfsSource, StatVirtualization, VolumeKind, VolumeMount,
+    canonical_guest_mount_path,
+};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, sea_query::Expr};
 
 #[cfg(feature = "local")]
+use crate::context::local::control::LabelUpdateOwner;
+#[cfg(feature = "local")]
 use crate::context::local::creation::{self, CreationStorage};
-use crate::context::{Context, ControlSession};
-use crate::db::entity::{sandbox as sandbox_entity, sandbox_label as sandbox_label_entity};
+use crate::context::local::volume::lock_named_volume_mounts;
+use crate::context::local::{SandboxStartOptions, host_paths};
+use crate::context::{
+    Context, ControlSession,
+    sandbox::{SandboxIdentity, SandboxInner},
+};
+use crate::db::entity::{
+    sandbox as sandbox_entity, sandbox_label as sandbox_label_entity, volume as volume_entity,
+};
 use crate::error::{Operation, UnsupportedReason};
+use crate::runtime::SpawnMode;
+use crate::runtime::launch_contract::{validate_runtime_config, validate_runtime_workdir};
+use crate::runtime::spawn::{
+    DiskReservations, probe_added_disks, reserve_added_disks, validate_disk_attachments,
+};
 use crate::sandbox::resize;
-use crate::{MicrosandboxError, MicrosandboxResult};
+#[cfg(feature = "net")]
+use crate::secret_store::LocalSecretResolver;
+use crate::secret_store::{ManagedSecretRefs, SecretStore, StagedManagedSecrets};
+use crate::volume::{lock_volume_name, validate_volume_name};
+use crate::{LocalContext, MicrosandboxError, MicrosandboxResult};
 
 use super::{
     ChangeKind, ConfigPlannedChange, ModificationConflict, ModificationDisposition,
@@ -33,7 +57,9 @@ use super::{
     SandboxModificationPlan, SandboxModificationResult, SecretChangeKind, SecretModificationPatch,
     SecretSource,
 };
-use crate::sandbox::{SandboxConfig, SandboxRecord, SandboxStatus};
+use crate::sandbox::{
+    Sandbox, SandboxConfig, SandboxRecord, SandboxStatus, validate_volume_mounts,
+};
 
 #[path = "modify_ports.rs"]
 mod ports;
@@ -42,6 +68,9 @@ mod ports;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
+/// Bound on waiting for the sandbox transition guard while named-volume locks are held:
+/// a concurrent lifecycle operation can hold the guard while waiting for those locks.
+const RESTART_TRANSITION_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_RESIZE_UNAVAILABLE: &str =
     "live CPU and memory resize are not available in this runtime yet";
 const EXEC_DEFAULTS_APPLY_BY_RESTART: &str =
@@ -52,6 +81,8 @@ const LIVE_ENV_REMOVAL_NEEDS_NEWER_AGENT: &str =
     "the running guest agent keeps removed variables until restart; restart to apply it";
 const LIVE_LABEL_UPDATE_NEEDS_ACTIVE_CONFIG: &str =
     "live label updates need an active configuration snapshot; restart the sandbox to apply them";
+const LIVE_MOUNT_UPDATE_UNAVAILABLE: &str =
+    "mounts are fixed when the VM boots; adding or removing one needs a restart";
 const UPPER_LIVE_RESIZE_UNAVAILABLE: &str =
     "the mounted upper filesystem cannot be resized while the sandbox is running";
 const UPPER_GROWS_ON_NEXT_START: &str =
@@ -68,6 +99,8 @@ const ROOT_DISK_FIELD: &str = "root_disk_size";
 const ENV_FIELD: &str = "env";
 const LABEL_FIELD: &str = "label";
 const WORKDIR_FIELD: &str = "workdir";
+const MOUNT_FIELD: &str = "mount";
+const RUNTIME_FIELD: &str = "runtime";
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -76,6 +109,34 @@ const WORKDIR_FIELD: &str = "workdir";
 struct DesiredResources {
     max_cpus: u8,
     max_memory_mib: u32,
+}
+
+/// One planned mount change, with the guest path as its identity.
+struct MountDelta {
+    kind: ChangeKind,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+/// The lifecycle state required by a desired-configuration save.
+#[derive(Clone, Copy)]
+enum ExpectedSandboxState<'a> {
+    /// This apply stopped the sandbox for a restart, so it must still be stopped.
+    StoppedForRestart,
+
+    /// The sandbox is in the planned lifecycle phase with the same active configuration.
+    AsPlanned {
+        status: SandboxStatus,
+        active_config_json: Option<&'a str>,
+    },
+}
+
+/// Compare the saved configuration and, when needed, the lifecycle state in the write.
+struct ConfigWriteGuard<'a> {
+    expected_config: &'a str,
+    // None skips the comparison. Some(None) requires a SQL NULL.
+    expected_caller_overrides: Option<Option<&'a str>>,
+    expected_state: Option<ExpectedSandboxState<'a>>,
 }
 
 /// A compare-guarded replacement of the sandbox row's `active_config`.
@@ -152,6 +213,9 @@ impl SandboxConfig {
             // Secrets are validated and recorded by update_secrets.
             secrets: _,
             secrets_remove: _,
+            // Mounts are validated and recorded by apply_mount_patch_to_config.
+            mounts: _,
+            mounts_remove: _,
         } = patch;
 
         let mut result = crate::sandbox::SandboxConfigPatch::new();
@@ -259,11 +323,10 @@ impl SandboxConfig {
     /// Validate and apply secret changes, then record the resulting secret and TLS overrides.
     /// This updates configuration in memory; persistence and live delivery are separate.
     ///
-    /// A source-based spec records the host-side reference and drops any
-    /// previously inlined raw value; the value is resolved from the source at
-    /// spawn time. A value-based spec persists the value into the entry — the
-    /// documented at-rest property shared with create's `secret_env` — until a
-    /// later source-based rotate migrates the entry to a reference.
+    /// A source-based spec records the host-side reference and drops any previously inlined raw
+    /// value; the value is resolved from the source at spawn time. Local `apply` stages new
+    /// literal secret inputs into the host secret store as `msb-managed/` references before
+    /// calling this method so durable rows never store new plaintext.
     #[cfg(feature = "net")]
     fn update_secrets(&mut self, patch: &SandboxModificationPatch) -> MicrosandboxResult<()> {
         if patch.secrets.is_empty() && patch.secrets_remove.is_empty() {
@@ -347,8 +410,12 @@ impl From<LiveControl> for SecretPlanCapability {
 
 /// Plan `builder`'s patch against a local sandbox without applying anything.
 pub(super) async fn dry_run(
-    builder: SandboxModificationBuilder,
+    mut builder: SandboxModificationBuilder,
 ) -> MicrosandboxResult<SandboxModificationPlan> {
+    if builder.backend.as_local().is_some() {
+        resolve_patch_mount_paths(&mut builder.patch)?;
+    }
+
     let handle = builder
         .backend
         .sandbox_ops()
@@ -357,7 +424,7 @@ pub(super) async fn dry_run(
     let status = handle.status_snapshot();
     let config = handle.config()?;
     let active = handle.active_config().ok().flatten();
-    let (live, _) = live_control(
+    let (live, session) = live_control(
         &builder.backend,
         &builder.name,
         status,
@@ -365,17 +432,22 @@ pub(super) async fn dry_run(
         builder.policy,
     )
     .await?;
-    let env_removal = live_env_removal(
-        &builder.backend,
-        &builder.name,
-        status,
-        active.as_ref(),
-        &builder.patch,
-        builder.policy,
-    )
-    .await?;
+    let needs_removal = active.as_ref().is_some_and(|config| {
+        builder
+            .patch
+            .env_remove
+            .iter()
+            .any(|key| env_entry(config, key).is_some())
+    });
+    let env_removal = if needs_removal && builder.policy == ModificationPolicy::NoRestart {
+        label_update_owner(session.as_ref())
+            .await?
+            .is_some_and(|owner| owner.supports_guest_exec_defaults())
+    } else {
+        false
+    };
     let mut plan = build_plan(
-        builder.name,
+        builder.name.clone(),
         status,
         &config,
         active.as_ref(),
@@ -384,6 +456,8 @@ pub(super) async fn dry_run(
         builder.patch.clone(),
         builder.policy,
     );
+    let restart_required =
+        preflight_mount_changes(&mut builder, &mut plan, status, &config, active.as_ref()).await?;
     if ports::requested(&builder.patch) && plan.conflicts.is_empty() {
         if handle.local_state().is_none() {
             return Err(MicrosandboxError::local_only(Operation::SandboxModify));
@@ -404,21 +478,105 @@ pub(super) async fn dry_run(
             message: error.to_string(),
         });
     }
+
+    // Run apply's pre-mutation checks under its conditions, reporting refusals
+    // as conflicts. Apply refuses unsupported plans before reaching them.
+    let Some(local) = builder.backend.as_local() else {
+        return Ok(plan);
+    };
+    if validate_apply_supported(&plan).is_err() {
+        return Ok(plan);
+    }
+
+    if let Err(MicrosandboxError::InvalidConfig(message)) =
+        ManagedSecretRefs::verify_patch(&builder.patch)
+    {
+        plan.conflicts.push(ModificationConflict {
+            field: secret_plan::SECRET_FIELD.to_string(),
+            message,
+        });
+        return Ok(plan);
+    }
+
+    let prospective = match build_prospective_config(&config, &builder.patch) {
+        Ok(prospective) => prospective,
+        Err((Some(field), MicrosandboxError::InvalidConfig(message))) => {
+            plan.conflicts.push(ModificationConflict {
+                field: field.to_string(),
+                message,
+            });
+            return Ok(plan);
+        }
+        Err((_, error)) => return Err(error),
+    };
+
+    let runtime_refusal =
+        match validate_prospective_runtime(local, &prospective, &builder.patch, restart_required)
+            .await
+        {
+            Ok(()) => None,
+            Err(
+                error @ (MicrosandboxError::Runtime(_)
+                | MicrosandboxError::Unsupported { .. }
+                | MicrosandboxError::InvalidConfig(_)),
+            ) => Some(error.to_string()),
+            Err(error) => return Err(error),
+        };
+    if let Some(message) = runtime_refusal {
+        plan.conflicts.push(ModificationConflict {
+            field: RUNTIME_FIELD.to_string(),
+            message,
+        });
+        return Ok(plan);
+    }
+
+    // Only apply reserves disks through the restart. Deferred changes validate
+    // attachment identities and access without probing for contention.
+    let backing_check = if restart_required {
+        let running = active.as_ref().unwrap_or(&config);
+        probe_added_disks(local, running, &prospective).await
+    } else if adds_disk_or_named_mount(&builder.patch) {
+        validate_disk_attachments(local, &prospective).await
+    } else {
+        Ok(())
+    };
+    match backing_check {
+        Ok(()) => {}
+        Err(MicrosandboxError::InvalidConfig(message)) => {
+            plan.conflicts.push(ModificationConflict {
+                field: MOUNT_FIELD.to_string(),
+                message,
+            });
+        }
+        Err(error @ MicrosandboxError::VolumeNotFound(_)) => {
+            plan.conflicts.push(ModificationConflict {
+                field: MOUNT_FIELD.to_string(),
+                message: error.to_string(),
+            });
+        }
+        Err(error) => return Err(error),
+    }
+
     Ok(plan)
 }
 
 /// Apply `builder`'s patch to a local sandbox: live changes first, then the
 /// persisted config, then a restart when the policy asks for one.
 pub(super) async fn apply(
-    builder: SandboxModificationBuilder,
+    mut builder: SandboxModificationBuilder,
     track_resize: bool,
 ) -> MicrosandboxResult<SandboxModificationResult> {
+    if builder.backend.as_local().is_some() {
+        resolve_patch_mount_paths(&mut builder.patch)?;
+    }
+
     // Applies through this sandbox and its clones run one at a time, so each reads the
     // config the previous one saved and the last config stored is the newest one.
     let _modify_guard = match &builder.refresh {
         Some(refresh) => Some(refresh.binding.lock_modify().await),
         None => None,
     };
+
     let handle = builder
         .backend
         .sandbox_ops()
@@ -445,15 +603,20 @@ pub(super) async fn apply(
         builder.policy,
     )
     .await?;
-    let env_removal = live_env_removal(
-        &builder.backend,
-        &builder.name,
-        status,
-        active.as_ref(),
-        &builder.patch,
-        builder.policy,
-    )
-    .await?;
+    let label_owner = if active.is_some()
+        && (!builder.patch.labels.is_empty()
+            || !builder.patch.labels_remove.is_empty()
+            || !builder.patch.env.is_empty()
+            || !builder.patch.env_remove.is_empty()
+            || builder.patch.workdir.is_some())
+    {
+        label_update_owner(session.as_ref()).await?
+    } else {
+        None
+    };
+    let env_removal = label_owner
+        .as_ref()
+        .is_some_and(LabelUpdateOwner::supports_guest_exec_defaults);
     let mut plan = build_plan(
         builder.name.clone(),
         status,
@@ -464,6 +627,8 @@ pub(super) async fn apply(
         builder.patch.clone(),
         builder.policy,
     );
+    let restart_required =
+        preflight_mount_changes(&mut builder, &mut plan, status, &config, active.as_ref()).await?;
 
     validate_apply_supported(&plan)?;
     if ports::requested(&builder.patch) {
@@ -481,20 +646,11 @@ pub(super) async fn apply(
         },
     }
 
-    let restart_required = plan_requires_restart(&plan) && running_status(status);
     let live_spec_commit = if restart_required || !has_live_spec_change(&plan) {
         LiveSpecCommit::DesiredOnly
     } else {
         let include_exec_defaults = has_live_exec_default_change(&plan);
-        let owner = match &session {
-            Some(session) => session
-                .label_update_owner()
-                .await
-                .map_err(MicrosandboxError::ControlClient)?
-                .filter(|owner| !include_exec_defaults || owner.supports_exec_defaults()),
-            None => None,
-        };
-        match owner {
+        match label_owner.filter(|owner| !include_exec_defaults || owner.supports_exec_defaults()) {
             Some(owner) => LiveSpecCommit::Runtime {
                 owner,
                 include_exec_defaults,
@@ -512,26 +668,67 @@ pub(super) async fn apply(
         crate::runtime::protected_state::require_running(local, &builder.name)?;
     }
 
-    if handle.local_state().is_some() {
-        // Validate configuration serialization before stopping a VM,
-        // growing a disk, or issuing any live control mutation.
-        let mut prospective = config.clone();
-        prospective.apply_modification(&builder.patch);
-        prospective.update_secrets(&builder.patch)?;
-        serde_json::to_string(&prospective)?;
-
-        // A restart-backed modification must be launchable on the selected
-        // runtime before the VM is stopped. Otherwise a capability gap (for
-        // example HTTP CONNECT proxy authentication) is only discovered by
-        // the start that follows `stop`, which leaves the workload down and
-        // the rejected change already persisted.
-        if restart_required && let Some(local) = builder.backend.as_local() {
-            crate::runtime::launch_contract::validate_runtime_config(&prospective, local.config())
-                .await?;
-        }
-    }
+    // Validate the prospective configuration and the guest workdir before taking locks.
+    // The workdir check can do a name lookup, including recovery that needs volume locks.
+    let local = builder.backend.as_local();
+    let prospective = if let Some(local) = local {
+        let prospective = prospective_config(&config, &builder.patch)?;
+        validate_prospective_runtime(local, &prospective, &builder.patch, restart_required).await?;
+        Some(prospective)
+    } else {
+        None
+    };
     workdir_preflight(&builder.backend, &handle, status, &plan, &builder.patch).await?;
 
+    let refresh = builder
+        .refresh
+        .as_ref()
+        .filter(|refresh| handle.identity() == refresh.identity);
+    // Prepare and shutdown can wait for a transition that itself needs a named volume.
+    // Take preparation first and retain it through publication of the replacement run.
+    let _preparation = match (restart_required, refresh) {
+        (true, Some(refresh)) => Some(refresh.binding.preparation.lock().await),
+        _ => None,
+    };
+
+    let adds_named = builder
+        .patch
+        .mounts
+        .iter()
+        .any(|mount| matches!(mount, VolumeMount::Named { .. }));
+
+    let mut named_volume_locks = None;
+    let mut disk_reservations = DiskReservations::default();
+    if let (Some(local), Some(prospective)) = (local, prospective.as_ref()) {
+        // Named-volume locks span persistence and any stop/start; bounded transition
+        // acquisition breaks the inverse lock order with create. A restart also locks the
+        // volumes of the configuration a failed start falls back to.
+        if restart_required {
+            if named_volumes(&prospective.spec.mounts)
+                .chain(named_volumes(&config.spec.mounts))
+                .next()
+                .is_some()
+            {
+                named_volume_locks =
+                    Some(lock_named_volumes(local, prospective, Some(&config)).await?);
+            }
+        } else if adds_named {
+            named_volume_locks = Some(lock_named_volumes(local, prospective, None).await?);
+        }
+
+        // Disks another sandbox holds would fail the start after the stop, so take
+        // the disks the running sandbox does not hold now, including ones staged by an
+        // earlier next-start modification, and hand those same locks to the start.
+        if restart_required {
+            let running = active.as_ref().unwrap_or(&config);
+            disk_reservations = reserve_added_disks(local, running, prospective).await?;
+        } else if adds_disk_or_named_mount(&builder.patch) {
+            validate_disk_attachments(local, prospective).await?;
+        }
+    }
+    let transition_timeout = named_volume_locks
+        .as_ref()
+        .map(|_| RESTART_TRANSITION_TIMEOUT);
     let cpu = live_cpu_target(&plan, &builder.patch);
     let memory = live_memory_target(&plan, &builder.patch);
     let paired_targets = cpu.zip(memory);
@@ -546,8 +743,58 @@ pub(super) async fn apply(
         .as_ref()
         .filter(|_| track_resize)
         .map(|_| Vec::new());
+    let mut before_managed_refs = ManagedSecretRefs::from_config(&config);
+    if let Some(active) = active.as_ref() {
+        before_managed_refs.extend_from_config(active);
+    }
+    let mut staged_secrets = if let Some(local) = local {
+        local
+            .managed_secrets()
+            .stage_modify(&config, active.as_ref(), &mut builder.patch)
+            .await?
+    } else {
+        StagedManagedSecrets::empty()
+    };
+    let newly_staged_refs = staged_secrets.references().to_vec();
+    let mut staged_committed_to_db = false;
+    let mut restart_restored_previous = false;
+    let mut restart_mode = SpawnMode::Detached;
+    let mutation = Box::pin(async {
     if restart_required {
-        handle.stop().await?;
+        if let (Some(local), SandboxIdentity::Local(id)) =
+            (builder.backend.as_local(), handle.identity())
+        {
+            let expected_run = LocalContext::load_latest_run(local.db().await?.read(), id)
+                .await?
+                .map(|run| run.id);
+            if let Some(session) = refresh.and_then(|refresh| refresh.binding.current())
+                && let SandboxInner::Local(state) = &session.inner
+                && state.owned_run_id.is_some()
+                && state.owned_run_id == expected_run
+                && state.cleanup.as_ref().is_some_and(|cleanup| cleanup.is_armed())
+            {
+                restart_mode = SpawnMode::Attached;
+            }
+
+            local.stop_complete_generation_with_timeout(
+                handle.name(),
+                id,
+                config.spec.lifecycle.ephemeral,
+                expected_run,
+                transition_timeout,
+            )
+            .await
+        } else {
+            handle.stop().await
+        }
+        .map_err(|error| {
+            stop_for_restart_error(error, |detail| {
+                format!(
+                    "requested changes were not saved; shutdown may already have been requested: {detail}. Inspect sandbox {} before retrying",
+                    builder.name
+                )
+            })
+        })?;
     }
     let paired = if let (Some((cpus, memory_mib)), Some(tracking)) = (
         paired_targets,
@@ -701,7 +948,9 @@ pub(super) async fn apply(
         }
     }
     if !restart_required {
-        let updates = live_secret_updates(&plan, &builder.patch)?;
+        let secret_store = local.map(LocalContext::secret_store).transpose()?;
+        let updates =
+            live_secret_updates_with_store(&plan, &builder.patch, secret_store.as_ref()).await?;
         if !updates.is_empty() {
             control_secrets_update(control_session(&session)?, updates).await?;
             // The running network layer changed: mirror the secret patch
@@ -716,6 +965,8 @@ pub(super) async fn apply(
                     active,
                 )
                 .await?;
+                staged_committed_to_db = true;
+                staged_secrets.disarm();
             }
         }
     }
@@ -767,12 +1018,21 @@ pub(super) async fn apply(
                 .db_id,
             &config,
             target_mib,
+            transition_timeout,
         )
         .await?;
     }
+    let mut saved_config_json = handle.config_json().to_owned();
     if !plan.changes.is_empty() {
+        // Serialize SDK writes to the saved and active config across independent callers.
+        let _live_modify_lock = match builder.backend.as_local() {
+            Some(local) => Some(acquire_live_modify_lock(local, &builder.name).await?),
+            None => None,
+        };
+        let saved_mounts = config.spec.mounts.clone();
         config.apply_modification(&builder.patch);
         config.update_secrets(&builder.patch)?;
+        apply_mount_patch_to_config(&mut config, &builder.patch)?;
         match live_spec_commit {
             LiveSpecCommit::Runtime {
                 owner,
@@ -812,6 +1072,8 @@ pub(super) async fn apply(
                     )
                     .await
                     .map_err(MicrosandboxError::ControlClient)?;
+                staged_committed_to_db = true;
+                staged_secrets.disarm();
             }
             LiveSpecCommit::Catalog => {
                 let (Some(active), Some(expected_json)) = (active.as_mut(), active_json.clone())
@@ -823,26 +1085,116 @@ pub(super) async fn apply(
                     expected_json,
                     active_config_json: serde_json::to_string(active)?,
                 });
-                persist_config(&builder.backend, &handle, &config, active_update).await?;
+                persist_config(&builder.backend, &handle, &config, active_update, None).await?;
+                staged_committed_to_db = true;
+                staged_secrets.disarm();
             }
             LiveSpecCommit::DesiredOnly => {
-                persist_config(&builder.backend, &handle, &config, None).await?;
+                let expected_state = if restart_required {
+                    ExpectedSandboxState::StoppedForRestart
+                } else {
+                    ExpectedSandboxState::AsPlanned {
+                        status,
+                        active_config_json: active_json.as_deref(),
+                    }
+                };
+                saved_config_json = persist_desired_config(
+                    &builder.backend,
+                    &handle,
+                    &config,
+                    &saved_mounts,
+                    expected_state,
+                    transition_timeout,
+                )
+                .await?;
+                staged_committed_to_db = true;
+                staged_secrets.disarm();
             }
         }
     }
-    if let Some(refresh) = builder.refresh
-        && handle.identity() == refresh.identity
-    {
-        refresh
-            .binding
-            .refresh_local_config(|session_run_id| {
-                reload_session_config(&builder.backend, &handle, session_run_id)
-            })
-            .await;
-    }
     if restart_required {
-        start_after_modify(&handle).await?;
+        let backend = &builder.backend;
+        let handle = &handle;
+        start_or_restore_inner(
+            backend,
+            handle,
+            saved_config_json,
+            disk_reservations,
+            transition_timeout,
+            Some(&mut restart_restored_previous),
+            |reservations, expected_config| async move {
+                let sandbox = start_after_modify(
+                    backend,
+                    handle,
+                    restart_mode,
+                    SandboxStartOptions {
+                        transition_timeout,
+                        disk_reservations: reservations,
+                        expected_config: Some(&expected_config),
+                    },
+                )
+                .await?;
+                // Both the requested start and a successful rollback replace the stopped run.
+                if let Some(refresh) = refresh {
+                    refresh.binding.publish(sandbox.prepared_runtime()?);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    } else {
+        drop(named_volume_locks);
+        if let Some(refresh) = refresh {
+            refresh
+                .binding
+                .refresh_local_config(|session_run_id| {
+                    reload_session_config(&builder.backend, &handle, session_run_id)
+                })
+                .await;
+        }
     }
+    Ok::<_, MicrosandboxError>(())
+    })
+    .await;
+
+    if let Err(error) = mutation {
+        if !staged_committed_to_db {
+            staged_secrets.rollback().await;
+        } else if restart_restored_previous {
+            if let Some(local) = local {
+                local
+                    .managed_secrets()
+                    .cleanup(ManagedSecretRefs::from(newly_staged_refs))
+                    .await;
+            }
+        } else if restart_required
+            && let Some(local) = local
+            && !before_managed_refs.is_empty()
+        {
+            // Desired config stayed on the new refs while the sandbox is stopped and active_config
+            // is cleared; reclaim superseded previous refs so they do not leak.
+            let retained = ManagedSecretRefs::from_config(&config);
+            let stale = before_managed_refs.difference(&retained);
+            local.managed_secrets().cleanup(stale).await;
+        }
+        return Err(error);
+    }
+
+    staged_secrets.disarm();
+    if let Some(local) = local
+        && !before_managed_refs.is_empty()
+    {
+        let mut retained_managed_refs = ManagedSecretRefs::from_config(&config);
+        if !stopped_status(status)
+            && !restart_required
+            && let Some(active) = active.as_ref()
+        {
+            retained_managed_refs.extend_from_config(active);
+        }
+        let stale_refs = before_managed_refs.difference(&retained_managed_refs);
+        local.managed_secrets().cleanup(stale_refs).await;
+    }
+
     plan.applied = true;
     Ok(SandboxModificationResult {
         plan,
@@ -929,6 +1281,15 @@ fn build_plan(
         &mut changes,
         &mut warnings,
     );
+    push_mount_changes(
+        status,
+        config,
+        active,
+        &patch,
+        policy,
+        &mut changes,
+        &mut conflicts,
+    );
     ports::plan(
         status,
         config,
@@ -977,6 +1338,25 @@ fn build_plan(
     push_root_disk_size_conflicts(config, &patch, &mut conflicts);
     push_spec_conflicts(&patch, &mut conflicts);
     conflicts.extend(secrets.conflicts);
+
+    if config.spec.lifecycle.ephemeral
+        && !stopped_status(status)
+        && changes.iter().any(|change| {
+            let disposition = match change {
+                PlannedChange::Config(change) => change.disposition,
+                PlannedChange::Secret(change) => change.disposition,
+            };
+            matches!(
+                disposition,
+                ModificationDisposition::RequiresRestart | ModificationDisposition::NextStart
+            )
+        })
+    {
+        conflicts.push(ModificationConflict {
+            field: "lifecycle".into(),
+            message: "changes that need a new start cannot be applied to a running ephemeral sandbox; stopping it removes its storage".into(),
+        });
+    }
 
     SandboxModificationPlan {
         sandbox: name,
@@ -1041,12 +1421,16 @@ fn root_disk_grow_target(
 }
 
 /// Grow the sandbox-owned layered upper or flat root disk while it is stopped.
+///
+/// `transition_timeout` bounds only the wait for the sandbox transition guard; `None`
+/// waits indefinitely.
 async fn grow_root_disk_now(
     backend: &Arc<dyn Context>,
     name: &str,
     expected_id: i32,
     config: &SandboxConfig,
     target_mib: u32,
+    transition_timeout: Option<Duration>,
 ) -> MicrosandboxResult<()> {
     let local_backend = backend.as_local().ok_or_else(|| {
         crate::MicrosandboxError::unsupported(
@@ -1054,9 +1438,10 @@ async fn grow_root_disk_now(
             UnsupportedReason::LocalOnly,
         )
     })?;
-    let transition = crate::LocalContext::acquire_sandbox_transition_guard(
+    let transition = LocalContext::acquire_sandbox_transition_guard_with_timeout(
         &local_backend.config().run_dir(),
         name,
+        transition_timeout,
     )
     .await?;
     let lineage =
@@ -1174,33 +1559,52 @@ async fn live_control(
     ))
 }
 
-/// Whether the running guest agent drops removed env defaults from new execs. Holds for
-/// this run: the agent changes only on restart, which rewrites the active configuration.
-async fn live_env_removal(
-    backend: &Arc<dyn Context>,
-    name: &str,
-    status: SandboxStatus,
-    active: Option<&SandboxConfig>,
-    patch: &SandboxModificationPatch,
-    policy: ModificationPolicy,
-) -> MicrosandboxResult<bool> {
-    if patch.env_remove.is_empty()
-        || active.is_none()
-        || !running_status(status)
-        || policy != ModificationPolicy::NoRestart
-        || backend.as_local().is_none()
-    {
-        return Ok(false);
+async fn label_update_owner(
+    session: Option<&ControlSession>,
+) -> MicrosandboxResult<Option<LabelUpdateOwner>> {
+    match session {
+        Some(session) => session
+            .label_update_owner()
+            .await
+            .map_err(MicrosandboxError::ControlClient),
+        None => Ok(None),
     }
-    let client = crate::sandbox::fs::agent::connect_agent(backend.as_ref(), name)
-        .await
-        .map_err(|cause| {
-            MicrosandboxError::InvalidConfig(format!(
-                "could not ask the guest agent whether it can remove env variables: {cause}"
-            ))
-        })?;
-    let ready = client.ready()?;
-    Ok(ready.replace_default_env_version == Some(REPLACE_DEFAULT_ENV_VERSION))
+}
+
+/// Cross-process advisory lock serializing config changes for one sandbox name.
+struct LiveModifyLock(std::fs::File);
+
+impl Drop for LiveModifyLock {
+    fn drop(&mut self) {
+        let _ = microsandbox_utils::process_lock::unlock(&self.0);
+    }
+}
+
+async fn acquire_live_modify_lock(
+    local: &crate::LocalContext,
+    name: &str,
+) -> MicrosandboxResult<LiveModifyLock> {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(name.as_bytes());
+    let path = local
+        .config()
+        .run_dir()
+        .join("modify-locks")
+        .join(format!("{}.lock", hex::encode(&digest[..16])));
+    let file = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = microsandbox_utils::process_lock::open_lock_file(&path)?;
+        microsandbox_utils::process_lock::lock_exclusive(&file)?;
+        Ok(file)
+    })
+    .await
+    .map_err(|cause| {
+        MicrosandboxError::Runtime(format!("live modify lock task failed: {cause}"))
+    })??;
+    Ok(LiveModifyLock(file))
 }
 
 fn control_session(session: &Option<ControlSession>) -> MicrosandboxResult<&ControlSession> {
@@ -1263,6 +1667,65 @@ fn validate_apply_supported(plan: &SandboxModificationPlan) -> MicrosandboxResul
     }
 }
 
+/// Build the config an apply would persist, checking that it serializes.
+fn prospective_config(
+    config: &SandboxConfig,
+    patch: &SandboxModificationPatch,
+) -> MicrosandboxResult<SandboxConfig> {
+    build_prospective_config(config, patch).map_err(|(_, error)| error)
+}
+
+/// Build the prospective config, naming the patch field whose application failed
+/// so dry runs can report it as a conflict on that field.
+fn build_prospective_config(
+    config: &SandboxConfig,
+    patch: &SandboxModificationPatch,
+) -> Result<SandboxConfig, (Option<&'static str>, MicrosandboxError)> {
+    let mut prospective = config.clone();
+
+    prospective.apply_modification(patch);
+    prospective
+        .update_secrets(patch)
+        .map_err(|error| (Some(secret_plan::SECRET_FIELD), error))?;
+    apply_mount_patch_to_config(&mut prospective, patch)
+        .map_err(|error| (Some(MOUNT_FIELD), error))?;
+
+    serde_json::to_string(&prospective).map_err(|error| (None, error.into()))?;
+
+    Ok(prospective)
+}
+
+/// Whether the patch introduces an attachment that can need a disk lock.
+fn adds_disk_or_named_mount(patch: &SandboxModificationPatch) -> bool {
+    patch.mounts.iter().any(|mount| {
+        matches!(
+            mount,
+            VolumeMount::DiskImage { .. } | VolumeMount::Named { .. }
+        )
+    })
+}
+
+/// Whether the installed runtime must accept the prospective config: a restart
+/// launches it, and mount changes are checked even when persisted for later.
+fn runtime_check_required(patch: &SandboxModificationPatch, restart_required: bool) -> bool {
+    restart_required || !patch.mounts.is_empty()
+}
+
+/// Check that the installed runtime can launch the prospective config. Apply
+/// and dry runs share this so a clean plan cannot hide a runtime refusal.
+async fn validate_prospective_runtime(
+    local: &LocalContext,
+    prospective: &SandboxConfig,
+    patch: &SandboxModificationPatch,
+    restart_required: bool,
+) -> MicrosandboxResult<()> {
+    if !runtime_check_required(patch, restart_required) {
+        return Ok(());
+    }
+
+    validate_runtime_config(prospective, local.config()).await
+}
+
 fn plan_requires_restart(plan: &SandboxModificationPlan) -> bool {
     plan.changes.iter().any(|change| match change {
         PlannedChange::Config(change) => {
@@ -1312,8 +1775,7 @@ enum SecretMaterial {
     Source(SecretSource),
 }
 
-/// Extract the material from a spec, enforcing the value/source exclusivity
-/// and the store-source gap. Errors carry the secret name only.
+/// Extract the material from a spec, enforcing value/source exclusivity.
 #[cfg(feature = "net")]
 fn secret_material(spec: &SecretModificationPatch) -> MicrosandboxResult<Option<SecretMaterial>> {
     if !spec.value.is_empty() {
@@ -1325,14 +1787,7 @@ fn secret_material(spec: &SecretModificationPatch) -> MicrosandboxResult<Option<
         }
         return Ok(Some(SecretMaterial::Value(spec.value.clone())));
     }
-    match &spec.source {
-        Some(source @ SecretSource::Env { .. }) => Ok(Some(SecretMaterial::Source(source.clone()))),
-        Some(SecretSource::Store { .. }) => Err(crate::MicrosandboxError::Custom(format!(
-            "secret {}: store-backed secret sources are not supported yet",
-            spec.name
-        ))),
-        None => Ok(None),
-    }
+    Ok(spec.source.clone().map(SecretMaterial::Source))
 }
 
 #[cfg(feature = "net")]
@@ -1423,12 +1878,19 @@ fn parse_host_patterns(
 /// caller-supplied value is passed through as-is, a source reference is
 /// resolved host-side. Either way the value goes straight to the control
 /// socket and never into the plan or logs.
-fn live_secret_updates(
+#[cfg(test)]
+async fn live_secret_updates(
     plan: &SandboxModificationPlan,
     patch: &SandboxModificationPatch,
-) -> MicrosandboxResult<Vec<microsandbox_runtime::control::SecretLiveChange>> {
-    use microsandbox_runtime::control::{SecretLiveChange, SecretValue};
+) -> MicrosandboxResult<Vec<SecretLiveChange>> {
+    live_secret_updates_with_store(plan, patch, None).await
+}
 
+async fn live_secret_updates_with_store(
+    plan: &SandboxModificationPlan,
+    patch: &SandboxModificationPatch,
+    store: Option<&SecretStore>,
+) -> MicrosandboxResult<Vec<SecretLiveChange>> {
     let spec_for = |name: &str| {
         patch
             .secrets
@@ -1452,7 +1914,7 @@ fn live_secret_updates(
         match planned.change {
             SecretChangeKind::Rotated => {
                 let spec = spec_for(&planned.name)?;
-                let value = resolve_secret_value(spec)?;
+                let value = resolve_secret_value(spec, store).await?;
                 updates.push(SecretLiveChange::Rotate {
                     name: spec.name.clone(),
                     value: SecretValue(value),
@@ -1491,54 +1953,143 @@ fn live_secret_updates(
 /// Resolve a spec's material into the value sent over the control socket.
 /// A caller-supplied value wins; otherwise the source reference resolves
 /// host-side. Errors name the secret and the source reference only.
-fn resolve_secret_value(spec: &SecretModificationPatch) -> MicrosandboxResult<String> {
+async fn resolve_secret_value(
+    spec: &SecretModificationPatch,
+    store: Option<&SecretStore>,
+) -> MicrosandboxResult<String> {
     if !spec.value.is_empty() {
         return Ok(spec.value.as_str().to_owned());
     }
-    resolve_secret_source_value(&spec.name, spec.source.as_ref())
+    resolve_secret_source_value_with_store(&spec.name, spec.source.as_ref(), store).await
 }
 
 /// Resolve a secret source into its value at apply time. Errors name the
 /// secret and the source reference; they never carry values.
-fn resolve_secret_source_value(
+#[cfg(test)]
+async fn resolve_secret_source_value(
     name: &str,
     source: Option<&SecretSource>,
 ) -> MicrosandboxResult<String> {
+    resolve_secret_source_value_with_store(name, source, None).await
+}
+
+async fn resolve_secret_source_value_with_store(
+    name: &str,
+    source: Option<&SecretSource>,
+    store: Option<&SecretStore>,
+) -> MicrosandboxResult<String> {
     match source {
-        Some(SecretSource::Env { var }) => {
-            let value = std::env::var(var).map_err(|_| {
-                crate::MicrosandboxError::InvalidConfig(format!(
-                    "secret {name}: host environment variable {var} is not set"
-                ))
-            })?;
-            if value.is_empty() {
-                return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                    "secret {name}: host environment variable {var} is empty"
-                )));
-            }
-            Ok(value)
+        #[cfg(feature = "net")]
+        Some(source) => {
+            let store = match store {
+                Some(store) => store.clone(),
+                None => SecretStore::from_env()?,
+            };
+            LocalSecretResolver::new(store)
+                .resolve_source(source)
+                .await
+                .map(|value| value.as_str().to_owned())
+                .map_err(|error| {
+                    MicrosandboxError::InvalidConfig(format!("secret {name}: {error}"))
+                })
         }
-        Some(SecretSource::Store { .. }) => Err(crate::MicrosandboxError::Custom(format!(
-            "secret {name}: store-backed secret sources are not supported yet"
-        ))),
-        None => Err(crate::MicrosandboxError::Custom(format!(
+        #[cfg(not(feature = "net"))]
+        Some(_) => {
+            let _ = store;
+            Err(MicrosandboxError::Custom(
+                SECRETS_UNAVAILABLE_WITHOUT_NET.into(),
+            ))
+        }
+        None => Err(MicrosandboxError::Custom(format!(
             "secret {name} needs a host-side source or value to rotate"
         ))),
     }
 }
 
+/// Save the desired config without replacing the active config.
+///
+/// At the write, check that the sandbox is still in the lifecycle phase the plan expected.
+/// A save that drops the last saved reference to a named volume lets that volume be
+/// removed, so it runs under the sandbox transition guard and only while the sandbox is
+/// still in `expected_state`: a start that raced the plan would otherwise keep the volume
+/// mounted in a guest that no saved reference protects. The guard is released on return,
+/// before any start. `transition_timeout` bounds only the wait for it.
+async fn persist_desired_config(
+    backend: &Arc<dyn Context>,
+    handle: &SandboxRecord,
+    config: &SandboxConfig,
+    saved_mounts: &[VolumeMount],
+    expected_state: ExpectedSandboxState<'_>,
+    transition_timeout: Option<Duration>,
+) -> MicrosandboxResult<String> {
+    let needs_transition = matches!(expected_state, ExpectedSandboxState::StoppedForRestart)
+        || drops_named_volume_reference(saved_mounts, &config.spec.mounts);
+    let _transition = match backend.as_local() {
+        Some(local) if needs_transition => Some(
+            LocalContext::acquire_sandbox_transition_guard_with_timeout(
+                &local.config().run_dir(),
+                handle.name(),
+                transition_timeout,
+            )
+            .await?,
+        ),
+        _ => None,
+    };
+
+    persist_config(backend, handle, config, None, Some(expected_state)).await
+}
+
 /// Save the desired config, its caller overrides, and searchable labels in one transaction.
+///
+/// With `active_update`, also replace `active_config`; see [`persist_config_json`].
+async fn persist_config(
+    backend: &Arc<dyn Context>,
+    handle: &SandboxRecord,
+    config: &SandboxConfig,
+    active_update: Option<ActiveConfigUpdate>,
+    expected_state: Option<ExpectedSandboxState<'_>>,
+) -> MicrosandboxResult<String> {
+    let config_json = serde_json::to_string(config)?;
+    let caller_config_overrides_json = config.caller_config_overrides_json(&config_json)?;
+    let expected_caller_overrides = handle
+        .local_state()
+        .map(|local| local.caller_config_overrides_json.as_deref());
+    let saved = persist_config_json(
+        backend,
+        handle,
+        config_json.clone(),
+        caller_config_overrides_json,
+        config.spec.labels.clone(),
+        ConfigWriteGuard {
+            expected_config: handle.config_json(),
+            expected_caller_overrides,
+            expected_state,
+        },
+        active_update,
+    )
+    .await?;
+    if !saved {
+        return Err(MicrosandboxError::ControlStateChanged);
+    }
+
+    Ok(config_json)
+}
+
+/// Save configuration, overrides, and labels if the catalog still matches the write guard.
 ///
 /// With `active_update`, also replace `active_config`, but only while the
 /// sandbox is running or draining and `active_config` still equals
 /// `expected_json`; otherwise the transaction rolls back and returns
 /// [`MicrosandboxError::ControlStateChanged`].
-async fn persist_config(
+async fn persist_config_json(
     backend: &Arc<dyn Context>,
-    handle: &crate::sandbox::SandboxRecord,
-    config: &SandboxConfig,
+    handle: &SandboxRecord,
+    config_json: String,
+    caller_config_overrides_json: Option<String>,
+    labels: BTreeMap<String, String>,
+    guard: ConfigWriteGuard<'_>,
     active_update: Option<ActiveConfigUpdate>,
-) -> MicrosandboxResult<()> {
+) -> MicrosandboxResult<bool> {
     let local = handle
         .local_state()
         .ok_or_else(|| crate::MicrosandboxError::local_only(Operation::SandboxModify))?;
@@ -1546,20 +2097,24 @@ async fn persist_config(
         .as_local()
         .ok_or_else(|| crate::MicrosandboxError::local_only(Operation::SandboxModify))?;
 
-    let labels = config.spec.labels.clone();
     let write_db = local_backend.db().await?.write();
-    let config_json = serde_json::to_string(config)?;
-    let caller_config_overrides_json = config.caller_config_overrides_json(&config_json)?;
 
     write_db
         .transaction(|txn| {
             let config_json = config_json.clone();
             let labels = labels.clone();
+            let guard = &guard;
             let active_update = active_update.as_ref();
             let caller_config_overrides_json = caller_config_overrides_json.clone();
 
             async move {
-                sandbox_entity::Entity::update_many()
+                // Check ownership in the write transaction. Parking can reserve the name
+                // before changing any fields on the sandbox row.
+                if LocalContext::has_pending_replacement(&txn, handle.name()).await? {
+                    return Ok((txn, false));
+                }
+
+                let mut update = sandbox_entity::Entity::update_many()
                     .col_expr(sandbox_entity::Column::Config, Expr::value(config_json))
                     .col_expr(
                         sandbox_entity::Column::CallerConfigOverrides,
@@ -1570,8 +2125,52 @@ async fn persist_config(
                         Expr::value(chrono::Utc::now().naive_utc()),
                     )
                     .filter(sandbox_entity::Column::Id.eq(local.db_id))
-                    .exec(&txn)
-                    .await?;
+                    .filter(sandbox_entity::Column::Name.eq(handle.name()))
+                    .filter(sandbox_entity::Column::Config.eq(guard.expected_config));
+                if let Some(expected) = guard.expected_caller_overrides {
+                    let overrides = match expected {
+                        Some(json) => sandbox_entity::Column::CallerConfigOverrides.eq(json),
+                        None => sandbox_entity::Column::CallerConfigOverrides.is_null(),
+                    };
+                    update = update.filter(overrides);
+                }
+                let stopped = [
+                    SandboxStatus::Created,
+                    SandboxStatus::Stopped,
+                    SandboxStatus::Crashed,
+                ];
+                match guard.expected_state {
+                    Some(ExpectedSandboxState::StoppedForRestart) => {
+                        update = update.filter(sandbox_entity::Column::Status.is_in(stopped));
+                    }
+                    Some(ExpectedSandboxState::AsPlanned {
+                        status,
+                        active_config_json,
+                    }) => {
+                        let status = if stopped_status(status) {
+                            sandbox_entity::Column::Status.is_in(stopped)
+                        } else if status == SandboxStatus::Starting {
+                            // An edit planned during startup already targets a later boot.
+                            sandbox_entity::Column::Status.eq(SandboxStatus::Starting)
+                        } else {
+                            // Paused is a runtime observation and can be stored as Running.
+                            sandbox_entity::Column::Status.is_in([
+                                SandboxStatus::Running,
+                                SandboxStatus::Draining,
+                                SandboxStatus::Paused,
+                            ])
+                        };
+                        let active = match active_config_json {
+                            Some(json) => sandbox_entity::Column::ActiveConfig.eq(json),
+                            None => sandbox_entity::Column::ActiveConfig.is_null(),
+                        };
+                        update = update.filter(status).filter(active);
+                    }
+                    None => {}
+                }
+                if update.exec(&txn).await?.rows_affected == 0 {
+                    return Ok((txn, false));
+                }
 
                 sandbox_label_entity::Entity::delete_many()
                     .filter(sandbox_label_entity::Column::SandboxId.eq(local.db_id))
@@ -1615,7 +2214,7 @@ async fn persist_config(
                     }
                 }
 
-                Ok((txn, ()))
+                Ok((txn, true))
             }
         })
         .await
@@ -1632,6 +2231,7 @@ async fn persist_active_config(
     let local_backend = backend
         .as_local()
         .ok_or_else(|| crate::MicrosandboxError::local_only(Operation::SandboxModify))?;
+    let _live_modify_lock = acquire_live_modify_lock(local_backend, &active.spec.name).await?;
     let json = session
         .persist_active_config(
             local_backend.db().await?.write(),
@@ -1650,7 +2250,7 @@ async fn persist_active_config(
 /// directory can still be removed later.
 async fn workdir_preflight(
     backend: &Arc<dyn Context>,
-    handle: &crate::sandbox::SandboxRecord,
+    handle: &SandboxRecord,
     status: SandboxStatus,
     plan: &SandboxModificationPlan,
     patch: &SandboxModificationPatch,
@@ -1664,7 +2264,7 @@ async fn workdir_preflight(
     let Some(change) = field_changes(plan, WORKDIR_FIELD).next() else {
         return Ok(());
     };
-    crate::runtime::launch_contract::validate_runtime_workdir(workdir, local.config()).await?;
+    validate_runtime_workdir(workdir, local.config()).await?;
     let applies_now = change.disposition == ModificationDisposition::Live;
     if running_status(status) && (applies_now || plan.policy == ModificationPolicy::Restart) {
         let sandbox = handle.connect().await.map_err(|cause| {
@@ -1677,10 +2277,205 @@ async fn workdir_preflight(
     Ok(())
 }
 
-async fn start_after_modify(handle: &crate::sandbox::SandboxRecord) -> MicrosandboxResult<()> {
-    let sandbox = handle.refresh().await?.start_detached().await?;
-    sandbox.detach().await?;
-    Ok(())
+/// Start the sandbox after a restart-backed apply. The local start attaches the disks
+/// in `disk_reservations` with their reserved locks.
+async fn start_after_modify(
+    backend: &Arc<dyn Context>,
+    handle: &SandboxRecord,
+    mode: SpawnMode,
+    options: SandboxStartOptions<'_>,
+) -> MicrosandboxResult<Sandbox> {
+    match (backend.as_local(), handle.identity()) {
+        (Some(local), SandboxIdentity::Local(id)) => {
+            local
+                .start_sandbox_with_options(backend.clone(), handle.name(), Some(id), mode, options)
+                .await
+        }
+        _ => handle.refresh().await?.start_detached().await,
+    }
+}
+
+/// Start the sandbox with its new configuration through `start`. If that fails, save the
+/// configuration `handle` was loaded with and start the sandbox again, so a configuration
+/// that cannot boot never stays saved. The previous configuration is saved back only while
+/// `saved_config_json`, the configuration this apply saved, is still the saved one and the
+/// sandbox is not starting or running: a change another operation saved meanwhile is kept, a
+/// start another operation claimed meanwhile keeps its configuration, and the sandbox is not
+/// started again.
+///
+/// `start` returns a plain future rather than being an async closure, so the apply future
+/// stays `Send` for the language bindings that spawn it.
+#[cfg(test)]
+async fn start_or_restore<Start, Started, T>(
+    backend: &Arc<dyn Context>,
+    handle: &SandboxRecord,
+    saved_config_json: String,
+    disk_reservations: DiskReservations,
+    transition_timeout: Option<Duration>,
+    start: Start,
+) -> MicrosandboxResult<T>
+where
+    Start: FnMut(DiskReservations, String) -> Started,
+    Started: Future<Output = MicrosandboxResult<T>>,
+{
+    start_or_restore_inner(
+        backend,
+        handle,
+        saved_config_json,
+        disk_reservations,
+        transition_timeout,
+        None,
+        start,
+    )
+    .await
+}
+
+async fn start_or_restore_inner<Start, Started, T>(
+    backend: &Arc<dyn Context>,
+    handle: &SandboxRecord,
+    saved_config_json: String,
+    disk_reservations: DiskReservations,
+    transition_timeout: Option<Duration>,
+    restored_previous: Option<&mut bool>,
+    mut start: Start,
+) -> MicrosandboxResult<T>
+where
+    Start: FnMut(DiskReservations, String) -> Started,
+    Started: Future<Output = MicrosandboxResult<T>>,
+{
+    let error = match start(disk_reservations, saved_config_json.clone()).await {
+        Ok(started) => return Ok(started),
+        Err(
+            error @ (MicrosandboxError::ControlStateChanged
+            | MicrosandboxError::SandboxReplaced { .. }),
+        ) => {
+            return Err(error);
+        }
+        Err(error) => error,
+    };
+
+    // `handle` was loaded before this apply, so it still holds the previous configuration.
+    // A root disk grown for this apply stays grown: saving the smaller previous size is safe
+    // because a start only grows the disk up to the saved size and never shrinks it.
+    let previous_config_json = handle.config_json().to_owned();
+    if previous_config_json == saved_config_json {
+        return Err(restart_outcome_error(error, |detail| {
+            format!("the restart failed: {detail}; the previous saved configuration is identical")
+        }));
+    }
+    let previous_caller_config_overrides_json = handle
+        .local_state()
+        .and_then(|local| local.caller_config_overrides_json.clone());
+    let previous_labels = handle.config()?.spec.labels;
+    // A start reads the saved configuration before claiming the sandbox, both under the
+    // transition guard. Restore under it too, so a start that read the changes has claimed
+    // the sandbox and the restore is refused. The guard is released before the start below.
+    let restore = async {
+        let _transition = match backend.as_local() {
+            Some(local) => Some(
+                LocalContext::acquire_sandbox_transition_guard_with_timeout(
+                    &local.config().run_dir(),
+                    handle.name(),
+                    transition_timeout,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        persist_config_json(
+            backend,
+            handle,
+            previous_config_json,
+            previous_caller_config_overrides_json,
+            previous_labels,
+            ConfigWriteGuard {
+                expected_config: &saved_config_json,
+                expected_caller_overrides: None,
+                expected_state: Some(ExpectedSandboxState::StoppedForRestart),
+            },
+            None,
+        )
+        .await
+    }
+    .await;
+    match restore {
+        Ok(true) => {
+            if let Some(restored) = restored_previous {
+                *restored = true;
+            }
+        }
+        Ok(false) => {
+            return Err(restart_outcome_error(error, |detail| {
+                format!(
+                    "the restart with the requested changes failed: {detail}; the sandbox or its configuration changed concurrently, so the previous configuration was not restored and the sandbox was not restarted"
+                )
+            }));
+        }
+        Err(restore_error) => {
+            return Err(restart_outcome_error(error, |detail| {
+                format!(
+                    "requested changes are saved, but the restart with them failed: {detail}; restoring the previous configuration also failed: {restore_error}"
+                )
+            }));
+        }
+    }
+
+    // The reservations went to the first start and cover only disks the changes add; the
+    // previous configuration locks its own disks as any start does.
+    let previous_start = start(DiskReservations::default(), handle.config_json().to_owned()).await;
+
+    match previous_start {
+        Ok(_) => Err(restart_outcome_error(error, |detail| {
+            format!(
+                "requested changes were not applied; the previous configuration was restored and the sandbox restarted. The restart with the changes failed: {detail}"
+            )
+        })),
+        Err(rollback_error) => Err(restart_outcome_error(error, |detail| {
+            format!(
+                "requested changes were not applied; the previous configuration is saved, but the sandbox did not restart with it: {rollback_error}. The restart with the changes failed: {detail}"
+            )
+        })),
+    }
+}
+
+/// Add context to a runtime error from the stop phase of a restart.
+fn stop_for_restart_error(
+    error: MicrosandboxError,
+    message: impl FnOnce(String) -> String,
+) -> MicrosandboxError {
+    match error {
+        MicrosandboxError::Runtime(detail) => MicrosandboxError::Runtime(message(detail)),
+        other => other,
+    }
+}
+
+/// Rewrite a failed start's detail with `message`, the outcome of the restart and its
+/// rollback. Errors that carry a free-form detail keep their type, so callers can still branch
+/// on it; a boot failure keeps its stage and errno. Any other error has no detail to rewrite and
+/// becomes a runtime error built from its full text, so the outcome `message` describes always
+/// reaches the caller.
+fn restart_outcome_error(
+    error: MicrosandboxError,
+    message: impl FnOnce(String) -> String,
+) -> MicrosandboxError {
+    match error {
+        MicrosandboxError::Runtime(detail) => MicrosandboxError::Runtime(message(detail)),
+        MicrosandboxError::InvalidConfig(detail) => {
+            MicrosandboxError::InvalidConfig(message(detail))
+        }
+        MicrosandboxError::RuntimeNotInstalled(detail) => {
+            MicrosandboxError::RuntimeNotInstalled(message(detail))
+        }
+        MicrosandboxError::RuntimeIncomplete(detail) => {
+            MicrosandboxError::RuntimeIncomplete(message(detail))
+        }
+        MicrosandboxError::Custom(detail) => MicrosandboxError::Custom(message(detail)),
+        MicrosandboxError::BootStart { name, mut err } => {
+            err.message = message(err.message);
+            MicrosandboxError::BootStart { name, err }
+        }
+        other => MicrosandboxError::Runtime(message(other.to_string())),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2075,6 +2870,735 @@ fn env_entry<'a>(config: &'a SandboxConfig, key: &str) -> Option<&'a EnvVar> {
     config.spec.env.iter().rfind(|entry| entry.key == key)
 }
 
+/// Return the validated, ordered mounts and their effective changes. Guest paths identify
+/// mounts; identical additions produce no change.
+fn resolve_mount_patch(
+    current: &[VolumeMount],
+    patch: &SandboxModificationPatch,
+) -> Result<(Vec<VolumeMount>, Vec<MountDelta>), String> {
+    let mut mounts = with_canonical_guests(current);
+    let mut deltas = Vec::new();
+    let mut requested_guests = Vec::new();
+
+    let canonical =
+        |guest: &str| canonical_guest_mount_path(guest).map_err(|error| error.to_string());
+    let removal_targets = mount_removal_targets(patch)?;
+
+    for requested in &patch.mounts {
+        let mut mount = requested.clone();
+        let guest = canonical(mount.guest())?;
+
+        if let VolumeMount::Named { create, .. } = &mut mount {
+            // Modify never provisions named volumes; the volume must already exist,
+            // which `mount_source_conflicts` checks before anything is stopped.
+            // Dropping creation settings would lose them silently, so only the
+            // default intent that plain named mounts carry is accepted.
+            if create
+                .as_ref()
+                .is_some_and(|create| !only_ensures_volume_exists(create))
+            {
+                return Err(format!(
+                    "{guest}: modify does not create or configure named volumes; create the volume first"
+                ));
+            }
+            *create = None;
+        }
+
+        if matches!(mount, VolumeMount::Owned { .. }) {
+            return Err(format!(
+                "{guest} cannot be an owned volume: owned volumes are created with the sandbox"
+            ));
+        }
+        if requested_guests.contains(&guest) {
+            return Err(format!("mount {guest} is set more than once"));
+        }
+        if removal_targets.contains(&guest) {
+            return Err(format!(
+                "mount {guest} is both set and removed in the same modification"
+            ));
+        }
+
+        *guest_of(&mut mount) = guest.clone();
+        requested_guests.push(guest.clone());
+
+        match mounts.iter().position(|existing| existing.guest() == guest) {
+            Some(index) => {
+                if matches!(mounts[index], VolumeMount::Owned { .. }) {
+                    return Err(format!(
+                        "{guest} is an owned volume and cannot be replaced: that would orphan its data"
+                    ));
+                }
+                if mount_json(&mounts[index]) == mount_json(&mount) {
+                    continue;
+                }
+
+                deltas.push(MountDelta {
+                    kind: ChangeKind::Updated,
+                    before: Some(format_mount(&mounts[index])),
+                    after: Some(format_mount(&mount)),
+                });
+                mounts[index] = mount;
+            }
+            None => {
+                deltas.push(MountDelta {
+                    kind: ChangeKind::Added,
+                    before: None,
+                    after: Some(format_mount(&mount)),
+                });
+                mounts.push(mount);
+            }
+        }
+    }
+
+    for guest in removal_targets {
+        let Some(index) = mounts.iter().position(|mount| mount.guest() == guest) else {
+            return Err(format!("no mount at {guest} to remove"));
+        };
+        if matches!(mounts[index], VolumeMount::Owned { .. }) {
+            return Err(format!(
+                "{guest} is an owned volume and cannot be removed: that would delete its data"
+            ));
+        }
+
+        deltas.push(MountDelta {
+            kind: ChangeKind::Removed,
+            before: Some(format_mount(&mounts[index])),
+            after: None,
+        });
+        mounts.remove(index);
+    }
+
+    if !deltas.is_empty() {
+        validate_volume_mounts(&mut mounts).map_err(|error| error.to_string())?;
+    }
+
+    Ok((mounts, deltas))
+}
+
+/// Normalize requested guest paths and reject duplicate removals.
+fn mount_removal_targets(patch: &SandboxModificationPatch) -> Result<Vec<String>, String> {
+    let mut targets = Vec::new();
+    for guest in &patch.mounts_remove {
+        let guest = canonical_guest_mount_path(guest).map_err(|error| error.to_string())?;
+        if targets.contains(&guest) {
+            return Err(format!("mount {guest} is removed more than once"));
+        }
+        targets.push(guest);
+    }
+    Ok(targets)
+}
+
+/// Copy `mounts` with canonical guest paths. Older releases saved them as given, such as
+/// `/data/`; paths that cannot be canonicalized are kept for validation to report.
+fn with_canonical_guests(mounts: &[VolumeMount]) -> Vec<VolumeMount> {
+    let mut mounts = mounts.to_vec();
+    for mount in &mut mounts {
+        if let Ok(guest) = canonical_guest_mount_path(mount.guest()) {
+            *guest_of(mount) = guest;
+        }
+    }
+    mounts
+}
+
+/// Whether `create` only asks for the volume to exist, with no settings of its own. The CLI
+/// attaches this to every named volume mount it parses.
+fn only_ensures_volume_exists(create: &NamedVolumeCreate) -> bool {
+    create.mode == NamedVolumeMode::EnsureExists
+        && create.kind == VolumeKind::Directory
+        && create.quota_mib.is_none()
+        && create.capacity_mib.is_none()
+        && create.labels.is_empty()
+}
+
+fn guest_of(mount: &mut VolumeMount) -> &mut String {
+    match mount {
+        VolumeMount::Bind { guest, .. }
+        | VolumeMount::Owned { guest, .. }
+        | VolumeMount::Named { guest, .. }
+        | VolumeMount::Tmpfs { guest, .. }
+        | VolumeMount::DiskImage { guest, .. } => guest,
+    }
+}
+
+fn mount_json(mount: &VolumeMount) -> Option<serde_json::Value> {
+    serde_json::to_value(mount).ok()
+}
+
+/// Render a mount on one line with every setting it is compared by, so a replacement
+/// that changes any option shows different before and after text. Access and disk
+/// format are always shown; other settings only when they differ from their default.
+fn format_mount(mount: &VolumeMount) -> String {
+    let (source, settings) = match mount {
+        VolumeMount::Bind {
+            host,
+            options,
+            stat_virtualization,
+            host_permissions,
+            follow_root_symlinks,
+            quota_mib,
+            ..
+        } => {
+            let mut settings = mount_option_settings(options);
+            push_policy_settings(
+                &mut settings,
+                *stat_virtualization,
+                *host_permissions,
+                *follow_root_symlinks,
+            );
+            if let Some(quota_mib) = quota_mib {
+                settings.push(format!("quota={quota_mib}MiB"));
+            }
+            (format!("bind {}", host.display()), settings)
+        }
+        VolumeMount::Named {
+            name,
+            options,
+            stat_virtualization,
+            host_permissions,
+            follow_root_symlinks,
+            ..
+        } => {
+            let mut settings = mount_option_settings(options);
+            push_policy_settings(
+                &mut settings,
+                *stat_virtualization,
+                *host_permissions,
+                *follow_root_symlinks,
+            );
+            (format!("named {name}"), settings)
+        }
+        VolumeMount::DiskImage {
+            host,
+            format,
+            fstype,
+            options,
+            ..
+        } => {
+            let mut settings = mount_option_settings(options);
+            settings.push(format!("format={}", format.as_str()));
+            if let Some(fstype) = fstype {
+                settings.push(format!("fstype={fstype}"));
+            }
+            (format!("disk {}", host.display()), settings)
+        }
+        VolumeMount::Tmpfs {
+            size_mib, options, ..
+        } => {
+            let mut settings = mount_option_settings(options);
+            if let Some(size_mib) = size_mib {
+                settings.push(format!("size={size_mib}MiB"));
+            }
+            ("tmpfs".to_string(), settings)
+        }
+        VolumeMount::Owned {
+            storage,
+            options,
+            stat_virtualization,
+            host_permissions,
+            ..
+        } => {
+            let mut settings = mount_option_settings(options);
+            push_policy_settings(
+                &mut settings,
+                *stat_virtualization,
+                *host_permissions,
+                false,
+            );
+            match storage {
+                OwnedVolumeStorage::Directory { quota_mib } => {
+                    if let Some(quota_mib) = quota_mib {
+                        settings.push(format!("quota={quota_mib}MiB"));
+                    }
+                    ("owned directory".to_string(), settings)
+                }
+                OwnedVolumeStorage::Disk { capacity_mib } => {
+                    settings.push(format!("capacity={capacity_mib}MiB"));
+                    ("owned disk".to_string(), settings)
+                }
+            }
+        }
+    };
+
+    format!("{}: {source} ({})", mount.guest(), settings.join(","))
+}
+
+/// Access and ownership settings every mount kind carries, in mount option spelling.
+fn mount_option_settings(options: &MountOptions) -> Vec<String> {
+    let access = if options.readonly { "ro" } else { "rw" };
+    let mut settings = vec![access.to_string()];
+
+    if options.noexec {
+        settings.push("noexec".to_string());
+    }
+    if options.nosuid {
+        settings.push("nosuid".to_string());
+    }
+    if options.nodev {
+        settings.push("nodev".to_string());
+    }
+    if let Some(uid) = options.override_uid {
+        settings.push(format!("uid={uid}"));
+    }
+    if let Some(gid) = options.override_gid {
+        settings.push(format!("gid={gid}"));
+    }
+    settings
+}
+
+/// Append the directory-backed policy settings that differ from their defaults.
+fn push_policy_settings(
+    settings: &mut Vec<String>,
+    stat_virtualization: StatVirtualization,
+    host_permissions: HostPermissions,
+    follow_root_symlinks: bool,
+) {
+    match stat_virtualization {
+        StatVirtualization::Strict => {}
+        StatVirtualization::Relaxed => settings.push("stat-virt=relaxed".to_string()),
+        StatVirtualization::Off => settings.push("stat-virt=off".to_string()),
+    }
+    if host_permissions == HostPermissions::Mirror {
+        settings.push("host-perms=mirror".to_string());
+    }
+    if follow_root_symlinks {
+        settings.push("follow-root-symlinks".to_string());
+    }
+}
+
+fn push_mount_changes(
+    status: SandboxStatus,
+    config: &SandboxConfig,
+    active: Option<&SandboxConfig>,
+    patch: &SandboxModificationPatch,
+    policy: ModificationPolicy,
+    changes: &mut Vec<PlannedChange>,
+    conflicts: &mut Vec<ModificationConflict>,
+) {
+    if patch.mounts.is_empty() && patch.mounts_remove.is_empty() {
+        return;
+    }
+
+    // Removals staged earlier are already gone from the saved mounts; a restart still
+    // has to drop them from the running sandbox.
+    let staged_removals = staged_mount_removals(status, config, active, patch, policy);
+    let mut effective = Cow::Borrowed(patch);
+    if !staged_removals.is_empty() {
+        effective
+            .to_mut()
+            .mounts_remove
+            .retain(|guest| !staged_removals.contains(guest));
+    }
+
+    match resolve_mount_patch(&config.spec.mounts, &effective) {
+        Ok((mounts, mut deltas)) => {
+            // Restart must activate a previously staged mount change too. Next-start
+            // compares only desired state so repeated saves remain no-ops.
+            if policy != ModificationPolicy::NextStart
+                && running_status(status)
+                && let Some(active) = active
+            {
+                deltas.extend(staged_mount_deltas(config, active, &mounts, patch));
+                for guest in &staged_removals {
+                    let running = canonical_guest_mount_path(guest)
+                        .ok()
+                        .and_then(|guest| mount_at(&active.spec.mounts, &guest));
+                    deltas.push(MountDelta {
+                        kind: ChangeKind::Removed,
+                        before: running.map(format_mount),
+                        after: None,
+                    });
+                }
+            }
+
+            // A guest can use its named volumes during startup and while paused.
+            // Without an active config, only the saved config records its mounts.
+            if !stopped_status(status)
+                && policy == ModificationPolicy::NextStart
+                && active.is_none()
+                && drops_named_volume_reference(&config.spec.mounts, &mounts)
+            {
+                conflicts.push(ModificationConflict {
+                    field: MOUNT_FIELD.to_string(),
+                    message: "cannot stage removal of a named-volume reference without an active configuration; apply with a restart or stop the sandbox first".to_string(),
+                });
+            }
+
+            for delta in deltas {
+                changes.push(spec_change(
+                    MOUNT_FIELD,
+                    delta.kind,
+                    delta.before,
+                    delta.after,
+                    status,
+                    policy,
+                    LIVE_MOUNT_UPDATE_UNAVAILABLE,
+                ));
+            }
+        }
+        Err(message) => conflicts.push(ModificationConflict {
+            field: MOUNT_FIELD.to_string(),
+            message,
+        }),
+    }
+}
+
+/// Requested removals (as given) of mounts a restart-backed modification of a running
+/// sandbox still has to drop: absent from the saved configuration, for example after an
+/// earlier next-start removal, but present in the running one.
+fn staged_mount_removals(
+    status: SandboxStatus,
+    config: &SandboxConfig,
+    active: Option<&SandboxConfig>,
+    patch: &SandboxModificationPatch,
+    policy: ModificationPolicy,
+) -> Vec<String> {
+    let Some(active) =
+        active.filter(|_| policy != ModificationPolicy::NextStart && running_status(status))
+    else {
+        return Vec::new();
+    };
+    // Let normal patch validation report repeated or invalid paths before filtering.
+    let Ok(targets) = mount_removal_targets(patch) else {
+        return Vec::new();
+    };
+    // A path that is also set stays in the patch, so planning refuses the overlap.
+    let set: Vec<String> = patch
+        .mounts
+        .iter()
+        .filter_map(|mount| canonical_guest_mount_path(mount.guest()).ok())
+        .collect();
+    patch
+        .mounts_remove
+        .iter()
+        .zip(targets)
+        .filter(|(_, guest)| {
+            !set.contains(guest)
+                && mount_at(&config.spec.mounts, guest).is_none()
+                && mount_at(&active.spec.mounts, guest).is_some()
+        })
+        .map(|(original, _)| original.clone())
+        .collect()
+}
+
+/// Changes the running sandbox still lacks for requested mounts that already match the
+/// saved configuration, such as a mount staged by an earlier next-start modification.
+/// Requested mounts that differ from the saved configuration already have a delta.
+fn staged_mount_deltas(
+    config: &SandboxConfig,
+    active: &SandboxConfig,
+    mounts: &[VolumeMount],
+    patch: &SandboxModificationPatch,
+) -> Vec<MountDelta> {
+    let saved = with_canonical_guests(&config.spec.mounts);
+    let active = with_canonical_guests(&active.spec.mounts);
+    let mut deltas = Vec::new();
+    for requested in &patch.mounts {
+        let Ok(guest) = canonical_guest_mount_path(requested.guest()) else {
+            continue;
+        };
+        let Some(desired) = mount_at(mounts, &guest) else {
+            continue;
+        };
+        let running = mount_at(&active, &guest);
+        if mount_at(&saved, &guest).and_then(mount_json) != mount_json(desired)
+            || running.and_then(mount_json) == mount_json(desired)
+        {
+            continue;
+        }
+        deltas.push(MountDelta {
+            kind: if running.is_some() {
+                ChangeKind::Updated
+            } else {
+                ChangeKind::Added
+            },
+            before: running.map(format_mount),
+            after: Some(format_mount(desired)),
+        });
+    }
+    deltas
+}
+
+/// Look up a canonical request path in mounts stored by any supported release.
+fn mount_at<'a>(mounts: &'a [VolumeMount], guest: &str) -> Option<&'a VolumeMount> {
+    mounts.iter().find(|mount| {
+        mount.guest() == guest
+            || canonical_guest_mount_path(mount.guest()).is_ok_and(|path| path == guest)
+    })
+}
+
+fn named_volumes(mounts: &[VolumeMount]) -> impl Iterator<Item = &str> {
+    mounts.iter().filter_map(|mount| match mount {
+        VolumeMount::Named { name, .. } => Some(name.as_str()),
+        _ => None,
+    })
+}
+
+/// Whether `next` no longer mounts a named volume that `saved` mounts.
+fn drops_named_volume_reference(saved: &[VolumeMount], next: &[VolumeMount]) -> bool {
+    let kept: Vec<&str> = named_volumes(next).collect();
+    named_volumes(saved).any(|name| !kept.contains(&name))
+}
+
+/// Make relative host paths in new mounts absolute against the caller's working
+/// directory, once, before the patch is planned or persisted.
+fn resolve_patch_mount_paths(patch: &mut SandboxModificationPatch) -> MicrosandboxResult<()> {
+    if patch.mounts.is_empty() {
+        return Ok(());
+    }
+
+    let mut config = SandboxConfig::default();
+    config.spec.mounts = std::mem::take(&mut patch.mounts);
+    let result = host_paths::resolve_host_paths(&mut config);
+    patch.mounts = config.spec.mounts;
+    result
+}
+
+/// Lock the prospective mounts and any volumes a rollback would need, without provisioning.
+async fn lock_named_volumes(
+    local: &LocalContext,
+    prospective: &SandboxConfig,
+    previous: Option<&SandboxConfig>,
+) -> MicrosandboxResult<Vec<Arc<std::fs::File>>> {
+    let mut lock_scope = prospective.clone();
+    if let Some(previous) = previous {
+        for mount in &previous.spec.mounts {
+            if let VolumeMount::Named { name, .. } = mount
+                && validate_volume_name(name).is_ok()
+            {
+                let mut mount = mount.clone();
+                if let VolumeMount::Named { create, .. } = &mut mount {
+                    *create = None;
+                }
+                lock_scope.spec.mounts.push(mount);
+            }
+        }
+    }
+
+    let locks = lock_named_volume_mounts(&lock_scope, |name| async move {
+        lock_volume_name(local, &name).await
+    })
+    .await?;
+    // A missing or invalid volume in the old config must not prevent removing it.
+    local.resolve_named_volumes(prospective).await?;
+
+    Ok(locks)
+}
+
+/// Check planned mounts and remove already-staged removals from the persisted patch.
+async fn preflight_mount_changes(
+    builder: &mut SandboxModificationBuilder,
+    plan: &mut SandboxModificationPlan,
+    status: SandboxStatus,
+    saved: &SandboxConfig,
+    active: Option<&SandboxConfig>,
+) -> MicrosandboxResult<bool> {
+    let restart_required = running_status(status) && plan_requires_restart(plan);
+    let staged_removals =
+        staged_mount_removals(status, saved, active, &builder.patch, builder.policy);
+    builder
+        .patch
+        .mounts_remove
+        .retain(|guest| !staged_removals.contains(guest));
+
+    let running_mounts = active
+        .filter(|_| restart_required)
+        .map(|config| config.spec.mounts.as_slice());
+    let conflicts = mount_source_conflicts(
+        &builder.backend,
+        &saved.spec.mounts,
+        running_mounts,
+        &builder.patch,
+    )
+    .await?;
+    plan.conflicts.extend(conflicts);
+
+    if !stopped_status(status)
+        && builder.policy == ModificationPolicy::NextStart
+        && (!builder.patch.mounts.is_empty() || !builder.patch.mounts_remove.is_empty())
+        && let (Some(local), Some(active)) = (builder.backend.as_local(), active)
+        && let Ok((mounts, _)) = resolve_mount_patch(&saved.spec.mounts, &builder.patch)
+    {
+        let conflicts = staged_named_volume_conflicts(local, saved, active, &mounts).await?;
+        plan.conflicts.extend(conflicts);
+    }
+
+    Ok(restart_required)
+}
+
+/// Older removers consult only the saved configuration. Keep a saved reference to any
+/// named volume the guest still mounts unless older tools can rely on the runtime disk lock.
+/// Planning already refuses to drop any named volume while the active configuration is unknown.
+async fn staged_named_volume_conflicts(
+    local: &LocalContext,
+    saved: &SandboxConfig,
+    active: &SandboxConfig,
+    prospective: &[VolumeMount],
+) -> MicrosandboxResult<Vec<ModificationConflict>> {
+    let kept: Vec<_> = named_volumes(prospective).collect();
+    let mounted: Vec<_> = named_volumes(&active.spec.mounts).collect();
+    let dropped: BTreeSet<_> = named_volumes(&saved.spec.mounts)
+        .filter(|name| mounted.contains(name) && !kept.contains(name))
+        .collect();
+
+    let mut conflicts = Vec::new();
+    for name in dropped {
+        let db = local.db().await?;
+        let volume = volume_entity::Entity::find()
+            .filter(volume_entity::Column::Name.eq(name))
+            .one(db.read())
+            .await?;
+        let disk = volume
+            .is_some_and(|volume| VolumeKind::from_db_value(&volume.kind) == VolumeKind::Disk);
+        if !(disk && cfg!(unix)) {
+            let kind = if disk { "disk" } else { "directory" };
+            conflicts.push(ModificationConflict {
+                field: MOUNT_FIELD.to_string(),
+                message: format!(
+                    "{kind} volume {name:?} is still mounted; apply with a restart or stop the sandbox before removing its last saved mount"
+                ),
+            });
+        }
+    }
+
+    Ok(conflicts)
+}
+
+/// Reject added mounts whose source is already missing, or whose bind root goes
+/// through a symlink the runtime would refuse, so a restart-backed apply does not
+/// stop the VM only to fail its start. Bind paths and disk images the host changes
+/// later are an inherent race; named volumes are locked separately. Local backend only.
+async fn mount_source_conflicts(
+    backend: &Arc<dyn Context>,
+    current: &[VolumeMount],
+    running: Option<&[VolumeMount]>,
+    patch: &SandboxModificationPatch,
+) -> MicrosandboxResult<Vec<ModificationConflict>> {
+    let mut conflicts = Vec::new();
+    let Some(local) = backend.as_local() else {
+        return Ok(conflicts);
+    };
+
+    let changed_binds = changed_bind_mounts(current, running, patch);
+    let staged_binds = changed_binds.iter().filter(|mount| {
+        !patch.mounts.iter().any(|requested| {
+            canonical_guest_mount_path(requested.guest()).is_ok_and(|guest| guest == mount.guest())
+        })
+    });
+    for mount in patch.mounts.iter().chain(staged_binds) {
+        let guest = mount.guest();
+        let problem = match mount {
+            VolumeMount::Bind { host, .. } => {
+                let metadata = tokio::fs::metadata(host).await;
+                metadata
+                    .err()
+                    .map(|error| format!("{guest}: host path {}: {error}", host.display()))
+            }
+            VolumeMount::DiskImage { host, .. } => match tokio::fs::metadata(host).await {
+                Ok(metadata) if metadata.is_file() => None,
+                Ok(_) => Some(format!(
+                    "{guest}: disk image {} is not a file",
+                    host.display()
+                )),
+                Err(error) => Some(format!("{guest}: disk image {}: {error}", host.display())),
+            },
+            VolumeMount::Named { name, .. } => {
+                let db = local.db().await?;
+                let volume = volume_entity::Entity::find()
+                    .filter(volume_entity::Column::Name.eq(name.as_str()))
+                    .one(db.read())
+                    .await?;
+                volume
+                    .is_none()
+                    .then(|| format!("{guest}: volume {name} does not exist; create it first"))
+            }
+            VolumeMount::Tmpfs { .. } | VolumeMount::Owned { .. } => None,
+        };
+
+        if let Some(message) = problem {
+            conflicts.push(ModificationConflict {
+                field: MOUNT_FIELD.to_string(),
+                message,
+            });
+        }
+    }
+
+    if changed_binds.is_empty()
+        || !host_paths::runtime_refuses_symlinked_bind_roots(local.config()).await?
+    {
+        return Ok(conflicts);
+    }
+
+    for mount in changed_binds {
+        let guest = mount.guest().to_string();
+        let mut config = SandboxConfig::default();
+        config.spec.mounts = vec![mount];
+
+        match host_paths::check_bind_roots_do_not_follow_symlinks(&config) {
+            Ok(()) => {}
+            Err(MicrosandboxError::InvalidConfig(message)) => {
+                conflicts.push(ModificationConflict {
+                    field: MOUNT_FIELD.to_string(),
+                    message: format!("{guest}: {message}"),
+                });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    Ok(conflicts)
+}
+
+/// Compare with running mounts for a restart so the preflight covers any staged binds
+/// that will become active. Otherwise check only changes to the saved mounts.
+fn changed_bind_mounts(
+    current: &[VolumeMount],
+    running: Option<&[VolumeMount]>,
+    patch: &SandboxModificationPatch,
+) -> Vec<VolumeMount> {
+    let Ok((mounts, _)) = resolve_mount_patch(current, patch) else {
+        return Vec::new();
+    };
+    // Resolved mounts carry canonical guest paths, so compare them with the same form.
+    let current_forms: Vec<_> = with_canonical_guests(running.unwrap_or(current))
+        .iter()
+        .map(mount_json)
+        .collect();
+
+    let mut changed = Vec::new();
+    for mount in mounts {
+        let is_bind = matches!(mount, VolumeMount::Bind { .. });
+        if is_bind && !current_forms.contains(&mount_json(&mount)) {
+            changed.push(mount);
+        }
+    }
+    changed
+}
+
+/// Apply mount additions and removals to the desired configuration and record the
+/// resulting mounts as a caller override, so a rebuild keeps them.
+fn apply_mount_patch_to_config(
+    config: &mut SandboxConfig,
+    patch: &SandboxModificationPatch,
+) -> MicrosandboxResult<()> {
+    if patch.mounts.is_empty() && patch.mounts_remove.is_empty() {
+        return Ok(());
+    }
+
+    let (mounts, deltas) = resolve_mount_patch(&config.spec.mounts, patch)
+        .map_err(MicrosandboxError::InvalidConfig)?;
+    if deltas.is_empty() {
+        return Ok(());
+    }
+
+    config.spec.mounts = mounts;
+    config
+        .caller_config_overrides
+        .get_or_insert_with(Default::default)
+        .spec
+        .mounts = Some(config.spec.mounts.clone());
+    Ok(())
+}
+
 /// The env entries `patch` sets, one per key: a key set twice takes its last value.
 fn patched_env(patch: &SandboxModificationPatch) -> impl Iterator<Item = &EnvVar> {
     patch
@@ -2110,6 +3634,14 @@ fn push_spec_conflicts(
                     "env {} is both set and removed in the same modification",
                     var.key
                 ),
+            });
+        }
+    }
+    for key in &patch.env_remove {
+        if key.is_empty() {
+            conflicts.push(ModificationConflict {
+                field: ENV_FIELD.to_string(),
+                message: "environment variable key must not be empty".to_string(),
             });
         }
     }
@@ -2578,10 +4110,24 @@ fn format_mib(mib: u32) -> String {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
+    use std::cell::RefCell;
+    #[cfg(unix)]
+    use std::fs::{File, Permissions};
+    #[cfg(unix)]
+    use std::future;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+    #[cfg(unix)]
     use std::time::Duration;
+    use std::time::Instant;
 
+    use microsandbox_runtime::boot_error::{BootError, BootErrorStage};
     #[cfg(unix)]
     use microsandbox_runtime::control::control_socket_path_for;
+    use microsandbox_types::DiskImageFormat;
     use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseBackend, Statement};
     use tempfile::tempdir;
     #[cfg(unix)]
@@ -2594,9 +4140,14 @@ mod tests {
 
     use super::super::SecretPatchBuilder;
     use super::*;
+    #[cfg(unix)]
+    use crate::config::{GlobalConfig, PathsConfig};
     use crate::context::LocalContext;
     use crate::db::entity::run;
+    use crate::sandbox::types::NamedVolumeBuilder;
+    use crate::sandbox::{MountBuilder, SandboxBuilder, SandboxConfigPatch};
     use crate::size::SizeExt;
+    use crate::test_support;
 
     async fn stopped_growth_fixture() -> (tempfile::TempDir, Arc<LocalContext>, SandboxConfig, i32)
     {
@@ -2649,6 +4200,7 @@ mod tests {
                 expected_id,
                 &config,
                 2,
+                None,
             ));
             assert!(futures::poll!(growth.as_mut()).is_pending());
             // Simulate another start or configuration update completing after planning.
@@ -2713,7 +4265,7 @@ mod tests {
                     .unwrap();
             let backend: Arc<dyn Context> = local.clone();
             let mut pending = tokio::spawn(async move {
-                grow_root_disk_now(&backend, "growth", id, &config, 1).await
+                grow_root_disk_now(&backend, "growth", id, &config, 1, None).await
             });
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while let Some(lineage) =
@@ -3492,7 +5044,7 @@ mod tests {
         let pools = backend.as_local().unwrap().db().await.unwrap();
         let mut current = config(2, 1024);
         current.spec.image = RootfsSource::oci("alpine");
-        let mut options = crate::SandboxConfigPatch::new();
+        let mut options = SandboxConfigPatch::new();
         options.spec.runtime.workdir = Some(None);
         options.spec.runtime.cmd = Some(Vec::new());
         current.caller_config_overrides = Some(Box::new(options));
@@ -3539,7 +5091,7 @@ mod tests {
             .await
             .unwrap();
 
-        persist_config(&backend, &handle, &updated, None)
+        persist_config(&backend, &handle, &updated, None, None)
             .await
             .unwrap();
 
@@ -3569,12 +5121,12 @@ mod tests {
         assert_eq!(stored.spec.labels, updated.spec.labels);
 
         // Reload through the real handle boundary before rebuilding with new defaults.
-        let reloaded = backend
+        let reloaded_handle = backend
             .sandbox_ops()
             .get(backend.clone(), &updated.spec.name)
             .await
             .unwrap();
-        let reloaded = reloaded.config().unwrap();
+        let reloaded = reloaded_handle.config().unwrap();
         let intent = reloaded.caller_config_overrides.as_ref().unwrap();
         assert_eq!(intent.spec.runtime.workdir, Some(None));
         assert_eq!(intent.spec.runtime.cmd, Some(Vec::new()));
@@ -3584,7 +5136,7 @@ mod tests {
             serde_json::from_str(r#"{"sandbox_defaults":{"workdir":"/new-default"}}"#).unwrap(),
             Default::default(),
         );
-        let rebuilt = crate::sandbox::SandboxBuilder::from(reloaded)
+        let rebuilt = SandboxBuilder::from(reloaded)
             .finish(Some(&defaults), None)
             .unwrap();
         assert_eq!(rebuilt.spec.runtime.workdir, None);
@@ -3592,7 +5144,7 @@ mod tests {
 
         let mut without_labels = updated;
         without_labels.spec.labels.clear();
-        persist_config(&backend, &handle, &without_labels, None)
+        persist_config(&backend, &reloaded_handle, &without_labels, None, None)
             .await
             .unwrap();
 
@@ -3721,7 +5273,6 @@ mod tests {
                 serde_json::to_value(&saved).unwrap()
             );
             let request = crate::sandbox::build_exec_request(
-                backend.as_ref(),
                 &runtime_config,
                 "env".into(),
                 Vec::new(),
@@ -4150,6 +5701,7 @@ mod tests {
                     expected_json: current_json,
                     active_config_json: serde_json::to_string(&updated).unwrap(),
                 }),
+                None,
             )
             .await
             .expect_err("spec guard accepted stale state");
@@ -4350,6 +5902,23 @@ mod tests {
         ready: microsandbox_protocol::core::Ready,
         stat: FakeStat,
     ) -> tokio::task::JoinHandle<()> {
+        serve_fake_agent_with_version(
+            local,
+            name,
+            microsandbox_protocol::message::PROTOCOL_VERSION,
+            ready,
+            stat,
+        )
+    }
+
+    #[cfg(unix)]
+    fn serve_fake_agent_with_version(
+        local: &LocalContext,
+        name: &str,
+        protocol_version: u8,
+        ready: microsandbox_protocol::core::Ready,
+        stat: FakeStat,
+    ) -> tokio::task::JoinHandle<()> {
         use microsandbox_protocol::{
             codec,
             fs::{FsEntryInfo, FsResponse, FsResponseData},
@@ -4366,7 +5935,8 @@ mod tests {
                 tokio::spawn(async move {
                     stream.write_all(&1u32.to_be_bytes()).await.unwrap();
                     stream.write_all(&1024u32.to_be_bytes()).await.unwrap();
-                    let frame = Message::with_payload(MessageType::Ready, 0, &ready).unwrap();
+                    let mut frame = Message::with_payload(MessageType::Ready, 0, &ready).unwrap();
+                    frame.v = protocol_version;
                     codec::write_message(&mut stream, &frame).await.unwrap();
                     while let Ok(request) = codec::read_message(&mut stream).await {
                         if request.t != MessageType::FsRequest {
@@ -4722,7 +6292,7 @@ mod tests {
         let mut current = exec_default_config();
         current.spec.image = RootfsSource::oci("alpine");
         // The caller chose the old env and workdir at create time.
-        let mut chosen = crate::SandboxConfigPatch::new();
+        let mut chosen = SandboxConfigPatch::new();
         chosen.spec.replace_env_mut(current.spec.env.clone());
         chosen.spec.runtime.workdir = Some(Some("/app".into()));
         current.caller_config_overrides = Some(Box::new(chosen));
@@ -4768,56 +6338,32 @@ mod tests {
             serde_json::from_str(r#"{"sandbox_defaults":{"workdir":"/new-default"}}"#).unwrap(),
             Default::default(),
         );
-        let rebuilt = crate::sandbox::SandboxBuilder::from(saved)
+        let rebuilt = SandboxBuilder::from(saved)
             .finish(Some(&defaults), None)
             .unwrap();
         assert_eq!(rebuilt.spec.env, expected_env);
         assert_eq!(rebuilt.spec.runtime.workdir.as_deref(), Some("/srv"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn env_removal_asks_the_running_guest_agent_at_plan_time() {
-        for supported in [true, false] {
-            let temp = tempfile::tempdir_in("/tmp").unwrap();
-            let (local, backend) = label_backend(temp.path()).await;
-            let current = exec_default_config();
-            let sandbox_id = seed_running_labeled(&local, &current, &current).await;
-            let ready = microsandbox_protocol::core::Ready {
-                replace_default_env_version: supported.then_some(REPLACE_DEFAULT_ENV_VERSION),
-                ..Default::default()
-            };
-            let agent = serve_fake_agent(&local, &current.spec.name, ready, FakeStat::Directory);
-            let before = row_configs(&local, sandbox_id).await;
+    async fn env_removal_requires_runtime_that_can_settle_guest_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let current = exec_default_config();
+        let id = seed_running_labeled(&local, &current, &current).await;
+        let before = row_configs(&local, id).await;
 
-            let result = SandboxModificationBuilder::new(backend, &current.spec.name)
-                .env("MODE", "prod")
-                .remove_env("KEEP")
-                .apply()
-                .await;
-            agent.abort();
+        let error = SandboxModificationBuilder::new(backend, &current.spec.name)
+            .remove_env("KEEP")
+            .apply()
+            .await
+            .unwrap_err();
 
-            if supported {
-                let plan = result.unwrap();
-                assert!(plan.changes.iter().all(|change| matches!(
-                    change,
-                    PlannedChange::Config(change)
-                        if change.disposition == ModificationDisposition::Live
-                )));
-                let expected = vec![EnvVar::new("MODE", "prod")];
-                let (saved, active) = saved_and_active(&local, sandbox_id).await;
-                assert_eq!(saved.spec.env, expected);
-                assert_eq!(active.unwrap().spec.env, expected);
-            } else {
-                // An older agent would keep the removed key, so nothing is saved.
-                let error = result.unwrap_err();
-                assert!(
-                    error.to_string().contains("env requires restart"),
-                    "{error}"
-                );
-                assert_eq!(row_configs(&local, sandbox_id).await, before);
-            }
-        }
+        assert!(
+            error.to_string().contains("env requires restart"),
+            "{error}"
+        );
+        assert_eq!(row_configs(&local, id).await, before);
     }
 
     #[cfg(unix)]
@@ -4872,7 +6418,7 @@ mod tests {
         let mut config = exec_default_config();
         config.spec.image = RootfsSource::oci("alpine");
         config.spec.runtime.workdir = None;
-        let mut chosen = crate::SandboxConfigPatch::new();
+        let mut chosen = SandboxConfigPatch::new();
         chosen.spec.runtime.workdir = Some(None);
         config.caller_config_overrides = Some(Box::new(chosen));
         config
@@ -4884,7 +6430,7 @@ mod tests {
             serde_json::from_str(r#"{"sandbox_defaults":{"workdir":"/new-default"}}"#).unwrap(),
             Default::default(),
         );
-        crate::sandbox::SandboxBuilder::from(config.clone())
+        SandboxBuilder::from(config.clone())
             .finish(Some(&defaults), None)
             .unwrap()
             .spec
@@ -4988,10 +6534,11 @@ mod tests {
         let mut saved = running.clone();
         saved.spec.env.push(EnvVar::new("QUEUED", "1"));
         let sandbox_id = seed_running_labeled(&local, &saved, &running).await;
-        // This agent cannot drop a default from new execs.
-        let agent = serve_fake_agent(
+        // This agent cannot drop a default from new execs (gen 12).
+        let agent = serve_fake_agent_with_version(
             &local,
             &running.spec.name,
+            12,
             Default::default(),
             FakeStat::Directory,
         );
@@ -5014,78 +6561,36 @@ mod tests {
         assert_eq!(active.unwrap().spec.env, running.spec.env);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn exec_requests_replace_the_default_env_only_on_local_sandboxes() {
-        use microsandbox_protocol::{
-            codec,
-            exec::ExecRequest,
-            message::{Message, MessageType},
-        };
-
+    async fn persist_config_rejects_stale_desired_config_when_desired_only() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let (local, backend) = label_backend(temp.path()).await;
-        let backend: Arc<dyn Context> = backend;
-        let config = exec_default_config();
-        let sandbox_id = seed_running_labeled(&local, &config, &config).await;
-        seed_running_run(&local, sandbox_id).await;
-        let path = local.agent_socket_paths(&config.spec.name).remove(0);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let listener = tokio::net::UnixListener::bind(path).unwrap();
-        // Capture the request `Sandbox::exec` sends to the guest agent.
-        let agent = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            stream.write_all(&1u32.to_be_bytes()).await.unwrap();
-            stream.write_all(&1024u32.to_be_bytes()).await.unwrap();
-            let ready = microsandbox_protocol::core::Ready::default();
-            let ready = Message::with_payload(MessageType::Ready, 0, &ready).unwrap();
-            codec::write_message(&mut stream, &ready).await.unwrap();
-            loop {
-                let message = codec::read_message(&mut stream).await.unwrap();
-                if message.t == MessageType::ExecRequest {
-                    return message.payload::<ExecRequest>().unwrap();
-                }
-            }
-        });
-
-        let sandbox = backend
+        let current = exec_default_config();
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let stale_handle = backend
             .sandbox_ops()
-            .get(backend.clone(), &config.spec.name)
-            .await
-            .unwrap()
-            .connect()
+            .get(backend.clone(), &current.spec.name)
             .await
             .unwrap();
-        let exec = tokio::spawn(async move { sandbox.exec("env", Vec::<String>::new()).await });
-        let request = agent.await.unwrap();
-        exec.abort();
-        assert!(request.replace_default_env);
 
-        let mut backends = vec![(backend.clone(), true)];
-        #[cfg(feature = "cloud")]
-        backends.push((
-            Arc::new(
-                crate::test_support::cloud_backend("https://unused.invalid", "msb_test_exec")
-                    .unwrap(),
-            ) as Arc<dyn Context>,
-            false,
-        ));
-        for (backend, expected) in backends {
-            let request = crate::sandbox::build_exec_request(
-                backend.as_ref(),
-                &config,
-                "env".into(),
-                Vec::new(),
-                None,
-                None,
-                &[],
-                &[],
-                false,
-                0,
-                0,
-            );
-            assert_eq!(request.replace_default_env, expected);
-        }
+        // Advance desired config independently via NextStart (DesiredOnly path).
+        SandboxModificationBuilder::new(backend.clone(), &current.spec.name)
+            .next_start()
+            .env("MODE", "next-a")
+            .apply()
+            .await
+            .unwrap();
+
+        let mut competing = current.clone();
+        competing.spec.env.push(EnvVar::new("OTHER", "stale"));
+        let err = persist_config(&backend, &stale_handle, &competing, None, None)
+            .await
+            .expect_err("stale DesiredOnly write must fail closed");
+        assert!(matches!(err, MicrosandboxError::ControlStateChanged));
+
+        let (saved, _) = saved_and_active(&local, sandbox_id).await;
+        assert_eq!(env_entry(&saved, "MODE").unwrap().value, "next-a");
+        assert!(env_entry(&saved, "OTHER").is_none());
     }
 
     /// Insert a running sandbox row and return a live `Sandbox` object bound to it.
@@ -5141,7 +6646,6 @@ mod tests {
             EnvVar::new("NEW", "1"),
         ];
         assert_eq!(kept.prepared_runtime().unwrap().config.spec.env, running);
-        assert!(crate::sandbox::exec::replaces_default_env(backend.as_ref()));
     }
 
     #[tokio::test]
@@ -5749,7 +7253,7 @@ mod tests {
     fn applying_effective_resource_change_raises_capacity_when_needed() {
         let mut config = config(2, 1024);
         config.spec.image = RootfsSource::oci("alpine");
-        let mut options = crate::SandboxConfigPatch::new();
+        let mut options = SandboxConfigPatch::new();
         options.spec.resources.max_cpus = Some(2);
         options.spec.resources.max_memory_mib = Some(1024);
         config.caller_config_overrides = Some(Box::new(options));
@@ -5773,9 +7277,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let config = SandboxConfig::from_stored(&resolved, Some(&stored)).unwrap();
-        let rebuilt = crate::sandbox::SandboxBuilder::from(config)
-            .finish(None, None)
-            .unwrap();
+        let rebuilt = SandboxBuilder::from(config).finish(None, None).unwrap();
         assert_eq!(rebuilt.spec.resources.max_cpus, 4);
         assert_eq!(rebuilt.spec.resources.max_memory_mib, 4096);
     }
@@ -5785,7 +7287,7 @@ mod tests {
         let mut config = config(2, 1024);
         config.spec.resources.max_cpus = 8;
         config.spec.resources.max_memory_mib = 8192;
-        let mut saved = crate::SandboxConfigPatch::new();
+        let mut saved = SandboxConfigPatch::new();
         saved.spec.resources.max_cpus = Some(2);
         saved.spec.resources.max_memory_mib = Some(1024);
         config.caller_config_overrides = Some(Box::new(saved));
@@ -6606,6 +8108,2971 @@ mod tests {
         assert_eq!(current.spec.runtime.workdir.as_deref(), Some("/srv"));
     }
 
+    fn bind_mount(guest: &str, host: &str, readonly: bool) -> VolumeMount {
+        let mut mount = MountBuilder::new(guest).bind(host);
+        if readonly {
+            mount = mount.readonly();
+        }
+        mount.build().unwrap()
+    }
+
+    fn owned_mount(guest: &str) -> VolumeMount {
+        MountBuilder::new(guest).owned().build().unwrap()
+    }
+
+    fn config_with_mounts(mounts: Vec<VolumeMount>) -> SandboxConfig {
+        let mut config = config(2, 1024);
+        config.spec.mounts = mounts;
+        config
+    }
+
+    fn mount_plan(
+        status: SandboxStatus,
+        policy: ModificationPolicy,
+        config: &SandboxConfig,
+        patch: SandboxModificationPatch,
+    ) -> SandboxModificationPlan {
+        build_plan(
+            "api".to_string(),
+            status,
+            config,
+            None,
+            LiveControl::default(),
+            false,
+            patch,
+            policy,
+        )
+    }
+
+    fn mount_guests(config: &SandboxConfig) -> Vec<&str> {
+        config.spec.mounts.iter().map(VolumeMount::guest).collect()
+    }
+
+    #[test]
+    fn mount_changes_follow_the_restart_required_policy_matrix() {
+        let config = config_with_mounts(vec![bind_mount("/opt/old", "/host/old", false)]);
+        let patch = SandboxModificationPatch {
+            mounts: vec![bind_mount("/opt/apps", "/host/apps", true)],
+            mounts_remove: vec!["/opt/old".to_string()],
+            ..SandboxModificationPatch::default()
+        };
+
+        for (status, policy, expected) in [
+            (
+                SandboxStatus::Running,
+                ModificationPolicy::NoRestart,
+                ModificationDisposition::RequiresRestart,
+            ),
+            (
+                SandboxStatus::Running,
+                ModificationPolicy::Restart,
+                ModificationDisposition::RequiresRestart,
+            ),
+            (
+                SandboxStatus::Running,
+                ModificationPolicy::NextStart,
+                ModificationDisposition::NextStart,
+            ),
+            (
+                SandboxStatus::Stopped,
+                ModificationPolicy::NoRestart,
+                ModificationDisposition::NextStart,
+            ),
+        ] {
+            let plan = mount_plan(status, policy, &config, patch.clone());
+
+            assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+            assert_eq!(plan.changes.len(), 2);
+            for change in &plan.changes {
+                let PlannedChange::Config(change) = change else {
+                    panic!("expected config change");
+                };
+                assert_eq!(change.field, "mount");
+                assert_eq!(change.disposition, expected);
+            }
+            // A running sandbox under the default policy rejects the whole patch.
+            assert_eq!(
+                validate_apply_supported(&plan).is_err(),
+                expected == ModificationDisposition::RequiresRestart
+                    && policy == ModificationPolicy::NoRestart
+            );
+        }
+    }
+
+    #[test]
+    fn restart_activates_mounts_staged_for_the_next_start() {
+        // An earlier next-start modification saved these mounts; the VM still runs the old ones.
+        let mut running = config_with_mounts(vec![bind_mount("/opt/data", "/host/data", false)]);
+        *guest_of(&mut running.spec.mounts[0]) = "/opt/data/".into();
+        let mut saved = config_with_mounts(vec![
+            bind_mount("/opt/data", "/host/data", true),
+            bind_mount("/opt/apps", "/host/apps", false),
+        ]);
+        *guest_of(&mut saved.spec.mounts[0]) = "/opt/data/".into();
+        let patch = SandboxModificationPatch {
+            mounts: vec![
+                bind_mount("/opt/data", "/host/data", true),
+                bind_mount("/opt/apps/", "/host/apps", false),
+            ],
+            ..SandboxModificationPatch::default()
+        };
+        let plan = |status, policy, active: &SandboxConfig| {
+            build_plan(
+                "api".to_string(),
+                status,
+                &saved,
+                Some(active),
+                LiveControl::default(),
+                false,
+                patch.clone(),
+                policy,
+            )
+        };
+
+        let restart = plan(
+            SandboxStatus::Running,
+            ModificationPolicy::Restart,
+            &running,
+        );
+        let staged = plan(
+            SandboxStatus::Running,
+            ModificationPolicy::NextStart,
+            &running,
+        );
+        let stopped = plan(
+            SandboxStatus::Stopped,
+            ModificationPolicy::Restart,
+            &running,
+        );
+        let active = plan(SandboxStatus::Running, ModificationPolicy::Restart, &saved);
+
+        assert!(restart.conflicts.is_empty(), "{:?}", restart.conflicts);
+        let changes: Vec<_> = restart
+            .changes
+            .iter()
+            .map(|change| {
+                let PlannedChange::Config(change) = change else {
+                    panic!("expected config change");
+                };
+                assert_eq!(change.disposition, ModificationDisposition::RequiresRestart);
+                (change.change, change.before.clone(), change.after.clone())
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (
+                    ChangeKind::Updated,
+                    Some("/opt/data: bind /host/data (rw)".into()),
+                    Some("/opt/data: bind /host/data (ro)".into()),
+                ),
+                (
+                    ChangeKind::Added,
+                    None,
+                    Some(format_mount(&saved.spec.mounts[1])),
+                ),
+            ]
+        );
+        assert!(plan_requires_restart(&restart));
+        // Repeated next-start saves, stopped sandboxes, and a VM already running the
+        // mounts have nothing to activate.
+        for plan in [staged, stopped, active] {
+            assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+        }
+    }
+
+    #[test]
+    fn restart_activates_mount_removals_staged_for_the_next_start() {
+        // An earlier next-start modification removed `/opt/old`; the VM still mounts it.
+        let mut running = config_with_mounts(vec![bind_mount("/opt/old", "/host/old", false)]);
+        *guest_of(&mut running.spec.mounts[0]) = "/opt/old/".into();
+        let saved = config_with_mounts(Vec::new());
+        let patch = SandboxModificationPatch {
+            mounts_remove: vec!["/opt/old/".to_string()],
+            ..SandboxModificationPatch::default()
+        };
+        let plan = |status, policy, active: &SandboxConfig| {
+            build_plan(
+                "api".to_string(),
+                status,
+                &saved,
+                Some(active),
+                LiveControl::default(),
+                false,
+                patch.clone(),
+                policy,
+            )
+        };
+
+        let restart = plan(
+            SandboxStatus::Running,
+            ModificationPolicy::Restart,
+            &running,
+        );
+
+        assert!(restart.conflicts.is_empty(), "{:?}", restart.conflicts);
+        let [PlannedChange::Config(change)] = restart.changes.as_slice() else {
+            panic!("expected one config change: {:?}", restart.changes);
+        };
+        assert_eq!(change.change, ChangeKind::Removed);
+        assert_eq!(
+            change.before.as_deref(),
+            Some(format_mount(&running.spec.mounts[0]).as_str())
+        );
+        assert_eq!(change.disposition, ModificationDisposition::RequiresRestart);
+        // Setting the same path is still refused as an overlap.
+        let mut overlapping = patch.clone();
+        overlapping.mounts = vec![bind_mount("/opt/old", "/host/new", false)];
+        let overlap = build_plan(
+            "api".to_string(),
+            SandboxStatus::Running,
+            &saved,
+            Some(&running),
+            LiveControl::default(),
+            false,
+            overlapping.clone(),
+            ModificationPolicy::Restart,
+        );
+        assert!(
+            overlap.conflicts[0]
+                .message
+                .contains("both set and removed"),
+            "{:?}",
+            overlap.conflicts
+        );
+        assert!(
+            staged_mount_removals(
+                SandboxStatus::Running,
+                &saved,
+                Some(&running),
+                &overlapping,
+                ModificationPolicy::Restart,
+            )
+            .is_empty()
+        );
+        let duplicate = SandboxModificationPatch {
+            mounts_remove: vec!["/opt/old".into(), "/opt/old/".into()],
+            ..Default::default()
+        };
+        for saved in [&running, &saved] {
+            let plan = build_plan(
+                "api".into(),
+                SandboxStatus::Running,
+                saved,
+                Some(&running),
+                LiveControl::default(),
+                false,
+                duplicate.clone(),
+                ModificationPolicy::Restart,
+            );
+            assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+            let [conflict] = plan.conflicts.as_slice() else {
+                panic!("expected one mount conflict: {:?}", plan.conflicts);
+            };
+            assert!(conflict.message.contains("removed more than once"));
+        }
+
+        // Without a restart of the running VM there is nothing left to remove.
+        for plan in [
+            plan(
+                SandboxStatus::Running,
+                ModificationPolicy::NextStart,
+                &running,
+            ),
+            plan(
+                SandboxStatus::Stopped,
+                ModificationPolicy::Restart,
+                &running,
+            ),
+            plan(SandboxStatus::Running, ModificationPolicy::Restart, &saved),
+        ] {
+            assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+            assert!(
+                plan.conflicts[0].message.contains("no mount at /opt/old"),
+                "{:?}",
+                plan.conflicts
+            );
+        }
+    }
+
+    #[test]
+    fn mount_plans_show_every_changed_option() {
+        let bind = || MountBuilder::new("/data").bind("/host/data");
+        let tmpfs = || MountBuilder::new("/scratch").tmpfs();
+        let disk = || {
+            MountBuilder::new("/disk")
+                .disk("/host/data.img")
+                .format(DiskImageFormat::Raw)
+        };
+        let config = config_with_mounts(vec![
+            bind().build().unwrap(),
+            tmpfs().build().unwrap(),
+            disk().build().unwrap(),
+        ]);
+        let replacements = [
+            bind().noexec(),
+            bind().nosuid(),
+            bind().nodev(),
+            bind().owner(1000, 1000),
+            bind().quota(64),
+            bind().stat_virtualization(StatVirtualization::Relaxed),
+            bind().host_permissions(HostPermissions::Mirror),
+            bind().follow_root_symlinks(true),
+            tmpfs().size(64),
+            disk().format(DiskImageFormat::Qcow2),
+            disk().fstype("ext4"),
+        ];
+
+        for replacement in replacements {
+            let replacement = replacement.build().unwrap();
+            let rendered = format_mount(&replacement);
+            let patch = SandboxModificationPatch {
+                mounts: vec![replacement],
+                ..SandboxModificationPatch::default()
+            };
+
+            let plan = mount_plan(
+                SandboxStatus::Stopped,
+                ModificationPolicy::NextStart,
+                &config,
+                patch,
+            );
+
+            assert!(
+                plan.conflicts.is_empty(),
+                "{rendered}: {:?}",
+                plan.conflicts
+            );
+            let [PlannedChange::Config(change)] = plan.changes.as_slice() else {
+                panic!("{rendered}: expected one config change");
+            };
+            assert_eq!(change.change, ChangeKind::Updated, "{rendered}");
+            assert_ne!(change.before, change.after, "{rendered}");
+        }
+    }
+
+    #[test]
+    fn mount_plans_render_every_setting_on_one_line() {
+        let mount = MountBuilder::new("/data")
+            .bind("/host/data")
+            .readonly()
+            .noexec()
+            .nosuid()
+            .nodev()
+            .owner(1000, 1001)
+            .stat_virtualization(StatVirtualization::Relaxed)
+            .host_permissions(HostPermissions::Mirror)
+            .follow_root_symlinks(true)
+            .quota(64)
+            .build()
+            .unwrap();
+
+        let rendered = format_mount(&mount);
+        let plain = format_mount(&bind_mount("/data", "/host/data", false));
+
+        assert_eq!(
+            rendered,
+            "/data: bind /host/data (ro,noexec,nosuid,nodev,uid=1000,gid=1001,stat-virt=relaxed,host-perms=mirror,follow-root-symlinks,quota=64MiB)"
+        );
+        assert_eq!(plain, "/data: bind /host/data (rw)");
+    }
+
+    #[test]
+    fn applying_mount_patch_adds_replaces_and_removes_by_guest_path() {
+        let mut config = config_with_mounts(vec![
+            bind_mount("/opt/keep", "/host/keep", false),
+            bind_mount("/opt/replace", "/host/before", false),
+            bind_mount("/opt/drop", "/host/drop", false),
+        ]);
+        let patch = SandboxModificationPatch {
+            mounts: vec![
+                bind_mount("/opt/replace/", "/host/after", true),
+                bind_mount("/opt/new", "/host/new", false),
+            ],
+            mounts_remove: vec!["/opt/drop".to_string()],
+            ..SandboxModificationPatch::default()
+        };
+
+        let plan = mount_plan(
+            SandboxStatus::Stopped,
+            ModificationPolicy::NoRestart,
+            &config,
+            patch.clone(),
+        );
+        let kinds: Vec<_> = plan
+            .changes
+            .iter()
+            .map(|change| match change {
+                PlannedChange::Config(change) => change.change,
+                PlannedChange::Secret(_) => panic!("unexpected secret change"),
+            })
+            .collect();
+
+        assert_eq!(
+            kinds,
+            vec![ChangeKind::Updated, ChangeKind::Added, ChangeKind::Removed]
+        );
+
+        apply_mount_patch_to_config(&mut config, &patch).unwrap();
+        let replaced = config
+            .spec
+            .mounts
+            .iter()
+            .find(|mount| mount.guest() == "/opt/replace")
+            .unwrap();
+
+        assert_eq!(
+            mount_guests(&config),
+            vec!["/opt/keep", "/opt/new", "/opt/replace"]
+        );
+        assert!(matches!(
+            replaced,
+            VolumeMount::Bind { host, options, .. }
+                if host == Path::new("/host/after") && options.readonly
+        ));
+    }
+
+    #[test]
+    fn modified_mounts_survive_a_rebuild_from_saved_overrides() {
+        let mut config = config_with_mounts(vec![bind_mount("/opt/old", "/host/old", false)]);
+        config.spec.image = RootfsSource::oci("alpine");
+        let mut options = SandboxConfigPatch::new();
+        options.spec.mounts = Some(config.spec.mounts.clone());
+        config.caller_config_overrides = Some(Box::new(options));
+        let patch = SandboxModificationPatch {
+            mounts: vec![bind_mount("/opt/new", "/host/new", false)],
+            mounts_remove: vec!["/opt/old".to_string()],
+            ..SandboxModificationPatch::default()
+        };
+
+        apply_mount_patch_to_config(&mut config, &patch).unwrap();
+        let resolved = serde_json::to_string(&config).unwrap();
+        let stored = config
+            .caller_config_overrides_json(&resolved)
+            .unwrap()
+            .unwrap();
+        let config = SandboxConfig::from_stored(&resolved, Some(&stored)).unwrap();
+        let rebuilt = SandboxBuilder::from(config).finish(None, None).unwrap();
+
+        assert_eq!(mount_guests(&rebuilt), vec!["/opt/new"]);
+    }
+
+    #[test]
+    fn saved_binds_with_non_canonical_guest_paths_are_not_reported_as_changed() {
+        let mut saved = bind_mount("/data", "/host/data", false);
+        *guest_of(&mut saved) = "/data/".to_string();
+        let unrelated = SandboxModificationPatch {
+            env: vec![EnvVar::new("MODE", "test")],
+            ..SandboxModificationPatch::default()
+        };
+        let added = SandboxModificationPatch {
+            mounts: vec![bind_mount("/new", "/host/new", false)],
+            ..SandboxModificationPatch::default()
+        };
+
+        let unrelated_changes = changed_bind_mounts(std::slice::from_ref(&saved), None, &unrelated);
+        let added_changes = changed_bind_mounts(std::slice::from_ref(&saved), None, &added);
+
+        assert!(unrelated_changes.is_empty(), "{unrelated_changes:?}");
+        assert_eq!(
+            added_changes
+                .iter()
+                .map(VolumeMount::guest)
+                .collect::<Vec<_>>(),
+            vec!["/new"]
+        );
+    }
+
+    #[test]
+    fn saved_mounts_with_non_canonical_guest_paths_can_be_replaced_or_removed() {
+        let mut saved = bind_mount("/data", "/host/before", false);
+        *guest_of(&mut saved) = "/data/".to_string();
+        let config = config_with_mounts(vec![saved]);
+        let cases = [
+            (
+                SandboxModificationPatch {
+                    mounts: vec![bind_mount("/data", "/host/after", false)],
+                    ..SandboxModificationPatch::default()
+                },
+                ChangeKind::Updated,
+                vec!["/data"],
+            ),
+            (
+                SandboxModificationPatch {
+                    mounts_remove: vec!["/data".to_string()],
+                    ..SandboxModificationPatch::default()
+                },
+                ChangeKind::Removed,
+                vec![],
+            ),
+        ];
+
+        for (patch, kind, guests) in cases {
+            let plan = mount_plan(
+                SandboxStatus::Stopped,
+                ModificationPolicy::NoRestart,
+                &config,
+                patch.clone(),
+            );
+            let mut applied = config.clone();
+            apply_mount_patch_to_config(&mut applied, &patch).unwrap();
+
+            assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+            assert!(matches!(
+                plan.changes.as_slice(),
+                [PlannedChange::Config(change)] if change.change == kind
+            ));
+            assert_eq!(mount_guests(&applied), guests);
+        }
+
+        let mut unchanged = config;
+        let patch = SandboxModificationPatch {
+            mounts: vec![bind_mount("/data", "/host/before", false)],
+            env: vec![EnvVar::new("MODE", "production")],
+            ..Default::default()
+        };
+
+        unchanged.apply_modification(&patch);
+        apply_mount_patch_to_config(&mut unchanged, &patch).unwrap();
+
+        assert_eq!(mount_guests(&unchanged), ["/data/"]);
+        assert!(
+            unchanged
+                .caller_config_overrides
+                .as_ref()
+                .is_none_or(|overrides| overrides.spec.mounts.is_none())
+        );
+    }
+
+    #[test]
+    fn owned_volumes_cannot_be_added_replaced_or_removed() {
+        let config = config_with_mounts(vec![owned_mount("/data")]);
+        let cases = [
+            (
+                SandboxModificationPatch {
+                    mounts: vec![owned_mount("/scratch")],
+                    ..SandboxModificationPatch::default()
+                },
+                "owned volumes are created with the sandbox",
+            ),
+            (
+                SandboxModificationPatch {
+                    mounts: vec![bind_mount("/data", "/host/data", false)],
+                    ..SandboxModificationPatch::default()
+                },
+                "cannot be replaced",
+            ),
+            (
+                SandboxModificationPatch {
+                    mounts_remove: vec!["/data".to_string()],
+                    ..SandboxModificationPatch::default()
+                },
+                "cannot be removed",
+            ),
+        ];
+
+        for (patch, expected) in cases {
+            let plan = mount_plan(
+                SandboxStatus::Stopped,
+                ModificationPolicy::NoRestart,
+                &config,
+                patch.clone(),
+            );
+            let mut applied = config.clone();
+            let applied_result = apply_mount_patch_to_config(&mut applied, &patch);
+
+            assert!(plan.changes.is_empty());
+            assert_eq!(plan.conflicts.len(), 1);
+            assert!(
+                plan.conflicts[0].message.contains(expected),
+                "{}",
+                plan.conflicts[0].message
+            );
+            assert!(applied_result.is_err());
+            assert_eq!(mount_guests(&applied), vec!["/data"]);
+        }
+    }
+
+    #[test]
+    fn mount_patch_is_validated_like_create() {
+        let config = config_with_mounts(vec![bind_mount("/opt/apps", "/host/apps", true)]);
+        let cases = [
+            (
+                SandboxModificationPatch {
+                    mounts: vec![VolumeMount::Tmpfs {
+                        guest: "opt/relative".to_string(),
+                        size_mib: None,
+                        options: Default::default(),
+                    }],
+                    ..SandboxModificationPatch::default()
+                },
+                "must be absolute",
+            ),
+            (
+                SandboxModificationPatch {
+                    mounts: vec![
+                        bind_mount("/opt/new", "/host/a", false),
+                        bind_mount("/opt/new/", "/host/b", false),
+                    ],
+                    ..SandboxModificationPatch::default()
+                },
+                "set more than once",
+            ),
+            (
+                SandboxModificationPatch {
+                    mounts: vec![bind_mount("/opt/new", "/host/a", false)],
+                    mounts_remove: vec!["/opt/new".to_string()],
+                    ..SandboxModificationPatch::default()
+                },
+                "both set and removed",
+            ),
+            (
+                SandboxModificationPatch {
+                    mounts_remove: vec!["/opt/nothing".to_string()],
+                    ..SandboxModificationPatch::default()
+                },
+                "no mount at /opt/nothing",
+            ),
+        ];
+
+        for (patch, expected) in cases {
+            let plan = mount_plan(
+                SandboxStatus::Stopped,
+                ModificationPolicy::NoRestart,
+                &config,
+                patch,
+            );
+
+            assert_eq!(plan.conflicts.len(), 1, "{expected}");
+            assert_eq!(plan.conflicts[0].field, "mount");
+            assert!(
+                plan.conflicts[0].message.contains(expected),
+                "{}",
+                plan.conflicts[0].message
+            );
+            assert!(plan.changes.is_empty());
+            assert!(validate_apply_supported(&plan).is_err());
+        }
+
+        // An identical mount is a no-op, not a change.
+        let noop = mount_plan(
+            SandboxStatus::Running,
+            ModificationPolicy::NoRestart,
+            &config,
+            SandboxModificationPatch {
+                mounts: vec![bind_mount("/opt/apps", "/host/apps", true)],
+                ..SandboxModificationPatch::default()
+            },
+        );
+
+        assert!(noop.changes.is_empty() && noop.conflicts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_refuses_missing_mount_sources_and_keeps_the_config() {
+        let temp = tempdir().unwrap();
+        let local = LocalContext::builder()
+            .config_path(temp.path().join("home").join("config.json"))
+            .managed_config_path(temp.path().join("home").join("managed.json"))
+            .home(temp.path().join("home"))
+            .build()
+            .unwrap();
+        let backend: Arc<dyn Context> = Arc::new(local);
+        let current = config(2, 1024);
+        insert_stopped_sandbox(&backend, &current).await;
+        let named = MountBuilder::new("/vol").named("nope").build().unwrap();
+        let missing = temp.path().join("missing");
+        let patch = SandboxModificationPatch {
+            mounts: vec![named, bind_mount("/gone", missing.to_str().unwrap(), false)],
+            ..SandboxModificationPatch::default()
+        };
+
+        let name = current.spec.name.clone();
+        let builder = || {
+            SandboxModificationBuilder::new(backend.clone(), name.clone())
+                .next_start()
+                .with_patch(patch.clone())
+        };
+        let plan = builder().dry_run().await.unwrap();
+        let error = builder().apply().await.unwrap_err().to_string();
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), &name)
+            .await
+            .unwrap();
+
+        assert_eq!(plan.conflicts.len(), 2, "{:?}", plan.conflicts);
+        assert!(error.contains("volume nope does not exist"), "{error}");
+        assert!(handle.config().unwrap().spec.mounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_apply_named_volume_guard_blocks_volume_removal() {
+        let temp = tempdir().unwrap();
+        let local = LocalContext::builder()
+            .config_path(temp.path().join("home").join("config.json"))
+            .managed_config_path(temp.path().join("home").join("managed.json"))
+            .home(temp.path().join("home"))
+            .build()
+            .unwrap();
+        let backend: Arc<dyn Context> = Arc::new(local);
+        let local = backend.as_local().unwrap();
+        insert_directory_volume(local, "data").await;
+        let mut target = config(2, 1024);
+        target.spec.mounts = vec![MountBuilder::new("/vol").named("data").build().unwrap()];
+
+        let guard = lock_named_volumes(local, &target, None).await.unwrap();
+        let mut removal = Box::pin(crate::volume::remove_local(backend.clone(), "data"));
+        let blocked_removal =
+            tokio::time::timeout(Duration::from_millis(100), removal.as_mut()).await;
+
+        assert!(
+            blocked_removal.is_err(),
+            "volume removal ran while the restart held the volume lock"
+        );
+
+        // Releasing the guard allows the pending removal to finish.
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(2), removal)
+            .await
+            .expect("removal did not resume after the guard dropped")
+            .unwrap();
+
+        // Lock acquisition fails after the volume has been removed.
+        assert!(lock_named_volumes(local, &target, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn restart_named_volume_guard_covers_the_previous_config() {
+        let temp = tempdir().unwrap();
+        let local = LocalContext::builder()
+            .config_path(temp.path().join("home").join("config.json"))
+            .managed_config_path(temp.path().join("home").join("managed.json"))
+            .home(temp.path().join("home"))
+            .build()
+            .unwrap();
+        let backend: Arc<dyn Context> = Arc::new(local);
+        let local = backend.as_local().unwrap();
+        for name in ["data", "logs"] {
+            insert_directory_volume(local, name).await;
+        }
+
+        // The change replaces the mount of `data` with one of `logs`.
+        let mut previous = config(2, 1024);
+        previous.spec.mounts = vec![MountBuilder::new("/vol").named("data").build().unwrap()];
+        let mut prospective = config(2, 1024);
+        prospective.spec.mounts = vec![MountBuilder::new("/vol").named("logs").build().unwrap()];
+
+        let guard = lock_named_volumes(local, &prospective, Some(&previous))
+            .await
+            .unwrap();
+        let mut previous_removal = Box::pin(crate::volume::remove_local(backend.clone(), "data"));
+        let mut prospective_removal =
+            Box::pin(crate::volume::remove_local(backend.clone(), "logs"));
+        let blocked_previous =
+            tokio::time::timeout(Duration::from_millis(100), previous_removal.as_mut()).await;
+        let blocked_prospective =
+            tokio::time::timeout(Duration::from_millis(100), prospective_removal.as_mut()).await;
+
+        assert!(
+            blocked_previous.is_err(),
+            "the previous config's volume was removed during the restart"
+        );
+        assert!(
+            blocked_prospective.is_err(),
+            "the new config's volume was removed during the restart"
+        );
+
+        // Releasing the guard allows both pending removals to finish.
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(2), previous_removal)
+            .await
+            .expect("removal did not resume after the guard dropped")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), prospective_removal)
+            .await
+            .expect("removal did not resume after the guard dropped")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_apply_refuses_within_the_bound_when_the_transition_guard_is_held() {
+        let temp = tempdir().unwrap();
+        let local = LocalContext::builder()
+            .config_path(temp.path().join("home").join("config.json"))
+            .managed_config_path(temp.path().join("home").join("managed.json"))
+            .home(temp.path().join("home"))
+            .build()
+            .unwrap();
+        let backend: Arc<dyn Context> = Arc::new(local);
+        let local = backend.as_local().unwrap();
+        insert_directory_volume(local, "data").await;
+        let current = config(2, 1024);
+        let name = current.spec.name.clone();
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+        let named = MountBuilder::new("/vol").named("data").build().unwrap();
+        let record = backend
+            .sandbox_ops()
+            .get(backend.clone(), &name)
+            .await
+            .unwrap();
+        let binding = Arc::new(crate::sandbox::state::SandboxBinding::default());
+        let preparation = binding.preparation.lock().await;
+
+        let transition =
+            LocalContext::acquire_sandbox_transition_guard(&local.config().run_dir(), &name)
+                .await
+                .unwrap();
+        let mut apply = Box::pin(
+            SandboxModificationBuilder::new(backend.clone(), name.clone())
+                .refreshing(record.identity(), binding.clone())
+                .restart()
+                .with_patch(SandboxModificationPatch {
+                    mounts: vec![named],
+                    ..SandboxModificationPatch::default()
+                })
+                .apply(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), apply.as_mut())
+                .await
+                .is_err()
+        );
+
+        // A creator holding the transition guard can still acquire the volume while
+        // the restart waits for another operation on the same binding to finish.
+        let volume = tokio::time::timeout(Duration::from_secs(2), lock_volume_name(local, "data"))
+            .await
+            .expect("restart held the volume while waiting for preparation")
+            .unwrap();
+        drop(volume);
+        drop(preparation);
+
+        let started = Instant::now();
+        let error = apply.await.unwrap_err().to_string();
+        let elapsed = started.elapsed();
+
+        assert!(error.contains("concurrent lifecycle operation"), "{error}");
+        assert!(
+            elapsed < RESTART_TRANSITION_TIMEOUT + Duration::from_secs(5),
+            "refusal was not bounded: {elapsed:?}"
+        );
+
+        // A refused apply must release its volume lock.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::volume::remove_local(backend.clone(), "data"),
+        )
+        .await
+        .expect("volume lock was still held after the refused apply")
+        .unwrap();
+        drop(transition);
+    }
+
+    #[tokio::test]
+    async fn bounded_transition_acquisition_times_out_and_unbounded_waits() {
+        let temp = tempdir().unwrap();
+        let run_dir = temp.path().join("run");
+        let held = LocalContext::acquire_sandbox_transition_guard(&run_dir, "busy")
+            .await
+            .unwrap();
+        let error = LocalContext::acquire_sandbox_transition_guard_with_timeout(
+            &run_dir,
+            "busy",
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .err()
+        .expect("held guard must time out")
+        .to_string();
+
+        assert!(error.contains("concurrent lifecycle operation"), "{error}");
+
+        drop(held);
+        LocalContext::acquire_sandbox_transition_guard_with_timeout(
+            &run_dir,
+            "busy",
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .unwrap();
+    }
+
+    fn named_mount(guest: &str, volume: &str) -> VolumeMount {
+        MountBuilder::new(guest).named(volume).build().unwrap()
+    }
+
+    #[test]
+    fn named_mounts_accept_only_the_default_creation_intent() {
+        let config = config_with_mounts(Vec::new());
+        let named_with = |configure: fn(NamedVolumeBuilder) -> NamedVolumeBuilder| {
+            MountBuilder::new("/vol")
+                .named_with("data", configure)
+                .build()
+                .unwrap()
+        };
+        let plain = [
+            named_mount("/vol", "data"),
+            named_with(|volume| volume.ensure_exists()),
+        ];
+        let configured = [
+            named_with(|volume| volume.create()),
+            named_with(|volume| volume.ensure_exists().quota(64)),
+            named_with(|volume| volume.ensure_exists().disk().size(64)),
+            named_with(|volume| volume.ensure_exists().label("team", "data")),
+        ];
+
+        for mount in plain {
+            let patch = SandboxModificationPatch {
+                mounts: vec![mount],
+                ..SandboxModificationPatch::default()
+            };
+
+            let plan = mount_plan(
+                SandboxStatus::Stopped,
+                ModificationPolicy::NextStart,
+                &config,
+                patch,
+            );
+
+            assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+            assert_eq!(plan.changes.len(), 1);
+        }
+        for mount in configured {
+            let patch = SandboxModificationPatch {
+                mounts: vec![mount],
+                ..SandboxModificationPatch::default()
+            };
+
+            let plan = mount_plan(
+                SandboxStatus::Stopped,
+                ModificationPolicy::NextStart,
+                &config,
+                patch,
+            );
+
+            assert_eq!(plan.conflicts.len(), 1, "{:?}", plan.conflicts);
+            assert_eq!(
+                plan.conflicts[0].message,
+                "/vol: modify does not create or configure named volumes; create the volume first"
+            );
+        }
+    }
+
+    #[test]
+    fn staged_named_volume_removal_needs_an_active_configuration() {
+        let config = config_with_mounts(vec![named_mount("/vol", "data")]);
+        let patch = SandboxModificationPatch {
+            mounts_remove: vec!["/vol".to_string()],
+            ..SandboxModificationPatch::default()
+        };
+        let plan = |status, policy, active: Option<&SandboxConfig>| {
+            build_plan(
+                "api".to_string(),
+                status,
+                &config,
+                active,
+                LiveControl::default(),
+                false,
+                patch.clone(),
+                policy,
+            )
+        };
+
+        let unknown = plan(SandboxStatus::Running, ModificationPolicy::NextStart, None);
+        let known = plan(
+            SandboxStatus::Running,
+            ModificationPolicy::NextStart,
+            Some(&config),
+        );
+        let stopped = plan(SandboxStatus::Stopped, ModificationPolicy::NextStart, None);
+        let replaced = build_plan(
+            "api".to_string(),
+            SandboxStatus::Running,
+            &config,
+            None,
+            LiveControl::default(),
+            false,
+            SandboxModificationPatch {
+                mounts: vec![bind_mount("/vol", "/host/vol", false)],
+                ..SandboxModificationPatch::default()
+            },
+            ModificationPolicy::NextStart,
+        );
+
+        assert_eq!(unknown.conflicts.len(), 1);
+        assert!(
+            unknown.conflicts[0]
+                .message
+                .contains("without an active configuration")
+        );
+        assert!(known.conflicts.is_empty());
+        assert!(stopped.conflicts.is_empty());
+        assert_eq!(replaced.conflicts.len(), 1);
+    }
+
+    #[test]
+    fn stop_errors_rewrite_only_runtime_details() {
+        let timeout = Duration::from_secs(5);
+        let stop_failures = vec![
+            MicrosandboxError::StopTimeout {
+                name: "api".into(),
+                identity: "sandbox-1".into(),
+                timeout,
+            },
+            MicrosandboxError::SandboxStillRunning("api".into()),
+            MicrosandboxError::SandboxReplaced {
+                name: "api".into(),
+                expected: "sandbox-1".into(),
+                actual: "sandbox-2".into(),
+            },
+            MicrosandboxError::InvalidConfig("bad".into()),
+        ];
+        let expected_texts: Vec<_> = stop_failures.iter().map(ToString::to_string).collect();
+
+        let wrapped = stop_for_restart_error(MicrosandboxError::Runtime("boom".into()), |detail| {
+            format!("wrapped: {detail}")
+        });
+        let mut kept = Vec::new();
+        for error in stop_failures {
+            kept.push(stop_for_restart_error(error, |_| unreachable!()));
+        }
+
+        assert_eq!(wrapped.to_string(), "runtime error: wrapped: boom");
+        assert!(matches!(kept[0], MicrosandboxError::StopTimeout { .. }));
+        assert!(matches!(kept[1], MicrosandboxError::SandboxStillRunning(_)));
+        assert!(matches!(kept[2], MicrosandboxError::SandboxReplaced { .. }));
+        assert!(matches!(kept[3], MicrosandboxError::InvalidConfig(_)));
+        let kept_texts: Vec<_> = kept.iter().map(ToString::to_string).collect();
+        assert_eq!(kept_texts, expected_texts);
+    }
+
+    #[test]
+    fn restart_outcome_errors_rewrite_details_and_keep_their_type() {
+        let wrapped = restart_outcome_error(MicrosandboxError::Runtime("boom".into()), |detail| {
+            format!("wrapped: {detail}")
+        });
+        let wrapped_config =
+            restart_outcome_error(MicrosandboxError::InvalidConfig("bad".into()), |detail| {
+                format!("wrapped: {detail}")
+            });
+        let wrapped_custom =
+            restart_outcome_error(MicrosandboxError::Custom("odd".into()), |detail| {
+                format!("wrapped: {detail}")
+            });
+
+        assert_eq!(wrapped.to_string(), "runtime error: wrapped: boom");
+        assert_eq!(wrapped_config.to_string(), "invalid config: wrapped: bad");
+        assert!(matches!(wrapped_custom, MicrosandboxError::Custom(_)));
+        assert_eq!(wrapped_custom.to_string(), "wrapped: odd");
+    }
+
+    #[test]
+    fn restart_outcome_errors_rewrite_boot_failures_and_keep_their_record() {
+        let boot_failure = MicrosandboxError::BootStart {
+            name: "api".into(),
+            err: BootError {
+                t: "2026-10-08T00:00:00Z".into(),
+                stage: BootErrorStage::Mount,
+                errno: Some(2),
+                reason: None,
+                message: "mount data: No such file or directory (os error 2)".into(),
+            },
+        };
+
+        let wrapped = restart_outcome_error(boot_failure, |detail| format!("wrapped: {detail}"));
+
+        let MicrosandboxError::BootStart { name, err } = wrapped else {
+            panic!("the boot failure changed type: {wrapped:?}");
+        };
+        assert_eq!(name, "api");
+        assert_eq!(err.stage, BootErrorStage::Mount);
+        assert_eq!(err.errno, Some(2));
+        assert_eq!(
+            err.message,
+            "wrapped: mount data: No such file or directory (os error 2)"
+        );
+    }
+
+    #[test]
+    fn restart_outcome_errors_without_a_detail_become_runtime_errors() {
+        let wrapped = restart_outcome_error(
+            MicrosandboxError::SandboxStillRunning("api".into()),
+            |detail| format!("wrapped: {detail}"),
+        );
+
+        let MicrosandboxError::Runtime(message) = wrapped else {
+            panic!("the error was not wrapped: {wrapped:?}");
+        };
+        assert_eq!(message, "wrapped: sandbox still running: api");
+    }
+
+    #[tokio::test]
+    async fn next_start_named_addition_releases_the_volume_before_refreshing_the_binding() {
+        let temp = tempdir().unwrap();
+        let local = LocalContext::builder()
+            .config_path(temp.path().join("home").join("config.json"))
+            .managed_config_path(temp.path().join("home").join("managed.json"))
+            .home(temp.path().join("home"))
+            .build()
+            .unwrap();
+        let backend: Arc<dyn Context> = Arc::new(local);
+        let local = backend.as_local().unwrap();
+        insert_directory_volume(local, "data").await;
+        let current = config(2, 1024);
+        let name = current.spec.name.clone();
+        insert_stopped_sandbox(&backend, &current).await;
+
+        let record = backend
+            .sandbox_ops()
+            .get(backend.clone(), &name)
+            .await
+            .unwrap();
+        let binding = Arc::new(crate::sandbox::state::SandboxBinding::default());
+        let preparation = binding.preparation.lock().await;
+        let held = lock_volume_name(local, "data").await.unwrap();
+        let mut apply = Box::pin(
+            SandboxModificationBuilder::new(backend.clone(), name.clone())
+                .refreshing(record.identity(), binding.clone())
+                .next_start()
+                .with_patch(SandboxModificationPatch {
+                    mounts: vec![named_mount("/vol", "data")],
+                    ..SandboxModificationPatch::default()
+                })
+                .apply(),
+        );
+        let blocked_apply = tokio::time::timeout(Duration::from_millis(200), apply.as_mut()).await;
+
+        assert!(
+            blocked_apply.is_err(),
+            "apply did not wait for the named volume lock"
+        );
+
+        drop(held);
+        let persisted = async {
+            while saved_mount_guests(&backend, &name).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // A lifecycle operation that holds preparation must be able to acquire the volume.
+            lock_volume_name(local, "data").await.unwrap()
+        };
+        let volume_lock = tokio::select! {
+            result = apply.as_mut() => panic!("apply finished while preparation was held: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), persisted) => {
+                result.expect("the saved mount must release the volume lock before waiting for preparation")
+            }
+        };
+        drop(preparation);
+        tokio::time::timeout(Duration::from_secs(5), apply)
+            .await
+            .expect("apply did not finish after preparation was released")
+            .unwrap();
+
+        assert_eq!(saved_mount_guests(&backend, &name).await, ["/vol"]);
+        drop(volume_lock);
+    }
+
+    // Linux x86_64 refuses a v0.6 runtime earlier, for its nested virtualization policy.
+    // The next test covers that refusal.
+    #[cfg(all(unix, not(all(target_os = "linux", target_arch = "x86_64"))))]
+    #[tokio::test]
+    async fn restart_apply_refuses_a_file_mount_runtime_0_6_15_cannot_launch_before_stopping() {
+        let error = refused_restart_file_mount(15).await;
+
+        assert!(error.contains("isolated file mounts"), "{error}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn restart_apply_refuses_a_legacy_runtime_for_nested_virtualization_before_stopping() {
+        for legacy_patch in [15, 16] {
+            let error = refused_restart_file_mount(legacy_patch).await;
+
+            assert!(error.contains("nested virtualization policy"), "{error}");
+        }
+    }
+
+    /// Apply a file mount with a restart through a v0.6 runtime fixture. Returns the
+    /// refusal, after checking that the sandbox was neither stopped nor changed.
+    #[cfg(unix)]
+    async fn refused_restart_file_mount(legacy_patch: u8) -> String {
+        let temp = tempdir().unwrap();
+        let backend = backend_with_runtime(temp.path(), Some(legacy_patch)).await;
+        let file = temp.path().join("secret.txt");
+        std::fs::write(&file, "x").unwrap();
+        let current = config(2, 1024);
+        let name = current.spec.name.clone();
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+
+        let error = SandboxModificationBuilder::new(backend.clone(), name.clone())
+            .restart()
+            .with_patch(SandboxModificationPatch {
+                mounts: vec![bind_mount("/file", file.to_str().unwrap(), false)],
+                ..SandboxModificationPatch::default()
+            })
+            .apply()
+            .await
+            .unwrap_err()
+            .to_string();
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), &name)
+            .await
+            .unwrap();
+
+        assert_eq!(handle.status_snapshot(), SandboxStatus::Running);
+        assert!(handle.config().unwrap().spec.mounts.is_empty());
+
+        error
+    }
+
+    /// Build a backend whose runtime fixture reports this crate's version and launch
+    /// contract, or a v0.6 patch release. Any attempt to launch the fixture fails.
+    #[cfg(unix)]
+    async fn backend_with_runtime(root: &Path, legacy_patch: Option<u8>) -> Arc<dyn Context> {
+        let msb = root.join("msb");
+        let version = match legacy_patch {
+            Some(patch) => format!("0.6.{patch}"),
+            None => env!("CARGO_PKG_VERSION").to_owned(),
+        };
+        let mut capabilities = serde_json::json!({
+            "protocols": [2, 1],
+            "http_deny_message": true,
+            "http_deny_json": true,
+            "protected_guest_state": true,
+        });
+        if legacy_patch.is_none() {
+            capabilities["nested_virt"] = false.into();
+        }
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n\
+             --version) echo 'msb {version}' ;;\n\
+             __launch-protocol) printf '%s' '{capabilities}' ;;\n\
+             *) exit 99 ;;\nesac\n"
+        );
+        std::fs::write(&msb, script).unwrap();
+        std::fs::set_permissions(&msb, Permissions::from_mode(0o700)).unwrap();
+        let firmware = root.join("firmware");
+        std::fs::write(&firmware, b"not launched").unwrap();
+
+        let local = test_support::local_backend(GlobalConfig {
+            home: Some(root.join("home")),
+            paths: PathsConfig {
+                msb: Some(msb),
+                libkrunfw: Some(firmware),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        local.db().await.unwrap();
+        Arc::new(local)
+    }
+
+    async fn insert_stopped_sandbox(backend: &Arc<dyn Context>, config: &SandboxConfig) {
+        insert_sandbox(backend, config, SandboxStatus::Stopped).await;
+    }
+
+    async fn insert_sandbox(
+        backend: &Arc<dyn Context>,
+        config: &SandboxConfig,
+        status: SandboxStatus,
+    ) {
+        let pools = backend.as_local().unwrap().db().await.unwrap();
+        sandbox_entity::ActiveModel {
+            name: Set(config.spec.name.clone()),
+            config: Set(serde_json::to_string(config).unwrap()),
+            active_config: Set(None),
+            status: Set(status),
+            ephemeral: Set(false),
+            created_at: Set(None),
+            updated_at: Set(None),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+    }
+
+    async fn insert_directory_volume(local: &LocalContext, name: &str) {
+        insert_volume(local, name, VolumeKind::Directory).await;
+    }
+
+    /// Insert a raw disk volume and create its disk file. Returns the path of that file.
+    #[cfg(unix)]
+    async fn insert_raw_disk_volume(local: &LocalContext, name: &str) -> PathBuf {
+        insert_volume(local, name, VolumeKind::Disk).await;
+        let volume_dir = local.volume_path(name);
+        std::fs::create_dir_all(&volume_dir).unwrap();
+        let disk = volume_dir.join("disk.raw");
+        std::fs::write(&disk, b"disk").unwrap();
+
+        disk
+    }
+
+    async fn insert_volume(local: &LocalContext, name: &str, kind: VolumeKind) {
+        let disk_format = (kind == VolumeKind::Disk).then(|| "raw".to_string());
+        let now = chrono::Utc::now().naive_utc();
+        volume_entity::ActiveModel {
+            name: Set(name.to_string()),
+            kind: Set(kind.as_str().to_string()),
+            disk_format: Set(disk_format),
+            created_at: Set(Some(now)),
+            updated_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(local.db().await.unwrap().write())
+        .await
+        .unwrap();
+    }
+
+    /// Replace the stored status and active configuration of the sandbox `config` names.
+    async fn set_sandbox_state(
+        local: &LocalContext,
+        config: &SandboxConfig,
+        status: SandboxStatus,
+        active: Option<&SandboxConfig>,
+    ) {
+        let active_json = active.map(|active| serde_json::to_string(active).unwrap());
+        sandbox_entity::Entity::update_many()
+            .col_expr(sandbox_entity::Column::Status, Expr::value(status))
+            .col_expr(
+                sandbox_entity::Column::ActiveConfig,
+                Expr::value(active_json),
+            )
+            .filter(sandbox_entity::Column::Name.eq(&config.spec.name))
+            .exec(local.db().await.unwrap().write())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn running_ephemeral_mount_change_is_refused_without_stopping() {
+        let temp = tempdir().unwrap();
+        let backend: Arc<dyn Context> = Arc::new(
+            test_support::local_backend_builder(temp.path().join("home"))
+                .build()
+                .unwrap(),
+        );
+        let mut current = config_with_mounts(Vec::new());
+        current.spec.lifecycle.ephemeral = true;
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+        for policy in [ModificationPolicy::Restart, ModificationPolicy::NextStart] {
+            let builder = || {
+                let builder = SandboxModificationBuilder::new(backend.clone(), &current.spec.name)
+                    .mount(MountBuilder::new("/scratch").tmpfs().build().unwrap());
+                if policy == ModificationPolicy::Restart {
+                    builder.restart()
+                } else {
+                    builder.next_start()
+                }
+            };
+
+            let plan = builder().dry_run().await.unwrap();
+            let error = builder().apply().await.unwrap_err();
+            let handle = backend
+                .sandbox_ops()
+                .get(backend.clone(), &current.spec.name)
+                .await
+                .unwrap();
+
+            assert!(
+                conflict_messages(&plan)
+                    .iter()
+                    .any(|message| message.contains("ephemeral"))
+            );
+            assert!(error.to_string().contains("ephemeral"), "{error}");
+            assert_eq!(handle.status_snapshot(), SandboxStatus::Running);
+            assert!(handle.config().unwrap().spec.mounts.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn next_start_removal_keeps_the_last_saved_mount_of_a_mounted_directory_volume() {
+        let temp = tempdir().unwrap();
+        let backend: Arc<dyn Context> = Arc::new(
+            test_support::local_backend_builder(temp.path().join("home"))
+                .build()
+                .unwrap(),
+        );
+        let local = backend.as_local().unwrap();
+        insert_directory_volume(local, "data").await;
+        insert_volume(local, "scratch", VolumeKind::Disk).await;
+        let current = config_with_mounts(vec![
+            named_mount("/data", "data"),
+            named_mount("/scratch", "scratch"),
+        ]);
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+        let dry_run = |guest: &str| {
+            SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+                .next_start()
+                .with_patch(SandboxModificationPatch {
+                    mounts_remove: vec![guest.to_string()],
+                    ..SandboxModificationPatch::default()
+                })
+                .dry_run()
+        };
+
+        // The guest mounts both volumes. A disk volume is protected by its lock.
+        set_sandbox_state(local, &current, SandboxStatus::Running, Some(&current)).await;
+        let mounted_directory = dry_run("/data").await.unwrap();
+        let mounted_disk = dry_run("/scratch").await.unwrap();
+
+        set_sandbox_state(local, &current, SandboxStatus::Paused, Some(&current)).await;
+        let paused_directory = dry_run("/data").await.unwrap();
+
+        // The guest booted before either mount was staged.
+        let booted_without = config_with_mounts(Vec::new());
+        set_sandbox_state(
+            local,
+            &current,
+            SandboxStatus::Running,
+            Some(&booted_without),
+        )
+        .await;
+        let staged_directory = dry_run("/data").await.unwrap();
+
+        for plan in [mounted_directory, paused_directory] {
+            assert_eq!(
+                conflict_messages(&plan),
+                [
+                    "directory volume \"data\" is still mounted; apply with a restart or stop the sandbox before removing its last saved mount"
+                ]
+            );
+        }
+        if cfg!(unix) {
+            assert!(
+                mounted_disk.conflicts.is_empty(),
+                "{:?}",
+                mounted_disk.conflicts
+            );
+        } else {
+            assert_eq!(
+                conflict_messages(&mounted_disk),
+                [
+                    "disk volume \"scratch\" is still mounted; apply with a restart or stop the sandbox before removing its last saved mount"
+                ]
+            );
+        }
+        assert!(
+            staged_directory.conflicts.is_empty(),
+            "{:?}",
+            staged_directory.conflicts
+        );
+    }
+
+    #[tokio::test]
+    async fn next_start_removal_without_an_active_configuration_reports_one_conflict() {
+        let temp = tempdir().unwrap();
+        let backend: Arc<dyn Context> = Arc::new(
+            test_support::local_backend_builder(temp.path().join("home"))
+                .build()
+                .unwrap(),
+        );
+        let local = backend.as_local().unwrap();
+        insert_directory_volume(local, "data").await;
+        let current = config_with_mounts(vec![named_mount("/data", "data")]);
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+        let builder = || {
+            SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+                .next_start()
+                .with_patch(SandboxModificationPatch {
+                    mounts_remove: vec!["/data".to_string()],
+                    ..SandboxModificationPatch::default()
+                })
+        };
+
+        let plan = builder().dry_run().await.unwrap();
+        let error = builder().apply().await.unwrap_err().to_string();
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), &current.spec.name)
+            .await
+            .unwrap();
+
+        let conflicts = conflict_messages(&plan);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(
+            conflicts[0].contains("without an active configuration"),
+            "{conflicts:?}"
+        );
+        assert!(error.contains("without an active configuration"), "{error}");
+        assert_eq!(mount_guests(&handle.config().unwrap()), vec!["/data"]);
+    }
+
+    /// A stopped sandbox that mounts the directory volume `data`, the handle planning
+    /// loaded it with, and the configuration that drops the mount.
+    async fn volume_release_fixture(
+        home: &Path,
+    ) -> (
+        Arc<dyn Context>,
+        SandboxConfig,
+        SandboxRecord,
+        SandboxConfig,
+    ) {
+        let backend: Arc<dyn Context> =
+            Arc::new(test_support::local_backend_builder(home).build().unwrap());
+        insert_directory_volume(backend.as_local().unwrap(), "data").await;
+        let saved = config_with_mounts(vec![named_mount("/data", "data")]);
+        insert_stopped_sandbox(&backend, &saved).await;
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), &saved.spec.name)
+            .await
+            .unwrap();
+        let released = config_with_mounts(Vec::new());
+
+        (backend, saved, handle, released)
+    }
+
+    async fn saved_mount_guests(backend: &Arc<dyn Context>, name: &str) -> Vec<String> {
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), name)
+            .await
+            .unwrap();
+        let config = handle.config().unwrap();
+
+        mount_guests(&config)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn dropping_a_named_volume_is_refused_after_a_start_that_raced_the_plan() {
+        let planned = ExpectedSandboxState::AsPlanned {
+            status: SandboxStatus::Stopped,
+            active_config_json: None,
+        };
+        for started_status in [SandboxStatus::Starting, SandboxStatus::Running] {
+            let temp = tempdir().unwrap();
+            let (backend, saved, handle, released) = volume_release_fixture(temp.path()).await;
+            let local = backend.as_local().unwrap();
+
+            // Another start claimed the sandbox after planning; its guest mounts the volume.
+            set_sandbox_state(local, &saved, started_status, Some(&saved)).await;
+            let error = persist_desired_config(
+                &backend,
+                &handle,
+                &released,
+                &saved.spec.mounts,
+                planned,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                matches!(error, MicrosandboxError::ControlStateChanged),
+                "{error:?}"
+            );
+            assert_eq!(saved_mount_guests(&backend, "api").await, ["/data"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_mount_addition_requires_the_planned_lifecycle_phase() {
+        for (planned, current, accepted) in [
+            (SandboxStatus::Stopped, SandboxStatus::Starting, false),
+            (SandboxStatus::Running, SandboxStatus::Starting, false),
+            (SandboxStatus::Paused, SandboxStatus::Stopped, false),
+            (SandboxStatus::Starting, SandboxStatus::Starting, true),
+        ] {
+            let temp = tempdir().unwrap();
+            let (backend, saved, _, _) = volume_release_fixture(temp.path()).await;
+            let local = backend.as_local().unwrap();
+            insert_directory_volume(local, "new-data").await;
+            set_sandbox_state(local, &saved, planned, None).await;
+
+            // A live lifecycle owner keeps the fixture lookup from reconciling the
+            // in-flight status just because there is no guest process in this test.
+            let _transition =
+                LocalContext::acquire_sandbox_transition_guard(&local.config().run_dir(), "api")
+                    .await
+                    .unwrap();
+            let volume = lock_volume_name(local, "new-data").await.unwrap();
+            let mut apply = Box::pin(
+                SandboxModificationBuilder::new(backend.clone(), "api")
+                    .next_start()
+                    .mount(named_mount("/new", "new-data"))
+                    .apply(),
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(400), apply.as_mut())
+                    .await
+                    .is_err()
+            );
+
+            // Change only the status, as a start claim does before publishing its active config.
+            set_sandbox_state(local, &saved, current, None).await;
+            drop(volume);
+            let result = tokio::time::timeout(Duration::from_secs(5), apply)
+                .await
+                .unwrap();
+
+            if accepted {
+                assert!(result.unwrap().applied);
+                assert_eq!(saved_mount_guests(&backend, "api").await, ["/data", "/new"]);
+            } else {
+                assert!(
+                    matches!(result, Err(MicrosandboxError::ControlStateChanged)),
+                    "{planned:?} -> {current:?}: {result:?}"
+                );
+                assert_eq!(saved_mount_guests(&backend, "api").await, ["/data"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_named_volume_is_refused_when_the_running_config_changed() {
+        let temp = tempdir().unwrap();
+        let (backend, saved, _, released) = volume_release_fixture(temp.path()).await;
+        let local = backend.as_local().unwrap();
+
+        // Planning saw a guest that booted before the mount was staged.
+        let booted_without = config_with_mounts(Vec::new());
+        set_sandbox_state(local, &saved, SandboxStatus::Running, Some(&booted_without)).await;
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let planned = ExpectedSandboxState::AsPlanned {
+            status: handle.status_snapshot(),
+            active_config_json: handle.active_config_json(),
+        };
+
+        // The sandbox restarted since, so its guest now mounts the volume.
+        set_sandbox_state(local, &saved, SandboxStatus::Running, Some(&saved)).await;
+        let error = persist_desired_config(
+            &backend,
+            &handle,
+            &released,
+            &saved.spec.mounts,
+            planned,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(error, MicrosandboxError::ControlStateChanged),
+            "{error:?}"
+        );
+        assert_eq!(saved_mount_guests(&backend, "api").await, ["/data"]);
+    }
+
+    #[tokio::test]
+    async fn stale_catalog_writes_preserve_the_saved_mount_change() {
+        let temp = tempdir().unwrap();
+        let (backend, saved, handle, released) = volume_release_fixture(temp.path()).await;
+        let mut concurrent = saved.clone();
+        concurrent
+            .spec
+            .mounts
+            .push(bind_mount("/new", "/srv/new", false));
+        persist_config(&backend, &handle, &concurrent, None, None)
+            .await
+            .unwrap();
+
+        let mut relabeled = saved.clone();
+        relabeled.spec.labels.insert("team".into(), "stale".into());
+        let mut replaced = saved.clone();
+        replaced
+            .spec
+            .mounts
+            .push(bind_mount("/other", "/srv/other", false));
+        let planned = ExpectedSandboxState::AsPlanned {
+            status: SandboxStatus::Stopped,
+            active_config_json: None,
+        };
+        for stale in [&relabeled, &replaced, &released] {
+            let error =
+                persist_desired_config(&backend, &handle, stale, &saved.spec.mounts, planned, None)
+                    .await
+                    .unwrap_err();
+
+            assert!(
+                matches!(error, MicrosandboxError::ControlStateChanged),
+                "{error}"
+            );
+        }
+
+        assert_eq!(saved_mount_guests(&backend, "api").await, ["/data", "/new"]);
+    }
+
+    #[tokio::test]
+    async fn restart_save_requires_a_stopped_sandbox() {
+        // A crashed run can leave its active configuration behind; only a start matters.
+        for (status, saves) in [
+            (SandboxStatus::Stopped, true),
+            (SandboxStatus::Crashed, true),
+            (SandboxStatus::Starting, false),
+            (SandboxStatus::Running, false),
+        ] {
+            let temp = tempdir().unwrap();
+            let (backend, saved, handle, _) = volume_release_fixture(temp.path()).await;
+            set_sandbox_state(backend.as_local().unwrap(), &saved, status, Some(&saved)).await;
+
+            let mut changed = saved.clone();
+            changed
+                .spec
+                .mounts
+                .push(bind_mount("/new", "/srv/new", false));
+            let result = persist_desired_config(
+                &backend,
+                &handle,
+                &changed,
+                &saved.spec.mounts,
+                ExpectedSandboxState::StoppedForRestart,
+                None,
+            )
+            .await;
+
+            assert_eq!(result.is_ok(), saves, "{status:?}: {result:?}");
+            let expected_guests: &[&str] = if saves {
+                &["/data", "/new"]
+            } else {
+                &["/data"]
+            };
+            assert_eq!(saved_mount_guests(&backend, "api").await, expected_guests);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_save_that_drops_a_named_volume_waits_for_the_transition_guard() {
+        let temp = tempdir().unwrap();
+        let (backend, saved, handle, released) = volume_release_fixture(temp.path()).await;
+        let run_dir = backend.as_local().unwrap().config().run_dir();
+        let planned = ExpectedSandboxState::AsPlanned {
+            status: SandboxStatus::Stopped,
+            active_config_json: None,
+        };
+        let mut relabeled = saved.clone();
+        relabeled.spec.labels.insert("team".into(), "web".into());
+
+        let transition = LocalContext::acquire_sandbox_transition_guard(&run_dir, "api")
+            .await
+            .unwrap();
+        let blocked = persist_desired_config(
+            &backend,
+            &handle,
+            &released,
+            &saved.spec.mounts,
+            planned,
+            Some(std::time::Duration::from_millis(50)),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        let guests_while_blocked = saved_mount_guests(&backend, "api").await;
+        persist_desired_config(
+            &backend,
+            &handle,
+            &relabeled,
+            &saved.spec.mounts,
+            planned,
+            Some(std::time::Duration::from_millis(50)),
+        )
+        .await
+        .unwrap();
+        drop(transition);
+
+        assert!(
+            blocked.contains("concurrent lifecycle operation"),
+            "{blocked}"
+        );
+        assert_eq!(guests_while_blocked, ["/data"]);
+    }
+
+    #[tokio::test]
+    async fn stopped_apply_drops_a_named_volume_and_releases_the_transition_guard() {
+        let temp = tempdir().unwrap();
+        let (backend, _, _, _) = volume_release_fixture(temp.path()).await;
+        let run_dir = backend.as_local().unwrap().config().run_dir();
+
+        SandboxModificationBuilder::new(backend.clone(), "api")
+            .next_start()
+            .with_patch(SandboxModificationPatch {
+                mounts_remove: vec!["/data".to_string()],
+                ..SandboxModificationPatch::default()
+            })
+            .apply()
+            .await
+            .unwrap();
+        let transition = LocalContext::acquire_sandbox_transition_guard_with_timeout(
+            &run_dir,
+            "api",
+            Some(std::time::Duration::from_millis(50)),
+        )
+        .await;
+
+        assert!(saved_mount_guests(&backend, "api").await.is_empty());
+        assert!(transition.is_ok(), "the apply kept the transition guard");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_roots_through_symlinks_are_refused_and_keep_the_config() {
+        let temp = tempdir().unwrap();
+        // macOS temp directories sit under the symlinked /var: start from the resolved path.
+        let base = temp.path().canonicalize().unwrap();
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("child")).unwrap();
+        let link = base.join("link");
+        symlink(&real, &link).unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let current = config(2, 1024);
+        insert_stopped_sandbox(&backend, &current).await;
+        let patch = SandboxModificationPatch {
+            mounts: vec![
+                bind_mount("/root", link.to_str().unwrap(), false),
+                bind_mount("/parent", link.join("child").to_str().unwrap(), false),
+            ],
+            ..SandboxModificationPatch::default()
+        };
+        let builder = || {
+            SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+                .next_start()
+                .with_patch(patch.clone())
+        };
+
+        let plan = builder().dry_run().await.unwrap();
+        let error = builder().apply().await.unwrap_err().to_string();
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), &current.spec.name)
+            .await
+            .unwrap();
+
+        let messages: Vec<_> = plan
+            .conflicts
+            .iter()
+            .map(|conflict| conflict.message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages.iter().any(|message| {
+                message.starts_with("/parent: ") && message.contains("goes through symlink")
+            }),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| {
+                message.starts_with("/root: ") && message.contains("is a symlink")
+            }),
+            "{messages:?}"
+        );
+        assert!(error.contains("goes through symlink"), "{error}");
+        assert!(handle.config().unwrap().spec.mounts.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dry_run_admits_file_mounts_on_the_current_runtime() {
+        let conflicts = file_mount_dry_run_conflicts(None).await;
+
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+    }
+
+    // Linux x86_64 refuses a v0.6 runtime earlier, for its nested virtualization policy.
+    // The next test covers that refusal.
+    #[cfg(all(unix, not(all(target_os = "linux", target_arch = "x86_64"))))]
+    #[tokio::test]
+    async fn dry_run_admits_file_mounts_from_runtime_0_6_16() {
+        let refused = file_mount_dry_run_conflicts(Some(15)).await;
+        let admitted = file_mount_dry_run_conflicts(Some(16)).await;
+
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].field, RUNTIME_FIELD);
+        assert!(
+            refused[0].message.contains("isolated file mounts"),
+            "{refused:?}"
+        );
+        assert!(admitted.is_empty(), "{admitted:?}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn dry_run_reports_legacy_runtimes_refused_for_nested_virtualization() {
+        for legacy_patch in [15, 16] {
+            let conflicts = file_mount_dry_run_conflicts(Some(legacy_patch)).await;
+
+            assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+            assert_eq!(conflicts[0].field, RUNTIME_FIELD);
+            assert!(
+                conflicts[0]
+                    .message
+                    .contains("nested virtualization policy"),
+                "{conflicts:?}"
+            );
+        }
+    }
+
+    /// Plan a next-start file mount on a stopped sandbox through a runtime fixture and
+    /// return the conflicts the plan reports.
+    #[cfg(unix)]
+    async fn file_mount_dry_run_conflicts(legacy_patch: Option<u8>) -> Vec<ModificationConflict> {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let file = base.join("secret.txt");
+        std::fs::write(&file, "x").unwrap();
+        let backend = backend_with_runtime(&base, legacy_patch).await;
+        let current = config(2, 1024);
+        insert_stopped_sandbox(&backend, &current).await;
+
+        let plan = SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+            .next_start()
+            .with_patch(SandboxModificationPatch {
+                mounts: vec![bind_mount("/secret.txt", file.to_str().unwrap(), false)],
+                ..SandboxModificationPatch::default()
+            })
+            .dry_run()
+            .await
+            .unwrap();
+
+        plan.conflicts
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    #[tokio::test]
+    async fn dry_run_reports_invalid_secrets_alongside_mount_changes() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let dir = base.join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let current = config(2, 1024);
+        insert_stopped_sandbox(&backend, &current).await;
+        let mut spec = source_spec("API_KEY", &["api.example.com"]);
+        spec.placeholder = Some(String::new());
+        let secret_only = patch_with_specs(vec![spec]);
+        let with_mount = SandboxModificationPatch {
+            mounts: vec![bind_mount("/data", dir.to_str().unwrap(), false)],
+            ..secret_only.clone()
+        };
+
+        let mut conflicts = Vec::new();
+        for patch in [secret_only, with_mount] {
+            let plan = SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+                .with_patch(patch)
+                .dry_run()
+                .await
+                .unwrap();
+            conflicts.push(plan.conflicts);
+        }
+
+        assert_eq!(conflicts[0], conflicts[1]);
+        assert_eq!(conflicts[0].len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0][0].field, SECRET_FIELD);
+        assert!(
+            conflicts[0][0]
+                .message
+                .contains("placeholder must not be empty"),
+            "{conflicts:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_roots_that_avoid_or_opt_into_symlinks_are_accepted() {
+        let temp = tempdir().unwrap();
+        // macOS temp directories sit under the symlinked /var: start from the resolved path.
+        let base = temp.path().canonicalize().unwrap();
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        symlink(&real, &link).unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        // A saved mount is not checked again when the patch repeats it unchanged.
+        let saved = bind_mount("/saved", link.to_str().unwrap(), false);
+        let current = config_with_mounts(vec![saved.clone()]);
+        insert_stopped_sandbox(&backend, &current).await;
+        let follow = MountBuilder::new("/follow")
+            .bind(&link)
+            .follow_root_symlinks(true)
+            .build()
+            .unwrap();
+        let resolved = bind_mount("/resolved", real.to_str().unwrap(), false);
+        let patch = SandboxModificationPatch {
+            mounts: vec![saved, follow, resolved],
+            ..SandboxModificationPatch::default()
+        };
+        let builder = || {
+            SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+                .next_start()
+                .with_patch(patch.clone())
+        };
+
+        let plan = builder().dry_run().await.unwrap();
+        builder().apply().await.unwrap();
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), &current.spec.name)
+            .await
+            .unwrap();
+        let persisted = handle.config().unwrap();
+        let mut guests = mount_guests(&persisted);
+        guests.sort();
+
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+        assert_eq!(guests, vec!["/follow", "/resolved", "/saved"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_apply_refuses_busy_disks_before_stopping() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let current = config(2, 1024);
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+
+        let disk = base.join("busy.raw");
+        std::fs::write(&disk, b"disk").unwrap();
+        // Another sandbox attached the disk read-write.
+        let holder = File::options().read(true).write(true).open(&disk).unwrap();
+        holder.lock().unwrap();
+
+        let patch = SandboxModificationPatch {
+            mounts: vec![MountBuilder::new("/busy").disk(&disk).build().unwrap()],
+            ..SandboxModificationPatch::default()
+        };
+        let builder = || {
+            SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+                .restart()
+                .with_patch(patch.clone())
+        };
+
+        let plan = builder().dry_run().await.unwrap();
+        let error = builder().apply().await.unwrap_err().to_string();
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), &current.spec.name)
+            .await
+            .unwrap();
+
+        assert_eq!(plan.conflicts.len(), 1, "{:?}", plan.conflicts);
+        assert!(
+            plan.conflicts[0].message.contains("already attached"),
+            "{:?}",
+            plan.conflicts
+        );
+        assert!(error.contains("already attached"), "{error}");
+        assert_eq!(handle.status_snapshot(), SandboxStatus::Running);
+        assert!(handle.config().unwrap().spec.mounts.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn next_start_plans_check_named_disk_volume_options() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let local = backend.as_local().unwrap();
+        let current = config(2, 1024);
+        insert_stopped_sandbox(&backend, &current).await;
+
+        insert_raw_disk_volume(local, "shared").await;
+
+        // A mount owner is only valid for directory-backed volumes.
+        let owned_by_user = MountBuilder::new("/shared")
+            .named("shared")
+            .owner(1000, 1000)
+            .build()
+            .unwrap();
+        let builder = || {
+            SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+                .next_start()
+                .with_patch(SandboxModificationPatch {
+                    mounts: vec![owned_by_user.clone()],
+                    ..SandboxModificationPatch::default()
+                })
+        };
+
+        let plan = builder().dry_run().await.unwrap();
+        let error = builder().apply().await.unwrap_err().to_string();
+
+        assert_eq!(plan.conflicts.len(), 1, "{:?}", plan.conflicts);
+        assert_eq!(plan.conflicts[0].field, MOUNT_FIELD, "{:?}", plan.conflicts);
+        assert!(
+            plan.conflicts[0]
+                .message
+                .contains("mount owner is only valid for directory named volumes"),
+            "{:?}",
+            plan.conflicts
+        );
+        assert!(
+            error.contains("mount owner is only valid for directory named volumes"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_plans_check_named_disk_volumes_by_mode() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let local = backend.as_local().unwrap();
+        let current = config(2, 1024);
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+
+        let disk = insert_raw_disk_volume(local, "shared").await;
+
+        let reader = MountBuilder::new("/shared")
+            .named("shared")
+            .readonly()
+            .build()
+            .unwrap();
+        let builder = || {
+            SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+                .restart()
+                .with_patch(SandboxModificationPatch {
+                    mounts: vec![reader.clone()],
+                    ..SandboxModificationPatch::default()
+                })
+        };
+
+        // Another sandbox reads the volume: a read-only attachment can share it.
+        let holder = File::open(&disk).unwrap();
+        holder.lock_shared().unwrap();
+        let shared_plan = builder().dry_run().await.unwrap();
+        drop(holder);
+
+        // Another sandbox writes the volume: nothing else may attach it.
+        let holder = File::options().read(true).write(true).open(&disk).unwrap();
+        holder.lock().unwrap();
+        let exclusive_plan = builder().dry_run().await.unwrap();
+
+        assert!(
+            shared_plan.conflicts.is_empty(),
+            "{:?}",
+            shared_plan.conflicts
+        );
+        assert_eq!(exclusive_plan.conflicts.len(), 1);
+        assert!(
+            exclusive_plan.conflicts[0]
+                .message
+                .contains("volume \"shared\" is already attached"),
+            "{:?}",
+            exclusive_plan.conflicts
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_plans_leave_named_disks_held_when_mounted_by_path() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let local = backend.as_local().unwrap();
+
+        let disk = insert_raw_disk_volume(local, "shared").await;
+
+        let by_name = MountBuilder::new("/data").named("shared").build().unwrap();
+        let current = config_with_mounts(vec![by_name]);
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+
+        // The running sandbox itself holds the volume's disk read-write.
+        let holder = File::options().read(true).write(true).open(&disk).unwrap();
+        holder.lock().unwrap();
+
+        let by_path = MountBuilder::new("/data").disk(&disk).build().unwrap();
+
+        let plan = SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+            .restart()
+            .with_patch(SandboxModificationPatch {
+                mounts: vec![by_path],
+                ..SandboxModificationPatch::default()
+            })
+            .dry_run()
+            .await
+            .unwrap();
+
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_reserves_disks_staged_for_the_next_start() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let disk = base.join("staged.raw");
+        std::fs::write(&disk, b"disk").unwrap();
+
+        // An earlier next-start modification staged the disk; the VM booted without it.
+        let staged = MountBuilder::new("/staged").disk(&disk).build().unwrap();
+        let current = config_with_mounts(vec![staged]);
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+        let running_json = serde_json::to_string(&config(2, 1024)).unwrap();
+        sandbox_entity::Entity::update_many()
+            .col_expr(
+                sandbox_entity::Column::ActiveConfig,
+                Expr::value(running_json),
+            )
+            .filter(sandbox_entity::Column::Name.eq(&current.spec.name))
+            .exec(backend.as_local().unwrap().db().await.unwrap().write())
+            .await
+            .unwrap();
+
+        // Another sandbox attached the disk read-write.
+        let holder = File::options().read(true).write(true).open(&disk).unwrap();
+        holder.lock().unwrap();
+
+        // The restart changes no mount, yet its start attaches the staged disk.
+        let builder = || {
+            SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+                .restart()
+                .with_patch(SandboxModificationPatch {
+                    max_cpus: Some(4),
+                    ..SandboxModificationPatch::default()
+                })
+        };
+
+        let plan = builder().dry_run().await.unwrap();
+        let error = builder().apply().await.unwrap_err().to_string();
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), &current.spec.name)
+            .await
+            .unwrap();
+
+        assert_eq!(plan.conflicts.len(), 1, "{:?}", plan.conflicts);
+        assert!(
+            plan.conflicts[0].message.contains("already attached"),
+            "{:?}",
+            plan.conflicts
+        );
+        assert!(error.contains("already attached"), "{error}");
+        assert_eq!(handle.status_snapshot(), SandboxStatus::Running);
+        assert_eq!(
+            handle.config_json(),
+            serde_json::to_string(&current).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_dry_run_plans_mount_removals_staged_for_the_next_start() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let host = base.join("old");
+        std::fs::create_dir(&host).unwrap();
+
+        // An earlier next-start modification removed the mount; the VM booted with it.
+        let current = config(2, 1024);
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+        let running = config_with_mounts(vec![bind_mount("/old", host.to_str().unwrap(), false)]);
+        sandbox_entity::Entity::update_many()
+            .col_expr(
+                sandbox_entity::Column::ActiveConfig,
+                Expr::value(serde_json::to_string(&running).unwrap()),
+            )
+            .filter(sandbox_entity::Column::Name.eq(&current.spec.name))
+            .exec(backend.as_local().unwrap().db().await.unwrap().write())
+            .await
+            .unwrap();
+
+        let plan = SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+            .restart()
+            .with_patch(SandboxModificationPatch {
+                mounts_remove: vec!["/old".to_string()],
+                ..SandboxModificationPatch::default()
+            })
+            .dry_run()
+            .await
+            .unwrap();
+
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+        assert!(plan_requires_restart(&plan));
+        let [PlannedChange::Config(change)] = plan.changes.as_slice() else {
+            panic!("expected one config change: {:?}", plan.changes);
+        };
+        assert_eq!(
+            (change.field.as_str(), change.change),
+            ("mount", ChangeKind::Removed)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_plans_leave_held_disks_and_refuse_aliases() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let disk = base.join("held.raw");
+        std::fs::write(&disk, b"disk").unwrap();
+        let alias = base.join("alias.raw");
+        symlink(&disk, &alias).unwrap();
+
+        let held = MountBuilder::new("/held").disk(&disk).build().unwrap();
+        let current = config_with_mounts(vec![held]);
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+
+        // The running sandbox itself holds its disk read-write.
+        let holder = File::options().read(true).write(true).open(&disk).unwrap();
+        holder.lock().unwrap();
+
+        let reopened = MountBuilder::new("/held")
+            .disk(&disk)
+            .readonly()
+            .build()
+            .unwrap();
+        let aliased = MountBuilder::new("/alias").disk(&alias).build().unwrap();
+
+        let plan = |mount: VolumeMount| {
+            SandboxModificationBuilder::new(backend.clone(), current.spec.name.clone())
+                .restart()
+                .with_patch(SandboxModificationPatch {
+                    mounts: vec![mount],
+                    ..SandboxModificationPatch::default()
+                })
+                .dry_run()
+        };
+
+        let reopened_plan = plan(reopened).await.unwrap();
+        let aliased_plan = plan(aliased).await.unwrap();
+
+        assert!(
+            reopened_plan.conflicts.is_empty(),
+            "{:?}",
+            reopened_plan.conflicts
+        );
+        assert_eq!(aliased_plan.conflicts.len(), 1);
+        assert!(
+            aliased_plan.conflicts[0]
+                .message
+                .contains("attached more than once"),
+            "{:?}",
+            aliased_plan.conflicts
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_restart_does_not_boot_the_same_saved_config_twice() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let saved = config(2, 1024);
+        let saved_json = saved_previous_config(&backend, &saved).await;
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        let start = |_, _| {
+            calls.set(calls.get() + 1);
+            std::future::ready(Err::<(), _>(MicrosandboxError::Runtime(
+                "boot failed".into(),
+            )))
+        };
+
+        let error = start_or_restore(
+            &backend,
+            &handle,
+            saved_json,
+            DiskReservations::default(),
+            None,
+            start,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(calls.get(), 1);
+        assert!(error.to_string().contains("boot failed"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_plan_can_remove_a_missing_named_volume() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let current = config_with_mounts(vec![named_mount("/old", "missing")]);
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+        set_sandbox_state(
+            backend.as_local().unwrap(),
+            &current,
+            SandboxStatus::Running,
+            Some(&current),
+        )
+        .await;
+
+        let plan = SandboxModificationBuilder::new(backend.clone(), &current.spec.name)
+            .restart()
+            .remove_mount("/old")
+            .dry_run()
+            .await
+            .unwrap();
+        let replacement = config_with_mounts(Vec::new());
+        let _locks = lock_named_volumes(backend.as_local().unwrap(), &replacement, Some(&current))
+            .await
+            .unwrap();
+
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+        assert!(plan_requires_restart(&plan));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deferred_disk_dry_run_reports_a_missing_saved_volume_as_a_mount_conflict() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let disk = base.join("disk.raw");
+        std::fs::write(&disk, b"fixture").unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let current = config_with_mounts(vec![named_mount("/old", "missing")]);
+        insert_stopped_sandbox(&backend, &current).await;
+
+        let plan = SandboxModificationBuilder::new(backend.clone(), &current.spec.name)
+            .mount(MountBuilder::new("/disk").disk(disk).build().unwrap())
+            .next_start()
+            .dry_run()
+            .await
+            .unwrap();
+
+        assert!(
+            plan.conflicts
+                .iter()
+                .any(|conflict| conflict.field == MOUNT_FIELD
+                    && conflict.message.contains("missing")),
+            "{:?}",
+            plan.conflicts
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_restart_restores_the_previous_config_and_starts_it() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let mut previous = config(2, 1024);
+        previous.spec.labels.insert("team".into(), "infra".into());
+        let previous_json = saved_previous_config(&backend, &previous).await;
+
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let mut changed = config_with_mounts(vec![bind_mount("/data", "/srv/data", false)]);
+        changed.spec.labels.insert("team".into(), "data".into());
+        let changed_json = persist_config(&backend, &handle, &changed, None, None)
+            .await
+            .unwrap();
+
+        let started_configs = RefCell::new(Vec::new());
+        let guest_mount_failure = MicrosandboxError::BootStart {
+            name: "api".into(),
+            err: BootError {
+                t: "2026-10-08T00:00:00Z".into(),
+                stage: BootErrorStage::Mount,
+                errno: Some(13),
+                reason: None,
+                message: "guest mount failed".into(),
+            },
+        };
+        let mut results = vec![Err(guest_mount_failure), Ok(())].into_iter();
+        let start = |_: DiskReservations, _: String| {
+            let result = results.next().unwrap();
+            let backend = &backend;
+            let started_configs = &started_configs;
+            async move {
+                let saved = backend.sandbox_ops().get(backend.clone(), "api").await?;
+                started_configs
+                    .borrow_mut()
+                    .push(saved.config_json().to_owned());
+                result
+            }
+        };
+
+        let error = start_or_restore(
+            &backend,
+            &handle,
+            changed_json.clone(),
+            DiskReservations::default(),
+            None,
+            start,
+        )
+        .await
+        .unwrap_err();
+        let label_rows = sandbox_label_entity::Entity::find()
+            .all(backend.as_local().unwrap().db().await.unwrap().read())
+            .await
+            .unwrap();
+        let labels: Vec<_> = label_rows
+            .into_iter()
+            .map(|row| (row.key, row.value))
+            .collect();
+
+        let MicrosandboxError::BootStart { err, .. } = error else {
+            panic!("the boot failure changed type: {error:?}");
+        };
+        let message = err.message;
+        assert!(
+            message.contains("previous configuration was restored and the sandbox restarted"),
+            "{message}"
+        );
+        assert!(message.contains("guest mount failed"), "{message}");
+        assert_eq!(err.stage, BootErrorStage::Mount);
+        assert_eq!(
+            started_configs.into_inner(),
+            vec![changed_json, previous_json]
+        );
+        assert_eq!(labels, vec![("team".to_string(), "infra".to_string())]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_restore_start_reports_both_failures() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let previous = config(2, 1024);
+        let previous_json = saved_previous_config(&backend, &previous).await;
+
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let changed = config_with_mounts(vec![bind_mount("/data", "/srv/data", false)]);
+        let changed_json = persist_config(&backend, &handle, &changed, None, None)
+            .await
+            .unwrap();
+
+        let mut results = vec![
+            Err::<(), _>(MicrosandboxError::InvalidConfig("disk is busy".into())),
+            Err(MicrosandboxError::Runtime("runtime exited".into())),
+        ]
+        .into_iter();
+        let start = |_: DiskReservations, _: String| future::ready(results.next().unwrap());
+
+        let error = start_or_restore(
+            &backend,
+            &handle,
+            changed_json,
+            DiskReservations::default(),
+            None,
+            start,
+        )
+        .await
+        .unwrap_err();
+        let saved = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+
+        let MicrosandboxError::InvalidConfig(message) = error else {
+            panic!("the configuration error changed type: {error:?}");
+        };
+        assert!(
+            message.contains("previous configuration is saved, but the sandbox did not restart"),
+            "{message}"
+        );
+        assert!(message.contains("runtime exited"), "{message}");
+        assert!(message.contains("disk is busy"), "{message}");
+        assert_eq!(saved.config_json(), previous_json);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_restart_keeps_a_config_saved_concurrently() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let previous = config(2, 1024);
+        saved_previous_config(&backend, &previous).await;
+
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let changed = config_with_mounts(vec![bind_mount("/data", "/srv/data", false)]);
+        let changed_json = persist_config(&backend, &handle, &changed, None, None)
+            .await
+            .unwrap();
+
+        // Another modification saves its own change while the first start fails.
+        let mut concurrent = config(4, 2048);
+        concurrent.spec.labels.insert("team".into(), "web".into());
+        let concurrent_json = serde_json::to_string(&concurrent).unwrap();
+        let start_count = RefCell::new(0);
+        let start = |_: DiskReservations, _: String| {
+            let backend = &backend;
+            let concurrent = &concurrent;
+            let start_count = &start_count;
+            async move {
+                *start_count.borrow_mut() += 1;
+                let latest = backend.sandbox_ops().get(backend.clone(), "api").await?;
+                persist_config(backend, &latest, concurrent, None, None).await?;
+                Err::<(), _>(MicrosandboxError::Runtime("runtime exited".into()))
+            }
+        };
+
+        let error = start_or_restore(
+            &backend,
+            &handle,
+            changed_json,
+            DiskReservations::default(),
+            None,
+            start,
+        )
+        .await
+        .unwrap_err();
+        let saved = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+
+        let MicrosandboxError::Runtime(message) = error else {
+            panic!("the runtime error changed type: {error:?}");
+        };
+        assert!(
+            message.contains("the sandbox or its configuration changed concurrently"),
+            "{message}"
+        );
+        assert!(message.contains("runtime exited"), "{message}");
+        assert_eq!(start_count.into_inner(), 1);
+        assert_eq!(saved.config_json(), concurrent_json);
+        assert_eq!(saved.config().unwrap().spec.labels, concurrent.spec.labels);
+    }
+
+    #[tokio::test]
+    async fn restart_does_not_restore_over_a_pending_replacement() {
+        for replacement_before_start in [true, false] {
+            let temp = tempdir().unwrap();
+            let (backend, saved, handle, _) = volume_release_fixture(temp.path()).await;
+            let local = backend.as_local().unwrap();
+            let db = local.db().await.unwrap().write();
+            let sandbox_id = handle.local_state().unwrap().db_id;
+            let mut changed = saved.clone();
+            changed.spec.labels.insert("team".into(), "saved".into());
+            let changed_json = persist_config(&backend, &handle, &changed, None, None)
+                .await
+                .unwrap();
+
+            db.execute_unprepared(include_str!(
+                "../../context/local/sandbox/create/replacement.sql"
+            ))
+            .await
+            .unwrap();
+            // Exercise interruption both before and after the original has been parked.
+            db.execute_unprepared(
+                "INSERT INTO sandbox_replacement_storage(name, token) VALUES ('api', 'saved-test')",
+            )
+            .await
+            .unwrap();
+            if replacement_before_start {
+                db.execute_unprepared(
+                    "UPDATE sandbox SET name = '.msb-retained-' || id WHERE name = 'api';
+                     INSERT INTO sandbox_replacement(name, original, token, had_directory)
+                     SELECT 'api', id, 'saved-test', 0 FROM sandbox WHERE name = '.msb-retained-' || id;",
+                )
+                .await
+                .unwrap();
+            }
+
+            let volume = lock_volume_name(local, "data").await.unwrap();
+            let calls = std::cell::Cell::new(0);
+            let start = |disk_reservations, expected_config: String| {
+                calls.set(calls.get() + 1);
+                let backend = &backend;
+                let handle = &handle;
+                async move {
+                    if replacement_before_start {
+                        start_after_modify(
+                            backend,
+                            handle,
+                            SpawnMode::Detached,
+                            SandboxStartOptions {
+                                disk_reservations,
+                                expected_config: Some(&expected_config),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .map(|_| ())
+                    } else {
+                        Err(MicrosandboxError::Runtime("boot failed".into()))
+                    }
+                }
+            };
+            let error = start_or_restore(
+                &backend,
+                &handle,
+                changed_json.clone(),
+                DiskReservations::default(),
+                Some(std::time::Duration::from_secs(2)),
+                start,
+            )
+            .await
+            .unwrap_err();
+            drop(volume);
+
+            if replacement_before_start {
+                assert!(
+                    matches!(error, MicrosandboxError::ControlStateChanged),
+                    "{error:?}"
+                );
+            } else {
+                assert!(error.to_string().contains("boot failed"), "{error}");
+            }
+            assert_eq!(calls.get(), 1);
+            assert!(
+                LocalContext::has_pending_replacement(db, "api")
+                    .await
+                    .unwrap()
+            );
+            let row = sandbox_entity::Entity::find_by_id(sandbox_id)
+                .one(db)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.config, changed_json);
+            assert_eq!(row.status, SandboxStatus::Stopped);
+            let labels = sandbox_label_entity::Entity::find()
+                .filter(sandbox_label_entity::Column::SandboxId.eq(sandbox_id))
+                .all(db)
+                .await
+                .unwrap();
+            assert_eq!(labels.len(), 1);
+            assert_eq!(labels[0].value, "saved");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_restart_waits_for_a_start_that_read_the_changes_before_restoring() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let previous = config(2, 1024);
+        saved_previous_config(&backend, &previous).await;
+
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let changed = config_with_mounts(vec![bind_mount("/data", "/srv/data", false)]);
+        let changed_json = persist_config(&backend, &handle, &changed, None, None)
+            .await
+            .unwrap();
+        let run_dir = backend.as_local().unwrap().config().run_dir();
+
+        // Another start holds the transition guard, has read the saved changes, and claims the
+        // sandbox only after the first start fails.
+        let start_count = RefCell::new(0);
+        let start = |_: DiskReservations, _: String| {
+            let backend = backend.clone();
+            let run_dir = run_dir.clone();
+            let start_count = &start_count;
+            async move {
+                *start_count.borrow_mut() += 1;
+                let transition = LocalContext::acquire_sandbox_transition_guard(&run_dir, "api")
+                    .await
+                    .unwrap();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    sandbox_entity::Entity::update_many()
+                        .col_expr(
+                            sandbox_entity::Column::Status,
+                            Expr::value(SandboxStatus::Starting),
+                        )
+                        .filter(sandbox_entity::Column::Name.eq("api"))
+                        .exec(backend.as_local().unwrap().db().await.unwrap().write())
+                        .await
+                        .unwrap();
+                    drop(transition);
+                });
+                Err::<(), _>(MicrosandboxError::Runtime("runtime exited".into()))
+            }
+        };
+
+        let error = start_or_restore(
+            &backend,
+            &handle,
+            changed_json.clone(),
+            DiskReservations::default(),
+            None,
+            start,
+        )
+        .await
+        .unwrap_err();
+        let saved = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+
+        assert!(
+            error
+                .to_string()
+                .contains("the sandbox or its configuration changed concurrently"),
+            "{error}"
+        );
+        assert_eq!(start_count.into_inner(), 1);
+        assert_eq!(saved.config_json(), changed_json);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_restart_keeps_the_config_a_competing_start_claimed() {
+        for competing_status in [SandboxStatus::Starting, SandboxStatus::Running] {
+            let temp = tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let backend = backend_with_runtime(&base, None).await;
+            let mut previous = config(2, 1024);
+            previous.spec.labels.insert("team".into(), "infra".into());
+            saved_previous_config(&backend, &previous).await;
+
+            let handle = backend
+                .sandbox_ops()
+                .get(backend.clone(), "api")
+                .await
+                .unwrap();
+            let mut changed = config_with_mounts(vec![bind_mount("/data", "/srv/data", false)]);
+            changed.spec.labels.insert("team".into(), "data".into());
+            let changed_json = persist_config(&backend, &handle, &changed, None, None)
+                .await
+                .unwrap();
+
+            // Another start claims the sandbox with the saved changes while the first start fails.
+            let start_count = RefCell::new(0);
+            let start = |_: DiskReservations, _: String| {
+                let backend = &backend;
+                let start_count = &start_count;
+                async move {
+                    *start_count.borrow_mut() += 1;
+                    sandbox_entity::Entity::update_many()
+                        .col_expr(
+                            sandbox_entity::Column::Status,
+                            Expr::value(competing_status),
+                        )
+                        .filter(sandbox_entity::Column::Name.eq("api"))
+                        .exec(backend.as_local().unwrap().db().await?.write())
+                        .await?;
+                    Err::<(), _>(MicrosandboxError::Runtime("runtime exited".into()))
+                }
+            };
+
+            let error = start_or_restore(
+                &backend,
+                &handle,
+                changed_json.clone(),
+                DiskReservations::default(),
+                None,
+                start,
+            )
+            .await
+            .unwrap_err();
+            let saved = backend
+                .sandbox_ops()
+                .get(backend.clone(), "api")
+                .await
+                .unwrap();
+
+            let MicrosandboxError::Runtime(message) = error else {
+                panic!("the runtime error changed type: {error:?}");
+            };
+            assert!(
+                message.contains("the sandbox or its configuration changed concurrently"),
+                "{message}"
+            );
+            assert_eq!(start_count.into_inner(), 1);
+            assert_eq!(saved.config_json(), changed_json);
+            assert_eq!(saved.config().unwrap().spec.labels, changed.spec.labels);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_apply_that_cannot_start_keeps_the_previous_config() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let current = config(2, 1024);
+        insert_sandbox(&backend, &current, SandboxStatus::Running).await;
+        // Starts reach the runtime launch only when the sandbox directory exists.
+        let sandbox_dir = backend.as_local().unwrap().sandboxes_dir().join("api");
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let previous_json = serde_json::to_string(&current).unwrap();
+
+        // The stale running record stops cleanly, but the fake runtime never starts.
+        let error = SandboxModificationBuilder::new(backend.clone(), "api")
+            .restart()
+            .with_patch(SandboxModificationPatch {
+                mounts: vec![bind_mount("/data", data.to_str().unwrap(), false)],
+                ..SandboxModificationPatch::default()
+            })
+            .apply()
+            .await
+            .unwrap_err()
+            .to_string();
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+
+        assert!(
+            error.contains("previous configuration is saved, but the sandbox did not restart"),
+            "{error}"
+        );
+        assert_eq!(handle.config_json(), previous_json);
+        assert!(
+            !matches!(
+                handle.status_snapshot(),
+                SandboxStatus::Running | SandboxStatus::Starting
+            ),
+            "{:?}",
+            handle.status_snapshot()
+        );
+    }
+
+    /// Insert a stopped sandbox whose saved configuration is pretty-printed, which
+    /// re-serializing it would not reproduce. Returns the saved text.
+    #[cfg(unix)]
+    async fn saved_previous_config(backend: &Arc<dyn Context>, previous: &SandboxConfig) -> String {
+        insert_stopped_sandbox(backend, previous).await;
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let previous_json = serde_json::to_string_pretty(previous).unwrap();
+
+        persist_config_json(
+            backend,
+            &handle,
+            previous_json.clone(),
+            None,
+            previous.spec.labels.clone(),
+            ConfigWriteGuard {
+                expected_config: handle.config_json(),
+                expected_caller_overrides: None,
+                expected_state: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        previous_json
+    }
+
     #[test]
     fn a_repeated_env_key_plans_once_against_its_last_entry() {
         // Commands see the last entry for a key.
@@ -7028,8 +11495,8 @@ mod tests {
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn secret_policy_edits_are_planned_and_never_sent_live() {
+    #[tokio::test]
+    async fn secret_policy_edits_are_planned_and_never_sent_live() {
         let config = config_with_secret("API_KEY", SECRET_SENTINEL);
         for spec in secret_policy_specs() {
             for (status, policy, expected, apply_allowed) in [
@@ -7122,7 +11589,7 @@ mod tests {
                                 assert_eq!(change.disposition, expected);
                             }
                         }
-                        assert!(live_secret_updates(&plan, &patch).unwrap().is_empty());
+                        assert!(live_secret_updates(&plan, &patch).await.unwrap().is_empty());
                         assert_eq!(validate_apply_supported(&plan).is_ok(), apply_allowed,);
                         assert_eq!(
                             plan_requires_restart(&plan),
@@ -7141,8 +11608,8 @@ mod tests {
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn secret_policy_comparison_preserves_noops_and_checks_active_rules() {
+    #[tokio::test]
+    async fn secret_policy_comparison_preserves_noops_and_checks_active_rules() {
         let original = config_with_secret("API_KEY", SECRET_SENTINEL);
         for spec in secret_policy_specs() {
             let patch = patch_with_specs(vec![spec]);
@@ -7181,7 +11648,12 @@ mod tests {
             );
             assert!(plan_requires_restart(&pending));
             assert!(validate_apply_supported(&pending).is_err());
-            assert!(live_secret_updates(&pending, &patch).unwrap().is_empty());
+            assert!(
+                live_secret_updates(&pending, &patch)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
 
             let omitted = patch_with_specs(vec![bare_spec("API_KEY", &[])]);
             let unchanged = build_plan(
@@ -7794,14 +12266,12 @@ mod tests {
         let conflicts = planned_conflicts(&config, &patch);
         assert!(conflicts[0].message.contains("mutually exclusive"));
 
-        // Store-backed sources are not implemented yet.
+        // Store-backed sources are valid durable references.
         let mut spec = source_spec("API_KEY", &[]);
-        spec.source = Some(SecretSource::Store {
-            reference: "vault://team/api-key".to_string(),
-        });
+        spec.source = Some(SecretSource::store("team/api-key"));
         let patch = patch_with_specs(vec![spec]);
         let conflicts = planned_conflicts(&config, &patch);
-        assert!(conflicts[0].message.contains("store-backed"));
+        assert!(conflicts.is_empty());
 
         // Configuring and removing the same secret in one patch.
         let mut patch = patch_with_specs(vec![source_spec("API_KEY", &[])]);
@@ -8338,7 +12808,12 @@ mod tests {
         live_patch.secrets[0].source = Some(SecretSource::Env {
             var: "API_KEY_MODIFY_LEAK_TEST".to_string(),
         });
-        let updates = live_secret_updates(&plan, &live_patch).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let updates = runtime
+            .block_on(live_secret_updates(&plan, &live_patch))
+            .unwrap();
         assert!(!updates.is_empty());
         let request =
             microsandbox_runtime::control::ControlRequest::SecretsUpdate { changes: updates };
@@ -8346,21 +12821,22 @@ mod tests {
         unsafe { std::env::remove_var("API_KEY_MODIFY_LEAK_TEST") };
 
         // Resolution failures name the variable, never a value.
-        let error = resolve_secret_source_value(
-            "API_KEY",
-            Some(&SecretSource::Env {
-                var: "API_KEY_MODIFY_LEAK_TEST_MISSING".to_string(),
-            }),
-        )
-        .unwrap_err();
+        let error = runtime
+            .block_on(resolve_secret_source_value(
+                "API_KEY",
+                Some(&SecretSource::Env {
+                    var: "API_KEY_MODIFY_LEAK_TEST_MISSING".to_string(),
+                }),
+            ))
+            .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("API_KEY_MODIFY_LEAK_TEST_MISSING"));
         assert!(!message.contains(SECRET_SENTINEL));
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn value_bearing_patch_never_leaks_into_plans_debug_or_live_request_debug() {
+    #[tokio::test]
+    async fn value_bearing_patch_never_leaks_into_plans_debug_or_live_request_debug() {
         const VALUE_SENTINEL: &str = "value-sentinel-material";
 
         let config = config_with_secret("API_KEY", SECRET_SENTINEL);
@@ -8399,22 +12875,24 @@ mod tests {
 
         // The live rotate uses the caller value without touching the host
         // environment, and the request's Debug form stays redacted.
-        let updates = live_secret_updates(&plan, &patch).unwrap();
+        let updates = live_secret_updates(&plan, &patch).await.unwrap();
         assert_eq!(updates.len(), 1);
         let request =
             microsandbox_runtime::control::ControlRequest::SecretsUpdate { changes: updates };
         assert!(!format!("{request:?}").contains(VALUE_SENTINEL));
 
         // Material-free rotate errors name the secret only.
-        let error = resolve_secret_value(&bare_spec("API_KEY", &[])).unwrap_err();
+        let error = resolve_secret_value(&bare_spec("API_KEY", &[]), None)
+            .await
+            .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("API_KEY"));
         assert!(!message.contains(VALUE_SENTINEL));
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn live_secret_updates_cover_only_live_dispositions() {
+    #[tokio::test]
+    async fn live_secret_updates_cover_only_live_dispositions() {
         use microsandbox_runtime::control::SecretLiveChange;
 
         let config = config_with_secret("API_KEY", SECRET_SENTINEL);
@@ -8442,7 +12920,7 @@ mod tests {
             patch.clone(),
             ModificationPolicy::NoRestart,
         );
-        let updates = live_secret_updates(&live_plan, &patch).unwrap();
+        let updates = live_secret_updates(&live_plan, &patch).await.unwrap();
         assert_eq!(updates.len(), 1);
         assert!(matches!(
             &updates[0],
@@ -8465,7 +12943,9 @@ mod tests {
             removal_patch.clone(),
             ModificationPolicy::NoRestart,
         );
-        let updates = live_secret_updates(&removal_plan, &removal_patch).unwrap();
+        let updates = live_secret_updates(&removal_plan, &removal_patch)
+            .await
+            .unwrap();
         assert_eq!(updates.len(), 1);
         assert!(matches!(&updates[0], SecretLiveChange::Remove { name } if name == "API_KEY"));
 
@@ -8482,6 +12962,7 @@ mod tests {
         );
         assert!(
             live_secret_updates(&stopped_plan, &patch)
+                .await
                 .unwrap()
                 .is_empty()
         );
@@ -8616,8 +13097,8 @@ mod tests {
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn next_start_hosts_then_same_change_no_restart_is_live() {
+    #[tokio::test]
+    async fn next_start_hosts_then_same_change_no_restart_is_live() {
         use microsandbox_runtime::control::SecretLiveChange;
 
         let patch = patch_with_specs(vec![bare_spec("API_KEY", &["*.example.org"])]);
@@ -8640,7 +13121,7 @@ mod tests {
             vec![ModificationDisposition::Live]
         );
         assert!(validate_apply_supported(&plan).is_ok());
-        let updates = live_secret_updates(&plan, &patch).unwrap();
+        let updates = live_secret_updates(&plan, &patch).await.unwrap();
         assert!(matches!(
             updates.as_slice(),
             [SecretLiveChange::SetAllowedHosts { name, hosts }]
@@ -8649,8 +13130,8 @@ mod tests {
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn next_start_placeholder_then_same_change_no_restart_requires_restart() {
+    #[tokio::test]
+    async fn next_start_placeholder_then_same_change_no_restart_requires_restart() {
         let patch = patch_with_specs(vec![SecretModificationPatch {
             placeholder: Some("$NEW".into()),
             ..bare_spec("API_KEY", &["*.example.org"])
@@ -8677,7 +13158,7 @@ mod tests {
 
         // Apply mirrors the patch into the active snapshot only after a live
         // update. None is sent, so the snapshot keeps the running placeholder.
-        let updates = live_secret_updates(&plan, &patch).unwrap();
+        let updates = live_secret_updates(&plan, &patch).await.unwrap();
         assert!(updates.is_empty());
         let mut active = config_with_secret("API_KEY", SECRET_SENTINEL);
         if !updates.is_empty() {
@@ -8688,8 +13169,8 @@ mod tests {
     }
 
     #[cfg(feature = "net")]
-    #[test]
-    fn next_start_removal_then_same_change_no_restart_is_live() {
+    #[tokio::test]
+    async fn next_start_removal_then_same_change_no_restart_is_live() {
         use microsandbox_runtime::control::SecretLiveChange;
 
         let patch = SandboxModificationPatch {
@@ -8717,14 +13198,13 @@ mod tests {
         assert_eq!(change.before_ref.as_deref(), Some("$MSB_API_KEY"));
         assert_eq!(change.allow_hosts, vec!["api.example.com"]);
         assert!(validate_apply_supported(&plan).is_ok());
-        let updates = live_secret_updates(&plan, &patch).unwrap();
+        let updates = live_secret_updates(&plan, &patch).await.unwrap();
         assert!(matches!(
             updates.as_slice(),
             [SecretLiveChange::Remove { name }] if name == "API_KEY"
         ));
     }
 
-    #[cfg(feature = "net")]
     fn conflict_messages(plan: &SandboxModificationPlan) -> Vec<&str> {
         plan.conflicts
             .iter()

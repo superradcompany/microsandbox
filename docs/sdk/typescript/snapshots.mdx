@@ -947,7 +947,7 @@ With divergent tips, the existing head stays selected; a new group has no head. 
 #### <span className="msb-recv">handle.</span><span className="msb-hn">checkpoint()</span>
 
 ```typescript
-snapshot(name: string): Promise<Checkpoint>
+checkpoint(name: string): Promise<Checkpoint>
 ```
 
 Checkpoint this sandbox into its default group with the given member name. Called on a [`Sandbox`](/sdk/typescript/sandbox#sandbox). Local live disk captures preserve the source's running or paused state. Cloud requires a stopped persistent source. Use the returned artifact path or `sandbox:member` to open it later.
@@ -1597,18 +1597,18 @@ security(profile: "default" | "restricted"): this
 
 Guest security profile. Disk boot only, including an explicit default profile.
 
-#### <span className="msb-recv">restore.</span><span className="msb-hn">maxDuration()</span>
+#### <span className="msb-recv">restore.</span><span className="msb-hn">maxDurationSeconds()</span>
 
 ```typescript
-maxDuration(secs: number): this
+maxDurationSeconds(secs: number): this
 ```
 
 Lifetime and idle limits. Omitted means unlimited; zero expires immediately.
 
-#### <span className="msb-recv">restore.</span><span className="msb-hn">idleTimeout()</span>
+#### <span className="msb-recv">restore.</span><span className="msb-hn">idleTimeoutSeconds()</span>
 
 ```typescript
-idleTimeout(secs: number): this
+idleTimeoutSeconds(secs: number): this
 ```
 
 Lifetime and idle limits. Omitted means unlimited; zero expires immediately.
@@ -1705,6 +1705,40 @@ Omitted controls retain destination defaults. Durations are non-negative finite 
 
 Full capture records the source clock policy; current disk capture does not. An explicit sync policy overrides a saved off policy. The same option is available on group and checkpoint spawn, including progress variants. Clock selection controls guest wall-clock synchronization. Unsupported native SDKs or runtimes refuse unsupported explicit selection before launching the destination.
 
+
+#### <span className="msb-recv">restore.</span><span className="msb-hn">network()</span>
+
+```typescript
+network(configure: (n: RestoreNetworkBuilder) => RestoreNetworkBuilder): this
+```
+
+Set destination network overrides in one scope. `RestoreNetworkBuilder` exposes only the settings a restore can change:
+
+```typescript
+policy(policy: NetworkPolicy | NetworkPolicyBuilder): this
+maxTcpConnections(count: number): this
+maxUdpConnections(count: number): this
+dnsRebindProtection(enabled: boolean): this
+```
+
+`networkPolicy()`, `maxTcpConnections()` and `maxUdpConnections()` on `RestoreBuilder` set the same values.
+
+The DNS rebind protection override is available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot.
+
+<Accordion title="Example">
+
+```typescript
+import { NetworkPolicy, Sandbox } from "microsandbox";
+
+const child = await Sandbox.restore("api:baseline")
+  .name("api-restored")
+  .network((n) => n
+    .policy(NetworkPolicy.fromProfiles(["public", "private"]))
+    .dnsRebindProtection(false))
+  .restore();
+```
+
+</Accordion>
 
 #### <span className="msb-recv">restore.</span><span className="msb-hn">volume()</span>
 

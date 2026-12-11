@@ -957,6 +957,10 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
         return Err(unsupported("network.nat64_prefixes"));
     }
 
+    if config.spec.network.tcp_nagle.is_some() {
+        return Err(unsupported("network.tcp_nagle (local-only)"));
+    }
+
     let http = &config.spec.network.http;
     // Cloud has no HTTP denial-response configuration. Accept the local defaults
     // so ordinary creation still works; reject enabled custom/legacy settings.
@@ -1247,7 +1251,7 @@ mod tests {
   "slug": "spec-decode-abc123",
   "status": "running",
   "compute": {
-    "type": "standard"
+    "type": "performance"
   },
   "status_reason": null,
   "ephemeral": false,
@@ -1572,6 +1576,12 @@ mod tests {
                 }
                 assert_unsupported_config_field(config, "network.http.deny_response (local-only)");
             }
+        }
+
+        for nagle in [true, false] {
+            let mut config = base_cloud_config();
+            config.spec.network.tcp_nagle = Some(nagle);
+            assert_unsupported_config_field(config, "network.tcp_nagle (local-only)");
         }
     }
 
@@ -2162,7 +2172,12 @@ mod tests {
         .unwrap();
         let retained =
             crate::context::derive_remote_from_options_json(source.as_ref(), "{}").unwrap();
-        let standard = crate::context::derive_remote_from_options_json(
+        let performance = crate::context::derive_remote_from_options_json(
+            retained.as_ref(),
+            r#"{"computeType":"performance"}"#,
+        )
+        .unwrap();
+        let legacy_alias = crate::context::derive_remote_from_options_json(
             retained.as_ref(),
             r#"{"computeType":"standard"}"#,
         )
@@ -2171,7 +2186,8 @@ mod tests {
         for (context, expected) in [
             (&source, "shared"),
             (&retained, "shared"),
-            (&standard, "standard"),
+            (&performance, "performance"),
+            (&legacy_alias, "performance"),
         ] {
             for config in [
                 base_cloud_config(),
