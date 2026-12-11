@@ -1265,7 +1265,10 @@ impl LocalContext {
         if let Err(err) = Self::update_sandbox_active_config(
             write_db,
             sandbox_id,
-            &sandbox.prepared_runtime()?.config.clone_for_persistence(),
+            &sandbox
+                .prepared_runtime()?
+                .config
+                .clone_for_active_persistence(),
         )
         .await
         {
