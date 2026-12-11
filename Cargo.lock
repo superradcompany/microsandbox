@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "age",
  "anyhow",
@@ -4127,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-agent-client"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "bytes",
  "ciborium",
@@ -4146,7 +4146,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-agentd"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4165,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-cli"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4213,7 +4213,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-control-client"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "ciborium",
  "microsandbox-protocol",
@@ -4229,7 +4229,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-db"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "async-trait",
  "libc",
@@ -4246,7 +4246,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-filesystem"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "bincode",
  "cap-primitives",
@@ -4270,7 +4270,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-go"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "base64 0.23.1",
  "cap-std",
@@ -4290,7 +4290,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-image"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "astral-tokio-tar",
  "async-compression",
@@ -4323,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-metrics"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "chrono",
  "libc",
@@ -4334,7 +4334,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-metrics-collector"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4362,7 +4362,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-migration"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "microsandbox-db",
  "microsandbox-types",
@@ -4373,7 +4373,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-network"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4424,7 +4424,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-node"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "bytes",
  "chrono",
@@ -4442,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "bytes",
  "chrono",
@@ -4459,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol-client"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "microsandbox-protocol",
  "serde",
@@ -4471,7 +4471,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-py"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "chrono",
  "futures",
@@ -4490,7 +4490,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-runtime"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "age",
  "base64 0.23.1",
@@ -4537,7 +4537,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "chrono",
  "dprint-plugin-typescript",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types-macros"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4567,7 +4567,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-utils"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "dirs",
  "libc",
@@ -4580,7 +4580,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-vsock"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "libc",
  "msb_krun",
@@ -8126,14 +8126,14 @@ dependencies = [
 
 [[package]]
 name = "test-init"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "test-macros"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8142,7 +8142,7 @@ dependencies = [
 
 [[package]]
 name = "test-utils"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "tempfile",
  "test-macros",
