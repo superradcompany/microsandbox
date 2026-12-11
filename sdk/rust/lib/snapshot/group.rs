@@ -269,7 +269,14 @@ impl Snapshot {
                 // Resolve that spelling through the filesystem before splitting it.
                 let resolved;
                 let directory = if directory.file_name().is_none() {
-                    resolved = tokio::fs::canonicalize(directory).await?;
+                    #[cfg(any(feature = "local", feature = "cloud"))]
+                    {
+                        resolved = tokio::fs::canonicalize(directory).await?;
+                    }
+                    #[cfg(not(any(feature = "local", feature = "cloud")))]
+                    {
+                        resolved = std::fs::canonicalize(directory)?;
+                    }
                     resolved.as_path()
                 } else {
                     directory

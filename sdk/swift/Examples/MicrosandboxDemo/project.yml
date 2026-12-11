@@ -1,0 +1,37 @@
+name: MicrosandboxDemo
+options:
+  bundleIdPrefix: dev.microsandbox
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "26.0"
+
+packages:
+  Microsandbox:
+    path: ../..
+
+targets:
+  MicrosandboxDemo:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/MicrosandboxDemo
+      - path: WebViewBundle
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - package: Microsandbox
+        product: Microsandbox
+    settings:
+      base:
+        PRODUCT_NAME: MicrosandboxDemo
+        PRODUCT_BUNDLE_IDENTIFIER: dev.microsandbox.MicrosandboxDemo
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Microsandbox
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Used by Microsandbox sandboxes when networking is enabled."
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1,2"

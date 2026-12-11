@@ -1,0 +1,316 @@
+import 'dart:typed_data';
+
+import 'builders.dart';
+import 'sandbox.dart';
+
+/// Sandbox runtime status.
+enum SandboxStatus {
+  running('running'),
+  stopped('stopped'),
+  suspended('suspended');
+
+  final String wireValue;
+  const SandboxStatus(this.wireValue);
+
+  static SandboxStatus fromWire(String? raw) {
+    for (final s in values) {
+      if (s.wireValue == raw) return s;
+    }
+    return SandboxStatus.stopped;
+  }
+}
+
+/// Summary metadata for a sandbox.
+class SandboxInfo {
+  final String id;
+  final String name;
+  final SandboxStatus status;
+  final int cpus;
+  final int memoryMib;
+  final String hostname;
+  final Map<String, String> labels;
+
+  const SandboxInfo({
+    required this.id,
+    required this.name,
+    required this.status,
+    required this.cpus,
+    required this.memoryMib,
+    required this.hostname,
+    required this.labels,
+  });
+
+  factory SandboxInfo.fromJson(Map<String, dynamic> json) => SandboxInfo(
+        id: (json['id'] as String?) ?? '',
+        name: (json['name'] as String?) ?? '',
+        status: SandboxStatus.fromWire(json['status'] as String?),
+        cpus: (json['cpus'] as num?)?.toInt() ?? 1,
+        memoryMib: (json['memoryMib'] as num?)?.toInt() ?? 256,
+        hostname: (json['hostname'] as String?) ?? '',
+        labels: (json['labels'] as Map<String, dynamic>?)
+                ?.map((k, v) => MapEntry(k, v.toString())) ??
+            const {},
+      );
+}
+
+/// Live resource metrics for a running sandbox.
+class SandboxMetrics {
+  final double cpuPercent;
+  final int memoryBytes;
+  final int memoryLimitBytes;
+  final int uptimeMs;
+
+  const SandboxMetrics({
+    required this.cpuPercent,
+    required this.memoryBytes,
+    required this.memoryLimitBytes,
+    required this.uptimeMs,
+  });
+
+  factory SandboxMetrics.fromJson(Map<String, dynamic> json) => SandboxMetrics(
+        cpuPercent: (json['cpuPercent'] as num?)?.toDouble() ?? 0.0,
+        memoryBytes: (json['memoryBytes'] as num?)?.toInt() ?? 0,
+        memoryLimitBytes: (json['memoryLimitBytes'] as num?)?.toInt() ?? 0,
+        uptimeMs: (json['uptimeMs'] as num?)?.toInt() ?? 0,
+      );
+}
+
+/// Guest directory entry returned by [SandboxFsOps.list].
+class FsEntry {
+  final String name;
+  final String kind;
+  final int size;
+  final int mode;
+
+  const FsEntry({
+    required this.name,
+    required this.kind,
+    required this.size,
+    required this.mode,
+  });
+
+  factory FsEntry.fromJson(Map<String, dynamic> json) => FsEntry(
+        name: (json['name'] as String?) ?? '',
+        kind: (json['kind'] as String?) ?? 'file',
+        size: (json['size'] as num?)?.toInt() ?? 0,
+        mode: (json['mode'] as num?)?.toInt() ?? 0,
+      );
+}
+
+/// Guest filesystem metadata returned by [SandboxFsOps.stat].
+class FsMetadata {
+  final String kind;
+  final int size;
+  final int mode;
+
+  const FsMetadata({
+    required this.kind,
+    required this.size,
+    required this.mode,
+  });
+
+  factory FsMetadata.fromJson(Map<String, dynamic> json) => FsMetadata(
+        kind: (json['kind'] as String?) ?? 'file',
+        size: (json['size'] as num?)?.toInt() ?? 0,
+        mode: (json['mode'] as num?)?.toInt() ?? 0,
+      );
+}
+
+/// Streaming execution event emitted by [ExecHandle].
+class ExecEvent {
+  final String kind;
+  final Uint8List? data;
+  final int? code;
+
+  const ExecEvent({required this.kind, this.data, this.code});
+}
+
+/// Fluent options builder for `execWith` / `execStreamWith`.
+class ExecOptionsBuilder {
+  final List<String> _args = [];
+  String? _cwd;
+  String? _user;
+  final Map<String, String> _env = {};
+  int? _timeoutMs;
+  bool _tty = false;
+  int? _rows;
+  int? _cols;
+
+  ExecOptionsBuilder arg(String value) {
+    _args.add(value);
+    return this;
+  }
+
+  ExecOptionsBuilder args(List<String> values) {
+    _args.addAll(values);
+    return this;
+  }
+
+  ExecOptionsBuilder cwd(String path) {
+    _cwd = path;
+    return this;
+  }
+
+  ExecOptionsBuilder user(String value) {
+    _user = value;
+    return this;
+  }
+
+  ExecOptionsBuilder env(String key, String value) {
+    _env[key] = value;
+    return this;
+  }
+
+  ExecOptionsBuilder timeoutMilliseconds(int ms) {
+    _timeoutMs = ms;
+    return this;
+  }
+
+  ExecOptionsBuilder tty([bool enabled = true]) {
+    _tty = enabled;
+    return this;
+  }
+
+  ExecOptionsBuilder ttySize(int rows, int cols) {
+    _rows = rows;
+    _cols = cols;
+    return this;
+  }
+
+  Map<String, dynamic> toJson() => {
+        if (_args.isNotEmpty) 'args': _args,
+        if (_cwd != null) 'cwd': _cwd,
+        if (_user != null) 'user': _user,
+        if (_env.isNotEmpty) 'env': _env,
+        if (_timeoutMs != null) 'timeoutMs': _timeoutMs,
+        if (_tty) 'tty': true,
+        if (_rows != null) 'rows': _rows,
+        if (_cols != null) 'cols': _cols,
+      };
+}
+
+/// Named volume metadata.
+class VolumeInfo {
+  final String id;
+  final String name;
+  final String kind;
+  final int? quotaMib;
+
+  const VolumeInfo({
+    required this.id,
+    required this.name,
+    required this.kind,
+    this.quotaMib,
+  });
+
+  factory VolumeInfo.fromJson(Map<String, dynamic> json) => VolumeInfo(
+        id: (json['id'] as String?) ?? (json['name'] as String?) ?? '',
+        name: (json['name'] as String?) ?? '',
+        kind: (json['kind'] as String?) ?? 'dir',
+        quotaMib: (json['quotaMib'] as num?)?.toInt(),
+      );
+}
+
+/// Fluent builder for creating a named [Volume].
+class VolumeBuilder {
+  final String _name;
+  String _kind = 'dir';
+  int? _quotaMib;
+  final Map<String, String> _labels = {};
+
+  VolumeBuilder(this._name);
+
+  VolumeBuilder kind(String value) {
+    _kind = value;
+    return this;
+  }
+
+  VolumeBuilder quota(Size size) {
+    _quotaMib = size.mib;
+    return this;
+  }
+
+  VolumeBuilder label(String key, String value) {
+    _labels[key] = value;
+    return this;
+  }
+
+  Map<String, dynamic> toJson() => {
+        'name': _name,
+        'kind': _kind,
+        if (_quotaMib != null) 'quotaMib': _quotaMib,
+        if (_labels.isNotEmpty) 'labels': _labels,
+      };
+
+  Future<Volume> create(WebViewBridgeEngine engine) => engine.createVolume(toJson());
+}
+
+/// Handle to a named Microsandbox volume.
+class Volume {
+  final VolumeInfo info;
+  final WebViewBridgeEngine engine;
+
+  const Volume({required this.info, required this.engine});
+
+  String get id => info.id;
+  String get name => info.name;
+
+  static VolumeBuilder builder(String name) => VolumeBuilder(name);
+  static Future<List<Volume>> list(WebViewBridgeEngine engine) => engine.listVolumes();
+  static Future<void> remove(String name, WebViewBridgeEngine engine) => engine.removeVolume(name);
+
+  Future<void> destroy() => engine.removeVolume(name);
+}
+
+/// Snapshot metadata returned by `sandbox.snapshot(...)`.
+class SnapshotMetadata {
+  final String id;
+  final String group;
+  final String name;
+  final int sizeBytes;
+
+  const SnapshotMetadata({
+    required this.id,
+    required this.group,
+    required this.name,
+    required this.sizeBytes,
+  });
+
+  factory SnapshotMetadata.fromJson(Map<String, dynamic> json) => SnapshotMetadata(
+        id: (json['id'] as String?) ?? (json['name'] as String?) ?? '',
+        group: (json['group'] as String?) ?? '',
+        name: (json['name'] as String?) ?? '',
+        sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
+      );
+}
+
+/// Detached job metadata.
+class JobInfo {
+  final String id;
+  final String state;
+  final int? exitCode;
+
+  const JobInfo({required this.id, required this.state, this.exitCode});
+
+  factory JobInfo.fromJson(Map<String, dynamic> json) => JobInfo(
+        id: (json['id'] as String?) ?? '',
+        state: (json['state'] as String?) ?? 'running',
+        exitCode: (json['exitCode'] as num?)?.toInt(),
+      );
+}
+
+/// Handle to a detached background job inside a [Sandbox].
+class Job {
+  final JobInfo info;
+  final String sandboxId;
+  final WebViewBridgeEngine engine;
+
+  const Job({required this.info, required this.sandboxId, required this.engine});
+
+  String get id => info.id;
+
+  Future<JobInfo> inspect() => engine.inspectJob(sandboxId, id);
+  Future<int> wait() => engine.waitJob(sandboxId, id);
+  Future<void> signal(int sig) => engine.signalJob(sandboxId, id, sig);
+  Future<void> kill() => engine.killJob(sandboxId, id);
+}

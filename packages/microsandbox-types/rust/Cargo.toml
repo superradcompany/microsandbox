@@ -35,7 +35,7 @@ ts = [
 ]
 
 [dependencies]
-tokio = { workspace = true, optional = true }
+tokio = { version = "1.53.3", default-features = false, features = ["sync"], optional = true }
 chrono.workspace = true
 dprint-plugin-typescript = { version = "=0.95", optional = true }
 hex.workspace = true

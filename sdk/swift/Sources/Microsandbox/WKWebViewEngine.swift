@@ -62,9 +62,11 @@ public final class MsbAssetSchemeHandler: NSObject, WKURLSchemeHandler, @uncheck
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir),
               !isDir.boolValue,
-              let data = try? Data(contentsOf: resolved) else {
+              let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path),
+              let fileSizeNum = attrs[.size] as? NSNumber else {
             return errorResponse(statusCode: 404)
         }
+        let totalLength = fileSizeNum.intValue
 
         var headers = Self.isolationHeaders()
         headers["Content-Type"] = Self.mimeType(for: resolved.pathExtension.lowercased())
@@ -72,14 +74,24 @@ public final class MsbAssetSchemeHandler: NSObject, WKURLSchemeHandler, @uncheck
         headers["Cache-Control"] = "no-cache"
 
         if let rangeHeader = request.value(forHTTPHeaderField: "Range") {
-            switch Self.parseByteRange(rangeHeader, totalLength: data.count) {
+            switch Self.parseByteRange(rangeHeader, totalLength: totalLength) {
             case let .valid(start, end):
-                let slice = data.subdata(in: start..<(end + 1))
-                headers["Content-Range"] = "bytes \(start)-\(end)/\(data.count)"
-                headers["Content-Length"] = String(slice.count)
-                return AssetResponse(statusCode: 206, headers: headers, body: slice)
+                let length = end - start + 1
+                guard let fh = try? FileHandle(forReadingFrom: resolved) else {
+                    return errorResponse(statusCode: 404)
+                }
+                defer { try? fh.close() }
+                do {
+                    try fh.seek(toOffset: UInt64(start))
+                    let slice = try fh.read(upToCount: length) ?? Data()
+                    headers["Content-Range"] = "bytes \(start)-\(end)/\(totalLength)"
+                    headers["Content-Length"] = String(slice.count)
+                    return AssetResponse(statusCode: 206, headers: headers, body: slice)
+                } catch {
+                    return errorResponse(statusCode: 500)
+                }
             case .unsatisfiable:
-                headers["Content-Range"] = "bytes */\(data.count)"
+                headers["Content-Range"] = "bytes */\(totalLength)"
                 headers["Content-Length"] = "0"
                 return AssetResponse(statusCode: 416, headers: headers, body: Data())
             case .ignore:
@@ -87,6 +99,9 @@ public final class MsbAssetSchemeHandler: NSObject, WKURLSchemeHandler, @uncheck
             }
         }
 
+        guard let data = try? Data(contentsOf: resolved, options: .mappedIfSafe) else {
+            return errorResponse(statusCode: 404)
+        }
         headers["Content-Length"] = String(data.count)
         return AssetResponse(statusCode: 200, headers: headers, body: data)
     }
@@ -237,9 +252,20 @@ public struct HostFsDirEntry: Sendable, Codable, Equatable {
 public final class HostFilesystemBridge: @unchecked Sendable {
     public let shareRoot: URL
 
+    private struct ShareConfig {
+        let root: URL
+        let readonly: Bool
+    }
+
+    private struct OpenHandleRecord {
+        let handle: FileHandle
+        let readonly: Bool
+    }
+
     private let lock = NSLock()
     private var nextHandleId = 1
-    private var fileHandles: [Int: FileHandle] = [:]
+    private var fileHandles: [Int: OpenHandleRecord] = [:]
+    private var shares: [String: ShareConfig] = [:]
 
     public init(shareRoot: URL) {
         try? FileManager.default.createDirectory(at: shareRoot, withIntermediateDirectories: true)
@@ -250,10 +276,37 @@ public final class HostFilesystemBridge: @unchecked Sendable {
         closeAll()
     }
 
+    /// Register a named host share root with explicit read-only enforcement.
+    public func registerShare(id: String, root: URL, readonly: Bool = false) {
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let resolved = root.standardizedFileURL.resolvingSymlinksInPath()
+        withLock {
+            shares[id] = ShareConfig(root: resolved, readonly: readonly)
+        }
+    }
+
+    private func resolveShare(_ shareId: String?) throws -> ShareConfig {
+        try withLock {
+            if let shareId, !shareId.isEmpty {
+                if let cfg = shares[shareId] {
+                    return cfg
+                }
+                if !shares.isEmpty {
+                    throw POSIXError(.EACCES)
+                }
+            }
+            return ShareConfig(root: shareRoot, readonly: false)
+        }
+    }
+
     /// Resolve relative `parts` strictly within ``shareRoot``, rejecting traversal and symlink escape.
     public func containedURL(parts: [String]) throws -> URL {
-        let rootPath = shareRoot.path
-        var current = shareRoot
+        try containedURL(parts: parts, inside: shareRoot)
+    }
+
+    private func containedURL(parts: [String], inside root: URL) throws -> URL {
+        let rootPath = root.path
+        var current = root
 
         for part in parts {
             guard !part.isEmpty,
@@ -265,7 +318,7 @@ public final class HostFilesystemBridge: @unchecked Sendable {
             }
             current.appendPathComponent(part)
 
-            // Reject any existing symlink component (or target) that escapes shareRoot.
+            // Reject any existing symlink component (or target) that escapes root.
             var st = Darwin.stat()
             if lstat(current.path, &st) == 0 {
                 let isSymlink = (st.st_mode & S_IFMT) == S_IFLNK
@@ -292,17 +345,19 @@ public final class HostFilesystemBridge: @unchecked Sendable {
         return current
     }
 
-    public func stat(parts: [String]) throws -> HostFsStat {
-        let url = try containedURL(parts: parts)
+    public func stat(parts: [String], shareId: String? = nil) throws -> HostFsStat {
+        let share = try resolveShare(shareId)
+        let url = try containedURL(parts: parts, inside: share.root)
         return try statURL(url)
     }
 
-    public func readdir(parts: [String]) throws -> [HostFsDirEntry] {
-        let url = try containedURL(parts: parts)
+    public func readdir(parts: [String], shareId: String? = nil) throws -> [HostFsDirEntry] {
+        let share = try resolveShare(shareId)
+        let url = try containedURL(parts: parts, inside: share.root)
         let names = try FileManager.default.contentsOfDirectory(atPath: url.path)
         var entries: [HostFsDirEntry] = []
         for name in names.sorted() {
-            let child = try containedURL(parts: parts + [name])
+            let child = try containedURL(parts: parts + [name], inside: share.root)
             entries.append(HostFsDirEntry(name: name, stat: try statURL(child)))
         }
         return entries
@@ -315,88 +370,124 @@ public final class HostFilesystemBridge: @unchecked Sendable {
         create: Bool,
         truncate: Bool,
         append: Bool,
-        mode: Int? = nil
+        mode: Int? = nil,
+        shareId: String? = nil
     ) throws -> Int {
-        let url = try containedURL(parts: parts)
-        if create && !FileManager.default.fileExists(atPath: url.path) {
-            var attrs: [FileAttributeKey: Any]?
-            if let mode { attrs = [.posixPermissions: mode] }
-            guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: attrs) else {
-                throw MicrosandboxError.sandboxFsOps("failed to create file at \(url.path)")
-            }
+        let share = try resolveShare(shareId)
+        let wantsMutation = write || create || truncate || append
+        if share.readonly && wantsMutation {
+            throw POSIXError(.EROFS)
         }
-        // Re-verify containment after creation to prevent symlink races.
-        _ = try containedURL(parts: parts)
+        let url = try containedURL(parts: parts, inside: share.root)
 
-        let fh: FileHandle
+        var oflags: Int32 = O_NOFOLLOW | O_CLOEXEC
         if write || append {
-            fh = try FileHandle(forUpdating: url)
+            oflags |= read ? O_RDWR : O_WRONLY
         } else {
-            fh = try FileHandle(forReadingFrom: url)
+            oflags |= O_RDONLY
         }
-        if truncate {
-            try fh.truncate(atOffset: 0)
+        if create { oflags |= O_CREAT }
+        if truncate && (write || append) { oflags |= O_TRUNC }
+        if append { oflags |= O_APPEND }
+
+        let perm: mode_t = mode_t((mode ?? 0o644) & 0o777)
+        let fd = url.path.withCString { cPath in
+            Darwin.open(cPath, oflags, perm)
         }
-        if append {
-            _ = try fh.seekToEnd()
+        guard fd >= 0 else {
+            let errCode = POSIXErrorCode(rawValue: errno) ?? .EIO
+            throw POSIXError(errCode)
         }
 
+        // Verify the opened descriptor is not a directory if writing.
+        var st = Darwin.stat()
+        if fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR && (write || append) {
+            Darwin.close(fd)
+            throw POSIXError(.EISDIR)
+        }
+
+        let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         lock.lock()
         let handleId = nextHandleId
         nextHandleId += 1
-        fileHandles[handleId] = fh
+        fileHandles[handleId] = OpenHandleRecord(handle: fh, readonly: share.readonly || !(write || append))
         lock.unlock()
         return handleId
     }
 
     public func read(handleId: Int, offset: UInt64, length: Int) throws -> Data {
-        guard let fh = withLock({ fileHandles[handleId] }) else {
+        guard let rec = withLock({ fileHandles[handleId] }) else {
             throw MicrosandboxError.sandboxFsOps("unknown file handle \(handleId)")
         }
-        try fh.seek(toOffset: offset)
-        return try fh.read(upToCount: max(0, length)) ?? Data()
+        try rec.handle.seek(toOffset: offset)
+        return try rec.handle.read(upToCount: max(0, length)) ?? Data()
     }
 
     public func write(handleId: Int, offset: UInt64, data: Data) throws -> Int {
-        guard let fh = withLock({ fileHandles[handleId] }) else {
+        guard let rec = withLock({ fileHandles[handleId] }) else {
             throw MicrosandboxError.sandboxFsOps("unknown file handle \(handleId)")
         }
-        try fh.seek(toOffset: offset)
-        try fh.write(contentsOf: data)
+        if rec.readonly {
+            throw POSIXError(.EROFS)
+        }
+        try rec.handle.seek(toOffset: offset)
+        try rec.handle.write(contentsOf: data)
         return data.count
     }
 
     public func close(handleId: Int) {
-        let fh = withLock { fileHandles.removeValue(forKey: handleId) }
-        try? fh?.close()
+        let rec = withLock { fileHandles.removeValue(forKey: handleId) }
+        try? rec?.handle.close()
     }
 
-    public func mkdir(parts: [String], mode: Int? = nil) throws {
-        let url = try containedURL(parts: parts)
-        var attrs: [FileAttributeKey: Any]?
-        if let mode { attrs = [.posixPermissions: mode] }
-        try FileManager.default.createDirectory(
-            at: url,
-            withIntermediateDirectories: false,
-            attributes: attrs
-        )
+    public func mkdir(parts: [String], mode: Int? = nil, shareId: String? = nil) throws {
+        let share = try resolveShare(shareId)
+        if share.readonly {
+            throw POSIXError(.EROFS)
+        }
+        let url = try containedURL(parts: parts, inside: share.root)
+        let perm = mode_t((mode ?? 0o755) & 0o777)
+        let rc = url.path.withCString { Darwin.mkdir($0, perm) }
+        if rc != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
-    public func unlink(parts: [String], isDir: Bool) throws {
-        let url = try containedURL(parts: parts)
-        if url.path == shareRoot.path {
+    public func unlink(parts: [String], isDir: Bool, shareId: String? = nil) throws {
+        let share = try resolveShare(shareId)
+        if share.readonly {
+            throw POSIXError(.EROFS)
+        }
+        let url = try containedURL(parts: parts, inside: share.root)
+        if url.path == share.root.path {
             throw MicrosandboxError.sandboxFsOps("cannot unlink share root")
         }
-        try FileManager.default.removeItem(at: url)
+        let rc: Int32 = url.path.withCString { cPath in
+            isDir ? Darwin.rmdir(cPath) : Darwin.unlink(cPath)
+        }
+        if rc != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
-    public func rename(oldParts: [String], newParts: [String]) throws {
-        let from = try containedURL(parts: oldParts)
-        let to = try containedURL(parts: newParts)
-        if FileManager.default.fileExists(atPath: to.path) {
-            try FileManager.default.removeItem(at: to)
+    public func rename(oldParts: [String], newParts: [String], shareId: String? = nil) throws {
+        let share = try resolveShare(shareId)
+        if share.readonly {
+            throw POSIXError(.EROFS)
         }
-        try FileManager.default.moveItem(at: from, to: to)
+        let from = try containedURL(parts: oldParts, inside: share.root)
+        let to = try containedURL(parts: newParts, inside: share.root)
+        if from.path == share.root.path || to.path == share.root.path {
+            throw MicrosandboxError.sandboxFsOps("cannot rename share root")
+        }
+        let rc = from.path.withCString { cFrom in
+            to.path.withCString { cTo in
+                Darwin.rename(cFrom, cTo)
+            }
+        }
+        if rc != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     public func closeAll() {
@@ -405,15 +496,15 @@ public final class HostFilesystemBridge: @unchecked Sendable {
             fileHandles.removeAll()
             return copy
         }
-        for (_, fh) in all {
-            try? fh.close()
+        for (_, rec) in all {
+            try? rec.handle.close()
         }
     }
 
-    private func withLock<T>(_ body: () -> T) -> T {
+    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
-        return body()
+        return try body()
     }
 
     private func statURL(_ url: URL) throws -> HostFsStat {
@@ -466,22 +557,38 @@ public final class DiskSnapshotStore: Sendable {
 
     public func save(id: String, data: Data) throws {
         let url = try snapshotFileURL(for: id)
+        try rejectIfSymlink(url)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
     }
 
     public func load(id: String) throws -> Data? {
         let url = try snapshotFileURL(for: id)
+        try rejectIfSymlink(url)
         guard FileManager.default.fileExists(atPath: url.path) else {
             return nil
         }
-        return try Data(contentsOf: url)
+        let fd = url.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        return try fh.readToEnd() ?? Data()
     }
 
     public func remove(id: String) throws {
         let url = try snapshotFileURL(for: id)
+        try rejectIfSymlink(url)
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private func rejectIfSymlink(_ url: URL) throws {
+        var st = Darwin.stat()
+        if lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+            throw MicrosandboxError.io("refusing to follow symlink snapshot file")
         }
     }
 
@@ -514,15 +621,51 @@ public final class DiskSnapshotStore: Sendable {
 
 // MARK: - Native Network Bridge (`net.*`)
 
-/// Native `Network.NWConnection` TCP + DNS host bridge (`net.*`).
+/// Native non-blocking POSIX TCP + DNS host bridge (`net.*`).
+///
+/// Uses non-blocking Darwin sockets driven by `DispatchSourceRead` /
+/// `DispatchSourceWrite` on a single serial queue so:
+/// - At most one `net.data` chunk is in flight to WebKit per connection across
+///   arbitrary `pause`/`resume` interleavings.
+/// - `net.end` performs a true TCP write half-close (`shutdown(fd, SHUT_WR)`)
+///   without disturbing the read half (avoiding `NWConnection.finalMessage`
+///   mid-stream `ENETDOWN` aborts).
+/// - `net.connected` and `net.drain` reflect real kernel connect/send completion.
 final class HostNetworkBridge: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "dev.microsandbox.net.bridge")
-    private var nextConnId = 1
-    private var connections: [Int: NWConnection] = [:]
-    private var paused: Set<Int> = []
-    private let emitEvent: @Sendable (String, Data) -> Void
+    private final class ConnectionState: @unchecked Sendable {
+        let connId: Int
+        let host: String
+        let port: UInt16
+        var fd: Int32 = -1
+        var readSource: DispatchSourceRead?
+        var writeSource: DispatchSourceWrite?
+        var readSuspended = true
+        var writeSuspended = true
+        var connecting = false
+        var ready = false
+        var paused = false
+        var deliveryInFlight = false
+        var remoteEnded = false
+        var localWriteEnded = false
+        var closed = false
+        var writeQueue: [(data: Data, offset: Int)] = []
+        var connectTimeout: DispatchWorkItem?
 
-    init(emitEvent: @escaping @Sendable (String, Data) -> Void) {
+        init(connId: Int, host: String, port: UInt16) {
+            self.connId = connId
+            self.host = host
+            self.port = port
+        }
+    }
+
+    private let queue = DispatchQueue(label: "dev.microsandbox.net.bridge")
+    private let resolveQueue = DispatchQueue(label: "dev.microsandbox.net.resolve", qos: .userInitiated, attributes: .concurrent)
+    private let connectTimeoutSeconds: TimeInterval = 15.0
+    private var nextConnId = 1
+    private var states: [Int: ConnectionState] = [:]
+    private let emitEvent: @Sendable (String, Data, @escaping @Sendable (Bool) -> Void) -> Void
+
+    init(emitEvent: @escaping @Sendable (String, Data, @escaping @Sendable (Bool) -> Void) -> Void) {
         self.emitEvent = emitEvent
     }
 
@@ -558,118 +701,397 @@ final class HostNetworkBridge: @unchecked Sendable {
         return out
     }
 
-    func connect(host: String, port: UInt16) -> Int {
-        var assignedId = 0
+    /// Allocate a connection ID without starting I/O yet.
+    /// Call ``startConnection(connId:)`` only after the `net.connect` reply is enqueued.
+    func prepareConnect(host: String, port: UInt16) -> Int {
         queue.sync {
             let connId = nextConnId
             nextConnId += 1
-            assignedId = connId
-            let nwPort = NWEndpoint.Port(rawValue: port) ?? .http
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
-            connections[connId] = conn
-            conn.stateUpdateHandler = { [weak self] state in
+            states[connId] = ConnectionState(connId: connId, host: host, port: port)
+            return connId
+        }
+    }
+
+    /// Start non-blocking DNS resolution + TCP connect after `net.connect` reply delivery is queued.
+    func startConnection(connId: Int) {
+        queue.async { [weak self] in
+            guard let self, let st = self.states[connId], !st.closed else { return }
+            let host = st.host
+            let port = st.port
+
+            let timeoutWork = DispatchWorkItem { [weak self] in
+                guard let self, let cur = self.states[connId], cur === st, !cur.closed else { return }
+                self.closeConnectionLocked(st: cur, error: "connection timed out")
+            }
+            st.connectTimeout = timeoutWork
+            self.queue.asyncAfter(deadline: .now() + self.connectTimeoutSeconds, execute: timeoutWork)
+
+            self.resolveQueue.async { [weak self] in
                 guard let self else { return }
-                switch state {
-                case .ready:
-                    self.startReceiveLoop(connId: connId, conn: conn)
-                case let .failed(err):
-                    self.connections.removeValue(forKey: connId)
-                    self.paused.remove(connId)
-                    self.emitNetEvent("net.close", payload: NetClosePayload(connId: connId, error: err.localizedDescription))
-                case .cancelled:
-                    self.connections.removeValue(forKey: connId)
-                    self.paused.remove(connId)
-                    self.emitNetEvent("net.close", payload: NetClosePayload(connId: connId, error: nil))
-                default:
-                    break
+                let resolved = Self.resolveEndpoint(host: host, port: port)
+                self.queue.async {
+                    guard let cur = self.states[connId], cur === st, !cur.closed else { return }
+                    switch resolved {
+                    case .failure(let err):
+                        self.closeConnectionLocked(st: cur, error: err.message)
+                    case .success(let addr):
+                        self.openSocketLocked(st: cur, addr: addr)
+                    }
                 }
             }
-            conn.start(queue: queue)
         }
-        return assignedId
     }
 
     func write(connId: Int, data: Data) throws {
-        var found: NWConnection?
-        queue.sync { found = connections[connId] }
-        guard let conn = found else {
+        var exists = false
+        queue.sync {
+            if let st = states[connId], !st.closed {
+                exists = true
+                if data.isEmpty {
+                    emitNetEvent("net.drain", payload: NetConnPayload(connId: connId))
+                } else {
+                    st.writeQueue.append((data: data, offset: 0))
+                    if st.ready {
+                        self.flushWritesLocked(st: st)
+                    }
+                }
+            }
+        }
+        if !exists {
             throw MicrosandboxError.io("unknown network connection \(connId)")
         }
-        conn.send(content: data, completion: .contentProcessed { [weak self] err in
-            guard let self else { return }
-            if let err {
-                self.emitNetEvent("net.close", payload: NetClosePayload(connId: connId, error: err.localizedDescription))
-            } else {
-                self.emitNetEvent("net.drain", payload: NetConnPayload(connId: connId))
-            }
-        })
     }
 
+    /// True TCP write half-close (`shutdown(fd, SHUT_WR)`) once queued writes flush.
     func end(connId: Int) {
-        destroy(connId: connId)
+        queue.async { [weak self] in
+            guard let self, let st = self.states[connId], !st.closed else { return }
+            st.localWriteEnded = true
+            if st.ready && st.writeQueue.isEmpty && st.fd >= 0 {
+                _ = Darwin.shutdown(st.fd, SHUT_WR)
+            }
+        }
     }
 
     func pause(connId: Int) {
         queue.async { [weak self] in
-            self?.paused.insert(connId)
+            guard let self, let st = self.states[connId], !st.closed else { return }
+            st.paused = true
+            self.updateReadSourceLocked(st: st)
         }
     }
 
     func resume(connId: Int) {
         queue.async { [weak self] in
-            guard let self else { return }
-            let wasPaused = self.paused.remove(connId) != nil
-            if wasPaused, let conn = self.connections[connId] {
-                self.startReceiveLoop(connId: connId, conn: conn)
-            }
+            guard let self, let st = self.states[connId], !st.closed else { return }
+            st.paused = false
+            self.updateReadSourceLocked(st: st)
         }
     }
 
     func destroy(connId: Int) {
         queue.async { [weak self] in
-            guard let self else { return }
-            self.paused.remove(connId)
-            if let conn = self.connections.removeValue(forKey: connId) {
-                conn.cancel()
-            }
+            guard let self, let st = self.states.removeValue(forKey: connId) else { return }
+            self.teardownStateLocked(st: st)
         }
     }
 
     func closeAll() {
         queue.sync {
-            paused.removeAll()
-            for (_, conn) in connections {
-                conn.cancel()
-            }
-            connections.removeAll()
-        }
-    }
-
-    private func startReceiveLoop(connId: Int, conn: NWConnection) {
-        guard !paused.contains(connId) else { return }
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, err in
-            guard let self else { return }
-            if let data, !data.isEmpty {
-                self.emitNetEvent(
-                    "net.data",
-                    payload: NetDataPayload(connId: connId, data: data.base64EncodedString())
-                )
-            }
-            if isComplete {
-                self.emitNetEvent("net.end", payload: NetConnPayload(connId: connId))
-            } else if let err {
-                self.connections.removeValue(forKey: connId)
-                self.paused.remove(connId)
-                self.emitNetEvent("net.close", payload: NetClosePayload(connId: connId, error: err.localizedDescription))
-            } else if !self.paused.contains(connId) {
-                self.startReceiveLoop(connId: connId, conn: conn)
+            let all = Array(states.values)
+            states.removeAll()
+            for st in all {
+                teardownStateLocked(st: st)
             }
         }
     }
 
-    private func emitNetEvent<T: Encodable>(_ event: String, payload: T) {
-        guard let data = try? JSONEncoder().encode(payload) else { return }
-        emitEvent(event, data)
+    // MARK: - Internal POSIX Socket Mechanics (must run on `queue`)
+
+    private struct ResolvedSockAddr {
+        let family: Int32
+        let socktype: Int32
+        let proto: Int32
+        let storage: Data
+    }
+
+    private struct ResolveError: Error {
+        let message: String
+    }
+
+    private static func resolveEndpoint(host: String, port: UInt16) -> Result<ResolvedSockAddr, ResolveError> {
+        var hints = addrinfo(
+            ai_flags: 0,
+            ai_family: AF_UNSPEC,
+            ai_socktype: SOCK_STREAM,
+            ai_protocol: IPPROTO_TCP,
+            ai_addrlen: 0,
+            ai_canonname: nil,
+            ai_addr: nil,
+            ai_next: nil
+        )
+        var res: UnsafeMutablePointer<addrinfo>?
+        let portStr = String(port)
+        let rc = getaddrinfo(host, portStr, &hints, &res)
+        guard rc == 0, let first = res else {
+            let msg = String(cString: gai_strerror(rc))
+            return .failure(ResolveError(message: "DNS resolution failed for \(host): \(msg)"))
+        }
+        defer { freeaddrinfo(first) }
+        guard let sa = first.pointee.ai_addr, first.pointee.ai_addrlen > 0 else {
+            return .failure(ResolveError(message: "no address returned for \(host)"))
+        }
+        let storage = Data(bytes: sa, count: Int(first.pointee.ai_addrlen))
+        return .success(
+            ResolvedSockAddr(
+                family: first.pointee.ai_family,
+                socktype: first.pointee.ai_socktype,
+                proto: first.pointee.ai_protocol,
+                storage: storage
+            )
+        )
+    }
+
+    private func openSocketLocked(st: ConnectionState, addr: ResolvedSockAddr) {
+        let fd = Darwin.socket(addr.family, addr.socktype, addr.proto)
+        guard fd >= 0 else {
+            closeConnectionLocked(st: st, error: Self.errnoString(errno))
+            return
+        }
+
+        // Non-blocking + close-on-exec + disable SIGPIPE + TCP_NODELAY.
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        st.fd = fd
+
+        let readSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        readSource.setEventHandler { [weak self, weak st] in
+            guard let self, let st, !st.closed else { return }
+            self.handleReadableLocked(st: st)
+        }
+        st.readSource = readSource
+        st.readSuspended = true
+
+        let writeSource = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+        writeSource.setEventHandler { [weak self, weak st] in
+            guard let self, let st, !st.closed else { return }
+            self.handleWritableLocked(st: st)
+        }
+        st.writeSource = writeSource
+        st.writeSuspended = true
+
+        let connectRc: Int32 = addr.storage.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: sockaddr.self) else { return -1 }
+            return Darwin.connect(fd, base, socklen_t(addr.storage.count))
+        }
+
+        if connectRc == 0 {
+            markConnectedLocked(st: st)
+        } else if errno == EINPROGRESS {
+            st.connecting = true
+            resumeWriteSourceLocked(st: st)
+        } else {
+            closeConnectionLocked(st: st, error: Self.errnoString(errno))
+        }
+    }
+
+    private func markConnectedLocked(st: ConnectionState) {
+        guard !st.closed, !st.ready else { return }
+        st.connecting = false
+        st.ready = true
+        st.connectTimeout?.cancel()
+        st.connectTimeout = nil
+        emitNetEvent("net.connected", payload: NetConnPayload(connId: st.connId))
+        flushWritesLocked(st: st)
+        updateReadSourceLocked(st: st)
+    }
+
+    private func handleWritableLocked(st: ConnectionState) {
+        guard !st.closed, st.fd >= 0 else { return }
+        if st.connecting {
+            var soErr: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            if getsockopt(st.fd, SOL_SOCKET, SO_ERROR, &soErr, &len) != 0 {
+                closeConnectionLocked(st: st, error: Self.errnoString(errno))
+                return
+            }
+            if soErr != 0 {
+                closeConnectionLocked(st: st, error: Self.errnoString(soErr))
+                return
+            }
+            suspendWriteSourceLocked(st: st)
+            markConnectedLocked(st: st)
+            return
+        }
+        flushWritesLocked(st: st)
+    }
+
+    private func flushWritesLocked(st: ConnectionState) {
+        guard !st.closed, st.ready, st.fd >= 0 else { return }
+
+        while !st.writeQueue.isEmpty {
+            let item = st.writeQueue[0]
+            let remaining = item.data.count - item.offset
+            let written: Int = item.data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return 0 }
+                return Darwin.send(st.fd, base.advanced(by: item.offset), remaining, 0)
+            }
+            if written > 0 {
+                let nextOffset = item.offset + written
+                if nextOffset >= item.data.count {
+                    st.writeQueue.removeFirst()
+                    emitNetEvent("net.drain", payload: NetConnPayload(connId: st.connId))
+                } else {
+                    st.writeQueue[0] = (data: item.data, offset: nextOffset)
+                    resumeWriteSourceLocked(st: st)
+                    return
+                }
+            } else if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                resumeWriteSourceLocked(st: st)
+                return
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else {
+                closeConnectionLocked(st: st, error: Self.errnoString(errno))
+                return
+            }
+        }
+
+        suspendWriteSourceLocked(st: st)
+        if st.localWriteEnded {
+            _ = Darwin.shutdown(st.fd, SHUT_WR)
+        }
+    }
+
+    private func handleReadableLocked(st: ConnectionState) {
+        guard !st.closed, st.ready, !st.paused, !st.deliveryInFlight, !st.remoteEnded, st.fd >= 0 else {
+            updateReadSourceLocked(st: st)
+            return
+        }
+
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        let n = Darwin.recv(st.fd, &buffer, buffer.count, 0)
+        if n > 0 {
+            st.deliveryInFlight = true
+            updateReadSourceLocked(st: st)
+            let chunk = Data(buffer[0..<n])
+            let connId = st.connId
+            emitNetEvent(
+                "net.data",
+                payload: NetDataPayload(connId: connId, data: chunk.base64EncodedString())
+            ) { [weak self, weak st] delivered in
+                guard let self, let target = st else { return }
+                self.queue.async {
+                    guard self.states[connId] === target, !target.closed else { return }
+                    target.deliveryInFlight = false
+                    if !delivered {
+                        self.closeConnectionLocked(st: target, error: "WebKit failed to deliver TCP data")
+                        return
+                    }
+                    self.updateReadSourceLocked(st: target)
+                }
+            }
+        } else if n == 0 {
+            st.remoteEnded = true
+            updateReadSourceLocked(st: st)
+            emitNetEvent("net.end", payload: NetConnPayload(connId: st.connId))
+        } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+            return
+        } else {
+            closeConnectionLocked(st: st, error: Self.errnoString(errno))
+        }
+    }
+
+    private func updateReadSourceLocked(st: ConnectionState) {
+        guard let rs = st.readSource, !st.closed else { return }
+        let shouldRead = st.ready && !st.paused && !st.deliveryInFlight && !st.remoteEnded
+        if shouldRead && st.readSuspended {
+            st.readSuspended = false
+            rs.resume()
+        } else if !shouldRead && !st.readSuspended {
+            st.readSuspended = true
+            rs.suspend()
+        }
+    }
+
+    private func resumeWriteSourceLocked(st: ConnectionState) {
+        guard let ws = st.writeSource, !st.closed, st.writeSuspended else { return }
+        st.writeSuspended = false
+        ws.resume()
+    }
+
+    private func suspendWriteSourceLocked(st: ConnectionState) {
+        guard let ws = st.writeSource, !st.closed, !st.writeSuspended else { return }
+        st.writeSuspended = true
+        ws.suspend()
+    }
+
+    private func closeConnectionLocked(st: ConnectionState, error: String?) {
+        guard !st.closed else { return }
+        let connId = st.connId
+        states.removeValue(forKey: connId)
+        teardownStateLocked(st: st)
+        emitNetEvent("net.close", payload: NetClosePayload(connId: connId, error: error))
+    }
+
+    private func teardownStateLocked(st: ConnectionState) {
+        guard !st.closed else { return }
+        st.closed = true
+        st.connectTimeout?.cancel()
+        st.connectTimeout = nil
+        st.writeQueue.removeAll()
+
+        let fdToClose = st.fd
+        st.fd = -1
+
+        // DispatchSource must be resumed before cancellation if currently suspended.
+        let group = DispatchGroup()
+        if let rs = st.readSource {
+            st.readSource = nil
+            group.enter()
+            rs.setCancelHandler { group.leave() }
+            if st.readSuspended {
+                st.readSuspended = false
+                rs.resume()
+            }
+            rs.cancel()
+        }
+        if let ws = st.writeSource {
+            st.writeSource = nil
+            group.enter()
+            ws.setCancelHandler { group.leave() }
+            if st.writeSuspended {
+                st.writeSuspended = false
+                ws.resume()
+            }
+            ws.cancel()
+        }
+        if fdToClose >= 0 {
+            group.notify(queue: queue) {
+                Darwin.close(fdToClose)
+            }
+        }
+    }
+
+    private static func errnoString(_ code: Int32) -> String {
+        String(cString: strerror(code))
+    }
+
+    private func emitNetEvent<T: Encodable>(
+        _ event: String,
+        payload: T,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
+        guard let data = try? JSONEncoder().encode(payload) else {
+            completion?(false)
+            return
+        }
+        emitEvent(event, data, completion ?? { _ in })
     }
 
     private struct NetConnPayload: Encodable {
@@ -741,7 +1163,7 @@ public struct WKWebViewEngineConfiguration: Sendable {
     }
 }
 
-// MARK: - Weak WKScriptMessageHandler Trampoline
+// MARK: - Weak WKScriptMessageHandler & WKNavigationDelegate Trampolines
 
 private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     private let onMessage: @MainActor (WKScriptMessage) -> Void
@@ -759,6 +1181,141 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+private final class WeakNavigationDelegate: NSObject, WKNavigationDelegate {
+    private let allowedScheme: String
+    private let allowedHost: String
+    private let onFailure: @MainActor (any Error) -> Void
+
+    init(
+        allowedScheme: String,
+        allowedHost: String,
+        onFailure: @escaping @MainActor (any Error) -> Void
+    ) {
+        self.allowedScheme = allowedScheme
+        self.allowedHost = allowedHost
+        self.onFailure = onFailure
+        super.init()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url,
+              url.scheme == allowedScheme,
+              url.host == allowedHost else {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+        onFailure(MicrosandboxError.runtime("WKWebView navigation failed: \(error.localizedDescription)"))
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+        onFailure(MicrosandboxError.runtime("WKWebView provisional navigation failed: \(error.localizedDescription)"))
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        onFailure(MicrosandboxError.runtime("WKWebView WebContent process terminated (likely memory pressure / Jetsam)"))
+    }
+}
+
+// MARK: - Synchronous FIFO Exec Stream Registry
+
+/// Synchronously-ordered registry for `msb.exec.event` streams.
+///
+/// Buffers events that arrive before `registerStream` completes (fast commands)
+/// and yields events strictly in IPC arrival order so `.exited` can never
+/// overtake `.stdout` / `.stderr`.
+private final class ExecStreamRegistry: @unchecked Sendable {
+    private enum PendingOutcome {
+        case finished
+        case failed(any Error)
+    }
+
+    private let lock = NSLock()
+    private var active: [String: AsyncThrowingStream<ExecEvent, any Error>.Continuation] = [:]
+    private var bufferedEvents: [String: [ExecEvent]] = [:]
+    private var bufferedOutcome: [String: PendingOutcome] = [:]
+
+    func register(
+        streamId: String,
+        continuation: AsyncThrowingStream<ExecEvent, any Error>.Continuation
+    ) {
+        lock.lock()
+        let queued = bufferedEvents.removeValue(forKey: streamId) ?? []
+        let outcome = bufferedOutcome.removeValue(forKey: streamId)
+        if outcome == nil {
+            active[streamId] = continuation
+        }
+        lock.unlock()
+
+        for ev in queued {
+            continuation.yield(ev)
+        }
+        if let outcome {
+            switch outcome {
+            case .finished:
+                continuation.finish()
+            case .failed(let err):
+                continuation.finish(throwing: err)
+            }
+        }
+    }
+
+    func yield(streamId: String, event: ExecEvent) {
+        lock.lock()
+        if let cont = active[streamId] {
+            let isExit: Bool
+            if case .exited = event {
+                isExit = true
+                active.removeValue(forKey: streamId)
+            } else {
+                isExit = false
+            }
+            lock.unlock()
+            cont.yield(event)
+            if isExit {
+                cont.finish()
+            }
+            return
+        }
+        bufferedEvents[streamId, default: []].append(event)
+        if case .exited = event {
+            bufferedOutcome[streamId] = .finished
+        }
+        lock.unlock()
+    }
+
+    func fail(streamId: String, message: String) {
+        let error = MicrosandboxError.execFailed(message)
+        lock.lock()
+        if let cont = active.removeValue(forKey: streamId) {
+            lock.unlock()
+            cont.finish(throwing: error)
+            return
+        }
+        bufferedOutcome[streamId] = .failed(error)
+        lock.unlock()
+    }
+
+    func failAll(error: any Error) {
+        lock.lock()
+        let current = active
+        active.removeAll()
+        bufferedEvents.removeAll()
+        bufferedOutcome.removeAll()
+        lock.unlock()
+        for (_, cont) in current {
+            cont.finish(throwing: error)
+        }
+    }
+}
+
 // MARK: - Internal RPC State Actor
 
 private actor WKBridgeState {
@@ -766,7 +1323,6 @@ private actor WKBridgeState {
     private var isReady = false
     private var readyWaiters: [CheckedContinuation<Void, any Error>] = []
     private var pendingRpc: [Int: CheckedContinuation<Data, any Error>] = [:]
-    private var activeStreams: [String: AsyncThrowingStream<ExecEvent, any Error>.Continuation] = [:]
     private var activeSandboxIds: [String: String] = [:] // sandboxId -> name
     private var suspendedSnapshots: [String: String] = [:] // name -> snapshotId
 
@@ -807,27 +1363,6 @@ private actor WKBridgeState {
         pendingRpc.removeValue(forKey: id)?.resume(throwing: error)
     }
 
-    func registerStream(
-        streamId: String,
-        continuation: AsyncThrowingStream<ExecEvent, any Error>.Continuation
-    ) {
-        activeStreams[streamId] = continuation
-    }
-
-    func yieldStreamEvent(streamId: String, event: ExecEvent) {
-        guard let cont = activeStreams[streamId] else { return }
-        cont.yield(event)
-        if case .exited = event {
-            cont.finish()
-            activeStreams.removeValue(forKey: streamId)
-        }
-    }
-
-    func failStream(streamId: String, message: String) {
-        guard let cont = activeStreams.removeValue(forKey: streamId) else { return }
-        cont.finish(throwing: MicrosandboxError.execFailed(message))
-    }
-
     func trackSandbox(id: String, name: String) {
         activeSandboxIds[id] = name
     }
@@ -845,12 +1380,11 @@ private actor WKBridgeState {
     }
 
     func failAll(error: any Error) {
+        isReady = false
         for w in readyWaiters { w.resume(throwing: error) }
         readyWaiters.removeAll()
         for (_, cont) in pendingRpc { cont.resume(throwing: error) }
         pendingRpc.removeAll()
-        for (_, cont) in activeStreams { cont.finish(throwing: error) }
-        activeStreams.removeAll()
     }
 }
 
@@ -867,11 +1401,15 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
     public let snapshotStore: DiskSnapshotStore
 
     private let state = WKBridgeState()
+    private let streamRegistry = ExecStreamRegistry()
     private let hostWorkQueue = DispatchQueue(label: "dev.microsandbox.host.dispatch", qos: .userInitiated)
+    private let dnsQueue = DispatchQueue(label: "dev.microsandbox.net.dns", qos: .userInitiated, attributes: .concurrent)
     private var networkBridge: HostNetworkBridge!
 
     @MainActor
     private var webView: WKWebView?
+    @MainActor
+    private var navigationDelegate: WeakNavigationDelegate?
     @MainActor
     private var lifecycleObservers: [NSObjectProtocol] = []
 
@@ -902,8 +1440,12 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         )
         self.filesystemBridge = HostFilesystemBridge(shareRoot: configuration.shareRootDirectory)
         self.snapshotStore = DiskSnapshotStore(directory: configuration.snapshotDirectory)
-        self.networkBridge = HostNetworkBridge { [weak self] event, payloadData in
-            self?.sendHostEvent(event: event, paramsData: payloadData)
+        self.networkBridge = HostNetworkBridge { [weak self] event, payloadData, completion in
+            guard let self else {
+                completion(false)
+                return
+            }
+            self.sendHostEvent(event: event, paramsData: payloadData, completion: completion)
         }
     }
 
@@ -922,19 +1464,26 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
     public func shutdown() async {
         networkBridge.closeAll()
         filesystemBridge.closeAll()
-        await state.failAll(error: MicrosandboxError.runtime("WKWebViewEngine shut down"))
+        let err = MicrosandboxError.runtime("WKWebViewEngine shut down")
+        streamRegistry.failAll(error: err)
+        await state.failAll(error: err)
         await MainActor.run {
             for observer in lifecycleObservers {
                 NotificationCenter.default.removeObserver(observer)
             }
             lifecycleObservers.removeAll()
             if let wv = webView {
+                wv.navigationDelegate = nil
                 wv.configuration.userContentController.removeScriptMessageHandler(
                     forName: Self.bridgeMessageHandlerName
                 )
                 wv.stopLoading()
+                #if canImport(UIKit)
+                wv.removeFromSuperview()
+                #endif
                 webView = nil
             }
+            navigationDelegate = nil
         }
     }
 
@@ -960,7 +1509,37 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         }
         config.userContentController.add(handler, name: Self.bridgeMessageHandlerName)
 
-        let wv = WKWebView(frame: .zero, configuration: config)
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
+        let navDelegate = WeakNavigationDelegate(
+            allowedScheme: configuration.scheme,
+            allowedHost: configuration.host
+        ) { [weak self] error in
+            guard let self else { return }
+            self.networkBridge.closeAll()
+            self.streamRegistry.failAll(error: error)
+            Task { await self.state.failAll(error: error) }
+            if let current = self.webView {
+                current.navigationDelegate = nil
+                #if canImport(UIKit)
+                current.removeFromSuperview()
+                #endif
+                self.webView = nil
+            }
+            self.navigationDelegate = nil
+        }
+        wv.navigationDelegate = navDelegate
+        self.navigationDelegate = navDelegate
+        #if canImport(UIKit)
+        wv.isUserInteractionEnabled = false
+        wv.alpha = 0.01
+        if let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+           let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first {
+            window.insertSubview(wv, at: 0)
+        }
+        #endif
         self.webView = wv
         wv.load(URLRequest(url: configuration.entryURL))
 
@@ -991,6 +1570,12 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
 
     @MainActor
     private func handleScriptMessage(_ message: WKScriptMessage) {
+        let origin = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame,
+              origin.protocol == configuration.scheme,
+              origin.host == configuration.host else {
+            return
+        }
         guard JSONSerialization.isValidJSONObject(message.body),
               let data = try? JSONSerialization.data(withJSONObject: message.body) else {
             return
@@ -1049,19 +1634,19 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
                 switch kind {
                 case "started":
                     let pid = params["pid"] as? Int ?? 0
-                    Task { await state.yieldStreamEvent(streamId: streamId, event: .started(pid: pid)) }
+                    streamRegistry.yield(streamId: streamId, event: .started(pid: pid))
                 case "stdout":
                     let chunk = (params["dataBase64"] as? String).flatMap { Data(base64Encoded: $0) } ?? Data()
-                    Task { await state.yieldStreamEvent(streamId: streamId, event: .stdout(chunk)) }
+                    streamRegistry.yield(streamId: streamId, event: .stdout(chunk))
                 case "stderr":
                     let chunk = (params["dataBase64"] as? String).flatMap { Data(base64Encoded: $0) } ?? Data()
-                    Task { await state.yieldStreamEvent(streamId: streamId, event: .stderr(chunk)) }
+                    streamRegistry.yield(streamId: streamId, event: .stderr(chunk))
                 case "exited":
                     let code = params["code"] as? Int ?? -1
-                    Task { await state.yieldStreamEvent(streamId: streamId, event: .exited(code: code)) }
+                    streamRegistry.yield(streamId: streamId, event: .exited(code: code))
                 case "error":
                     let message = params["message"] as? String ?? "exec stream error"
-                    Task { await state.failStream(streamId: streamId, message: message) }
+                    streamRegistry.fail(streamId: streamId, message: message)
                 default:
                     break
                 }
@@ -1082,8 +1667,11 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
             // -- Native Network (`net.*`) --
             case "net.lookup":
                 let host = (params["name"] as? String) ?? (params["host"] as? String) ?? ""
-                let addresses = networkBridge.lookup(host: host)
-                sendHostReply(id: id, resultObject: ["addresses": addresses])
+                dnsQueue.async { [weak self] in
+                    guard let self else { return }
+                    let addresses = self.networkBridge.lookup(host: host)
+                    self.sendHostReply(id: id, resultObject: ["addresses": addresses])
+                }
 
             case "net.connect":
                 guard let host = params["host"] as? String,
@@ -1091,8 +1679,22 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
                       portNum > 0, portNum <= 65535 else {
                     throw MicrosandboxError.invalidConfig("net.connect requires valid host and port")
                 }
-                let connId = networkBridge.connect(host: host, port: UInt16(portNum))
-                sendHostReply(id: id, resultObject: ["connId": connId])
+                let connId = networkBridge.prepareConnect(host: host, port: UInt16(portNum))
+                sendHostReply(
+                    id: id,
+                    resultObject: [
+                        "connId": connId,
+                        "connected": false,
+                        "asyncDrain": true,
+                    ]
+                ) { [weak self] delivered in
+                    guard let self else { return }
+                    if delivered {
+                        self.networkBridge.startConnection(connId: connId)
+                    } else {
+                        self.networkBridge.destroy(connId: connId)
+                    }
+                }
 
             case "net.write":
                 guard let connId = params["connId"] as? Int,
@@ -1121,18 +1723,21 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
 
             // -- Contained 9P2000.L Host Share (`fs.*`) --
             case "fs.stat":
+                let shareId = params["shareId"] as? String
                 let parts = params["parts"] as? [String] ?? []
-                let st = try filesystemBridge.stat(parts: parts)
+                let st = try filesystemBridge.stat(parts: parts, shareId: shareId)
                 let encoded = try JSONEncoder().encode(st)
                 sendHostReplyRaw(id: id, resultJSON: String(decoding: encoded, as: UTF8.self))
 
             case "fs.readdir":
+                let shareId = params["shareId"] as? String
                 let parts = params["parts"] as? [String] ?? []
-                let entries = try filesystemBridge.readdir(parts: parts)
+                let entries = try filesystemBridge.readdir(parts: parts, shareId: shareId)
                 let encoded = try JSONEncoder().encode(entries)
                 sendHostReplyRaw(id: id, resultJSON: String(decoding: encoded, as: UTF8.self))
 
             case "fs.open":
+                let shareId = params["shareId"] as? String
                 let parts = params["parts"] as? [String] ?? []
                 let opts = params["opts"] as? [String: Any] ?? [:]
                 let handleId = try filesystemBridge.open(
@@ -1142,7 +1747,8 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
                     create: opts["create"] as? Bool ?? false,
                     truncate: opts["truncate"] as? Bool ?? false,
                     append: opts["append"] as? Bool ?? false,
-                    mode: opts["mode"] as? Int
+                    mode: opts["mode"] as? Int,
+                    shareId: shareId
                 )
                 sendHostReply(id: id, resultObject: ["handleId": handleId])
 
@@ -1172,20 +1778,23 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
                 sendHostReply(id: id, resultObject: [:])
 
             case "fs.mkdir":
+                let shareId = params["shareId"] as? String
                 let parts = params["parts"] as? [String] ?? []
-                try filesystemBridge.mkdir(parts: parts, mode: params["mode"] as? Int)
+                try filesystemBridge.mkdir(parts: parts, mode: params["mode"] as? Int, shareId: shareId)
                 sendHostReply(id: id, resultObject: [:])
 
             case "fs.unlink":
+                let shareId = params["shareId"] as? String
                 let parts = params["parts"] as? [String] ?? []
                 let isDir = params["isDir"] as? Bool ?? false
-                try filesystemBridge.unlink(parts: parts, isDir: isDir)
+                try filesystemBridge.unlink(parts: parts, isDir: isDir, shareId: shareId)
                 sendHostReply(id: id, resultObject: [:])
 
             case "fs.rename":
+                let shareId = params["shareId"] as? String
                 let oldParts = (params["oldParts"] as? [String]) ?? (params["from"] as? [String]) ?? []
                 let newParts = (params["newParts"] as? [String]) ?? (params["to"] as? [String]) ?? []
-                try filesystemBridge.rename(oldParts: oldParts, newParts: newParts)
+                try filesystemBridge.rename(oldParts: oldParts, newParts: newParts, shareId: shareId)
                 sendHostReply(id: id, resultObject: [:])
 
             // -- Native Disk Snapshot Store (`store.*`) --
@@ -1251,15 +1860,26 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         return nil
     }
 
-    private func sendHostReply(id: Int, resultObject: Any) {
+    private func sendHostReply(
+        id: Int,
+        resultObject: Any,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
         guard let data = try? JSONSerialization.data(withJSONObject: resultObject),
-              let resultJSON = String(data: data, encoding: .utf8) else { return }
-        sendHostReplyRaw(id: id, resultJSON: resultJSON)
+              let resultJSON = String(data: data, encoding: .utf8) else {
+            completion?(false)
+            return
+        }
+        sendHostReplyRaw(id: id, resultJSON: resultJSON, completion: completion)
     }
 
-    private func sendHostReplyRaw(id: Int, resultJSON: String) {
+    private func sendHostReplyRaw(
+        id: Int,
+        resultJSON: String,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
         let json = "{\"dir\":\"host-reply\",\"id\":\(id),\"result\":\(resultJSON)}"
-        deliverToWebView(json: json)
+        deliverToWebView(json: json, completion: completion)
     }
 
     private func sendHostError(id: Int, message: String, code: Int? = nil) {
@@ -1275,17 +1895,32 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         deliverToWebView(json: json)
     }
 
-    private func sendHostEvent(event: String, paramsData: Data) {
+    private func sendHostEvent(
+        event: String,
+        paramsData: Data,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
         let paramsJSON = String(decoding: paramsData, as: UTF8.self)
-        guard let eventJSON = try? JSONEncoder().encode(event) else { return }
+        guard let eventJSON = try? JSONEncoder().encode(event) else {
+            completion?(false)
+            return
+        }
         let eventStr = String(decoding: eventJSON, as: UTF8.self)
         let json = "{\"dir\":\"host-event\",\"event\":\(eventStr),\"params\":\(paramsJSON)}"
-        deliverToWebView(json: json)
+        deliverToWebView(json: json, completion: completion)
     }
 
-    private func deliverToWebView(json: String) {
-        Task { @MainActor [weak self] in
-            _ = try? await self?.webView?.evaluateJavaScript("window.__msbReceive(\(json));")
+    /// Deliver JSON to `window.__msbReceive` strictly in FIFO order on the main thread
+    /// and report whether WebKit accepted the JavaScript evaluation.
+    private func deliverToWebView(json: String, completion: (@Sendable (Bool) -> Void)? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let wv = self.webView else {
+                completion?(false)
+                return
+            }
+            wv.evaluateJavaScript("window.__msbReceive(\(json));") { _, error in
+                completion?(error == nil)
+            }
         }
     }
 
@@ -1297,9 +1932,22 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         let json = String(decoding: encoded, as: UTF8.self)
 
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, any Error>) in
-            Task {
-                await state.registerPending(id: id, continuation: cont)
-                deliverToWebView(json: json)
+            Task { [weak self] in
+                guard let self else {
+                    cont.resume(throwing: MicrosandboxError.runtime("WKWebViewEngine deallocated"))
+                    return
+                }
+                await self.state.registerPending(id: id, continuation: cont)
+                self.deliverToWebView(json: json) { [weak self] delivered in
+                    if !delivered {
+                        Task {
+                            await self?.state.rejectPending(
+                                id: id,
+                                error: MicrosandboxError.runtime("WKWebView failed to deliver RPC `\(method)`")
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1311,6 +1959,56 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
     ) async throws -> Result {
         let data = try await callRPC(method: method, params: params)
         return try decoder.decode(Result.self, from: data)
+    }
+
+    /// Send a raw `msb.v1` JSON-RPC request with pre-encoded JSON params and
+    /// return the raw JSON result string. Used by ``RustBridgeClient`` when
+    /// `sdk/rust`'s `BridgeContext` drives this ``WKWebViewEngine``.
+    public func callRawRPC(method: String, paramsJSON: String) async throws -> String {
+        try await start()
+        let id = await state.allocateRpcId()
+        let methodBytes = try JSONEncoder().encode(method)
+        let methodLit = String(decoding: methodBytes, as: UTF8.self)
+        let trimmed = paramsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        let paramsLit = trimmed.isEmpty ? "{}" : trimmed
+        let json = "{\"id\":\(id),\"method\":\(methodLit),\"params\":\(paramsLit)}"
+
+        let data: Data = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, any Error>) in
+            Task { [weak self] in
+                guard let self else {
+                    cont.resume(throwing: MicrosandboxError.runtime("WKWebViewEngine deallocated"))
+                    return
+                }
+                await self.state.registerPending(id: id, continuation: cont)
+                self.deliverToWebView(json: json) { [weak self] delivered in
+                    if !delivered {
+                        Task {
+                            await self?.state.rejectPending(
+                                id: id,
+                                error: MicrosandboxError.runtime("WKWebView failed to deliver RPC `\(method)`")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Create a ``RustBridgeClient`` whose `sdk/rust` `BridgeContext` calls
+    /// directly into this ``WKWebViewEngine`` over `NativeBridgeTransport`.
+    public func makeRustBridgeClient() throws -> RustBridgeClient {
+        try RustBridgeClient { [self] method, paramsJSON in
+            try blockingAwait {
+                try await self.callRawRPC(method: method, paramsJSON: paramsJSON)
+            }
+        }
+    }
+
+    /// Wrap this ``WKWebViewEngine`` in a ``RustBackedSandboxEngine`` so
+    /// sandbox and volume lifecycle calls run through `sdk/rust`'s `BridgeContext`.
+    public func makeRustBackedEngine() throws -> RustBackedSandboxEngine {
+        try RustBackedSandboxEngine(wrapping: self)
     }
 
     // MARK: - SandboxEngine Conformance
@@ -1600,7 +2298,7 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
             capturedCont = cont
         }
         if let cont = capturedCont {
-            await state.registerStream(streamId: streamId, continuation: cont)
+            streamRegistry.register(streamId: streamId, continuation: cont)
         }
 
         let control = ExecStreamControl(

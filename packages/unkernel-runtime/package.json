@@ -11,6 +11,7 @@
   "files": [
     "dist",
     "assets",
+    "wasm",
     "README.md"
   ],
   "exports": {
@@ -38,10 +39,20 @@
       "types": "./dist/webview-host.d.ts",
       "import": "./dist/webview-host.js"
     },
+    "./wasm-core": {
+      "types": "./dist/wasm-core.d.ts",
+      "import": "./dist/wasm-core.js"
+    },
+    "./wasm": {
+      "types": "./wasm/microsandbox_wasm.d.ts",
+      "import": "./wasm/microsandbox_wasm.js"
+    },
+    "./wasm/microsandbox_wasm_bg.wasm": "./wasm/microsandbox_wasm_bg.wasm",
     "./agentd-aarch64": "./assets/agentd-aarch64"
   },
   "scripts": {
     "prepare:assets": "node scripts/prepare-assets.mjs",
+    "build:wasm": "node scripts/build-wasm-core.mjs",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "npm run build && node --test tests/*.test.mjs"

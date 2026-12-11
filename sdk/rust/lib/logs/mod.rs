@@ -61,9 +61,12 @@
 mod cursor;
 #[cfg(feature = "local")]
 mod logger;
+#[cfg(feature = "local")]
 mod parser;
+#[cfg(feature = "local")]
 mod stream;
 mod types;
+#[cfg(feature = "local")]
 mod watch;
 
 pub use cursor::{LogCursor, LogCursorParseError};
@@ -72,10 +75,10 @@ pub use logger::{RegisteredSandboxLogger, SandboxLogger};
 pub use microsandbox_protocol::core::InitFailureReason;
 #[cfg(feature = "local")]
 pub use microsandbox_runtime::boot_error::{BootError, BootErrorStage};
-pub use stream::{LogStreamOptions, LogStreamStart};
 #[cfg(not(feature = "local"))]
 pub use types::{BootError, BootErrorStage};
-pub use types::{LogEntry, LogOptions, LogSource};
+pub use types::{LogEntry, LogOptions, LogSource, LogStreamOptions, LogStreamStart};
+#[cfg(feature = "local")]
 pub use watch::{LogRegistration, LogRegistry, RegistryStatsSnapshot};
 
 #[cfg(feature = "local")]

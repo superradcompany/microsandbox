@@ -2846,6 +2846,7 @@ public final class SandboxBuilder: @unchecked Sendable {
     /// Create and boot a new ``Sandbox``.
     public func create() async throws -> Sandbox {
         let cfg = build()
+        _ = try RustCore.buildSandboxConfig(cfg)
         let engine = try resolvedEngine()
         let created = try await engine.createSandbox(config: cfg)
         return Sandbox(
@@ -2860,6 +2861,7 @@ public final class SandboxBuilder: @unchecked Sendable {
     /// Connect to an existing running sandbox with the same name, or create it if absent.
     public func connectOrCreate() async throws -> Sandbox {
         let cfg = build()
+        _ = try RustCore.buildSandboxConfig(cfg)
         let engine = try resolvedEngine()
         if let existing = try await engine.findRunningSandbox(name: cfg.name) {
             return Sandbox(
@@ -2883,6 +2885,7 @@ public final class SandboxBuilder: @unchecked Sendable {
     /// Resume a previously suspended sandbox from a native snapshot ID.
     public func resume(snapshotId: String) async throws -> Sandbox {
         let cfg = build()
+        _ = try RustCore.buildSandboxConfig(cfg)
         let engine = try resolvedEngine()
         let resumed = try await engine.resumeSandbox(config: cfg, snapshotId: snapshotId)
         return Sandbox(

@@ -67,7 +67,8 @@ import {
   startExecStream,
 } from "./exec.js";
 import { SandboxFsOps } from "./fs.js";
-import { isBrowserRuntime, resolveAgentdBytes, resolveImageDisk } from "./images.js";
+import { hasLocalFileReader, isBrowserRuntime, resolveAgentdBytes, resolveImageDisk } from "./images.js";
+import { buildSandboxConfigRust, isRustCoreReady } from "./wasm-core.js";
 import { buildAgentdInitrd } from "./initrd.js";
 import { MemoryShare, serveP9Shares, type P9ServerHandle } from "./p9-server.js";
 import {
@@ -224,14 +225,45 @@ function isIpv4Literal(host: string): boolean {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
 }
 
+function parseIpv4(host: string): number | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  let out = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    out = ((out << 8) | n) >>> 0;
+  }
+  return out;
+}
+
+function matchIpv4Cidr(host: string, cidr: string): boolean {
+  const slash = cidr.indexOf("/");
+  if (slash < 0) return false;
+  const ipNum = parseIpv4(host);
+  const netNum = parseIpv4(cidr.slice(0, slash));
+  const prefix = Number(cidr.slice(slash + 1));
+  if (ipNum === null || netNum === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
+    return false;
+  }
+  if (prefix === 0) return true;
+  const mask = (0xffffffff << (32 - prefix)) >>> 0;
+  return ((ipNum & mask) >>> 0) === ((netNum & mask) >>> 0);
+}
+
 function evaluateNetworkPolicyWithOutcome(
   policy: BuiltNetworkPolicy,
   host: string,
   port: number,
+  protocol: "tcp" | "udp" = "tcp",
 ): { matched: boolean; allow: boolean } {
   const normalizedHost = host.toLowerCase();
   for (const rule of policy.rules) {
     if (rule.direction !== "egress" && rule.direction !== "any") continue;
+    if (rule.protocols && rule.protocols.length > 0 && !rule.protocols.includes(protocol)) {
+      continue;
+    }
     if (rule.ports.length > 0 && !rule.ports.some((p) => port >= p.start && port <= p.end)) {
       continue;
     }
@@ -244,19 +276,30 @@ function evaluateNetworkPolicyWithOutcome(
       matched = normalizedHost === suf || normalizedHost.endsWith(`.${suf}`);
     } else if (d.kind === "ip" && d.ip) {
       matched = normalizedHost === d.ip.toLowerCase();
+    } else if (d.kind === "cidr" && d.cidr) {
+      matched = matchIpv4Cidr(normalizedHost, d.cidr);
     } else if (d.kind === "group") {
-      const isLoopback = normalizedHost === "localhost" || normalizedHost === "127.0.0.1" || normalizedHost === "::1";
+      const isLoopback =
+        normalizedHost === "localhost" ||
+        normalizedHost === "::1" ||
+        matchIpv4Cidr(normalizedHost, "127.0.0.0/8");
       const isPrivate =
-        /^10\./.test(normalizedHost) ||
-        /^192\.168\./.test(normalizedHost) ||
-        /^172\.(1[6-9]|2\d|3[01])\./.test(normalizedHost);
+        matchIpv4Cidr(normalizedHost, "10.0.0.0/8") ||
+        matchIpv4Cidr(normalizedHost, "172.16.0.0/12") ||
+        matchIpv4Cidr(normalizedHost, "192.168.0.0/16");
       const isMeta = normalizedHost === "169.254.169.254" || normalizedHost === "metadata.google.internal";
-      const isLinkLocal = /^169\.254\./.test(normalizedHost);
+      const isLinkLocal = matchIpv4Cidr(normalizedHost, "169.254.0.0/16");
+      const isMulticast = matchIpv4Cidr(normalizedHost, "224.0.0.0/4");
+      const isHost = isLoopback || normalizedHost === "10.0.2.2";
+      const isLocal = isLoopback || isPrivate || isLinkLocal || isMeta || isHost;
       if (d.group === "loopback") matched = isLoopback;
       else if (d.group === "private") matched = isPrivate;
       else if (d.group === "meta") matched = isMeta;
       else if (d.group === "linkLocal") matched = isLinkLocal;
-      else if (d.group === "public") matched = !isLoopback && !isPrivate && !isMeta && !isLinkLocal;
+      else if (d.group === "multicast") matched = isMulticast;
+      else if (d.group === "host") matched = isHost;
+      else if (d.group === "local") matched = isLocal;
+      else if (d.group === "public") matched = !isLocal && !isMulticast;
     }
     if (matched) {
       return { matched: true, allow: rule.action === "allow" };
@@ -265,25 +308,50 @@ function evaluateNetworkPolicyWithOutcome(
   return { matched: false, allow: policy.defaultEgress === "allow" };
 }
 
-function evaluateNetworkPolicy(policy: BuiltNetworkPolicy, host: string, port: number): boolean {
-  return evaluateNetworkPolicyWithOutcome(policy, host, port).allow;
+function evaluateNetworkPolicy(
+  policy: BuiltNetworkPolicy,
+  host: string,
+  port: number,
+  protocol: "tcp" | "udp" = "tcp",
+): boolean {
+  return evaluateNetworkPolicyWithOutcome(policy, host, port, protocol).allow;
 }
 
 function wrapNetBackendWithPolicy(inner: NetBackend, policy: BuiltNetworkPolicy): NetBackend {
-  // Track allowed domain -> resolved IP mappings so TCP connects to the
+  // Track allowed domain -> resolved IP mappings so TCP/UDP connects to the
   // resolved IPv4 address inherit domain allow rules while still honoring
-  // explicit IP/group deny rules (DNS rebinding protection).
+  // explicit IP/CIDR/group deny rules (DNS rebinding protection).
   const ipToAllowedDomains = new Map<string, Set<string>>();
+
+  const isEndpointAllowed = (host: string, port: number, protocol: "tcp" | "udp"): boolean => {
+    const direct = evaluateNetworkPolicyWithOutcome(policy, host, port, protocol);
+    if (direct.matched) return direct.allow;
+    if (isIpv4Literal(host)) {
+      const domains = ipToAllowedDomains.get(host);
+      if (domains) {
+        for (const domain of domains) {
+          if (evaluateNetworkPolicy(policy, domain, port, protocol)) {
+            return true;
+          }
+        }
+      }
+    }
+    return direct.allow;
+  };
 
   return {
     async lookup(name: string): Promise<string[]> {
-      if (!evaluateNetworkPolicy(policy, name, 443) && !evaluateNetworkPolicy(policy, name, 80)) {
+      if (
+        !evaluateNetworkPolicy(policy, name, 443, "tcp") &&
+        !evaluateNetworkPolicy(policy, name, 80, "tcp") &&
+        !evaluateNetworkPolicy(policy, name, 53, "udp")
+      ) {
         return [];
       }
       const addrs = inner.lookup ? await inner.lookup(name) : [];
       const filtered: string[] = [];
       for (const ip of addrs) {
-        const ipCheck = evaluateNetworkPolicyWithOutcome(policy, ip, 443);
+        const ipCheck = evaluateNetworkPolicyWithOutcome(policy, ip, 443, "tcp");
         if (ipCheck.matched && !ipCheck.allow) continue;
         let domains = ipToAllowedDomains.get(ip);
         if (!domains) {
@@ -296,20 +364,7 @@ function wrapNetBackendWithPolicy(inner: NetBackend, policy: BuiltNetworkPolicy)
       return filtered;
     },
     connect(addr: { host: string; port: number }, events) {
-      const direct = evaluateNetworkPolicyWithOutcome(policy, addr.host, addr.port);
-      let allowed = direct.allow;
-      if (!direct.matched && isIpv4Literal(addr.host)) {
-        const domains = ipToAllowedDomains.get(addr.host);
-        if (domains) {
-          for (const domain of domains) {
-            if (evaluateNetworkPolicy(policy, domain, addr.port)) {
-              allowed = true;
-              break;
-            }
-          }
-        }
-      }
-      if (!allowed) {
+      if (!isEndpointAllowed(addr.host, addr.port, "tcp")) {
         queueMicrotask(() => {
           events.onClose(new Error(`network policy denied egress to ${addr.host}:${addr.port}`));
         });
@@ -324,8 +379,54 @@ function wrapNetBackendWithPolicy(inner: NetBackend, policy: BuiltNetworkPolicy)
       }
       return inner.connect(addr, events);
     },
-    udp: inner.udp?.bind(inner),
+    udp: inner.udp
+      ? (addr, events) => {
+          if (!isEndpointAllowed(addr.host, addr.port, "udp")) {
+            queueMicrotask(() => {
+              events.onClose(
+                Object.assign(
+                  new Error(`network policy denied UDP egress to ${addr.host}:${addr.port}`),
+                  { code: "ECONNREFUSED" },
+                ),
+              );
+            });
+            return { send() {}, close() {} };
+          }
+          return inner.udp!(addr, events);
+        }
+      : undefined,
     close: inner.close?.bind(inner),
+  };
+}
+
+function createDropAllNetBackend(): NetBackend {
+  return {
+    async lookup() {
+      return [];
+    },
+    connect(addr, events) {
+      queueMicrotask(() => {
+        events.onClose(new Error(`network disabled (${addr.host}:${addr.port})`));
+      });
+      return {
+        buffered: 0,
+        write() {},
+        end() {},
+        pause() {},
+        resume() {},
+        destroy() {},
+      };
+    },
+    udp(addr, events) {
+      queueMicrotask(() => {
+        events.onClose(
+          Object.assign(new Error(`network disabled (${addr.host}:${addr.port})`), {
+            code: "ECONNREFUSED",
+          }),
+        );
+      });
+      return { send() {}, close() {} };
+    },
   };
 }
 
@@ -681,9 +782,18 @@ export class SandboxBuilder {
   }
   restore(snapshot: KernelSnapshot): this { this.opts.restore = snapshot; return this; }
 
-  /** Build the immutable, wire-serializable `SandboxConfig` without starting the VM. */
+  /**
+   * Build the immutable, wire-serializable `SandboxConfig` without starting the VM.
+   *
+   * When the compiled `sdk/wasm` Rust core is initialized (or auto-loadable in Node),
+   * validates every field, name, hostname, and `NetworkPolicy` rule through `sdk/rust`.
+   */
   async build(): Promise<SandboxConfig> {
-    return this.buildSync();
+    const cfg = this.buildSync();
+    if (isRustCoreReady() || hasLocalFileReader()) {
+      await buildSandboxConfigRust(cfg);
+    }
+    return cfg;
   }
 
   /** @internal */
@@ -956,6 +1066,11 @@ export class Sandbox implements AsyncDisposable {
   static restoreFrom(snapshot: Snapshot): RestoreBuilder<Sandbox> {
     return new RestoreBuilder<Sandbox>(snapshot, async (snap, overrides: RestoreOverrides) => {
       const baseCfg = snap.metadata.config;
+      const resolvedOverridePolicy: BuiltNetworkPolicy | undefined = overrides.networkPolicy
+        ? "build" in overrides.networkPolicy && typeof overrides.networkPolicy.build === "function"
+          ? overrides.networkPolicy.build()
+          : (overrides.networkPolicy as unknown as BuiltNetworkPolicy)
+        : undefined;
       const mergedCfg: SandboxConfig = {
         ...baseCfg,
         name: overrides.name ?? `${baseCfg.name}-restored`,
@@ -970,6 +1085,11 @@ export class Sandbox implements AsyncDisposable {
         memoryMib: overrides.memoryMib ?? baseCfg.memoryMib,
         maxCpus: overrides.maxCpus ?? baseCfg.maxCpus,
         maxMemoryMib: overrides.maxMemoryMib ?? baseCfg.maxMemoryMib,
+        network: {
+          ...baseCfg.network,
+          enabled: overrides.disableNetwork ? false : baseCfg.network.enabled,
+          ...(resolvedOverridePolicy ? { policy: resolvedOverridePolicy } : {}),
+        },
         security: overrides.security ?? baseCfg.security,
         maxDurationSeconds: overrides.maxDurationSeconds ?? baseCfg.maxDurationSeconds,
         idleTimeoutSeconds: overrides.idleTimeoutSeconds ?? baseCfg.idleTimeoutSeconds,
@@ -987,7 +1107,12 @@ export class Sandbox implements AsyncDisposable {
         image: sourceRec?.options.image ?? baseCfg.image,
         config: mergedCfg,
       };
-      if (overrides.disableNetwork) baseOpts.net = undefined;
+      if (overrides.disableNetwork) {
+        // Unkernel requires the restored VM to keep the same PCI device topology as
+        // the snapshot. If the parent snapshot had virtio-net attached, keep a
+        // zero-egress drop-all backend so the guest cannot reach the host network.
+        baseOpts.net = baseCfg.network.enabled ? createDropAllNetBackend() : undefined;
+      }
       return Sandbox.resume(baseOpts, snap.store, snap.storeKey, mergedCfg);
     });
   }
@@ -1170,8 +1295,15 @@ export class Sandbox implements AsyncDisposable {
             ? registeredDefaultNetFactory()
             : { kind: "net", backend: { kind: "direct" } }
           : undefined))
-      : undefined;
-    if (effectiveNet && !isNetSpec(effectiveNet) && config.network.policy) {
+      : isRestore && options.net
+        ? options.net
+        : undefined;
+    if (effectiveNet && config.network.policy) {
+      if (isNetSpec(effectiveNet)) {
+        throw new UnsupportedError(
+          "NetworkPolicy enforcement requires a JS NetBackend (native bridge or Node direct backend); raw NetSpec backends cannot enforce policy rules",
+        );
+      }
       effectiveNet = wrapNetBackendWithPolicy(effectiveNet, config.network.policy);
     }
 
@@ -1274,6 +1406,7 @@ export class Sandbox implements AsyncDisposable {
           dir_mounts: dirMounts,
           file_mounts: fileMounts,
           hostname: config.hostname,
+          security_profile: config.security === "restricted" ? "restricted" : "default",
         };
         if (effectiveNet) {
           bootstrap.network = {

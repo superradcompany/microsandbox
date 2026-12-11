@@ -23,6 +23,10 @@ impl VolumeId {
         Self(format!("remote:{id}"))
     }
 
+    pub(crate) fn bridge(id: &str) -> Self {
+        Self(format!("bridge:{id}"))
+    }
+
     /// Borrow the opaque identity string.
     pub fn as_str(&self) -> &str {
         &self.0

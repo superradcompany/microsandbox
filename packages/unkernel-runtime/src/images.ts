@@ -45,6 +45,24 @@ export function registerLocalFileReader(reader: LocalFileReader): void {
   registeredLocalFileReader = reader;
 }
 
+/**
+ * Read a `file:` URL using the Node reader registered by `@microsandbox/unkernel/node`,
+ * or return `null` in browser runtimes.
+ *
+ * @internal
+ */
+export async function readLocalFileIfRegistered(url: URL): Promise<Uint8Array | null> {
+  if (!registeredLocalFileReader || url.protocol !== "file:") {
+    return null;
+  }
+  return registeredLocalFileReader(url);
+}
+
+/** Return `true` if a local Node file reader has been registered. @internal */
+export function hasLocalFileReader(): boolean {
+  return registeredLocalFileReader !== null;
+}
+
 /** Return `true` when running inside a browser window with Web Worker support. */
 export function isBrowserRuntime(): boolean {
   return typeof globalThis.window !== "undefined" && typeof globalThis.Worker !== "undefined";

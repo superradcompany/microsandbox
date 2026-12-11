@@ -182,6 +182,7 @@ public final class VolumeBuilder: @unchecked Sendable {
 
     public func create() async throws -> Volume {
         let req = build()
+        _ = try RustCore.buildVolumeConfig(req)
         let engine = try withLock({ _engine }) ?? Sandbox.requireDefaultEngine()
         let info = try await engine.createVolume(req)
         return Volume(info: info, engine: engine)

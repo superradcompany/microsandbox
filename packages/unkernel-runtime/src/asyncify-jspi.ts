@@ -218,7 +218,14 @@ export function installAsyncifyJspiPolyfill(opts: { force?: boolean } = {}): boo
       }
       const ex = ctx.exports;
       const memory = ctx.memory;
-      const scratchAddr = (memory.buffer.byteLength - SCRATCH_SIZE) & ~15;
+      const scratchAddr = ((memory.buffer.byteLength - SCRATCH_SIZE) & ~15) >>> 0;
+      if (memory.buffer.byteLength < SCRATCH_SIZE || scratchAddr + SCRATCH_SIZE > memory.buffer.byteLength) {
+        return Promise.reject(
+          new RangeError(
+            `Asyncify linear memory (${memory.buffer.byteLength} bytes) is incompatible with scratch window`,
+          ),
+        );
+      }
 
       const fiber: AsyncifyFiber = {
         scratchAddr,
@@ -258,41 +265,55 @@ export function installAsyncifyJspiPolyfill(opts: { force?: boolean } = {}): boo
             return;
           }
 
-          const state = ex.asyncify_get_state();
-          if (state === 1) {
-            ex.asyncify_stop_unwind();
-            const dv = new DataView(memory.buffer);
-            const endPtr = dv.getInt32(scratchAddr, true);
-            const usedBytes = Math.max(8, endPtr - scratchAddr);
-            const memU8 = new Uint8Array(memory.buffer);
-            fiber.savedStack = memU8.slice(scratchAddr, scratchAddr + usedBytes);
-            if (fiber.savedHostBytes) {
-              memU8.set(fiber.savedHostBytes, scratchAddr);
-              fiber.savedHostBytes = null;
+          try {
+            const state = ex.asyncify_get_state();
+            if (state === 1) {
+              ex.asyncify_stop_unwind();
+              const dv = new DataView(memory.buffer);
+              const endPtr = dv.getUint32(scratchAddr, true);
+              const usedBytes = endPtr - scratchAddr;
+              if (usedBytes < 8 || usedBytes > SCRATCH_SIZE) {
+                if (fiber.savedHostBytes) {
+                  new Uint8Array(memory.buffer).set(fiber.savedHostBytes, scratchAddr);
+                  fiber.savedHostBytes = null;
+                }
+                throw new RangeError(
+                  `Asyncify unwind stack overflow or corruption (used ${usedBytes} bytes, limit ${SCRATCH_SIZE})`,
+                );
+              }
+              const memU8 = new Uint8Array(memory.buffer);
+              fiber.savedStack = memU8.slice(scratchAddr, scratchAddr + usedBytes);
+              if (fiber.savedHostBytes) {
+                memU8.set(fiber.savedHostBytes, scratchAddr);
+                fiber.savedHostBytes = null;
+              }
+              const promise = fiber.pendingPromise;
+              fiber.pendingPromise = null;
+              activeFiber = prevFiber;
+
+              if (promise) {
+                promise.then(
+                  (val) => {
+                    fiber.resumeValue = val;
+                    fiber.hasError = false;
+                    step(true);
+                  },
+                  (err) => {
+                    fiber.resumeError = err;
+                    fiber.hasError = true;
+                    step(true);
+                  },
+                );
+              }
+              return;
             }
-            const promise = fiber.pendingPromise;
-            fiber.pendingPromise = null;
+
             activeFiber = prevFiber;
-
-            if (promise) {
-              promise.then(
-                (val) => {
-                  fiber.resumeValue = val;
-                  fiber.hasError = false;
-                  step(true);
-                },
-                (err) => {
-                  fiber.resumeError = err;
-                  fiber.hasError = true;
-                  step(true);
-                },
-              );
-            }
-            return;
+            resolve(ret);
+          } catch (postErr) {
+            activeFiber = prevFiber;
+            reject(postErr);
           }
-
-          activeFiber = prevFiber;
-          resolve(ret);
         }
 
         step(false);

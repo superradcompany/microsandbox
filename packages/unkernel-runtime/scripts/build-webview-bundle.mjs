@@ -70,8 +70,14 @@ const html = `<!doctype html>
 `;
 writeFileSync(join(outDir, "index.html"), html);
 
+const allowMissing = process.argv.includes("--allow-missing-assets");
+
 const wasmSrc = resolve(pkgDir, "node_modules/unkernel/dist/unkernel.wasm");
-if (existsSync(wasmSrc)) {
+if (!existsSync(wasmSrc)) {
+  if (!allowMissing) {
+    throw new Error(`Missing required unkernel.wasm at ${wasmSrc}`);
+  }
+} else {
   copyFileSync(wasmSrc, join(outDir, "unkernel.wasm"));
   const asyncifyDest = join(outDir, "unkernel-asyncify.wasm");
   try {
@@ -96,7 +102,12 @@ if (existsSync(wasmSrc)) {
       ],
       { stdio: "inherit" },
     );
-  } catch {
+  } catch (err) {
+    if (!allowMissing) {
+      throw new Error(
+        `Failed to build required unkernel-asyncify.wasm via wasm-opt (pass --allow-missing-assets to bypass): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     console.warn("warning: wasm-opt not available; skipping unkernel-asyncify.wasm (iOS/macOS <= 26 fallback)");
   }
 }
@@ -107,6 +118,10 @@ const agentdCandidates = [
 const agentdSrc = agentdCandidates.find((p) => existsSync(p));
 if (agentdSrc) {
   copyFileSync(agentdSrc, join(outDir, "agentd-aarch64"));
+} else if (!allowMissing) {
+  throw new Error(
+    `Missing required agentd-aarch64 binary (checked: ${agentdCandidates.join(", ")})`,
+  );
 }
 
 console.log(`Built WebView runtime bundle -> ${outDir}`);

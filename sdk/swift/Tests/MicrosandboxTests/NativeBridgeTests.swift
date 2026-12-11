@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 @testable import Microsandbox
 
@@ -252,5 +253,265 @@ struct NativeBridgeTests {
         engine.handleIncomingMessageData(try JSONSerialization.data(withJSONObject: readyMsg))
 
         await engine.shutdown()
+    }
+
+    @Test("HostFilesystemBridge enforces per-share readonly permissions, non-destructive rename, and strict unlink")
+    func hostFilesystemBridgeReadonlyAndShareIsolation() throws {
+        let defaultRoot = try makeTempDir("msb-default-share")
+        let roRoot = try makeTempDir("msb-ro-share")
+        let snapDir = try makeTempDir("msb-snap-symlink")
+        let outside = try makeTempDir("msb-snap-outside")
+        defer {
+            try? FileManager.default.removeItem(at: defaultRoot)
+            try? FileManager.default.removeItem(at: roRoot)
+            try? FileManager.default.removeItem(at: snapDir)
+            try? FileManager.default.removeItem(at: outside)
+        }
+
+        try Data("readonly-seed".utf8).write(to: roRoot.appendingPathComponent("seed.txt"))
+        let bridge = HostFilesystemBridge(shareRoot: defaultRoot)
+        bridge.registerShare(id: "ro", root: roRoot, readonly: true)
+        bridge.registerShare(id: "rw", root: defaultRoot, readonly: false)
+
+        // Read succeeds on ro share, while all mutating operations fail with EROFS.
+        #expect(try bridge.stat(parts: ["seed.txt"], shareId: "ro").size == 13)
+        #expect(throws: POSIXError.self) { try bridge.mkdir(parts: ["sub"], shareId: "ro") }
+        #expect(throws: POSIXError.self) { try bridge.unlink(parts: ["seed.txt"], isDir: false, shareId: "ro") }
+        #expect(throws: POSIXError.self) { try bridge.rename(oldParts: ["seed.txt"], newParts: ["x.txt"], shareId: "ro") }
+        #expect(throws: POSIXError.self) {
+            try bridge.open(
+                parts: ["new.txt"],
+                read: false,
+                write: true,
+                create: true,
+                truncate: false,
+                append: false,
+                shareId: "ro"
+            )
+        }
+        // Unknown shareId is rejected once shares are registered.
+        #expect(throws: POSIXError.self) { try bridge.stat(parts: [], shareId: "unregistered") }
+
+        // Failed rename must not destroy destination data.
+        try Data("keep-me".utf8).write(to: defaultRoot.appendingPathComponent("dest.txt"))
+        #expect(throws: POSIXError.self) {
+            try bridge.rename(oldParts: ["missing-src.txt"], newParts: ["dest.txt"], shareId: "rw")
+        }
+        #expect(try Data(contentsOf: defaultRoot.appendingPathComponent("dest.txt")) == Data("keep-me".utf8))
+
+        // unlink with isDir=false must not recursively delete a directory.
+        try bridge.mkdir(parts: ["keepdir"], shareId: "rw")
+        #expect(throws: POSIXError.self) { try bridge.unlink(parts: ["keepdir"], isDir: false, shareId: "rw") }
+        try bridge.unlink(parts: ["keepdir"], isDir: true, shareId: "rw")
+
+        // DiskSnapshotStore refuses symlinked snapshot files.
+        let secret = outside.appendingPathComponent("secret.bin")
+        try Data("secret".utf8).write(to: secret)
+        try FileManager.default.createSymbolicLink(
+            at: snapDir.appendingPathComponent("evil.msbsnap"),
+            withDestinationURL: secret
+        )
+        let store = DiskSnapshotStore(directory: snapDir)
+        #expect(throws: MicrosandboxError.self) { try store.load(id: "evil") }
+    }
+
+    @Test("HostNetworkBridge preserves byte-exact order under heavy pause/resume jitter and supports half-close")
+    func hostNetworkBridgePauseResumeStressAndHalfClose() async throws {
+        // Deterministic 2 MiB payload to stress multi-chunk TCP flow control + pause/resume.
+        let totalSize = 2 * 1024 * 1024
+        let expected: Data = {
+            var buf = Data(count: totalSize)
+            buf.withUnsafeMutableBytes { raw in
+                let ptr = raw.bindMemory(to: UInt8.self)
+                for i in 0..<totalSize {
+                    ptr[i] = UInt8((i &* 31 &+ (i >> 8)) & 0xFF)
+                }
+            }
+            return buf
+        }()
+
+        // Start a real loopback TCP server that waits for client half-close ("GET\n" + FIN),
+        // then streams the full 2 MiB payload and sends a clean TCP FIN.
+        final class ServerHolder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var conns: [NWConnection] = []
+            func retain(_ conn: NWConnection) { lock.withLock { conns.append(conn) } }
+            func cancelAll() {
+                let all = lock.withLock { () -> [NWConnection] in
+                    let c = conns
+                    conns.removeAll()
+                    return c
+                }
+                for c in all { c.cancel() }
+            }
+        }
+        let serverHolder = ServerHolder()
+        defer { serverHolder.cancelAll() }
+
+        let serverQueue = DispatchQueue(label: "test.msb.tcp.server")
+        let listener = try NWListener(using: .tcp, on: .any)
+        let portReady = AsyncStream<UInt16> { cont in
+            listener.stateUpdateHandler = { state in
+                if case .ready = state, let port = listener.port?.rawValue {
+                    cont.yield(port)
+                    cont.finish()
+                }
+            }
+            listener.newConnectionHandler = { serverConn in
+                serverHolder.retain(serverConn)
+                serverConn.start(queue: serverQueue)
+                @Sendable func readUntilFin(acc: Data) {
+                    serverConn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, _ in
+                        var next = acc
+                        if let data { next.append(data) }
+                        if isComplete {
+                            // Half-close worked! Now stream the entire 2 MiB payload + clean FIN (no premature RST).
+                            serverConn.send(content: expected, completion: .contentProcessed { _ in
+                                serverConn.send(
+                                    content: nil,
+                                    contentContext: .finalMessage,
+                                    isComplete: true,
+                                    completion: .contentProcessed { _ in }
+                                )
+                            })
+                        } else {
+                            readUntilFin(acc: next)
+                        }
+                    }
+                }
+                readUntilFin(acc: Data())
+            }
+            listener.start(queue: serverQueue)
+        }
+        defer { listener.cancel() }
+
+        var listenPort: UInt16 = 0
+        for await p in portReady { listenPort = p; break }
+        #expect(listenPort > 0)
+
+        final class Collector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var received = Data()
+            private var connected = false
+            private var ended = false
+            private var drained = 0
+            private var chunkCount = 0
+            private var bridgeRef: HostNetworkBridge?
+            private var doneContinuation: AsyncStream<Void>.Continuation?
+
+            func setBridge(_ bridge: HostNetworkBridge) {
+                lock.withLock { bridgeRef = bridge }
+            }
+
+            func setDoneContinuation(_ cont: AsyncStream<Void>.Continuation) {
+                lock.withLock { doneContinuation = cont }
+            }
+
+            func markConnected() { lock.withLock { connected = true } }
+            func markDrained() { lock.withLock { drained += 1 } }
+            func markEnded() {
+                let cont = lock.withLock { () -> AsyncStream<Void>.Continuation? in
+                    ended = true
+                    let c = doneContinuation
+                    doneContinuation = nil
+                    return c
+                }
+                cont?.yield(())
+                cont?.finish()
+            }
+            func markClosed() {
+                let cont = lock.withLock { () -> AsyncStream<Void>.Continuation? in
+                    let c = doneContinuation
+                    doneContinuation = nil
+                    return c
+                }
+                cont?.yield(())
+                cont?.finish()
+            }
+            func appendChunk(_ chunk: Data) -> (Int, HostNetworkBridge?) {
+                lock.withLock {
+                    received.append(chunk)
+                    chunkCount += 1
+                    return (chunkCount, bridgeRef)
+                }
+            }
+            func snapshot() -> (connected: Bool, ended: Bool, drained: Int, data: Data) {
+                lock.withLock { (connected, ended, drained, received) }
+            }
+        }
+        let collector = Collector()
+        let doneStream = AsyncStream<Void> { cont in
+            collector.setDoneContinuation(cont)
+        }
+        let deliveryQueue = DispatchQueue(label: "test.msb.fake.webview")
+
+        let bridge = HostNetworkBridge { event, payloadData, completion in
+            // Simulate asynchronous WebKit evaluateJavaScript delivery + aggressive pause/resume cycling!
+            deliveryQueue.async {
+                let obj = (try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any]) ?? [:]
+                let connId = obj["connId"] as? Int ?? 0
+                switch event {
+                case "net.connected":
+                    collector.markConnected()
+                    completion(true)
+                case "net.drain":
+                    collector.markDrained()
+                    completion(true)
+                case "net.data":
+                    if let b64 = obj["data"] as? String, let chunk = Data(base64Encoded: b64) {
+                        let (c, b) = collector.appendChunk(chunk)
+                        // Trigger rapid overlapping pause + resume BEFORE completion fires!
+                        if c % 3 == 0 {
+                            b?.pause(connId: connId)
+                            deliveryQueue.asyncAfter(deadline: .now() + .milliseconds(1)) {
+                                b?.resume(connId: connId)
+                            }
+                        }
+                    }
+                    // Simulate slight async completion delay like WKWebView.evaluateJavaScript.
+                    deliveryQueue.asyncAfter(deadline: .now() + .microseconds(200)) {
+                        completion(true)
+                    }
+                case "net.end":
+                    completion(true)
+                    collector.markEnded()
+                case "net.close":
+                    completion(true)
+                    collector.markClosed()
+                default:
+                    completion(true)
+                }
+            }
+        }
+        collector.setBridge(bridge)
+        defer { bridge.closeAll() }
+
+        let connId = bridge.prepareConnect(host: "127.0.0.1", port: listenPort)
+        bridge.startConnection(connId: connId)
+        try bridge.write(connId: connId, data: Data("GET\n".utf8))
+        // Half-close write side; server must detect EOF and stream 2 MiB back!
+        bridge.end(connId: connId)
+
+        let finishedInTime = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                for await _ in doneStream { return true }
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        #expect(finishedInTime, "HostNetworkBridge stalled during 2 MiB pause/resume download")
+
+        let snap = collector.snapshot()
+        #expect(snap.connected)
+        #expect(snap.ended)
+        #expect(snap.drained >= 1)
+        #expect(snap.data.count == expected.count)
+        #expect(snap.data == expected, "Received TCP stream had corrupted or out-of-order bytes")
     }
 }

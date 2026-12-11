@@ -12,8 +12,8 @@ path = "lib/lib.rs"
 
 [features]
 default = []
-uds = ["microsandbox-protocol-client/uds"]
-named-pipe = ["microsandbox-protocol-client/named-pipe"]
+uds = ["microsandbox-protocol-client/uds", "tokio/net", "tokio/time"]
+named-pipe = ["microsandbox-protocol-client/named-pipe", "tokio/net", "tokio/time"]
 
 [dependencies]
 microsandbox-protocol.workspace = true
@@ -22,8 +22,8 @@ microsandbox-utils.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio = { version = "1.53.3", default-features = false, features = ["io-util", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", default-features = false, features = ["io", "rt"] }
 zeroize.workspace = true
 
 [dev-dependencies]

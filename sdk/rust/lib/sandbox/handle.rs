@@ -148,6 +148,31 @@ impl SandboxRecord {
         })
     }
 
+    /// Build a record from a bridge-backed portable/mobile runtime observation.
+    pub(crate) fn from_bridge(
+        backend: Arc<dyn Context>,
+        db_id: i32,
+        name: String,
+        status: SandboxStatus,
+        config_json: String,
+        created_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Self {
+        Self {
+            backend,
+            inner: SandboxRecordInner::Local(SandboxRecordLocalState {
+                db_id,
+                status,
+                config_json,
+                caller_config_overrides_json: None,
+                active_config_json: None,
+                created_at,
+                updated_at: created_at,
+                pid: None,
+            }),
+            name,
+        }
+    }
+
     /// Unique name identifying this sandbox.
     pub fn name(&self) -> &str {
         &self.name

@@ -47,6 +47,8 @@ members = [
     "sdk/node-ts",
     "sdk/python",
     "sdk/go/native",
+    "sdk/uniffi",
+    "sdk/wasm",
 ]
 
 [workspace.package]
@@ -82,6 +84,15 @@ codegen-units = 1
 lto = true
 strip = true
 panic = "abort"
+
+# Ultra-small release profile for Wasm (`/web`) and mobile (`sdk/uniffi`) SDKs.
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
 
 # CI artifacts exercise optimized code without paying the full release/LTO
 # cost. The release workflow remains the only place that uses `release`.

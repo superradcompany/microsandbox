@@ -3,10 +3,19 @@
 //! Contexts own shared configuration and transport state. Collections and builders
 //! retain that state without requiring callers to own an `Arc`.
 
+mod bridge;
+mod bridge_spec;
 #[cfg(feature = "cloud")]
 mod cloud;
 mod collections;
 mod dispatch;
+pub use bridge::{BridgeByteStream, BridgeContext, BridgeTransport};
+#[cfg(feature = "net")]
+pub use bridge_spec::parse_portable_network_policy;
+pub use bridge_spec::{
+    bridge_error_code, bridge_error_json, build_portable_sandbox_config,
+    build_portable_volume_config,
+};
 pub use collections::{Checkpoints, Sandboxes, Snapshots, Volumes};
 #[cfg(feature = "local")]
 pub(crate) mod local;

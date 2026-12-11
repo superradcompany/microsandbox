@@ -1,15 +1,21 @@
 //! Shared constants and utilities for the microsandbox project.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod copy;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod extent;
 pub mod format;
 pub mod log_text;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod private_file;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod process;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod process_lock;
 pub mod secret;
 pub mod size;
 pub mod ttl_reverse_index;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod wake_pipe;
 
 //--------------------------------------------------------------------------------------------------
@@ -168,12 +174,19 @@ pub fn metrics_registry_shm_name(home: &std::path::Path, registry_abi_version: u
 /// (db, sandboxes, cache, logs) per process without disturbing other
 /// `$HOME`-rooted tooling.
 pub fn resolve_home() -> std::path::PathBuf {
-    if let Some(path) = std::env::var_os("MSB_HOME").filter(|path| !path.is_empty()) {
-        return std::path::PathBuf::from(path);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(path) = std::env::var_os("MSB_HOME").filter(|path| !path.is_empty()) {
+            return std::path::PathBuf::from(path);
+        }
+        dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(BASE_DIR_NAME)
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(BASE_DIR_NAME)
+    #[cfg(target_arch = "wasm32")]
+    {
+        std::path::PathBuf::from(".").join(BASE_DIR_NAME)
+    }
 }
 
 /// Returns the platform-specific libkrunfw filename.

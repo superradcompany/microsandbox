@@ -729,6 +729,8 @@ async function handleP9Connection(conn: VsockConnection, sharesByTag: Map<string
           const share = sharesByTag.get(aname);
           if (!share) return replyError(tag, LINUX_ERRNO.ENOENT);
           const st = await share.stat([]);
+          const prev = fids.get(fid);
+          if (prev?.handle) await prev.handle.close().catch(() => {});
           fids.set(fid, { share, parts: [], handle: null, dirEntries: null });
           const w = new P9Writer(Tattach + 1, tag);
           w.qid(qidFromShareStat(st, []));
@@ -765,8 +767,14 @@ async function handleP9Connection(conn: VsockConnection, sharesByTag: Map<string
 
           if (wqids.length === nwname) {
             if (newfid !== fid) {
+              const prev = fids.get(newfid);
+              if (prev?.handle) await prev.handle.close().catch(() => {});
               fids.set(newfid, { share: entry.share, parts: cur, handle: null, dirEntries: null });
             } else {
+              if (entry.handle) {
+                await entry.handle.close().catch(() => {});
+                entry.handle = null;
+              }
               entry.parts = cur;
             }
           }
@@ -881,6 +889,7 @@ async function handleP9Connection(conn: VsockConnection, sharesByTag: Map<string
           const mode = r.u32();
           const entry = fids.get(dfid);
           if (!entry) return replyError(tag, LINUX_ERRNO.EBADF);
+          if (entry.share.readonly) return replyError(tag, LINUX_ERRNO.EROFS);
           const nextParts = [...entry.parts, name];
           await entry.share.mkdir(nextParts, mode);
           const st = await entry.share.stat(nextParts);
@@ -909,6 +918,7 @@ async function handleP9Connection(conn: VsockConnection, sharesByTag: Map<string
           const data = r.bytes(count);
           const entry = fids.get(fid);
           if (!entry || !entry.handle) return replyError(tag, LINUX_ERRNO.EBADF);
+          if (entry.share.readonly) return replyError(tag, LINUX_ERRNO.EROFS);
           const written = await entry.handle.write(offset, data);
           const w = new P9Writer(Twrite + 1, tag, 16);
           w.u32(written);
@@ -970,6 +980,7 @@ async function handleP9Connection(conn: VsockConnection, sharesByTag: Map<string
           const flags = r.u32();
           const entry = fids.get(dfid);
           if (!entry) return replyError(tag, LINUX_ERRNO.EBADF);
+          if (entry.share.readonly) return replyError(tag, LINUX_ERRNO.EROFS);
           await entry.share.unlink([...entry.parts, name], Boolean(flags & 0x200));
           return new P9Writer(Tunlinkat + 1, tag, 16).finish();
         }
@@ -983,6 +994,7 @@ async function handleP9Connection(conn: VsockConnection, sharesByTag: Map<string
           const newEntry = fids.get(newdfid);
           if (!oldEntry || !newEntry) return replyError(tag, LINUX_ERRNO.EBADF);
           if (oldEntry.share !== newEntry.share) return replyError(tag, LINUX_ERRNO.EROFS);
+          if (oldEntry.share.readonly || newEntry.share.readonly) return replyError(tag, LINUX_ERRNO.EROFS);
           await oldEntry.share.rename([...oldEntry.parts, oldname], [...newEntry.parts, newname]);
           return new P9Writer(Trenameat + 1, tag, 16).finish();
         }
@@ -1003,6 +1015,7 @@ async function handleP9Connection(conn: VsockConnection, sharesByTag: Map<string
           const symtgt = r.str();
           const entry = fids.get(fid);
           if (!entry || !entry.share.symlink) return replyError(tag, LINUX_ERRNO.EOPNOTSUPP);
+          if (entry.share.readonly) return replyError(tag, LINUX_ERRNO.EROFS);
           const nextParts = [...entry.parts, name];
           await entry.share.symlink(nextParts, symtgt);
           const st = await entry.share.stat(nextParts);
@@ -1082,6 +1095,7 @@ export function serveP9Shares(
   shares: Map<string, ShareBackend>,
 ): P9ServerHandle {
   const listener = vsock.listen(port);
+  const activeConns = new Set<VsockConnection>();
   let closed = false;
 
   const loop = (async () => {
@@ -1093,7 +1107,12 @@ export function serveP9Shares(
         break;
       }
       if (!conn) break;
-      void handleP9Connection(conn, shares).catch(() => {});
+      activeConns.add(conn);
+      void handleP9Connection(conn, shares)
+        .catch(() => {})
+        .finally(() => {
+          activeConns.delete(conn!);
+        });
     }
   })();
 
@@ -1101,6 +1120,14 @@ export function serveP9Shares(
     async close() {
       closed = true;
       listener.close();
+      for (const conn of activeConns) {
+        try {
+          conn.close();
+        } catch {
+          // ignore
+        }
+      }
+      activeConns.clear();
       await loop.catch(() => {});
     },
   };

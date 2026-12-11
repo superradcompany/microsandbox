@@ -1,0 +1,32 @@
+[package]
+name = "microsandbox-uniffi"
+description = "UniFFI and C-ABI bindings over the portable microsandbox Rust SDK for Swift (iOS/macOS), Kotlin (Android), and Dart (Flutter)."
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[lib]
+name = "microsandbox_uniffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+path = "lib/lib.rs"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "bin/uniffi_bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+# Only enabled when generating Swift / Kotlin bindings on the host; never linked into mobile binaries.
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+chrono.workspace = true
+futures.workspace = true
+microsandbox = { workspace = true, default-features = false, features = ["net"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.53.3", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time"] }
+uniffi = { version = "0.29", default-features = false, features = ["scaffolding-ffi-buffer-fns"] }

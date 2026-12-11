@@ -38,8 +38,17 @@ sdk/node-ts/npm/*/bin/
 sdk/node-ts/npm/*/lib/
 sdk/node-ts/npm/*/*.node
 
-# Staged aarch64 agentd payload for @microsandbox/unkernel-runtime — populated by prepare:assets.
+# Staged aarch64 agentd payload and compiled sdk/wasm core for @microsandbox/unkernel —
+# populated by `npm run prepare:assets` and `npm run build:wasm`.
 packages/unkernel-runtime/assets/
+packages/unkernel-runtime/wasm/
+
+# Compiled native UniFFI / C-ABI artifacts for mobile SDKs — populated by
+# `sdk/uniffi/scripts/build-ios-xcframework.sh` and `build-android-jnilibs.sh`.
+sdk/swift/MicrosandboxFFI.xcframework/
+sdk/kotlin/android/src/main/jniLibs/
+sdk/kotlin/.gradle/
+sdk/dart/.dart_tool/
 
 # Ruby SDK platform-gem build outputs — staged per-ABI binaries, packaged gems,
 # and the CI-only cargo patch config written by `rake cargo:patch_workspace`.

@@ -142,6 +142,20 @@ export { KiB, MiB, GiB, TiB, type Mebibytes } from "@microsandbox/types/size";
 
 // Additive browser, WebView & unkernel APIs
 export {
+  buildSandboxConfigRust,
+  buildVolumeConfigRust,
+  bundledWasmCoreJsUrl,
+  bundledWasmCoreUrl,
+  createRustBridgeClient,
+  initRustCore,
+  isRustCoreReady,
+  rustSdkVersion,
+  validateNetworkPolicyRust,
+  validateSandboxNameRust,
+  type RustBridgeClient,
+  type RustBridgeRpcCallback,
+} from "./wasm-core.js";
+export {
   hasNativeJspi,
   installAsyncifyJspiPolyfill,
   isAsyncifyJspiActive,

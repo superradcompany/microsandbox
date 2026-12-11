@@ -33,6 +33,8 @@ import dev.microsandbox.JsonString
 import dev.microsandbox.JsonValue
 import dev.microsandbox.LogEntry
 import dev.microsandbox.LogReadOptions
+import dev.microsandbox.RustBackedSandboxEngine
+import dev.microsandbox.RustBridgeClient
 import dev.microsandbox.MicrosandboxException
 import dev.microsandbox.ModifyOptions
 import dev.microsandbox.ProtocolException
@@ -170,17 +172,35 @@ class AndroidWebViewEngine(
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun initializeWebViewOnMain() {
+        val entryUri = android.net.Uri.parse(config.entryUrl)
+        require(entryUri.scheme == "https" && entryUri.host == config.originHost) {
+            "AndroidWebViewEngine entryUrl must stay on https://${config.originHost}/ (got ${config.entryUrl})"
+        }
         val wv = WebView(appContext)
         wv.settings.javaScriptEnabled = true
         wv.settings.domStorageEnabled = true
         wv.settings.allowFileAccess = false
         wv.settings.allowContentAccess = false
-        wv.webViewClient = MsbAssetRequestHandler(
+        val assetHandler = MsbAssetRequestHandler(
             assets = appContext.assets,
             assetPrefix = config.assetPrefix,
             imagesDir = config.imagesDir,
             originHost = config.originHost,
         )
+        wv.webViewClient = object : android.webkit.WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: android.webkit.WebResourceRequest,
+            ): android.webkit.WebResourceResponse? = assetHandler.shouldInterceptRequest(view, request)
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: android.webkit.WebResourceRequest,
+            ): Boolean {
+                val uri = request.url
+                return !(uri.scheme == "https" && uri.host == config.originHost)
+            }
+        }
         wv.addJavascriptInterface(JsBridge(), "MsbBridge")
         webView = wv
         wv.loadUrl(config.entryUrl)
@@ -614,6 +634,30 @@ class AndroidWebViewEngine(
             ?: throw ProtocolException("expected JSON object reply for $method")
     }
 
+    /**
+     * Send a raw `msb.v1` JSON-RPC call with pre-encoded JSON params and return
+     * the raw JSON result string. Used by [RustBridgeClient] when `sdk/rust`'s
+     * `BridgeContext` drives this [AndroidWebViewEngine].
+     */
+    suspend fun callRawRpc(method: String, paramsJson: String): String {
+        val params = if (paramsJson.isBlank()) JsonObject.EMPTY else JsonCodec.parseObject(paramsJson)
+        return callRpc(method, params).toJsonString()
+    }
+
+    /**
+     * Create a [RustBridgeClient] whose `sdk/rust` `BridgeContext` calls
+     * directly into this [AndroidWebViewEngine] over `NativeBridgeTransport`.
+     */
+    fun makeRustBridgeClient(): RustBridgeClient = RustBridgeClient { method, paramsJson ->
+        kotlinx.coroutines.runBlocking { callRawRpc(method, paramsJson) }
+    }
+
+    /**
+     * Wrap this [AndroidWebViewEngine] in a [RustBackedSandboxEngine] so
+     * sandbox and volume lifecycle calls run through `sdk/rust`'s `BridgeContext`.
+     */
+    fun makeRustBackedEngine(): RustBackedSandboxEngine = RustBackedSandboxEngine(this)
+
     private suspend fun callRpc(method: String, params: JsonObject = JsonObject.EMPTY): JsonValue {
         awaitReady()
         val id = nextRpcId.getAndIncrement()
@@ -733,12 +777,10 @@ class AndroidWebViewEngine(
                     "exited" -> {
                         session.channel.trySend(ExecEvent.Exited(params.int("code") ?: -1))
                         session.channel.close()
-                        activeStreams.remove(streamId)
                     }
                     "error" -> {
                         val errMsg = params.string("message") ?: "exec stream error"
                         session.channel.close(ExecFailedException(errMsg))
-                        activeStreams.remove(streamId)
                     }
                 }
             }

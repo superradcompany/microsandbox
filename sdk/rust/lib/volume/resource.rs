@@ -186,6 +186,22 @@ impl Volume {
         }
     }
 
+    /// Build a handle from a bridge-backed portable/mobile volume observation.
+    pub(crate) fn from_bridge(
+        backend: Arc<dyn Context>,
+        id: String,
+        name: String,
+        local: VolumeLocalState,
+    ) -> Self {
+        Self {
+            backend,
+            fs_target: format!("bridge-id:{id}:{name}"),
+            id: VolumeId::bridge(&id),
+            inner: Arc::new(VolumeInner::Local(local)),
+            name,
+        }
+    }
+
     /// Name captured at creation or lookup; not a live rename observation.
     pub fn name(&self) -> &str {
         &self.name

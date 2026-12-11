@@ -1,0 +1,372 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		047C446CBF332C305E5CBA4E /* Microsandbox in Frameworks */ = {isa = PBXBuildFile; productRef = 924BD3C9304A76A5484DEDFD /* Microsandbox */; };
+		1A5C7DEEF3486B0D533026CF /* MicrosandboxDemoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0732C9DDF76ED287A147D8CE /* MicrosandboxDemoApp.swift */; };
+		6F704AA9E45D3B6D1FDED9FB /* SandboxViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F08AA1CC80CAA99EC78CA14 /* SandboxViewModel.swift */; };
+		9BC31A570067AD7A10949D75 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9FC197A802CA7723E9F523B /* ContentView.swift */; };
+		C6C47392474864208200F19D /* WebViewBundle in Resources */ = {isa = PBXBuildFile; fileRef = CF7BAE799DF1F3722F24F67C /* WebViewBundle */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		0732C9DDF76ED287A147D8CE /* MicrosandboxDemoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MicrosandboxDemoApp.swift; sourceTree = "<group>"; };
+		5F08AA1CC80CAA99EC78CA14 /* SandboxViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SandboxViewModel.swift; sourceTree = "<group>"; };
+		6DBD60B762306AEA6220291A /* swift */ = {isa = PBXFileReference; lastKnownFileType = folder; name = swift; path = ../..; sourceTree = SOURCE_ROOT; };
+		B578177110F18D2E8B9679C4 /* MicrosandboxDemo.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MicrosandboxDemo.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		CF7BAE799DF1F3722F24F67C /* WebViewBundle */ = {isa = PBXFileReference; lastKnownFileType = folder; path = WebViewBundle; sourceTree = SOURCE_ROOT; };
+		D9FC197A802CA7723E9F523B /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		EECDAF828DBEB4D9447D7A9A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				047C446CBF332C305E5CBA4E /* Microsandbox in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		5BED48117ED52724FBCC91D0 /* MicrosandboxDemo */ = {
+			isa = PBXGroup;
+			children = (
+				D9FC197A802CA7723E9F523B /* ContentView.swift */,
+				0732C9DDF76ED287A147D8CE /* MicrosandboxDemoApp.swift */,
+				5F08AA1CC80CAA99EC78CA14 /* SandboxViewModel.swift */,
+			);
+			name = MicrosandboxDemo;
+			path = Sources/MicrosandboxDemo;
+			sourceTree = "<group>";
+		};
+		9E37EE736E11DDAB187952C3 = {
+			isa = PBXGroup;
+			children = (
+				CF7BAE799DF1F3722F24F67C /* WebViewBundle */,
+				5BED48117ED52724FBCC91D0 /* MicrosandboxDemo */,
+				D2E6ABD01B564DF5AA3D6832 /* Packages */,
+				B737AA5C8FE699E0B5A2E0D4 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		B737AA5C8FE699E0B5A2E0D4 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B578177110F18D2E8B9679C4 /* MicrosandboxDemo.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		D2E6ABD01B564DF5AA3D6832 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				6DBD60B762306AEA6220291A /* swift */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		4041457C2A52CFEA9AF444F6 /* MicrosandboxDemo */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B91FDA16F3A20052881898BB /* Build configuration list for PBXNativeTarget "MicrosandboxDemo" */;
+			buildPhases = (
+				1CF578200A2F7943D7BDB38A /* Sources */,
+				77197F88A61EFF9A1F482091 /* Resources */,
+				EECDAF828DBEB4D9447D7A9A /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MicrosandboxDemo;
+			packageProductDependencies = (
+				924BD3C9304A76A5484DEDFD /* Microsandbox */,
+			);
+			productName = MicrosandboxDemo;
+			productReference = B578177110F18D2E8B9679C4 /* MicrosandboxDemo.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		76B13B5734245005C246960E /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 2720;
+				TargetAttributes = {
+					4041457C2A52CFEA9AF444F6 = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 1EC57CBBB7C3C5F39F34E326 /* Build configuration list for PBXProject "MicrosandboxDemo" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 9E37EE736E11DDAB187952C3;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				BBE9C28F23D714B1C89975B8 /* XCLocalSwiftPackageReference "../.." */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = B737AA5C8FE699E0B5A2E0D4 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				4041457C2A52CFEA9AF444F6 /* MicrosandboxDemo */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		77197F88A61EFF9A1F482091 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C6C47392474864208200F19D /* WebViewBundle in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		1CF578200A2F7943D7BDB38A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9BC31A570067AD7A10949D75 /* ContentView.swift in Sources */,
+				1A5C7DEEF3486B0D533026CF /* MicrosandboxDemoApp.swift in Sources */,
+				6F704AA9E45D3B6D1FDED9FB /* SandboxViewModel.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		3E4C051DE2BCADD3746B3AEB /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = SDTXCM5678;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		9F0EF3F783314BC4B35111CC /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = SDTXCM5678;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		B40C5728E8CD72DD654BE209 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = Microsandbox;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Used by Microsandbox sandboxes when networking is enabled.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.microsandbox.MicrosandboxDemo;
+				PRODUCT_NAME = MicrosandboxDemo;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		D6EFB980775F54A19D155D26 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = Microsandbox;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Used by Microsandbox sandboxes when networking is enabled.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.microsandbox.MicrosandboxDemo;
+				PRODUCT_NAME = MicrosandboxDemo;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1EC57CBBB7C3C5F39F34E326 /* Build configuration list for PBXProject "MicrosandboxDemo" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9F0EF3F783314BC4B35111CC /* Debug */,
+				3E4C051DE2BCADD3746B3AEB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		B91FDA16F3A20052881898BB /* Build configuration list for PBXNativeTarget "MicrosandboxDemo" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D6EFB980775F54A19D155D26 /* Debug */,
+				B40C5728E8CD72DD654BE209 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		BBE9C28F23D714B1C89975B8 /* XCLocalSwiftPackageReference "../.." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../..;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		924BD3C9304A76A5484DEDFD /* Microsandbox */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = Microsandbox;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 76B13B5734245005C246960E /* Project object */;
+}

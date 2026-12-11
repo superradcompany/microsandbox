@@ -121,6 +121,41 @@ impl LogOptions {
 }
 
 //--------------------------------------------------------------------------------------------------
+// LogStreamStart & LogStreamOptions
+//--------------------------------------------------------------------------------------------------
+
+/// Where a log stream starts emitting from.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub enum LogStreamStart {
+    /// Begin at the oldest available entry across the rotation chain.
+    #[default]
+    Beginning,
+
+    /// Begin at the first entry whose timestamp is at or after this instant.
+    Since(DateTime<Utc>),
+
+    /// Resume each source from the per-source position recorded in this cursor.
+    From(LogCursor),
+}
+
+/// Options for streaming logs.
+#[derive(Debug, Clone, Default)]
+pub struct LogStreamOptions {
+    /// Sources to include. If empty, defaults to `Stdout` + `Stderr` + `Output`.
+    pub sources: Vec<LogSource>,
+
+    /// Where to begin emitting from.
+    pub start: LogStreamStart,
+
+    /// Optional upper bound on entry timestamp.
+    pub until: Option<DateTime<Utc>>,
+
+    /// If `true`, the stream stays open past current EOF and yields new entries.
+    pub follow: bool,
+}
+
+//--------------------------------------------------------------------------------------------------
 // Re-Exports
 //--------------------------------------------------------------------------------------------------
 

@@ -650,6 +650,33 @@ impl Sandbox {
             ephemeral: config.spec.lifecycle.ephemeral,
         }
     }
+
+    /// Build an outer `Sandbox` from bridge-backed portable state.
+    pub(crate) fn from_bridge(
+        backend: Arc<dyn crate::context::Context>,
+        db_id: i32,
+        id: String,
+        config: SandboxConfig,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        let identity = SandboxIdentity::Local(db_id);
+        let remote = crate::context::SandboxRemoteState {
+            id,
+            org_id: String::new(),
+            created_at,
+        };
+        let session = state::RuntimeSession::new(
+            crate::context::SandboxInner::Cloud(Arc::new(remote)),
+            config.clone(),
+        );
+        Self {
+            backend,
+            identity,
+            binding: Arc::new(state::SandboxBinding::new(Some(Arc::new(session)))),
+            name: config.spec.name.clone(),
+            ephemeral: config.spec.lifecycle.ephemeral,
+        }
+    }
 }
 
 //--------------------------------------------------------------------------------------------------

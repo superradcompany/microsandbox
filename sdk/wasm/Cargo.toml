@@ -1,0 +1,23 @@
+[package]
+name = "microsandbox-wasm"
+description = "WebAssembly (wasm-bindgen) wrapper over the portable microsandbox Rust SDK for browsers and Node."
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[lib]
+name = "microsandbox_wasm"
+crate-type = ["cdylib", "rlib"]
+path = "lib/lib.rs"
+
+[dependencies]
+chrono.workspace = true
+futures.workspace = true
+js-sys = "0.3"
+microsandbox = { workspace = true, default-features = false, features = ["net"] }
+serde_json.workspace = true
+tokio = { version = "1.53.3", default-features = false, features = ["sync"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"

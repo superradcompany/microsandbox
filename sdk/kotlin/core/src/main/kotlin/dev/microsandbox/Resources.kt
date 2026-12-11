@@ -124,8 +124,10 @@ class VolumeBuilder(
 
     suspend fun create(): Volume {
         val engine = _engine ?: Microsandbox.requireDefaultEngine()
-        val info = engine.createVolume(buildSpec())
-        return Volume(info = info, engine = engine)
+        val spec = buildSpec()
+        RustCore.validateVolumeIfLoaded(spec)
+        val info = engine.createVolume(spec)
+        return Volume(cachedInfo = info, engine = engine)
     }
 }
 

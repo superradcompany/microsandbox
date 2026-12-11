@@ -13,14 +13,14 @@ doctest = false
 
 [features]
 default = []
-uds = []
-named-pipe = []
+uds = ["tokio/net", "tokio/rt"]
+named-pipe = ["tokio/net", "tokio/rt"]
 
 [dependencies]
 microsandbox-protocol.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { version = "1.53.3", default-features = false, features = ["io-util", "macros", "rt", "sync", "time"] }
 zeroize.workspace = true
 
 [dev-dependencies]

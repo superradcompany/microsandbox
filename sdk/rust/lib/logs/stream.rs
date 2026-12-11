@@ -19,7 +19,7 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 
 use super::cursor::{FilePosition, LogCursor};
 use super::parser::{FileHandle, ParsedChunk, ParserKind};
-use super::types::{LogEntry, LogSource};
+use super::types::{LogEntry, LogSource, LogStreamStart};
 use super::watch::LogSubscription;
 
 //--------------------------------------------------------------------------------------------------
@@ -117,62 +117,6 @@ impl RotationConfig {
         }
         Ok(())
     }
-}
-
-//--------------------------------------------------------------------------------------------------
-// LogStreamStart
-//--------------------------------------------------------------------------------------------------
-
-/// Where a [`super::log_stream`] starts emitting from.
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub enum LogStreamStart {
-    /// Begin at the oldest available entry across the rotation
-    /// chain. With `System` in sources, plain-text files like
-    /// `runtime.log` / `kernel.log` are also drained from their
-    /// start.
-    #[default]
-    Beginning,
-
-    /// Begin at the first entry whose timestamp is at or after this
-    /// instant.
-    Since(DateTime<Utc>),
-
-    /// Resume each source from the per-source position recorded in
-    /// this cursor.
-    ///
-    /// Returns [`MicrosandboxError::InvalidCursor`] upfront if any
-    /// rotating file's generation can no longer be located in the
-    /// current rotation chain.
-    From(LogCursor),
-}
-
-//--------------------------------------------------------------------------------------------------
-// LogStreamOptions
-//--------------------------------------------------------------------------------------------------
-
-/// Options for [`super::log_stream`].
-#[derive(Debug, Clone, Default)]
-pub struct LogStreamOptions {
-    /// Sources to include. If empty, defaults to
-    /// `Stdout` + `Stderr` + `Output`. Include `System` to also
-    /// interleave plain-text system files (and `system`-tagged
-    /// JSONL entries) into the stream.
-    pub sources: Vec<LogSource>,
-
-    /// Where to begin emitting from.
-    pub start: LogStreamStart,
-
-    /// Optional upper bound on entry timestamp. The stream ends as
-    /// soon as an entry with timestamp at or after this is observed
-    /// (without emitting it).
-    pub until: Option<DateTime<Utc>>,
-
-    /// If `true`, the stream stays open past current EOF on each
-    /// source and yields new entries as the producers append. If
-    /// `false`, the stream ends once the historical content has
-    /// been drained.
-    pub follow: bool,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -730,6 +674,7 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::LogStreamOptions;
     use super::*;
     use bytes::Bytes;
     use futures::StreamExt;

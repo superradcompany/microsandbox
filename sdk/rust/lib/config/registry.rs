@@ -344,12 +344,34 @@ impl Certificate {
     }
 
     async fn read_file(path: &Path) -> MicrosandboxResult<Vec<u8>> {
-        tokio::fs::read(path).await.map_err(|error| {
-            MicrosandboxError::InvalidConfig(format!(
-                "failed to read CA certs from `{}`: {error}",
-                path.display()
-            ))
-        })
+        #[cfg(any(feature = "local", feature = "cloud"))]
+        {
+            tokio::fs::read(path).await.map_err(|error| {
+                MicrosandboxError::InvalidConfig(format!(
+                    "failed to read CA certs from `{}`: {error}",
+                    path.display()
+                ))
+            })
+        }
+        #[cfg(not(any(feature = "local", feature = "cloud")))]
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                std::fs::read(path).map_err(|error| {
+                    MicrosandboxError::InvalidConfig(format!(
+                        "failed to read CA certs from `{}`: {error}",
+                        path.display()
+                    ))
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Err(MicrosandboxError::InvalidConfig(format!(
+                    "reading host CA cert file `{}` is unavailable on wasm32; pass inline PEM bytes",
+                    path.display()
+                )))
+            }
+        }
     }
 }
 

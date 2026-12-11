@@ -2182,6 +2182,7 @@ pub(crate) mod agent {
         }
     }
 
+    #[cfg(any(feature = "local", feature = "cloud"))]
     pub(crate) async fn copy_from_host(
         backend: &(impl FsAgentSource + ?Sized),
         name: &str,
@@ -2234,6 +2235,19 @@ pub(crate) mod agent {
         sink.close().await
     }
 
+    #[cfg(not(any(feature = "local", feature = "cloud")))]
+    pub(crate) async fn copy_from_host(
+        _backend: &(impl FsAgentSource + ?Sized),
+        _name: &str,
+        _host_path: &Path,
+        _guest_path: &str,
+    ) -> MicrosandboxResult<()> {
+        Err(MicrosandboxError::SandboxFsOps(
+            "copy_from_host requires the `local` or `cloud` feature (use fs().write() / write_stream() on portable/wasm builds)".into(),
+        ))
+    }
+
+    #[cfg(any(feature = "local", feature = "cloud"))]
     pub(crate) async fn copy_to_host(
         backend: &(impl FsAgentSource + ?Sized),
         name: &str,
@@ -2270,6 +2284,19 @@ pub(crate) mod agent {
         Ok(())
     }
 
+    #[cfg(not(any(feature = "local", feature = "cloud")))]
+    pub(crate) async fn copy_to_host(
+        _backend: &(impl FsAgentSource + ?Sized),
+        _name: &str,
+        _guest_path: &str,
+        _host_path: &Path,
+    ) -> MicrosandboxResult<()> {
+        Err(MicrosandboxError::SandboxFsOps(
+            "copy_to_host requires the `local` or `cloud` feature (use fs().read() / read_stream() on portable/wasm builds)".into(),
+        ))
+    }
+
+    #[cfg(any(feature = "local", feature = "cloud"))]
     async fn prepare_host_copy_target(
         host_path: &Path,
     ) -> MicrosandboxResult<(std::fs::File, tempfile::TempPath, PathBuf)> {
@@ -2334,6 +2361,7 @@ pub(crate) mod agent {
         .map_err(Into::into)
     }
 
+    #[cfg(any(feature = "local", feature = "cloud"))]
     fn publish_host_copy_target(
         temp_path: tempfile::TempPath,
         host_path: &Path,

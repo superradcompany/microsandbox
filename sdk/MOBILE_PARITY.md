@@ -8,10 +8,12 @@ Legend:
 - `[ ]` Not yet implemented (Phase 2)
 - `N/A` Excluded on Wasm / mobile (see [Excluded Hardware/Desktop-Only Items](#excluded-hardwaredesktop-only-items))
 
-> **Verification status:**
-> - `@microsandbox/unkernel` + `msb.v1` WebView bridge: **13/13 tests PASS** (Node 24+, live Linux + `agentd` + `worker: true` + `attachXterm` + JSON-RPC bridge E2E).
-> - `sdk/swift` (`Microsandbox`): **12/12 tests PASS** (`swift build`, `swift build -c release`, `swift test` on Apple Swift 6.3.2, 0 warnings).
-> - `sdk/kotlin` (`dev.microsandbox:microsandbox`): Full `:core` + `:android` + unit tests implemented & statically audited (marked `[~]` until compiled/run in CI or a host with Gradle + Android SDK).
+> **Verification status (Rust-backed core via `sdk/rust` `BridgeContext`):**
+> - `sdk/wasm` (`microsandbox-wasm`, `wasm32-unknown-unknown`, `opt-level = "z"`, `wasm-opt -Oz`): **1.77 MiB** raw / **659.5 KiB** gzipped; wired into `@microsandbox/unkernel` — **19/19 tests PASS** (Node 24+, live Linux + `agentd` + `worker: true` + `attachXterm` + `msb.v1` WebView bridge + `sdk/wasm` validation & `WasmBridgeClient`).
+> - `sdk/uniffi` (`microsandbox-uniffi`, ARM64 `release-small`): **1.97 MiB** raw / **1.00 MiB (1,020.2 KiB)** gzipped; compiles cleanly for `aarch64-apple-darwin`, `aarch64-apple-ios`, and `aarch64-linux-android`, exporting both UniFFI (Swift/Kotlin) and full `BridgeContext` C-ABI (`dart:ffi`, **0 KB extra binary size**).
+> - `sdk/swift` (`Microsandbox` + generated `MicrosandboxUniFFI` statically linked to `libmicrosandbox_uniffi.a`): **15/15 tests PASS** (`swift build -c release` + `swift test` on Apple Swift 6.3.2, 0 warnings in `Microsandbox`, including single-path `Sandbox.builder` → `RustBackedSandboxEngine` → `sdk/rust` `BridgeContext`).
+> - `sdk/kotlin` (`dev.microsandbox:microsandbox`): Full `:core` + `:android` + generated `uniffi.microsandbox_uniffi` bindings + `RustBackedSandboxEngine` + `AndroidWebViewEngine.makeRustBackedEngine()` implemented (marked `[~]` until compiled/run in CI or a host with Gradle + Android SDK).
+> - `sdk/dart` (`microsandbox`): `dart:ffi` bindings over `libmicrosandbox_uniffi` (`msb_ffi_client_*` full `BridgeContext` C-ABI verified end-to-end via `ctypes`) + `Sandbox`, `Volume`, `Snapshot`, `Job`, `SandboxFsOps`, and `WebViewBridgeEngine` implemented (marked `[~]` until `dart test` runs in CI).
 
 ---
 

@@ -113,20 +113,91 @@ function fromBase64(b64: string): Uint8Array {
  * Rust `SmoltcpNetwork` or host sockets), removing the need for an external Wisp proxy.
  */
 export function createNativeBridgeNet(bridge: NativeBridgeClient): NetBackend {
-  const active = new Map<number, NetConnectionEvents>();
+  interface ActiveConn {
+    events: NetConnectionEvents;
+    connected: boolean;
+    closed: boolean;
+    asyncDrain: boolean;
+    onDrainAck: () => void;
+    onCloseInternal: (err: Error | null) => void;
+  }
 
+  type BufferedEvent =
+    | { kind: "connected" }
+    | { kind: "data"; data: Uint8Array }
+    | { kind: "end" }
+    | { kind: "drain" }
+    | { kind: "close"; error: Error | null };
+
+  const active = new Map<number, ActiveConn>();
+  const earlyEvents = new Map<number, BufferedEvent[]>();
+
+  function deliverEvent(entry: ActiveConn, ev: BufferedEvent): void {
+    if (entry.closed) return;
+    switch (ev.kind) {
+      case "connected":
+        if (!entry.connected) {
+          entry.connected = true;
+          entry.events.onConnect();
+        }
+        break;
+      case "data":
+        if (!entry.connected) {
+          entry.connected = true;
+          entry.events.onConnect();
+        }
+        entry.events.onData(ev.data);
+        break;
+      case "end":
+        entry.events.onEnd();
+        break;
+      case "drain":
+        entry.onDrainAck();
+        break;
+      case "close":
+        entry.onCloseInternal(ev.error);
+        break;
+    }
+  }
+
+  function dispatchOrBuffer(id: number, ev: BufferedEvent): void {
+    const entry = active.get(id);
+    if (entry) {
+      deliverEvent(entry, ev);
+      return;
+    }
+    let queue = earlyEvents.get(id);
+    if (!queue) {
+      queue = [];
+      earlyEvents.set(id, queue);
+    }
+    queue.push(ev);
+  }
+
+  bridge.on("net.connected", (p) => {
+    dispatchOrBuffer(Number(p.connId), { kind: "connected" });
+  });
   bridge.on("net.data", (p) => {
-    const ev = active.get(Number(p.connId));
-    if (ev && typeof p.data === "string") ev.onData(fromBase64(p.data));
+    if (typeof p.data === "string") {
+      dispatchOrBuffer(Number(p.connId), { kind: "data", data: fromBase64(p.data) });
+    }
   });
   bridge.on("net.end", (p) => {
-    active.get(Number(p.connId))?.onEnd();
+    dispatchOrBuffer(Number(p.connId), { kind: "end" });
+  });
+  bridge.on("net.drain", (p) => {
+    dispatchOrBuffer(Number(p.connId), { kind: "drain" });
   });
   bridge.on("net.close", (p) => {
     const id = Number(p.connId);
-    const ev = active.get(id);
-    active.delete(id);
-    ev?.onClose(typeof p.error === "string" ? new Error(p.error) : null);
+    const err = typeof p.error === "string" && p.error.length > 0 ? new Error(p.error) : null;
+    if (active.has(id)) {
+      const entry = active.get(id)!;
+      active.delete(id);
+      deliverEvent(entry, { kind: "close", error: err });
+    } else {
+      dispatchOrBuffer(id, { kind: "close", error: err });
+    }
   });
 
   return {
@@ -139,33 +210,111 @@ export function createNativeBridgeNet(bridge: NativeBridgeClient): NetBackend {
       let connId: number | null = null;
       let closed = false;
       let bufferedBytes = 0;
+      let asyncDrain = false;
+      let pendingPause: boolean | null = null;
+      let pendingEnd = false;
       const queued: Uint8Array[] = [];
+      const inFlightWriteSizes: number[] = [];
+
+      const closeLocal = (err: Error | null) => {
+        if (closed) return;
+        closed = true;
+        if (connId !== null) active.delete(connId);
+        events.onClose(err);
+      };
+
+      const releaseOneWrite = (size: number) => {
+        bufferedBytes = Math.max(0, bufferedBytes - size);
+        if (!closed) events.onDrain();
+      };
+
+      const sendChunk = (id: number, chunk: Uint8Array) => {
+        if (asyncDrain) {
+          inFlightWriteSizes.push(chunk.length);
+          void bridge
+            .call("net.write", { connId: id, data: toBase64(chunk) })
+            .catch((err) => {
+              const idx = inFlightWriteSizes.indexOf(chunk.length);
+              if (idx >= 0) inFlightWriteSizes.splice(idx, 1);
+              bufferedBytes = Math.max(0, bufferedBytes - chunk.length);
+              closeLocal(err instanceof Error ? err : new Error(String(err)));
+            });
+        } else {
+          void bridge
+            .call("net.write", { connId: id, data: toBase64(chunk) })
+            .then(() => {
+              releaseOneWrite(chunk.length);
+            })
+            .catch((err) => {
+              bufferedBytes = Math.max(0, bufferedBytes - chunk.length);
+              closeLocal(err instanceof Error ? err : new Error(String(err)));
+            });
+        }
+      };
 
       void bridge
-        .call<{ connId: number }>("net.connect", { host: addr.host, port: addr.port })
-        .then(({ connId: id }) => {
+        .call<{ connId: number; connected?: boolean; asyncDrain?: boolean }>("net.connect", {
+          host: addr.host,
+          port: addr.port,
+        })
+        .then(({ connId: id, connected, asyncDrain: useAsyncDrain }) => {
+          const buffered = earlyEvents.get(id);
+          earlyEvents.delete(id);
+
           if (closed) {
             void bridge.call("net.destroy", { connId: id }).catch(() => {});
             return;
           }
+
           connId = id;
-          active.set(id, events);
-          events.onConnect();
-          for (const chunk of queued.splice(0)) {
-            void bridge
-              .call("net.write", { connId: id, data: toBase64(chunk) })
-              .finally(() => {
-                bufferedBytes = Math.max(0, bufferedBytes - chunk.length);
-                if (!closed) events.onDrain();
-              })
-              .catch(() => {});
+          asyncDrain = Boolean(useAsyncDrain);
+
+          const entry: ActiveConn = {
+            events,
+            connected: false,
+            closed: false,
+            asyncDrain,
+            onDrainAck: () => {
+              if (!asyncDrain) return;
+              const size = inFlightWriteSizes.shift();
+              if (size !== undefined) releaseOneWrite(size);
+            },
+            onCloseInternal: (err) => {
+              entry.closed = true;
+              closeLocal(err);
+            },
+          };
+          active.set(id, entry);
+
+          // Backward-compatible default: if host didn't explicitly indicate `connected: false`,
+          // the socket is already connected before reply (e.g., Android Socket.connect / mocks).
+          if (connected !== false) {
+            deliverEvent(entry, { kind: "connected" });
+          }
+
+          if (buffered) {
+            for (const ev of buffered) {
+              deliverEvent(entry, ev);
+              if (closed) break;
+            }
+          }
+
+          if (!closed) {
+            if (pendingPause === true) {
+              void bridge.call("net.pause", { connId: id }).catch(() => {});
+            } else if (pendingPause === false) {
+              void bridge.call("net.resume", { connId: id }).catch(() => {});
+            }
+            for (const chunk of queued.splice(0)) {
+              sendChunk(id, chunk);
+            }
+            if (pendingEnd) {
+              void bridge.call("net.end", { connId: id }).catch(() => {});
+            }
           }
         })
         .catch((err) => {
-          if (!closed) {
-            closed = true;
-            events.onClose(err instanceof Error ? err : new Error(String(err)));
-          }
+          closeLocal(err instanceof Error ? err : new Error(String(err)));
         });
 
       return {
@@ -179,28 +328,39 @@ export function createNativeBridgeNet(bridge: NativeBridgeClient): NetBackend {
           if (connId === null) {
             queued.push(copy);
           } else {
-            void bridge
-              .call("net.write", { connId, data: toBase64(copy) })
-              .finally(() => {
-                bufferedBytes = Math.max(0, bufferedBytes - copy.length);
-                if (!closed) events.onDrain();
-              })
-              .catch(() => {});
+            sendChunk(connId, copy);
           }
         },
         end(): void {
-          if (connId !== null) void bridge.call("net.end", { connId }).catch(() => {});
+          if (closed) return;
+          if (connId === null) {
+            pendingEnd = true;
+          } else {
+            void bridge.call("net.end", { connId }).catch(() => {});
+          }
         },
         pause(): void {
-          if (connId !== null) void bridge.call("net.pause", { connId }).catch(() => {});
+          if (closed) return;
+          if (connId === null) {
+            pendingPause = true;
+          } else {
+            void bridge.call("net.pause", { connId }).catch(() => {});
+          }
         },
         resume(): void {
-          if (connId !== null) void bridge.call("net.resume", { connId }).catch(() => {});
+          if (closed) return;
+          if (connId === null) {
+            pendingPause = false;
+          } else {
+            void bridge.call("net.resume", { connId }).catch(() => {});
+          }
         },
         destroy(): void {
           if (closed) return;
           closed = true;
           if (connId !== null) {
+            const entry = active.get(connId);
+            if (entry) entry.closed = true;
             active.delete(connId);
             void bridge.call("net.destroy", { connId }).catch(() => {});
           }
@@ -225,6 +385,9 @@ export function createNativeBridgeShare(
     stat: (parts) => bridge.call<ShareStat>("fs.stat", { shareId, parts }),
     readdir: (parts) => bridge.call<ShareDirEntry[]>("fs.readdir", { shareId, parts }),
     async open(parts, openOpts): Promise<ShareFileHandle> {
+      if (readonly && (openOpts.write || openOpts.create || openOpts.truncate || openOpts.append)) {
+        throw new ShareError(LINUX_ERRNO.EROFS);
+      }
       const { handleId } = await bridge.call<{ handleId: number }>("fs.open", {
         shareId,
         parts,
@@ -249,9 +412,18 @@ export function createNativeBridgeShare(
         },
       };
     },
-    mkdir: (parts, mode) => bridge.call<void>("fs.mkdir", { shareId, parts, mode }),
-    unlink: (parts, isDir) => bridge.call<void>("fs.unlink", { shareId, parts, isDir }),
-    rename: (oldParts, newParts) => bridge.call<void>("fs.rename", { shareId, oldParts, newParts }),
+    mkdir: async (parts, mode) => {
+      if (readonly) throw new ShareError(LINUX_ERRNO.EROFS);
+      await bridge.call<void>("fs.mkdir", { shareId, parts, mode });
+    },
+    unlink: async (parts, isDir) => {
+      if (readonly) throw new ShareError(LINUX_ERRNO.EROFS);
+      await bridge.call<void>("fs.unlink", { shareId, parts, isDir });
+    },
+    rename: async (oldParts, newParts) => {
+      if (readonly) throw new ShareError(LINUX_ERRNO.EROFS);
+      await bridge.call<void>("fs.rename", { shareId, oldParts, newParts });
+    },
   };
 }
 

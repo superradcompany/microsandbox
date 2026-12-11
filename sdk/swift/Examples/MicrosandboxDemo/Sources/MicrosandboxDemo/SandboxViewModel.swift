@@ -24,30 +24,130 @@ final class SandboxViewModel: ObservableObject {
 
     struct TerminalLine: Identifiable {
         enum Kind { case command, stdout, stderr, system, ok }
-        let id = UUID()
+        let id: UUID
         let kind: Kind
         let text: String
+
+        init(id: UUID = UUID(), kind: Kind, text: String) {
+            self.id = id
+            self.kind = kind
+            self.text = text
+        }
     }
 
     @Published var state: State = .idle
     @Published var lines: [TerminalLine] = [
         TerminalLine(
             kind: .system,
-            text: "Microsandbox Native SwiftUI Demo (WKWebView + Alpine Linux + agentd)\nTap Boot / Resume to launch Linux on-device."
+            text: "Microsandbox Native SwiftUI Demo (sdk/rust v\(RustCore.sdkVersion) + WKWebView + Alpine Linux + agentd)\nTap Boot / Resume to launch Linux on-device."
         )
     ]
     @Published var commandInput: String = ""
     @Published var isBusy: Bool = false
+    @Published var isRunningCommand: Bool = false
+    var mirrorToStdout: Bool = false
+    private(set) var lastExitCode: Int? = nil
 
-    private static let snapshotId = "swiftui-demo-v1"
-    private var engine: WKWebViewEngine?
+    private static let snapshotId = "swiftui-demo-docker-v2"
+    private var webViewEngine: WKWebViewEngine?
+    private var rustEngine: RustBackedSandboxEngine?
     private var sandbox: Sandbox?
 
     private func append(_ text: String, kind: TerminalLine.Kind = .stdout) {
+        if mirrorToStdout {
+            print(text)
+            fflush(stdout)
+        }
         lines.append(TerminalLine(kind: kind, text: text))
         if lines.count > 400 {
             lines.removeFirst(lines.count - 400)
         }
+    }
+
+    /// Stream raw bytes into line-buffered `TerminalLine` rows so partial writes
+    /// (e.g. Go `tabwriter` in `docker images`) stay on one line and `\r`
+    /// progress updates overwrite the current line cleanly.
+    private func appendStreamBytes(
+        _ data: Data,
+        kind: TerminalLine.Kind,
+        pending: inout Data,
+        openLineId: inout UUID?
+    ) {
+        pending.append(data)
+
+        while let nlIdx = pending.firstIndex(of: 0x0A) {
+            let lineData = pending.prefix(upTo: nlIdx)
+            pending.removeSubrange(...nlIdx)
+            let rendered = Self.renderTerminalLine(lineData)
+            if let id = openLineId, let idx = lines.lastIndex(where: { $0.id == id }) {
+                lines[idx] = TerminalLine(id: id, kind: kind, text: rendered)
+                openLineId = nil
+                if mirrorToStdout {
+                    print(rendered)
+                    fflush(stdout)
+                }
+            } else {
+                openLineId = nil
+                append(rendered, kind: kind)
+            }
+        }
+
+        if !pending.isEmpty {
+            let partial = Self.renderTerminalLine(pending)
+            if let id = openLineId, let idx = lines.lastIndex(where: { $0.id == id }) {
+                lines[idx] = TerminalLine(id: id, kind: kind, text: partial)
+            } else {
+                let line = TerminalLine(kind: kind, text: partial)
+                lines.append(line)
+                if lines.count > 400 {
+                    lines.removeFirst(lines.count - 400)
+                }
+                openLineId = line.id
+            }
+        }
+    }
+
+    private func flushPendingStream(
+        kind: TerminalLine.Kind,
+        pending: inout Data,
+        openLineId: inout UUID?
+    ) {
+        guard !pending.isEmpty else {
+            openLineId = nil
+            return
+        }
+        let rendered = Self.renderTerminalLine(pending)
+        pending.removeAll(keepingCapacity: false)
+        if let id = openLineId, let idx = lines.lastIndex(where: { $0.id == id }) {
+            lines[idx] = TerminalLine(id: id, kind: kind, text: rendered)
+            if mirrorToStdout {
+                print(rendered)
+                fflush(stdout)
+            }
+        } else {
+            append(rendered, kind: kind)
+        }
+        openLineId = nil
+    }
+
+    private static func renderTerminalLine(_ data: Data) -> String {
+        var text = String(decoding: data, as: UTF8.self)
+        // Strip basic ANSI CSI escape sequences (e.g. cursor/color codes from docker/apk).
+        text = text.replacingOccurrences(
+            of: #"\u{001B}\[[0-9;?]*[ -/]*[@-~]"#,
+            with: "",
+            options: .regularExpression
+        )
+        // For carriage-return progress updates (e.g. "foo\rbar"), keep the final segment.
+        if text.contains("\r") {
+            let parts = text.split(separator: "\r", omittingEmptySubsequences: true)
+            if let last = parts.last {
+                text = String(last)
+            } else {
+                text = ""
+            }
+        }
+        return text
     }
 
     private func resolveBundleDirectory() throws -> URL {
@@ -73,8 +173,8 @@ final class SandboxViewModel: ObservableObject {
         )
     }
 
-    private func ensureEngine() async throws -> WKWebViewEngine {
-        if let engine { return engine }
+    private func ensureEngine() async throws -> (WKWebViewEngine, RustBackedSandboxEngine) {
+        if let webViewEngine, let rustEngine { return (webViewEngine, rustEngine) }
         let bundleDir = try resolveBundleDirectory()
         let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -99,21 +199,84 @@ final class SandboxViewModel: ObservableObject {
             useNativeNet: true,
             autoSuspendOnBackground: true
         )
-        let newEngine = WKWebViewEngine(configuration: cfg)
-        try await newEngine.start()
-        Sandbox.setDefaultEngine(newEngine)
-        self.engine = newEngine
-        return newEngine
+        let newWebView = WKWebViewEngine(configuration: cfg)
+        try await newWebView.start()
+        let wrapped = try newWebView.makeRustBackedEngine()
+        Sandbox.setDefaultEngine(wrapped)
+        self.webViewEngine = newWebView
+        self.rustEngine = wrapped
+        return (newWebView, wrapped)
     }
 
-    private func makeBuilder(engine: WKWebViewEngine) -> SandboxBuilder {
-        Sandbox.builder("swiftui-demo")
+    private func makeBuilder(engine: any SandboxEngine) -> SandboxBuilder {
+        let setupDockerScript = """
+        #!/bin/sh
+        set -e
+        if ! command -v dockerd >/dev/null 2>&1 \
+          || ! command -v docker >/dev/null 2>&1 \
+          || ! command -v containerd >/dev/null 2>&1 \
+          || ! command -v crun >/dev/null 2>&1; then
+          echo "[docker] Enabling Alpine community repo & installing docker + crun..."
+          if ! grep -q '/community' /etc/apk/repositories; then
+            REPO_BASE=$(head -n 1 /etc/apk/repositories | sed 's|/main$||')
+            echo "${REPO_BASE}/community" >> /etc/apk/repositories
+          fi
+          apk update
+          apk add --no-cache docker-cli docker-engine containerd crun
+        fi
+
+        mkdir -p /usr/local/bin /etc/docker /var/lib/docker /run/docker /var/lib/containerd /run/containerd
+        cat <<'WRAP' > /usr/local/bin/crun-nocgroup
+        #!/bin/sh
+        exec /usr/bin/crun --cgroup-manager=disabled "$@"
+        WRAP
+        chmod +x /usr/local/bin/crun-nocgroup
+
+        cat <<'CFG' > /etc/docker/daemon.json
+        {
+          "storage-driver": "vfs",
+          "iptables": false,
+          "ip6tables": false,
+          "bridge": "none",
+          "default-runtime": "crun",
+          "runtimes": {
+            "crun": { "path": "/usr/local/bin/crun-nocgroup" }
+          }
+        }
+        CFG
+
+        if docker info >/dev/null 2>&1; then
+          echo "[docker] dockerd is already running."
+        else
+          echo "[docker] Starting dockerd..."
+          dockerd --host=unix:///var/run/docker.sock </dev/null >/tmp/dockerd.log 2>&1 &
+          i=0
+          while [ $i -lt 30 ]; do
+            if docker info >/dev/null 2>&1; then
+              echo "[docker] Ready! Try: docker run --rm --network=host alpine:3.20 echo hi"
+              break
+            fi
+            i=$((i + 1))
+            sleep 1
+          done
+          if ! docker info >/dev/null 2>&1; then
+            echo "[docker] Failed to start dockerd. Tail of /tmp/dockerd.log:"
+            tail -n 25 /tmp/dockerd.log
+            exit 1
+          fi
+        fi
+        docker version --format 'Client {{.Client.Version}} / Server {{.Server.Version}} ({{.Server.Os}}/{{.Server.Arch}})'
+        """
+
+        return Sandbox.builder("swiftui-demo")
             .engine(engine)
             .image("alpine")
-            .memory(Size.mib(128))
+            .rootDisk(Size.mib(448))
+            .memory(Size.mib(768))
             .cpus(1)
             .workdir("/workspace")
             .script("hello", "#!/bin/sh\necho 'Hello from native Swift Microsandbox SDK!'\n")
+            .script("setup-docker", setupDockerScript)
             .patch {
                 $0.mkdir("/app")
                   .text("/app/patched.txt", "Injected at boot via Swift SandboxBuilder.patch()!\n")
@@ -130,10 +293,10 @@ final class SandboxViewModel: ObservableObject {
         let start = Date()
         do {
             state = .booting("Starting WKWebView engine...")
-            let engine = try await ensureEngine()
+            let (webView, engine) = try await ensureEngine()
             let builder = makeBuilder(engine: engine)
 
-            let hasSnapshot = (try? engine.snapshotStore.load(id: Self.snapshotId)) != nil
+            let hasSnapshot = (try? webView.snapshotStore.load(id: Self.snapshotId)) != nil
             if hasSnapshot {
                 state = .booting("Resuming from disk snapshot...")
                 append("[msb] Resuming suspended VM from native disk snapshot...", kind: .system)
@@ -155,35 +318,56 @@ final class SandboxViewModel: ObservableObject {
         }
     }
 
-    func runCommand(_ raw: String? = nil) async {
+    @discardableResult
+    func runCommand(_ raw: String? = nil) async -> Int? {
         let script = (raw ?? commandInput).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !script.isEmpty else { return }
+        guard !script.isEmpty else { return nil }
+        guard !isRunningCommand else { return nil }
         if raw == nil { commandInput = "" }
 
         guard let sandbox else {
             append("[msb] Tap Boot / Resume first.", kind: .stderr)
-            return
+            return nil
         }
+
+        isRunningCommand = true
+        lastExitCode = nil
+        defer { isRunningCommand = false }
 
         append("$ \(script)", kind: .command)
         do {
             let handle = try await sandbox.shellStream(script)
+            var exitCode: Int?
+            var stdoutPending = Data()
+            var stderrPending = Data()
+            var openStdoutId: UUID?
+            var openStderrId: UUID?
             for try await event in handle {
                 switch event {
                 case .started:
                     break
                 case .stdout(let data):
-                    let str = String(decoding: data, as: UTF8.self)
-                    if !str.isEmpty { append(str.trimmingCharacters(in: .newlines), kind: .stdout) }
+                    if !data.isEmpty {
+                        appendStreamBytes(data, kind: .stdout, pending: &stdoutPending, openLineId: &openStdoutId)
+                    }
                 case .stderr(let data):
-                    let str = String(decoding: data, as: UTF8.self)
-                    if !str.isEmpty { append(str.trimmingCharacters(in: .newlines), kind: .stderr) }
+                    if !data.isEmpty {
+                        appendStreamBytes(data, kind: .stderr, pending: &stderrPending, openLineId: &openStderrId)
+                    }
                 case .exited(let code):
+                    flushPendingStream(kind: .stdout, pending: &stdoutPending, openLineId: &openStdoutId)
+                    flushPendingStream(kind: .stderr, pending: &stderrPending, openLineId: &openStderrId)
+                    exitCode = code
+                    lastExitCode = code
                     if code != 0 { append("[exit \(code)]", kind: .stderr) }
                 }
             }
+            flushPendingStream(kind: .stdout, pending: &stdoutPending, openLineId: &openStdoutId)
+            flushPendingStream(kind: .stderr, pending: &stderrPending, openLineId: &openStderrId)
+            return exitCode
         } catch {
             append("[exec error] \(error.localizedDescription)", kind: .stderr)
+            return nil
         }
     }
 
@@ -235,8 +419,8 @@ final class SandboxViewModel: ObservableObject {
             try? await sandbox.destroy()
             self.sandbox = nil
         }
-        if let engine {
-            try? engine.snapshotStore.remove(id: Self.snapshotId)
+        if let webViewEngine {
+            try? webViewEngine.snapshotStore.remove(id: Self.snapshotId)
         } else {
             let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory

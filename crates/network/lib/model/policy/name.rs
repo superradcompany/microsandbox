@@ -26,7 +26,9 @@
 use std::fmt;
 use std::str::FromStr;
 
+#[cfg(feature = "engine")]
 use hickory_proto::ProtoError;
+#[cfg(feature = "engine")]
 use hickory_proto::rr::Name;
 use serde::{Deserialize, Serialize};
 
@@ -59,8 +61,15 @@ pub enum DomainNameError {
 
     /// Input failed the DNS label grammar check (bad length, control
     /// chars, invalid UTF-8 for an ASCII name, etc.).
+    #[cfg(feature = "engine")]
     #[error("invalid domain name: {0}")]
     Invalid(#[from] ProtoError),
+
+    /// Input failed the DNS label grammar check (bad length, control
+    /// chars, invalid ASCII characters, etc.).
+    #[cfg(not(feature = "engine"))]
+    #[error("invalid domain name: {0}")]
+    Invalid(String),
 
     /// Suffix pattern resolves to a single DNS label (e.g. `com`,
     /// `local`, `internal`). A label-aware suffix matcher treats this
@@ -121,10 +130,16 @@ impl FromStr for DomainName {
         if trimmed.is_empty() {
             return Err(DomainNameError::Empty);
         }
-        // Validate via hickory. We discard the parsed Name and keep
-        // the lowercased ASCII string so matching is a plain `==`
-        // against the cache entries.
-        let _name: Name = trimmed.parse()?;
+        // Validate via hickory when the full network engine is compiled in, or
+        // with the equivalent RFC 2181 label grammar check in lightweight portable builds.
+        #[cfg(feature = "engine")]
+        {
+            let _name: Name = trimmed.parse()?;
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            validate_dns_name_portable(trimmed)?;
+        }
         Ok(Self(trimmed.to_ascii_lowercase()))
     }
 }
@@ -155,6 +170,41 @@ impl fmt::Display for DomainName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(not(feature = "engine"))]
+fn validate_dns_name_portable(name: &str) -> Result<(), DomainNameError> {
+    if name.len() > 253 {
+        return Err(DomainNameError::Invalid(format!(
+            "domain name exceeds 253 bytes ({} bytes)",
+            name.len()
+        )));
+    }
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(DomainNameError::Invalid(format!(
+                "invalid DNS label length in `{name}`"
+            )));
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(DomainNameError::Invalid(format!(
+                "invalid character in DNS label `{label}`"
+            )));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(DomainNameError::Invalid(format!(
+                "DNS label `{label}` cannot start or end with `-`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 //--------------------------------------------------------------------------------------------------

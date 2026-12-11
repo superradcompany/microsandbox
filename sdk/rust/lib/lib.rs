@@ -42,15 +42,19 @@ pub use agent::{
 };
 #[cfg(feature = "local")]
 pub use config::set_sdk_libkrunfw_path as set_libkrunfw_path;
+#[cfg(feature = "net")]
+pub use context::parse_portable_network_policy;
 pub use context::{
-    Checkpoints, CloudCreateSandboxRequest, CloudCreateSandboxResponse, CloudCreateServiceRequest,
-    CloudErrorBody, CloudErrorDetails, CloudMessageResponse, CloudPaginated, CloudSandboxStatus,
-    CloudSandboxStatusReason, CloudService, CloudServiceStatus, CloudServiceTarget,
-    CloudUpdateServiceRequest, CloudVolumeKind, CloudVolumeStatus, ComputeType, Context,
-    ContextInfo, ContextKind, ContextSelectionSource, Profile, ProfileKind, SandboxInner,
-    SandboxOps, SandboxRecordCloudState, SandboxRecordInner, SandboxRemoteState, Sandboxes,
-    ServiceOps, Snapshots, VolumeInner, VolumeOps, VolumeRemoteState, Volumes, configured_context,
-    default_local_context, resolve_context, resolve_default_backend,
+    BridgeByteStream, BridgeContext, BridgeTransport, Checkpoints, CloudCreateSandboxRequest,
+    CloudCreateSandboxResponse, CloudCreateServiceRequest, CloudErrorBody, CloudErrorDetails,
+    CloudMessageResponse, CloudPaginated, CloudSandboxStatus, CloudSandboxStatusReason,
+    CloudService, CloudServiceStatus, CloudServiceTarget, CloudUpdateServiceRequest,
+    CloudVolumeKind, CloudVolumeStatus, ComputeType, Context, ContextInfo, ContextKind,
+    ContextSelectionSource, Profile, ProfileKind, SandboxInner, SandboxOps,
+    SandboxRecordCloudState, SandboxRecordInner, SandboxRemoteState, Sandboxes, ServiceOps,
+    Snapshots, VolumeInner, VolumeOps, VolumeRemoteState, Volumes, bridge_error_code,
+    bridge_error_json, build_portable_sandbox_config, build_portable_volume_config,
+    configured_context, default_local_context, resolve_context, resolve_default_backend,
 };
 /// Previous name for [`ComputeType`].
 #[deprecated(note = "use ComputeType instead")]

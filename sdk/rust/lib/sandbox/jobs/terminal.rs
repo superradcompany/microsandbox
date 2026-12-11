@@ -182,7 +182,7 @@ impl JobAttachment {
         };
         tokio::pin!(writer);
 
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "terminal"))]
         {
             use crate::sandbox::{
                 open_nonblocking_terminal_input, read_from_fd, terminal_path_for_fd,
@@ -230,7 +230,7 @@ impl JobAttachment {
                 }
             }
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "terminal"))]
         {
             use crate::sandbox::terminal::{
                 WindowsTerminalEvent, WindowsTerminalEventPump, WindowsTerminalGuard,
@@ -272,6 +272,15 @@ impl JobAttachment {
                 finish?;
                 Ok(value)
             })
+        }
+
+        #[cfg(not(all(any(unix, windows), feature = "terminal")))]
+        {
+            let _ = (tty, &mut input_state, &mut writer);
+            Err(JobError::operation(
+                "unsupported",
+                "interactive terminal attach is unavailable in this build",
+            ))
         }
     }
 }

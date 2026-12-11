@@ -1915,6 +1915,7 @@ class SandboxBuilder(
     suspend fun create(): Sandbox {
         val engine = resolveEngine()
         val config = build()
+        RustCore.validateIfLoaded(config)
         val created = engine.createSandbox(config)
         return Sandbox(
             id = created.sandboxId,
@@ -1938,6 +1939,7 @@ class SandboxBuilder(
     suspend fun resume(snapshotId: String): Sandbox {
         val engine = resolveEngine()
         val config = build()
+        RustCore.validateIfLoaded(config)
         val resumed = engine.resumeSandbox(config, snapshotId)
         return Sandbox(
             id = resumed.sandboxId,

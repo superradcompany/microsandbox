@@ -128,6 +128,7 @@ interface SandboxEngine : Closeable {
 object Microsandbox {
     @Volatile
     var defaultEngine: SandboxEngine? = null
+        private set
 
     fun setDefaultEngine(engine: SandboxEngine?) {
         defaultEngine = engine
@@ -398,7 +399,8 @@ class HostFsBridge(
                 val write = opts.bool("write") ?: false
                 val create = opts.bool("create") ?: false
                 val truncate = opts.bool("truncate") ?: false
-                if (write && isReadonly(shareId)) {
+                val append = opts.bool("append") ?: false
+                if ((write || create || truncate || append) && isReadonly(shareId)) {
                     throw HostFsErrnoException(HostFsErrnoException.EROFS, "share is read-only")
                 }
                 val target = resolveContained(shareId, params.stringList("parts"), mustExist = !create)
@@ -527,7 +529,7 @@ class HostFsBridge(
     private fun resolveRoot(shareId: String?): File {
         if (!shareId.isNullOrEmpty()) {
             shareRoots[shareId]?.let { return it }
-            if (!allowDefaultRootFallback) {
+            if (shareRoots.isNotEmpty() || !allowDefaultRootFallback) {
                 throw HostFsErrnoException(HostFsErrnoException.EACCES, "unregistered host share: '$shareId'")
             }
         }

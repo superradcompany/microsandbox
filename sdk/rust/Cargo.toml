@@ -28,6 +28,7 @@ local = [
     "dep:blake3",
     "dep:cap-primitives",
     "dep:cap-std",
+    "terminal",
     "dep:docker_credential",
     "dep:flate2",
     "dep:hex",
@@ -38,22 +39,43 @@ local = [
     "dep:microsandbox-migration",
     "dep:microsandbox-runtime",
     "dep:nix",
+    "dep:notify",
+    "dep:object",
     "dep:rayon",
     "dep:reqwest",
     "dep:sea-orm",
     "dep:socket2",
     "dep:tar",
+    "dep:tempfile",
+    "microsandbox-agent-client/named-pipe",
+    "microsandbox-agent-client/uds",
+    "microsandbox-control-client/named-pipe",
+    "microsandbox-control-client/uds",
+    "tokio/fs",
+    "tokio/io-std",
+    "tokio/net",
+    "tokio/process",
+    "tokio/rt-multi-thread",
+    "tokio/signal",
     "tokio-util/compat",
 ]
 cloud = [
+    "terminal",
     "dep:httpdate",
     "dep:reqwest",
     "dep:rustls",
     "dep:rustls-platform-verifier",
+    "dep:tempfile",
     "dep:tokio-tungstenite",
+    "tokio/fs",
+    "tokio/io-std",
+    "tokio/net",
+    "tokio/rt-multi-thread",
+    "tokio/signal",
 ]
 keyring = ["dep:dbus", "dep:keyring"]
-ssh = ["dep:anyhow", "dep:russh", "dep:russh-sftp"]
+ssh = ["dep:anyhow", "terminal", "dep:russh", "dep:russh-sftp", "tokio/io-std", "tokio/net", "tokio/signal"]
+terminal = ["dep:crossterm"]
 download-binaries = [
     "local",
 ]
@@ -74,16 +96,15 @@ bytes.workspace = true
 cap-primitives = { workspace = true, optional = true }
 cap-std = { workspace = true, optional = true }
 chrono.workspace = true
-crossterm.workspace = true
+crossterm = { workspace = true, optional = true }
 docker_credential = { version = "1.4.0", optional = true }
 flate2 = { workspace = true, optional = true }
 futures.workspace = true
 hex = { workspace = true, optional = true }
 httpdate = { workspace = true, optional = true }
-libc.workspace = true
 microsandbox-db = { workspace = true, optional = true }
-microsandbox-agent-client = { workspace = true, features = ["named-pipe", "uds"] }
-microsandbox-control-client = { workspace = true, features = ["named-pipe", "uds"] }
+microsandbox-agent-client = { workspace = true, features = ["stream"] }
+microsandbox-control-client.workspace = true
 microsandbox-protocol-client.workspace = true
 microsandbox-image = { workspace = true, optional = true }
 microsandbox-metrics = { workspace = true, optional = true }
@@ -94,8 +115,8 @@ microsandbox-runtime = { workspace = true, features = ["client"], optional = tru
 microsandbox-types = { workspace = true, features = ["progress"] }
 microsandbox-utils.workspace = true
 nix = { workspace = true, features = ["process", "signal", "term"], optional = true }
-notify.workspace = true
-object.workspace = true
+notify = { workspace = true, optional = true }
+object = { workspace = true, optional = true }
 semver.workspace = true
 rand.workspace = true
 rayon = { workspace = true, optional = true }
@@ -112,14 +133,21 @@ serde_ignored.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tar = { workspace = true, optional = true }
-tempfile.workspace = true
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio.workspace = true
-tokio-util = { workspace = true, features = ["rt"] }
+tokio = { version = "1.53.3", default-features = false, features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", default-features = false, features = ["io", "rt"] }
 tokio-tungstenite = { workspace = true, optional = true }
 tracing.workspace = true
 typed-path.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { workspace = true, features = ["wasmbind"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [build-dependencies]
 flate2.workspace = true

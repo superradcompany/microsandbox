@@ -20,7 +20,7 @@ import {
   type BuiltNetworkPolicy,
   type SandboxConfig,
 } from "./builders.js";
-import { MicrosandboxError } from "./errors.js";
+import { InvalidConfigError, MicrosandboxError, SandboxNotFoundError } from "./errors.js";
 import type { ExecHandle, ExecOptionsBuilder, ExecOutput, ExecSink } from "./exec.js";
 import { detectBrowserCapabilities, memoryRoDisk } from "./images.js";
 import { Snapshot, Volume, type Job, type SnapshotCaptureOptions } from "./resources.js";
@@ -121,9 +121,38 @@ function serializeExecOutput(out: ExecOutput) {
   };
 }
 
-function normalizeConfig(raw: Record<string, unknown>): SandboxConfig {
-  const name = typeof raw.name === "string" && raw.name ? raw.name : "sandbox";
-  const netRaw = (raw.network as Record<string, unknown> | undefined) ?? {};
+function extractImageRef(raw: Record<string, unknown>): string | undefined {
+  if (typeof raw.image === "string" && raw.image) return raw.image;
+  if (raw.image && typeof raw.image === "object") {
+    const imgObj = raw.image as Record<string, unknown>;
+    if (typeof imgObj.reference === "string" && imgObj.reference) return imgObj.reference;
+    if (typeof imgObj.oci === "string" && imgObj.oci) return imgObj.oci;
+    if (typeof imgObj.Oci === "string" && imgObj.Oci) return imgObj.Oci;
+    if (imgObj.Oci && typeof imgObj.Oci === "object") {
+      const ref = (imgObj.Oci as Record<string, unknown>).reference;
+      if (typeof ref === "string" && ref) return ref;
+    }
+    if (imgObj.oci && typeof imgObj.oci === "object") {
+      const ref = (imgObj.oci as Record<string, unknown>).reference;
+      if (typeof ref === "string" && ref) return ref;
+    }
+  }
+  return undefined;
+}
+
+function normalizeConfig(rawInput: Record<string, unknown>): SandboxConfig {
+  // Accept both mobile camelCase SandboxConfig and canonical sdk/rust SandboxConfig (`{ spec: { ... } }`).
+  const spec =
+    rawInput.spec && typeof rawInput.spec === "object"
+      ? (rawInput.spec as Record<string, unknown>)
+      : rawInput;
+  const resources =
+    spec.resources && typeof spec.resources === "object"
+      ? (spec.resources as Record<string, unknown>)
+      : undefined;
+
+  const name = typeof spec.name === "string" && spec.name ? spec.name : "sandbox";
+  const netRaw = (spec.network as Record<string, unknown> | undefined) ?? {};
   const defaultNet = new NetworkBuilder().build();
   const network = {
     ...defaultNet,
@@ -132,47 +161,105 @@ function normalizeConfig(raw: Record<string, unknown>): SandboxConfig {
     ports: Array.isArray(netRaw.ports) ? netRaw.ports : [],
     secrets: Array.isArray(netRaw.secrets) ? netRaw.secrets : [],
     strict: Boolean(netRaw.strict),
-    trustHostCAs: Boolean(netRaw.trustHostCAs),
+    trustHostCAs: Boolean(netRaw.trustHostCAs ?? netRaw.trust_host_cas),
   };
+
+  const imageRef = extractImageRef(spec);
+  const cpus =
+    typeof spec.cpus === "number"
+      ? spec.cpus
+      : typeof resources?.cpus === "number"
+        ? resources.cpus
+        : 1;
+  const maxCpus =
+    typeof spec.maxCpus === "number"
+      ? spec.maxCpus
+      : typeof resources?.max_cpus === "number"
+        ? resources.max_cpus
+        : undefined;
+  const memoryMib =
+    typeof spec.memoryMib === "number"
+      ? spec.memoryMib
+      : typeof resources?.memory_mib === "number"
+        ? resources.memory_mib
+        : 128;
+  const maxMemoryMib =
+    typeof spec.maxMemoryMib === "number"
+      ? spec.maxMemoryMib
+      : typeof resources?.max_memory_mib === "number"
+        ? resources.max_memory_mib
+        : undefined;
+
+  const envMap: Record<string, string> = {};
+  if (Array.isArray(spec.env)) {
+    for (const item of spec.env) {
+      if (item && typeof item === "object") {
+        const obj = item as Record<string, unknown>;
+        if (typeof obj.key === "string" && typeof obj.value === "string") {
+          envMap[obj.key] = obj.value;
+        }
+      }
+    }
+  } else if (spec.env && typeof spec.env === "object") {
+    Object.assign(envMap, spec.env as Record<string, string>);
+  }
+
+  const labelMap: Record<string, string> = {};
+  if (Array.isArray(spec.labels)) {
+    for (const item of spec.labels) {
+      if (Array.isArray(item) && typeof item[0] === "string" && typeof item[1] === "string") {
+        labelMap[item[0]] = item[1];
+      }
+    }
+  } else if (spec.labels && typeof spec.labels === "object") {
+    Object.assign(labelMap, spec.labels as Record<string, string>);
+  }
+
+  const securityVal =
+    typeof spec.security === "string"
+      ? spec.security.toLowerCase()
+      : typeof spec.security_profile === "string"
+        ? spec.security_profile.toLowerCase()
+        : "default";
 
   return {
     name,
-    ...(typeof raw.image === "string" ? { image: raw.image } : {}),
-    ...(raw.imageConfig ? { imageConfig: raw.imageConfig as SandboxConfig["imageConfig"] } : {}),
-    ...(raw.rootDisk ? { rootDisk: raw.rootDisk as SandboxConfig["rootDisk"] } : {}),
-    runtime: raw.runtime === "auto" ? "auto" : "unkernel",
-    cpus: typeof raw.cpus === "number" ? raw.cpus : 1,
-    ...(typeof raw.maxCpus === "number" ? { maxCpus: raw.maxCpus } : {}),
-    memoryMib: typeof raw.memoryMib === "number" ? raw.memoryMib : 128,
-    ...(typeof raw.maxMemoryMib === "number" ? { maxMemoryMib: raw.maxMemoryMib } : {}),
-    ...(typeof raw.memory64 === "boolean" ? { memory64: raw.memory64 } : {}),
-    hostname: typeof raw.hostname === "string" && raw.hostname ? raw.hostname : name,
-    ...(typeof raw.workdir === "string" ? { workdir: raw.workdir } : {}),
-    shell: typeof raw.shell === "string" && raw.shell ? raw.shell : "/bin/sh",
-    ...(typeof raw.user === "string" ? { user: raw.user } : {}),
-    env: (raw.env as Record<string, string>) ?? {},
-    labels: (raw.labels as Record<string, string>) ?? {},
-    rlimits: Array.isArray(raw.rlimits) ? (raw.rlimits as SandboxConfig["rlimits"]) : [],
-    ...(Array.isArray(raw.entrypoint) ? { entrypoint: raw.entrypoint as string[] } : {}),
-    ...(Array.isArray(raw.cmd) ? { cmd: raw.cmd as string[] } : {}),
-    ...(raw.init ? { init: raw.init as SandboxConfig["init"] } : {}),
-    scripts: (raw.scripts as Record<string, string>) ?? {},
-    patches: Array.isArray(raw.patches) ? (raw.patches as SandboxConfig["patches"]) : [],
-    volumes: Array.isArray(raw.volumes) ? (raw.volumes as SandboxConfig["volumes"]) : [],
+    ...(imageRef ? { image: imageRef } : {}),
+    ...(spec.imageConfig ? { imageConfig: spec.imageConfig as SandboxConfig["imageConfig"] } : {}),
+    ...(spec.rootDisk ? { rootDisk: spec.rootDisk as SandboxConfig["rootDisk"] } : {}),
+    runtime: spec.runtime === "auto" ? "auto" : "unkernel",
+    cpus,
+    ...(maxCpus !== undefined ? { maxCpus } : {}),
+    memoryMib,
+    ...(maxMemoryMib !== undefined ? { maxMemoryMib } : {}),
+    ...(typeof spec.memory64 === "boolean" ? { memory64: spec.memory64 } : {}),
+    hostname: typeof spec.hostname === "string" && spec.hostname ? spec.hostname : name,
+    ...(typeof spec.workdir === "string" ? { workdir: spec.workdir } : {}),
+    shell: typeof spec.shell === "string" && spec.shell ? spec.shell : "/bin/sh",
+    ...(typeof spec.user === "string" ? { user: spec.user } : {}),
+    env: envMap,
+    labels: labelMap,
+    rlimits: Array.isArray(spec.rlimits) ? (spec.rlimits as SandboxConfig["rlimits"]) : [],
+    ...(Array.isArray(spec.entrypoint) ? { entrypoint: spec.entrypoint as string[] } : {}),
+    ...(Array.isArray(spec.cmd) ? { cmd: spec.cmd as string[] } : {}),
+    ...(spec.init ? { init: spec.init as SandboxConfig["init"] } : {}),
+    scripts: (spec.scripts as Record<string, string>) ?? {},
+    patches: Array.isArray(spec.patches) ? (spec.patches as SandboxConfig["patches"]) : [],
+    volumes: Array.isArray(spec.volumes) ? (spec.volumes as SandboxConfig["volumes"]) : [],
     network,
-    ...(raw.registry ? { registry: raw.registry as SandboxConfig["registry"] } : {}),
-    ...(typeof raw.pullPolicy === "string" ? { pullPolicy: raw.pullPolicy as SandboxConfig["pullPolicy"] } : {}),
-    security: raw.security === "restricted" ? "restricted" : "default",
-    ...(typeof raw.logLevel === "string" ? { logLevel: raw.logLevel as SandboxConfig["logLevel"] } : {}),
-    quietLogs: Boolean(raw.quietLogs),
-    ephemeral: Boolean(raw.ephemeral),
-    ...(raw.metricsSampleIntervalMs !== undefined
-      ? { metricsSampleIntervalMs: raw.metricsSampleIntervalMs as number | null }
+    ...(spec.registry ? { registry: spec.registry as SandboxConfig["registry"] } : {}),
+    ...(typeof spec.pullPolicy === "string" ? { pullPolicy: spec.pullPolicy as SandboxConfig["pullPolicy"] } : {}),
+    security: securityVal === "restricted" ? "restricted" : "default",
+    ...(typeof spec.logLevel === "string" ? { logLevel: spec.logLevel as SandboxConfig["logLevel"] } : {}),
+    quietLogs: Boolean(spec.quietLogs ?? spec.quiet_logs),
+    ephemeral: Boolean(spec.ephemeral),
+    ...(spec.metricsSampleIntervalMs !== undefined
+      ? { metricsSampleIntervalMs: spec.metricsSampleIntervalMs as number | null }
       : {}),
-    replace: Boolean(raw.replace),
-    ...(typeof raw.replaceTimeoutMs === "number" ? { replaceTimeoutMs: raw.replaceTimeoutMs } : {}),
-    ...(typeof raw.maxDurationSeconds === "number" ? { maxDurationSeconds: raw.maxDurationSeconds } : {}),
-    ...(typeof raw.idleTimeoutSeconds === "number" ? { idleTimeoutSeconds: raw.idleTimeoutSeconds } : {}),
+    replace: Boolean(spec.replace ?? rawInput.replace),
+    ...(typeof spec.replaceTimeoutMs === "number" ? { replaceTimeoutMs: spec.replaceTimeoutMs } : {}),
+    ...(typeof spec.maxDurationSeconds === "number" ? { maxDurationSeconds: spec.maxDurationSeconds } : {}),
+    ...(typeof spec.idleTimeoutSeconds === "number" ? { idleTimeoutSeconds: spec.idleTimeoutSeconds } : {}),
   };
 }
 
@@ -236,11 +323,19 @@ export class WebViewRuntimeHost {
     }
   }
 
-  private requireSandbox(sandboxId: unknown): Sandbox {
-    if (typeof sandboxId !== "string") throw new Error("sandboxId is required");
-    const sb = this.sandboxes.get(sandboxId);
-    if (!sb) throw new Error(`sandbox "${sandboxId}" not found`);
-    return sb;
+  private requireSandbox(sandboxId: unknown, name?: unknown): Sandbox {
+    if (typeof sandboxId === "string" && sandboxId.length > 0) {
+      const sb = this.sandboxes.get(sandboxId);
+      if (!sb) throw new SandboxNotFoundError(sandboxId);
+      return sb;
+    }
+    if (typeof name === "string" && name.length > 0) {
+      for (const sb of this.sandboxes.values()) {
+        if (sb.name === name) return sb;
+      }
+      throw new SandboxNotFoundError(name);
+    }
+    throw new InvalidConfigError("sandboxId or name is required");
   }
 
   private buildSandboxOptions(config: SandboxConfig, params: Record<string, unknown>): SandboxOptions {
@@ -330,23 +425,35 @@ export class WebViewRuntimeHost {
         };
       }
 
+      case "msb.sandbox.start": {
+        const name = String(params.name ?? "");
+        const started = await Sandbox.start(name);
+        this.sandboxes.set(started.id, started);
+        return {
+          sandboxId: started.id,
+          name: started.name,
+          agentVersion: started.ready.agent_version,
+          inWorker: started.inWorker,
+        };
+      }
+
       case "msb.sandbox.info": {
-        const info = await this.requireSandbox(params.sandboxId).info();
+        const info = await this.requireSandbox(params.sandboxId, params.name).info();
         return { ...info, createdAt: info.createdAt.toISOString() };
       }
 
       case "msb.sandbox.status":
-        return { status: await this.requireSandbox(params.sandboxId).status() };
+        return { status: await this.requireSandbox(params.sandboxId, params.name).status() };
 
       case "msb.sandbox.config":
-        return this.requireSandbox(params.sandboxId).config();
+        return this.requireSandbox(params.sandboxId, params.name).config();
 
       case "msb.sandbox.metrics":
-        return this.requireSandbox(params.sandboxId).metrics();
+        return this.requireSandbox(params.sandboxId, params.name).metrics();
 
       case "msb.sandbox.logs":
         return {
-          entries: await this.requireSandbox(params.sandboxId).logs({
+          entries: await this.requireSandbox(params.sandboxId, params.name).logs({
             tail: typeof params.tail === "number" ? params.tail : undefined,
             since: typeof params.since === "number" ? params.since : undefined,
           }),
@@ -411,13 +518,13 @@ export class WebViewRuntimeHost {
       }
 
       case "msb.sandbox.stop": {
-        const sb = this.requireSandbox(params.sandboxId);
+        const sb = this.requireSandbox(params.sandboxId, params.name);
         await sb.stop(typeof params.timeoutMs === "number" ? params.timeoutMs : undefined);
         return {};
       }
 
       case "msb.sandbox.destroy": {
-        const sb = this.requireSandbox(params.sandboxId);
+        const sb = this.requireSandbox(params.sandboxId, params.name);
         await sb.destroy();
         this.sandboxes.delete(sb.id);
         return {};
@@ -432,7 +539,11 @@ export class WebViewRuntimeHost {
       }
 
       case "msb.sandbox.remove": {
-        await Sandbox.remove(String(params.name));
+        const targetName = String(params.name);
+        await Sandbox.remove(targetName);
+        for (const [id, sb] of this.sandboxes.entries()) {
+          if (sb.name === targetName) this.sandboxes.delete(id);
+        }
         return {};
       }
 
@@ -469,31 +580,45 @@ export class WebViewRuntimeHost {
         const streamId = `stream-${this.streamSeq++}`;
         this.streams.set(streamId, { handle, stdin });
 
-        void (async () => {
-          try {
-            for await (const ev of handle) {
-              if (ev.kind === "started") {
-                this.emit("msb.exec.event", { streamId, kind: "started", pid: ev.pid });
-              } else if (ev.kind === "stdout" || ev.kind === "stderr") {
+        // Defer pumping events until after `sdk-reply` for `msb.exec.streamStart`
+        // has been posted to native so fast commands cannot emit `exited` ahead of
+        // stream registration. Always emit a terminal `exited` or `error` event.
+        queueMicrotask(() => {
+          void (async () => {
+            let sawExit = false;
+            try {
+              for await (const ev of handle) {
+                if (ev.kind === "started") {
+                  this.emit("msb.exec.event", { streamId, kind: "started", pid: ev.pid });
+                } else if (ev.kind === "stdout" || ev.kind === "stderr") {
+                  this.emit("msb.exec.event", {
+                    streamId,
+                    kind: ev.kind,
+                    dataBase64: toBase64(ev.data),
+                  });
+                } else if (ev.kind === "exited") {
+                  sawExit = true;
+                  this.emit("msb.exec.event", { streamId, kind: "exited", code: ev.code });
+                }
+              }
+              if (!sawExit) {
                 this.emit("msb.exec.event", {
                   streamId,
-                  kind: ev.kind,
-                  dataBase64: toBase64(ev.data),
+                  kind: "error",
+                  message: "exec stream terminated unexpectedly without exit status",
                 });
-              } else if (ev.kind === "exited") {
-                this.emit("msb.exec.event", { streamId, kind: "exited", code: ev.code });
               }
+            } catch (err) {
+              this.emit("msb.exec.event", {
+                streamId,
+                kind: "error",
+                message: err instanceof Error ? err.message : String(err),
+              });
+            } finally {
+              this.streams.delete(streamId);
             }
-          } catch (err) {
-            this.emit("msb.exec.event", {
-              streamId,
-              kind: "error",
-              message: err instanceof Error ? err.message : String(err),
-            });
-          } finally {
-            this.streams.delete(streamId);
-          }
-        })();
+          })();
+        });
 
         return { streamId };
       }
@@ -702,10 +827,32 @@ export class WebViewRuntimeHost {
         const rb = Sandbox.restoreFrom(snap);
         if (typeof params.name === "string") rb.name(params.name);
         if (typeof params.hostname === "string") rb.hostname(params.hostname);
+        if (typeof params.workdir === "string") rb.workdir(params.workdir);
+        if (typeof params.shell === "string") rb.shell(params.shell);
+        if (Array.isArray(params.entrypoint)) rb.entrypoint(params.entrypoint as string[]);
+        if (Array.isArray(params.cmd)) rb.cmd(params.cmd as string[]);
         if (typeof params.cpus === "number") rb.cpus(params.cpus);
         if (typeof params.memoryMib === "number") rb.memory(params.memoryMib);
+        if (typeof params.maxCpus === "number") rb.maxCpus(params.maxCpus);
+        if (typeof params.maxMemoryMib === "number") rb.maxMemory(params.maxMemoryMib);
         if (params.disableNetwork) rb.disableNetwork();
+        if (params.networkPolicy && typeof params.networkPolicy === "object") {
+          rb.networkPolicy(params.networkPolicy as never);
+        }
+        if (params.security === "restricted" || params.security === "default") {
+          rb.security(params.security);
+        }
+        if (typeof params.maxDurationSeconds === "number") {
+          rb.maxDurationSeconds(params.maxDurationSeconds);
+        }
+        if (typeof params.idleTimeoutSeconds === "number") {
+          rb.idleTimeoutSeconds(params.idleTimeoutSeconds);
+        }
+        if (params.diskOnly) rb.diskOnly();
         if (params.env && typeof params.env === "object") rb.envs(params.env as Record<string, string>);
+        if (params.labels && typeof params.labels === "object") {
+          rb.labels(params.labels as Record<string, string>);
+        }
         const restored = await rb.restore();
         this.sandboxes.set(restored.id, restored);
         return {
@@ -723,6 +870,15 @@ export class WebViewRuntimeHost {
 
   close(): void {
     this.unsubscribe();
+    for (const { handle } of this.streams.values()) {
+      void handle.kill().catch(() => {});
+    }
+    this.streams.clear();
+    for (const sb of this.sandboxes.values()) {
+      void sb.destroy().catch(() => {});
+    }
+    this.sandboxes.clear();
+    this.jobs.clear();
     this.nativeBridge.close();
   }
 }

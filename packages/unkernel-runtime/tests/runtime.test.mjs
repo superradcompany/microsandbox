@@ -182,6 +182,113 @@ describe("@microsandbox/unkernel", () => {
     const bytes = await fh.read(0, 64);
     await fh.close();
     assert.equal(new TextDecoder().decode(bytes), "from-native\n");
+
+    // Readonly native bridge share rejects all mutating operations locally with EROFS.
+    const roShare = createNativeBridgeShare(bridge, "ro-workspace", { readonly: true });
+    await assert.rejects(() => roShare.mkdir(["sub"], 0o755), (err) => err.errno === 30);
+    await assert.rejects(() => roShare.unlink(["hello.txt"], false), (err) => err.errno === 30);
+    await assert.rejects(() => roShare.rename(["hello.txt"], ["x.txt"]), (err) => err.errno === 30);
+    await assert.rejects(
+      () =>
+        roShare.open(["new.txt"], {
+          read: false,
+          write: true,
+          create: true,
+          truncate: false,
+          append: false,
+        }),
+      (err) => err.errno === 30,
+    );
+
+    bridge.close();
+  });
+
+  it("createNativeBridgeNet buffers early events, awaits net.connected, and tracks asyncDrain accurately", async () => {
+    const handlers = new Set();
+    const sent = [];
+    const emit = (msg) => {
+      for (const fn of handlers) fn(msg);
+    };
+
+    let releaseConnectReply;
+    const connectReplyReady = new Promise((r) => {
+      releaseConnectReply = r;
+    });
+
+    const transport = {
+      onMessage(fn) {
+        handlers.add(fn);
+        return () => handlers.delete(fn);
+      },
+      postMessage(req) {
+        sent.push(req);
+        if (req.method === "net.connect") {
+          // Simulate host firing early `net.connected` and `net.data` BEFORE the `net.connect` reply arrives!
+          queueMicrotask(() => {
+            emit({ event: "net.connected", params: { connId: 42 } });
+            emit({
+              event: "net.data",
+              params: { connId: 42, data: Buffer.from("EARLY-BANNER").toString("base64") },
+            });
+            void connectReplyReady.then(() => {
+              emit({ id: req.id, result: { connId: 42, connected: false, asyncDrain: true } });
+            });
+          });
+        } else if (req.method === "net.write") {
+          queueMicrotask(() => emit({ id: req.id, result: {} }));
+        } else {
+          queueMicrotask(() => emit({ id: req.id, result: {} }));
+        }
+      },
+    };
+
+    const bridge = new NativeBridgeClient(transport);
+    const net = createNativeBridgeNet(bridge);
+
+    let connectedCount = 0;
+    let received = "";
+    let drainCount = 0;
+    const conn = net.connect(
+      { host: "127.0.0.1", port: 8080 },
+      {
+        onConnect() {
+          connectedCount += 1;
+        },
+        onData(chunk) {
+          received += new TextDecoder().decode(chunk);
+        },
+        onEnd() {},
+        onDrain() {
+          drainCount += 1;
+        },
+        onClose() {},
+      },
+    );
+
+    // Queue write + pause before net.connect reply arrives.
+    conn.write(new TextEncoder().encode("HELLO"));
+    conn.pause();
+    assert.equal(conn.buffered, 5);
+
+    // Release net.connect reply and allow microtasks to flush.
+    releaseConnectReply();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(connectedCount, 1);
+    assert.equal(received, "EARLY-BANNER");
+    // With asyncDrain=true, net.write reply must NOT decrement buffered or fire onDrain yet!
+    assert.equal(conn.buffered, 5);
+    assert.equal(drainCount, 0);
+    assert.ok(sent.some((r) => r.method === "net.pause" && r.params.connId === 42));
+
+    // Once native host emits net.drain, buffered drops to 0 and onDrain fires.
+    emit({ event: "net.drain", params: { connId: 42 } });
+    assert.equal(conn.buffered, 0);
+    assert.equal(drainCount, 1);
+
+    conn.end();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(sent.some((r) => r.method === "net.end" && r.params.connId === 42));
     bridge.close();
   });
 

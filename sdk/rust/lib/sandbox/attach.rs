@@ -514,7 +514,7 @@ fn spawn_stdin_write(
 // Module: agent (backend-agnostic ops driven over an agent connection)
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "terminal"))]
 pub(crate) mod agent {
     //! Local attach impl: bridges the host TTY to a PTY exec session in the
     //! named sandbox. Owns the host terminal's raw mode for the duration.
@@ -718,7 +718,42 @@ pub(crate) mod agent {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(all(any(unix, windows), feature = "terminal")))]
+pub(crate) mod agent {
+    use std::sync::Arc;
+
+    use crate::{
+        MicrosandboxError, MicrosandboxResult,
+        context::Context,
+        sandbox::{AttachOptionsBuilder, SandboxConfig},
+    };
+
+    pub(crate) async fn attach(
+        _backend: &dyn Context,
+        _name: &str,
+        _config: &SandboxConfig,
+        _cmd: String,
+        _opts_builder: AttachOptionsBuilder,
+    ) -> MicrosandboxResult<i32> {
+        Err(MicrosandboxError::Custom(
+            "interactive terminal attach is unavailable in this build".into(),
+        ))
+    }
+
+    pub(crate) async fn attach_on_client(
+        _backend: &dyn Context,
+        _client: Arc<crate::agent::AgentClient>,
+        _config: &SandboxConfig,
+        _cmd: String,
+        _opts_builder: AttachOptionsBuilder,
+    ) -> MicrosandboxResult<i32> {
+        Err(MicrosandboxError::Custom(
+            "interactive terminal attach is unavailable in this build".into(),
+        ))
+    }
+}
+
+#[cfg(all(windows, feature = "terminal"))]
 pub(crate) mod agent {
     use std::sync::Arc;
 
