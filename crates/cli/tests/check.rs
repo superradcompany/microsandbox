@@ -272,7 +272,7 @@ fn external_paths_and_snapshot_metadata_are_not_required() {
         "image: {snapshot: missing-group}\n",
         "image: {snapshot: ./missing.msb}\n",
         #[cfg(feature = "net")]
-        "image: alpine\nsecrets: {TOKEN: {value: {store: 'team/api-key'}, allow: [example.com]}, DB_URL: {value: {env: HOST_DB_URL}, allow: [db.example.com]}}\nnetwork: {proxy: {url: 'socks5://127.0.0.1:1080', username: user, password_store: 'proxy/prod'}}\n",
+        "image: alpine\nsecrets: {TOKEN: {value: {store: 'team/api-key'}, allow: [example.com]}, DB_URL: {value: {env: HOST_DB_URL}, allow: [db.example.com]}, LEGACY_PASS: {value: {raw: 'p@ss${not-an-env}'}, allow: [legacy.example.com]}}\nnetwork: {proxy: {url: 'socks5://127.0.0.1:1080', username: user, password_store: 'proxy/prod'}}\n",
     ] {
         let output = check(dir.path(), contents);
         assert!(

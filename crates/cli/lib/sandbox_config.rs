@@ -1,6 +1,7 @@
 //! Strict sparse configuration loading for single-sandbox commands.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,8 +21,8 @@ use microsandbox::{SandboxConfig, SandboxConfigPatch};
 use microsandbox_image::RegistryAuth;
 use microsandbox_types::HttpDenyResponseFormat;
 use microsandbox_types_macros::ConfigPatch;
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{self, DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use serde_saphyr::granit_parser::{Event, Parser};
 use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, Options};
@@ -39,6 +40,8 @@ use crate::ui;
 //--------------------------------------------------------------------------------------------------
 
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(feature = "net")]
+const MANAGED_SECRET_REFERENCE_PREFIX: &str = "msb-managed/";
 
 //--------------------------------------------------------------------------------------------------
 // Types: Public Resolution
@@ -490,6 +493,8 @@ enum SecretValueObject {
     Env(String),
     #[serde(rename = "store")]
     Store(String),
+    #[serde(rename = "raw")]
+    Raw(String),
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
@@ -713,38 +718,38 @@ impl From<HostPermissionsInput> for HostPermissions {
 impl<'de> Deserialize<'de> for SecretValueInput {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
         struct SecretValueVisitor;
 
-        impl<'de> serde::de::Visitor<'de> for SecretValueVisitor {
+        impl<'de> Visitor<'de> for SecretValueVisitor {
             type Value = SecretValueInput;
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str(
-                    "a string or a secret source object (`{ store: ... }` or `{ env: ... }`)",
+                    "a string or a secret source object (`{ store: ... }`, `{ env: ... }`, or `{ raw: ... }`)",
                 )
             }
 
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
             where
-                E: serde::de::Error,
+                E: de::Error,
             {
                 Ok(SecretValueInput::Literal(value.to_string()))
             }
 
             fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
             where
-                E: serde::de::Error,
+                E: de::Error,
             {
                 Ok(SecretValueInput::Literal(value))
             }
 
             fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
             where
-                A: serde::de::MapAccess<'de>,
+                A: MapAccess<'de>,
             {
-                SecretValueObject::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                SecretValueObject::deserialize(MapAccessDeserializer::new(map))
                     .map(SecretValueInput::Object)
             }
         }
@@ -1029,7 +1034,9 @@ fn reject_yaml_extensions(text: &str, path: &Path) -> anyhow::Result<()> {
 fn interpolate_value(value: &mut Value, path: &mut Vec<String>) -> anyhow::Result<()> {
     match value {
         Value::String(text) => {
-            if is_secret_value_path(path)
+            if is_secret_raw_value_path(path) {
+                // Keep `secrets.<NAME>.value.raw` verbatim without `${...}` interpolation.
+            } else if is_secret_value_path(path)
                 && let Some(name) = exact_env_reference(text)
             {
                 *value = serde_json::json!({ "$msb_env": name });
@@ -1058,6 +1065,14 @@ fn interpolate_value(value: &mut Value, path: &mut Vec<String>) -> anyhow::Resul
 
 fn is_secret_value_path(path: &[String]) -> bool {
     path.last().is_some_and(|part| part == "value") && path.iter().any(|part| part == "secrets")
+}
+
+fn is_secret_raw_value_path(path: &[String]) -> bool {
+    matches!(
+        path,
+        [secrets, _, value, raw]
+            if secrets == "secrets" && value == "value" && raw == "raw"
+    )
 }
 
 fn exact_env_reference(value: &str) -> Option<String> {
@@ -1989,9 +2004,9 @@ fn validate_store_reference(reference: &str, field: &str) -> anyhow::Result<()> 
     if reference.contains('\0') {
         anyhow::bail!("{field}: secret store reference must not contain a null byte");
     }
-    if reference.starts_with("msb-managed/") {
+    if reference.starts_with(MANAGED_SECRET_REFERENCE_PREFIX) {
         anyhow::bail!(
-            "{field}: secret store reference `{reference}` cannot use the reserved `msb-managed/` prefix"
+            "{field}: secret store reference `{reference}` cannot use the reserved `{MANAGED_SECRET_REFERENCE_PREFIX}` prefix"
         );
     }
     Ok(())
@@ -2008,7 +2023,10 @@ fn materialize_secrets(
     let mut entries = Vec::with_capacity(input.len());
     for (name, input) in input {
         let (value, source) = match &input.value {
-            Some(SecretValueInput::Literal(value)) => (Zeroizing::new(value.clone()), None),
+            Some(SecretValueInput::Literal(value))
+            | Some(SecretValueInput::Object(SecretValueObject::Raw(value))) => {
+                (Zeroizing::new(value.clone()), None)
+            }
             Some(SecretValueInput::Object(SecretValueObject::Env(env))) => {
                 if !valid_env_name(env) {
                     anyhow::bail!(
@@ -3409,6 +3427,14 @@ secrets:
   GCP_CREDS:
     value: '{"store": "not-a-ref"}'
     allow: [oauth2.googleapis.com]
+  LEGACY_PASS:
+    value:
+      raw: "p@ss${not-an-env}"
+    allow: [legacy.example.com]
+  LITERAL_ENV_SYNTAX:
+    value:
+      raw: "${PATH}"
+    allow: [literal.example.com]
 "#,
         );
         let resolved = resolve(
@@ -3438,6 +3464,31 @@ secrets:
             by_name["GCP_CREDS"].value.as_str(),
             r#"{"store": "not-a-ref"}"#
         );
+        assert_eq!(by_name["LEGACY_PASS"].source, None);
+        assert_eq!(by_name["LEGACY_PASS"].value.as_str(), "p@ss${not-an-env}");
+        assert_eq!(by_name["LITERAL_ENV_SYNTAX"].source, None);
+        assert_eq!(by_name["LITERAL_ENV_SYNTAX"].value.as_str(), "${PATH}");
+
+        // Scoped --secret-conf also keeps value.raw verbatim without interpolation.
+        let scoped_raw = write_config(
+            dir.path(),
+            "scoped-raw.yaml",
+            r#"
+SCOPED_PASS:
+  value:
+    raw: "raw${unexpanded}"
+  allow: [scoped.example.com]
+"#,
+        );
+        let resolved = resolve(
+            &SandboxConfigSources::default().source(SandboxConfigKind::Secrets, scoped_raw),
+        )
+        .unwrap();
+        let mut spec = microsandbox_types::SandboxSpec::default();
+        resolved.config_patch.apply_to(&mut spec);
+        let scoped = &spec.network.secrets.unwrap().secrets[0];
+        assert_eq!(scoped.source, None);
+        assert_eq!(scoped.value.as_str(), "raw${unexpanded}");
 
         // Higher layer switching from env string to value.store replaces value and inherits allow.
         let base_value = write_config(
