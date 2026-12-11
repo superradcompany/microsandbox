@@ -119,10 +119,16 @@ async fn memory_exhaustion_and_process_flood_leave_neighbor_responsive() {
         assert_responsive(&neighbor).await;
         stressed.fs().write(PROBE_PATH, PROBE).await.unwrap();
         let limits = stressed
-            .shell("set -e; python3 -c 'import os; assert os.cpu_count() == 1'; awk '/^MemTotal:/ {if ($2 >= 524288) exit 1}' /proc/meminfo; dmesg -c >/dev/null")
+            .shell("set -ex; python3 -c 'import os; cpus = os.cpu_count(); print(f\"guest cpus={cpus}\", flush=True); assert cpus == 1, cpus'; awk '/^MemTotal:/ {print; found=1; if ($2 >= 524288) exit 1} END {if (!found) exit 1}' /proc/meminfo; dmesg -c >/dev/null")
             .await
             .expect("guest resource limits");
-        assert_eq!(limits.status().code, 0, "guest CPU/memory limits or dmesg");
+        assert_eq!(
+            limits.status().code,
+            0,
+            "guest CPU/memory limits or dmesg: stdout={} stderr={}",
+            limits.stdout().unwrap_or_default(),
+            limits.stderr().unwrap_or_default()
+        );
 
         // A surviving shell converts the allocator's SIGKILL into exit status 137.
         let memory_command = format!("python3 {PROBE_PATH} memory; rc=$?; printf 'memory-status=%s\\n' \"$rc\"; exit \"$rc\"");
