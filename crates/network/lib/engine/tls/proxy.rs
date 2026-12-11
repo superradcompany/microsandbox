@@ -707,7 +707,7 @@ async fn forward_plaintext(
             continue;
         }
 
-        match secrets_handler.substitute(&buf[..n]) {
+        match secrets_handler.substitute(&buf[..n]).await {
             Ok(data) => {
                 if !data.is_empty() {
                     server_tls.write_all(&data).await?;

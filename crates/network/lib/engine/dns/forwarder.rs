@@ -1285,6 +1285,7 @@ fn build_truncated_response(query: &Message) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    mod http_authority_tests;
     mod security_tests;
 
     use super::*;
