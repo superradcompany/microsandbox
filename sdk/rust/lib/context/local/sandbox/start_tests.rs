@@ -17,6 +17,9 @@ use crate::volume::{Volume, lock_volume_name};
 //--------------------------------------------------------------------------------------------------
 
 async fn stopped_sandbox_with_named_volume() -> (TempDir, Arc<LocalContext>, i32, Volume) {
+    #[cfg(unix)]
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(not(unix))]
     let home = tempfile::tempdir().unwrap();
     let local = Arc::new(
         crate::test_support::local_backend_builder(home.path().join("home"))
@@ -62,11 +65,11 @@ async fn start_waits_for_named_volume_removal_before_claiming_start() {
     let removal = lock_volume_name(&local, "data").await.unwrap();
     let backend: Arc<dyn Context> = local.clone();
     let mut start = Box::pin(local.start_sandbox(backend, "app", Some(id), SpawnMode::Detached));
+    let outcome = tokio::time::timeout(Duration::from_millis(100), start.as_mut()).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), start.as_mut())
-            .await
-            .is_err(),
-        "start passed an in-progress volume removal"
+        outcome.is_err(),
+        "start passed an in-progress volume removal: {:?}",
+        outcome.map(|result| result.err())
     );
     assert_eq!(std::fs::read(&marker).unwrap(), b"retained data");
 
