@@ -367,12 +367,16 @@ impl FileSecretStore {
             let root_dir = open_verified_dir(&resolved_root, true)?;
             let namespace_dir = resolved_root.join(namespace.subdir());
             if !verify_existing_dir(&namespace_dir)? {
-                private_file::create_private_dir_all(&namespace_dir).map_err(|error| {
-                    format!(
-                        "failed to create secret store directory `{}`: {error}",
-                        namespace_dir.display()
-                    )
-                })?;
+                match private_file::create_private_directory(&namespace_dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "failed to create secret store directory `{}`: {error}",
+                            namespace_dir.display()
+                        ));
+                    }
+                }
             }
             let ns_dir = open_verified_dir(&namespace_dir, true)?;
             Ok(VerifiedNamespaceDir {
