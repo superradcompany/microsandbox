@@ -3,7 +3,7 @@
 use std::{panic::AssertUnwindSafe, time::Duration};
 
 use futures::FutureExt;
-use microsandbox::{Sandbox, sandbox::RlimitResource};
+use microsandbox::{ExecEvent, ExecHandle, ExecOutput, Sandbox, sandbox::RlimitResource};
 use test_utils::msb_test;
 
 //--------------------------------------------------------------------------------------------------
@@ -33,15 +33,74 @@ async fn create(name: &str, memory: u32) -> Sandbox {
 }
 
 async fn assert_responsive(sandbox: &Sandbox) {
-    let output = sandbox
-        .exec_with("true", |e| e.timeout(Duration::from_secs(15)))
-        .await
-        .expect("neighbor sandbox execution");
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        sandbox.exec_with("true", |e| e.timeout(Duration::from_secs(15))),
+    )
+    .await
+    .expect("neighbor probe deadline")
+    .expect("neighbor sandbox execution");
     assert_eq!(
         output.status().code,
         0,
         "neighbor sandbox stopped responding"
     );
+}
+
+/// Probe while resources are held, then keep probing until the stress command exits.
+async fn collect_with_neighbor_probes(
+    handle: &mut ExecHandle,
+    neighbor: &Sandbox,
+    phase: &str,
+) -> (ExecOutput, u32) {
+    tokio::time::timeout(DEADLINE, async {
+        let marker = format!("stress-ready {phase} pid=");
+        let pid = async {
+            let mut stdout = String::new();
+            loop {
+                match handle.recv().await {
+                    Some(ExecEvent::Stdout(bytes)) => {
+                        stdout.push_str(&String::from_utf8_lossy(&bytes));
+                        if stdout.ends_with('\n')
+                            && let Some(pid) =
+                                stdout.lines().find_map(|line| line.strip_prefix(&marker))
+                        {
+                            break pid.parse::<u32>().expect("numeric stress PID");
+                        }
+                    }
+                    Some(ExecEvent::Started { .. }) => {}
+                    event => {
+                        panic!("{phase} ended before holding stress resources: {event:?}; {stdout}")
+                    }
+                }
+            }
+        }
+        .await;
+
+        // The fixture retains allocations/live children until this probe succeeds.
+        assert_responsive(neighbor).await;
+        handle
+            .take_stdin()
+            .expect("stress acknowledgement pipe")
+            .write(b"neighbor-responsive\n".to_vec())
+            .await
+            .expect("release stress fixture");
+
+        let collect = handle.collect();
+        tokio::pin!(collect);
+        let probes = async {
+            loop {
+                assert_responsive(neighbor).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        tokio::select! {
+            output = &mut collect => (output.expect("bounded stress output"), pid),
+            () = probes => unreachable!("neighbor probe loop does not finish"),
+        }
+    })
+    .await
+    .expect("stress collection deadline")
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -67,21 +126,18 @@ async fn memory_exhaustion_and_process_flood_leave_neighbor_responsive() {
 
         // A surviving shell converts the allocator's SIGKILL into exit status 137.
         let memory_command = format!("python3 {PROBE_PATH} memory; rc=$?; printf 'memory-status=%s\\n' \"$rc\"; exit \"$rc\"");
-        let memory = stressed
-            .exec_with("sh", |e| e.args(["-c", &memory_command]).timeout(DEADLINE))
+        let mut memory = stressed
+            .exec_stream_with("sh", |e| {
+                e.args(["-c", &memory_command]).stdin_pipe().timeout(DEADLINE)
+            })
             .await
-            .expect("bounded memory exhaustion");
+            .expect("start bounded memory exhaustion");
+        let (memory, pid) = collect_with_neighbor_probes(&mut memory, &neighbor, "memory").await;
         let stdout = memory.stdout().expect("memory output");
         if memory.status().code == 42 {
             assert!(stdout.contains("allocation-failed MemoryError"), "{stdout}");
         } else {
             assert_eq!(memory.status().code, 137, "{stdout}");
-            let pid = stdout
-                .lines()
-                .find_map(|line| line.strip_prefix("stress-ready memory pid="))
-                .expect("allocator PID")
-                .parse::<u32>()
-                .expect("numeric allocator PID");
             let dmesg = stressed.shell("dmesg").await.expect("guest OOM log");
             assert_eq!(dmesg.status().code, 0);
             let log = dmesg.stdout().expect("OOM log output");
@@ -93,15 +149,17 @@ async fn memory_exhaustion_and_process_flood_leave_neighbor_responsive() {
         assert_responsive(&neighbor).await;
 
         // RLIMIT_NPROC applies to a non-root guest UID; CPU/RAM caps bound guest root.
-        let flood = stressed
-            .exec_with("python3", |e| {
+        let mut flood = stressed
+            .exec_stream_with("python3", |e| {
                 e.args([PROBE_PATH, "fork"])
                     .user("65534:65534")
                     .rlimit(RlimitResource::Nproc, 64)
+                    .stdin_pipe()
                     .timeout(DEADLINE)
             })
             .await
-            .expect("bounded process flood");
+            .expect("start bounded process flood");
+        let (flood, _) = collect_with_neighbor_probes(&mut flood, &neighbor, "fork").await;
         assert_eq!(flood.status().code, 42, "{}", flood.stderr().unwrap_or_default());
         assert_eq!(flood.stdout().unwrap().trim(), "fork-failure errno=11");
         assert_responsive(&neighbor).await;
