@@ -696,14 +696,7 @@ mod windows {
             return None;
         }
         let raw = String::from_utf16_lossy(&buf[..written as usize]);
-        let display = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{unc}")
-        } else if let Some(dos) = raw.strip_prefix(r"\\?\") {
-            dos.to_owned()
-        } else {
-            raw
-        };
-        Some(display)
+        Some(super::strip_windows_verbatim_prefix(&raw))
     }
 
     fn path_suffix(file: &File) -> String {
@@ -853,9 +846,41 @@ mod windows {
     }
 }
 
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(dos) = raw.strip_prefix(r"\\?\") {
+        dos.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod verbatim_path_tests {
+    use super::strip_windows_verbatim_prefix;
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\x\home"),
+            r"C:\x\home"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\temp"),
+            r"\\server\share\temp"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\plain\path"),
+            r"C:\plain\path"
+        );
+    }
+}
 
 #[cfg(all(test, windows))]
 mod windows_tests {
@@ -1087,11 +1112,7 @@ mod windows_tests {
         let error = super::verify_ancestor(&parent).unwrap_err().to_string();
         let canonical = std::fs::canonicalize(temporary.path())
             .unwrap_or_else(|_| temporary.path().to_path_buf());
-        let expected_path = canonical
-            .to_string_lossy()
-            .strip_prefix(r"\\?\")
-            .map(str::to_owned)
-            .unwrap_or_else(|| canonical.display().to_string());
+        let expected_path = super::strip_windows_verbatim_prefix(&canonical.to_string_lossy());
         assert!(error.contains(&format!("at {expected_path}")), "{error}");
         assert!(error.contains("sid=S-1-1-0"), "{error}");
         assert!(error.contains("DELETE_CHILD"), "{error}");
