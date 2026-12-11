@@ -33,7 +33,7 @@ impl RuntimeExit {
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if fd < 0 {
             let error = std::io::Error::last_os_error();
-            return if error.raw_os_error() == Some(libc::ESRCH) {
+            return if pidfd_open_absent(error.raw_os_error()) {
                 Ok(None)
             } else {
                 Err(error)
@@ -126,6 +126,16 @@ impl RuntimeExit {
         }
         Ok(true)
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Kernels before 5.3 lack pidfd_open; callers then rely on the lifecycle lock
+/// and independent ownership checks instead of a pinned process handle.
+fn pidfd_open_absent(errno: Option<i32>) -> bool {
+    matches!(errno, Some(libc::ESRCH | libc::ENOSYS))
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -358,6 +368,14 @@ mod tests {
         child.stdin.take().unwrap().write_all(b"x").unwrap();
         assert!(wait_child(&mut child).success());
         assert!(!barrier.send_signal(libc::SIGKILL).unwrap());
+    }
+
+    #[test]
+    fn capture_treats_kernels_without_pidfd_as_absent() {
+        assert!(super::pidfd_open_absent(Some(libc::ENOSYS)));
+        assert!(super::pidfd_open_absent(Some(libc::ESRCH)));
+        assert!(!super::pidfd_open_absent(Some(libc::EPERM)));
+        assert!(!super::pidfd_open_absent(None));
     }
 
     #[test]
