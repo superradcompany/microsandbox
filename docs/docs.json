@@ -445,13 +445,18 @@
             "group": "Releases",
             "icon": "tag",
             "pages": [
-              "changelog/v0.9.0-rc.2",
-              "changelog/v0.8.5",
-              "changelog/v0.8.4",
-              "changelog/v0.8.3",
-              "changelog/v0.8.2",
-              "changelog/v0.8.1",
-              "changelog/v0.8.0",
+              {
+                "group": "v0.8",
+                "expanded": true,
+                "pages": [
+                  "changelog/v0.8.5",
+                  "changelog/v0.8.4",
+                  "changelog/v0.8.3",
+                  "changelog/v0.8.2",
+                  "changelog/v0.8.1",
+                  "changelog/v0.8.0"
+                ]
+              },
               {
                 "group": "v0.7",
                 "expanded": false,
@@ -473,18 +478,25 @@
                   "changelog/v0.7.2",
                   "changelog/v0.7.1",
                   "changelog/v0.7.0"
-                ],
-                "icon": "bolt"
+                ]
+              },
+              {
+                "group": "Pre-releases",
+                "icon": "flask",
+                "expanded": false,
+                "pages": [
+                  "changelog/v0.9.0-rc.2"
+                ]
               },
               {
                 "group": "Past updates",
                 "icon": "clock-rotate-left",
+                "expanded": false,
                 "pages": [
                   {
                     "group": "September 2026",
                     "expanded": false,
                     "pages": [
-                      "changelog/2026-09-25",
                       "changelog/2026-09-11",
                       "changelog/2026-09-04"
                     ]
@@ -541,8 +553,7 @@
                       "changelog/2026-04-03"
                     ]
                   }
-                ],
-                "expanded": false
+                ]
               }
             ]
           }
@@ -834,6 +845,10 @@
     {
       "source": "/migrations/sdk-distributions",
       "destination": "/migrations/v0.8#sdk-distribution-migration"
+    },
+    {
+      "source": "/changelog/2026-09-25",
+      "destination": "/changelog/v0.7.3"
     },
     {
       "source": "/repairs/sandbox-storage",
