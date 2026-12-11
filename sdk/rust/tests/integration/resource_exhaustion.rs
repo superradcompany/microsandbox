@@ -118,8 +118,9 @@ async fn memory_exhaustion_and_process_flood_leave_neighbor_responsive() {
     let result = AssertUnwindSafe(async {
         assert_responsive(&neighbor).await;
         stressed.fs().write(PROBE_PATH, PROBE).await.unwrap();
+        // Allow libkrun's extra x86 low-memory/kernel mappings, as in cli_live::live_resize.
         let limits = stressed
-            .shell("set -ex; python3 -c 'import os; cpus = os.cpu_count(); print(f\"guest cpus={cpus}\", flush=True); assert cpus == 1, cpus'; awk '/^MemTotal:/ {print; found=1; if ($2 >= 524288) exit 1} END {if (!found) exit 1}' /proc/meminfo; dmesg -c >/dev/null")
+            .shell("set -ex; python3 -c 'import os; cpus = os.cpu_count(); print(f\"guest cpus={cpus}\", flush=True); assert cpus == 1, cpus'; awk '/^MemTotal:/ {print; found=1; if ($2 >= 614400) exit 1} END {if (!found) exit 1}' /proc/meminfo; dmesg -c >/dev/null")
             .await
             .expect("guest resource limits");
         assert_eq!(
