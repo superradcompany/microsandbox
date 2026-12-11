@@ -12,7 +12,7 @@ use test_utils::msb_test;
 //--------------------------------------------------------------------------------------------------
 
 const IMAGE: &str = "ghcr.io/superradcompany/ci/alpine";
-const MIRROR: &str = "dl-cdn.alpinelinux.org";
+const MIRROR: &str = "cdn.alpinelinux.org";
 
 //--------------------------------------------------------------------------------------------------
 // Functions
