@@ -16,10 +16,14 @@ mod process_exit;
 mod signals;
 mod stop;
 
+#[cfg(test)]
+mod start_tests;
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod signal_tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,7 +46,7 @@ use windows_sys::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 
-use super::{LocalContext, creation};
+use super::{LocalContext, creation, volume::lock_named_volume_mounts};
 use crate::MicrosandboxResult;
 use crate::context::local::creation::CreationStorage;
 use crate::context::{
@@ -62,6 +66,7 @@ use crate::sandbox::{
     load_sandbox_record, validate_env, validate_hostname, validate_labels, validate_volume_mounts,
 };
 use crate::secret_store::{ManagedSecretRefs, ManagedSecretStore};
+use crate::volume::lock_volume_name;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -80,6 +85,8 @@ pub(crate) struct SandboxStartOptions<'a> {
     pub(crate) transition_timeout: Option<Duration>,
     pub(crate) disk_reservations: DiskReservations,
     pub(crate) expected_config: Option<&'a str>,
+    /// Name locks covering both the selected configuration and a possible rollback.
+    pub(crate) named_volume_locks: Option<&'a [Arc<File>]>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -126,6 +133,7 @@ impl LocalContext {
             transition_timeout,
             disk_reservations,
             expected_config,
+            named_volume_locks,
         } = options;
         tracing::debug!(sandbox = name, ?mode, "start_local: loading record");
         // Serialize the state decision and launcher-to-runtime handoff by name. The database CAS
@@ -291,6 +299,18 @@ impl LocalContext {
         validate_env(&config.spec.env)?;
         validate_labels(&config.spec.labels)?;
         validate_volume_mounts(&mut config.spec.mounts)?;
+        // Removal checks active references under these same name locks. Resolve the mounts
+        // while holding them, before claiming Starting, and retain them through launch.
+        let _named_volume_locks = match named_volume_locks {
+            Some(locks) => locks.to_vec(),
+            None => {
+                lock_named_volume_mounts(&config, |name| async move {
+                    lock_volume_name(self, &name).await
+                })
+                .await?
+            }
+        };
+        self.resolve_named_volumes(&config).await?;
         self.validate_start_state(&config, &self.sandboxes_dir().join(name))?;
         // Claim the start for the configuration we prepared. A stopped edit can save a new
         // configuration while we hold the transition guard, up until this claim succeeds.
