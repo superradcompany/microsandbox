@@ -102,6 +102,65 @@ describe("kill timeout wrappers", () => {
   }
 });
 
+describe("restart and destroy timeout options", () => {
+  function fixture() {
+    const native = {
+      id: "same-run", name: "fixture", backendKind: "local", ownsLifecycle: false,
+      status: "running", configJson: "{}",
+      restart: vi.fn(async (_options?: unknown) => ({
+        id: "next-run", name: "fixture", backendKind: "local", ownsLifecycle: false,
+        status: "running", configJson: "{}",
+      })),
+      destroy: vi.fn(async (_options?: unknown) => {}),
+    };
+    return { native, wrapper: new Sandbox(native as never, "fixture") };
+  }
+
+  it.each([-1, NaN, Infinity, 0.5, 4294967296])("restart rejects %s before dispatch", async (ms) => {
+    const { native, wrapper } = fixture();
+
+    const result = wrapper.restart({ timeoutMs: ms });
+    await expect(result).rejects.toBeInstanceOf(RangeError);
+    await expect(result).rejects.toThrow(
+      "restart timeout must be an integer from 0 to 4294967295 milliseconds",
+    );
+
+    expect(native.restart).not.toHaveBeenCalled();
+  });
+
+  it.each([-1, NaN, Infinity, 0.5, 4294967296])("destroy rejects %s before dispatch", async (ms) => {
+    const { native, wrapper } = fixture();
+
+    const result = wrapper.destroy({ force: true, timeoutMs: ms });
+    await expect(result).rejects.toBeInstanceOf(RangeError);
+    await expect(result).rejects.toThrow(
+      "destroy timeout must be an integer from 0 to 4294967295 milliseconds",
+    );
+
+    expect(native.destroy).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 4294967295])("forwards %s unchanged", async (ms) => {
+    const { native, wrapper } = fixture();
+
+    await wrapper.restart({ timeoutMs: ms, detached: true });
+    await wrapper.destroy({ timeoutMs: ms });
+
+    expect(native.restart).toHaveBeenCalledExactlyOnceWith({ timeoutMs: ms, detached: true });
+    expect(native.destroy).toHaveBeenCalledExactlyOnceWith({ timeoutMs: ms });
+  });
+
+  it("forwards options without a timeout unchanged", async () => {
+    const { native, wrapper } = fixture();
+
+    await wrapper.restart();
+    await wrapper.destroy({ force: true });
+
+    expect(native.restart).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(native.destroy).toHaveBeenCalledExactlyOnceWith({ force: true });
+  });
+});
+
 describe("live unified resource inspection", () => {
   it("returns independent observations and propagates lookup failure", async () => {
     const native = {
