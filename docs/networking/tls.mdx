@@ -205,6 +205,61 @@ Missing your application? PRs are welcome. We consider broad usefulness and
 maintenance effort when deciding which applications to support.
 </Note>
 
+## Intercepted ports
+
+TLS interception applies to port `443` by default. To inspect HTTPS on non-standard ports—including under default strict hostname mode, where non-intercepted HTTPS fails closed—list every port to intercept. Setting custom ports replaces the `[443]` default, so include `443` when standard HTTPS is also needed.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+await using sb = await Sandbox.builder("worker")
+  .image("python")
+  .network((n) => n.tls((t) => t.interceptedPorts([443, 8442])))
+  .create();
+```
+
+```rust Rust
+use microsandbox::Sandbox;
+
+let sb = Sandbox::builder("worker")
+    .image("python")
+    .network(|n| n.tls(|t| t.intercepted_ports(vec![443, 8442])))
+    .create()
+    .await?;
+```
+
+```python Python
+from microsandbox import Network, Sandbox, TlsConfig
+
+sb = await Sandbox.create(
+    "worker",
+    image="python",
+    network=Network(tls=TlsConfig(intercepted_ports=(443, 8442))),
+)
+```
+
+```go Go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("python"),
+    m.WithNetwork(&m.NetworkConfig{
+        TLS: &m.TLSConfig{InterceptedPorts: []uint16{443, 8442}},
+    }),
+)
+```
+
+```yaml YAML
+network:
+  tls:
+    enabled: true
+    intercepted_ports: [443, 8442]
+```
+
+```bash CLI
+msb create python --name worker --tls-intercept-port 443 --tls-intercept-port 8442
+```
+</CodeGroup>
+
 ## Bypass patterns
 
 Some clients trust a specific certificate or public key instead of the guest's trust store. Interception will fail for these clients.

@@ -13,7 +13,10 @@ use windows_sys::Win32::{
         CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
         WAIT_TIMEOUT,
     },
-    Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
+    Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN, GetFileType,
+        OPEN_EXISTING,
+    },
     System::{
         Console::{
             CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT,
@@ -100,6 +103,22 @@ pub(crate) enum WindowsTerminalEvent {
 //--------------------------------------------------------------------------------------------------
 
 impl WindowsTerminalGuard {
+    /// Return stdout when it is open and redirected away from the Windows console.
+    pub(crate) fn redirected_stdout() -> Option<tokio::io::Stdout> {
+        let raw = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return None;
+        }
+
+        let mut mode = 0;
+        let is_console = unsafe { GetConsoleMode(raw, &mut mode) } != 0;
+        if is_console || unsafe { GetFileType(raw) } == FILE_TYPE_UNKNOWN {
+            return None;
+        }
+
+        Some(tokio::io::stdout())
+    }
+
     pub(crate) fn enter() -> MicrosandboxResult<Self> {
         let (input, input_mode) = get_console_handle(STD_INPUT_HANDLE, "stdin")?;
         let (output, output_mode) = get_console_handle(STD_OUTPUT_HANDLE, "stdout")?;

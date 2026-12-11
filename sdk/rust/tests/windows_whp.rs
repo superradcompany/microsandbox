@@ -17,7 +17,7 @@ use test_utils::msb_test;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-const IMAGE: &str = "mirror.gcr.io/library/alpine:3.22";
+const IMAGE: &str = "ghcr.io/superradcompany/ci/alpine:3.22";
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -102,6 +102,28 @@ async fn windows_whp_lifecycle_and_bind_confinement() -> Result<()> {
             "bind mount did not expose its ordinary file"
         );
         check_guest(&sandbox, "ls -1 /work", "host.txt").await?;
+        check_guest(
+            &sandbox,
+            r#"cd /work || exit 1
+export LC_ALL=C
+expect_missing() {
+    if output=$("$@" 2>&1); then
+        return 1
+    fi
+    case "$output" in
+        *'No such file or directory') return 0 ;;
+        *) return 1 ;;
+    esac
+}
+for path in 'host.txt:1-5' 'host.txt::$DATA' 'a?b' 'a|b' '**/*.{md,mdx}'; do
+    expect_missing stat "$path" || exit 1
+    expect_missing stat -L "$path" || exit 1
+    expect_missing cat "$path" || exit 1
+done"#,
+            "",
+        )
+        .await
+        .context("look up literal paths on the Windows bind mount")?;
         ensure!(
             sandbox
                 .fs()

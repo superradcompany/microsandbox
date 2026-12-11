@@ -721,6 +721,7 @@ pub(crate) mod agent {
     use std::sync::Arc;
 
     use microsandbox_protocol::{exec::ExecResize, message::MessageType};
+    use tokio::io::{AsyncWriteExt, Stdout};
 
     use crate::context::Context;
     use crate::{
@@ -783,6 +784,8 @@ pub(crate) mod agent {
 
         let mut terminal_guard = WindowsTerminalGuard::enter()?;
         let mut terminal_events = WindowsTerminalEventPump::spawn_for_guard(&terminal_guard)?;
+        // The console still supplies input and window size when stdout is redirected.
+        let mut redirected_stdout = WindowsTerminalGuard::redirected_stdout();
         let mut exit_code: i32 = -1;
         let mut spawn_failure: Option<microsandbox_protocol::exec::ExecFailed> = None;
         let detach_seq = detach_keys.sequence();
@@ -830,12 +833,13 @@ pub(crate) mod agent {
                         match protocol.handle_message(msg)? {
                             AttachMessage::Ignored => {}
                             AttachMessage::Output(data) => {
-                                terminal_guard.write_output(&data)?;
+                                write_output(&mut terminal_guard, &mut redirected_stdout, &data).await?;
                                 output_written |= protocol.output_written(data.len())?;
                             }
                             AttachMessage::StdinError(message) => {
                                 if terminal_input.close() {
-                                    terminal_guard.write_output(format!("\r\nGuest stdin closed: {message}\r\n").as_bytes())?;
+                                    let notice = format!("\r\nGuest stdin closed: {message}\r\n");
+                                    write_output(&mut terminal_guard, &mut redirected_stdout, notice.as_bytes()).await?;
                                 }
                             }
                             AttachMessage::Exited(code) => {
@@ -859,6 +863,9 @@ pub(crate) mod agent {
                         };
                     }
 
+                    if let Some(stdout) = &mut redirected_stdout {
+                        stdout.flush().await?;
+                    }
                     if output_written && !should_break {
                         protocol.acknowledge_output(&client, id).await?;
                     }
@@ -875,9 +882,24 @@ pub(crate) mod agent {
             return Err(MicrosandboxError::ExecFailed(failure));
         }
 
-        terminal_guard.finish_output()?;
+        if redirected_stdout.is_none() {
+            terminal_guard.finish_output()?;
+        }
 
         Ok(exit_code)
+    }
+
+    async fn write_output(
+        terminal: &mut WindowsTerminalGuard,
+        redirected_stdout: &mut Option<Stdout>,
+        data: &[u8],
+    ) -> MicrosandboxResult<()> {
+        if let Some(stdout) = redirected_stdout {
+            stdout.write_all(data).await?;
+        } else {
+            terminal.write_output(data)?;
+        }
+        Ok(())
     }
 }
 

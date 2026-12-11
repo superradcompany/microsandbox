@@ -535,7 +535,8 @@ async fn dispatch(id: u64, request: Request, pending: &PendingObjects) -> Result
             "shell",
             "entrypoint",
             "cmd",
-            "env"
+            "env",
+            "dns_rebind_protection"
         ])),
         Request::InspectGroup => {
             let info = group(id)?.inspect().await?;

@@ -67,6 +67,7 @@ pub struct SandboxRecordPage {
 /// Users never see this enum directly — they get the outer `Sandbox` and reach
 /// variant-specific data through the [`Sandbox::local_state`](crate::sandbox::Sandbox::local_state)
 /// / [`Sandbox::remote_state`](crate::sandbox::Sandbox::remote_state) accessors.
+#[derive(Clone)]
 pub enum SandboxInner {
     /// Local libkrun-backed sandbox state.
     Local(Arc<SandboxLocalState>),
@@ -123,6 +124,7 @@ pub enum SandboxIdentity {
 }
 
 /// Local handle state. Snapshot of the database row + active PID, if any.
+#[derive(Clone)]
 pub struct SandboxRecordLocalState {
     /// SQLite row id for this sandbox.
     pub db_id: i32,

@@ -288,6 +288,7 @@ network:
     query_timeout: "5s"
   tls:
     enabled: true
+    intercepted_ports: [443, 8442]
     bypass: ["*.internal.example"]
     verify_upstream: true
     block_quic: true
@@ -297,7 +298,11 @@ network:
 ```
 </CodeGroup>
 
-A non-empty `allow` list implies deny-by-default egress. `strict` defaults to `true` and requires hostname-based allow rules to use an inspectable request authority. Plain HTTP exposes that authority in `Host`; HTTPS only exposes it when TLS interception is enabled and not bypassed. Without that visibility, strict mode denies HTTPS that would otherwise be allowed only by a hostname rule. Set `strict: false` to opt out. Top-level `ports` is shorthand for `network.ports`; when both are present, the lists are combined and duplicate host ports are rejected.
+A non-empty `allow` list implies deny-by-default egress. `strict` defaults to `true` and requires microsandbox to inspect the request authority when the policy allows a request by hostname. Plain HTTP exposes it in the `Host` header. Strict mode denies HTTPS in this case if TLS interception is disabled on the destination port or bypassed for the hostname. Set `strict: false` to opt out.
+
+When TLS interception is enabled, `network.tls.intercepted_ports` defaults to `[443]`. A custom list replaces the default. Include `443` if you also need to intercept standard HTTPS. On the CLI, pass `--tls-intercept-port` once per port.
+
+Top-level `ports` is shorthand for `network.ports`. When both are present, microsandbox combines the lists and rejects duplicate host ports.
 
 Set `proxy` to an `http://IP:PORT`, `socks4://IP:PORT`, or `socks5://IP:PORT` URL. Authenticated proxies use an object:
 
@@ -373,6 +378,30 @@ Run a script like any other guest command:
 msb run --file Sandboxfile -- migrate
 ```
 </CodeGroup>
+
+## Check a Sandboxfile
+
+Validate a complete Sandboxfile without creating a sandbox:
+
+<CodeGroup>
+```bash Shell
+msb check sandboxfile Sandboxfile
+```
+</CodeGroup>
+
+The command takes one path. Success is silent and exits with code **0**. Validation errors go to stderr and exit with code **1**. Invalid command-line arguments exit with code **2**. The check uses the same YAML, interpolation, size, duration, image syntax, mount, runtime field, and secret policy rules as creation.
+
+The check also rejects duplicate resource limits, empty or NUL-containing `user` and disk `fstype` values, and invalid snapshot patch destinations or symlink targets. These checks reuse guest validation rules without booting a guest.
+
+The check uses built-in defaults. It does not select a backend, load global or managed settings, contact a registry, pull an image, create a sandbox, or write runtime state. An offline pass does not guarantee that the effective configuration can be created on a particular destination.
+
+<Accordion title="External checks and environment references">
+
+Image and snapshot availability, inherited image/snapshot settings, backend policy, runtime capabilities, host mount availability and disk identity, copy-source existence/type, and guest filesystem checks are skipped. Snapshot selector syntax is checked without opening the snapshot. Explicit `patch_files` are read and validated; patch copy sources are not read or inspected.
+
+Ordinary `${NAME}` references must be set in the checking process, as for `create`. Exact secret `value: "${NAME}"` references and omitted secret values remain unresolved; the secret policy is checked, but secret availability is not. Embedded references such as `prefix-${NAME}` interpolate immediately. `registry.password_env` must be set because creation reads it while loading configuration. Proxy password references remain deferred. No credential values are printed on success.
+
+</Accordion>
 
 ## Validation
 

@@ -1,0 +1,66 @@
+---
+title: "v0.8.5"
+sidebarTitle: "v0.8.5"
+description: "Host secret store with automatic literal storage and migration, live env/workdir and mount modifications, offline Sandboxfile checks, and faster boot and file RPCs."
+icon: "bolt"
+---
+
+December 10, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.8.5) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.8.4...v0.8.5)
+
+## Highlights
+
+### Host secret store, auto-storage, and migration
+
+New local sandboxes and secret updates now store literal secret values in the host secret store instead of inline in `msb.db`. The OS credential store (`keyring`) is used by default; headless and CI hosts can opt into the owner-private file store with `"secrets": { "store": "file" }` in `config.json`, `MSB_SECRET_STORE=file`, or `managed.json`.
+
+Manage credentials with `msb secret set` and `msb secret remove`, inspect the active store with `msb secret status` or `msb doctor`, and move existing inline secrets (or transfer secrets between stores) with `msb secret migrate`.
+
+```bash
+msb secret status
+msb secret set openai-key --value-stdin
+msb secret migrate --dry-run
+msb secret migrate
+```
+
+See [Secrets](/security/secrets) and [Secret commands](/cli/secret-commands).
+
+### Live env/workdir and mount modifications
+
+Environment variable and working-directory updates now apply live to future commands in running local sandboxes without a restart. `msb modify` and the SDKs can also add, replace, and remove mounts with `--next-start` or `--restart`.
+
+```bash
+msb modify worker -v /host/apps:/opt/apps:ro --next-start
+msb modify worker --volume-rm /opt/apps --restart
+```
+
+### Offline Sandboxfile checks
+
+Validate a Sandboxfile in CI or before creation without touching a backend or starting a sandbox:
+
+```bash
+msb check sandboxfile Sandboxfile
+```
+
+### Cloud `performance` compute tier
+
+The dedicated Cloud compute tier is renamed from `standard` to `performance` across all five SDKs (`standard` remains accepted as a compatibility alias).
+
+## Performance
+
+- Added inline `ReadFile` and `WriteFile` agent RPCs for faster file transfers.
+- Reused Cloud agent connections, skipped per-exec lookups, and switched Cloud volume lookups to direct by-name routes.
+- Trimmed boot `fsync` calls, sealed Linux init `memfd`, and eliminated unnecessary launch-probe spawns.
+- Disabled Nagle batching on guest-facing TCP relays by default to avoid delayed-ACK stalls; re-enable it via `network.tcp.nagle` in [host configuration](/configuration#network).
+
+## Fixes
+
+- **Runtime and storage:** prevented exec stalls during continuous output, closed teardown races in stop and checkpoint cleanup, cleaned up superseded disk layers after compaction, and fixed flat-root patch and snapshot support.
+- **Networking and security:** refreshed host DNS resolvers on network changes, added Windows ICMP echo relay, fixed IPv6 zone and IP-literal secret matching edge cases, and kept server-first lines out of CONNECT tunnels.
+- **Platform compatibility:** enabled non-root guest `/dev/kvm`, added musl `ioctl`/control-message support, fixed hidden xattr reads on mounts, enforced private storage permissions regardless of umask, and resolved Windows exec attach, job-object, rename, and TLS storage edge cases.
+- **Distribution:** added RubyGems publishing for source and platform gems, switched Python wheels to PEP 440 versions, and updated locked Rust dependencies to clear advisories.
+
+## Upgrade notes
+
+- Existing local sandboxes continue to work unchanged. Run `msb secret migrate` to move existing inline secrets into the host secret store and rebuild `msb.db`, or run `msb doctor` first to check if any remain.
+- Registry `auth.secret_name` files now require a single filename component (no path separators or traversal), no symlinks or hardlinks, and owner-only permissions (`chmod 600` on Unix).
+- If you loaded images from local archives before v0.8.2, see [Images loaded from local archives](/migrations/v0.8#images-loaded-from-local-archives).

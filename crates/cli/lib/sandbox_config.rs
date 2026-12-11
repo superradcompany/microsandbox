@@ -5,17 +5,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use microsandbox::SandboxConfigPatch;
 use microsandbox::sandbox::{
-    DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, MountBuilder, Patch,
-    PullPolicy, Rlimit, RlimitResource, SandboxBuilder, SandboxPolicyPatch, SandboxResourcesPatch,
-    SandboxRuntimeOptionsPatch, SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount,
+    DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, ImageBuilder,
+    IntoImage, MountBuilder, Patch, PullPolicy, Rlimit, RlimitResource, RootfsSource,
+    SandboxBuilder, SandboxPolicyPatch, SandboxResourcesPatch, SandboxRuntimeOptionsPatch,
+    SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount,
 };
 #[cfg(feature = "net")]
 use microsandbox::sandbox::{
     DnsConfigPatch, HttpConfigPatch, NetworkPolicy, NetworkProfile, NetworkSpecPatch,
     SecretsConfigPatch, TlsConfigPatch,
 };
+use microsandbox::{SandboxConfig, SandboxConfigPatch};
 use microsandbox_image::RegistryAuth;
 use microsandbox_types::HttpDenyResponseFormat;
 use microsandbox_types_macros::ConfigPatch;
@@ -454,6 +455,7 @@ struct DnsInput {
 #[serde(default, deny_unknown_fields)]
 struct TlsInput {
     enabled: Option<bool>,
+    intercepted_ports: Option<Vec<u16>>,
     bypass: Option<Vec<String>>,
     verify_upstream: Option<bool>,
     block_quic: Option<bool>,
@@ -608,25 +610,44 @@ impl ResolvedImage {
     pub fn apply(&self, builder: SandboxBuilder) -> anyhow::Result<SandboxBuilder> {
         Ok(match self {
             Self::Image(image) => builder.override_image(image.as_str()),
+            Self::Snapshot(snapshot) => builder.override_snapshot(snapshot),
+            _ => {
+                let image = self.image_builder()?;
+                builder.override_image_with(|_| image)
+            }
+        })
+    }
+
+    fn rootfs_source(&self) -> anyhow::Result<RootfsSource> {
+        match self {
+            Self::Image(image) => Ok(image.as_str().into_rootfs_source()?),
+            _ => Ok(self.image_builder()?.build()?),
+        }
+    }
+
+    fn image_builder(&self) -> anyhow::Result<ImageBuilder> {
+        let image = ImageBuilder::new();
+        Ok(match self {
             Self::Oci {
                 reference,
                 upper_size,
             } => match upper_size {
-                Some(value) => {
-                    let size = parse_size("image.upper_size", value)?;
-                    builder.override_image_with(|image| image.oci(reference).root_disk(size))
-                }
-                None => builder.override_image_with(|image| image.oci(reference)),
+                Some(value) => image
+                    .oci(reference)
+                    .root_disk(parse_size("image.upper_size", value)?),
+                None => image.oci(reference),
             },
-            Self::Disk { path, fstype } => builder.override_image_with(|mut image| {
-                image = image.disk(path);
-                if let Some(fstype) = fstype {
-                    image = image.fstype(fstype);
+            Self::Disk { path, fstype } => {
+                let image = image.disk(path);
+                match fstype {
+                    Some(fstype) => image.fstype(fstype),
+                    None => image,
                 }
-                image
-            }),
-            Self::Bind(path) => builder.override_image_with(|image| image.bind(path)),
-            Self::Snapshot(snapshot) => builder.override_snapshot(snapshot),
+            }
+            Self::Bind(path) => image.bind(path),
+            Self::Image(_) | Self::Snapshot(_) => {
+                unreachable!("handled before image builder lowering")
+            }
         })
     }
 
@@ -688,6 +709,44 @@ impl From<HostPermissionsInput> for HostPermissions {
 
 /// Load and merge the root and scoped sparse configuration inputs.
 pub fn resolve(sources: &SandboxConfigSources) -> anyhow::Result<ResolvedSandboxConfig> {
+    resolve_with_host_sources(sources, true)
+}
+
+/// Check a complete Sandboxfile without a backend, network, or runtime state.
+pub fn check(sources: &SandboxConfigSources) -> anyhow::Result<()> {
+    let resolved = resolve_with_host_sources(sources, false)?;
+    let image = resolved.image.ok_or_else(|| {
+        anyhow::anyhow!("missing required sandbox field `image`; set `image` in the checked file")
+    })?;
+    let mut patch = SandboxConfigPatch::new().spec(resolved.config_patch);
+    patch.spec.name = Some("config-check".to_string());
+    let snapshot = if let ResolvedImage::Snapshot(source) = &image {
+        use crate::snapshot_source::{SnapshotLaunchSource, SnapshotSourceArgs};
+
+        let source = SnapshotSourceArgs::default()
+            .resolve(Some(source), false)?
+            .expect("a configured snapshot supplies a source")
+            .anchor_paths(&std::env::current_dir()?)?;
+        Some(match source {
+            SnapshotLaunchSource::Group { name, .. } => {
+                microsandbox::snapshot::SnapshotReference::auto(name)
+            }
+            SnapshotLaunchSource::Paths { paths, .. } => {
+                microsandbox::snapshot::SnapshotReference::path(paths[0].to_string_lossy())
+            }
+        })
+    } else {
+        patch.spec.image = Some(image.rootfs_source()?);
+        None
+    };
+    SandboxConfig::validate_offline(patch, snapshot)?;
+    Ok(())
+}
+
+fn resolve_with_host_sources(
+    sources: &SandboxConfigSources,
+    inspect_host_sources: bool,
+) -> anyhow::Result<ResolvedSandboxConfig> {
     let mut input = SandboxConfigInput::default();
     let mut image = None;
     let mut registry_auth = None;
@@ -795,7 +854,7 @@ pub fn resolve(sources: &SandboxConfigSources) -> anyhow::Result<ResolvedSandbox
         validate_script_name(name)?;
     }
 
-    let config_patch = materialize_config_patch(&input)?;
+    let config_patch = materialize_config_patch(&input, inspect_host_sources)?;
     #[cfg(feature = "net")]
     let config_patch = {
         let network = materialize_network_patch(
@@ -1199,7 +1258,10 @@ fn bind_mount_separator(spec: &str) -> Option<usize> {
 // Functions: Image and Runtime
 //--------------------------------------------------------------------------------------------------
 
-fn materialize_config_patch(input: &SandboxConfigInput) -> anyhow::Result<SandboxSpecPatch> {
+fn materialize_config_patch(
+    input: &SandboxConfigInput,
+    inspect_host_sources: bool,
+) -> anyhow::Result<SandboxSpecPatch> {
     let mut config_patch = SandboxSpecPatch::new();
     if let Some(policy) = input.pull_policy {
         config_patch = config_patch.pull_policy(match policy {
@@ -1299,14 +1361,14 @@ fn materialize_config_patch(input: &SandboxConfigInput) -> anyhow::Result<Sandbo
     }
     if input.patch_files.is_some() || input.patches.is_some() {
         let mut patches = match &input.patch_files {
-            Some(paths) => materialize_patch_files(paths)?,
+            Some(paths) => materialize_patch_files(paths, inspect_host_sources)?,
             None => Vec::new(),
         };
         if let Some(inline) = &input.patches {
             patches.extend(
                 inline
                     .iter()
-                    .map(materialize_patch)
+                    .map(|input| materialize_patch(input, inspect_host_sources))
                     .collect::<anyhow::Result<Vec<_>>>()?,
             );
         }
@@ -1517,20 +1579,23 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
     mount.build().map_err(Into::into)
 }
 
-fn materialize_patch_files(paths: &[PathBuf]) -> anyhow::Result<Vec<Patch>> {
+fn materialize_patch_files(
+    paths: &[PathBuf],
+    inspect_host_sources: bool,
+) -> anyhow::Result<Vec<Patch>> {
     let mut patches = Vec::new();
     for path in paths {
         let mut patch_file = load_typed::<PatchFileInput>(path, "rootfs patch file")?;
         let base = config_base(path)?;
         absolutize_patch_inputs(&mut patch_file.patches, &base);
         for input in &patch_file.patches {
-            patches.push(materialize_patch(input)?);
+            patches.push(materialize_patch(input, inspect_host_sources)?);
         }
     }
     Ok(patches)
 }
 
-fn materialize_patch(input: &PatchInput) -> anyhow::Result<Patch> {
+fn materialize_patch(input: &PatchInput, inspect_host_sources: bool) -> anyhow::Result<Patch> {
     match input {
         PatchInput::Text(input) => Ok(Patch::Text {
             path: validate_guest_path("patch.text.path", &input.path)?,
@@ -1547,7 +1612,9 @@ fn materialize_patch(input: &PatchInput) -> anyhow::Result<Patch> {
             replace: input.replace,
         }),
         PatchInput::CopyFile(input) => {
-            validate_host_patch_source("patch.copy_file.src", &input.src, false)?;
+            if inspect_host_sources {
+                validate_host_patch_source("patch.copy_file.src", &input.src, false)?;
+            }
             Ok(Patch::CopyFile {
                 src: input.src.clone(),
                 dst: validate_guest_path("patch.copy_file.dst", &input.dst)?,
@@ -1556,7 +1623,9 @@ fn materialize_patch(input: &PatchInput) -> anyhow::Result<Patch> {
             })
         }
         PatchInput::CopyDir(input) => {
-            validate_host_patch_source("patch.copy_dir.src", &input.src, true)?;
+            if inspect_host_sources {
+                validate_host_patch_source("patch.copy_dir.src", &input.src, true)?;
+            }
             Ok(Patch::CopyDir {
                 src: input.src.clone(),
                 dst: validate_guest_path("patch.copy_dir.dst", &input.dst)?,
@@ -1772,6 +1841,12 @@ fn materialize_network_patch(
         let tls = input.tls.unwrap_or_default();
         if let Some(enabled) = tls.enabled {
             value = value.enabled(enabled);
+        }
+        if let Some(intercepted_ports) = tls.intercepted_ports {
+            if intercepted_ports.contains(&0) {
+                anyhow::bail!("network.tls.intercepted_ports: port must be between 1 and 65535");
+            }
+            value = value.intercepted_ports(intercepted_ports);
         }
         if let Some(bypass) = tls.bypass {
             value = value.bypass(bypass);
@@ -3423,7 +3498,141 @@ network:
             replace: false,
         });
 
-        let error = materialize_patch(&input).unwrap_err().to_string();
+        let error = materialize_patch(&input, true).unwrap_err().to_string();
         assert!(error.contains("patch.copy_file.src"));
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn net_conf_parses_and_lowers_tls_intercepted_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = |kind, file, yaml| {
+            SandboxConfigSources::default().source(kind, write_config(dir.path(), file, yaml))
+        };
+        let lower = |sources: SandboxConfigSources, image: Option<&'static str>| async move {
+            let mut b = SandboxBuilder::new("tls-ports-test");
+            if let Some(img) = image {
+                b = b.image(img);
+            }
+            resolve(&sources)
+                .unwrap()
+                .apply(b)
+                .unwrap()
+                .build()
+                .await
+                .unwrap()
+                .spec
+                .network
+                .tls
+                .unwrap()
+        };
+
+        let tls = lower(
+            src(
+                SandboxConfigKind::Network,
+                "net-policy.yaml",
+                "policy: public\nallow: [\"dns\", \"internal.example.com\"]\nstrict: true\ntls:\n  enabled: true\n  intercepted_ports: [443, 8442]\n  verify_upstream: true\n  block_quic: true\n",
+            ),
+            Some("alpine"),
+        )
+        .await;
+        assert!(tls.enabled && tls.verify_upstream && tls.block_quic_on_intercept);
+        assert_eq!(tls.intercepted_ports, vec![443, 8442]);
+
+        let default_tls = lower(
+            src(
+                SandboxConfigKind::Root,
+                "omitted.yaml",
+                "image: \"alpine\"\nnetwork:\n  tls:\n    enabled: true\n",
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(default_tls.intercepted_ports, vec![443]);
+
+        check(&src(
+            SandboxConfigKind::Root,
+            "checked.yaml",
+            "image: \"alpine\"\nnetwork:\n  tls:\n    enabled: true\n    intercepted_ports: [443, 8442]\n",
+        ))
+        .unwrap();
+
+        let err = resolve(&src(
+            SandboxConfigKind::Network,
+            "zero.yaml",
+            "tls:\n  enabled: true\n  intercepted_ports: [443, 0]\n",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("network.tls.intercepted_ports") && err.contains("1 and 65535"));
+
+        let empty_tls = lower(
+            src(
+                SandboxConfigKind::Network,
+                "empty.yaml",
+                "tls:\n  enabled: true\n  intercepted_ports: []\n",
+            ),
+            Some("alpine"),
+        )
+        .await;
+        assert!(empty_tls.intercepted_ports.is_empty());
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn tls_intercepted_ports_layering_and_cli_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = write_config(
+            dir.path(),
+            "base.yaml",
+            "image: \"alpine\"\nnetwork:\n  tls:\n    enabled: true\n    intercepted_ports: [443, 8442]\n    bypass: [\"lower.example.com\"]\n",
+        );
+        let net_override = write_config(
+            dir.path(),
+            "net.yaml",
+            "tls:\n  bypass: [\"higher.example.com\"]\n",
+        );
+        let resolved = resolve(
+            &SandboxConfigSources::default()
+                .source(SandboxConfigKind::Root, base)
+                .source(SandboxConfigKind::Network, net_override),
+        )
+        .unwrap();
+
+        let build_tls = |name: &str, opts: SandboxOpts| {
+            let builder = resolved.apply(SandboxBuilder::new(name)).unwrap();
+            async move {
+                crate::commands::common::apply_sandbox_opts_after_config(builder, &opts)
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap()
+                    .spec
+                    .network
+                    .tls
+                    .unwrap()
+            }
+        };
+
+        let kept = build_tls(
+            "tls-keep",
+            SandboxOpts {
+                tls_bypass: vec!["cli.example.com".into()],
+                ..SandboxOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(kept.intercepted_ports, vec![443, 8442]);
+        assert_eq!(kept.bypass, vec!["higher.example.com", "cli.example.com"]);
+
+        let overridden = build_tls(
+            "tls-override",
+            SandboxOpts {
+                tls_intercept_port: vec![443, 9443],
+                ..SandboxOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(overridden.intercepted_ports, vec![443, 9443]);
     }
 }

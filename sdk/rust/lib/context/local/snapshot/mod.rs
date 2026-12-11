@@ -39,6 +39,7 @@ pub(crate) use create::{
     CHECKPOINT_DIRECTORY, stage_local_branch_closure, validate_checkpoint_owned_inventory,
     validate_owned_inventory,
 };
+pub(crate) use group::validate_group_name;
 pub(crate) use restore::{
     adopt_local_branch_for_child, append_private_writable_head, apply_additional_disks,
     materialize_additional_disks, materialize_checkpoint_child_state,
@@ -48,4 +49,5 @@ pub(crate) use restore::{
 
 pub(crate) use archive::save_snapshot_expected;
 pub(crate) use dispatch::{anchor_archive_selector_in, load_group_admitted, load_many_admitted};
+pub(crate) use source::database_uuid as catalog_uuid;
 pub(super) use store::looks_like_path;

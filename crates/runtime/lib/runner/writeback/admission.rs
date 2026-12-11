@@ -188,7 +188,7 @@ pub(crate) async fn acquire(
     let recovery_backing_devices = recovery_identity.backing_devices.clone();
 
     let transaction_result = db
-        .transaction(|transaction| {
+        .transaction_immediate(|transaction| {
             let stale = stale
                 .iter()
                 .map(|entry| (entry.id.clone(), entry.lease_name.clone()))

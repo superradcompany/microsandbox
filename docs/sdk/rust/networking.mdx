@@ -921,6 +921,8 @@ Limit the maximum number of concurrent TCP connections from the sandbox. When om
 
 For dedicated snapshot restore, `RestoreBuilder::max_tcp_connections` and `RestoreBuilder::max_udp_connections` set the destination limits. `RestoreBuilder::max_connections` remains a deprecated TCP alias; the last TCP setter call wins.
 
+`RestoreBuilder::network(|n| n.dns_rebind_protection(enabled))` sets DNS rebind protection on a local restore. Full restores use the destination default (enabled) when you omit this setting.
+
 <p className="msb-label">Parameters</p>
 
 <div className="msb-params">

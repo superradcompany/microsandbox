@@ -17,14 +17,14 @@ Running microsandbox locally has no managed cloud usage charges. On our managed 
 
 Memory stays fully reserved on both types. Shared costs less for CPU and memory; root disk rates are the same.
 
-The Free plan uses Shared compute. The default for paid organizations depends on the organization's plan and pricing terms. Check [your organization’s quotas](/api-reference/endpoints/quotas/get-quota-usage) to see which compute types you can create.
+The Free plan uses Shared compute. The default for paid organizations depends on the organization's plan and pricing terms. Check [your organization's quotas](/api-reference/endpoints/quotas/get-quota-usage) to see which compute types you can create.
 
 ## Resource rates
 
-| Resource | Performance | Shared |
+| Resource | Shared | Performance |
 |---|---|---|
-| CPU, per vCPU-hour | \$0.048 | \$0.007 |
-| Memory, per GiB-hour | \$0.003 | \$0.000375 |
+| CPU, per vCPU-hour | \$0.007 | \$0.048 |
+| Memory, per GiB-hour | \$0.000375 | \$0.003 |
 | Root disk, per GiB-hour | \$0.0000625 | \$0.0000625 |
 
 Persistent volumes cost **\$0.15/GiB-month** and snapshots cost **\$0.08/GiB-month**, separately from the sandbox's root disk. Prices are in USD, before taxes and usage credits.
@@ -37,12 +37,12 @@ See the [pricing page and calculator](https://microsandbox.dev/pricing) for plan
 
 For **4 vCPU, 8 GiB RAM, and 64 GiB root disk**:
 
-| Resource | Performance per hour | Shared per hour |
+| Resource | Shared per hour | Performance per hour |
 |---|---|---|
-| CPU | \$0.192 | \$0.028 |
-| Memory | \$0.024 | \$0.003 |
+| CPU | \$0.028 | \$0.192 |
+| Memory | \$0.003 | \$0.024 |
 | Root disk | \$0.004 | \$0.004 |
-| **Total** | **\$0.22** | **\$0.035** |
+| **Total** | **\$0.035** | **\$0.22** |
 
 This covers one hour of running time, before credits and taxes. Volumes, snapshots, and any time the root disk is kept after stopping are additional.
 
@@ -55,7 +55,7 @@ Set the type on your remote context for new sandboxes and snapshot restores. Omi
 import { RemoteContext } from "microsandbox";
 
 const remote = RemoteContext.builder()
-  .computeType("shared")
+  .computeType("performance")
   .build();
 ```
 
@@ -63,29 +63,29 @@ const remote = RemoteContext.builder()
 use microsandbox::{ComputeType, RemoteContext};
 
 let remote = RemoteContext::builder()
-    .compute_type(ComputeType::Shared)
+    .compute_type(ComputeType::Performance)
     .build()?;
 ```
 
 ```python Python
 from microsandbox import RemoteContext
 
-remote = RemoteContext(compute_type="shared")
+remote = RemoteContext(compute_type="performance")
 ```
 
 ```go Go
-remote, err := microsandbox.NewRemoteContextWithOptions(microsandbox.WithRemoteComputeType(microsandbox.ComputeShared))
+remote, err := microsandbox.NewRemoteContextWithOptions(microsandbox.WithRemoteComputeType(microsandbox.ComputePerformance))
 if err != nil {
     return err
 }
 ```
 
 ```ruby Ruby
-remote = Microsandbox::RemoteContext.new(compute_type: "shared")
+remote = Microsandbox::RemoteContext.new(compute_type: "performance")
 ```
 </CodeGroup>
 
-Some SDKs call Performance **Standard**. Managed cloud accepts `standard` as an input alias for `performance`. Use the option exposed by your SDK version.
+Set Shared explicitly if you do not want to depend on the server default. Managed cloud also accepts `standard` as an input alias for `performance`.
 
 <span id="monthly-plans-and-credit" />
 

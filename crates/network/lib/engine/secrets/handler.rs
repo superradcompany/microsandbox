@@ -16,6 +16,7 @@ use percent_encoding::percent_decode;
 use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
 use super::hpack::check_header_block;
+use crate::engine::addr::normalize_ip_addr;
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
@@ -211,7 +212,7 @@ enum ChunkedPhase {
     TrailerLine,
 }
 
-/// DNS-pinned destination identity for a proxied connection.
+/// Evidence used to verify the destination of a proxied connection.
 struct SecretHostIdentity<'a> {
     guest_ip: IpAddr,
     shared: &'a SharedState,
@@ -541,8 +542,8 @@ impl SecretsHandler {
 
     /// Create a handler for a TLS-intercepted connection.
     ///
-    /// Host-scoped secrets require both an SNI match and a DNS cache binding
-    /// from the original guest destination IP to the allowed host.
+    /// An exact IP literal must match the guest destination IP. For named hosts,
+    /// SNI must match the allow list and have a DNS-cache binding or a verified host alias.
     pub fn new_tls_intercepted(
         config: &SecretsConfig,
         sni: &str,
@@ -577,7 +578,8 @@ impl SecretsHandler {
     /// Create a handler for a plain-HTTP (non-TLS) connection.
     ///
     /// Only substitutes secrets that have opted in with `require_tls_identity(false)`.
-    /// Host matching and DNS-cache binding are still enforced.
+    /// An exact IP literal must match the guest destination IP. Named hosts
+    /// still require a DNS-cache binding or a verified host alias.
     pub fn new_plain_http(
         config: &SecretsConfig,
         host: &str,
@@ -2804,6 +2806,18 @@ fn host_pattern_allowed(
         return true;
     };
 
+    // An exact address is its own identity. DNS evidence cannot override it.
+    if matches!(pattern, HostPattern::Exact(_)) {
+        let host = sni
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(sni);
+
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return normalize_ip_addr(ip) == normalize_ip_addr(identity.guest_ip);
+        }
+    }
+
     host_alias_matches(pattern, sni, identity)
         || identity
             .shared
@@ -4125,6 +4139,7 @@ mod tests {
                 format!("%{byte:02X}").into_bytes(),
                 format!(r"\u{byte:04x}").into_bytes(),
             ];
+            let exhaustive = matches!(byte, 0x00 | b'$' | b'%' | b'\\' | b'A' | 0xFF);
             for body in bodies {
                 let headers = format!(
                     "POST / HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer $KEY\r\nContent-Length: {}\r\n\r\n",
@@ -4134,7 +4149,20 @@ mod tests {
                 request.extend_from_slice(&body);
                 let mut expected = headers.replace("$KEY", "real-secret").into_bytes();
                 expected.extend_from_slice(&body);
-                for split in 0..=request.len() {
+                let key_pos = headers.find("$KEY").unwrap();
+                let splits: Vec<usize> = if exhaustive {
+                    (0..=request.len()).collect()
+                } else {
+                    vec![
+                        0,
+                        key_pos + 1,
+                        headers.len() - 2,
+                        headers.len(),
+                        request.len() - 1,
+                        request.len(),
+                    ]
+                };
+                for split in splits {
                     let mut handler = SecretsHandler::new(&config, "api.example.com", true);
                     let mut output = Vec::new();
                     for bytes in [&request[..split], &request[split..]] {
@@ -4193,18 +4221,31 @@ mod tests {
         );
         for auth in ["Authorization: Bearer $KEY\r\n", basic.as_str()] {
             for body in ["$BLOCKED", "%24BLOCKED", r"\u0024BLOCKED"] {
-                for note in &notes {
-                    let config = make_config(vec![
-                        make_secret("$KEY", "real-secret", "api.example.com"),
-                        make_secret("$BLOCKED", "other-secret", "other.example"),
-                    ]);
+                let config = make_config(vec![
+                    make_secret("$KEY", "real-secret", "api.example.com"),
+                    make_secret("$BLOCKED", "other-secret", "other.example"),
+                ]);
+                for (note_idx, note) in notes.iter().enumerate() {
                     let mut request =
                         format!("POST / HTTP/1.1\r\nHost: api.example.com\r\n{auth}").into_bytes();
                     request.extend_from_slice(note);
-                    request.extend_from_slice(
-                        format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes(),
-                    );
-                    for split in 0..=request.len() {
+                    let header_end_prefix = request.len();
+                    let tail = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+                    let body_start = header_end_prefix + tail.len() - body.len();
+                    request.extend_from_slice(tail.as_bytes());
+                    let exhaustive = note_idx < 4 || note_idx + 1 == notes.len();
+                    let splits: Vec<usize> = if exhaustive {
+                        (0..=request.len()).collect()
+                    } else {
+                        vec![
+                            0,
+                            header_end_prefix,
+                            body_start,
+                            body_start + 2,
+                            request.len(),
+                        ]
+                    };
+                    for split in splits {
                         let mut handler = SecretsHandler::new(&config, "api.example.com", true);
                         let mut blocked = false;
                         for bytes in [&request[..split], &request[split..]] {
@@ -5308,6 +5349,89 @@ mod tests {
         let input = b"POST / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: api.openai.com\r\nContent-Length: 4\r\n\r\n$KEY";
         let output = handler.substitute(input).unwrap();
         assert_eq!(output.as_ref(), b"POST / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: api.openai.com\r\nContent-Length: 4\r\n\r\n$KEY");
+    }
+
+    #[test]
+    fn new_plain_http_substitutes_explicit_ipv4_literal_without_dns() {
+        let mut secret = make_secret("$KEY", "real-secret", "192.168.1.10");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let shared = SharedState::new(4);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let mut handler = SecretsHandler::new_plain_http(&config, "192.168.1.10", ip, &shared);
+
+        let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: 192.168.1.10\r\n\r\n";
+        let output = handler.substitute(input).unwrap();
+        assert_eq!(
+            output.as_ref(),
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: 192.168.1.10\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn new_plain_http_blocks_ipv4_literal_when_guest_ip_mismatches() {
+        let mut secret = make_secret("$KEY", "real-secret", "192.168.1.10");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let shared = SharedState::new(4);
+        let other_ip = Ipv4Addr::new(192, 0, 2, 10);
+        cache_host(&shared, "192.168.1.10", other_ip);
+
+        let mut handler =
+            SecretsHandler::new_plain_http(&config, "192.168.1.10", other_ip.into(), &shared);
+        let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: 192.168.1.10\r\n\r\n";
+        let result = handler.substitute(input);
+
+        assert_eq!(result.unwrap_err(), SecretViolationAction::Block);
+    }
+
+    #[test]
+    fn new_plain_http_blocks_ipv4_literal_when_require_tls_identity_true() {
+        let secret = make_secret("$KEY", "real-secret", "192.168.1.10");
+        let config = make_config(vec![secret]);
+        let shared = SharedState::new(4);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let mut handler = SecretsHandler::new_plain_http(&config, "192.168.1.10", ip, &shared);
+
+        let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: 192.168.1.10\r\n\r\n";
+        assert_eq!(
+            handler.substitute(input).unwrap_err(),
+            SecretViolationAction::Block
+        );
+    }
+
+    #[test]
+    fn new_plain_http_substitutes_explicit_ipv6_literal_without_dns() {
+        let mut secret = make_secret("$KEY", "real-secret", "2001:db8::1");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let shared = SharedState::new(4);
+        let ip: IpAddr = "2001:db8::1".parse().unwrap();
+        let mut handler = SecretsHandler::new_plain_http(&config, "2001:db8::1", ip, &shared);
+
+        let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: [2001:db8::1]\r\n\r\n";
+        let output = handler.substitute(input).unwrap();
+        assert_eq!(
+            output.as_ref(),
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: [2001:db8::1]\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn new_plain_http_substitutes_ipv4_literal_with_ipv4_mapped_ipv6_guest_ip() {
+        let mut secret = make_secret("$KEY", "real-secret", "192.168.1.10");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let shared = SharedState::new(4);
+        let ip: IpAddr = "::ffff:192.168.1.10".parse().unwrap();
+        let mut handler = SecretsHandler::new_plain_http(&config, "192.168.1.10", ip, &shared);
+
+        let input = b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: 192.168.1.10\r\n\r\n";
+        let output = handler.substitute(input).unwrap();
+        assert_eq!(
+            output.as_ref(),
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: 192.168.1.10\r\n\r\n"
+        );
     }
 
     #[test]

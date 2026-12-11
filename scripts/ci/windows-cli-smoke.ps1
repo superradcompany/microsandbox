@@ -80,6 +80,33 @@ function Invoke-Msb {
     }
 }
 
+function Test-MsbRedirectedAttach {
+    param([string]$Directory, [string]$Name)
+
+    # A normal cmd console supplies real console stdin. Only stdout and stderr
+    # are redirected so msb still selects interactive attach.
+    $batch = @'
+@echo off
+"%~1" exec --quiet %2 -- sh -c "test -t 0 && test -t 1 || exit 9; printf 'out-\342\234\223\n'; echo err >&2; exit 7" > attach.log 2>&1
+exit /b %ERRORLEVEL%
+'@
+    Set-Content -LiteralPath (Join-Path $Directory 'attach.cmd') -Value $batch -Encoding ascii
+    $process = Start-Process -FilePath $env:ComSpec -ArgumentList "/d /c attach.cmd `"$Binary`" $Name" `
+        -WorkingDirectory $Directory -WindowStyle Hidden -PassThru
+    try {
+        if (-not $process.WaitForExit(30000)) {
+            $process.Kill($true)
+            throw 'CLI exec with redirected attach output exceeded its deadline'
+        }
+        $output = [IO.File]::ReadAllLines((Join-Path $Directory 'attach.log'))
+        if ($process.ExitCode -ne 7 -or $output.Count -ne 2 -or $output[0] -cne "out-$([char]0x2713)" -or $output[1] -cne 'err') {
+            throw "CLI exec did not capture the interactive guest output (exit $($process.ExitCode))"
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 $root = Join-Path ([IO.Path]::GetTempPath()) ('msb-windows-cli-' + [Guid]::NewGuid().ToString('N'))
 $shared = Join-Path $root 'shared files'
 $outside = Join-Path $root 'outside'
@@ -101,7 +128,7 @@ $childRemoved = $false
 try {
     $attempted = $true
     Invoke-Msb 'create' @(
-        'create', 'mirror.gcr.io/library/alpine:3.22', '--name', $name,
+        'create', 'ghcr.io/superradcompany/ci/alpine:3.22', '--name', $name,
         '--cpus', '1', '--memory', '512', '--quiet',
         '--mount-dir', "${shared}:/work", '--mount-dir', "${shared}:/readonly:ro"
     ) | Out-Null
@@ -120,6 +147,7 @@ printf windows-cli-ready
     $guest = $guest.Replace("`r`n", "`n")
     $output = Invoke-Msb 'exec' @('exec', $name, '--no-stdin', '--timeout', '30s', '--', 'sh', '-c', $guest)
     if ($output -ne 'windows-cli-ready') { throw 'CLI guest returned unexpected output' }
+    Test-MsbRedirectedAttach -Directory $root -Name $name
     if ([IO.File]::ReadAllText((Join-Path $shared 'guest.txt')) -ne 'guest-fixture') {
         throw 'CLI bind mount did not preserve the guest write'
     }

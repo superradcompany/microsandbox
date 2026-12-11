@@ -5,7 +5,7 @@
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -54,6 +54,9 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     let mut current = std::path::PathBuf::new();
     for component in components {
         current.push(component.as_os_str());
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
         match std::fs::metadata(&current) {
             Ok(metadata) if metadata.is_dir() => continue,
             Ok(_) => {
@@ -404,6 +407,7 @@ mod macos {
 
 #[cfg(windows)]
 mod windows {
+    use std::fmt::Write as _;
     use std::fs::File;
     use std::io;
     use std::os::windows::io::AsRawHandle;
@@ -433,6 +437,10 @@ mod windows {
         ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const NO_PROPAGATE_INHERIT: u8 = 0x04;
+    const INHERIT_ONLY: u8 = 0x08;
+    const INHERITED: u8 = 0x10;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(super) enum Policy {
@@ -592,15 +600,103 @@ mod windows {
         }
     }
 
+    fn format_sid(sid: PSID) -> String {
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return "<invalid-sid>".to_owned();
+        }
+        let authority = unsafe { (*GetSidIdentifierAuthority(sid)).Value };
+        let count = unsafe { *GetSidSubAuthorityCount(sid) };
+        let mut out = if authority[0] == 0 && authority[1] == 0 {
+            let value =
+                u32::from_be_bytes([authority[2], authority[3], authority[4], authority[5]]);
+            format!("S-1-{value}")
+        } else {
+            let value = u64::from_be_bytes([
+                0,
+                0,
+                authority[0],
+                authority[1],
+                authority[2],
+                authority[3],
+                authority[4],
+                authority[5],
+            ]);
+            format!("S-1-0x{value:x}")
+        };
+        for index in 0..count {
+            let sub = unsafe { *GetSidSubAuthority(sid, u32::from(index)) };
+            let _ = write!(&mut out, "-{sub}");
+        }
+        out
+    }
+
+    fn format_rights(mask: u32) -> String {
+        const RIGHTS: &[(u32, &str)] = &[
+            (GENERIC_ALL, "GENERIC_ALL"),
+            (GENERIC_WRITE, "GENERIC_WRITE"),
+            (WRITE_OWNER, "WRITE_OWNER"),
+            (WRITE_DAC, "WRITE_DAC"),
+            (DELETE, "DELETE"),
+            (FILE_WRITE_ATTRIBUTES, "WRITE_ATTR"),
+            (FILE_DELETE_CHILD, "DELETE_CHILD"),
+            (FILE_WRITE_EA, "WRITE_EA"),
+            (FILE_ADD_SUBDIRECTORY, "ADD_SUBDIRECTORY/APPEND_DATA"),
+            (FILE_ADD_FILE, "ADD_FILE/WRITE_DATA"),
+        ];
+        let names = RIGHTS
+            .iter()
+            .filter_map(|&(bit, name)| (mask & bit != 0).then_some(name))
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            format!("0x{mask:08x}")
+        } else {
+            format!("0x{mask:08x} [{}]", names.join("|"))
+        }
+    }
+
+    fn format_flags(flags: u8) -> String {
+        const FLAGS: &[(u8, &str)] = &[
+            (OBJECT_INHERIT_ACE as u8, "OI"),
+            (CONTAINER_INHERIT_ACE as u8, "CI"),
+            (NO_PROPAGATE_INHERIT, "NP"),
+            (INHERIT_ONLY, "IO"),
+            (INHERITED, "I"),
+        ];
+        let names = FLAGS
+            .iter()
+            .filter_map(|&(bit, name)| (flags & bit != 0).then_some(name))
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            format!("0x{flags:02x}")
+        } else {
+            format!("0x{flags:02x} [{}]", names.join("|"))
+        }
+    }
+
+    fn format_ace_details(sid: PSID, mask: u32, flags: u8) -> String {
+        format!(
+            "sid={}, mask={}, flags={}",
+            format_sid(sid),
+            format_rights(mask),
+            format_flags(flags)
+        )
+    }
+
     pub(super) fn verify_policy(file: &File, policy: Policy) -> io::Result<()> {
         let private = policy == Policy::Private;
         let publication = policy == Policy::Publication;
         let token = Token::current()?;
         let (_descriptor, owner, acl) = security(file)?;
-        if !(trusted(owner, token.sid) || (!private && trusted_installer(owner))) || acl.is_null() {
+        if acl.is_null() {
             return Err(io::Error::other(
-                "private storage has an untrusted owner or unrestricted DACL",
+                "private storage has an untrusted owner or unrestricted DACL (null DACL)",
             ));
+        }
+        if !(trusted(owner, token.sid) || (!private && trusted_installer(owner))) {
+            return Err(io::Error::other(format!(
+                "private storage has an untrusted owner or unrestricted DACL (owner={})",
+                format_sid(owner)
+            )));
         }
         for index in 0..unsafe { (*acl).AceCount } {
             let mut ace = null_mut();
@@ -612,15 +708,15 @@ mod windows {
                 continue;
             }
             if u32::from(kind) != ACCESS_ALLOWED_ACE_TYPE {
-                return Err(io::Error::other(
-                    "private storage has an unsupported access-control entry",
-                ));
+                return Err(io::Error::other(format!(
+                    "private storage has an unsupported access-control entry (type=0x{kind:02x})"
+                )));
             }
             let entry = ace as *const ACCESS_ALLOWED_ACE;
             let sid = unsafe { std::ptr::addr_of!((*entry).SidStart) as PSID };
             let mask = unsafe { (*entry).Mask };
             let flags = unsafe { (*ace.cast::<ACE_HEADER>()).AceFlags };
-            let inherited_only = flags & 0x08 != 0;
+            let inherited_only = flags & INHERIT_ONLY != 0;
             // A creator-only inherited grant resolves to us on our new children. It does
             // not grant another account access to this parent or to our output objects.
             let safe_creator = publication
@@ -633,14 +729,13 @@ mod windows {
                     // OWNER RIGHTS denotes this object's already validated owner. It is
                     // not the inheritable CREATOR OWNER placeholder or an arbitrary group.
                     || unsafe { IsWellKnownSid(sid, WinCreatorOwnerRightsSid) } != 0
-                    || (!private
-                        && trusted_installer(owner)
-                        && unsafe { EqualSid(sid, owner) } != 0))
+                    || (!private && trusted_installer(sid)))
                 && policy.rejects_grant(file, mask)
             {
-                return Err(io::Error::other(
-                    "private storage grants access to another account",
-                ));
+                return Err(io::Error::other(format!(
+                    "private storage grants access to another account ({})",
+                    format_ace_details(sid, mask, flags)
+                )));
             }
         }
         Ok(())
@@ -906,6 +1001,58 @@ mod windows_tests {
         std::fs::write(&path, b"private bytes").unwrap();
         super::verify(&directory(&path)).unwrap();
         assert!(super::verify_publication_parent(&directory(&path)).is_err());
+    }
+
+    #[test]
+    fn trusted_installer_ace_is_allowed_for_non_private_policies_without_trusted_installer_owner() {
+        const TRUSTED_INSTALLER: &str =
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = directory(temporary.path());
+        super::harden(&parent, true).unwrap();
+
+        let status = Command::new("icacls.exe")
+            .arg(temporary.path())
+            .arg("/grant:r")
+            .arg(format!("*{TRUSTED_INSTALLER}:(OI)(CI)(F)"))
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+
+        super::verify_ancestor(&parent).unwrap();
+        super::verify_publication_parent(&parent).unwrap();
+
+        let error = super::verify(&parent).unwrap_err().to_string();
+        assert!(error.contains(TRUSTED_INSTALLER), "{error}");
+        assert!(error.contains("mask=0x"), "{error}");
+        assert!(error.contains("flags=0x03 [OI|CI]"), "{error}");
+
+        let path = temporary.path().join("cached.raw");
+        std::fs::write(&path, b"cached").unwrap();
+        let file = directory(&path);
+        super::verify_read_source(&file).unwrap();
+        assert!(super::verify(&file).is_err());
+    }
+
+    #[test]
+    fn rejected_ace_error_reports_sid_mask_and_flags() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = directory(temporary.path());
+        super::harden(&parent, true).unwrap();
+
+        let status = Command::new("icacls.exe")
+            .arg(temporary.path())
+            .arg("/grant:r")
+            .arg("*S-1-1-0:(OI)(CI)(DC)")
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+
+        let error = super::verify_ancestor(&parent).unwrap_err().to_string();
+        assert!(error.contains("sid=S-1-1-0"), "{error}");
+        assert!(error.contains("DELETE_CHILD"), "{error}");
+        assert!(error.contains("flags=0x03 [OI|CI]"), "{error}");
     }
 }
 

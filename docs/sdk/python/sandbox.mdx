@@ -589,6 +589,8 @@ async def modify(
     workdir: str | None = None,
     secrets: Mapping[str, SecretModifySpec] | None = None,
     secrets_rm: list[str] | None = None,
+    mounts: Mapping[str, MountConfig] | None = None,
+    mounts_rm: list[str] | None = None,
     ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
     ports_rm: Sequence[PortEndpoint] | None = None,
     policy: ModificationPolicy | None = None,
@@ -647,11 +649,13 @@ await sb.modify(secrets_rm=["OLD_API_KEY"])
 
 Plan or apply a configuration change. The returned plan uses [`ModificationDisposition`](#modificationdisposition) to classify when each change takes effect.
 
+After a successful apply, this sandbox object uses the config the running VM now uses for later execs, the same config a new connect loads. A change saved for the next start is not included until a restart. A change made elsewhere, such as `msb modify` in another process, reaches it only after you connect again.
+
 `cpus` and `memory` resize live within the `max_cpus` / `max_memory` ceilings; raising a ceiling requires a restart.
 
 `root_disk_size` grows owned managed and flat ext4 roots live, including checkpoint-backed roots. Tmpfs root disks can change in either direction on the next boot. User-supplied disk images are rejected.
 
-Env and workdir changes affect future execs only. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
+Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
 Secrets are keyed by name. Each `SecretModifySpec` can set one source (`env`, `value`, or `store`) and optional settings listed below. Omitted fields stay unchanged. Plans never include secret values. Use `secrets_rm` to remove secrets.
 
@@ -667,7 +671,7 @@ The returned [`SandboxModificationPlan`](#sandboxmodificationplan) is a typed di
 | `policy` | [`ModificationPolicy`](#modificationpolicy) | Policy used to produce the plan |
 | `changes` | `list[ConfigPlannedChange \| SecretPlannedChange]` | Typed config or secret changes, discriminated by [`PlannedChangeKind`](#plannedchangekind) |
 | `conflicts` | `list[dict]` | Conflicts (`field` + `message`) that must be resolved before the patch can apply |
-| `warnings` | `list[dict]` | Non-fatal warnings (`field` + `message`), e.g. the future-execs-only env caveat |
+| `warnings` | `list[dict]` | Non-fatal warnings (`field` + `message`), e.g. which processes keep their old env |
 | `resize_status` | `list[ResourceResizeStatus]` | Live resize outcomes after apply, using [`ResourceKind`](#resourcekind) and [`ResourceConvergenceState`](#resourceconvergencestate). Omitted when no live resize ran |
 
 A live CPU or memory resize can take a moment to settle. The immediate result's `resize_status` reports `accepted` after the runtime accepts each target; it does not confirm guest completion. The plan's `applied` field describes applying the modification request, not usable guest capacity.
@@ -697,7 +701,7 @@ A live CPU or memory resize can take a moment to settle. The immediate result's 
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>env</code><span className="msb-type">Mapping[str, str] | None</span></div>
-    <div className="msb-param-desc">Environment variables to set for future execs.</div>
+    <div className="msb-param-desc">Environment variables to set for new commands.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>env_rm</code><span className="msb-type">list[str] | None</span></div>
@@ -713,7 +717,7 @@ A live CPU or memory resize can take a moment to settle. The immediate result's 
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>workdir</code><span className="msb-type">str | None</span></div>
-    <div className="msb-param-desc">Working directory for future execs.</div>
+    <div className="msb-param-desc">Working directory for new commands; must be an absolute path.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>secrets</code><span className="msb-type">Mapping[str, SecretModifySpec] | None</span></div>
@@ -722,6 +726,22 @@ A live CPU or memory resize can take a moment to settle. The immediate result's 
   <div className="msb-param">
     <div className="msb-param-key"><code>secrets_rm</code><span className="msb-type">list[str] | None</span></div>
     <div className="msb-param-desc">Secret names to remove explicitly.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mounts</code><span className="msb-type">Mapping[str, MountConfig] | None</span></div>
+    <div className="msb-param-desc">Mounts to add keyed by guest path; replaces a mount at the same path. Named volumes must already exist, so creation settings such as a quota are rejected, as are owned mounts. Applies on restart or next start.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mounts_rm</code><span className="msb-type">list[str] | None</span></div>
+    <div className="msb-param-desc">Guest paths whose mounts are removed. Applies on restart or next start.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ports</code><span className="msb-type">Mapping[int, int] | Sequence[PortBinding] | None</span></div>
+    <div className="msb-param-desc">Published mappings to add or update; other endpoints stay unchanged. Applies on restart or next start.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ports_rm</code><span className="msb-type">Sequence[PortEndpoint] | None</span></div>
+    <div className="msb-param-desc">Host endpoints to remove; loopback TCP by default. Applies on restart or next start.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>policy</code><a className="msb-type" href="#modificationpolicy">ModificationPolicy | None</a></div>
@@ -845,7 +865,7 @@ async for snapshot in stream:
 
 </Accordion>
 
-Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports both `recv()` and `async for`.
+Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports `async for`. The stream ends once the sandbox stops, after yielding any snapshots already produced; a restarted sandbox needs a new `metrics_stream` call.
 
 <p className="msb-label">Parameters</p>
 
@@ -908,7 +928,7 @@ recent = await handle.logs(
 
 </Accordion>
 
-Read captured output from the sandbox's `exec.log`. Backed by an on-disk JSON Lines file the runtime writes via the relay tap. Works on running and stopped sandboxes alike; there is no protocol traffic. Reading logs does not start the sandbox.
+Read captured sandbox logs. For local sandboxes, this works while running or stopped without starting the sandbox or contacting the guest agent. See [Logs](/sandboxes/logs) for sources and files.
 
 The default sources are `STDOUT`, `STDERR`, and `OUTPUT` (PTY-merged). Add `LogReadSource.SYSTEM` to include synthetic lifecycle markers and runtime/kernel diagnostic lines, or use `LogReadSource.ALL` as shorthand for all four. Timestamps are exposed as `float` ms since the Unix epoch (UTC) for parity with [`SandboxMetrics.timestamp_ms`](#sandboxmetrics).
 
@@ -1464,7 +1484,7 @@ Use with `async for`
 __anext__()
 ```
 
-Use with `async for`
+Use with `async for`. Raises `StopAsyncIteration` once the sandbox stops.
 
 <p className="msb-label">Returns</p>
 
@@ -1777,7 +1797,7 @@ Desired state for one secret. `env`, `value`, and `store` are mutually exclusive
 |-----|------|-------------|
 | `env` | `str` | Host environment variable to resolve when applying the modification |
 | `value` | `str` | Raw secret value. Stored in the durable sandbox config until replaced by a source reference |
-| `store` | `str` | Reserved for a host-side secret store reference; currently unsupported |
+| `store` | `str` | OS credential-store reference to resolve when applying the modification |
 | `placeholder` | `str` | Explicit guest-visible placeholder. New secrets default to `$MSB_<NAME>` |
 | `allowed_hosts` | `list[str]` | Desired allowed host patterns. A new secret requires at least one; an empty list leaves existing hosts unchanged |
 | `substitution` | [`SecretSubstitution`](/sdk/python/secrets#secretsubstitution) | Desired substitution locations. Omission preserves the existing policy; new secrets default to headers only |

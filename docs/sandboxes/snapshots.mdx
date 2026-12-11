@@ -165,6 +165,8 @@ msb snap create baseline --sandbox baseline --name ready
 
 Restore into `worker`. Its disk writes are independent of the source.
 
+When restoring a local disk snapshot, the new sandbox uses the destination host's CPU and memory defaults. Configure them in [`sandbox_defaults`](/configuration#sandbox_defaults), or pass `--cpus` and `--memory` to `msb create --from-snapshot`. The built-in defaults are 1 vCPU and 512 MiB.
+
 <CodeGroup>
 ```typescript TypeScript
 const worker = await snapshot.spawnSandboxWith(destination => destination.name("worker"));

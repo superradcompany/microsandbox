@@ -70,6 +70,7 @@ Supported CLI and SDK backends apply managed settings on the employee device. Th
 | Outbound proxy | Local sandboxes; cloud creation fails while a proxy is enforced |
 | Registry settings | Host image pulls; cloud pulls use explicit or cloud-stored credentials |
 | Runtime and data paths | The local backend |
+| Host secret store (`secrets.store`) | `msb secret`, `HostSecretStore`, and local sandbox/proxy secret resolution; overrides `config.json` and `MSB_SECRET_STORE` |
 | SSH inactivity timeout | New CLI/SDK SSH sessions, including connections to cloud sandboxes |
 | DNS, destination rules, guest CA trust, published ports | Per-sandbox configuration, rather than individual managed overrides |
 
@@ -78,6 +79,8 @@ An enforced `multi-tenant` [deployment profile](/networking/overview#deployment-
 ### Keep credentials separate
 
 Employees can read `managed.json`. Distribute credential references rather than passwords or tokens, and provision the credentials separately. For registries, omit `auth` to preserve employee credentials, supply it to enforce an authentication configuration, or set it to `null` to require anonymous access. See the [registry example](/enterprise/corporate-networking#connect-to-private-registries).
+
+Use [`msb secret set`](/cli/secret-commands) to provision credentials in each employee's OS credential store. Remote profiles can refer to them with `keyring:dev.microsandbox.secret:<name>`; local sandbox secrets and proxy passwords use store references. Provision entries for the employee account that runs microsandbox, not the device manager's administrator account.
 
 ## Protect the policy file
 

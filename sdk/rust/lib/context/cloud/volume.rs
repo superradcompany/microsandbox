@@ -240,8 +240,7 @@ impl VolumeOps for RemoteContext {
         name: &'a str,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
         Box::pin(async move {
-            let cloud = RemoteContext::find_volume(self, name).await?;
-            RemoteContext::delete_volume(self, &cloud.id).await?;
+            RemoteContext::delete_volume_by_name(self, name).await?;
             Ok(())
         })
     }

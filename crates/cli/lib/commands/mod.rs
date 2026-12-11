@@ -9,6 +9,7 @@ use crate::ui;
 //--------------------------------------------------------------------------------------------------
 
 pub mod branch;
+pub mod check;
 pub mod common;
 pub mod completion;
 pub mod context;
@@ -33,6 +34,7 @@ pub mod restart;
 pub mod restore;
 pub mod run;
 pub mod sandbox;
+pub mod secret;
 pub mod self_cmd;
 pub mod service;
 pub mod snapshot;

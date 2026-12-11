@@ -12,8 +12,10 @@ import (
 type ComputeType string
 
 const (
-	ComputeStandard ComputeType = "standard"
-	ComputeShared   ComputeType = "shared"
+	ComputeShared      ComputeType = "shared"
+	ComputePerformance ComputeType = "performance"
+	// Deprecated: Use ComputePerformance.
+	ComputeStandard ComputeType = ComputePerformance
 )
 
 // RemoteContextOption selects one setting for a new or derived remote context.

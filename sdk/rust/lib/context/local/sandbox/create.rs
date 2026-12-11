@@ -35,9 +35,12 @@ mod replacement;
 mod restore;
 mod root_growth;
 
+pub(crate) use replacement::RETAINED_SANDBOX_PREFIX;
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use microsandbox_db::DbWriteConnection;
 use microsandbox_db::pool::DbPools;
@@ -58,6 +61,7 @@ use crate::agent::AgentClient;
 use crate::config::RegistryOptions;
 use crate::context::Context;
 use crate::context::local::creation::{self, CreationStorage};
+use crate::context::local::host_paths;
 use crate::context::local::sandbox::create::restore::RestoreStaging;
 use crate::context::local::volume::EnsuredNamedVolumes;
 use crate::db::entity::{
@@ -67,15 +71,17 @@ use crate::db::entity::{
 use crate::runtime::handle::StartupProcess;
 use crate::runtime::launch_contract;
 use crate::runtime::protected_state::StoragePreparation;
-use crate::runtime::{ProcessHandle, SpawnMode};
+use crate::runtime::spawn::DiskReservations;
+use crate::runtime::{ProcessHandle, SpawnMode, acquire_sandbox_lifecycle_guard};
 use crate::sandbox::{
-    FsEntryKind, FsMetadata, PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder,
-    SandboxConfig, SandboxFsOps, SandboxStatus, apply_patches, build_flat_tree, build_upper_tree,
-    config::SnapshotRestoreMode, remove_dir_if_exists, validate_env, validate_hostname,
-    validate_labels, validate_sandbox_name, validate_volume_mounts,
+    PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxStatus,
+    apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
+    remove_dir_if_exists, validate_env, validate_guest_workdir, validate_hostname, validate_labels,
+    validate_sandbox_name, validate_volume_mounts, validate_workdir,
 };
+use crate::secret_store::ManagedSecretRefs;
 use crate::timing::{self, TARGET};
-use crate::{MicrosandboxError, MicrosandboxResult, WorkdirProblem};
+use crate::{MicrosandboxError, MicrosandboxResult};
 use cleanup::CreationCleanup;
 
 //--------------------------------------------------------------------------------------------------
@@ -191,6 +197,8 @@ impl LocalContext {
         if matches!(&image, RootfsSource::Oci(oci) if !oci.reference.is_empty()) {
             Self::validate_rootfs_source(&image)?;
         }
+        // Fail closed on invalid MSB_SECRET_STORE before pulling images or staging restore work.
+        self.secret_store_status()?;
 
         let restoring = options.snapshot_reference.is_some()
             || options.snapshot_archive_source.is_some()
@@ -250,7 +258,10 @@ impl LocalContext {
                 .as_ref()
                 .map(|image| crate::SandboxConfigPatch::from_image(&image.pull_result.config)),
         )?;
+        // Reject caller-supplied msb-managed/ references before any restore staging or catalog work.
+        ManagedSecretRefs::verify_create_inputs(&config, config.branch_source.is_some())?;
         config.apply_rootfs_defaults(&self.config().sandbox_defaults.oci)?;
+        self.resolve_tcp_config(&mut config);
         super::super::host_paths::resolve_host_paths(&mut config)?;
 
         let timing_name = config.spec.name.clone();
@@ -271,6 +282,7 @@ impl LocalContext {
         Self::validate_rootfs_source(&config.spec.image)?;
         validate_env(&config.spec.env)?;
         validate_labels(&config.spec.labels)?;
+        validate_workdir(config.spec.runtime.workdir.as_deref())?;
         validate_volume_mounts(&mut config.spec.mounts)?;
         if let Some(init) = &config.spec.init {
             crate::sandbox::init::validate(init)?;
@@ -480,46 +492,83 @@ impl LocalContext {
         )
         .await?;
         Box::pin(self.recover_replacement(&config.spec.name, None)).await?;
-        if config.replace_existing {
-            self.remove_interrupted_create_for_replacement(db, &config)
+
+        let is_branch = config.branch_source.is_some();
+        let mut staged_secrets = Some(
+            self.managed_secrets()
+                .stage_create(&mut config, is_branch)
+                .await?,
+        );
+
+        let reserved = Box::pin(async {
+            if config.replace_existing {
+                self.remove_interrupted_create_for_replacement(db, &config)
+                    .await?;
+            }
+            let preparation = CreationStorage::acquire(self, &config.spec.name)?;
+            Self::prepare_create_target(
+                db,
+                &config,
+                &sandbox_dir,
+                &self.config().run_dir(),
+                Some(self),
+                attempt,
+            )
+            .await?;
+            // Hold the existing lifecycle lock across reservation, capture and spawn. Recheck
+            // under the lock so two creates cannot both own the same child staging directory.
+            let lifecycle_guard = acquire_sandbox_lifecycle_guard(
+                &self.config().run_dir(),
+                &config.spec.name,
+                Duration::from_secs(5),
+            )
+            .await?;
+            Self::check_create_target(db, &config.spec.name, &sandbox_dir).await?;
+
+            // Persist ownership before any deterministic sandbox path is created. An interrupted
+            // insert can leave a row, but never untracked storage.
+            let mut reserved_config = config.clone_for_persistence();
+            // Persistence strips the captured agent advertisement. Carry its selected policy
+            // to the reservation transaction separately from the legacy configuration JSON.
+            reserved_config.restored_exec_limits = config.retained_exec_limits();
+            let reserved_config_json = serde_json::to_string(&reserved_config)?;
+            let staged = staged_secrets
+                .take()
+                .expect("staged secrets available before reservation commit");
+            let write_db = db.write().clone();
+            let attempt_token = attempt.as_ref().and_then(|a| a.token.clone());
+            let sandbox_id = staged
+                .commit_with(
+                    async move {
+                        Self::insert_with_replacement(
+                            &write_db,
+                            &reserved_config,
+                            SandboxStatus::Starting,
+                            true,
+                            attempt_token.as_deref(),
+                        )
+                        .await
+                    },
+                    |result| result.is_ok(),
+                )
                 .await?;
-        }
-
-        let preparation = CreationStorage::acquire(self, &config.spec.name)?;
-        Self::prepare_create_target(
-            db,
-            &config,
-            &sandbox_dir,
-            &self.config().run_dir(),
-            Some(self),
-            attempt,
-        )
-        .await?;
-        // Hold the existing lifecycle lock across reservation, capture and spawn. Recheck
-        // under the lock so two creates cannot both own the same child staging directory.
-        let lifecycle_guard = crate::runtime::acquire_sandbox_lifecycle_guard(
-            &self.config().run_dir(),
-            &config.spec.name,
-            std::time::Duration::from_secs(5),
-        )
-        .await?;
-        Self::check_create_target(db, &config.spec.name, &sandbox_dir).await?;
-
-        // Persist ownership before any deterministic sandbox path is created. An interrupted
-        // insert can leave a row, but never untracked storage.
-        let mut reserved_config = config.clone_for_persistence();
-        // Persistence strips the captured agent advertisement. Carry its selected policy
-        // to the reservation transaction separately from the legacy configuration JSON.
-        reserved_config.restored_exec_limits = config.retained_exec_limits();
-        let reserved_config_json = serde_json::to_string(&reserved_config)?;
-        let sandbox_id = Self::insert_with_replacement(
-            db.write(),
-            &reserved_config,
-            SandboxStatus::Starting,
-            true,
-            attempt.as_ref().and_then(|a| a.token.as_deref()),
-        )
-        .await?;
+            Ok::<_, MicrosandboxError>((
+                preparation,
+                lifecycle_guard,
+                reserved_config_json,
+                sandbox_id,
+            ))
+        })
+        .await;
+        let (preparation, lifecycle_guard, reserved_config_json, sandbox_id) = match reserved {
+            Ok(values) => values,
+            Err(error) => {
+                if let Some(staged) = staged_secrets.take() {
+                    staged.rollback().await;
+                }
+                return Err(error);
+            }
+        };
 
         // Preparation errors are handled only after awaited filesystem work has finished.
         let prepared = {
@@ -559,8 +608,13 @@ impl LocalContext {
 
                     // Capture resolves automatic nesting to its actual execution mode. Recheck
                     // managed policy before publishing or launching the child, as for archives.
+                    let caller_tcp_nagle = config.network_tcp_nagle_before_host_override;
                     config = SandboxBuilder::from(config.clone())
                         .finish(Some(&self.inner.config), None)?;
+                    if let Some(tcp_nagle) = caller_tcp_nagle {
+                        config.spec.network.tcp_nagle = tcp_nagle;
+                    }
+                    self.resolve_tcp_config(&mut config);
                     launch_contract::validate_runtime_config(&config, self.config()).await?;
 
                     Some(pin)
@@ -643,15 +697,8 @@ impl LocalContext {
                 // pull, archive decode, child materialization, a `--replace` deletion) has already
                 // happened, as with the runtime's own boot-time failure. Older runtimes follow
                 // root symlinks, so only a runtime that refuses them is checked.
-                let enforce = match crate::setup::resolve_runtime(self.config()) {
-                    Ok(runtime) => launch_contract::resolve(&runtime.msb_path)
-                        .await?
-                        .refuses_symlinked_bind_roots(),
-                    Err(MicrosandboxError::RuntimeNotInstalled(_)) => true,
-                    Err(error) => return Err(error),
-                };
-                if enforce {
-                    super::super::host_paths::check_bind_roots_do_not_follow_symlinks(&config)?;
+                if host_paths::runtime_refuses_symlinked_bind_roots(self.config()).await? {
+                    host_paths::check_bind_roots_do_not_follow_symlinks(&config)?;
                 }
 
                 if !installed_file_sources.is_empty() {
@@ -1183,9 +1230,14 @@ impl LocalContext {
         // Keep the large launch future out of this outer future's inline storage.
         // Nested group restores can otherwise exhaust a default-sized thread stack
         // in debug builds. Poll it here so ownership and cancellation stay unchanged.
-        let created =
-            Box::pin(self.create_sandbox_inner(config, sandbox_id, mode, Some(lifecycle_guard)))
-                .await;
+        let created = Box::pin(self.create_sandbox_inner(
+            config,
+            sandbox_id,
+            mode,
+            Some(lifecycle_guard),
+            DiskReservations::default(),
+        ))
+        .await;
         let (local_state, mut returned_config) = match created {
             Ok(pair) => pair,
             Err(e) => {
@@ -1231,10 +1283,7 @@ impl LocalContext {
 
             // Accept a workdir only after proving it is a directory in the ready guest.
             if let Some(workdir) = &sandbox.prepared_runtime()?.config.spec.runtime.workdir {
-                check_workdir(
-                    workdir,
-                    SandboxFsOps::stat_prepared(&sandbox, workdir).await,
-                )?;
+                validate_guest_workdir(&sandbox, workdir).await?;
             }
             Ok::<_, MicrosandboxError>(())
         }
@@ -1366,6 +1415,17 @@ impl LocalContext {
             )
             .await?;
         } else {
+            let managed_refs = sandbox_entity::Entity::find_by_id(sandbox_id)
+                .one(write_db)
+                .await?
+                .map(|model| {
+                    ManagedSecretRefs::from_row(
+                        Some(&model.config),
+                        model.active_config.as_deref(),
+                        model.caller_config_overrides.as_deref(),
+                    )
+                })
+                .unwrap_or_default();
             self.rollback_created_named_volumes(created_named_volumes)
                 .await?;
             microsandbox_runtime::checkpoint::remove_sandbox_identity(
@@ -1374,6 +1434,7 @@ impl LocalContext {
             )
             .map_err(MicrosandboxError::Runtime)?;
             Self::delete_sandbox_record(write_db, sandbox_id).await?;
+            self.managed_secrets().cleanup(managed_refs).await;
         }
         Ok(())
     }
@@ -1388,7 +1449,7 @@ impl LocalContext {
         // Construction needs the original boot geometry, but future starts/modifications need
         // the captured requested sizes. Replace only values that still match construction:
         // a concurrent explicit desired edit must survive this readiness publication.
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             let before = microsandbox_db::catalog::sandbox_query(&txn)
                 .await?
                 .filter(sandbox_entity::Column::Id.eq(sandbox_id))
@@ -1461,11 +1522,18 @@ impl LocalContext {
         sandbox_id: i32,
         mode: SpawnMode,
         lifecycle_guard: Option<microsandbox_runtime::ipc::SandboxLifecycleGuard>,
+        disk_reservations: DiskReservations,
     ) -> MicrosandboxResult<(crate::context::SandboxLocalState, SandboxConfig)> {
         let (handle, agent_sock_path) = timing::measure(
             &config.spec.name,
             "process_launch",
-            self.launch_sandbox(&config, sandbox_id, mode, lifecycle_guard),
+            self.launch_sandbox(
+                &config,
+                sandbox_id,
+                mode,
+                lifecycle_guard,
+                disk_reservations,
+            ),
         )
         .await?;
         let mut startup_process = StartupProcess::new(handle);
@@ -1986,9 +2054,7 @@ impl LocalContext {
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<(PullResult, CachedImageMetadata)> {
         let platform = microsandbox_image::Platform::host_linux();
-        let image_ref: Reference = reference.parse().map_err(|e| {
-            MicrosandboxError::InvalidConfig(format!("invalid image reference: {e}"))
-        })?;
+        let image_ref = crate::sandbox::validation::parse_image_reference(reference)?;
         let options = PullOptions {
             pull_policy: Self::image_pull_policy(pull_policy),
             materialization,
@@ -2237,6 +2303,25 @@ impl LocalContext {
         }
     }
 
+    /// Like [`Self::acquire_sandbox_transition_guard`], but `Some(timeout)` gives up with a
+    /// runtime error instead of waiting indefinitely behind another lifecycle operation.
+    pub(crate) async fn acquire_sandbox_transition_guard_with_timeout(
+        run_dir: &Path,
+        name: &str,
+        timeout: Option<Duration>,
+    ) -> MicrosandboxResult<SandboxTransitionGuard> {
+        let acquire = Self::acquire_sandbox_transition_guard(run_dir, name);
+        let Some(timeout) = timeout else {
+            return acquire.await;
+        };
+
+        tokio::time::timeout(timeout, acquire).await.map_err(|_| {
+            MicrosandboxError::Runtime(format!(
+                "sandbox {name:?}: timed out waiting for a concurrent lifecycle operation"
+            ))
+        })?
+    }
+
     /// Stop the prior sandbox before recreating it.
     ///
     /// Sends SIGTERM with the configured grace, then escalates to SIGKILL
@@ -2317,7 +2402,20 @@ impl LocalContext {
             sandbox.id,
             run.as_ref().map(|model| model.id),
         )
-        .await
+        .await?;
+
+        if let Some(local) = local {
+            local
+                .reclaim_terminal_managed_secrets(
+                    sandbox.id,
+                    &sandbox.config,
+                    sandbox.active_config.as_deref(),
+                    sandbox.caller_config_overrides.as_deref(),
+                )
+                .await;
+        }
+
+        Ok(())
     }
 
     /// Mark the replaced sandbox row (and its run, when any) stopped.
@@ -2613,7 +2711,7 @@ impl LocalContext {
         sandbox_id: i32,
         manifest_digest: &str,
     ) -> MicrosandboxResult<()> {
-        db.transaction(|txn| async move {
+        db.transaction_immediate(|txn| async move {
             Self::replace_oci_manifest_pin(&txn, sandbox_id, manifest_digest).await?;
             Ok((txn, ()))
         })
@@ -2821,31 +2919,6 @@ fn sandbox_transition_lock_path(run_dir: &Path, name: &str) -> PathBuf {
     microsandbox_runtime::ipc::sandbox_transition_lock_path(run_dir, name)
 }
 
-fn check_workdir(
-    path: &str,
-    answer: MicrosandboxResult<Result<FsMetadata, String>>,
-) -> MicrosandboxResult<()> {
-    match answer {
-        Err(error) => {
-            // A fast-exiting startup command can close the transport during stat.
-            Err(MicrosandboxError::InvalidConfig(format!(
-                "could not validate workdir in guest {path:?}: {error}"
-            )))
-        }
-        Ok(Err(message)) => Err(MicrosandboxError::InvalidWorkdir {
-            path: path.to_owned(),
-            problem: WorkdirProblem::StatFailed { message },
-        }),
-        Ok(Ok(metadata)) if metadata.kind != FsEntryKind::Directory => {
-            Err(MicrosandboxError::InvalidWorkdir {
-                path: path.to_owned(),
-                problem: WorkdirProblem::NotADirectory,
-            })
-        }
-        Ok(Ok(_)) => Ok(()),
-    }
-}
-
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -2871,13 +2944,14 @@ mod tests {
     use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
     use tempfile::tempdir;
 
-    use super::{check_workdir, sandbox_entity, sandbox_label_entity};
+    use super::{sandbox_entity, sandbox_label_entity};
     use crate::AgentClientError;
     use crate::config::RegistryOptions;
     use crate::context::local::creation::{self, CreationStorage};
     use crate::context::{Context, LocalContext};
     use crate::db::entity::{sandbox, volume};
     use crate::runtime::SpawnMode;
+    use crate::sandbox::check_workdir;
     use crate::sandbox::{
         FsEntryKind, FsMetadata, HostPermissions, MAX_HOSTNAME_BYTES, MountOptions,
         OciRootfsSource, PullPolicy, RootfsSource, SandboxBuilder, SandboxConfig,

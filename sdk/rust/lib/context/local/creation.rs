@@ -10,6 +10,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 use super::LocalContext;
 use crate::sandbox::{SandboxStatus, remove_dir_if_exists};
+use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -189,6 +190,29 @@ impl LocalContext {
             MicrosandboxError::Runtime(format!("creation cleanup worker: {error}"))
         })??;
 
+        let managed_refs = pools
+            .write()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT config, active_config, caller_config_overrides FROM sandbox WHERE id = ? AND name = ?",
+                [id.into(), name.into()],
+            ))
+            .await?
+            .map(|row| {
+                let config = row.try_get::<String>("", "config").ok();
+                let active_config = row.try_get::<Option<String>>("", "active_config").ok().flatten();
+                let caller_config_overrides = row
+                    .try_get::<Option<String>>("", "caller_config_overrides")
+                    .ok()
+                    .flatten();
+                ManagedSecretRefs::from_row(
+                    config.as_deref(),
+                    active_config.as_deref(),
+                    caller_config_overrides.as_deref(),
+                )
+            })
+            .unwrap_or_default();
+
         pools
             .write()
             .transaction(|txn| {
@@ -224,6 +248,8 @@ impl LocalContext {
                 }
             })
             .await?;
+
+        self.managed_secrets().cleanup(managed_refs).await;
 
         Ok(())
     }
@@ -286,7 +312,7 @@ pub(crate) async fn complete(
     id: i32,
     status: SandboxStatus,
 ) -> MicrosandboxResult<()> {
-    db.transaction(|txn| async move {
+    db.transaction_immediate(|txn| async move {
         // Read the current desired configuration in the same transaction as publication.
         let row = txn.query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,

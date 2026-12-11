@@ -414,7 +414,7 @@ To wait for a specific lifecycle state, use the status-wait method in your SDK: 
 
 ## Change configuration
 
-Use `msb modify` or the SDK `modify()` methods to resize resources and update settings on a local sandbox. On Managed Cloud, these methods support secret changes. Use the dashboard to [edit CPU and memory for the next start](/sandboxes/tuning#change-cloud-sandbox-resources), or create a new sandbox to change its mounts.
+Use `msb modify` or the SDK `modify()` methods to resize resources and update settings on a local sandbox; env and workdir changes apply to commands started afterwards, while other changes take effect on the next start or restart. On Managed Cloud, these methods support secret changes. Use the dashboard to [edit CPU and memory for the next start](/sandboxes/tuning#change-cloud-sandbox-resources), or create a new sandbox to change its mounts.
 
 For example, resize a local sandbox:
 
