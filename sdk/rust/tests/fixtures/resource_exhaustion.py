@@ -11,11 +11,14 @@ import time
 def exhaust_memory():
     # Preserve the guest agent by making this allocator the preferred OOM victim.
     Path("/proc/self/oom_score_adj").write_text("1000")
-    print(f"stress-ready memory pid={os.getpid()}", flush=True)
     chunks = []
     try:
-        for _ in range(256):
+        for index in range(256):
             chunks.append(bytearray(b"\x55" * (8 * 1024 * 1024)))
+            if index == 31:
+                # Retain half the VM's memory until the neighbor has responded.
+                print(f"stress-ready memory pid={os.getpid()}", flush=True)
+                assert input() == "neighbor-responsive"
             time.sleep(0.1)
     except MemoryError:
         print("allocation-failed MemoryError", flush=True)
@@ -29,11 +32,14 @@ def flood_processes():
     try:
         for _ in range(256):
             try:
-                children.append(subprocess.Popen(["/bin/sleep", "60"]))
+                children.append(subprocess.Popen(["/bin/sleep", "120"]))
             except OSError as error:
                 failure = error
                 break
-        time.sleep(3)
+        if failure is not None:
+            # Keep the process table full until the neighbor has responded.
+            print(f"stress-ready fork pid={os.getpid()}", flush=True)
+            assert input() == "neighbor-responsive"
     finally:
         for child in children:
             child.kill()
