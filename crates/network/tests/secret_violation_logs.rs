@@ -18,6 +18,7 @@ use microsandbox_network::secrets::handler::SecretsHandler;
 use microsandbox_network::shared::{ResolvedHostnameFamily, SharedState};
 use microsandbox_network::tcp::proxy::spawn_tcp_proxy;
 use microsandbox_network::tls::state::TlsState;
+use microsandbox_types::network_event::{NetworkEventOutcome, NetworkEventRecord, TARGET};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -120,14 +121,34 @@ impl Subscriber for MaxLevelCapturedLogs {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// The success-observation records captured so far, matched by target.
+/// Decode the actual structured payload consumed by SDK listeners.
 fn substitution_records(logs: &CapturedLogs) -> Vec<CapturedEvent> {
     logs.0
         .lock()
         .unwrap()
         .iter()
-        .filter(|event| event.target == "microsandbox_network::engine::secrets::observe")
-        .cloned()
+        .filter(|event| event.target == TARGET)
+        .filter_map(|event| {
+            let payload = &event.fields["message"];
+            let record: NetworkEventRecord = serde_json::from_str(payload).unwrap();
+            if record.outcome != NetworkEventOutcome::Substituted {
+                return None;
+            }
+            let fields = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(payload)
+                .unwrap()
+                .into_iter()
+                .map(|(key, value)| {
+                    let text = value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned);
+                    (key, text)
+                })
+                .collect();
+            Some(CapturedEvent {
+                fields,
+                ..event.clone()
+            })
+        })
         .collect()
 }
 
@@ -361,8 +382,13 @@ fn secret_violation_logs_distinguish_blocking_from_allowed_placeholders() {
                     continue;
                 }
 
-                assert_eq!(events.len(), 1);
-                let event = &events[0];
+                assert_eq!(events.len(), 2);
+                let record = events.iter().find(|event| event.target == TARGET).unwrap();
+                let record: NetworkEventRecord =
+                    serde_json::from_str(&record.fields["message"]).unwrap();
+                assert_eq!(record.outcome, NetworkEventOutcome::Denied);
+                assert_eq!(record.secret.unwrap().secret_env_var, "API_KEY");
+                let event = events.iter().find(|event| event.target != TARGET).unwrap();
                 let (level, action_name, message) = match action {
                     SecretViolationAction::BlockAndLog => (
                         Level::WARN,
@@ -424,10 +450,9 @@ fn successful_header_substitution_logs_debug_record() {
     assert_eq!(event.fields["secret_env_var"], "API_KEY");
     assert_eq!(event.fields["location"], "header");
     assert_eq!(event.fields["field"], "authorization");
-    assert_eq!(event.fields["sni"], "api.example.com");
+    assert_eq!(event.fields["destination"], "api.example.com");
     assert_eq!(event.fields["method"], "GET");
     assert_eq!(event.fields["path"], "/");
-    assert_eq!(event.fields["host"], "api.example.com");
     assert!(
         event
             .fields
@@ -553,7 +578,6 @@ fn query_substitution_reports_parameter_name() {
     assert_eq!(records[0].fields["field"], "api_key");
     assert_eq!(records[0].fields["method"], "GET");
     assert_eq!(records[0].fields["path"], "/path");
-    assert_eq!(records[0].fields["host"], "api.example.com");
 }
 
 #[test]
@@ -917,18 +941,17 @@ fn chunked_body_repeated_placeholder_records_once() {
 }
 
 #[test]
-fn pipelined_chunked_bodies_record_once_per_request_path() {
+fn pipelined_chunked_bodies_record_once_per_request() {
     let logs = CapturedLogs::default();
     let _subscriber = tracing::subscriber::set_default(logs.clone());
     let config = single_secret_config(|builder| builder.substitute_in_body(true));
     let mut handler = SecretsHandler::new(&config, "api.example.com", true);
 
-    // Two pipelined chunked-body requests reach different endpoints with the
-    // same secret. Both substitutions must be reported: dedup is per request
-    // path, not per secret across the whole `substitute()` call.
+    // Each pipelined request gets its own record even when the paths match.
     handler
         .substitute(
             b"POST /a HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n$KEY\r\n0\r\n\r\n\
+              POST /a HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n$KEY\r\n0\r\n\r\n\
               POST /b HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n$KEY\r\n0\r\n\r\n",
         )
         .unwrap();
@@ -939,8 +962,5 @@ fn pipelined_chunked_bodies_record_once_per_request_path() {
         .filter(|record| record.fields["location"] == "body")
         .map(|record| record.fields["path"].as_str())
         .collect();
-    assert!(
-        paths.contains(&"/a") && paths.contains(&"/b"),
-        "each pipelined request's body must record its own path: {paths:?}"
-    );
+    assert_eq!(paths, ["/a", "/a", "/b"]);
 }

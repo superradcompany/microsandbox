@@ -22,6 +22,7 @@ use super::connection::ProxyConnectStatus;
 use super::upstream::UpstreamTcpTarget;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
+use crate::engine::policy_event;
 use crate::engine::secrets::config::SecretsConfigExt;
 use crate::engine::tls::proxy::TlsProxy;
 use crate::engine::tls::sni;
@@ -267,6 +268,12 @@ impl TcpProxy {
                             dst = %guest_dst,
                             "TCP egress denied by strict hostname policy",
                         );
+                        policy_event::connection(
+                            guest_dst,
+                            Protocol::Tcp,
+                            sni.as_deref(),
+                            Some("strict_hostname_policy"),
+                        );
                         proxy_connect.mark_policy_denied();
                         shared.proxy_wake.wake();
                         return Ok(());
@@ -274,6 +281,12 @@ impl TcpProxy {
                     require_http
                 }
                 EgressEvaluation::Deny => {
+                    policy_event::connection(
+                        guest_dst,
+                        Protocol::Tcp,
+                        sni.as_deref(),
+                        Some("domain_policy"),
+                    );
                     tracing::debug!(
                         dst = %guest_dst,
                         source = source.label(),
@@ -299,6 +312,12 @@ impl TcpProxy {
                     .await;
                 }
                 EgressEvaluation::DeferUntilHostname => {
+                    policy_event::connection(
+                        guest_dst,
+                        Protocol::Tcp,
+                        sni.as_deref(),
+                        Some("domain_policy"),
+                    );
                     debug_assert!(false, "DeferUntilHostname leaked into TCP proxy task");
                     if shared.http_deny_response_enabled() {
                         initial_buf = peek_for_http_request(
@@ -347,6 +366,10 @@ impl TcpProxy {
                 dns_forwarder.clone(),
             )
             .await;
+        }
+
+        if upstream.is_none() {
+            policy_event::connection(guest_dst, Protocol::Tcp, sni.as_deref(), None);
         }
 
         // Connect upstream *before* finishing the secrets-side classification. A
@@ -456,14 +479,18 @@ impl TcpProxy {
                     network_policy.clone(),
                     shared.clone(),
                 )
+                .with_guest_dst(guest_dst)
                 .with_require_http(strict_hostname_only),
             )
         } else if !secrets.secrets.is_empty() {
             Some(match http_host {
                 Some(host) => {
                     SecretsHandler::new_plain_http(&secrets, &host, guest_dst.ip(), &shared)
+                        .with_guest_dst(guest_dst)
                 }
-                None => SecretsHandler::new_plain_http_invalid_host(&secrets),
+                None => {
+                    SecretsHandler::new_plain_http_invalid_host(&secrets).with_guest_dst(guest_dst)
+                }
             })
         } else {
             None
@@ -738,6 +765,12 @@ async fn handle_connect_tunnel(
                 HostnameSource::Sni(expected_sni),
             )
         {
+            policy_event::connection(
+                tunnel_dst,
+                Protocol::Tcp,
+                Some(expected_sni),
+                Some("strict_hostname_policy"),
+            );
             tracing::debug!(
                 sni = %expected_sni,
                 dst = %tunnel_dst,
@@ -747,6 +780,12 @@ async fn handle_connect_tunnel(
             shared.proxy_wake.wake();
             return Ok(());
         }
+        policy_event::connection(
+            tunnel_dst,
+            Protocol::Tcp,
+            connect_req.target.expected_sni.as_deref(),
+            None,
+        );
         proxy_stream.write_all(&connect_headers).await?;
         proxy_stream.flush().await?;
         let (proxy_resp, header_end) = read_connect_response_headers(&mut proxy_stream).await?;

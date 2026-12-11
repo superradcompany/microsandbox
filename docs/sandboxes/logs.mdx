@@ -148,3 +148,88 @@ Sandbox logs live under `<sandbox-dir>/logs/`:
 ## Reference
 
 For exact log APIs, see [TypeScript](/sdk/typescript/sandbox), [Rust](/sdk/rust/sandbox), [Python](/sdk/python/sandbox), [Go](/sdk/go/sandbox), or [Ruby](/sdk/ruby/sandbox). For local log retrieval and follow mode, see [`msb logs`](/cli/sandbox-commands#msb-logs).
+
+
+## Network policy events
+
+Record DNS and connection decisions, secret substitutions, and logged secret
+violations on a local Linux or macOS sandbox. Set `network_policy_events: true`
+in the sandbox YAML or pass `--network-policy-events` at creation. Recording
+works at the default log level.
+
+<CodeGroup>
+```typescript TypeScript
+const sandbox = await Sandbox.builder("audit-demo")
+    .image("alpine")
+    .networkPolicyEvents(true)
+    .create();
+
+const events = await sandbox.networkEventStream({ follow: true });
+for await (const event of events) {
+    console.log(event.kind, event.outcome, event.destination);
+}
+```
+
+```rust Rust
+use futures::TryStreamExt;
+use microsandbox::{Sandbox, logs::NetworkEventStreamOptions};
+
+let sandbox = Sandbox::builder("audit-demo")
+    .image("alpine")
+    .network_policy_events(true)
+    .create()
+    .await?;
+
+let options = NetworkEventStreamOptions::new(Default::default(), None, true);
+let mut events = sandbox.network_event_stream(&options).await?;
+while let Some(event) = events.try_next().await? {
+    println!("{:?} {}", event.record.outcome, event.record.destination);
+}
+```
+
+```python Python
+from microsandbox import Sandbox
+
+sandbox = await Sandbox.create(
+    "audit-demo", image="alpine", network_policy_events=True
+)
+events = await sandbox.network_event_stream(follow=True)
+
+async for event in events:
+    print(event.kind, event.outcome, event.destination)
+```
+
+```go Go
+sandbox, err := m.CreateSandbox(ctx, "audit-demo",
+    m.WithImage("alpine"), m.WithNetworkPolicyEvents(true),
+)
+if err != nil {
+    return err
+}
+
+events, err := sandbox.NetworkEventStream(ctx, m.NetworkEventStreamOptions{Follow: true})
+if err != nil {
+    return err
+}
+defer events.Close()
+
+for {
+    event, err := events.Recv(ctx)
+    if err != nil || event == nil {
+        return err
+    }
+    fmt.Println(event.Kind, event.Outcome, event.Destination)
+}
+```
+</CodeGroup>
+
+Following delivers events as the runtime logs them. Use the event's cursor to
+resume, or turn following off to replay the retained events and end at the
+current end of the log. A secret substitution identifies the environment
+variable and the field that received it. Records omit credential values, query
+values, and request bodies. Policy outcomes describe runtime decisions, and a
+successful substitution means the handler accepted the rewritten bytes for
+forwarding.
+
+Recording stays enabled across restarts with a supporting SDK and runtime.
+Older Microsandbox versions can restart the sandbox without recording.

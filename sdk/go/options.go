@@ -54,13 +54,16 @@ type SandboxConfig struct {
 	Cmd                []string
 	Init               *InitConfig
 	LogLevel           LogLevel
-	QuietLogs          bool
-	Scripts            map[string]string
-	PullPolicy         PullPolicy
-	MaxDuration        time.Duration
-	IdleTimeout        time.Duration
-	RegistryAuth       *RegistryAuth
-	registryAnonymous  bool
+
+	networkPolicyEvents bool
+
+	QuietLogs         bool
+	Scripts           map[string]string
+	PullPolicy        PullPolicy
+	MaxDuration       time.Duration
+	IdleTimeout       time.Duration
+	RegistryAuth      *RegistryAuth
+	registryAnonymous bool
 	// RegistryInsecure pulls the image over plain HTTP instead of HTTPS.
 	RegistryInsecure bool
 	// RegistryCACerts holds PEM-encoded CA root certificates trusted when
@@ -882,6 +885,11 @@ func WithInit(cfg InitConfig) SandboxOption {
 // WithLogLevel sets the sandbox process log level.
 func WithLogLevel(level LogLevel) SandboxOption {
 	return func(o *SandboxConfig) { o.LogLevel = level }
+}
+
+// WithNetworkPolicyEvents enables structured policy event recording.
+func WithNetworkPolicyEvents(enabled bool) SandboxOption {
+	return func(config *SandboxConfig) { config.networkPolicyEvents = enabled }
 }
 
 // WithQuietLogs suppresses sandbox-level log output.

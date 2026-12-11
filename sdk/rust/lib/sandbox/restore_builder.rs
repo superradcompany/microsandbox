@@ -373,6 +373,12 @@ impl RestoreBuilder {
         self
     }
 
+    /// Enable structured network policy event recording for the restored sandbox.
+    pub fn network_policy_events(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.network_policy_events(enabled);
+        self
+    }
+
     /// Set host runtime logging for the restored sandbox.
     pub fn log_level(mut self, level: crate::LogLevel) -> Self {
         self.inner = self.inner.log_level(level);

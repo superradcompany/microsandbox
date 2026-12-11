@@ -19,8 +19,9 @@ use super::sni;
 use super::state::TlsState;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
+use crate::engine::policy_event;
 use crate::netstack::shared::SharedState;
-use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy};
+use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::config::SecretViolationAction;
 use crate::secrets::handler::SecretsHandler;
@@ -174,6 +175,7 @@ impl TlsProxy {
         let has_sni = sni_name.is_some();
         let sni_name = sni_name.unwrap_or_else(|| guest_dst.ip().to_string());
         let sni_name = sni_name.trim_end_matches('.').to_ascii_lowercase();
+        let event_hostname = has_sni.then_some(sni_name.as_str());
 
         if let Some(expected) = expected_sni.as_deref()
             && !sni_name.eq_ignore_ascii_case(expected.trim_end_matches('.'))
@@ -183,6 +185,12 @@ impl TlsProxy {
                 expected = %expected,
                 dst = %connect_dst,
                 "TLS SNI did not match CONNECT authority",
+            );
+            policy_event::connection(
+                guest_dst,
+                Protocol::Tcp,
+                event_hostname,
+                Some("authority_mismatch"),
             );
             proxy_connect.mark_policy_denied();
             shared.proxy_wake.wake();
@@ -204,6 +212,12 @@ impl TlsProxy {
                 sni = %sni_name,
                 dst = %guest_dst,
                 "TLS egress denied by domain policy",
+            );
+            policy_event::connection(
+                guest_dst,
+                Protocol::Tcp,
+                event_hostname,
+                Some("domain_policy"),
             );
             // Bypassed names cannot be answered in-tunnel (the guest expects
             // the real server's certificate); they still get a plain close.
@@ -234,10 +248,18 @@ impl TlsProxy {
                 dst = %guest_dst,
                 "TLS bypass denied by strict hostname policy",
             );
+            policy_event::connection(
+                guest_dst,
+                Protocol::Tcp,
+                event_hostname,
+                Some("strict_hostname_policy"),
+            );
             proxy_connect.mark_policy_denied();
             shared.proxy_wake.wake();
             return Ok(());
         }
+
+        policy_event::connection(guest_dst, Protocol::Tcp, event_hostname, None);
 
         if should_bypass {
             tracing::debug!(sni = %sni_name, dst = %connect_dst, guest_dst = %guest_dst, "TLS bypass");

@@ -48,6 +48,7 @@ const KNOWN_CREATE_KWARGS: &[&str] = &[
     "scripts",
     "pull_policy",
     "log_level",
+    "network_policy_events",
     "registry_auth",
     "registry_insecure",
     "registry_ca_certs",
@@ -350,6 +351,7 @@ pub(crate) fn restore_builder_from_reference(
             "init",
             "hostname",
             "log_level",
+            "network_policy_events",
             "user",
             "volumes",
             "captured_volumes",
@@ -510,6 +512,13 @@ pub(crate) fn restore_builder_from_reference(
     if let Some(user) = extract_opt::<String>(kwargs, "user")? {
         builder = builder.user(user);
     }
+    if let Some(value) = kwargs
+        .get_item("network_policy_events")?
+        .filter(|v| !v.is_none())
+    {
+        builder = builder.network_policy_events(value.extract()?);
+    }
+
     if let Some(value) = kwargs.get_item("log_level")?.filter(|v| !v.is_none()) {
         let level = extract_str_enum(&value, "LogLevel")?;
         builder = builder.log_level(match level.as_str() {
@@ -859,6 +868,13 @@ pub(crate) fn sandbox_builder_with_context(
 
     if let Some(value) = kwargs.get_item("pull_policy")?.filter(|v| !v.is_none()) {
         builder = builder.pull_policy(parse_pull_policy(&value)?);
+    }
+
+    if let Some(value) = kwargs
+        .get_item("network_policy_events")?
+        .filter(|v| !v.is_none())
+    {
+        builder = builder.network_policy_events(value.extract()?);
     }
 
     // Log level.

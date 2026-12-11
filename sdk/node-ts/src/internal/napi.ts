@@ -191,6 +191,7 @@ export interface NapiSandboxBuilderSetters {
   nestedVirt(enabled: boolean): this;
   thp(policy: "always" | "madvise" | "never"): this;
   logLevel(level: LogLevel): this;
+  networkPolicyEvents(enabled: boolean): this;
   quietLogs(): this;
   detached(enabled: boolean): this;
   ephemeral(enabled: boolean): this;
@@ -301,6 +302,7 @@ export interface NapiRestoreBuilderSetters {
   diskOnly(): this;
   snapshotBase(base: string): this;
   logLevel(level: LogLevel): this;
+  networkPolicyEvents(enabled: boolean): this;
   user(user: string): this;
   externalMountPolicy(policy: "strict" | "relaxed"): this;
   dangerouslyInheritResources(): this;
@@ -404,6 +406,7 @@ export interface NapiSandbox {
   detach(): Promise<void>;
   logs(opts?: LogOptions): Promise<LogEntry[]>;
   logStream(opts?: LogStreamOptions): Promise<NapiLogStream>;
+  networkEventStream?(opts?: LogStreamOptions): Promise<NapiNetworkEventStream>;
 }
 
 export interface NapiSandboxStopResult {
@@ -485,6 +488,10 @@ export interface LogStreamOptions {
 }
 
 /** Native stream returned by `logStream()`. */
+export interface NapiNetworkEventStream {
+  recv(): Promise<import("../../native/index.js").NetworkEvent | null>;
+}
+
 export interface NapiLogStream extends AsyncIterable<LogEntry> {
   recv(): Promise<LogEntry | null>;
 }

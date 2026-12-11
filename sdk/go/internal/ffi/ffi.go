@@ -222,6 +222,7 @@ typedef char *(*msb_sandbox_handle_metrics_fn)(uint64_t cancel_id, const char *n
 typedef char *(*msb_sandbox_logs_fn)(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_handle_logs_fn)(uint64_t cancel_id, const char *name, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_log_stream_fn)(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len);
+typedef msb_sandbox_log_stream_fn msb_sandbox_network_event_stream_fn;
 typedef char *(*msb_sandbox_handle_log_stream_fn)(uint64_t cancel_id, const char *name, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_log_recv_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_log_close_fn)(uint64_t stream_handle, uint8_t *buf, size_t buf_len);
@@ -433,6 +434,7 @@ struct msb_library {
     msb_sandbox_logs_fn ptr_msb_sandbox_logs;
     msb_sandbox_handle_logs_fn ptr_msb_sandbox_handle_logs;
     msb_sandbox_log_stream_fn ptr_msb_sandbox_log_stream;
+    msb_sandbox_log_stream_fn ptr_msb_sandbox_network_event_stream;
     msb_sandbox_handle_log_stream_fn ptr_msb_sandbox_handle_log_stream;
     msb_log_recv_fn ptr_msb_log_recv;
     msb_log_close_fn ptr_msb_log_close;
@@ -729,6 +731,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_sandbox_logs);
 	RESOLVE(msb_sandbox_handle_logs);
 	RESOLVE(msb_sandbox_log_stream);
+	RESOLVE_OPTIONAL(msb_sandbox_network_event_stream);
 	RESOLVE(msb_sandbox_handle_log_stream);
 	RESOLVE(msb_log_recv);
 	RESOLVE(msb_log_close);
@@ -1298,6 +1301,10 @@ char * provider_call_msb_sandbox_log_stream(msb_library *library, uint64_t cance
 	return library->ptr_msb_sandbox_log_stream ? library->ptr_msb_sandbox_log_stream(cancel_id, handle, opts_json, buf, buf_len) : NULL;
 }
 char * call_msb_sandbox_log_stream(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_sandbox_log_stream(&default_library, cancel_id, handle, opts_json, buf, buf_len); }
+bool provider_has_network_event_stream(msb_library *library) { return library->ptr_msb_sandbox_network_event_stream != NULL; }
+char * provider_call_msb_sandbox_network_event_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_sandbox_network_event_stream(cancel_id, handle, opts_json, buf, buf_len);
+}
 char * provider_call_msb_sandbox_handle_log_stream(msb_library *library, uint64_t cancel_id, const char *name, const char *opts_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_sandbox_handle_log_stream ? library->ptr_msb_sandbox_handle_log_stream(cancel_id, name, opts_json, buf, buf_len) : NULL;
 }
@@ -2174,6 +2181,7 @@ type CreateOptions struct {
 	Cmd                  *[]string            `json:"cmd,omitempty"`
 	Init                 *InitOptions         `json:"init,omitempty"`
 	LogLevel             string               `json:"log_level,omitempty"`
+	NetworkPolicyEvents  bool                 `json:"network_policy_events,omitempty"`
 	QuietLogs            bool                 `json:"quiet_logs,omitempty"`
 	Scripts              map[string]string    `json:"scripts,omitempty"`
 	PullPolicy           string               `json:"pull_policy,omitempty"`
@@ -4129,8 +4137,19 @@ type LogStreamHandle struct {
 // LogStream starts a log stream against a live sandbox handle. Caller must
 // Close the returned handle to release Rust-side resources.
 func (s *Sandbox) LogStream(ctx context.Context, opts LogStreamOptions) (*LogStreamHandle, error) {
+	return s.openLogStream(ctx, opts, false)
+}
+
+func (s *Sandbox) NetworkEventStream(ctx context.Context, opts LogStreamOptions) (*LogStreamHandle, error) {
+	return s.openLogStream(ctx, opts, true)
+}
+
+func (s *Sandbox) openLogStream(ctx context.Context, opts LogStreamOptions, network bool) (*LogStreamHandle, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if network && !bool(C.provider_has_network_event_stream(s.lib().table)) {
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "network events require a newer native SDK library"}
 	}
 	cOpts, err := logStreamOptionsJSON(opts)
 	if err != nil {
@@ -4138,6 +4157,9 @@ func (s *Sandbox) LogStream(ctx context.Context, opts LogStreamOptions) (*LogStr
 	}
 	defer C.free(unsafe.Pointer(cOpts))
 	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		if network {
+			return C.provider_call_msb_sandbox_network_event_stream(s.lib().table, cancelID, s.h(), cOpts, buf, bufLen)
+		}
 		return C.provider_call_msb_sandbox_log_stream(s.lib().table, cancelID, s.h(), cOpts, buf, bufLen)
 	})
 	if err != nil {
@@ -4166,26 +4188,41 @@ func SandboxHandleLogStream(
 // nil when the stream has ended (snapshot drained, until reached, or fatal
 // stream error has already been surfaced on a prior call).
 func (h *LogStreamHandle) Recv(ctx context.Context) (*LogEntry, error) {
-	if err := h.lib().ensureLoaded(); err != nil {
+	var entry LogEntry
+	more, err := h.receive(ctx, &entry)
+	if err != nil || !more {
 		return nil, err
+	}
+	return &entry, nil
+}
+
+func (h *LogStreamHandle) RecvNetworkEvent(ctx context.Context, event any) (bool, error) {
+	return h.receive(ctx, event)
+}
+
+func (h *LogStreamHandle) receive(ctx context.Context, entry any) (bool, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return false, err
 	}
 	out, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_log_recv(h.lib().table, cancelID, h.handle, buf, bufLen)
 	})
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	var done struct {
 		Done bool `json:"done"`
 	}
-	if jerr := json.Unmarshal([]byte(out), &done); jerr == nil && done.Done {
-		return nil, nil
+	if err := json.Unmarshal([]byte(out), &done); err != nil {
+		return false, fmt.Errorf("parse log_recv response: %w", err)
 	}
-	var entry LogEntry
-	if err := json.Unmarshal([]byte(out), &entry); err != nil {
-		return nil, fmt.Errorf("parse log_recv response: %w", err)
+	if done.Done {
+		return false, nil
 	}
-	return &entry, nil
+	if err := json.Unmarshal([]byte(out), entry); err != nil {
+		return false, fmt.Errorf("parse log_recv response: %w", err)
+	}
+	return true, nil
 }
 
 // Close drops the stream handle. The background Rust task stops when the
@@ -5572,6 +5609,9 @@ func (library *Library) CloseCreationProgress(id uint64) error {
 func (library *Library) createSandbox(ctx context.Context, name string, opts CreateOptions, connectOrCreate bool) (*Sandbox, error) {
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.NetworkPolicyEvents && !bool(C.provider_has_network_event_stream(library.table)) {
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "recording network events requires a newer native SDK library"}
 	}
 
 	optsJSON, err := json.Marshal(opts)

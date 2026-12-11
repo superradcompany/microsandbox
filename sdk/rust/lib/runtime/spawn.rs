@@ -339,6 +339,7 @@ impl LocalContext {
                 .resolve(&EnvNetworkSecretResolver)
                 .map_err(|error| MicrosandboxError::InvalidConfig(error.to_string()))?
         };
+        launch_contract::validate_network_policy_events(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_guest_clock(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_fs_state_limit(&resolved_runtime.msb_path, global).await?;
@@ -2318,6 +2319,10 @@ fn machine_cli_args(
     // An explicit argv requirement instead fails in its command parser, before any VM exists.
     if config.checkpoint_restore.is_some() {
         visible.push(OsString::from("--restore"));
+    }
+
+    if config.network_policy_events {
+        visible.push(OsString::from("--network-policy-events"));
     }
 
     if let Some(log_level) = config.spec.runtime.log_level {

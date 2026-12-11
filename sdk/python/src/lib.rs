@@ -103,6 +103,8 @@ pub(crate) fn register_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<metrics::PySandboxMetrics>()?;
     m.add_class::<logs::PyLogEntry>()?;
     m.add_class::<logs::PyLogStream>()?;
+    m.add_class::<logs::PyNetworkEvent>()?;
+    m.add_class::<logs::PyNetworkEventStream>()?;
     m.add_class::<sandbox::PyPullSession>()?;
     m.add_class::<sandbox::PyPullProgressIter>()?;
     m.add_class::<sandbox::PyPullEvent>()?;

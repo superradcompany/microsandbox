@@ -599,6 +599,15 @@ char *msb_sandbox_handle_log_stream(uint64_t cancel_id,
                                     uintptr_t buf_len);
 
 /**
+ * Open a local sandbox's typed network policy event stream.
+ */
+char *msb_sandbox_network_event_stream(uint64_t cancel_id,
+                                       Handle handle,
+                                       const char *opts_json,
+                                       unsigned char *buf,
+                                       uintptr_t buf_len);
+
+/**
  * Block for the next log entry on this stream. Returns a single log-entry
  * JSON object, or `{"done":true}` when the stream has ended.
  */

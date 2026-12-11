@@ -437,6 +437,7 @@ fn main() {
                 .expect("serialize capabilities");
             capabilities["deferred_command_bindings"] = true.into();
             capabilities["restored_exec_limits"] = true.into();
+            capabilities["network_policy_events"] = cfg!(all(unix, feature = "net")).into();
             println!("{capabilities}");
             return;
         }
@@ -455,7 +456,7 @@ fn main() {
             // The sandbox subprocess's stderr is redirected into
             // runtime.log via setup_log_capture(), so disable ANSI —
             // color escapes have nowhere useful to render.
-            log_args::init_tracing(sandbox_level, false);
+            log_args::init_sandbox_tracing(sandbox_level, args.network_policy_events);
             if args.require_storage_reader {
                 // The capability belongs to the compiled host/guest pair. Never consult a
                 // configured agent override for a VM receiving private recovery captures.

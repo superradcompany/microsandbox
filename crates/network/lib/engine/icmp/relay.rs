@@ -7,7 +7,7 @@
 //! Only Echo Request/Reply is supported. Non-echo ICMP (traceroute,
 //! destination unreachable, etc.) is intentionally not relayed.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::FromRawFd;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use smoltcp::wire::{
     Icmpv6Packet, Icmpv6Repr, IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr,
 };
 
+use crate::engine::policy_event;
 use crate::netstack::{poll::PollLoopConfig, shared::SharedState};
 use crate::policy::{NetworkPolicy, Protocol};
 
@@ -200,14 +201,22 @@ impl IcmpRelay {
         };
 
         // Policy check.
-        if platform_policy.is_some_and(|platform| {
+        let dst = IpAddr::V4(dst_ip);
+        let protocol = Protocol::Icmpv4;
+        let reason = if platform_policy.is_some_and(|platform| {
             platform
-                .evaluate_egress_ip(IpAddr::V4(dst_ip), Protocol::Icmpv4, &self.shared)
+                .evaluate_egress_ip(dst, protocol, &self.shared)
                 .is_deny()
-        }) || policy
-            .evaluate_egress_ip(IpAddr::V4(dst_ip), Protocol::Icmpv4, &self.shared)
-            .is_deny()
-        {
+        }) {
+            Some("platform_policy")
+        } else {
+            policy
+                .evaluate_egress_ip(dst, protocol, &self.shared)
+                .is_deny()
+                .then_some("egress_policy")
+        };
+        policy_event::connection(SocketAddr::new(dst, 0), protocol, None, reason);
+        if reason.is_some() {
             tracing::debug!(dst = %dst_ip, "ICMP echo denied by policy");
             return true; // Consumed (silently dropped by policy).
         }
@@ -295,14 +304,22 @@ impl IcmpRelay {
         };
 
         // Policy check.
-        if platform_policy.is_some_and(|platform| {
+        let dst = IpAddr::V6(dst_ip);
+        let protocol = Protocol::Icmpv6;
+        let reason = if platform_policy.is_some_and(|platform| {
             platform
-                .evaluate_egress_ip(IpAddr::V6(dst_ip), Protocol::Icmpv6, &self.shared)
+                .evaluate_egress_ip(dst, protocol, &self.shared)
                 .is_deny()
-        }) || policy
-            .evaluate_egress_ip(IpAddr::V6(dst_ip), Protocol::Icmpv6, &self.shared)
-            .is_deny()
-        {
+        }) {
+            Some("platform_policy")
+        } else {
+            policy
+                .evaluate_egress_ip(dst, protocol, &self.shared)
+                .is_deny()
+                .then_some("egress_policy")
+        };
+        policy_event::connection(SocketAddr::new(dst, 0), protocol, None, reason);
+        if reason.is_some() {
             tracing::debug!(dst = %dst_ip, "ICMPv6 echo denied by policy");
             return true;
         }

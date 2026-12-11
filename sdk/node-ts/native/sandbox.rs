@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
+use microsandbox::logs::{NetworkEvent, NetworkEventStream, NetworkEventStreamOptions};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use tokio::sync::Mutex;
@@ -86,6 +87,33 @@ pub struct JsMetricsStream {
 #[napi(async_iterator, js_name = "LogStream")]
 pub struct JsLogStream {
     rx: Arc<Mutex<tokio::sync::mpsc::Receiver<napi::Result<LogEntry>>>>,
+}
+
+/// A host-generated network policy event.
+#[napi(object, object_from_js = false, js_name = "NetworkEvent")]
+pub struct JsNetworkEvent {
+    pub kind: String,
+    pub outcome: String,
+    pub destination: String,
+    pub direction: String,
+    pub protocol: String,
+    pub reason: Option<String>,
+    pub peer: Option<String>,
+    pub guest_dst: Option<String>,
+    pub secret_env_var: Option<String>,
+    pub location: Option<String>,
+    pub field: Option<String>,
+    pub method: Option<String>,
+    pub path: Option<String>,
+    pub http2_stream_id: Option<u32>,
+    pub cursor: String,
+    pub timestamp_ms: f64,
+}
+
+/// Stream of host-generated network policy events.
+#[napi(js_name = "NetworkEventStream")]
+pub struct JsNetworkEventStream {
+    stream: Mutex<NetworkEventStream>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1040,6 +1068,24 @@ impl Sandbox {
         let stream = sb.log_stream(&rust_opts).await.map_err(to_napi_error)?;
         spawn_log_stream_from_stream(stream).await
     }
+
+    /// Stream structured policy events recorded by a local sandbox.
+    #[napi]
+    pub async fn network_event_stream(
+        &self,
+        opts: Option<LogStreamOptions>,
+    ) -> Result<JsNetworkEventStream> {
+        let sandbox = self.inner.get().await.ok_or_else(consumed_error)?;
+        let opts = log_stream_options_from_js(opts).map_err(napi::Error::from_reason)?;
+        let opts = NetworkEventStreamOptions::new(opts.start, opts.until, opts.follow);
+        let stream = sandbox
+            .network_event_stream(&opts)
+            .await
+            .map_err(to_napi_error)?;
+        Ok(JsNetworkEventStream {
+            stream: Mutex::new(stream),
+        })
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1138,6 +1184,58 @@ impl AsyncGenerator for JsLogStream {
                 Some(result) => Ok(Some(result?)),
                 None => Ok(None),
             }
+        }
+    }
+}
+
+#[napi]
+impl JsNetworkEventStream {
+    /// Receive the next event, or null at end of stream.
+    #[napi]
+    pub async fn recv(&self) -> Result<Option<JsNetworkEvent>> {
+        self.stream
+            .lock()
+            .await
+            .next()
+            .await
+            .transpose()
+            .map_err(to_napi_error)
+            .map(|event| event.map(Into::into))
+    }
+}
+
+impl From<NetworkEvent> for JsNetworkEvent {
+    fn from(event: NetworkEvent) -> Self {
+        let direction = event.record.direction_name().to_owned();
+        let secret = event.record.secret;
+        let (secret_env_var, location, field, method, path, http2_stream_id) = match secret {
+            Some(secret) => (
+                Some(secret.secret_env_var),
+                Some(secret.location),
+                secret.field,
+                secret.method,
+                secret.path,
+                secret.http2_stream_id,
+            ),
+            None => (None, None, None, None, None, None),
+        };
+        Self {
+            kind: event.record.kind.as_str().to_owned(),
+            outcome: event.record.outcome.as_str().to_owned(),
+            destination: event.record.destination,
+            direction,
+            protocol: event.record.protocol,
+            reason: event.record.reason,
+            peer: event.record.peer.map(|peer| peer.to_string()),
+            guest_dst: event.record.guest_dst.map(|dst| dst.to_string()),
+            secret_env_var,
+            location,
+            field,
+            method,
+            path,
+            http2_stream_id,
+            cursor: event.cursor.to_string(),
+            timestamp_ms: event.timestamp_ms as f64,
         }
     }
 }

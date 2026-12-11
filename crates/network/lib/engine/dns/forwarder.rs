@@ -51,6 +51,7 @@ use super::response_policy::filter_response;
 use super::windows_resolver::WindowsSystemResolver;
 use super::wire_names::expand_names;
 use crate::addr::normalize_ip_addr;
+use crate::engine::policy_event;
 use crate::netstack::{
     poll::GatewayIps,
     shared::{ResolvedHostnameFamily, SharedState},
@@ -377,6 +378,16 @@ impl DnsForwarder {
         let query_type = question.query_type();
         let domain = question.name().to_string();
         let domain = domain.trim_end_matches('.').to_owned();
+        let protocol = match transport {
+            Transport::Udp => "udp",
+            Transport::Tcp => "tcp",
+            Transport::Dot => "dot",
+        };
+        let record_decision = |reason| {
+            if matches!(purpose, DnsQueryPurpose::GuestLookup) {
+                policy_event::dns(&domain, protocol, reason);
+            }
+        };
 
         // Refuse queries denied by the network policy. DNS is evaluated
         // as egress over the guest-facing DNS transport, so deny-by-
@@ -384,6 +395,7 @@ impl DnsForwarder {
         // the DNS protocol/port.
         if decide_dns_action(&self.network_policy, &domain, transport).is_deny() {
             tracing::debug!(domain = %domain, "DNS query denied by network policy");
+            record_decision(Some("query_policy"));
             // NXDOMAIN, not REFUSED: stub resolvers (e.g. glibc) don't
             // fail-fast on REFUSED, so a denied lookup hangs the guest in a
             // deny-by-default sandbox. NXDOMAIN is a synthetic negative that
@@ -399,6 +411,7 @@ impl DnsForwarder {
                 "DNS query family is inactive for this sandbox",
             );
             self.shared.clear_resolved_hostname(&domain, family);
+            record_decision(None);
             return build_status_response(&query_msg, ResponseCode::NoError);
         }
 
@@ -408,6 +421,7 @@ impl DnsForwarder {
             && let Some(response) =
                 synthesize_host_alias_response(&query_msg, self.gateway, query_type)
         {
+            record_decision(None);
             return Some(response);
         }
 
@@ -427,6 +441,7 @@ impl DnsForwarder {
             .allows_name(question.name())
         {
             tracing::debug!(domain = %domain, "local-network DNS name refused by network policy");
+            record_decision(Some("local_name_policy"));
             return build_status_response(&query_msg, ResponseCode::NXDomain);
         }
 
@@ -437,6 +452,7 @@ impl DnsForwarder {
         // only nameserver, so it cannot retry elsewhere itself.
         let response = match self.select_upstream(original_dst, transport, sni).await {
             UpstreamChoice::PolicyDenied => {
+                record_decision(Some("resolver_policy"));
                 tracing::debug!(
                     domain = %domain,
                     ?original_dst,
@@ -470,8 +486,11 @@ impl DnsForwarder {
                 || !filter_response(&name_policy, &query_msg, &mut response_msg, to_gateway))
         {
             tracing::debug!(domain = %domain, "DNS response refused by network policy");
+            record_decision(Some("response_policy"));
             return build_status_response(&query_msg, ResponseCode::NXDomain);
         }
+
+        record_decision(None);
 
         // Cache the resolved addresses so policy `Domain` /
         // `DomainSuffix` rules can later match when the guest connects

@@ -2,6 +2,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use futures::StreamExt;
+use microsandbox::logs::{NetworkEvent, NetworkEventStream};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use tokio::sync::Mutex;
@@ -107,6 +108,150 @@ impl PyLogStream {
             match guard.next().await {
                 Some(Ok(entry)) => Ok(convert_entry(entry)),
                 Some(Err(e)) => Err(to_py_err(e)),
+                None => Err(pyo3::exceptions::PyStopAsyncIteration::new_err(())),
+            }
+        })
+    }
+}
+
+/// One host-generated network policy decision.
+#[pyclass(name = "NetworkEvent")]
+pub struct PyNetworkEvent(NetworkEvent);
+
+#[pymethods]
+impl PyNetworkEvent {
+    #[getter]
+    fn kind(&self) -> &'static str {
+        self.0.record.kind.as_str()
+    }
+
+    #[getter]
+    fn outcome(&self) -> &'static str {
+        self.0.record.outcome.as_str()
+    }
+
+    #[getter]
+    fn destination(&self) -> &str {
+        &self.0.record.destination
+    }
+
+    #[getter]
+    fn protocol(&self) -> &str {
+        &self.0.record.protocol
+    }
+
+    #[getter]
+    fn direction(&self) -> &'static str {
+        self.0.record.direction_name()
+    }
+
+    #[getter]
+    fn reason(&self) -> Option<&str> {
+        self.0.record.reason.as_deref()
+    }
+
+    #[getter]
+    fn peer(&self) -> Option<String> {
+        self.0.record.peer.map(|peer| peer.to_string())
+    }
+
+    #[getter]
+    fn guest_dst(&self) -> Option<String> {
+        self.0.record.guest_dst.map(|dst| dst.to_string())
+    }
+
+    #[getter]
+    fn secret_env_var(&self) -> Option<&str> {
+        self.0
+            .record
+            .secret
+            .as_ref()
+            .map(|secret| secret.secret_env_var.as_str())
+    }
+
+    #[getter]
+    fn location(&self) -> Option<&str> {
+        self.0
+            .record
+            .secret
+            .as_ref()
+            .map(|secret| secret.location.as_str())
+    }
+
+    #[getter]
+    fn field(&self) -> Option<&str> {
+        self.0
+            .record
+            .secret
+            .as_ref()
+            .and_then(|secret| secret.field.as_deref())
+    }
+
+    #[getter]
+    fn method(&self) -> Option<&str> {
+        self.0
+            .record
+            .secret
+            .as_ref()
+            .and_then(|secret| secret.method.as_deref())
+    }
+
+    #[getter]
+    fn path(&self) -> Option<&str> {
+        self.0
+            .record
+            .secret
+            .as_ref()
+            .and_then(|secret| secret.path.as_deref())
+    }
+
+    #[getter]
+    fn http2_stream_id(&self) -> Option<u32> {
+        self.0
+            .record
+            .secret
+            .as_ref()
+            .and_then(|secret| secret.http2_stream_id)
+    }
+
+    #[getter]
+    fn cursor(&self) -> String {
+        self.0.cursor.to_string()
+    }
+
+    #[getter]
+    fn timestamp_ms(&self) -> i64 {
+        self.0.timestamp_ms
+    }
+}
+
+/// Async iterator of network policy events from a local sandbox.
+#[pyclass(name = "NetworkEventStream")]
+pub struct PyNetworkEventStream {
+    stream: Arc<Mutex<NetworkEventStream>>,
+}
+
+impl PyNetworkEventStream {
+    pub fn new(stream: NetworkEventStream) -> Self {
+        Self {
+            stream: Arc::new(Mutex::new(stream)),
+        }
+    }
+}
+
+#[pymethods]
+impl PyNetworkEventStream {
+    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let stream = self.stream.clone();
+        crate::runtime::future_into_py(py, async move {
+            let mut guard = stream.lock().await;
+            match guard.next().await {
+                Some(Ok(event)) => Ok(PyNetworkEvent(event)),
+                Some(Err(error)) => Err(to_py_err(error)),
                 None => Err(pyo3::exceptions::PyStopAsyncIteration::new_err(())),
             }
         })

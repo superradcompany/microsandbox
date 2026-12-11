@@ -179,6 +179,30 @@ export class LogStream
   }
 }
 
+/** A structured policy event from the sandbox runtime. */
+export type NetworkEvent = import("../native/index.js").NetworkEvent;
+
+/** Options for streaming network events from a local sandbox. */
+export type NetworkEventStreamOptions = Omit<LogStreamOptions, "sources">;
+
+/** An async iterable of host-generated network policy decisions. */
+export class NetworkEventStream implements AsyncIterable<NetworkEvent> {
+  /** @internal */
+  constructor(private readonly inner: import("./internal/napi.js").NapiNetworkEventStream) {}
+
+  async recv(): Promise<NetworkEvent | null> {
+    return withMappedErrors(() => this.inner.recv());
+  }
+
+  async *[Symbol.asyncIterator](): AsyncIterator<NetworkEvent> {
+    for (;;) {
+      const event = await this.recv();
+      if (event === null) return;
+      yield event;
+    }
+  }
+}
+
 /** @internal */
 export function logEntryFromNapi(raw: NapiLogEntry): LogEntry {
   const source = raw.source as LogSource;

@@ -488,6 +488,17 @@ impl SandboxRecord {
             .await
     }
 
+    /// Subscribe to structured network policy events recorded by this local sandbox.
+    ///
+    /// Enable recording when creating the sandbox. A stopped sandbox can replay
+    /// retained events, and a following stream receives events as they are logged.
+    pub async fn network_event_stream(
+        &self,
+        opts: &crate::logs::NetworkEventStreamOptions,
+    ) -> MicrosandboxResult<crate::logs::NetworkEventStream> {
+        crate::logs::network_event_stream(self.backend.as_ref(), &self.name, opts).await
+    }
+
     /// Replay a filtered log snapshot, then follow new entries.
     ///
     /// The backend owns the cursor handoff and transport selection.

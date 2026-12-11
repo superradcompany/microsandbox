@@ -201,6 +201,10 @@ pub struct SandboxConfig {
     #[cfg(feature = "local")]
     #[serde(skip)]
     pub(crate) creation_progress: Option<tokio::sync::mpsc::WeakSender<crate::CreationProgress>>,
+    /// Record structured network policy events for this local sandbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) network_policy_events: bool,
+
     /// Context-neutral sandbox task description shared across SDKs and services.
     #[serde(flatten)]
     #[config_patch(nested)]
@@ -1497,6 +1501,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             http_defaults_implicit: None,
+            network_policy_events: false,
             init_provenance: None,
             deferred_command_bindings: Default::default(),
             restored_exec_limits: None,

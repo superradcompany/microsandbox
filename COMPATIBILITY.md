@@ -549,6 +549,17 @@ Operational artifacts are consumed across process boundaries and can influence l
 
 Heartbeat semantics are compatibility-sensitive: missing or stale data alone is not proof that a sandbox has died, while active sessions affect idle shutdown. Boot errors must remain available before agent readiness. Log schemas and rotation ordering must remain readable by current SDK consumers.
 
+Local network policy recording is an opt-in saved sandbox setting. Omission
+keeps recording off. A current SDK requires the `network_policy_events`
+advertisement before passing the dedicated runtime flag. Older SDKs can
+restart these sandboxes without recording, and a subsequent write of the
+saved configuration by an older SDK can drop the setting.
+
+Network policy records use one dedicated tracing target and versioned JSON
+messages in the existing host runtime log. The generic log line and its
+rotation remain compatible with older readers. The network event stream reads
+only the host runtime log, and its opaque cursor resumes the same stream.
+
 Sources: [`crates/protocol/lib/heartbeat.rs`](crates/protocol/lib/heartbeat.rs), [`crates/runtime/lib/runner/heartbeat.rs`](crates/runtime/lib/runner/heartbeat.rs), [`crates/runtime/lib/client/boot_error.rs`](crates/runtime/lib/client/boot_error.rs), and [`crates/runtime/lib/runner/exec_log.rs`](crates/runtime/lib/runner/exec_log.rs).
 
 Add optional fields where readers are tolerant. Rename files or fields only with dual-read or migration behavior for the supported horizon.

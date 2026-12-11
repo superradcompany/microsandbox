@@ -453,6 +453,33 @@ export type JsJobLogStream = JobLogStream
  *
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
+/** Stream of host-generated network policy events. */
+export declare class NetworkEventStream {
+  /** Receive the next event, or null at end of stream. */
+  recv(): Promise<NetworkEvent | null>
+}
+export type JsNetworkEventStream = NetworkEventStream
+
+/** A host-generated network policy event. */
+export interface NetworkEvent {
+  kind: string
+  outcome: string
+  destination: string
+  direction: string
+  protocol: string
+  reason?: string
+  peer?: string
+  guestDst?: string
+  secretEnvVar?: string
+  location?: string
+  field?: string
+  method?: string
+  path?: string
+  http2StreamId?: number
+  cursor: string
+  timestampMs: number
+}
+
 export declare class LogStream {
   /**
    * Receive the next entry. Returns `null` when the stream ends
@@ -925,6 +952,8 @@ export declare class RestoreBuilder {
   externalMountPolicy(policy: 'strict' | 'relaxed'): this
   /** Override log verbosity: `"trace" | "debug" | "info" | "warn" | "error"`. */
   logLevel(level: string): this
+  /** Enable recording network policy decisions independently of debug logs. */
+  networkPolicyEvents(enabled: boolean): this
   /** Default running user. */
   user(user: string): this
   /**
@@ -1344,6 +1373,8 @@ export declare class Sandbox {
    * entry.
    */
   logStream(opts?: LogStreamOptions | undefined | null): Promise<LogStream>
+  /** Stream structured policy events recorded by a local sandbox. */
+  networkEventStream(opts?: LogStreamOptions | undefined | null): Promise<NetworkEventStream>
 }
 
 /**
@@ -1399,6 +1430,8 @@ export declare class SandboxBuilder {
   thp(policy: 'always' | 'madvise' | 'never'): this
   /** Override log verbosity: `"trace" | "debug" | "info" | "warn" | "error"`. */
   logLevel(level: string): this
+  /** Enable recording network policy decisions independently of debug logs. */
+  networkPolicyEvents(enabled: boolean): this
   /** Suppress sandbox logs. */
   quietLogs(): this
   /** Create the sandbox in detached/background mode when enabled. */

@@ -406,6 +406,14 @@ impl JsRestoreBuilder {
         Ok(self)
     }
 
+    /// Enable recording network policy decisions independently of debug logs.
+    #[napi(js_name = "networkPolicyEvents")]
+    pub fn network_policy_events(&mut self, enabled: bool) -> Result<&Self> {
+        let prev = self.take_inner()?;
+        self.inner = Some(prev.network_policy_events(enabled));
+        Ok(self)
+    }
+
     /// Override log verbosity: `"trace" | "debug" | "info" | "warn" | "error"`.
     #[napi(js_name = "logLevel")]
     pub fn log_level(&mut self, level: String) -> Result<&Self> {

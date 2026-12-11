@@ -66,6 +66,10 @@ pub struct MachineArgs {
     #[arg(long = "log-level", value_name = "LOG_LEVEL", value_parser = parse_log_level)]
     pub log_level: Option<LogLevel>,
 
+    /// Record structured network policy events independently of the log level.
+    #[arg(long, hide = true)]
+    pub network_policy_events: bool,
+
     /// Read end of the attached-parent watchdog pipe.
     #[cfg(unix)]
     #[arg(long = "parent-watch-fd", hide = true)]
@@ -816,6 +820,7 @@ mod tests {
             sandbox_name: "test".to_string(),
             sandbox_id: 1,
             log_level: None,
+            network_policy_events: false,
             #[cfg(unix)]
             parent_watch_fd: None,
             #[cfg(unix)]

@@ -676,11 +676,12 @@ pub(crate) async fn validate_runtime_config(
     })?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
+    let needs_feature_probe = needs_guard || config.network_policy_events;
     let runtime = match crate::setup::resolve_runtime(global) {
         Ok(runtime) => runtime,
         #[cfg(feature = "embed-binaries")]
         Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt == Some(true) || needs_guard =>
+            if config.spec.resources.nested_virt == Some(true) || needs_feature_probe =>
         {
             // Keep first-use installation working, but discover host support
             // before replacement can remove the existing sandbox.
@@ -694,7 +695,7 @@ pub(crate) async fn validate_runtime_config(
             .await?
         }
         Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt != Some(true) && !needs_guard =>
+            if config.spec.resources.nested_virt != Some(true) && !needs_feature_probe =>
         {
             return Ok(());
         }
@@ -727,6 +728,7 @@ pub(crate) async fn validate_runtime_config(
     contract
         .require_network_capabilities(&runtime.msb_path, &network)
         .await?;
+    validate_network_policy_events(&runtime.msb_path, config).await?;
     validate_exec_limits(&runtime.msb_path, config).await?;
     validate_guest_clock(&runtime.msb_path, config).await?;
     validate_fs_state_limit(&runtime.msb_path, global).await?;
@@ -932,6 +934,32 @@ pub(crate) async fn validate_exec_limits(
         return Ok(());
     }
     require_capability(path, |capabilities| capabilities.exec_limits, "exec").await
+}
+
+/// Refuse opt-in recording when the installed runtime cannot publish records.
+pub(crate) async fn validate_network_policy_events(
+    path: &Path,
+    config: &SandboxConfig,
+) -> MicrosandboxResult<()> {
+    if !config.network_policy_events {
+        return Ok(());
+    }
+
+    let supported = if let Ok(reply) = bounded_probe(path, "__launch-protocol").await {
+        serde_json::from_slice::<serde_json::Value>(&reply)
+            .ok()
+            .is_some_and(|advertisement| {
+                advertisement["network_policy_events"].as_bool() == Some(true)
+            })
+    } else {
+        false
+    };
+    if !supported {
+        return Err(MicrosandboxError::Runtime(upgrade_required(
+            "network policy event recording",
+        )));
+    }
+    Ok(())
 }
 
 /// Probe guest clock support only when the caller turns host synchronization off.

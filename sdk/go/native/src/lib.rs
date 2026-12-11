@@ -1090,6 +1090,8 @@ struct SandboxCreateOpts {
     /// Sandbox log level: trace/debug/info/warn/error.
     log_level: Option<String>,
     #[serde(default)]
+    network_policy_events: bool,
+    #[serde(default)]
     quiet_logs: bool,
     /// Named scripts that can be invoked via the agent.
     #[serde(default)]
@@ -2571,6 +2573,9 @@ pub unsafe extern "C" fn msb_sandbox_create(
             }
             if let Some(level) = log_level {
                 builder = builder.log_level(level);
+            }
+            if opts.network_policy_events {
+                builder = builder.network_policy_events(true);
             }
             if opts.quiet_logs {
                 builder = builder.quiet_logs();
@@ -5459,7 +5464,12 @@ pub unsafe extern "C" fn msb_metrics_close(
 
 static NEXT_LOG_STREAM_HANDLE: AtomicU64 = AtomicU64::new(1);
 
-type LogStreamItem = Result<microsandbox::logs::LogEntry, microsandbox::MicrosandboxError>;
+enum LogStreamRecord {
+    Log(microsandbox::logs::LogEntry),
+    Network(Box<microsandbox::logs::NetworkEvent>),
+}
+
+type LogStreamItem = Result<LogStreamRecord, microsandbox::MicrosandboxError>;
 type LogStreamEntry =
     std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<LogStreamItem>>>;
 
@@ -5490,26 +5500,25 @@ fn remove_log_stream(handle: Handle) {
     let _ = log_stream_registry().write().map(|mut r| r.remove(&handle));
 }
 
-/// Spawn a forwarder that drives the engine stream into an unbounded mpsc
-/// channel, register the receiver, and return the handle.
-async fn start_log_stream_from_stream(
-    mut stream: std::pin::Pin<
-        Box<
-            dyn tokio_stream::Stream<
-                    Item = microsandbox::MicrosandboxResult<microsandbox::logs::LogEntry>,
-                > + Send
-                + 'static,
-        >,
-    >,
+/// Register an asynchronous log reader behind the FFI stream handle.
+fn start_log_stream_from_stream<T: Send + 'static>(
+    mut stream: impl tokio_stream::Stream<Item = microsandbox::MicrosandboxResult<T>>
+    + Unpin
+    + Send
+    + 'static,
+    wrap: fn(T) -> LogStreamRecord,
 ) -> Result<Handle, FfiError> {
     let (tx, rx) = tokio::sync::mpsc::channel::<LogStreamItem>(16);
-    // The forwarder task is moved off the foreground future so the caller
-    // can return the stream handle immediately. The task stops naturally
-    // when the receiver is dropped (msb_log_close).
     tokio::spawn(async move {
-        while let Some(item) = stream.next().await {
-            if tx.send(item).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                item = stream.next() => {
+                    let Some(item) = item else { break };
+                    if tx.send(item.map(wrap)).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -5531,7 +5540,7 @@ pub unsafe extern "C" fn msb_sandbox_log_stream(
         Ok(Box::pin(async move {
             let sb = get(handle)?;
             let stream = sb.log_stream(&opts).await.map_err(FfiError::from)?;
-            let sh = start_log_stream_from_stream(stream).await?;
+            let sh = start_log_stream_from_stream(stream, LogStreamRecord::Log)?;
             Ok(format!(r#"{{"stream_handle":{sh}}}"#))
         }))
     })
@@ -5553,7 +5562,34 @@ pub unsafe extern "C" fn msb_sandbox_handle_log_stream(
         Ok(Box::pin(async move {
             let handle = sandbox_record(&name).await.map_err(FfiError::from)?;
             let stream = handle.log_stream(&opts).await.map_err(FfiError::from)?;
-            let sh = start_log_stream_from_stream(stream).await?;
+            let sh = start_log_stream_from_stream(stream, LogStreamRecord::Log)?;
+            Ok(format!(r#"{{"stream_handle":{sh}}}"#))
+        }))
+    })
+}
+
+/// Open a local sandbox's typed network policy event stream.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_sandbox_network_event_stream(
+    cancel_id: u64,
+    handle: Handle,
+    opts_json: *const c_char,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    run_c(cancel_id, buf, buf_len, || {
+        let opts = parse_log_stream_options(opts_json)?;
+        let opts =
+            microsandbox::logs::NetworkEventStreamOptions::new(opts.start, opts.until, opts.follow);
+        Ok(Box::pin(async move {
+            let sandbox = get(handle)?;
+            let stream = sandbox
+                .network_event_stream(&opts)
+                .await
+                .map_err(FfiError::from)?;
+            let sh = start_log_stream_from_stream(stream, |event| {
+                LogStreamRecord::Network(Box::new(event))
+            })?;
             Ok(format!(r#"{{"stream_handle":{sh}}}"#))
         }))
     })
@@ -5579,8 +5615,10 @@ pub unsafe extern "C" fn msb_log_recv(
                 item = recv.recv() => {
                     match item {
                         None => Ok(r#"{"done":true}"#.to_string()),
-                        Some(Ok(e)) => serde_json::to_string(&log_entry_json(e))
+                        Some(Ok(LogStreamRecord::Log(e))) => serde_json::to_string(&log_entry_json(e))
                             .map_err(|e| FfiError::internal(format!("serialise log entry: {e}"))),
+                        Some(Ok(LogStreamRecord::Network(e))) => serde_json::to_string(&e)
+                            .map_err(|e| FfiError::internal(format!("serialise network event: {e}"))),
                         Some(Err(e)) => Err(FfiError::from(e)),
                     }
                 }

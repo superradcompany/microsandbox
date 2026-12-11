@@ -11,12 +11,17 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use httlib_hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
+use microsandbox_types::Direction;
+use microsandbox_types::network_event::{
+    NetworkEventKind, NetworkEventOutcome, NetworkEventRecord, NetworkEventSecret,
+};
 use percent_encoding::percent_decode;
 
 use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
 use super::hpack::check_header_block;
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
+use crate::engine::policy_event;
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::secrets::config::{
@@ -28,11 +33,6 @@ mod websocket;
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
-
-/// Stable tracing target for successful-substitution observation. The rendered
-/// `LEVEL <target>: message` prefix is the consumer's match token.
-pub(crate) const SUBSTITUTION_OBSERVE_TARGET: &str =
-    "microsandbox_network::engine::secrets::observe";
 
 /// Maximum bytes to buffer while waiting for HTTP request headers.
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -129,7 +129,7 @@ pub struct SecretsHandler {
     /// HTTP/2 parser/rewriter state once an HTTP/2 preface is observed.
     http2_state: Option<Http2State>,
     /// Saturating count used to avoid answering the wrong pipelined request.
-    http1_requests: u8,
+    http1_requests: u64,
     /// Whether the first request can receive a normal HTTP/1 response body.
     http1_response_allowed: bool,
     /// Set only by an actual HTTP/1 placeholder violation, not parse failures.
@@ -324,7 +324,6 @@ struct RequestSummary {
 /// handler can record it once the enclosing call's forward decision is known.
 struct SubstitutionHit {
     env_var: String,
-    placeholder: String,
     location: RequestLocation,
     field: String,
 }
@@ -333,7 +332,6 @@ struct SubstitutionHit {
 /// forward decision. Emitted only when that call returns `Ok`.
 struct SubstitutionObservation {
     env_var: String,
-    placeholder: String,
     location: RequestLocation,
     field: String,
     protocol: RequestProtocol,
@@ -341,6 +339,7 @@ struct SubstitutionObservation {
     path: Option<String>,
     host: Option<String>,
     http2_stream_id: Option<u32>,
+    http1_request: Option<u64>,
 }
 
 /// Blocking action to take when an ineligible placeholder is detected.
@@ -391,7 +390,6 @@ impl EligibleSecret {
     fn hit(&self, location: RequestLocation, field: impl Into<String>) -> SubstitutionHit {
         SubstitutionHit {
             env_var: self.env_var.clone(),
-            placeholder: self.placeholder.clone(),
             location,
             field: field.into(),
         }
@@ -850,10 +848,8 @@ impl SecretsHandler {
     }
 
     /// Record a substitution, deduplicated on
-    /// `(env_var, location, field, stream, path)` within the current top-level
-    /// `substitute()` call. Published later by [`Self::flush_observations`] only
-    /// if that call is forwarded. The stream and path keep multiplexed HTTP/2
-    /// streams and pipelined requests distinct.
+    /// the credential, field, and request within the current top-level
+    /// `substitute()` call. Published only when the call is forwarded.
     fn record_observation(
         &mut self,
         hit: SubstitutionHit,
@@ -861,74 +857,88 @@ impl SecretsHandler {
         summary: Option<&RequestSummary>,
         http2_stream_id: Option<u32>,
     ) {
-        let path = summary.and_then(|s| s.path.clone());
+        let http1_request =
+            matches!(protocol, RequestProtocol::Http1).then_some(self.http1_requests);
 
         if self.pending_observations.iter().any(|existing| {
             existing.env_var == hit.env_var
                 && existing.location == hit.location
                 && existing.field == hit.field
                 && existing.http2_stream_id == http2_stream_id
-                && existing.path == path
+                && existing.http1_request == http1_request
         }) {
             return;
         }
 
         self.pending_observations.push(SubstitutionObservation {
             env_var: hit.env_var,
-            placeholder: hit.placeholder,
             location: hit.location,
             field: hit.field,
             protocol,
             method: summary.and_then(|s| s.method.clone()),
-            path,
+            path: summary.and_then(|s| s.path.clone()),
             host: summary.and_then(|s| s.host.clone()),
             http2_stream_id,
+            http1_request,
         });
     }
 
-    /// True when a body observation for `env_var` on the same request `path` is
-    /// already pending in the current top-level `substitute()` call, so repeated
-    /// placeholder occurrences in a streamed body record at most once. The path
-    /// keeps pipelined requests to different endpoints distinct, matching
-    /// [`Self::record_observation`].
-    fn body_observation_pending(&self, env_var: &str, path: Option<&str>) -> bool {
+    /// Repeated matches in the same HTTP/1 body need only one pending record.
+    fn body_observation_pending(&self, env_var: &str) -> bool {
         self.pending_observations.iter().any(|observation| {
             observation.env_var == env_var
                 && observation.location == RequestLocation::Body
-                && observation.path.as_deref() == path
+                && observation.http1_request == Some(self.http1_requests)
         })
     }
 
-    /// Emit one `debug` record per pending substitution. Called only on the
-    /// forwarded (`Ok`) return of the outermost `substitute()` call.
+    /// Publish accepted substitutions without carrying rewritten HTTP data.
     fn flush_observations(&self) {
-        let guest_dst = self
-            .guest_dst
-            .map(|dst| dst.to_string())
-            .unwrap_or_default();
-
         for observation in &self.pending_observations {
-            let http2_stream_id = observation
-                .http2_stream_id
-                .map(|id| id.to_string())
-                .unwrap_or_default();
+            policy_event::emit(|| {
+                let mut secret = NetworkEventSecret::new(
+                    observation.env_var.clone(),
+                    observation.location.to_string(),
+                );
+                secret.field = Some(observation.field.clone());
+                secret.method = observation.method.clone();
+                secret.path = observation.path.clone();
+                secret.http2_stream_id = observation.http2_stream_id;
 
-            tracing::debug!(
-                target: SUBSTITUTION_OBSERVE_TARGET,
-                protocol = %observation.protocol,
-                sni = %self.sni,
-                host = %observation.host.as_deref().unwrap_or(""),
-                guest_dst = %guest_dst,
-                method = %observation.method.as_deref().unwrap_or(""),
-                path = %observation.path.as_deref().unwrap_or(""),
-                secret_env_var = %observation.env_var,
-                placeholder = %observation.placeholder,
-                location = %observation.location,
-                field = %observation.field,
-                http2_stream_id = %http2_stream_id,
-                "secret substitution: placeholder replaced for allowed destination"
-            );
+                let mut record = self.secret_event(
+                    NetworkEventOutcome::Substituted,
+                    observation.protocol,
+                    observation.host.as_deref(),
+                );
+                record.secret = Some(secret);
+                record
+            });
         }
+    }
+
+    fn secret_event(
+        &self,
+        outcome: NetworkEventOutcome,
+        protocol: RequestProtocol,
+        host: Option<&str>,
+    ) -> NetworkEventRecord {
+        let destination = match (self.sni.as_str(), host, self.guest_dst) {
+            ("", Some(host), _) => host.to_owned(),
+            ("", None, Some(dst)) => dst.to_string(),
+            (name, _, Some(dst)) if name.parse::<IpAddr>().is_ok() => dst.to_string(),
+            (name, _, Some(dst)) => format!("{name}:{}", dst.port()),
+            (name, _, None) => name.to_owned(),
+        };
+
+        let mut record = NetworkEventRecord::new(
+            NetworkEventKind::Secret,
+            outcome,
+            destination,
+            Direction::Egress,
+            protocol.to_string(),
+        );
+        record.guest_dst = self.guest_dst;
+        record
     }
 
     /// Attach the original guest destination for structured violation logs.
@@ -2008,10 +2018,7 @@ impl SecretsHandler {
                     cursor += placeholder_len;
                     if observations_enabled()
                         && secret.value.as_str() != secret.placeholder.as_str()
-                        && !self.body_observation_pending(
-                            &secret.env_var,
-                            summary.as_ref().and_then(|summary| summary.path.as_deref()),
-                        )
+                        && !self.body_observation_pending(&secret.env_var)
                     {
                         let hit = secret.hit(RequestLocation::Body, "body");
                         self.record_observation(
@@ -2063,6 +2070,23 @@ impl SecretsHandler {
         if matches!(report.action, BlockingAction::Block) {
             return;
         }
+
+        policy_event::emit(|| {
+            let mut record = self.secret_event(
+                NetworkEventOutcome::Denied,
+                report.protocol,
+                report.host.as_deref(),
+            );
+            record.reason = Some(report.action.to_string());
+
+            let mut secret =
+                NetworkEventSecret::new(report.env_var.clone(), report.location.to_string());
+            secret.method = report.method.clone();
+            secret.path = report.path.clone();
+            secret.http2_stream_id = report.http2_stream_id;
+            record.secret = Some(secret);
+            record
+        });
 
         let host = report.host.as_deref().unwrap_or("");
         let method = report.method.as_deref().unwrap_or("");
@@ -2498,7 +2522,7 @@ impl Http2State {
 /// True when the success-observation target is enabled at `debug`. Skipping hit
 /// construction when it is off keeps the disabled path allocation-free.
 fn observations_enabled() -> bool {
-    tracing::enabled!(target: SUBSTITUTION_OBSERVE_TARGET, tracing::Level::DEBUG)
+    policy_event::enabled()
 }
 
 /// Returns true when `name` is an allowed header field name.
@@ -2738,6 +2762,12 @@ fn validate_authority(
             ) {
                 EgressEvaluation::Allow => Ok(()),
                 EgressEvaluation::Deny | EgressEvaluation::DeferUntilHostname => {
+                    policy_event::connection(
+                        authority_dst,
+                        Protocol::Tcp,
+                        Some(&hostname),
+                        Some("http_authority_policy"),
+                    );
                     Err(SecretViolationAction::Block)
                 }
             }
@@ -8193,31 +8223,6 @@ mod tests {
         assert!(
             hits.is_empty(),
             "a disabled observe target must build no HTTP/1 hits"
-        );
-    }
-
-    #[test]
-    fn body_observation_pending_dedups_repeated_placeholders() {
-        let config = make_config(vec![make_secret("$KEY", "real-secret", "api.example.com")]);
-        let mut handler = SecretsHandler::new(&config, "api.example.com", true);
-
-        handler.pending_observations.push(SubstitutionObservation {
-            env_var: "API_KEY".into(),
-            placeholder: "$KEY".into(),
-            location: RequestLocation::Body,
-            field: "body".into(),
-            protocol: RequestProtocol::Http1,
-            method: None,
-            path: None,
-            host: None,
-            http2_stream_id: None,
-        });
-
-        assert!(handler.body_observation_pending("API_KEY", None));
-        assert!(!handler.body_observation_pending("OTHER", None));
-        assert!(
-            !handler.body_observation_pending("API_KEY", Some("/other")),
-            "a different request path must not be treated as a duplicate"
         );
     }
 }

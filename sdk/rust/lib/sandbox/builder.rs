@@ -730,6 +730,14 @@ impl SandboxBuilder {
         self
     }
 
+    /// Enable structured network policy event recording for a local sandbox.
+    ///
+    /// Recording is off by default and independent of runtime log verbosity.
+    pub fn network_policy_events(mut self, enabled: bool) -> Self {
+        self.config.network_policy_events = Some(enabled);
+        self
+    }
+
     /// Disable runtime logs for this sandbox, even if a global default exists.
     pub fn quiet_logs(mut self) -> Self {
         self.config.spec.runtime.log_level = Some(None);

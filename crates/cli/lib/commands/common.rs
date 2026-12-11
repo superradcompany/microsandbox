@@ -373,6 +373,10 @@ pub struct SandboxOpts {
     #[arg(long)]
     pub log_level: Option<String>,
 
+    /// Record network policy events without enabling debug diagnostics.
+    #[arg(long)]
+    pub network_policy_events: bool,
+
     // --- Lifecycle ---
     /// Kill the sandbox after this duration (e.g. 30s, 5m, 1h).
     #[arg(long)]
@@ -1185,6 +1189,7 @@ impl SandboxOpts {
             || self.root_disk.is_some()
             || self.oci_upper_size.is_some()
             || self.log_level.is_some()
+            || self.network_policy_events
             || self.max_duration.is_some()
             || self.idle_timeout.is_some()
             || self.security.is_some()
@@ -1599,6 +1604,10 @@ fn apply_sandbox_opts_inner(
     // --- Log level ---
     if let Some(ref level) = opts.log_level {
         builder = builder.log_level(parse_log_level(level)?);
+    }
+
+    if opts.network_policy_events {
+        builder = builder.network_policy_events(true);
     }
 
     // --- Lifecycle ---

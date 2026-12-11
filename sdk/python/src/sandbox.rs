@@ -1384,6 +1384,40 @@ impl PySandbox {
         })
     }
 
+    /// Stream structured policy events recorded by a local sandbox.
+    #[pyo3(signature = (*, since_ms=None, from_cursor=None, until_ms=None, follow=false))]
+    fn network_event_stream<'py>(
+        &self,
+        py: Python<'py>,
+        since_ms: Option<f64>,
+        from_cursor: Option<String>,
+        until_ms: Option<f64>,
+        follow: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let log_opts = crate::logs::parse_log_stream_options(
+            py,
+            None,
+            since_ms,
+            from_cursor,
+            until_ms,
+            follow,
+        )?;
+        let opts = microsandbox::logs::NetworkEventStreamOptions::new(
+            log_opts.start,
+            log_opts.until,
+            log_opts.follow,
+        );
+        crate::runtime::future_into_py(py, async move {
+            let sandbox = Self::clone_sandbox(&inner).await?;
+            let stream = sandbox
+                .network_event_stream(&opts)
+                .await
+                .map_err(to_py_err)?;
+            Ok(crate::logs::PyNetworkEventStream::new(stream))
+        })
+    }
+
     //----------------------------------------------------------------------------------------------
     // Lifecycle
     //----------------------------------------------------------------------------------------------
