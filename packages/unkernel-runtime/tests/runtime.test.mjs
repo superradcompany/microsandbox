@@ -28,6 +28,9 @@ describe("@microsandbox/unkernel", () => {
     for (const file of [
       "index.js",
       "sandbox.js",
+      "builders.js",
+      "errors.js",
+      "resources.js",
       "exec.js",
       "fs.js",
       "p9-server.js",
@@ -38,6 +41,8 @@ describe("@microsandbox/unkernel", () => {
       "images.js",
       "xterm.js",
       "next.js",
+      "webview-host.js",
+      "asyncify-jspi.js",
     ]) {
       const src = await readFile(resolve(pkgDir, "dist", file), "utf8");
       assert.doesNotMatch(src, /from\s+["']node:/, `unexpected node: import in dist/${file}`);

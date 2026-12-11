@@ -1,0 +1,151 @@
+// Typed error hierarchy matching `microsandbox` (`sdk/node-ts/src/errors.ts`)
+// — strictly zero `node:*` imports.
+
+export type MicrosandboxErrorCode =
+  | "agentClient"
+  | "bootStart"
+  | "execFailed"
+  | "execTimeout"
+  | "invalidConfig"
+  | "io"
+  | "networkBuilder"
+  | "noDefaultCommand"
+  | "patchFailed"
+  | "protocol"
+  | "runtime"
+  | "sandboxAlreadyExists"
+  | "sandboxFsOps"
+  | "sandboxNotFound"
+  | "sandboxNotRunning"
+  | "sandboxStillRunning"
+  | "snapshotAlreadyExists"
+  | "snapshotNotFound"
+  | "stopTimeout"
+  | "unsupported"
+  | "unsupportedOperation"
+  | "volumeAlreadyExists"
+  | "volumeNotFound"
+  | "custom";
+
+export class MicrosandboxError extends Error {
+  readonly code: MicrosandboxErrorCode;
+
+  constructor(code: MicrosandboxErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.code = code;
+    this.name = new.target.name;
+  }
+}
+
+export class AgentClientError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("agentClient", message, options);
+  }
+}
+
+export class BootStartError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("bootStart", message, options);
+  }
+}
+
+export class ExecFailedError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("execFailed", message, options);
+  }
+}
+
+export class ExecTimeoutError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("execTimeout", message, options);
+  }
+}
+
+export class InvalidConfigError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("invalidConfig", message, options);
+  }
+}
+
+export class NetworkBuilderError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("networkBuilder", message, options);
+  }
+}
+
+export class NoDefaultCommandError extends MicrosandboxError {
+  constructor(message = "sandbox has no default entrypoint or cmd", options?: ErrorOptions) {
+    super("noDefaultCommand", message, options);
+  }
+}
+
+export class PatchFailedError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("patchFailed", message, options);
+  }
+}
+
+export class SandboxAlreadyExistsError extends MicrosandboxError {
+  constructor(name: string, options?: ErrorOptions) {
+    super("sandboxAlreadyExists", `sandbox "${name}" already exists`, options);
+  }
+}
+
+export class SandboxNotFoundError extends MicrosandboxError {
+  constructor(name: string, options?: ErrorOptions) {
+    super("sandboxNotFound", `sandbox "${name}" not found`, options);
+  }
+}
+
+export class SandboxNotRunningError extends MicrosandboxError {
+  constructor(name: string, options?: ErrorOptions) {
+    super("sandboxNotRunning", `sandbox "${name}" is not running`, options);
+  }
+}
+
+export class SnapshotAlreadyExistsError extends MicrosandboxError {
+  constructor(name: string, options?: ErrorOptions) {
+    super("snapshotAlreadyExists", `snapshot "${name}" already exists`, options);
+  }
+}
+
+export class SnapshotNotFoundError extends MicrosandboxError {
+  constructor(name: string, options?: ErrorOptions) {
+    super("snapshotNotFound", `snapshot "${name}" not found`, options);
+  }
+}
+
+export class VolumeAlreadyExistsError extends MicrosandboxError {
+  constructor(name: string, options?: ErrorOptions) {
+    super("volumeAlreadyExists", `volume "${name}" already exists`, options);
+  }
+}
+
+export class VolumeNotFoundError extends MicrosandboxError {
+  constructor(name: string, options?: ErrorOptions) {
+    super("volumeNotFound", `volume "${name}" not found`, options);
+  }
+}
+
+export class UnsupportedError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("unsupported", message, options);
+  }
+}
+
+export class UnsupportedOperationError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("unsupportedOperation", message, options);
+  }
+}
+
+export class JobError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly jobId?: string,
+  ) {
+    super(message);
+    this.name = "JobError";
+  }
+}

@@ -127,6 +127,8 @@ export interface ExecRlimit {
   hard: number;
 }
 
+import type { SandboxConfig } from "./builders.js";
+
 /** Internal/advanced options bag used by `SandboxBuilder` and `Sandbox.resume`. */
 export interface SandboxOptions {
   name?: string;
@@ -158,6 +160,9 @@ export interface SandboxOptions {
   net?: NetBackend | NetSpec;
   kernel?: CreateKernelOptions["kernel"];
   disableAslr?: boolean;
+  hostShareResolver?: (hostPath: string, readonly: boolean) => ShareBackend;
+  snapshotStore?: SnapshotStore;
+  config?: SandboxConfig;
   onConsole?: (chunk: Uint8Array) => void;
   onProgress?: (progress: BootProgress) => void;
   onAssetProgress?: (progress: AssetDownloadProgress) => void;

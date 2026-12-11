@@ -114,6 +114,14 @@ export class OpfsImageCache implements ImageCacheStore {
     if (!storage?.getDirectory) {
       throw new Error("OPFS (navigator.storage.getDirectory) is unavailable in this environment");
     }
+    const fhProto = (
+      globalThis as { FileSystemFileHandle?: { prototype?: { createWritable?: unknown } } }
+    ).FileSystemFileHandle?.prototype;
+    if (typeof fhProto?.createWritable !== "function") {
+      throw new Error(
+        "OPFS FileSystemFileHandle.createWritable() is unavailable in this environment",
+      );
+    }
     const base = await storage.getDirectory();
     const dir = await base.getDirectoryHandle(subdir, { create: true });
     return new OpfsImageCache(dir);

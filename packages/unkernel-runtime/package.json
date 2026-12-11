@@ -34,6 +34,10 @@
       "types": "./dist/next.d.ts",
       "import": "./dist/next.js"
     },
+    "./webview-host": {
+      "types": "./dist/webview-host.d.ts",
+      "import": "./dist/webview-host.js"
+    },
     "./agentd-aarch64": "./assets/agentd-aarch64"
   },
   "scripts": {

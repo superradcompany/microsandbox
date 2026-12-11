@@ -5,6 +5,7 @@
 import { typedMessage, type AgentClient } from "@microsandbox/agent-client";
 import type { InboundFrame } from "@microsandbox/protocol-client";
 
+import { ExecFailedError, ExecTimeoutError } from "./errors.js";
 import type { ExecRlimit } from "./types.js";
 
 const decoder = new TextDecoder();
@@ -139,7 +140,7 @@ export class ExecHandle implements AsyncIterable<ExecEvent>, AsyncDisposable {
     private readonly sender: StreamSenderLike,
     private readonly receiver: StreamReceiverLike,
     private readonly isTty: boolean,
-    timeoutMs?: number,
+    private readonly timeoutMs?: number,
   ) {
     if (timeoutMs !== undefined && timeoutMs > 0) {
       this.timer = setTimeout(() => {
@@ -176,7 +177,7 @@ export class ExecHandle implements AsyncIterable<ExecEvent>, AsyncDisposable {
       if (!frame) {
         this.finish();
         if (this.timedOut) {
-          throw new Error("exec timed out");
+          throw new ExecTimeoutError(`exec timed out after ${this.timeoutMs ?? 0}ms`);
         }
         return null;
       }
@@ -196,13 +197,13 @@ export class ExecHandle implements AsyncIterable<ExecEvent>, AsyncDisposable {
         const code = Number(payload.code);
         this.finish({ code, success: code === 0 });
         if (this.timedOut) {
-          throw new Error("exec timed out");
+          throw new ExecTimeoutError(`exec timed out after ${this.timeoutMs ?? 0}ms`);
         }
         return { kind: "exited", code };
       }
       if (frame.type === "core.exec.failed") {
         this.finish();
-        throw new Error(`exec failed: ${String(payload.message ?? JSON.stringify(payload))}`);
+        throw new ExecFailedError(String(payload.message ?? JSON.stringify(payload)));
       }
       // Non-terminal events like core.exec.stdin.error: continue reading.
     }

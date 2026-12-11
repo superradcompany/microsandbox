@@ -1,6 +1,6 @@
 // Unified `Sandbox` & `SandboxBuilder` for `@microsandbox/unkernel` matching
-// `microsandbox` (`sdk/node-ts`), backed by `agentd` inside `unkernel`
-// (Linux-on-WebAssembly) — strictly zero `node:*` imports.
+// the full `microsandbox` (`sdk/node-ts`) API surface across browsers, mobile
+// WebViews (iOS WKWebView / Android WebView), and Node — strictly zero `node:*` imports.
 
 import { decode, encode } from "cbor-x";
 import { AgentClient, VsockTransport, typedMessage, type ReadyPayload } from "@microsandbox/agent-client";
@@ -23,6 +23,43 @@ import {
   type WorkerOption,
 } from "unkernel";
 
+import { isAsyncifyJspiActive } from "./asyncify-jspi.js";
+import {
+  ImageBuilder,
+  InitOptionsBuilder,
+  MountBuilder,
+  NetworkBuilder,
+  OutboundProxyBuilder,
+  PatchBuilder,
+  RegistryConfigBuilder,
+  RootDiskBuilder,
+  SecretBuilder,
+  type BuiltImageConfig,
+  type BuiltInitConfig,
+  type BuiltNetworkPolicy,
+  type BuiltPatch,
+  type BuiltRegistryConfig,
+  type BuiltRootDiskConfig,
+  type HttpConnectProxyBuilder,
+  type LogLevel,
+  type NetworkConfig,
+  type PullPolicy,
+  type SandboxConfig,
+  type SandboxRuntimeName,
+  type SecurityProfile,
+  type Socks4ProxyBuilder,
+  type Socks5ProxyBuilder,
+  type VolumeMount,
+} from "./builders.js";
+import {
+  InvalidConfigError,
+  NoDefaultCommandError,
+  PatchFailedError,
+  SandboxAlreadyExistsError,
+  SandboxNotFoundError,
+  SandboxNotRunningError,
+  UnsupportedError,
+} from "./errors.js";
 import {
   ExecHandle,
   ExecOptionsBuilder,
@@ -33,9 +70,27 @@ import { SandboxFsOps } from "./fs.js";
 import { isBrowserRuntime, resolveAgentdBytes, resolveImageDisk } from "./images.js";
 import { buildAgentdInitrd } from "./initrd.js";
 import { MemoryShare, serveP9Shares, type P9ServerHandle } from "./p9-server.js";
+import {
+  Job,
+  JobListBuilder,
+  LogStream,
+  MetricsStream,
+  RestoreBuilder,
+  Snapshot,
+  Volume,
+  type JobPage,
+  type LogEntry,
+  type LogReadOptions,
+  type LogStreamOptions,
+  type RestoreOverrides,
+  type SandboxMetrics,
+  type SnapshotCaptureOptions,
+  type SnapshotCreateResult,
+} from "./resources.js";
 import type {
   AgentdSource,
   AssetDownloadProgress,
+  ExecRlimit,
   ImageCacheMode,
   ImageCacheStore,
   SandboxMount,
@@ -50,6 +105,62 @@ const RUNTIME_FS_TAG = "msb_runtime";
 const BOOTSTRAP_PROTOCOL_VERSION = 12;
 
 export type CommandArgs = readonly string[];
+export type SandboxStatus = "running" | "stopped" | "suspended";
+
+export interface SandboxInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly status: SandboxStatus;
+  readonly runtime: "unkernel";
+  readonly inWorker: boolean;
+  readonly cpus: number;
+  readonly memoryMib: number;
+  readonly hostname: string;
+  readonly labels: Readonly<Record<string, string>>;
+  readonly createdAt: Date;
+}
+
+export interface SandboxPingResult {
+  readonly name: string;
+  readonly latencyMs: number;
+}
+
+export interface SandboxTouchResult {
+  readonly name: string;
+  readonly activitySeq: number;
+}
+
+export interface ModifyOptions {
+  cpus?: number;
+  memory?: number;
+}
+
+export interface SandboxModificationPlan {
+  readonly cpus?: number;
+  readonly memoryMib?: number;
+}
+
+export interface SandboxPage {
+  readonly items: readonly SandboxInfo[];
+  readonly nextCursor: string | null;
+}
+
+const textDecoder = new TextDecoder();
+const textEncoder = new TextEncoder();
+
+interface RegistryRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly options: SandboxOptions;
+  readonly config: SandboxConfig;
+  readonly createdAt: Date;
+  sandbox: Sandbox | null;
+  status: SandboxStatus;
+}
+
+const sandboxRegistry = new Map<string, RegistryRecord>();
+let sandboxIdSeq = 1;
+let jobIdSeq = 1;
 
 function encodeControlFrame(type: string, payload: unknown, id = 0, flags = 0): Uint8Array {
   const body = Uint8Array.from(
@@ -89,14 +200,268 @@ class PrefixedByteTransport implements ByteTransport {
   }
 }
 
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+let registeredDefaultNetFactory: (() => NetBackend) | null = null;
+
 /**
- * Fluent builder for a `Sandbox`, matching `microsandbox`'s `SandboxBuilder`
- * with additive browser/unkernel configuration setters.
+ * Internal hook registered by `@microsandbox/unkernel/node` so Node sandboxes
+ * with `NetworkPolicy` can wrap a direct host TCP/DNS `NetBackend` without
+ * importing `node:*` in universal browser modules.
+ *
+ * @internal
+ */
+export function registerDefaultNetBackendFactory(factory: () => NetBackend): void {
+  registeredDefaultNetFactory = factory;
+}
+
+function isIpv4Literal(host: string): boolean {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+}
+
+function evaluateNetworkPolicyWithOutcome(
+  policy: BuiltNetworkPolicy,
+  host: string,
+  port: number,
+): { matched: boolean; allow: boolean } {
+  const normalizedHost = host.toLowerCase();
+  for (const rule of policy.rules) {
+    if (rule.direction !== "egress" && rule.direction !== "any") continue;
+    if (rule.ports.length > 0 && !rule.ports.some((p) => port >= p.start && port <= p.end)) {
+      continue;
+    }
+    const d = rule.destination;
+    let matched = false;
+    if (d.kind === "any") matched = true;
+    else if (d.kind === "domain" && d.domain) matched = normalizedHost === d.domain.toLowerCase();
+    else if (d.kind === "domainSuffix" && d.suffix) {
+      const suf = d.suffix.toLowerCase().replace(/^\./, "");
+      matched = normalizedHost === suf || normalizedHost.endsWith(`.${suf}`);
+    } else if (d.kind === "ip" && d.ip) {
+      matched = normalizedHost === d.ip.toLowerCase();
+    } else if (d.kind === "group") {
+      const isLoopback = normalizedHost === "localhost" || normalizedHost === "127.0.0.1" || normalizedHost === "::1";
+      const isPrivate =
+        /^10\./.test(normalizedHost) ||
+        /^192\.168\./.test(normalizedHost) ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(normalizedHost);
+      const isMeta = normalizedHost === "169.254.169.254" || normalizedHost === "metadata.google.internal";
+      const isLinkLocal = /^169\.254\./.test(normalizedHost);
+      if (d.group === "loopback") matched = isLoopback;
+      else if (d.group === "private") matched = isPrivate;
+      else if (d.group === "meta") matched = isMeta;
+      else if (d.group === "linkLocal") matched = isLinkLocal;
+      else if (d.group === "public") matched = !isLoopback && !isPrivate && !isMeta && !isLinkLocal;
+    }
+    if (matched) {
+      return { matched: true, allow: rule.action === "allow" };
+    }
+  }
+  return { matched: false, allow: policy.defaultEgress === "allow" };
+}
+
+function evaluateNetworkPolicy(policy: BuiltNetworkPolicy, host: string, port: number): boolean {
+  return evaluateNetworkPolicyWithOutcome(policy, host, port).allow;
+}
+
+function wrapNetBackendWithPolicy(inner: NetBackend, policy: BuiltNetworkPolicy): NetBackend {
+  // Track allowed domain -> resolved IP mappings so TCP connects to the
+  // resolved IPv4 address inherit domain allow rules while still honoring
+  // explicit IP/group deny rules (DNS rebinding protection).
+  const ipToAllowedDomains = new Map<string, Set<string>>();
+
+  return {
+    async lookup(name: string): Promise<string[]> {
+      if (!evaluateNetworkPolicy(policy, name, 443) && !evaluateNetworkPolicy(policy, name, 80)) {
+        return [];
+      }
+      const addrs = inner.lookup ? await inner.lookup(name) : [];
+      const filtered: string[] = [];
+      for (const ip of addrs) {
+        const ipCheck = evaluateNetworkPolicyWithOutcome(policy, ip, 443);
+        if (ipCheck.matched && !ipCheck.allow) continue;
+        let domains = ipToAllowedDomains.get(ip);
+        if (!domains) {
+          domains = new Set();
+          ipToAllowedDomains.set(ip, domains);
+        }
+        domains.add(name.toLowerCase());
+        filtered.push(ip);
+      }
+      return filtered;
+    },
+    connect(addr: { host: string; port: number }, events) {
+      const direct = evaluateNetworkPolicyWithOutcome(policy, addr.host, addr.port);
+      let allowed = direct.allow;
+      if (!direct.matched && isIpv4Literal(addr.host)) {
+        const domains = ipToAllowedDomains.get(addr.host);
+        if (domains) {
+          for (const domain of domains) {
+            if (evaluateNetworkPolicy(policy, domain, addr.port)) {
+              allowed = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!allowed) {
+        queueMicrotask(() => {
+          events.onClose(new Error(`network policy denied egress to ${addr.host}:${addr.port}`));
+        });
+        return {
+          buffered: 0,
+          write() {},
+          end() {},
+          pause() {},
+          resume() {},
+          destroy() {},
+        };
+      }
+      return inner.connect(addr, events);
+    },
+    udp: inner.udp?.bind(inner),
+    close: inner.close?.bind(inner),
+  };
+}
+
+async function seedScriptsIntoShare(
+  share: ShareBackend,
+  scripts: Readonly<Record<string, string>>,
+): Promise<void> {
+  const entries = Object.entries(scripts);
+  if (entries.length === 0) return;
+  try {
+    await share.mkdir(["scripts"], 0o755);
+  } catch {
+    // directory may already exist
+  }
+  for (const [name, content] of entries) {
+    if (!name || name.includes("/") || name === "." || name === "..") {
+      throw new InvalidConfigError(`invalid script name: "${name}"`);
+    }
+    const fh = await share.open(["scripts", name], {
+      read: false,
+      write: true,
+      create: true,
+      truncate: true,
+      append: false,
+      mode: 0o755,
+    });
+    try {
+      const bytes = textEncoder.encode(content);
+      if (bytes.length > 0) await fh.write(0, bytes);
+    } finally {
+      await fh.close();
+    }
+    await share.setattr?.(["scripts", name], { mode: 0o755 }).catch(() => {});
+  }
+}
+
+async function applyGuestPatches(
+  client: AgentClient,
+  fsOps: SandboxFsOps,
+  patches: readonly BuiltPatch[],
+): Promise<void> {
+  for (const patch of patches) {
+    try {
+      if (patch.kind === "mkdir" && patch.path) {
+        await client.request(
+          typedMessage("core.fs.request", {
+            op: { Mkdir: { path: patch.path, mode: patch.mode ?? null, user: null } },
+          }),
+        );
+      } else if (patch.kind === "text" && patch.path && patch.content !== undefined) {
+        await fsOps.write(patch.path, patch.content);
+        if (patch.mode !== undefined) {
+          await client.request(
+            typedMessage("core.fs.request", {
+              op: { SetStat: { path: patch.path, follow_symlink: true, attrs: { mode: patch.mode } } },
+            }),
+          );
+        }
+      } else if (patch.kind === "file" && patch.path) {
+        const bytes = patch.contentBytes ?? (patch.contentBase64 ? base64ToBytes(patch.contentBase64) : new Uint8Array(0));
+        await fsOps.write(patch.path, bytes);
+        if (patch.mode !== undefined) {
+          await client.request(
+            typedMessage("core.fs.request", {
+              op: { SetStat: { path: patch.path, follow_symlink: true, attrs: { mode: patch.mode } } },
+            }),
+          );
+        }
+      } else if (patch.kind === "append" && patch.path && patch.content !== undefined) {
+        const existing = (await fsOps.exists(patch.path)) ? await fsOps.readToString(patch.path) : "";
+        await fsOps.write(patch.path, existing + patch.content);
+      } else if (patch.kind === "remove" && patch.path) {
+        if (await fsOps.exists(patch.path)) {
+          const st = await fsOps.stat(patch.path);
+          if (st.kind === "directory") await fsOps.removeDir(patch.path);
+          else await fsOps.remove(patch.path);
+        }
+      } else if (patch.kind === "symlink" && patch.target && patch.link) {
+        if (patch.replace && (await fsOps.exists(patch.link))) {
+          await fsOps.remove(patch.link);
+        }
+        const resp = (
+          await client.request(
+            typedMessage("core.fs.request", {
+              op: { Symlink: { target: patch.target, link_path: patch.link, user: null } },
+            }),
+          )
+        ).decodePayload<{ ok: boolean; error?: string }>();
+        if (!resp.ok) throw new Error(resp.error ?? "symlink failed");
+      } else if (patch.kind === "copyFile" && patch.src && patch.dst) {
+        await fsOps.copy(patch.src, patch.dst);
+      } else if (patch.kind === "copyDir" && patch.src && patch.dst) {
+        await fsOps.copy(patch.src, patch.dst);
+      }
+    } catch (err) {
+      throw new PatchFailedError(
+        `patch ${patch.kind}(${patch.path ?? patch.dst ?? patch.link ?? ""}) failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        { cause: err },
+      );
+    }
+  }
+}
+
+/**
+ * Fluent builder for a `Sandbox`, matching the full `microsandbox` (`sdk/node-ts`)
+ * `SandboxBuilder` surface plus additive browser/mobile/unkernel setters.
  */
 export class SandboxBuilder {
   private readonly opts: SandboxOptions;
   private readonly envMap = new Map<string, string>();
+  private readonly labelMap = new Map<string, string>();
+  private readonly rlimitList: ExecRlimit[] = [];
+  private readonly scriptMap = new Map<string, string>();
+  private readonly patchList: BuiltPatch[] = [];
+  private readonly volumeList: VolumeMount[] = [];
   private readonly mountList: SandboxMount[] = [];
+  private _imageConfig?: BuiltImageConfig;
+  private _rootDiskConfig?: BuiltRootDiskConfig;
+  private _initConfig?: BuiltInitConfig;
+  private _networkBuilder = new NetworkBuilder();
+  private _registryConfig?: BuiltRegistryConfig;
+  private _runtime: SandboxRuntimeName = "unkernel";
+  private _security: SecurityProfile = "default";
+  private _logLevel?: LogLevel;
+  private _quietLogs = false;
+  private _ephemeral = false;
+  private _metricsSampleIntervalMs?: number | null;
+  private _pullPolicy?: PullPolicy;
+  private _replace = false;
+  private _replaceTimeoutMs?: number;
+  private _maxDurationSeconds?: number;
+  private _idleTimeoutSeconds?: number;
+  private _entrypoint?: string[];
+  private _cmd?: string[];
 
   constructor(name = "sandbox") {
     this.opts = { name };
@@ -109,209 +474,353 @@ export class SandboxBuilder {
     return this;
   }
 
-  cpus(n: number): this {
-    this.opts.cpus = n;
-    return this;
-  }
-
-  maxCpus(n: number): this {
-    this.opts.maxCpus = n;
-    return this;
-  }
-
-  memory(mib: number): this {
-    this.opts.memoryMiB = mib;
-    return this;
-  }
-
-  maxMemory(mib: number): this {
-    this.opts.maxMemoryMiB = mib;
-    return this;
-  }
-
-  hostname(name: string): this {
-    this.opts.hostname = name;
-    return this;
-  }
-
-  workdir(path: string): this {
-    this.opts.workdir = path;
-    return this;
-  }
-
-  shell(shell: string): this {
-    this.opts.shell = shell;
-    return this;
-  }
-
-  user(user: string): this {
-    this.opts.user = user;
-    return this;
-  }
-
-  env(key: string, value: string): this {
-    this.envMap.set(key, value);
-    return this;
-  }
-
-  envs(vars: Record<string, string>): this {
-    for (const [k, v] of Object.entries(vars)) {
-      this.envMap.set(k, v);
+  imageWith(configure: (b: ImageBuilder) => ImageBuilder): this {
+    this._imageConfig = configure(new ImageBuilder()).build();
+    if (this._imageConfig.reference) this.opts.image = this._imageConfig.reference;
+    if (this._imageConfig.rootDisk) {
+      this._rootDiskConfig = this._imageConfig.rootDisk;
+      if (this._imageConfig.rootDisk.sizeMib !== undefined) {
+        this.opts.upperTmpfsSizeMiB = this._imageConfig.rootDisk.sizeMib;
+      }
     }
     return this;
   }
 
+  rootDisk(sizeOrConfigure: number | ((d: RootDiskBuilder) => RootDiskBuilder)): this {
+    if (typeof sizeOrConfigure === "number") {
+      this._rootDiskConfig = new RootDiskBuilder().tmpfs().size(sizeOrConfigure).build();
+      this.opts.upperTmpfsSizeMiB = sizeOrConfigure;
+    } else {
+      this._rootDiskConfig = sizeOrConfigure(new RootDiskBuilder()).build();
+      if (this._rootDiskConfig.sizeMib !== undefined) {
+        this.opts.upperTmpfsSizeMiB = this._rootDiskConfig.sizeMib;
+      }
+    }
+    return this;
+  }
+
+  cpus(n: number): this { this.opts.cpus = n; return this; }
+  maxCpus(n: number): this { this.opts.maxCpus = n; return this; }
+  memory(mib: number): this { this.opts.memoryMiB = mib; return this; }
+  maxMemory(mib: number): this { this.opts.maxMemoryMiB = mib; return this; }
+
+  runtime(runtime: "unkernel" | "auto" | "libkrun"): this {
+    if (runtime === "libkrun") {
+      throw new UnsupportedError('runtime("libkrun") is unavailable in @microsandbox/unkernel');
+    }
+    this._runtime = runtime;
+    return this;
+  }
+
+  hostname(name: string): this { this.opts.hostname = name; return this; }
+  workdir(path: string): this { this.opts.workdir = path; return this; }
+  shell(shell: string): this { this.opts.shell = shell; return this; }
+  user(user: string): this { this.opts.user = user; return this; }
+
+  env(key: string, value: string): this { this.envMap.set(key, value); return this; }
+  envs(vars: Record<string, string>): this {
+    for (const [k, v] of Object.entries(vars)) this.envMap.set(k, v);
+    return this;
+  }
+
+  label(key: string, value: string): this { this.labelMap.set(key, value); return this; }
+  labels(labels: Record<string, string>): this {
+    for (const [k, v] of Object.entries(labels)) this.labelMap.set(k, v);
+    return this;
+  }
+
+  rlimit(resource: string, limit: number): this {
+    this.rlimitList.push({ resource: resource.toLowerCase(), soft: limit, hard: limit });
+    return this;
+  }
+
+  rlimitRange(resource: string, soft: number, hard: number): this {
+    this.rlimitList.push({ resource: resource.toLowerCase(), soft, hard });
+    return this;
+  }
+
+  entrypoint(cmd: readonly string[]): this { this._entrypoint = [...cmd]; return this; }
+  cmd(cmd: readonly string[]): this { this._cmd = [...cmd]; return this; }
+
+  init(cmd: string, args: readonly string[] = []): this {
+    this._initConfig = { cmd, args: [...args], env: {} };
+    return this;
+  }
+
+  initWith(cmd: string, configure: (b: InitOptionsBuilder) => InitOptionsBuilder): this {
+    this._initConfig = configure(new InitOptionsBuilder()).build(cmd);
+    return this;
+  }
+
+  script(name: string, content: string): this {
+    this.scriptMap.set(name, content);
+    return this;
+  }
+
+  scripts(scripts: Record<string, string>): this {
+    for (const [k, v] of Object.entries(scripts)) this.scriptMap.set(k, v);
+    return this;
+  }
+
+  patch(configure: (b: PatchBuilder) => PatchBuilder): this {
+    this.patchList.push(...configure(new PatchBuilder()).build());
+    return this;
+  }
+
+  volume(guest: string, configure: (b: MountBuilder) => MountBuilder): this {
+    this.volumeList.push(configure(new MountBuilder(guest)).build());
+    return this;
+  }
+
+  disableNetwork(): this {
+    this._networkBuilder.enabled(false);
+    return this;
+  }
+
+  interceptTls(): this {
+    this._networkBuilder.tls((t) => t);
+    return this;
+  }
+
+  network(configure: (b: NetworkBuilder) => NetworkBuilder): this {
+    this._networkBuilder = configure(this._networkBuilder);
+    return this;
+  }
+
+  proxy(
+    configure: (b: OutboundProxyBuilder) => HttpConnectProxyBuilder | Socks4ProxyBuilder | Socks5ProxyBuilder,
+  ): this {
+    this._networkBuilder.proxy(configure);
+    return this;
+  }
+
+  port(host: number, guest: number): this { this._networkBuilder.port(host, guest); return this; }
+  portBind(bind: string, host: number, guest: number): this {
+    this._networkBuilder.portBind(bind, host, guest);
+    return this;
+  }
+  portUdp(host: number, guest: number): this { this._networkBuilder.portUdp(host, guest); return this; }
+  portUdpBind(bind: string, host: number, guest: number): this {
+    this._networkBuilder.portUdpBind(bind, host, guest);
+    return this;
+  }
+
+  secret(configure: (b: SecretBuilder) => SecretBuilder): this {
+    this._networkBuilder.secret(configure);
+    return this;
+  }
+
+  secretEnv(envVar: string, value: string, allowedHost: string): this {
+    this._networkBuilder.secretEnvSimple(envVar, value, allowedHost);
+    return this;
+  }
+
+  registry(configure: (b: RegistryConfigBuilder) => RegistryConfigBuilder): this {
+    this._registryConfig = configure(new RegistryConfigBuilder()).build();
+    return this;
+  }
+
+  pullPolicy(policy: PullPolicy): this { this._pullPolicy = policy; return this; }
+  security(profile: SecurityProfile): this { this._security = profile; return this; }
+  logLevel(level: LogLevel): this { this._logLevel = level; return this; }
+  quietLogs(): this { this._quietLogs = true; return this; }
+  ephemeral(enabled: boolean): this { this._ephemeral = enabled; return this; }
+  metricsSampleIntervalMs(ms: number): this { this._metricsSampleIntervalMs = ms; return this; }
+  disableMetricsSample(): this { this._metricsSampleIntervalMs = null; return this; }
+  replace(): this { this._replace = true; return this; }
+  replaceWithTimeout(timeoutMs: number): this {
+    this._replace = true;
+    this._replaceTimeoutMs = timeoutMs;
+    return this;
+  }
+  maxDurationSeconds(secs: number): this { this._maxDurationSeconds = secs; return this; }
+  idleTimeoutSeconds(secs: number): this { this._idleTimeoutSeconds = secs; return this; }
+
   // -- Additive unkernel / browser / mobile setters -----------------------
 
-  rootBlockDevice(disk: BlockDevice | DiskSpec): this {
-    this.opts.rootDisk = disk;
-    return this;
-  }
-
-  upperBlockDevice(disk: BlockDevice | DiskSpec): this {
-    this.opts.upperDisk = disk;
-    return this;
-  }
-
-  upperTmpfsSize(mib: number): this {
-    this.opts.upperTmpfsSizeMiB = mib;
-    return this;
-  }
-
-  agentd(source: AgentdSource): this {
-    this.opts.agentd = source;
-    return this;
-  }
-
-  kernel(kernel: CreateKernelOptions["kernel"]): this {
-    this.opts.kernel = kernel;
-    return this;
-  }
-
-  memory64(enabled: boolean): this {
-    this.opts.memory64 = enabled;
-    return this;
-  }
-
-  disableAslr(enabled: boolean): this {
-    this.opts.disableAslr = enabled;
-    return this;
-  }
-
-  imageBaseUrl(url: string | URL): this {
-    this.opts.imageBaseUrl = url;
-    return this;
-  }
-
+  rootBlockDevice(disk: BlockDevice | DiskSpec): this { this.opts.rootDisk = disk; return this; }
+  upperBlockDevice(disk: BlockDevice | DiskSpec): this { this.opts.upperDisk = disk; return this; }
+  upperTmpfsSize(mib: number): this { this.opts.upperTmpfsSizeMiB = mib; return this; }
+  agentd(source: AgentdSource): this { this.opts.agentd = source; return this; }
+  kernel(kernel: CreateKernelOptions["kernel"]): this { this.opts.kernel = kernel; return this; }
+  memory64(enabled: boolean): this { this.opts.memory64 = enabled; return this; }
+  disableAslr(enabled: boolean): this { this.opts.disableAslr = enabled; return this; }
+  imageBaseUrl(url: string | URL): this { this.opts.imageBaseUrl = url; return this; }
   imageCache(mode: ImageCacheMode, store?: ImageCacheStore): this {
     this.opts.imageCache = mode;
     if (store) this.opts.imageCacheStore = store;
     return this;
   }
-
-  imageSha256(hex: string): this {
-    this.opts.imageSha256 = hex;
-    return this;
-  }
-
-  worker(
-    enabled: boolean,
-    opts?: { shared?: boolean; compileInWorker?: boolean },
-  ): this {
+  imageSha256(hex: string): this { this.opts.imageSha256 = hex; return this; }
+  worker(enabled: boolean, opts?: { shared?: boolean; compileInWorker?: boolean }): this {
     this.opts.worker = enabled;
     if (opts?.shared !== undefined) this.opts.shared = opts.shared;
     if (opts?.compileInWorker !== undefined) this.opts.compileInWorker = opts.compileInWorker;
     return this;
   }
-
-  mount(mount: SandboxMount): this {
-    this.mountList.push(mount);
+  mount(mount: SandboxMount): this { this.mountList.push(mount); return this; }
+  mounts(mounts: readonly SandboxMount[]): this { this.mountList.push(...mounts); return this; }
+  runtimeShare(share: ShareBackend): this { this.opts.runtimeShare = share; return this; }
+  net(net: NetBackend | NetSpec): this { this.opts.net = net; return this; }
+  hostShareResolver(resolver: (hostPath: string, readonly: boolean) => ShareBackend): this {
+    this.opts.hostShareResolver = resolver;
     return this;
   }
-
-  mounts(mounts: readonly SandboxMount[]): this {
-    this.mountList.push(...mounts);
-    return this;
-  }
-
-  runtimeShare(share: ShareBackend): this {
-    this.opts.runtimeShare = share;
-    return this;
-  }
-
-  net(net: NetBackend | NetSpec): this {
-    this.opts.net = net;
-    return this;
-  }
-
-  onConsole(cb: (chunk: Uint8Array) => void): this {
-    this.opts.onConsole = cb;
-    return this;
-  }
-
-  onProgress(cb: (progress: BootProgress) => void): this {
-    this.opts.onProgress = cb;
-    return this;
-  }
-
+  snapshotStore(store: SnapshotStore): this { this.opts.snapshotStore = store; return this; }
+  onConsole(cb: (chunk: Uint8Array) => void): this { this.opts.onConsole = cb; return this; }
+  onProgress(cb: (progress: BootProgress) => void): this { this.opts.onProgress = cb; return this; }
   onAssetProgress(cb: (progress: AssetDownloadProgress) => void): this {
     this.opts.onAssetProgress = cb;
     return this;
   }
-
-  signal(signal: AbortSignal): this {
-    this.opts.signal = signal;
-    return this;
-  }
-
-  fetchImpl(fn: typeof fetch): this {
-    this.opts.fetchImpl = fn;
-    return this;
-  }
-
+  signal(signal: AbortSignal): this { this.opts.signal = signal; return this; }
+  fetchImpl(fn: typeof fetch): this { this.opts.fetchImpl = fn; return this; }
   createKernelImpl(fn: (opts: CreateKernelOptions & WorkerOption) => Promise<KernelHandle>): this {
     this.opts.createKernelImpl = fn;
     return this;
   }
+  restore(snapshot: KernelSnapshot): this { this.opts.restore = snapshot; return this; }
 
-  restore(snapshot: KernelSnapshot): this {
-    this.opts.restore = snapshot;
-    return this;
+  /** Build the immutable, wire-serializable `SandboxConfig` without starting the VM. */
+  async build(): Promise<SandboxConfig> {
+    return this.buildSync();
   }
 
-  private finalizeOptions(): SandboxOptions {
+  /** @internal */
+  buildSync(): SandboxConfig {
+    const name = this.opts.name ?? "sandbox";
+    const netCfg: NetworkConfig = this._networkBuilder.build();
+    const envObj: Record<string, string> = {};
+    for (const [k, v] of this.envMap) envObj[k] = v;
+    for (const sec of netCfg.secrets) {
+      if (sec.envVar && !(sec.envVar in envObj)) {
+        envObj[sec.envVar] = sec.placeholder;
+      }
+    }
     return {
-      ...this.opts,
-      env: this.envMap.size > 0 ? Object.fromEntries(this.envMap) : this.opts.env,
-      mounts: this.mountList.length > 0 ? [...this.mountList] : this.opts.mounts,
+      name,
+      ...(this.opts.image !== undefined
+        ? { image: typeof this.opts.image === "string" ? this.opts.image : this.opts.image.href }
+        : {}),
+      ...(this._imageConfig ? { imageConfig: this._imageConfig } : {}),
+      ...(this._rootDiskConfig ? { rootDisk: this._rootDiskConfig } : {}),
+      runtime: this._runtime,
+      cpus: this.opts.cpus ?? 1,
+      ...(this.opts.maxCpus !== undefined ? { maxCpus: this.opts.maxCpus } : {}),
+      memoryMib: this.opts.memoryMiB ?? 256,
+      ...(this.opts.maxMemoryMiB !== undefined ? { maxMemoryMib: this.opts.maxMemoryMiB } : {}),
+      ...(this.opts.memory64 !== undefined ? { memory64: this.opts.memory64 } : {}),
+      hostname: this.opts.hostname ?? name,
+      ...(this.opts.workdir !== undefined ? { workdir: this.opts.workdir } : {}),
+      shell: this.opts.shell ?? "/bin/sh",
+      ...(this.opts.user !== undefined ? { user: this.opts.user } : {}),
+      env: envObj,
+      labels: Object.fromEntries(this.labelMap),
+      rlimits: [...this.rlimitList],
+      ...(this._entrypoint ? { entrypoint: [...this._entrypoint] } : {}),
+      ...(this._cmd ? { cmd: [...this._cmd] } : {}),
+      ...(this._initConfig ? { init: this._initConfig } : {}),
+      scripts: Object.fromEntries(this.scriptMap),
+      patches: [...this.patchList],
+      volumes: [...this.volumeList],
+      network: netCfg,
+      ...(this._registryConfig ? { registry: this._registryConfig } : {}),
+      ...(this._pullPolicy ? { pullPolicy: this._pullPolicy } : {}),
+      security: this._security,
+      ...(this._logLevel ? { logLevel: this._logLevel } : {}),
+      quietLogs: this._quietLogs,
+      ephemeral: this._ephemeral,
+      ...(this._metricsSampleIntervalMs !== undefined
+        ? { metricsSampleIntervalMs: this._metricsSampleIntervalMs }
+        : {}),
+      replace: this._replace,
+      ...(this._replaceTimeoutMs !== undefined ? { replaceTimeoutMs: this._replaceTimeoutMs } : {}),
+      ...(this._maxDurationSeconds !== undefined
+        ? { maxDurationSeconds: this._maxDurationSeconds }
+        : {}),
+      ...(this._idleTimeoutSeconds !== undefined
+        ? { idleTimeoutSeconds: this._idleTimeoutSeconds }
+        : {}),
     };
   }
 
+  private finalizeOptions(): { options: SandboxOptions; config: SandboxConfig } {
+    const config = this.buildSync();
+    const options: SandboxOptions = {
+      ...this.opts,
+      name: config.name,
+      hostname: config.hostname,
+      cpus: config.cpus,
+      maxCpus: config.maxCpus,
+      memoryMiB: config.memoryMib,
+      maxMemoryMiB: config.maxMemoryMib,
+      memory64: config.memory64,
+      workdir: config.workdir,
+      shell: config.shell,
+      user: config.user,
+      env: { ...config.env },
+      mounts: this.mountList.length > 0 ? [...this.mountList] : this.opts.mounts,
+      config,
+    };
+    return { options, config };
+  }
+
   /** Create and start the sandbox. */
-  create(): Promise<Sandbox> {
-    return Sandbox.createFromOptions(this.finalizeOptions(), Boolean(this.opts.restore));
+  async create(): Promise<Sandbox> {
+    const { options, config } = this.finalizeOptions();
+    return Sandbox.createFromOptions(options, Boolean(this.opts.restore), config);
+  }
+
+  /** Connect to an existing sandbox with this name, or create it if absent. */
+  async connectOrCreate(): Promise<Sandbox> {
+    const name = this.opts.name ?? "sandbox";
+    const existing = sandboxRegistry.get(name);
+    if (existing?.sandbox && existing.status === "running") {
+      return existing.sandbox;
+    }
+    return this.create();
   }
 
   /** Resume a previously suspended sandbox snapshot from `store` under `id`. */
-  resume(store: SnapshotStore, id: string): Promise<Sandbox> {
-    return Sandbox.resume(this.finalizeOptions(), store, id);
+  async resume(store: SnapshotStore, id: string): Promise<Sandbox> {
+    const { options, config } = this.finalizeOptions();
+    return Sandbox.resume(options, store, id, config);
   }
 }
 
 /**
- * Running Microsandbox (`agentd` + `unkernel`) exposing the same `Sandbox` API
- * as `microsandbox` (`sdk/node-ts`) across browsers, mobile WebViews, and Node.
+ * Running Microsandbox (`agentd` + `unkernel`) exposing the full `Sandbox` API
+ * across browsers, mobile WebViews (iOS WKWebView / Android WebView), and Node.
  */
 export class Sandbox implements AsyncDisposable {
+  readonly id: string;
   readonly name: string;
+  private readonly _config: SandboxConfig;
+  private readonly _options: SandboxOptions;
+  private readonly _createdAt: Date;
+  private readonly _bootTimeMs = Date.now();
+  private readonly _runtimeBootId: string;
   private readonly defaultShell: string;
   private readonly defaultCwd: string | null;
   private readonly defaultUser: string | null;
   private readonly defaultEnv: ReadonlyMap<string, string>;
-  private stopped = false;
+  private readonly defaultRlimits: readonly ExecRlimit[];
+  private readonly jobs = new Map<string, Job>();
+  private readonly logBuffer: LogEntry[] = [];
+  private readonly logStreams = new Set<LogStream>();
+  private _status: SandboxStatus = "running";
+  private _cpus: number;
+  private _memoryMib: number;
+  private _activitySeq = 0;
+  private _durationTimer: ReturnType<typeof setTimeout> | null = null;
+  private _idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly _snapshotStore: SnapshotStore;
 
   private constructor(
-    name: string,
+    id: string,
+    config: SandboxConfig,
+    options: SandboxOptions,
+    createdAt: Date,
     readonly vm: KernelHandle,
     readonly client: AgentClient,
     readonly ready: ReadyPayload,
@@ -319,42 +828,184 @@ export class Sandbox implements AsyncDisposable {
     readonly inWorker: boolean,
     private readonly p9Server: P9ServerHandle,
     private readonly controlListener: { close(): void },
-    defaults: {
-      shell: string;
-      cwd: string | null;
-      user: string | null;
-      env: ReadonlyMap<string, string>;
-    },
   ) {
-    this.name = name;
-    this.defaultShell = defaults.shell;
-    this.defaultCwd = defaults.cwd;
-    this.defaultUser = defaults.user;
-    this.defaultEnv = defaults.env;
+    this.id = id;
+    this.name = config.name;
+    this._config = config;
+    this._options = options;
+    this._createdAt = createdAt;
+    this._runtimeBootId = `boot-${id}-${Date.now()}`;
+    this.defaultShell = config.shell;
+    this.defaultCwd = config.workdir ?? null;
+    this.defaultUser = config.user ?? null;
+    this.defaultEnv = new Map(Object.entries(config.env));
+    this.defaultRlimits = [...config.rlimits];
+    this._cpus = config.cpus;
+    this._memoryMib = config.memoryMib;
+    this._snapshotStore = options.snapshotStore ?? Snapshot.defaultStore();
+
+    if (config.maxDurationSeconds && config.maxDurationSeconds > 0) {
+      this._durationTimer = setTimeout(() => {
+        void this.stop().catch(() => {});
+      }, config.maxDurationSeconds * 1000);
+    }
+    this.resetIdleTimer();
   }
 
-  /** Create a fluent builder for a new sandbox (identical to `microsandbox`). */
+  private resetIdleTimer(): void {
+    if (this._idleTimer !== null) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+    if (this._config.idleTimeoutSeconds && this._config.idleTimeoutSeconds > 0 && this._status === "running") {
+      this._idleTimer = setTimeout(() => {
+        void this.stop().catch(() => {});
+      }, this._config.idleTimeoutSeconds * 1000);
+    }
+  }
+
+  private clearTimers(): void {
+    if (this._durationTimer !== null) {
+      clearTimeout(this._durationTimer);
+      this._durationTimer = null;
+    }
+    if (this._idleTimer !== null) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+  }
+
+  private appendLog(source: LogEntry["source"], text: string): void {
+    for (const line of text.split(/\r?\n/)) {
+      if (!line) continue;
+      const entry: LogEntry = { timestamp: Date.now(), source, line };
+      this.logBuffer.push(entry);
+      if (this.logBuffer.length > 2000) this.logBuffer.shift();
+      for (const stream of this.logStreams) stream.push(entry);
+    }
+  }
+
+  // -- Static lifecycle & registry (matching `microsandbox`) --------------
+
   static builder(name = "sandbox"): SandboxBuilder {
     return new SandboxBuilder(name);
   }
 
+  static async get(name: string): Promise<Sandbox> {
+    const rec = sandboxRegistry.get(name);
+    if (!rec || !rec.sandbox) throw new SandboxNotFoundError(name);
+    return rec.sandbox;
+  }
+
+  static async getRunning(name: string): Promise<Sandbox> {
+    const rec = sandboxRegistry.get(name);
+    if (!rec || !rec.sandbox) throw new SandboxNotFoundError(name);
+    if (rec.status !== "running") throw new SandboxNotRunningError(name);
+    return rec.sandbox;
+  }
+
+  static async list(): Promise<SandboxPage> {
+    const items: SandboxInfo[] = [];
+    for (const rec of sandboxRegistry.values()) {
+      if (rec.sandbox) {
+        items.push(await rec.sandbox.info());
+      } else {
+        items.push({
+          id: rec.id,
+          name: rec.name,
+          status: rec.status,
+          runtime: "unkernel",
+          inWorker: false,
+          cpus: rec.config.cpus,
+          memoryMib: rec.config.memoryMib,
+          hostname: rec.config.hostname,
+          labels: rec.config.labels,
+          createdAt: rec.createdAt,
+        });
+      }
+    }
+    return { items, nextCursor: null };
+  }
+
+  static async start(name: string): Promise<Sandbox> {
+    const rec = sandboxRegistry.get(name);
+    if (!rec) throw new SandboxNotFoundError(name);
+    if (rec.sandbox && rec.status === "running") return rec.sandbox;
+    return Sandbox.createFromOptions(
+      { ...rec.options, restore: undefined, config: { ...rec.config, replace: true } },
+      false,
+      {
+        ...rec.config,
+        replace: true,
+      },
+    );
+  }
+
+  static async remove(name: string): Promise<void> {
+    const rec = sandboxRegistry.get(name);
+    if (!rec) throw new SandboxNotFoundError(name);
+    if (rec.sandbox && rec.status === "running") {
+      await rec.sandbox.stop();
+    }
+    sandboxRegistry.delete(name);
+  }
+
+  /**
+   * Create a `RestoreBuilder` from a `Snapshot` (matching `microsandbox`).
+   */
+  static restoreFrom(snapshot: Snapshot): RestoreBuilder<Sandbox> {
+    return new RestoreBuilder<Sandbox>(snapshot, async (snap, overrides: RestoreOverrides) => {
+      const baseCfg = snap.metadata.config;
+      const mergedCfg: SandboxConfig = {
+        ...baseCfg,
+        name: overrides.name ?? `${baseCfg.name}-restored`,
+        hostname: overrides.hostname ?? overrides.name ?? baseCfg.hostname,
+        workdir: overrides.workdir ?? baseCfg.workdir,
+        shell: overrides.shell ?? baseCfg.shell,
+        entrypoint: overrides.entrypoint ?? baseCfg.entrypoint,
+        cmd: overrides.cmd ?? baseCfg.cmd,
+        env: { ...baseCfg.env, ...overrides.env },
+        labels: { ...baseCfg.labels, ...overrides.labels },
+        cpus: overrides.cpus ?? baseCfg.cpus,
+        memoryMib: overrides.memoryMib ?? baseCfg.memoryMib,
+        maxCpus: overrides.maxCpus ?? baseCfg.maxCpus,
+        maxMemoryMib: overrides.maxMemoryMib ?? baseCfg.maxMemoryMib,
+        security: overrides.security ?? baseCfg.security,
+        maxDurationSeconds: overrides.maxDurationSeconds ?? baseCfg.maxDurationSeconds,
+        idleTimeoutSeconds: overrides.idleTimeoutSeconds ?? baseCfg.idleTimeoutSeconds,
+        replace: true,
+      };
+      const sourceRec = sandboxRegistry.get(snap.metadata.sourceSandbox);
+      const baseOpts: SandboxOptions = {
+        ...(sourceRec?.options ?? {}),
+        name: mergedCfg.name,
+        hostname: mergedCfg.hostname,
+        cpus: mergedCfg.cpus,
+        memoryMiB: mergedCfg.memoryMib,
+        maxCpus: mergedCfg.maxCpus,
+        maxMemoryMiB: mergedCfg.maxMemoryMib,
+        image: sourceRec?.options.image ?? baseCfg.image,
+        config: mergedCfg,
+      };
+      if (overrides.disableNetwork) baseOpts.net = undefined;
+      return Sandbox.resume(baseOpts, snap.store, snap.storeKey, mergedCfg);
+    });
+  }
+
   /**
    * Resume a previously suspended sandbox from `store` under `id`.
-   *
-   * `unkernel` resets guest `AF_VSOCK` streams on snapshot restore; `agentd`
-   * detects the reset on its control channel, reconnects to CID 2 port 5000,
-   * and re-advertises `core.ready` without re-running `core.bootstrap`.
    */
   static async resume(
     options: SandboxOptions,
     store: SnapshotStore,
     id: string,
+    explicitConfig?: SandboxConfig,
   ): Promise<Sandbox> {
     const snapshot = await Sandbox.loadSnapshot(store, id);
     if (!snapshot) {
       throw new Error(`no snapshot found in store for id "${id}"`);
     }
-    return Sandbox.createFromOptions({ ...options, restore: snapshot }, true);
+    return Sandbox.createFromOptions({ ...options, restore: snapshot }, true, explicitConfig);
   }
 
   /** Load a previously suspended snapshot from `store`. */
@@ -368,11 +1019,51 @@ export class Sandbox implements AsyncDisposable {
   static async createFromOptions(
     options: SandboxOptions,
     isRestore: boolean,
+    explicitConfig?: SandboxConfig,
   ): Promise<Sandbox> {
     if (!options.rootDisk && !options.image) {
-      throw new Error(
+      throw new InvalidConfigError(
         'Sandbox requires either `.image("alpine")` or `.rootBlockDevice(...)`',
       );
+    }
+
+    const config: SandboxConfig =
+      explicitConfig ??
+      options.config ?? {
+        name: options.name ?? options.hostname ?? "sandbox",
+        ...(options.image !== undefined
+          ? { image: typeof options.image === "string" ? options.image : options.image.href }
+          : {}),
+        runtime: "unkernel",
+        cpus: options.cpus ?? 1,
+        ...(options.maxCpus !== undefined ? { maxCpus: options.maxCpus } : {}),
+        memoryMib: options.memoryMiB ?? 256,
+        ...(options.maxMemoryMiB !== undefined ? { maxMemoryMib: options.maxMemoryMiB } : {}),
+        ...(options.memory64 !== undefined ? { memory64: options.memory64 } : {}),
+        hostname: options.hostname ?? options.name ?? "sandbox",
+        ...(options.workdir !== undefined ? { workdir: options.workdir } : {}),
+        shell: options.shell ?? "/bin/sh",
+        ...(options.user !== undefined ? { user: options.user } : {}),
+        env: { ...(options.env ?? {}) },
+        labels: {},
+        rlimits: [],
+        scripts: {},
+        patches: [],
+        volumes: [],
+        network: new NetworkBuilder().build(),
+        security: "default",
+        quietLogs: false,
+        ephemeral: false,
+        replace: false,
+      };
+
+    const existingRec = sandboxRegistry.get(config.name);
+    if (existingRec && existingRec.sandbox && existingRec.status === "running" && !isRestore) {
+      if (config.replace) {
+        await existingRec.sandbox.stop(config.replaceTimeoutMs);
+      } else {
+        throw new SandboxAlreadyExistsError(config.name);
+      }
     }
 
     const [agentdBytes, rootDisk] = await Promise.all([
@@ -400,10 +1091,15 @@ export class Sandbox implements AsyncDisposable {
 
     const initrd = isRestore ? undefined : buildAgentdInitrd(agentdBytes!);
     const runtimeShare = options.runtimeShare ?? new MemoryShare();
+    if (Object.keys(config.scripts).length > 0) {
+      await seedScriptsIntoShare(runtimeShare, config.scripts);
+    }
+
     const shares = new Map<string, ShareBackend>([[RUNTIME_FS_TAG, runtimeShare]]);
     const dirMounts: Array<Record<string, unknown>> = [];
     const fileMounts: Array<Record<string, unknown>> = [];
 
+    // Explicit SandboxMount entries (MemoryShare / OpfsShare / NativeBridgeShare / SingleFileShare).
     for (const mount of options.mounts ?? []) {
       shares.set(mount.tag, mount.share);
       const flags = {
@@ -428,9 +1124,60 @@ export class Sandbox implements AsyncDisposable {
       }
     }
 
+    // Standard `.volume(guestPath, MountBuilder)` mounts.
+    let volMountIdx = 0;
+    for (const vol of config.volumes) {
+      const tag = `vol_${volMountIdx++}`;
+      let share: ShareBackend;
+      if (vol.kind === "named") {
+        if (!vol.name) throw new InvalidConfigError(`named volume mount at ${vol.guest} requires a name`);
+        share = Volume.ensureShare(vol.name, vol.namedMode ?? "ensure-exists");
+      } else if (vol.kind === "owned" || vol.kind === "tmpfs") {
+        share = new MemoryShare();
+      } else if (vol.kind === "bind") {
+        if (!vol.host) throw new InvalidConfigError(`bind mount at ${vol.guest} requires a host path`);
+        if (!options.hostShareResolver) {
+          throw new UnsupportedError(
+            `bind mount "${vol.host}" -> "${vol.guest}" requires a hostShareResolver (provided automatically on native mobile/Node bridges, or use .mount() with MemoryShare/OpfsShare)`,
+          );
+        }
+        share = options.hostShareResolver(vol.host, vol.readonly);
+      } else {
+        throw new UnsupportedError(`volume mount kind "${vol.kind}" is not supported on unkernel`);
+      }
+      shares.set(tag, share);
+      dirMounts.push({
+        tag,
+        guest_path: vol.guest,
+        flags: {
+          readonly: Boolean(vol.readonly || share.readonly),
+          noexec: vol.noexec,
+          nosuid: vol.nosuid,
+          nodev: vol.nodev,
+        },
+      });
+    }
+
+    // Network config & policy wrapping.
+    // On Node (non-browser), enable direct host TCP/UDP networking by default
+    // whenever `config.network.enabled` is true and no explicit `.net(...)` was provided.
+    // When a `NetworkPolicy` is configured and a JS `NetBackend` factory is available,
+    // use it so egress/DNS policy rules are enforced directly.
+    let effectiveNet: NetBackend | NetSpec | undefined = config.network.enabled
+      ? (options.net ??
+        (!isBrowserRuntime()
+          ? config.network.policy && registeredDefaultNetFactory
+            ? registeredDefaultNetFactory()
+            : { kind: "net", backend: { kind: "direct" } }
+          : undefined))
+      : undefined;
+    if (effectiveNet && !isNetSpec(effectiveNet) && config.network.policy) {
+      effectiveNet = wrapNetBackendWithPolicy(effectiveNet, config.network.policy);
+    }
+
     const disks = options.upperDisk ? [rootDisk, options.upperDisk] : [rootDisk];
     const disksAreSpecs = disks.every((d) => isDiskSpec(d));
-    const netIsSpec = options.net === undefined || isNetSpec(options.net);
+    const netIsSpec = effectiveNet === undefined || isNetSpec(effectiveNet);
     const workerCompatible = disksAreSpecs && netIsSpec;
 
     if (options.worker === true && !workerCompatible) {
@@ -443,14 +1190,12 @@ export class Sandbox implements AsyncDisposable {
       if (!netIsSpec) {
         reasons.push('`net` must be a NetSpec (e.g. `{ kind: "net", backend: { kind: "wisp", servers } }`) or omitted');
       }
-      throw new Error(
+      throw new InvalidConfigError(
         `worker: true cannot be used with inline JS callbacks: ${reasons.join("; ")} (set \`.worker(false)\` to run inline)`,
       );
     }
 
     const useWorker = options.worker ?? (isBrowserRuntime() && workerCompatible);
-    const sandboxName = options.name ?? options.hostname ?? "sandbox";
-    const hostname = options.hostname ?? sandboxName;
 
     const cmdlineParts = [
       "console=hvc0",
@@ -463,21 +1208,28 @@ export class Sandbox implements AsyncDisposable {
     if (options.disableAslr ?? true) {
       cmdlineParts.push("microsandbox.aslr=0");
     }
-    if ((options.cpus ?? 1) > 1) {
+    if (config.cpus > 1) {
       cmdlineParts.push("kw.smp=boot");
+    }
+
+    const asyncifyActive = isAsyncifyJspiActive();
+    if (asyncifyActive && config.cpus > 1) {
+      throw new UnsupportedError(
+        "Multi-vCPU (cpus > 1) requires native WebAssembly JSPI (Safari/iOS 27+, Chrome, Firefox); Asyncify fallback mode supports cpus = 1",
+      );
     }
 
     const kernelOpts: CreateKernelOptions & WorkerOption = {
       kernel: options.kernel,
       initrd,
       disks,
-      cpus: options.cpus ?? 1,
-      maxCpus: options.maxCpus,
-      memoryMiB: options.memoryMiB ?? 256,
-      maxMemoryMiB: options.maxMemoryMiB,
-      memory64: options.memory64,
+      cpus: config.cpus,
+      maxCpus: asyncifyActive ? undefined : config.maxCpus,
+      memoryMiB: config.memoryMib,
+      maxMemoryMiB: config.maxMemoryMib,
+      memory64: config.memory64,
       cmdline: isRestore ? undefined : cmdlineParts.join(" "),
-      net: options.net,
+      net: effectiveNet,
       restore: options.restore,
       onProgress: options.onProgress,
       signal: options.signal,
@@ -496,9 +1248,6 @@ export class Sandbox implements AsyncDisposable {
       options.createKernelImpl ??
       ((opts: CreateKernelOptions & WorkerOption) => createKernel(opts));
     const vm = await bootFn(kernelOpts);
-    if (options.onConsole) {
-      vm.onOutput(options.onConsole);
-    }
     if (!vm.vsock) {
       vm.stop();
       throw new Error("unkernel instance has no AF_VSOCK device");
@@ -513,19 +1262,32 @@ export class Sandbox implements AsyncDisposable {
       const transport = new VsockTransport(conn);
 
       if (!isRestore) {
-        const bootstrap = {
+        const bootstrap: Record<string, unknown> = {
           init_failure_ack: true,
           block_root: {
             kind: "oci-erofs",
             lower: "/dev/wda",
             upper: options.upperDisk
               ? { kind: "device", device: "/dev/wdb", fstype: "ext4" }
-              : { kind: "tmpfs", size_mib: options.upperTmpfsSizeMiB ?? 64 },
+              : { kind: "tmpfs", size_mib: options.upperTmpfsSizeMiB ?? config.rootDisk?.sizeMib ?? 64 },
           },
           dir_mounts: dirMounts,
           file_mounts: fileMounts,
-          hostname,
+          hostname: config.hostname,
         };
+        if (effectiveNet) {
+          bootstrap.network = {
+            interface: "eth0",
+            mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            mtu: 1500,
+            ipv4: {
+              address: [10, 0, 2, 15],
+              prefix_len: 24,
+              gateway: [10, 0, 2, 2],
+              dns: [10, 0, 2, 3],
+            },
+          };
+        }
 
         await transport.write(encodeControlFrame("core.bootstrap", bootstrap, 0, 0));
       }
@@ -564,8 +1326,13 @@ export class Sandbox implements AsyncDisposable {
       prefix.set(readyFrameBytes!, prologue.length);
 
       const client = await AgentClient.connectTransport(new PrefixedByteTransport(prefix, transport));
-      return new Sandbox(
-        sandboxName,
+      const id = `sbx-${sandboxIdSeq++}`;
+      const createdAt = new Date();
+      const sandbox = new Sandbox(
+        id,
+        config,
+        options,
+        createdAt,
         vm,
         client,
         readyPayload!,
@@ -573,13 +1340,28 @@ export class Sandbox implements AsyncDisposable {
         useWorker,
         p9Server,
         controlListener,
-        {
-          shell: options.shell ?? "/bin/sh",
-          cwd: options.workdir ?? null,
-          user: options.user ?? null,
-          env: new Map(Object.entries(options.env ?? {})),
-        },
       );
+
+      vm.onOutput((chunk) => {
+        sandbox.appendLog("console", textDecoder.decode(chunk));
+        options.onConsole?.(chunk);
+      });
+
+      if (!isRestore && config.patches.length > 0) {
+        await applyGuestPatches(client, sandbox.fs(), config.patches);
+      }
+
+      sandboxRegistry.set(config.name, {
+        id,
+        name: config.name,
+        options,
+        config,
+        createdAt,
+        sandbox,
+        status: "running",
+      });
+
+      return sandbox;
     } catch (err) {
       controlListener.close();
       await p9Server.close();
@@ -594,6 +1376,21 @@ export class Sandbox implements AsyncDisposable {
       user: this.defaultUser,
       env: this.defaultEnv,
     };
+  }
+
+  private resolveDefaultCommand(): { cmd: string; args: string[] } {
+    const combined = [...(this._config.entrypoint ?? []), ...(this._config.cmd ?? [])];
+    if (combined.length === 0) {
+      throw new NoDefaultCommandError();
+    }
+    return { cmd: combined[0]!, args: combined.slice(1) };
+  }
+
+  private applyDefaultRlimits(builder: ExecOptionsBuilder): ExecOptionsBuilder {
+    for (const rl of this.defaultRlimits) {
+      builder.rlimitRange(rl.resource, rl.soft, rl.hard);
+    }
+    return builder;
   }
 
   // -- Execution (exact match with `microsandbox`) ------------------------
@@ -612,7 +1409,8 @@ export class Sandbox implements AsyncDisposable {
   }
 
   async execStream(cmd: string, args: CommandArgs = []): Promise<ExecHandle> {
-    const builder = new ExecOptionsBuilder().args(args);
+    this.resetIdleTimer();
+    const builder = this.applyDefaultRlimits(new ExecOptionsBuilder()).args(args);
     return startExecStream(this.client, cmd, builder.build(this.execDefaults()));
   }
 
@@ -620,8 +1418,33 @@ export class Sandbox implements AsyncDisposable {
     cmd: string,
     configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
   ): Promise<ExecHandle> {
-    const builder = configure(new ExecOptionsBuilder());
+    this.resetIdleTimer();
+    const builder = configure(this.applyDefaultRlimits(new ExecOptionsBuilder()));
     return startExecStream(this.client, cmd, builder.build(this.execDefaults()));
+  }
+
+  async execDefault(): Promise<ExecOutput> {
+    const { cmd, args } = this.resolveDefaultCommand();
+    return this.exec(cmd, args);
+  }
+
+  async execDefaultWith(
+    configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
+  ): Promise<ExecOutput> {
+    const { cmd, args } = this.resolveDefaultCommand();
+    return this.execWith(cmd, (b) => configure(b.args(args)));
+  }
+
+  async execDefaultStream(): Promise<ExecHandle> {
+    const { cmd, args } = this.resolveDefaultCommand();
+    return this.execStream(cmd, args);
+  }
+
+  async execDefaultStreamWith(
+    configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
+  ): Promise<ExecHandle> {
+    const { cmd, args } = this.resolveDefaultCommand();
+    return this.execStreamWith(cmd, (b) => configure(b.args(args)));
   }
 
   async shell(script: string): Promise<ExecOutput> {
@@ -632,28 +1455,201 @@ export class Sandbox implements AsyncDisposable {
     return this.execStream(this.defaultShell, ["-c", script]);
   }
 
+  // -- Detached jobs (matching `microsandbox`) ----------------------------
+
+  async execDetached(cmd: string, args: CommandArgs = []): Promise<Job> {
+    const handle = await this.execStream(cmd, args);
+    const id = `job-${jobIdSeq++}`;
+    const job = new Job(id, this._runtimeBootId, [cmd, ...args], false, handle);
+    this.jobs.set(id, job);
+    return job;
+  }
+
+  async execDetachedWith(
+    cmd: string,
+    configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
+  ): Promise<Job> {
+    const builder = configure(this.applyDefaultRlimits(new ExecOptionsBuilder()));
+    const built = builder.build(this.execDefaults());
+    const handle = await startExecStream(this.client, cmd, built);
+    const id = `job-${jobIdSeq++}`;
+    const job = new Job(id, this._runtimeBootId, [cmd, ...built.args], built.tty, handle);
+    this.jobs.set(id, job);
+    return job;
+  }
+
+  async getJob(id: string): Promise<Job> {
+    const found = this.jobs.get(id);
+    if (!found) throw new Error(`job "${id}" not found`);
+    return found;
+  }
+
+  async listJobs(): Promise<JobPage> {
+    return this.listJobsWith((b) => b);
+  }
+
+  async listJobsWith(configure: (b: JobListBuilder) => JobListBuilder): Promise<JobPage> {
+    const opts = configure(new JobListBuilder());
+    const all = await Promise.all(Array.from(this.jobs.values(), (j) => j.inspect()));
+    const filtered = opts.includeAll
+      ? all
+      : all.filter((j) => j.state === "starting" || j.state === "running");
+    return { items: filtered.slice(0, opts.pageSize), nextCursor: null };
+  }
+
   // -- Filesystem (exact match with `microsandbox`) -----------------------
 
   fs(): SandboxFsOps {
     return new SandboxFsOps(this.client);
   }
 
-  // -- Lifecycle (matching `microsandbox` + additive unkernel/mobile) -----
+  // -- Observability: info, status, config, logs, metrics, ping, touch ----
 
-  /** Live-resize the number of online guest vCPUs (`1..=maxCpus`) without restarting. */
-  async setCpus(target: number, opts?: { timeout?: number }): Promise<number> {
-    if (!this.vm.setCpus) {
-      throw new Error("unkernel instance does not support live CPU hotplug");
-    }
-    return this.vm.setCpus(target, opts);
+  async info(): Promise<SandboxInfo> {
+    return {
+      id: this.id,
+      name: this.name,
+      status: this._status,
+      runtime: "unkernel",
+      inWorker: this.inWorker,
+      cpus: this._cpus,
+      memoryMib: this._memoryMib,
+      hostname: this._config.hostname,
+      labels: this._config.labels,
+      createdAt: this._createdAt,
+    };
   }
 
-  /** Live-resize guest RAM (`1..=maxMemoryMiB` MiB) via `kwballoon` without restarting. */
+  async status(): Promise<SandboxStatus> {
+    return this._status;
+  }
+
+  async config(): Promise<SandboxConfig> {
+    return this._config;
+  }
+
+  async logs(opts: LogReadOptions = {}): Promise<LogEntry[]> {
+    let entries = this.logBuffer.slice();
+    if (opts.sources && opts.sources.length > 0) {
+      const allowed = new Set(opts.sources);
+      entries = entries.filter((e) => allowed.has(e.source));
+    }
+    if (opts.since !== undefined) {
+      entries = entries.filter((e) => e.timestamp >= opts.since!);
+    }
+    if (opts.tail !== undefined && opts.tail >= 0) {
+      entries = entries.slice(-opts.tail);
+    }
+    return entries;
+  }
+
+  async logStream(opts: LogStreamOptions = {}): Promise<LogStream> {
+    const initial = await this.logs(opts);
+    const stream = new LogStream(initial, () => {
+      this.logStreams.delete(stream);
+    });
+    if (opts.follow ?? true) {
+      this.logStreams.add(stream);
+    } else {
+      stream.close();
+    }
+    return stream;
+  }
+
+  async metrics(): Promise<SandboxMetrics> {
+    const stats = this.vm.stats ? await this.vm.stats() : null;
+    const memLimitBytes = this._memoryMib * 1024 * 1024;
+    return {
+      cpuPercent: 0,
+      vcpuTimeNs: 0,
+      memoryBytes: memLimitBytes,
+      memoryLimitBytes: memLimitBytes,
+      diskReadBytes: Math.round(stats?.block?.bytesRead ?? 0),
+      diskWriteBytes: Math.round(stats?.block?.bytesWritten ?? 0),
+      netRxBytes: Math.round(stats?.net?.rx ?? 0),
+      netTxBytes: Math.round(stats?.net?.tx ?? 0),
+      uptimeMs: Math.round(stats?.uptimeMs ?? Date.now() - this._bootTimeMs),
+      timestampMs: Date.now(),
+    };
+  }
+
+  async metricsStream(intervalMs = 1000): Promise<MetricsStream> {
+    return new MetricsStream(() => this.metrics(), intervalMs);
+  }
+
+  async ping(): Promise<SandboxPingResult> {
+    const start = Date.now();
+    await this.fs().exists("/");
+    return { name: this.name, latencyMs: Date.now() - start };
+  }
+
+  async touch(): Promise<SandboxTouchResult> {
+    this.resetIdleTimer();
+    this._activitySeq++;
+    return { name: this.name, activitySeq: this._activitySeq };
+  }
+
+  // -- Live resize, snapshots, fork & lifecycle ---------------------------
+
+  async setCpus(target: number, opts?: { timeout?: number }): Promise<number> {
+    if (!this.vm.setCpus) {
+      throw new UnsupportedError("unkernel instance does not support live CPU hotplug");
+    }
+    const actual = await this.vm.setCpus(target, opts);
+    this._cpus = actual;
+    return actual;
+  }
+
   async setMemory(targetMiB: number, opts?: { timeout?: number }): Promise<number> {
     if (!this.vm.setMemory) {
-      throw new Error("unkernel instance does not support live memory resize");
+      throw new UnsupportedError("unkernel instance does not support live memory resize");
     }
-    return this.vm.setMemory(targetMiB, opts);
+    const actual = await this.vm.setMemory(targetMiB, opts);
+    this._memoryMib = actual;
+    return actual;
+  }
+
+  async modify(opts: ModifyOptions = {}): Promise<SandboxModificationPlan> {
+    const plan: { cpus?: number; memoryMib?: number } = {};
+    if (opts.cpus !== undefined) {
+      plan.cpus = await this.setCpus(opts.cpus);
+    }
+    if (opts.memory !== undefined) {
+      plan.memoryMib = await this.setMemory(opts.memory);
+    }
+    return plan;
+  }
+
+  async snapshot(group: string): Promise<SnapshotCreateResult> {
+    return this.snapshotWith(group, (o) => o);
+  }
+
+  async snapshotWith(
+    group: string,
+    configure: (options: SnapshotCaptureOptions) => SnapshotCaptureOptions,
+  ): Promise<SnapshotCreateResult> {
+    const opts = configure({ full: true });
+    const storeKey = `snap-${group}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const snap = await this.vm.snapshot();
+    const encoded = encodeSnapshot(snap);
+    const sizeBytes = encoded.length;
+    await this._snapshotStore.save(storeKey, encoded);
+    const snapshot = Snapshot.register(
+      group,
+      this.name,
+      sizeBytes,
+      this._config,
+      this._snapshotStore,
+      storeKey,
+      opts,
+    );
+    return { group, name: snapshot.name, sizeBytes, snapshot };
+  }
+
+  async fork(newName: string): Promise<Sandbox> {
+    const group = `fork-${this.name}-${Date.now()}`;
+    const created = await this.snapshot(group);
+    return Sandbox.restoreFrom(created.snapshot).name(newName).restore();
   }
 
   /**
@@ -663,23 +1659,41 @@ export class Sandbox implements AsyncDisposable {
   async suspend(store: SnapshotStore, id: string): Promise<{ bytes: number }> {
     let savedBytes = 0;
     await this.vm.snapshot({
+      stop: true,
       commit: async (snap) => {
         const encoded = encodeSnapshot(snap);
         savedBytes = encoded.length;
         await store.save(id, encoded);
       },
     });
-    this.stopped = true;
+    this._status = "suspended";
+    this.clearTimers();
+    const rec = sandboxRegistry.get(this.name);
+    if (rec && rec.sandbox === this) rec.status = "suspended";
     this.controlListener.close();
     await this.p9Server.close();
     await this.client.close().catch(() => {});
     return { bytes: savedBytes };
   }
 
+  /** Stop and boot a fresh sandbox with the same configuration. */
+  async restart(): Promise<Sandbox> {
+    await this.stop();
+    return Sandbox.createFromOptions(
+      { ...this._options, restore: undefined, config: { ...this._config, replace: true } },
+      false,
+      { ...this._config, replace: true },
+    );
+  }
+
   /** Gracefully power off the sandbox and release all host listeners. */
   async stop(timeoutMs = 5000): Promise<void> {
-    if (this.stopped) return;
-    this.stopped = true;
+    if (this._status !== "running") return;
+    this._status = "stopped";
+    this.clearTimers();
+    const rec = sandboxRegistry.get(this.name);
+    if (rec && rec.sandbox === this) rec.status = "stopped";
+    for (const stream of this.logStreams) stream.close();
     try {
       const stream = await this.client.openStream(typedMessage("core.shutdown", {}));
       stream.close();
@@ -698,9 +1712,13 @@ export class Sandbox implements AsyncDisposable {
     }
   }
 
-  /** Stop and dispose the sandbox (alias for `stop()`). */
+  /** Stop and remove this sandbox from the registry. */
   async destroy(): Promise<void> {
     await this.stop();
+    const rec = sandboxRegistry.get(this.name);
+    if (rec && rec.sandbox === this) {
+      sandboxRegistry.delete(this.name);
+    }
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

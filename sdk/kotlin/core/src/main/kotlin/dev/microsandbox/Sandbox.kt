@@ -1,0 +1,280 @@
+package dev.microsandbox
+
+import kotlinx.coroutines.runBlocking
+import java.io.Closeable
+
+/**
+ * Running Microsandbox handle matching the full `@microsandbox/unkernel` and
+ * `sdk/MOBILE_PARITY.md` API surface with Kotlin coroutines, [ExecHandle]
+ * (`Flow<ExecEvent>`), and [Closeable].
+ */
+class Sandbox internal constructor(
+    val id: String,
+    val name: String,
+    initialConfig: SandboxConfig,
+    private val engine: SandboxEngine,
+    val agentVersion: String? = null,
+    val inWorker: Boolean = false,
+) : Closeable {
+    private var cachedConfig: SandboxConfig = initialConfig
+
+    // -- Execution -----------------------------------------------------------
+
+    suspend fun exec(cmd: String, args: List<String> = emptyList()): ExecOutput =
+        engine.execRun(id, cmd, args, null)
+
+    suspend fun exec(cmd: String, firstArg: String, vararg moreArgs: String): ExecOutput =
+        exec(cmd, buildList(1 + moreArgs.size) { add(firstArg); addAll(moreArgs) })
+
+    suspend fun execWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): ExecOutput {
+        val built = ExecOptionsBuilder().apply(configure).build()
+        return engine.execRun(id, cmd, built.args, built)
+    }
+
+    suspend fun execStream(cmd: String, args: List<String> = emptyList()): ExecHandle {
+        val session = engine.execStreamStart(id, cmd, args, null)
+        return ExecHandle(session)
+    }
+
+    suspend fun execStream(cmd: String, firstArg: String, vararg moreArgs: String): ExecHandle =
+        execStream(cmd, buildList(1 + moreArgs.size) { add(firstArg); addAll(moreArgs) })
+
+    suspend fun execStreamWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): ExecHandle {
+        val built = ExecOptionsBuilder().apply(configure).build()
+        val session = engine.execStreamStart(id, cmd, built.args, built)
+        return ExecHandle(session)
+    }
+
+    suspend fun execDefault(): ExecOutput = engine.execDefault(id, null)
+
+    suspend fun execDefaultWith(configure: ExecOptionsBuilder.() -> Unit): ExecOutput {
+        val built = ExecOptionsBuilder().apply(configure).build()
+        return engine.execDefault(id, built)
+    }
+
+    suspend fun execDefaultStream(): ExecHandle {
+        val (cmd, args) = resolveDefaultCommand()
+        return execStream(cmd, args)
+    }
+
+    suspend fun execDefaultStreamWith(configure: ExecOptionsBuilder.() -> Unit): ExecHandle {
+        val (cmd, args) = resolveDefaultCommand()
+        return execStreamWith(cmd) {
+            args(args)
+            configure()
+        }
+    }
+
+    suspend fun shell(script: String): ExecOutput =
+        exec(cachedConfig.shell, listOf("-c", script))
+
+    suspend fun shellStream(script: String): ExecHandle =
+        execStream(cachedConfig.shell, listOf("-c", script))
+
+    // -- Detached Jobs -------------------------------------------------------
+
+    suspend fun execDetached(cmd: String, args: List<String> = emptyList()): Job {
+        val info = engine.startJob(id, cmd, args, null)
+        return Job(info.id, engine)
+    }
+
+    suspend fun execDetached(cmd: String, firstArg: String, vararg moreArgs: String): Job =
+        execDetached(cmd, buildList(1 + moreArgs.size) { add(firstArg); addAll(moreArgs) })
+
+    suspend fun execDetachedWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): Job {
+        val built = ExecOptionsBuilder().apply(configure).build()
+        val info = engine.startJob(id, cmd, built.args, built)
+        return Job(info.id, engine)
+    }
+
+    suspend fun getJob(jobId: String): Job {
+        // Validate job exists via inspect.
+        engine.inspectJob(jobId)
+        return Job(jobId, engine)
+    }
+
+    suspend fun listJobs(): JobPage = listJobsWith {}
+
+    suspend fun listJobsWith(configure: JobListBuilder.() -> Unit): JobPage {
+        val builder = JobListBuilder().apply(configure)
+        return engine.listJobs(
+            sandboxId = id,
+            includeAll = builder.includeAll,
+            limit = builder.pageSize,
+            cursor = builder.afterCursor,
+        )
+    }
+
+    // -- Filesystem ----------------------------------------------------------
+
+    fun fs(): SandboxFsOps = SandboxFsOps(id, engine)
+
+    // -- Observability -------------------------------------------------------
+
+    suspend fun info(): SandboxInfo = engine.sandboxInfo(id)
+
+    suspend fun status(): SandboxStatus = engine.sandboxStatus(id)
+
+    /** Return the current sandbox configuration as wire [JsonObject]. */
+    suspend fun configJson(): JsonObject = engine.sandboxConfig(id)
+
+    /** Return the immutable [SandboxConfig] used to construct this sandbox. */
+    fun config(): SandboxConfig = cachedConfig
+
+    suspend fun logs(options: LogReadOptions = LogReadOptions()): List<LogEntry> =
+        engine.sandboxLogs(id, options)
+
+    suspend fun metrics(): SandboxMetrics = engine.sandboxMetrics(id)
+
+    suspend fun ping(): SandboxPingResult = engine.sandboxPing(id)
+
+    suspend fun touch(): SandboxTouchResult = engine.sandboxTouch(id)
+
+    // -- Live Resize, Snapshots, Fork, Suspend & Lifecycle -------------------
+
+    suspend fun modify(options: ModifyOptions): SandboxModificationPlan =
+        engine.sandboxModify(id, options)
+
+    suspend fun setCpus(target: Int): Int =
+        modify(ModifyOptions(cpus = target)).cpus ?: target
+
+    suspend fun setMemory(target: Mebibytes): Int =
+        modify(ModifyOptions(memory = target)).memoryMib ?: target.value
+
+    suspend fun setMemory(targetMiB: Int): Int = setMemory(Mebibytes(targetMiB))
+
+    suspend fun snapshot(group: String): SnapshotCreateResult = snapshotWith(group) {}
+
+    suspend fun snapshotWith(
+        group: String,
+        configure: SnapshotCaptureOptions.() -> Unit,
+    ): SnapshotCreateResult {
+        val opts = SnapshotCaptureOptions().apply(configure)
+        val meta = engine.sandboxSnapshot(id, group, opts)
+        return SnapshotCreateResult(
+            group = meta.group,
+            name = meta.name,
+            sizeBytes = meta.sizeBytes,
+            snapshot = Snapshot(meta, engine),
+        )
+    }
+
+    suspend fun fork(newName: String): Sandbox {
+        val forked = engine.sandboxFork(id, newName)
+        return Sandbox(
+            id = forked.sandboxId,
+            name = forked.name,
+            initialConfig = cachedConfig.copy(name = forked.name, hostname = forked.name),
+            engine = engine,
+            agentVersion = forked.agentVersion,
+            inWorker = forked.inWorker,
+        )
+    }
+
+    /**
+     * Park the sandbox, persist its VM memory snapshot to the native [SnapshotStore]
+     * under [snapshotId], and release guest RAM (essential before Android background
+     * termination / LMK).
+     */
+    suspend fun suspend(snapshotId: String = name): SuspendResult =
+        engine.sandboxSuspend(id, snapshotId)
+
+    /** Gracefully stop and boot a fresh sandbox with the same configuration. */
+    suspend fun restart(): Sandbox {
+        val restarted = engine.sandboxRestart(id)
+        return Sandbox(
+            id = restarted.sandboxId,
+            name = restarted.name,
+            initialConfig = cachedConfig,
+            engine = engine,
+            agentVersion = restarted.agentVersion,
+            inWorker = restarted.inWorker,
+        )
+    }
+
+    suspend fun stop(timeoutMs: Long? = null) {
+        engine.sandboxStop(id, timeoutMs)
+    }
+
+    suspend fun destroy() {
+        engine.sandboxDestroy(id)
+    }
+
+    override fun close() {
+        runBlocking { runCatching { stop() } }
+    }
+
+    private fun resolveDefaultCommand(): Pair<String, List<String>> {
+        val combined = buildList {
+            cachedConfig.entrypoint?.let { addAll(it) }
+            cachedConfig.cmd?.let { addAll(it) }
+        }
+        if (combined.isEmpty()) {
+            throw NoDefaultCommandException()
+        }
+        return combined.first() to combined.drop(1)
+    }
+
+    companion object {
+        fun builder(name: String = "sandbox", engine: SandboxEngine? = null): SandboxBuilder =
+            SandboxBuilder(name = name, _engine = engine)
+
+        suspend fun get(name: String, engine: SandboxEngine? = null): Sandbox {
+            val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            val found = resolved.listSandboxes().items.firstOrNull { it.name == name }
+                ?: throw SandboxNotFoundException(name)
+            return fromInfo(found, resolved)
+        }
+
+        suspend fun getRunning(name: String, engine: SandboxEngine? = null): Sandbox {
+            val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            val found = resolved.listSandboxes().items.firstOrNull { it.name == name }
+                ?: throw SandboxNotFoundException(name)
+            if (found.status != SandboxStatus.RUNNING) {
+                throw SandboxNotRunningException(name)
+            }
+            return fromInfo(found, resolved)
+        }
+
+        internal suspend fun getRunningOrNull(name: String, engine: SandboxEngine): Sandbox? {
+            val found = engine.listSandboxes().items.firstOrNull {
+                it.name == name && it.status == SandboxStatus.RUNNING
+            } ?: return null
+            return fromInfo(found, engine)
+        }
+
+        suspend fun list(engine: SandboxEngine? = null): SandboxPage {
+            val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            return resolved.listSandboxes()
+        }
+
+        suspend fun remove(name: String, engine: SandboxEngine? = null) {
+            val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            resolved.removeSandbox(name)
+        }
+
+        fun restoreFrom(snapshot: Snapshot, engine: SandboxEngine? = null): RestoreBuilder {
+            val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            return RestoreBuilder(snapshot.id, resolved)
+        }
+
+        fun restoreFrom(snapshotNameOrId: String, engine: SandboxEngine? = null): RestoreBuilder {
+            val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            return RestoreBuilder(snapshotNameOrId, resolved)
+        }
+
+        private fun fromInfo(info: SandboxInfo, engine: SandboxEngine): Sandbox = Sandbox(
+            id = info.id,
+            name = info.name,
+            initialConfig = SandboxConfig(
+                name = info.name,
+                cpus = info.cpus,
+                memoryMib = info.memoryMib,
+                hostname = info.hostname,
+                labels = info.labels,
+            ),
+            engine = engine,
+            inWorker = info.inWorker,
+        )
+    }
+}

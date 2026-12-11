@@ -1,16 +1,19 @@
 // Node-specific adapters for `@microsandbox/unkernel/node`:
 // host filesystem 9P share (`NodeFsShare`) and flat VMDK extent BlockDevice.
 
+import { lookup as dnsLookup } from "node:dns/promises";
 import * as fs from "node:fs";
 import { constants as fsConstants } from "node:fs";
 import * as fsp from "node:fs/promises";
+import * as net from "node:net";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { F_RO, openDisk, openDistroDisk, type BlockDevice } from "unkernel";
+import { F_RO, openDisk, openDistroDisk, type BlockDevice, type NetBackend, type NetConnection } from "unkernel";
 
 import { bundledAgentdUrl, registerLocalFileReader } from "./images.js";
 import { LINUX_ERRNO, ShareError } from "./p9-server.js";
 import { Qcow2BlockDevice, type RandomAccessStorage } from "./qcow2.js";
+import { registerDefaultNetBackendFactory } from "./sandbox.js";
 import type { ShareBackend, ShareDirEntry, ShareFileHandle, ShareStat } from "./types.js";
 
 // Allow universal `resolveAgentdBytes` to read `file:` URLs (including the
@@ -19,6 +22,76 @@ registerLocalFileReader(async (url: URL) => {
   const buf = await fsp.readFile(fileURLToPath(url));
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 });
+
+/** Create a direct Node TCP/DNS [`NetBackend`] for `unkernel` sandboxes. */
+export function createNodeDirectNetBackend(): NetBackend {
+  const activeSockets = new Set<net.Socket>();
+  return {
+    async lookup(name: string): Promise<string[]> {
+      const rows = await dnsLookup(name, { all: true, family: 4 });
+      return rows.map((r) => r.address);
+    },
+    connect(addr, events): NetConnection {
+      const sock = net.createConnection({ host: addr.host, port: addr.port });
+      activeSockets.add(sock);
+      let closed = false;
+      sock.once("connect", () => {
+        if (!closed) events.onConnect();
+      });
+      sock.on("data", (chunk: Buffer) => {
+        if (!closed) events.onData(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+      });
+      sock.on("drain", () => {
+        if (!closed) events.onDrain();
+      });
+      sock.on("end", () => {
+        if (!closed) events.onEnd();
+      });
+      sock.on("error", (err) => {
+        if (!closed) {
+          closed = true;
+          activeSockets.delete(sock);
+          events.onClose(err);
+        }
+      });
+      sock.on("close", () => {
+        activeSockets.delete(sock);
+        if (!closed) {
+          closed = true;
+          events.onClose(null);
+        }
+      });
+      return {
+        get buffered(): number {
+          return sock.writableLength;
+        },
+        write(data: Uint8Array): void {
+          if (!closed && !sock.destroyed) sock.write(data);
+        },
+        end(): void {
+          if (!closed && !sock.destroyed) sock.end();
+        },
+        pause(): void {
+          sock.pause();
+        },
+        resume(): void {
+          sock.resume();
+        },
+        destroy(): void {
+          closed = true;
+          activeSockets.delete(sock);
+          sock.destroy();
+        },
+      };
+    },
+    close(): void {
+      for (const s of activeSockets) s.destroy();
+      activeSockets.clear();
+    },
+  };
+}
+
+registerDefaultNetBackendFactory(createNodeDirectNetBackend);
 
 /** Load the staged `agentd-aarch64` binary shipped with this package (Node only). */
 export async function loadBundledAgentd(): Promise<Uint8Array> {

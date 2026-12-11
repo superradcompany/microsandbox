@@ -7,7 +7,7 @@
 
 import type { NetBackend, NetConnection, NetConnectionEvents } from "unkernel";
 import { LINUX_ERRNO, ShareError } from "./p9-server.js";
-import type { ShareBackend, ShareDirEntry, ShareFileHandle, ShareStat } from "./types.js";
+import type { ShareBackend, ShareDirEntry, ShareFileHandle, ShareStat, SnapshotStore } from "./types.js";
 
 /** One JSON-serializable RPC request sent from WebView JS to the native host. */
 export interface NativeBridgeRequest {
@@ -252,5 +252,25 @@ export function createNativeBridgeShare(
     mkdir: (parts, mode) => bridge.call<void>("fs.mkdir", { shareId, parts, mode }),
     unlink: (parts, isDir) => bridge.call<void>("fs.unlink", { shareId, parts, isDir }),
     rename: (oldParts, newParts) => bridge.call<void>("fs.rename", { shareId, oldParts, newParts }),
+  };
+}
+
+/**
+ * Create a [`SnapshotStore`] backed by native mobile disk storage over
+ * [`NativeBridgeClient`] (`store.save`, `store.load`, `store.remove`), avoiding
+ * WebView OPFS quota eviction.
+ */
+export function createNativeBridgeSnapshotStore(bridge: NativeBridgeClient): SnapshotStore {
+  return {
+    async save(id: string, encoded: Uint8Array): Promise<void> {
+      await bridge.call("store.save", { id, data: toBase64(encoded) });
+    },
+    async load(id: string): Promise<Uint8Array | null> {
+      const res = await bridge.call<{ data?: string | null }>("store.load", { id });
+      return typeof res.data === "string" ? fromBase64(res.data) : null;
+    },
+    async remove(id: string): Promise<void> {
+      await bridge.call("store.remove", { id });
+    },
   };
 }

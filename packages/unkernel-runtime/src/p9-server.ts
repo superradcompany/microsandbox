@@ -669,10 +669,17 @@ function hashPath(parts: readonly string[]): bigint {
   return h === 0n ? 1n : h;
 }
 
+function normalizePosixMode(st: ShareStat): number {
+  const raw = st.mode ?? (st.kind === "dir" ? 0o755 : 0o644);
+  if ((raw & 0o170000) !== 0) return raw;
+  const typeBits = st.kind === "dir" ? 0o040000 : st.kind === "symlink" ? 0o120000 : 0o100000;
+  return typeBits | (raw & 0o7777);
+}
+
 function qidFromShareStat(st: ShareStat, parts: readonly string[]) {
   const type = st.kind === "dir" ? QTDIR : st.kind === "symlink" ? QTSYMLINK : QTFILE;
   const version = Math.floor(st.mtimeMs) >>> 0;
-  const path = st.ino ?? hashPath(parts);
+  const path = st.ino !== undefined ? BigInt(st.ino) : hashPath(parts);
   return { type, version, path };
 }
 
@@ -779,7 +786,7 @@ async function handleP9Connection(conn: VsockConnection, sharesByTag: Map<string
           const w = new P9Writer(Tgetattr + 1, tag, 256);
           w.u64(reqMask & 0x0000_07ffn);
           w.qid(qidFromShareStat(st, entry.parts));
-          w.u32(st.mode);
+          w.u32(normalizePosixMode(st));
           w.u32(st.uid ?? 0);
           w.u32(st.gid ?? 0);
           w.u64(st.kind === "dir" ? 2n : 1n);

@@ -1,0 +1,10 @@
+.DS_Store
+/.build
+Examples/*/.build
+Examples/*/WebViewBundle
+/Packages
+xcuserdata/
+DerivedData/
+.swiftpm/configuration/registries.json
+.swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
+.netrc
