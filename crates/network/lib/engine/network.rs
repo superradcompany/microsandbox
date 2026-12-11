@@ -388,7 +388,7 @@ impl SmoltcpNetwork {
         };
         let gateway_ipv6 = guest_ipv6.map(gateway_from_guest_ipv6);
 
-        let tcp_nagle = config.tcp.nagle.unwrap_or(false);
+        let tcp_nagle = config.tcp_nagle.unwrap_or(false);
         if tcp_nagle {
             tracing::info!("Nagle enabled for guest-facing TCP relays");
         }

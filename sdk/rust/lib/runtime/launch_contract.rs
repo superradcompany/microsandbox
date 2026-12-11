@@ -119,7 +119,7 @@ impl LaunchContract {
             require_tcp_accept_queue_size(msb_path).await?;
         }
 
-        if self.machine && network.tcp.nagle == Some(true) {
+        if self.machine && network.tcp_nagle == Some(true) {
             require_tcp_nagle(msb_path).await?;
         }
 
@@ -199,8 +199,8 @@ impl LaunchContract {
         if network.tcp_accept_queue_size.is_some() {
             return unsupported("TCP accept queue size");
         }
-        if network.tcp.nagle == Some(true) {
-            return unsupported("network.tcp.nagle");
+        if network.tcp_nagle == Some(true) {
+            return unsupported("network.tcp_nagle");
         }
         if let Some(limit) = network.max_tcp_connections {
             let Some(cap) = limit.cap() else {
@@ -429,7 +429,7 @@ impl LaunchContract {
             if let Some(fields) = network.as_object_mut() {
                 fields.remove("max_udp_connections");
                 fields.remove("tcp_accept_queue_size");
-                fields.remove("tcp");
+                fields.remove("tcp_nagle");
             }
             // Pin the previous default at the boundary; omission on the current contract
             // intentionally has a different meaning and must not broaden an old launch.
@@ -1111,7 +1111,7 @@ async fn require_tcp_nagle(path: &Path) -> MicrosandboxResult<()> {
     require_capability(
         path,
         |capabilities| capabilities.tcp_nagle,
-        "network.tcp.nagle",
+        "network.tcp_nagle",
     )
     .await
 }
@@ -2202,13 +2202,13 @@ mod tests {
             .await
             .unwrap();
 
-        network.tcp.nagle = Some(false);
+        network.tcp_nagle = Some(false);
         machine
             .require_network_capabilities(&dir.path().join("no-probe"), &network)
             .await
             .unwrap();
 
-        network.tcp.nagle = Some(true);
+        network.tcp_nagle = Some(true);
         let probe_fail = script(dir.path(), "probe-fail-tcp-nagle", "exit 1");
         assert!(
             machine
@@ -2226,7 +2226,7 @@ mod tests {
                 .require_network_capabilities(&path, &network)
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("network.tcp.nagle"), "{error}");
+            assert!(error.to_string().contains("network.tcp_nagle"), "{error}");
         }
 
         let path = script(
@@ -3859,15 +3859,12 @@ mod protocol {
     #[cfg(feature = "net")]
     #[test]
     fn legacy_codec_refuses_tcp_nagle_settings() {
-        use microsandbox_network::{
-            ResolvedNetworkConfig,
-            config::{NetworkConfig, TcpConfig},
-        };
+        use microsandbox_network::{ResolvedNetworkConfig, config::NetworkConfig};
 
         let config = LaunchConfig {
             network: Some(ResolvedNetworkConfig::new(
                 NetworkConfig {
-                    tcp: TcpConfig { nagle: Some(true) },
+                    tcp_nagle: Some(true),
                     ..Default::default()
                 },
                 None,
@@ -3886,7 +3883,7 @@ mod protocol {
         };
         assert_eq!(
             serde_json::from_slice::<Value>(&encode_bytes(&config, current).unwrap()).unwrap()["network"]
-                ["config"]["tcp"]["nagle"],
+                ["config"]["tcp_nagle"],
             json!(true)
         );
         let default = LaunchConfig {
@@ -3898,7 +3895,7 @@ mod protocol {
             !serde_json::from_slice::<Value>(&encoded_default).unwrap()["network"]["config"]
                 .as_object()
                 .unwrap()
-                .contains_key("tcp")
+                .contains_key("tcp_nagle")
         );
     }
 

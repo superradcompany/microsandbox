@@ -394,11 +394,11 @@ pub struct SandboxConfig {
     #[serde(skip)]
     pub(crate) launch_cmd_before_override: Option<Option<Vec<String>>>,
 
-    /// Caller's `spec.network.tcp` before a host `network.tcp.*` override was applied.
+    /// Caller's `spec.network.tcp_nagle` before a host `network.tcp.nagle` override was applied.
     /// Restored by [`Self::clone_for_persistence`] so removing a host override restores
     /// the caller's choice on the next restart.
     #[serde(skip)]
-    pub(crate) network_tcp_before_host_override: Option<microsandbox_types::TcpConfig>,
+    pub(crate) network_tcp_nagle_before_host_override: Option<Option<bool>>,
 
     /// Whether image-init routing consumed the requested boot workload.
     #[serde(skip)]
@@ -920,8 +920,8 @@ impl SandboxConfig {
         config.restore_boot_overrides = Default::default();
         config.launch_intent = LaunchIntent::None;
         config.launch_cmd_before_override = None;
-        if let Some(tcp) = config.network_tcp_before_host_override.take() {
-            config.spec.network.tcp = tcp;
+        if let Some(tcp_nagle) = config.network_tcp_nagle_before_host_override.take() {
+            config.spec.network.tcp_nagle = tcp_nagle;
         }
         config.init_owns_workload = false;
         if config.init_workload_arg_count > 0 {
@@ -1586,7 +1586,7 @@ impl Default for SandboxConfig {
             restore_boot_overrides: Default::default(),
             launch_intent: LaunchIntent::None,
             launch_cmd_before_override: None,
-            network_tcp_before_host_override: None,
+            network_tcp_nagle_before_host_override: None,
             init_owns_workload: false,
             init_workload_arg_count: 0,
         }
