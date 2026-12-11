@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use nix::mount::{self, MntFlags, MsFlags};
@@ -18,10 +18,21 @@ use nix::mount::{self, MntFlags, MsFlags};
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-/// Budget for the whole teardown pass.
+/// Hard safety cap for the initial `sync(2)` before poweroff.
 ///
-/// Must stay comfortably inside `microsandbox_protocol::NORMAL_SHUTDOWN_FLUSH_TIMEOUT` (2s): the host hard-kills the VMM when that window expires, so a
-/// slow teardown would turn a graceful stop into the very unclean shutdown it is trying to prevent.
+/// Generous enough for heavy dirty block caches (such as Docker-in-guest workloads during
+/// graceful `Stop`) to flush cleanly, while guaranteeing a wedged superblock cannot hang PID 1
+/// indefinitely. The combined teardown deadline below is still anchored at entry, so if the
+/// initial sync consumes the teardown budget, mount work and the final sync are skipped
+/// immediately rather than extending past the host's 2s `NORMAL_SHUTDOWN_FLUSH_TIMEOUT`.
+const INITIAL_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Combined budget for the teardown pass (initial sync + process quiescing + mount teardown +
+/// final sync), measured from entry.
+///
+/// Must stay comfortably inside `microsandbox_protocol::NORMAL_SHUTDOWN_FLUSH_TIMEOUT` (2s) so
+/// host-triggered shutdowns (startup-command exit, idle shutdown, parent watchdog) let the guest
+/// reach `reboot(RB_POWER_OFF)` cleanly.
 const TEARDOWN_DEADLINE: Duration = Duration::from_millis(1000);
 
 /// Sub-budget for waiting on killed processes to exit and release their open files.
@@ -96,32 +107,116 @@ pub fn register_upper_fs(path: &str) {
 /// `kill_remaining_processes` should be true only when agentd is PID 1 and about to power the kernel off: lingering processes with write-open files
 /// would otherwise make every read-only remount fail with `EBUSY`. Never fails — the caller must proceed to poweroff regardless.
 pub fn teardown_filesystems(kill_remaining_processes: bool) {
-    let deadline = Instant::now() + TEARDOWN_DEADLINE;
-
-    // SAFETY: sync(2) has no failure modes and takes no arguments.
-    unsafe { libc::sync() };
-
-    if kill_remaining_processes {
-        quiesce_processes(deadline);
-    }
-
-    match std::fs::read_to_string("/proc/self/mounts") {
-        Ok(table) => {
-            for mount_point in teardown_plan(&table) {
-                if Instant::now() >= deadline {
-                    eprintln!("agentd: teardown: deadline reached, skipping remaining mounts");
-                    break;
-                }
-                detach_or_remount_readonly(&mount_point.path);
+    teardown_sequence(
+        INITIAL_SYNC_TIMEOUT,
+        TEARDOWN_DEADLINE,
+        || {
+            // SAFETY: sync(2) has no failure modes and takes no arguments.
+            unsafe { libc::sync() };
+        },
+        move |deadline| {
+            if kill_remaining_processes {
+                quiesce_processes(deadline);
             }
-        }
-        Err(err) => eprintln!("agentd: teardown: failed to read /proc/self/mounts: {err}"),
+
+            match std::fs::read_to_string("/proc/self/mounts") {
+                Ok(table) => {
+                    for mount_point in teardown_plan(&table) {
+                        if Instant::now() >= deadline {
+                            eprintln!(
+                                "agentd: teardown: deadline reached, skipping remaining mounts"
+                            );
+                            break;
+                        }
+                        detach_or_remount_readonly(&mount_point.path);
+                    }
+                }
+                Err(err) => eprintln!("agentd: teardown: failed to read /proc/self/mounts: {err}"),
+            }
+
+            remount_upper_readonly(deadline);
+        },
+        || {
+            // SAFETY: sync(2) has no failure modes and takes no arguments.
+            unsafe { libc::sync() };
+        },
+    );
+}
+
+/// Runs the teardown stages under hard wall-clock timeouts so PID 1 always returns to
+/// `reboot(RB_POWER_OFF)` even if `sync(2)`, `umount2(2)`, or `mount(2)` blocks in the kernel.
+///
+/// `teardown_budget` is anchored at entry (matching `TEARDOWN_DEADLINE`): if the initial sync
+/// already consumed it, mount teardown and the final sync are skipped immediately instead of
+/// adding a second budget on top of the host shutdown window.
+fn teardown_sequence<FInitialSync, FWork, FFinalSync>(
+    initial_sync_timeout: Duration,
+    teardown_budget: Duration,
+    initial_sync: FInitialSync,
+    work: FWork,
+    final_sync: FFinalSync,
+) where
+    FInitialSync: FnOnce() + Send + 'static,
+    FWork: FnOnce(Instant) + Send + 'static,
+    FFinalSync: FnOnce() + Send + 'static,
+{
+    let teardown_deadline = Instant::now() + teardown_budget;
+
+    if !run_with_timeout(initial_sync_timeout, initial_sync) {
+        eprintln!(
+            "agentd: teardown: initial sync deadline reached, skipping teardown and proceeding to poweroff"
+        );
+        return;
     }
 
-    remount_upper_readonly(deadline);
+    let Some(remaining) = teardown_deadline.checked_duration_since(Instant::now()) else {
+        eprintln!(
+            "agentd: teardown: deadline reached after initial sync, skipping mounts and final sync"
+        );
+        return;
+    };
+    if remaining.is_zero() {
+        eprintln!(
+            "agentd: teardown: deadline reached after initial sync, skipping mounts and final sync"
+        );
+        return;
+    }
 
-    // SAFETY: sync(2) has no failure modes and takes no arguments.
-    unsafe { libc::sync() };
+    let completed = run_with_timeout(remaining, move || {
+        work(teardown_deadline);
+        if Instant::now() >= teardown_deadline {
+            eprintln!("agentd: teardown: deadline reached, skipping final sync");
+            return;
+        }
+        final_sync();
+    });
+
+    if !completed {
+        eprintln!("agentd: teardown: deadline reached, proceeding to poweroff");
+    }
+}
+
+/// Runs a blocking teardown step on a detached helper thread bounded by `timeout`.
+///
+/// Because `agentd` is PID 1 about to power the kernel off, abandoning a thread blocked in an
+/// uninterruptible kernel syscall is safe and prevents the VM from hanging forever in `draining`.
+fn run_with_timeout<F>(timeout: Duration, op: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    match std::thread::Builder::new()
+        .name("teardown-step".to_string())
+        .spawn(move || {
+            op();
+            let _ = tx.send(());
+        }) {
+        Ok(_) => rx.recv_timeout(timeout).is_ok(),
+        Err(err) => {
+            eprintln!("agentd: teardown: failed to spawn bounded worker: {err}");
+            false
+        }
+    }
 }
 
 /// Parses `/proc/self/mounts` into the teardown order: real filesystems only, reversed so children are handled before their parents and the root
@@ -320,5 +415,155 @@ tmpfs /tmp tmpfs rw,nosuid,nodev,relatime,mode=1777 0 0
         let plan = teardown_plan("garbage\n\n/dev/vda\n/dev/vdb /ok ext4 rw 0 0\n");
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].path, Path::new("/ok"));
+    }
+
+    #[test]
+    fn sequence_runs_all_steps_within_budget() {
+        use std::sync::{Arc, Mutex};
+
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let e1 = Arc::clone(&events);
+        let e2 = Arc::clone(&events);
+        let e3 = Arc::clone(&events);
+
+        teardown_sequence(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            move || e1.lock().unwrap().push("initial_sync"),
+            move |_deadline| e2.lock().unwrap().push("work"),
+            move || e3.lock().unwrap().push("final_sync"),
+        );
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["initial_sync", "work", "final_sync"]
+        );
+    }
+
+    #[test]
+    fn sequence_skips_final_sync_when_teardown_deadline_reached() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let final_sync_called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&final_sync_called);
+
+        let started = Instant::now();
+        teardown_sequence(
+            Duration::from_secs(1),
+            Duration::from_millis(30),
+            || {},
+            |_deadline| {
+                std::thread::sleep(Duration::from_millis(80));
+            },
+            move || {
+                called_clone.store(true, Ordering::SeqCst);
+            },
+        );
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "teardown must return promptly once budget expires"
+        );
+        // Wait briefly for the worker thread to finish `work` and verify it skipped `final_sync`.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !final_sync_called.load(Ordering::SeqCst),
+            "final sync must not run after the teardown deadline expired"
+        );
+    }
+
+    #[test]
+    fn sequence_bounds_hanging_final_sync() {
+        let (_hold_tx, hold_rx) = mpsc::channel::<()>();
+        let started = Instant::now();
+
+        teardown_sequence(
+            Duration::from_secs(1),
+            Duration::from_millis(40),
+            || {},
+            |_deadline| {},
+            move || {
+                let _ = hold_rx.recv();
+            },
+        );
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "hanging final sync must not block teardown past its budget"
+        );
+    }
+
+    #[test]
+    fn sequence_bounds_hanging_initial_sync_and_skips_later_steps() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (_hold_tx, hold_rx) = mpsc::channel::<()>();
+        let work_called = Arc::new(AtomicBool::new(false));
+        let work_clone = Arc::clone(&work_called);
+        let final_sync_called = Arc::new(AtomicBool::new(false));
+        let final_clone = Arc::clone(&final_sync_called);
+
+        let started = Instant::now();
+        teardown_sequence(
+            Duration::from_millis(40),
+            Duration::from_secs(1),
+            move || {
+                let _ = hold_rx.recv();
+            },
+            move |_deadline| {
+                work_clone.store(true, Ordering::SeqCst);
+            },
+            move || {
+                final_clone.store(true, Ordering::SeqCst);
+            },
+        );
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "hanging initial sync must not block teardown past its budget"
+        );
+        assert!(!work_called.load(Ordering::SeqCst));
+        assert!(!final_sync_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn sequence_skips_mount_work_and_final_sync_when_initial_sync_exceeds_teardown_budget() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let work_called = Arc::new(AtomicBool::new(false));
+        let work_clone = Arc::clone(&work_called);
+        let final_sync_called = Arc::new(AtomicBool::new(false));
+        let final_clone = Arc::clone(&final_sync_called);
+
+        let started = Instant::now();
+        teardown_sequence(
+            Duration::from_secs(1),
+            Duration::from_millis(30),
+            || {
+                std::thread::sleep(Duration::from_millis(60));
+            },
+            move |_deadline| {
+                work_clone.store(true, Ordering::SeqCst);
+            },
+            move || {
+                final_clone.store(true, Ordering::SeqCst);
+            },
+        );
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "teardown must return immediately after a slow initial sync exhausts the teardown budget"
+        );
+        assert!(!work_called.load(Ordering::SeqCst));
+        assert!(!final_sync_called.load(Ordering::SeqCst));
     }
 }
