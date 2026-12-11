@@ -848,6 +848,12 @@ jobs:
             modern_lifecycle_lock_release_still_waits_for_recorded_process_exit
           cargo +stable test --no-default-features --features local,net -p microsandbox --test secret_auto_store --target ${{ matrix.rust_target }}
 
+      - name: Test vsock named-pipe relay
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo +stable test -p microsandbox-vsock --target ${{ matrix.rust_target }}
+
       - name: Test Windows DNS resolver and strict UDP egress
         shell: pwsh
         run: |
