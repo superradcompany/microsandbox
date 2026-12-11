@@ -97,24 +97,110 @@ Key behavioral changes:
 
 `Snapshot` now represents a snapshot history, while `Checkpoint` represents one immutable capture (existing checkpoint IDs still work).
 
-| Lookup | TypeScript / Python / Ruby | Rust | Go |
-| --- | --- | --- | --- |
-| History by name | `ctx.snapshots.get(name)` | `ctx.snapshots().get(name).await?` | `provider.Snapshots().Get(ctx, name)` |
-| Capture by ID | `ctx.checkpoints.get(id)` | `ctx.checkpoints().get(id).await?` | `provider.Checkpoints().Get(ctx, id)` |
+<CodeGroup>
+```typescript TypeScript
+const history = await ctx.snapshots.get(name);
+const capture = await ctx.checkpoints.get(id);
+```
 
-In Go, update individual artifact types from `*microsandbox.Snapshot` to `*microsandbox.Checkpoint`. On the CLI, create histories with `msb snapshot create` and append captures with `msb snapshot checkpoint`. See [Snapshot commands](/cli/snapshot-commands).
+```rust Rust
+let history = ctx.snapshots().get(name).await?;
+let capture = ctx.checkpoints().get(id).await?;
+```
+
+```python Python
+history = await ctx.snapshots.get(name)
+capture = await ctx.checkpoints.get(id)
+```
+
+```go Go
+history, err := provider.Snapshots().Get(ctx, name)
+capture, err := provider.Checkpoints().Get(ctx, id) // *microsandbox.Checkpoint
+```
+
+```ruby Ruby
+history = ctx.snapshots.get(name)
+capture = ctx.checkpoints.get(id)
+```
+</CodeGroup>
+
+On the CLI, create histories with `msb snapshot create` and append captures with `msb snapshot checkpoint`. See [Snapshot commands](/cli/snapshot-commands).
 
 ### Typed values and timeouts
 
 Unrecognized job log filters (outside `stdout`, `stderr`, `output`, `stdin_error`) now raise a validation error. Lifetime (`max_duration`) and idle limits must be non-negative whole seconds.
 
-| SDK | Typed value updates | Timeout / lifetime updates |
-| --- | --- | --- |
-| **TypeScript** | `volume.kind` returns `"dir" \| "disk"`; narrow pull policies, log levels, and log filters. | Rename `maxDuration` to `maxDurationSeconds`, `idleTimeout` to `idleTimeoutSeconds`, and exec `timeout` to `timeoutMilliseconds`. |
-| **Rust** | Match `snapshot.state_kind()` against `SnapshotStateKind`; use `JobOutputSource` for job logs. | Pass `Duration` (whole seconds) to `max_duration` and `idle_timeout`. |
-| **Python** | `info()["status"]`, `context.kind`, and `volume.info()["kind"]` return typed enums (`SandboxStatus`, `ContextKind`, `VolumeKind`, `JobState`). | Pass numeric seconds or `datetime.timedelta` (whole seconds for lifetime/idle limits). |
-| **Go** | Use `JobStateRunning`, `JobOutputSource`, and named string types for dispositions/outcomes. | Keep `time.Duration`; sub-second lifetime/idle limits fail with `ErrInvalidConfig`. |
-| **Ruby** | Status, kinds, job tags, and log sources return symbols (`sb.status == :running`). Use `job.info` for live metadata. | Existing numeric second limits apply. |
+<Tabs>
+<Tab title="TypeScript">
+
+- `volume.kind` returns `"dir" | "disk"`. Narrow dynamic pull policies, log levels, and job log filters before passing them to the SDK.
+- Rename `maxDuration` to `maxDurationSeconds`, `idleTimeout` to `idleTimeoutSeconds`, and exec `timeout` to `timeoutMilliseconds`.
+
+```typescript
+const sb = await Sandbox.builder("worker")
+  .image("python")
+  .maxDurationSeconds(60)
+  .idleTimeoutSeconds(30)
+  .create();
+```
+
+</Tab>
+<Tab title="Rust">
+
+- Match `snapshot.state_kind()` against `SnapshotStateKind` (`File` or `Checkpoint`) and pass `JobOutputSource` for job log filters.
+- Pass whole-second `Duration` values to `max_duration` and `idle_timeout` on create and restore builders.
+
+```rust
+let sb = Sandbox::builder("worker")
+    .image("python")
+    .max_duration(Duration::from_secs(60))
+    .idle_timeout(Duration::from_secs(30))
+    .create()
+    .await?;
+```
+
+</Tab>
+<Tab title="Python">
+
+- `(await sb.info())["status"]`, `context.kind`, and `(await volume.info())["kind"]` return typed enums (`SandboxStatus`, `ContextKind`, `VolumeKind`, `JobState`).
+- Pass numeric seconds or `datetime.timedelta` (whole seconds for lifetime and idle limits).
+
+```python
+from datetime import timedelta
+
+sb = await Sandbox.create("worker", image="python", max_duration=60)
+output = await sb.exec("echo", ["ready"], timeout=timedelta(milliseconds=500))
+```
+
+</Tab>
+<Tab title="Go">
+
+- Use `JobStateRunning`, `JobOutputSource`, and named string types for progress phases, modification dispositions, and resize outcomes.
+- Keep `time.Duration` for timeouts; sub-second lifetime or idle limits now fail with `ErrInvalidConfig`.
+
+```go
+sb, err := microsandbox.CreateSandbox(
+    ctx,
+    "worker",
+    microsandbox.WithImage("python"),
+    microsandbox.WithMaxDuration(60*time.Second),
+)
+```
+
+</Tab>
+<Tab title="Ruby">
+
+- Status, kinds, job tags, and log sources return symbols (`sb.status == :running`). Use `job.info` for live metadata.
+- Existing numeric second limits apply.
+
+```ruby
+if sb.status == :running
+  puts sb.info.fetch("status")
+end
+```
+
+</Tab>
+</Tabs>
 
 ## Smaller SDK packages (optional)
 
