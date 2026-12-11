@@ -590,6 +590,9 @@ await sandbox.modify({ env: { MODE: "prod" }, policy: "restart" });
 // Grow the owned OCI root disk while it is running
 await sandbox.modify({ rootDiskSize: 8192 });
 
+// Grow a sandbox-owned disk volume; a running sandbox restarts for it
+await sandbox.modify({ volumeSizes: { "/data": 20480 }, policy: "restart" });
+
 // Add or rotate a host-environment secret; restart if it is newly added
 await sandbox.modify({
   secrets: {
@@ -611,6 +614,8 @@ After a successful apply, this sandbox object uses the config the running VM now
 `cpus` and `memory` resize live within the [`maxCpus`](#sandboxbuilder-maxcpus) / [`maxMemory`](#sandboxbuilder-maxmemory) ceilings; raising a ceiling requires a restart.
 
 `rootDiskSize` grows owned managed and flat ext4 roots live, including checkpoint-backed roots. Tmpfs root disks can change in either direction on the next boot. User-supplied disk images are rejected.
+
+`volumeSizes` grows sandbox-owned disk volumes while the sandbox is stopped. A running sandbox needs the `"restart"` policy; `"next_start"` is refused for it. See [Grow a private disk volume](/sandboxes/tuning#owned-volume-growth).
 
 Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
@@ -2691,6 +2696,12 @@ Mounts to add, built with `MountBuilder`; replaces a mount at the same guest pat
 `string[]`
 
 Guest paths whose mounts are removed; applies on restart or next start
+
+#### <span className="msb-hn">volumeSizes</span>
+
+`Record<string, number>`
+
+New capacities in MiB for sandbox-owned disk volumes, keyed by guest path. Grow-only; applies while the sandbox is stopped, or with a restart
 
 #### <span className="msb-hn">policy</span>
 

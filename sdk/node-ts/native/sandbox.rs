@@ -1367,7 +1367,7 @@ pub(crate) fn configure_modify(
     builder: microsandbox::sandbox::SandboxModificationBuilder,
     options: Option<&SandboxModifyOptions>,
 ) -> Result<microsandbox::sandbox::SandboxModificationBuilder> {
-    use microsandbox::sandbox::{EnvVar, SandboxModificationPatch};
+    use microsandbox::sandbox::{EnvVar, SandboxModificationPatch, VolumeSizePatch};
 
     let Some(options) = options else {
         return Ok(builder);
@@ -1410,6 +1410,16 @@ pub(crate) fn configure_modify(
         .map(|mount| mount.into_core())
         .collect::<Result<Vec<_>>>()?;
 
+    // A map has no order; sort so identical options always produce the same plan.
+    let mut volume_sizes: Vec<_> = options
+        .volume_sizes_mib
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(guest, size_mib)| VolumeSizePatch { guest, size_mib })
+        .collect();
+    volume_sizes.sort_by(|a, b| a.guest.cmp(&b.guest));
+
     let patch = SandboxModificationPatch {
         cpus: options.cpus.map(cpu_count_u8).transpose()?,
         max_cpus: options.max_cpus.map(cpu_count_u8).transpose()?,
@@ -1428,6 +1438,7 @@ pub(crate) fn configure_modify(
         secrets_remove: options.secrets_remove.clone().unwrap_or_default(),
         mounts,
         mounts_remove: options.mounts_remove.clone().unwrap_or_default(),
+        volume_sizes,
         ports: options
             .ports
             .as_deref()
@@ -1494,6 +1505,12 @@ pub fn supports_port_modification() -> bool {
 /// Whether this native library applies secret policy fields in modify specs.
 #[napi]
 pub fn supports_secret_policy_modification() -> bool {
+    true
+}
+
+/// Whether this native library grows sandbox-owned disk volumes in modify.
+#[napi]
+pub fn supports_volume_size_modification() -> bool {
     true
 }
 

@@ -41,6 +41,7 @@ use crate::db::entity::{
 use crate::error::{Operation, UnsupportedReason};
 use crate::runtime::SpawnMode;
 use crate::runtime::launch_contract::{validate_runtime_config, validate_runtime_workdir};
+use crate::runtime::owned_volumes;
 use crate::runtime::spawn::{
     DiskReservations, probe_added_disks, reserve_added_disks, validate_disk_attachments,
 };
@@ -56,7 +57,7 @@ use super::{
     ModificationPolicy, ModificationWarning, PlannedChange, ResourceConvergenceState, ResourceKind,
     ResourceResizeStatus, SandboxModificationBuilder, SandboxModificationPatch,
     SandboxModificationPlan, SandboxModificationResult, SecretChangeKind, SecretModificationPatch,
-    SecretSource,
+    SecretSource, VolumeSizePatch,
 };
 use crate::sandbox::{
     Sandbox, SandboxConfig, SandboxRecord, SandboxStatus, validate_volume_mounts,
@@ -88,6 +89,10 @@ const UPPER_LIVE_RESIZE_UNAVAILABLE: &str =
     "the mounted upper filesystem cannot be resized while the sandbox is running";
 const UPPER_GROWS_ON_NEXT_START: &str =
     "the upper.ext4 file grows during the next start's pre-boot preparation";
+const OWNED_DISK_LIVE_RESIZE_UNAVAILABLE: &str =
+    "a mounted owned disk volume cannot be resized while the sandbox is running";
+/// Bound on waiting for a runtime that just stopped to release its owned disks.
+const OWNED_DISK_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const FUTURE_EXECS_ONLY: &str =
     "applies to future execs only; running processes keep their current environment";
 const LIVE_EXEC_DEFAULTS_NEW_COMMANDS_ONLY: &str = "applies to commands started from now on; running processes, PID 1 and its services, and the startup command keep their current values";
@@ -97,6 +102,7 @@ const TLS_FIELD: &str = "tls";
 const TLS_INTERCEPTION_REQUIRES_RESTART: &str =
     "TLS-identity secrets require interception, which cannot be enabled on a running sandbox";
 const ROOT_DISK_FIELD: &str = "root_disk_size";
+const VOLUME_SIZE_FIELD: &str = "volume_size";
 const ENV_FIELD: &str = "env";
 const LABEL_FIELD: &str = "label";
 const WORKDIR_FIELD: &str = "workdir";
@@ -117,6 +123,15 @@ struct MountDelta {
     kind: ChangeKind,
     before: Option<String>,
     after: Option<String>,
+}
+
+/// One requested owned disk growth, resolved against the saved mounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedDiskGrowth {
+    /// Guest path as the mount saved it, which is what names the disk's storage.
+    guest: String,
+    current_mib: u32,
+    target_mib: u32,
 }
 
 /// The lifecycle state required by a desired-configuration save.
@@ -226,6 +241,8 @@ impl SandboxConfig {
             // Mounts are validated and recorded by apply_mount_patch_to_config.
             mounts: _,
             mounts_remove: _,
+            // Resolved against the saved mounts below.
+            volume_sizes: _,
         } = patch;
 
         let mut result = crate::sandbox::SandboxConfigPatch::new();
@@ -306,6 +323,12 @@ impl SandboxConfig {
         if !ports.is_empty() || !ports_remove.is_empty() {
             // The planner validated the complete resulting set before mutation.
             spec.network.ports = Some(ports::desired(self, patch));
+        }
+
+        // The planner refused every volume size that does not grow an owned disk.
+        let growths = owned_disk_growths(&self.spec.mounts, patch);
+        if !growths.is_empty() {
+            spec.mounts = Some(grown_mounts(&self.spec.mounts, &growths));
         }
 
         result
@@ -482,6 +505,7 @@ pub(super) async fn dry_run(
     );
     let restart_required =
         preflight_mount_changes(&mut builder, &mut plan, status, &config, active.as_ref()).await?;
+    preflight_owned_disk_growth(&builder, &mut plan, &config);
     if ports::requested(&builder.patch) && plan.conflicts.is_empty() {
         if handle.local_state().is_none() {
             return Err(MicrosandboxError::local_only(Operation::SandboxModify));
@@ -653,6 +677,7 @@ pub(super) async fn apply(
     );
     let restart_required =
         preflight_mount_changes(&mut builder, &mut plan, status, &config, active.as_ref()).await?;
+    preflight_owned_disk_growth(&builder, &mut plan, &config);
 
     validate_apply_supported(&plan)?;
     if ports::requested(&builder.patch) {
@@ -1038,6 +1063,16 @@ pub(super) async fn apply(
             .await?;
         }
     }
+    // Serialize SDK writes to the saved and active config across independent callers. Disk
+    // growth below checks the saved config under sandbox ownership, so holding this lock from
+    // before any growth through the save makes a growth and its capacity one step: no other
+    // caller can grow the same disk or save between them.
+    let live_modify_lock = match builder.backend.as_local() {
+        Some(local) if !plan.changes.is_empty() => {
+            Some(acquire_live_modify_lock(local, &builder.name).await?)
+        }
+        _ => None,
+    };
     // Grow the real upper.ext4 before persisting the new desired size:
     // the persisted value may only ever claim capacity the file actually
     // has. A running sandbox under `--next-start` keeps its mounted upper
@@ -1058,13 +1093,25 @@ pub(super) async fn apply(
         )
         .await?;
     }
+    // Owned disks keep the same ordering: the image grows before its capacity is saved.
+    let disk_growths = owned_disk_growths(&config.spec.mounts, &builder.patch);
+    if !disk_growths.is_empty() {
+        grow_owned_disks_now(
+            &builder.backend,
+            &builder.name,
+            handle
+                .local_state()
+                .ok_or_else(|| MicrosandboxError::local_only(Operation::SandboxModify))?
+                .db_id,
+            &config,
+            &disk_growths,
+            transition_timeout,
+        )
+        .await?;
+    }
     let mut saved_config_json = handle.config_json().to_owned();
     if !plan.changes.is_empty() {
-        // Serialize SDK writes to the saved and active config across independent callers.
-        let _live_modify_lock = match builder.backend.as_local() {
-            Some(local) => Some(acquire_live_modify_lock(local, &builder.name).await?),
-            None => None,
-        };
+        let _live_modify_lock = live_modify_lock;
         let saved_mounts = config.spec.mounts.clone();
         config.apply_modification(&builder.patch);
         config.update_secrets(&builder.patch)?;
@@ -1199,6 +1246,7 @@ pub(super) async fn apply(
             backend,
             handle,
             saved_config_json,
+            &disk_growths,
             disk_reservations,
             transition_timeout,
             Some(&mut restart_restored_previous),
@@ -1334,6 +1382,7 @@ fn build_plan(
         &mut warnings,
     );
     push_root_disk_size_change(status, config, &patch, policy, &mut changes);
+    push_volume_size_changes(status, config, &patch, policy, &mut changes);
     if live.root_disk_grow
         && running_status(status)
         && policy == ModificationPolicy::NoRestart
@@ -1416,6 +1465,7 @@ fn build_plan(
     }
     push_resource_conflicts(config, &patch, &mut conflicts);
     push_root_disk_size_conflicts(config, &patch, &mut conflicts);
+    push_volume_size_conflicts(status, config, &patch, policy, &mut conflicts);
     push_spec_conflicts(&patch, &mut conflicts);
     conflicts.extend(secrets.conflicts);
 
@@ -1595,6 +1645,79 @@ async fn grow_root_disk_now(
             )
             .await
         })
+    })
+    .await
+    .map_err(|error| MicrosandboxError::Runtime(format!("disk growth task failed: {error}")))?
+}
+
+/// Grow sandbox-owned disk volumes to their requested capacities while the sandbox is stopped.
+///
+/// The caller holds the live modify lock from before this call through the save of the grown
+/// capacities, so `config` stays the saved config until then. `transition_timeout` bounds
+/// only the wait for the sandbox transition guard; `None` waits indefinitely.
+async fn grow_owned_disks_now(
+    backend: &Arc<dyn Context>,
+    name: &str,
+    expected_id: i32,
+    config: &SandboxConfig,
+    growths: &[OwnedDiskGrowth],
+    transition_timeout: Option<Duration>,
+) -> MicrosandboxResult<()> {
+    let local_backend = backend
+        .as_local()
+        .ok_or_else(|| MicrosandboxError::local_only(Operation::SandboxModify))?;
+    let run_dir = local_backend.config().run_dir();
+    let transition = LocalContext::acquire_sandbox_transition_guard_with_timeout(
+        &run_dir,
+        name,
+        transition_timeout,
+    )
+    .await?;
+    let lineage = crate::snapshot::lineage::lock_source(&run_dir, name).await?;
+    // Planning does not own the VM namespace: another caller may have started or replaced it.
+    // Revalidate under runtime ownership before changing any disk bytes.
+    let guard =
+        crate::runtime::acquire_sandbox_lifecycle_guard(&run_dir, name, Duration::from_secs(5))
+            .await?;
+    let current = sandbox_entity::Entity::find()
+        .filter(sandbox_entity::Column::Name.eq(name))
+        .one(local_backend.db().await?.read())
+        .await?
+        .ok_or_else(|| MicrosandboxError::SandboxNotFound(name.into()))?;
+    let current_config =
+        SandboxConfig::from_stored(&current.config, current.caller_config_overrides.as_deref())?;
+    if current.id != expected_id
+        || !stopped_status(current.status)
+        || serde_json::to_value(&current_config)? != serde_json::to_value(config)?
+    {
+        return Err(MicrosandboxError::InvalidConfig(
+            "sandbox changed while acquiring disk ownership; retry growth".into(),
+        ));
+    }
+    creation::require_complete(local_backend.db().await?.read(), current.id, name).await?;
+    let sandbox_dir = CreationStorage::acquire(local_backend, name)?;
+    crate::runtime::protected_state::prepare(local_backend, config, &sandbox_dir).await?;
+
+    // A runtime stopped for this restart can release its disks after its lifecycle lock.
+    let mounts: Vec<_> = grown_mounts(&config.spec.mounts, growths)
+        .into_iter()
+        .filter(|mount| {
+            let VolumeMount::Owned { guest, .. } = mount else {
+                return false;
+            };
+            growths.iter().any(|growth| growth.guest == *guest)
+        })
+        .collect();
+    owned_volumes::wait_for_disk_release(&sandbox_dir, &mounts, OWNED_DISK_RELEASE_TIMEOUT).await?;
+
+    tokio::task::spawn_blocking(move || {
+        // Keep ownership in the worker. Canceling the caller or shutting down its executor
+        // must not release the sandbox while an image is still being rewritten.
+        let _guard = guard;
+        let _transition = transition;
+        let _lineage = lineage;
+
+        owned_volumes::grow_disks(&sandbox_dir, &mounts)
     })
     .await
     .map_err(|error| MicrosandboxError::Runtime(format!("disk growth task failed: {error}")))?
@@ -2480,6 +2603,7 @@ where
         backend,
         handle,
         saved_config_json,
+        &[],
         disk_reservations,
         transition_timeout,
         None,
@@ -2488,10 +2612,12 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_or_restore_inner<Start, Started, T>(
     backend: &Arc<dyn Context>,
     handle: &SandboxRecord,
     saved_config_json: String,
+    grown_disks: &[OwnedDiskGrowth],
     disk_reservations: DiskReservations,
     transition_timeout: Option<Duration>,
     restored_previous: Option<&mut bool>,
@@ -2514,16 +2640,15 @@ where
 
     // `handle` was loaded before this apply, so it still holds the previous configuration.
     // A root disk grown for this apply stays grown: saving the smaller previous size is safe
-    // because a start only grows the disk up to the saved size and never shrinks it.
-    let previous_config_json = handle.config_json().to_owned();
+    // because a start only grows the disk up to the saved size and never shrinks it. An
+    // owned disk is admitted only at exactly its saved size, so its grown size is kept.
+    let (previous_config_json, previous_caller_config_overrides_json) =
+        restorable_config(handle, grown_disks)?;
     if previous_config_json == saved_config_json {
         return Err(restart_outcome_error(error, |detail| {
             format!("the restart failed: {detail}; the previous saved configuration is identical")
         }));
     }
-    let previous_caller_config_overrides_json = handle
-        .local_state()
-        .and_then(|local| local.caller_config_overrides_json.clone());
     let previous_labels = handle.config()?.spec.labels;
     // A start reads the saved configuration before claiming the sandbox, both under the
     // transition guard. Restore under it too, so a start that read the changes has claimed
@@ -2543,7 +2668,7 @@ where
         persist_config_json(
             backend,
             handle,
-            previous_config_json,
+            previous_config_json.clone(),
             previous_caller_config_overrides_json,
             previous_labels,
             ConfigWriteGuard {
@@ -2580,7 +2705,7 @@ where
 
     // The reservations went to the first start and cover only disks the changes add; the
     // previous configuration locks its own disks as any start does.
-    let previous_start = start(DiskReservations::default(), handle.config_json().to_owned()).await;
+    let previous_start = start(DiskReservations::default(), previous_config_json).await;
 
     match previous_start {
         Ok(_) => Err(restart_outcome_error(error, |detail| {
@@ -2866,6 +2991,242 @@ fn push_root_disk_size_conflicts(
             }
         }
     }
+}
+
+/// Plan owned disk volume growth. The image grows only while no VM has it attached, so a
+/// stopped sandbox grows it during apply and a running one has to restart for it.
+fn push_volume_size_changes(
+    status: SandboxStatus,
+    config: &SandboxConfig,
+    patch: &SandboxModificationPatch,
+    policy: ModificationPolicy,
+    changes: &mut Vec<PlannedChange>,
+) {
+    if volume_size_needs_stop(status, policy) {
+        return;
+    }
+
+    let disposition = boot_capacity_disposition(status, policy);
+    let reason = match disposition {
+        ModificationDisposition::RequiresRestart => {
+            Some(OWNED_DISK_LIVE_RESIZE_UNAVAILABLE.to_string())
+        }
+        ModificationDisposition::Unsupported => {
+            let status = status_name(status);
+            Some(format!("cannot modify while sandbox is {status}"))
+        }
+        _ => None,
+    };
+    for growth in owned_disk_growths(&config.spec.mounts, patch) {
+        let guest = &growth.guest;
+        changes.push(PlannedChange::Config(ConfigPlannedChange {
+            field: VOLUME_SIZE_FIELD.to_string(),
+            change: ChangeKind::Updated,
+            before: Some(format!("{guest}={}", format_mib(growth.current_mib))),
+            after: Some(format!("{guest}={}", format_mib(growth.target_mib))),
+            disposition,
+            reason: reason.clone(),
+        }));
+    }
+}
+
+/// Reject volume size requests that can never apply, and ones that would only be saved
+/// for the next start of a running sandbox.
+fn push_volume_size_conflicts(
+    status: SandboxStatus,
+    config: &SandboxConfig,
+    patch: &SandboxModificationPatch,
+    policy: ModificationPolicy,
+    conflicts: &mut Vec<ModificationConflict>,
+) {
+    let mut messages: Vec<String> = resolve_volume_sizes(&config.spec.mounts, patch)
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    if messages.is_empty()
+        && !patch.volume_sizes.is_empty()
+        && volume_size_needs_stop(status, policy)
+    {
+        messages.push(
+            "an owned disk volume grows only while the sandbox is stopped, so its new size cannot be saved for the next start; stop the sandbox first or apply with a restart"
+                .to_string(),
+        );
+    }
+
+    for message in messages {
+        conflicts.push(ModificationConflict {
+            field: VOLUME_SIZE_FIELD.to_string(),
+            message,
+        });
+    }
+}
+
+/// Whether a volume size request would only be saved while the sandbox keeps running.
+///
+/// A saved capacity larger than the image has no way back: a start admits an owned disk
+/// only at exactly its saved capacity, and capacities never shrink.
+fn volume_size_needs_stop(status: SandboxStatus, policy: ModificationPolicy) -> bool {
+    !stopped_status(status) && policy == ModificationPolicy::NextStart
+}
+
+/// The requested volume sizes that grow an owned disk; every other request is a conflict.
+fn owned_disk_growths(
+    mounts: &[VolumeMount],
+    patch: &SandboxModificationPatch,
+) -> Vec<OwnedDiskGrowth> {
+    resolve_volume_sizes(mounts, patch)
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect()
+}
+
+/// Resolve each requested volume size against the saved mounts: the growth it asks for, or
+/// why it can never apply. Only a sandbox-owned disk has an image this sandbox alone holds,
+/// and that image is a real ext4 filesystem, so it only grows.
+fn resolve_volume_sizes(
+    mounts: &[VolumeMount],
+    patch: &SandboxModificationPatch,
+) -> Vec<Result<OwnedDiskGrowth, String>> {
+    let mut requested_guests = Vec::new();
+    let mut resolved = Vec::with_capacity(patch.volume_sizes.len());
+    for entry in &patch.volume_sizes {
+        resolved.push(resolve_volume_size(mounts, entry, &mut requested_guests));
+    }
+    resolved
+}
+
+/// Resolve one request; `requested_guests` collects the canonical paths seen so far.
+fn resolve_volume_size(
+    mounts: &[VolumeMount],
+    entry: &VolumeSizePatch,
+    requested_guests: &mut Vec<String>,
+) -> Result<OwnedDiskGrowth, String> {
+    let guest = canonical_guest_mount_path(&entry.guest).map_err(|error| error.to_string())?;
+    if requested_guests.contains(&guest) {
+        return Err(format!("volume size for {guest} is set more than once"));
+    }
+    requested_guests.push(guest.clone());
+
+    let Some(mount) = mount_at(mounts, &guest) else {
+        return Err(format!("no volume is mounted at {guest}"));
+    };
+    let VolumeMount::Owned {
+        guest: saved_guest,
+        storage,
+        ..
+    } = mount
+    else {
+        return Err(format!(
+            "the volume at {guest} is not owned by this sandbox; only owned disk volumes can be resized"
+        ));
+    };
+    let OwnedVolumeStorage::Disk { capacity_mib } = storage else {
+        return Err(format!(
+            "the owned volume at {guest} is a directory; only owned disk volumes have a size"
+        ));
+    };
+
+    let (current_mib, target_mib) = (*capacity_mib, entry.size_mib);
+    if target_mib < current_mib {
+        return Err(format!(
+            "volume size {} for {guest} is smaller than the current {}; shrink is not supported",
+            format_mib(target_mib),
+            format_mib(current_mib)
+        ));
+    }
+    if target_mib == current_mib {
+        let current = format_mib(current_mib);
+        return Err(format!(
+            "volume {guest} is already {current}; only grow is supported"
+        ));
+    }
+
+    Ok(OwnedDiskGrowth {
+        guest: saved_guest.clone(),
+        current_mib,
+        target_mib,
+    })
+}
+
+/// Copy `mounts` with the capacity of every grown owned disk raised to its target.
+fn grown_mounts(mounts: &[VolumeMount], growths: &[OwnedDiskGrowth]) -> Vec<VolumeMount> {
+    let mut mounts = mounts.to_vec();
+    for mount in &mut mounts {
+        let VolumeMount::Owned {
+            guest,
+            storage: OwnedVolumeStorage::Disk { capacity_mib },
+            ..
+        } = mount
+        else {
+            continue;
+        };
+        if let Some(growth) = growths.iter().find(|growth| growth.guest == *guest) {
+            *capacity_mib = growth.target_mib;
+        }
+    }
+    mounts
+}
+
+/// Check requested owned disk growth against the disks themselves, so storage that cannot
+/// grow in place is a conflict before anything stops or is saved. Local backend only.
+fn preflight_owned_disk_growth(
+    builder: &SandboxModificationBuilder,
+    plan: &mut SandboxModificationPlan,
+    saved: &SandboxConfig,
+) {
+    let Some(local) = builder.backend.as_local() else {
+        return;
+    };
+
+    let sandbox_dir = local.sandboxes_dir().join(&builder.name);
+    for growth in owned_disk_growths(&saved.spec.mounts, &builder.patch) {
+        let Some(message) =
+            owned_volumes::disk_growth_conflict(&sandbox_dir, &growth.guest, growth.target_mib)
+        else {
+            continue;
+        };
+        plan.conflicts.push(ModificationConflict {
+            field: VOLUME_SIZE_FIELD.to_string(),
+            message,
+        });
+    }
+}
+
+/// The configuration a failed restart saves back, and its caller overrides: the one
+/// `handle` was loaded with, at the capacity of every owned disk this apply grew.
+///
+/// A grown image stays grown, and a start admits an owned disk only at exactly its saved
+/// capacity, so the smaller previous capacity could no longer boot.
+fn restorable_config(
+    handle: &SandboxRecord,
+    grown_disks: &[OwnedDiskGrowth],
+) -> MicrosandboxResult<(String, Option<String>)> {
+    if grown_disks.is_empty() {
+        let caller_config_overrides_json = handle
+            .local_state()
+            .and_then(|local| local.caller_config_overrides_json.clone());
+        return Ok((
+            handle.config_json().to_owned(),
+            caller_config_overrides_json,
+        ));
+    }
+
+    let mut config = handle.config()?;
+    let volume_sizes = grown_disks
+        .iter()
+        .map(|growth| VolumeSizePatch {
+            guest: growth.guest.clone(),
+            size_mib: growth.target_mib,
+        })
+        .collect();
+    config.apply_modification(&SandboxModificationPatch {
+        volume_sizes,
+        ..Default::default()
+    });
+
+    let config_json = serde_json::to_string(&config)?;
+    let caller_config_overrides_json = config.caller_config_overrides_json(&config_json)?;
+    Ok((config_json, caller_config_overrides_json))
 }
 
 /// Size-relevant view of the configured root disk for an OCI rootfs.
@@ -8807,6 +9168,233 @@ mod tests {
         );
     }
 
+    fn owned_disk_mount(guest: &str, capacity_mib: u32) -> VolumeMount {
+        MountBuilder::new(guest)
+            .owned_with(|owned| owned.disk().size(capacity_mib))
+            .build()
+            .unwrap()
+    }
+
+    fn volume_sizes(sizes: &[(&str, u32)]) -> SandboxModificationPatch {
+        SandboxModificationPatch {
+            volume_sizes: sizes
+                .iter()
+                .map(|(guest, size_mib)| VolumeSizePatch {
+                    guest: guest.to_string(),
+                    size_mib: *size_mib,
+                })
+                .collect(),
+            ..SandboxModificationPatch::default()
+        }
+    }
+
+    fn owned_disk_capacity_mib(config: &SandboxConfig, guest: &str) -> u32 {
+        match mount_at(&config.spec.mounts, guest) {
+            Some(VolumeMount::Owned {
+                storage: OwnedVolumeStorage::Disk { capacity_mib },
+                ..
+            }) => *capacity_mib,
+            _ => panic!("no owned disk is mounted at {guest}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn volume_size_keeps_the_last_size_for_a_guest_path() {
+        let temp = tempdir().unwrap();
+        let (_local, backend) = label_backend(temp.path()).await;
+
+        let builder = SandboxModificationBuilder::new(backend, "api")
+            .volume_size("/data", 1024)
+            .volume_size("/logs", 2.gib())
+            .volume_size("/data", 4096);
+
+        let sizes: Vec<_> = builder
+            .patch
+            .volume_sizes
+            .iter()
+            .map(|entry| (entry.guest.as_str(), entry.size_mib))
+            .collect();
+        assert_eq!(sizes, vec![("/logs", 2048), ("/data", 4096)]);
+    }
+
+    #[test]
+    fn volume_growth_needs_a_stopped_sandbox_or_a_restart() {
+        let config = config_with_mounts(vec![owned_disk_mount("/data", 512)]);
+        let patch = volume_sizes(&[("/data", 2048)]);
+        let paused = "cannot modify while sandbox is paused";
+
+        for (status, policy, disposition, reason, applies) in [
+            (
+                SandboxStatus::Stopped,
+                ModificationPolicy::NoRestart,
+                ModificationDisposition::NextStart,
+                None,
+                true,
+            ),
+            (
+                SandboxStatus::Stopped,
+                ModificationPolicy::NextStart,
+                ModificationDisposition::NextStart,
+                None,
+                true,
+            ),
+            (
+                SandboxStatus::Crashed,
+                ModificationPolicy::Restart,
+                ModificationDisposition::NextStart,
+                None,
+                true,
+            ),
+            (
+                SandboxStatus::Running,
+                ModificationPolicy::NoRestart,
+                ModificationDisposition::RequiresRestart,
+                Some(OWNED_DISK_LIVE_RESIZE_UNAVAILABLE),
+                false,
+            ),
+            (
+                SandboxStatus::Running,
+                ModificationPolicy::Restart,
+                ModificationDisposition::RequiresRestart,
+                Some(OWNED_DISK_LIVE_RESIZE_UNAVAILABLE),
+                true,
+            ),
+            (
+                SandboxStatus::Paused,
+                ModificationPolicy::Restart,
+                ModificationDisposition::Unsupported,
+                Some(paused),
+                false,
+            ),
+        ] {
+            let plan = mount_plan(status, policy, &config, patch.clone());
+
+            assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+            let changes: Vec<_> = field_changes(&plan, VOLUME_SIZE_FIELD).collect();
+            assert_eq!(changes.len(), 1, "{status:?} {policy:?}");
+            assert_eq!(plan.changes.len(), 1);
+            assert_eq!(changes[0].before.as_deref(), Some("/data=512 MiB"));
+            assert_eq!(changes[0].after.as_deref(), Some("/data=2 GiB"));
+            assert_eq!(changes[0].disposition, disposition, "{status:?} {policy:?}");
+            assert_eq!(changes[0].reason.as_deref(), reason);
+            assert_eq!(
+                validate_apply_supported(&plan).is_ok(),
+                applies,
+                "{status:?} {policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_growth_is_never_only_saved_for_the_next_start() {
+        let config = config_with_mounts(vec![owned_disk_mount("/data", 512)]);
+        let patch = volume_sizes(&[("/data", 2048)]);
+
+        for status in [SandboxStatus::Running, SandboxStatus::Paused] {
+            let plan = mount_plan(
+                status,
+                ModificationPolicy::NextStart,
+                &config,
+                patch.clone(),
+            );
+
+            assert!(plan.changes.is_empty());
+            assert_eq!(plan.conflicts.len(), 1);
+            assert_eq!(plan.conflicts[0].field, VOLUME_SIZE_FIELD);
+            let error = validate_apply_supported(&plan).unwrap_err().to_string();
+            assert!(
+                error.contains("grows only while the sandbox is stopped"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_sizes_that_cannot_apply_are_conflicts() {
+        let config = config_with_mounts(vec![
+            owned_disk_mount("/data", 1024),
+            owned_mount("/cache"),
+            bind_mount("/host", "/srv/host", false),
+        ]);
+        let saved_mounts = serde_json::to_value(&config.spec.mounts).unwrap();
+
+        for (sizes, expected) in [
+            (vec![("/missing", 2048)], "no volume is mounted at /missing"),
+            (
+                vec![("/data", 512)],
+                "volume size 512 MiB for /data is smaller than the current 1 GiB; shrink is not supported",
+            ),
+            (
+                vec![("/data", 1024)],
+                "volume /data is already 1 GiB; only grow is supported",
+            ),
+            (
+                vec![("/cache", 2048)],
+                "the owned volume at /cache is a directory; only owned disk volumes have a size",
+            ),
+            (
+                vec![("/host", 2048)],
+                "the volume at /host is not owned by this sandbox; only owned disk volumes can be resized",
+            ),
+            (
+                vec![("/data/", 2048), ("/data", 4096)],
+                "volume size for /data is set more than once",
+            ),
+            (
+                vec![("data", 2048)],
+                "guest mount path must be absolute: data",
+            ),
+        ] {
+            let patch = volume_sizes(&sizes);
+            let plan = mount_plan(
+                SandboxStatus::Stopped,
+                ModificationPolicy::NoRestart,
+                &config,
+                patch.clone(),
+            );
+
+            assert_eq!(plan.conflicts.len(), 1, "{sizes:?}");
+            assert_eq!(plan.conflicts[0].field, VOLUME_SIZE_FIELD);
+            assert!(
+                plan.conflicts[0].message.contains(expected),
+                "{}",
+                plan.conflicts[0].message
+            );
+            assert!(validate_apply_supported(&plan).is_err());
+            // Only a request that grows an owned disk plans a change or reaches the config.
+            assert_eq!(plan.changes.len(), sizes.len() - 1, "{sizes:?}");
+            if sizes.len() == 1 {
+                let mut applied = config.clone();
+                applied.apply_modification(&patch);
+                assert_eq!(
+                    serde_json::to_value(&applied.spec.mounts).unwrap(),
+                    saved_mounts
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn volume_growth_saves_only_the_requested_owned_disk() {
+        let mut config = config_with_mounts(vec![
+            owned_disk_mount("/data", 1024),
+            owned_disk_mount("/logs", 1024),
+            bind_mount("/host", "/srv/host", false),
+        ]);
+        let mut expected = config.spec.mounts.clone();
+        expected[0] = owned_disk_mount("/data", 4096);
+
+        // The request names the mount by any spelling of its guest path.
+        config.apply_modification(&volume_sizes(&[("/data/", 4096)]));
+
+        let saved = serde_json::to_value(&config.spec.mounts).unwrap();
+        assert_eq!(saved, serde_json::to_value(&expected).unwrap());
+        assert_eq!(owned_disk_capacity_mib(&config, "/data"), 4096);
+        assert_eq!(owned_disk_capacity_mib(&config, "/logs"), 1024);
+        let overrides = config.caller_config_overrides.as_deref().unwrap();
+        assert_eq!(serde_json::to_value(&overrides.spec.mounts).unwrap(), saved);
+    }
+
     #[test]
     fn owned_volumes_cannot_be_added_replaced_or_removed() {
         let config = config_with_mounts(vec![owned_mount("/data")]);
@@ -10789,6 +11377,401 @@ mod tests {
             vec![changed_json, previous_json]
         );
         assert_eq!(labels, vec![("team".to_string(), "infra".to_string())]);
+    }
+
+    /// Save a stopped `api` sandbox with `mounts` and create its owned storage.
+    #[cfg(unix)]
+    async fn stopped_sandbox_with_owned_disks(
+        backend: &Arc<dyn Context>,
+        mounts: Vec<VolumeMount>,
+    ) -> PathBuf {
+        let current = config_with_mounts(mounts);
+        insert_stopped_sandbox(backend, &current).await;
+        let sandbox = backend.as_local().unwrap().sandboxes_dir().join("api");
+        let runtime = sandbox.join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        microsandbox_runtime::checkpoint::layout::initialize_new(&runtime).unwrap();
+        owned_volumes::prepare(
+            &CreationStorage::for_test(&sandbox),
+            &current.spec.mounts,
+            false,
+        )
+        .await
+        .unwrap();
+        sandbox
+    }
+
+    #[cfg(unix)]
+    fn owned_disk_image(sandbox: &Path, guest: &str) -> PathBuf {
+        owned_volumes::backing_path(
+            sandbox,
+            guest,
+            &OwnedVolumeStorage::Disk { capacity_mib: 0 },
+        )
+    }
+
+    #[cfg(unix)]
+    fn owned_disk_image_mib(sandbox: &Path, guest: &str) -> u64 {
+        std::fs::metadata(owned_disk_image(sandbox, guest))
+            .unwrap()
+            .len()
+            / (1024 * 1024)
+    }
+
+    #[cfg(unix)]
+    async fn saved_config(backend: &Arc<dyn Context>) -> SandboxConfig {
+        backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap()
+            .config()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopped_apply_grows_the_owned_disk_before_saving_its_capacity() {
+        for booted in [false, true] {
+            let temp = tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let backend = backend_with_runtime(&base, None).await;
+            let sandbox = stopped_sandbox_with_owned_disks(
+                &backend,
+                vec![
+                    owned_disk_mount("/data", 256),
+                    owned_disk_mount("/logs", 256),
+                ],
+            )
+            .await;
+            if booted {
+                // A first boot records the image as a one-layer chain.
+                let image = owned_disk_image(&sandbox, "/data");
+                microsandbox_runtime::checkpoint::seed_runtime_owned_disk_chain(
+                    &sandbox.join("runtime"),
+                    &microsandbox_types::owned_volume_mount_id("/data"),
+                    &image,
+                    &[microsandbox_runtime::checkpoint::RuntimeOwnedRootLayer {
+                        path: image.clone(),
+                        format: "raw".into(),
+                    }],
+                    false,
+                )
+                .unwrap();
+            }
+            let builder = || {
+                SandboxModificationBuilder::new(backend.clone(), "api").volume_size("/data", 512)
+            };
+
+            let plan = builder().dry_run().await.unwrap();
+
+            assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+            assert!(!plan.applied);
+            assert_eq!(owned_disk_image_mib(&sandbox, "/data"), 256);
+            assert_eq!(
+                owned_disk_capacity_mib(&saved_config(&backend).await, "/data"),
+                256
+            );
+
+            let applied = builder().apply().await.unwrap();
+
+            assert!(applied.applied, "booted={booted}");
+            let saved = saved_config(&backend).await;
+            assert_eq!(owned_disk_capacity_mib(&saved, "/data"), 512);
+            assert_eq!(owned_disk_capacity_mib(&saved, "/logs"), 256);
+            assert_eq!(owned_disk_image_mib(&sandbox, "/data"), 512);
+            assert_eq!(owned_disk_image_mib(&sandbox, "/logs"), 256);
+            // The next start admits the disk only at exactly its saved capacity.
+            owned_volumes::validate(&sandbox, &saved.spec.mounts).unwrap();
+
+            let repeated = builder().apply().await.unwrap_err().to_string();
+            assert!(repeated.contains("/data is already 512 MiB"), "{repeated}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_owned_growth_is_finished_by_the_same_request() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let sandbox =
+            stopped_sandbox_with_owned_disks(&backend, vec![owned_disk_mount("/data", 256)]).await;
+        // The image grew, but the request ended before its capacity was saved.
+        owned_volumes::grow_disks(&sandbox, &[owned_disk_mount("/data", 512)]).unwrap();
+        let saved = saved_config(&backend).await;
+        assert!(owned_volumes::validate(&sandbox, &saved.spec.mounts).is_err());
+
+        SandboxModificationBuilder::new(backend.clone(), "api")
+            .volume_size("/data", 512)
+            .apply()
+            .await
+            .unwrap();
+
+        let saved = saved_config(&backend).await;
+        assert_eq!(owned_disk_capacity_mib(&saved, "/data"), 512);
+        owned_volumes::validate(&sandbox, &saved.spec.mounts).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_growth_smaller_than_the_image_is_refused() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let sandbox =
+            stopped_sandbox_with_owned_disks(&backend, vec![owned_disk_mount("/data", 256)]).await;
+        // An earlier growth to 1024 MiB ended before its capacity was saved.
+        owned_volumes::grow_disks(&sandbox, &[owned_disk_mount("/data", 1024)]).unwrap();
+        let builder =
+            |mib| SandboxModificationBuilder::new(backend.clone(), "api").volume_size("/data", mib);
+
+        let plan = builder(512).dry_run().await.unwrap();
+        let error = builder(512).apply().await.unwrap_err().to_string();
+
+        assert_eq!(plan.conflicts.len(), 1, "{:?}", plan.conflicts);
+        assert!(
+            plan.conflicts[0]
+                .message
+                .contains("its image is already 1024 MiB"),
+            "{}",
+            plan.conflicts[0].message
+        );
+        assert!(error.contains("its image is already 1024 MiB"), "{error}");
+        assert_eq!(
+            owned_disk_capacity_mib(&saved_config(&backend).await, "/data"),
+            256
+        );
+        assert_eq!(owned_disk_image_mib(&sandbox, "/data"), 1024);
+
+        // The size the image actually has is saved.
+        builder(1024).apply().await.unwrap();
+        let saved = saved_config(&backend).await;
+        assert_eq!(owned_disk_capacity_mib(&saved, "/data"), 1024);
+        owned_volumes::validate(&sandbox, &saved.spec.mounts).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_growth_waits_for_the_config_lock_it_saves_under() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let sandbox =
+            stopped_sandbox_with_owned_disks(&backend, vec![owned_disk_mount("/data", 256)]).await;
+        let builder =
+            |mib| SandboxModificationBuilder::new(backend.clone(), "api").volume_size("/data", mib);
+        // Time an unblocked growth and its save, to watch a blocked one for longer.
+        let started = std::time::Instant::now();
+        builder(384).apply().await.unwrap();
+        let unblocked = started.elapsed();
+
+        let other_caller = acquire_live_modify_lock(backend.as_local().unwrap(), "api")
+            .await
+            .unwrap();
+        let mut apply = Box::pin(builder(512).apply());
+
+        // Growth is part of the save, so it must not start while another caller saves.
+        let watched = std::time::Instant::now();
+        while watched.elapsed() < (unblocked * 4).max(Duration::from_secs(2)) {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), apply.as_mut())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(owned_disk_image_mib(&sandbox, "/data"), 384);
+        }
+        drop(other_caller);
+        apply.await.unwrap();
+
+        let saved = saved_config(&backend).await;
+        assert_eq!(owned_disk_capacity_mib(&saved, "/data"), 512);
+        assert_eq!(owned_disk_image_mib(&sandbox, "/data"), 512);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_owned_growths_leave_the_image_at_its_saved_capacity() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let sandbox =
+            stopped_sandbox_with_owned_disks(&backend, vec![owned_disk_mount("/data", 256)]).await;
+        let builder =
+            |mib| SandboxModificationBuilder::new(backend.clone(), "api").volume_size("/data", mib);
+
+        let (smaller, larger) = tokio::join!(builder(512).apply(), builder(1024).apply());
+
+        // A caller that planned against 256 MiB and grows after the other's save sees a
+        // changed sandbox; one that planned after it grows from the saved capacity.
+        assert!(
+            smaller.is_ok() || larger.is_ok(),
+            "{:?} {:?}",
+            smaller.map(|_| ()),
+            larger.map(|_| ())
+        );
+        let saved = saved_config(&backend).await;
+        assert_eq!(
+            u64::from(owned_disk_capacity_mib(&saved, "/data")),
+            owned_disk_image_mib(&sandbox, "/data")
+        );
+        owned_volumes::validate(&sandbox, &saved.spec.mounts).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn layered_owned_disks_are_refused_before_anything_is_saved() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let sandbox =
+            stopped_sandbox_with_owned_disks(&backend, vec![owned_disk_mount("/data", 256)]).await;
+        // A snapshot seals the image under a new writable head. The capture drives its own
+        // runtime, so it cannot run on this test's executor.
+        let captured = sandbox.clone();
+        tokio::task::spawn_blocking(move || {
+            microsandbox_runtime::checkpoint::capture_stopped_owned_disk(
+                &captured.join("runtime"),
+                &microsandbox_types::owned_volume_mount_id("/data"),
+                &owned_disk_image(&captured, "/data"),
+                false,
+                &captured.join("checkpoints").join("first"),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let builder =
+            || SandboxModificationBuilder::new(backend.clone(), "api").volume_size("/data", 512);
+
+        let plan = builder().dry_run().await.unwrap();
+        let error = builder().apply().await.unwrap_err().to_string();
+
+        assert_eq!(plan.conflicts.len(), 1, "{:?}", plan.conflicts);
+        assert_eq!(plan.conflicts[0].field, VOLUME_SIZE_FIELD);
+        assert!(
+            plan.conflicts[0]
+                .message
+                .contains("owned volume /data cannot grow: it has snapshot layers"),
+            "{}",
+            plan.conflicts[0].message
+        );
+        assert!(error.contains("cannot apply modification"), "{error}");
+        assert!(error.contains("it has snapshot layers"), "{error}");
+        let saved = saved_config(&backend).await;
+        assert_eq!(owned_disk_capacity_mib(&saved, "/data"), 256);
+        owned_volumes::validate(&sandbox, &saved.spec.mounts).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_growth_rechecks_the_sandbox_after_waiting_for_lifecycle_ownership() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let sandbox =
+            stopped_sandbox_with_owned_disks(&backend, vec![owned_disk_mount("/data", 256)]).await;
+        let local = backend.as_local().unwrap();
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let config = handle.config().unwrap();
+        let growths = owned_disk_growths(&config.spec.mounts, &volume_sizes(&[("/data", 512)]));
+        let owner = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            "api",
+        )
+        .unwrap()
+        .unwrap();
+        let mut growth = Box::pin(grow_owned_disks_now(
+            &backend,
+            "api",
+            handle.local_state().unwrap().db_id,
+            &config,
+            &growths,
+            None,
+        ));
+        assert!(futures::poll!(growth.as_mut()).is_pending());
+
+        // Another caller started the sandbox after this growth was planned.
+        set_sandbox_state(local, &config, SandboxStatus::Running, None).await;
+        drop(owner);
+        let error = growth.await.unwrap_err().to_string();
+
+        assert!(error.contains("retry growth"), "{error}");
+        assert_eq!(owned_disk_image_mib(&sandbox, "/data"), 256);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_restart_restores_the_previous_config_at_the_grown_capacity() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let mut previous = config_with_mounts(vec![owned_disk_mount("/data", 512)]);
+        previous.spec.labels.insert("team".into(), "infra".into());
+        saved_previous_config(&backend, &previous).await;
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let growth = volume_sizes(&[("/data", 1024)]);
+        let growths = owned_disk_growths(&previous.spec.mounts, &growth);
+        let mut changed = handle.config().unwrap();
+        changed.spec.labels.insert("team".into(), "data".into());
+        changed.apply_modification(&growth);
+        let changed_json = persist_config(&backend, &handle, &changed, None, None)
+            .await
+            .unwrap();
+
+        let started_configs = RefCell::new(Vec::new());
+        let mut results = vec![
+            Err(MicrosandboxError::Runtime("guest mount failed".into())),
+            Ok(()),
+        ]
+        .into_iter();
+        let start = |_: DiskReservations, expected_config: String| {
+            started_configs.borrow_mut().push(expected_config);
+            future::ready(results.next().unwrap())
+        };
+
+        let error = start_or_restore_inner(
+            &backend,
+            &handle,
+            changed_json.clone(),
+            &growths,
+            DiskReservations::default(),
+            None,
+            None,
+            start,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        // The image stays grown, and a start admits it only at exactly its saved capacity.
+        let restored = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let restored_config = restored.config().unwrap();
+        assert!(
+            error.contains("previous configuration was restored and the sandbox restarted"),
+            "{error}"
+        );
+        assert_eq!(owned_disk_capacity_mib(&restored_config, "/data"), 1024);
+        assert_eq!(
+            restored_config.spec.labels.get("team").map(String::as_str),
+            Some("infra")
+        );
+        assert_eq!(
+            started_configs.into_inner(),
+            vec![changed_json, restored.config_json().to_owned()]
+        );
     }
 
     #[cfg(unix)]

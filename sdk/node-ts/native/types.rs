@@ -57,6 +57,8 @@ pub struct SandboxModifyOptions {
     pub mounts: Option<Vec<JsBuiltVolumeMount>>,
     /// Guest paths of the mounts to remove.
     pub mounts_remove: Option<Vec<String>>,
+    /// Sandbox-owned disk volumes to grow, as guest path to capacity in MiB.
+    pub volume_sizes_mib: Option<HashMap<String, u32>>,
     pub ports: Option<Vec<ModifyPort>>,
     pub ports_remove: Option<Vec<ModifyPortEndpoint>>,
     pub policy: Option<String>,

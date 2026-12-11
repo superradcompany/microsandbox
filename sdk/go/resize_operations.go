@@ -123,6 +123,11 @@ func trackedModifyRequest(opts ModifyOptions) (string, error) {
 			return "", wrapFFI(err)
 		}
 	}
+	if len(opts.VolumeSizesMiB) > 0 {
+		if err := ffi.RequireVolumeSizeModification(); err != nil {
+			return "", wrapFFI(err)
+		}
+	}
 	options, err := buildModifyRequestJSON(opts)
 	if err != nil {
 		return "", err
