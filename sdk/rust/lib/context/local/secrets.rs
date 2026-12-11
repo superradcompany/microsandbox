@@ -7,6 +7,7 @@ use crate::{
     MicrosandboxResult,
     secret_store::{
         LocalManagedSecrets, SecretMigrationOptions, SecretMigrationReport, SecretStore,
+        SecretStoreStatus,
     },
 };
 
@@ -15,9 +16,18 @@ use crate::{
 //--------------------------------------------------------------------------------------------------
 
 impl LocalContext {
+    /// Inspect the active host secret-store backend and where its selection came from.
+    pub fn secret_store_status(&self) -> MicrosandboxResult<SecretStoreStatus> {
+        self.config_sources().secret_store_status()
+    }
+
     /// Configured host secret store scoped to `<home>/secrets/`.
     pub(crate) fn secret_store(&self) -> MicrosandboxResult<SecretStore> {
-        SecretStore::from_env_with_secrets_dir(self.config().home().join(SECRETS_SUBDIR))
+        let status = self.secret_store_status()?;
+        SecretStore::for_mode_with_secrets_dir(
+            status.mode,
+            self.config().home().join(SECRETS_SUBDIR),
+        )
     }
 
     /// Coordinator for SDK-managed sandbox secrets bound to this local context.

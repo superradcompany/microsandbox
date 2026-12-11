@@ -5,7 +5,7 @@
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -54,6 +54,9 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     let mut current = std::path::PathBuf::new();
     for component in components {
         current.push(component.as_os_str());
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
         match std::fs::metadata(&current) {
             Ok(metadata) if metadata.is_dir() => continue,
             Ok(_) => {

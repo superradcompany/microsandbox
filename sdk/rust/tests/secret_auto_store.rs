@@ -663,6 +663,7 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
             sandbox: None,
             to: None,
             dry_run: true,
+            prune_source: false,
         })
         .await
         .unwrap();
@@ -683,6 +684,7 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
             sandbox: Some("a-legacy-stopped".to_string()),
             to: None,
             dry_run: false,
+            prune_source: false,
         })
         .await
         .unwrap();
@@ -711,6 +713,7 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
             sandbox: None,
             to: None,
             dry_run: false,
+            prune_source: false,
         })
         .await
         .unwrap();
@@ -748,6 +751,7 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
             sandbox: Some("does-not-exist".to_string()),
             to: None,
             dry_run: false,
+            prune_source: false,
         })
         .await
         .unwrap_err();
@@ -764,6 +768,7 @@ async fn migrate_secrets_converts_legacy_rows_verifies_overrides_and_vacuums() {
             sandbox: None,
             to: None,
             dry_run: false,
+            prune_source: false,
         })
         .await
         .unwrap();

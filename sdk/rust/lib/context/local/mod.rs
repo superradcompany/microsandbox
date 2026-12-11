@@ -38,7 +38,7 @@ pub use snapshot::archive::fuzz_unpack_local_snapshot_archive;
 pub use snapshot::downgrade as snapshot_downgrade;
 
 pub(crate) use control::ControlSession;
-pub(crate) use sandbox::SandboxStartOptions;
+pub(crate) use sandbox::{RETAINED_SANDBOX_PREFIX, SandboxStartOptions};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -65,7 +65,7 @@ use crate::config::{
 };
 use crate::context::SnapshotOps;
 use crate::sandbox::patch_sources::PatchStaging;
-use crate::secret_store::register_runtime_secret_cleaner;
+use crate::secret_store::{SecretStoreMode, register_runtime_secret_cleaner};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -441,6 +441,12 @@ impl LocalContextBuilder {
     /// Override the secrets directory.
     pub fn secrets_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.config.paths.secrets_mut(path.into());
+        self
+    }
+
+    /// Override the host secret-store backend (`keyring` or `file`).
+    pub fn secret_store(mut self, mode: SecretStoreMode) -> Self {
+        self.config.secrets.store_mut(mode);
         self
     }
 
