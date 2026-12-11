@@ -88,7 +88,7 @@ Use `resume` for a paused sandbox and `start` for a stopped one. Repeating `paus
 
 ## Stop and start again
 
-Stopping shuts down the sandbox and its processes while keeping its configuration and filesystem. Starting it again boots a new VM; it does not resume the old processes.
+Stopping shuts down the sandbox and its processes. A persistent sandbox keeps its configuration and disk, and starting it again boots a fresh VM. An ephemeral cloud sandbox is removed when it stops.
 
 `stop()` waits for graceful shutdown with no default timeout. Use your SDK's stop-with-timeout method to limit the wait. A timeout returns an error without force-killing; the shutdown may still finish later. Resume a paused sandbox before stopping it.
 
@@ -131,7 +131,7 @@ msb start worker
 ```
 </CodeGroup>
 
-Use `restart` to stop and start in one operation. If the sandbox is already stopped or crashed, it starts directly.
+Use the CLI's `restart` command to stop and start in one operation. If the sandbox is already stopped or crashed, it starts directly.
 
 <CodeGroup>
 ```bash CLI
@@ -139,7 +139,9 @@ msb restart worker
 ```
 </CodeGroup>
 
-For a running Cloud sandbox, positive restart timeouts are rounded up to whole seconds and cannot exceed 60 seconds. Larger values fail before the restart request is sent.
+On Managed Cloud, start a stopped persistent sandbox to boot it with any saved resource or secret changes. To reboot a running persistent sandbox in place on the same worker, use the SDK's restart method or the [REST restart endpoint](/api-reference/endpoints/sandboxes/restart-a-sandbox). An in-place restart keeps the disk and billing run. Processes and connections end when the VM shuts down.
+
+For a running cloud sandbox, the SDK rounds positive restart timeouts up to whole seconds and rejects values above 60 seconds before sending the request.
 
 If graceful shutdown times out, restart fails without starting a new VM. For a sandbox that will not stop, see [Stop an unresponsive sandbox](#stop-an-unresponsive-sandbox).
 
@@ -412,7 +414,9 @@ To wait for a specific lifecycle state, use the status-wait method in your SDK: 
 
 ## Change configuration
 
-Use `msb modify`, or the SDK `modify()` methods, to change an existing sandbox without recreating it. Locally, you can resize resources and update settings; env and workdir changes apply to commands started afterwards. On our managed cloud, you can change secrets; recreate the sandbox to change CPU, memory, or mounts. Some changes apply immediately and others take effect at the next start.
+Use `msb modify` or the SDK `modify()` methods to resize resources and update settings on a local sandbox; env and workdir changes apply to commands started afterwards, while other changes take effect on the next start or restart. On Managed Cloud, these methods support secret changes. Use the dashboard to [edit CPU and memory for the next start](/sandboxes/tuning#change-cloud-sandbox-resources), or create a new sandbox to change its mounts.
+
+For example, resize a local sandbox:
 
 <CodeGroup>
 ```typescript TypeScript

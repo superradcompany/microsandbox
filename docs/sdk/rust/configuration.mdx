@@ -208,7 +208,7 @@ let sandbox = context.sandboxes().builder("worker").image("python").create().awa
 fn to_builder(&self) -> RemoteContextBuilder;
 ```
 
-Return a builder initialized from captured endpoint, credentials, compute type, transport options and configuration. Building creates an independent context without rereading profiles, environment or configuration files. Existing resources retain their original context. A supplied custom HTTP client keeps its transport settings; the context API key controls Authorization. See [derivation examples](/cloud/connect#deriving-a-remote-context).
+Return a builder initialized from captured endpoint, credentials, compute type, transport options and configuration. Building creates an independent context without rereading profiles, environment or configuration files. Existing resources retain their original context. A supplied custom HTTP client keeps its transport settings; the context API key controls Authorization. See [derivation examples](/cloud/overview#deriving-a-remote-context).
 
 <Accordion title="Example">
 ```rust
