@@ -89,7 +89,7 @@ Key behavioral changes:
 
 `config()` now returns a dedicated inspection envelope (`kind`, `name`, `spec`, `unavailable`, `redacted`) rather than creation input. Do not pass an inspection result back into a creation builder.
 
-- Read runtime settings from `inspection.spec.runtime` (TypeScript/Python/Ruby), `inspection.Spec.Runtime` (Go), or `inspection.runtime()` / `local_spec()` / `remote_spec()` (Rust).
+- Read runtime settings from `inspection.spec.runtime` (TypeScript), `inspection["spec"]["runtime"]` (Python/Ruby), `inspection.Spec.Runtime` (Go), or `inspection.runtime()` / `local_spec()` / `remote_spec()` (Rust).
 - Remote responses omit mount source identities and secret values; check `unavailable` and `redacted` (snake_case wire paths in all SDKs) instead of assuming defaults.
 - Inspected pull policies and log levels match creation spellings (`"if-missing"`, `PullPolicy.IF_MISSING`, `PullPolicyIfMissing`) instead of persisted spellings like `IfMissing`.
 
@@ -137,6 +137,8 @@ Unrecognized job log filters (outside `stdout`, `stderr`, `output`, `stdin_error
 - Rename `maxDuration` to `maxDurationSeconds`, `idleTimeout` to `idleTimeoutSeconds`, and exec `timeout` to `timeoutMilliseconds`.
 
 ```typescript
+import { Sandbox } from "microsandbox";
+
 const sb = await Sandbox.builder("worker")
   .image("python")
   .maxDurationSeconds(60)
@@ -151,6 +153,10 @@ const sb = await Sandbox.builder("worker")
 - Pass whole-second `Duration` values to `max_duration` and `idle_timeout` on create and restore builders.
 
 ```rust
+use std::time::Duration;
+
+use microsandbox::Sandbox;
+
 let sb = Sandbox::builder("worker")
     .image("python")
     .max_duration(Duration::from_secs(60))
@@ -167,6 +173,8 @@ let sb = Sandbox::builder("worker")
 
 ```python
 from datetime import timedelta
+
+from microsandbox import Sandbox
 
 sb = await Sandbox.create("worker", image="python", max_duration=60)
 output = await sb.exec("echo", ["ready"], timeout=timedelta(milliseconds=500))
@@ -245,7 +253,7 @@ After upgrading, run `msb secret migrate` (local backend only; `LocalContext::mi
    msb secret migrate --dry-run
    ```
 
-2. Migrate existing rows (add `--sandbox <NAME>` for one sandbox, or `--to <keyring|file>` followed by `--prune-source` for cross-store moves):
+2. Migrate existing rows (add `--sandbox <NAME>` for one sandbox). For cross-store moves, copy with `--to <keyring|file>`, switch the active store via `secrets.store` or `MSB_SECRET_STORE`, verify sandboxes, then repeat `--to <keyring|file>` with `--prune-source` to remove old managed copies:
 
    ```bash
    msb secret migrate
