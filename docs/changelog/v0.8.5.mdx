@@ -9,9 +9,17 @@ December 10, 2026 · [GitHub release](https://github.com/superradcompany/microsa
 
 ## Highlights
 
-### Host secret store, auto-storage, and migration
+### Host secret store
 
-New local sandboxes and secret updates now store literal secret values in the host secret store instead of inline in `msb.db`. The OS credential store (`keyring`) is used by default; headless and CI hosts can opt into the owner-private file store with `"secrets": { "store": "file" }` in `config.json`, `MSB_SECRET_STORE=file`, or `managed.json`.
+New local sandboxes and secret updates now store literal secret values in the host secret store instead of inline in `msb.db`. The OS credential store (`keyring`) is used by default; headless and CI hosts can opt into the owner-private file store by setting `secrets.store` to `"file"` in `config.json`, setting `MSB_SECRET_STORE=file`, or enforcing it via `managed.json`.
+
+```json config.json
+{
+  "secrets": {
+    "store": "file"
+  }
+}
+```
 
 Manage credentials with `msb secret set` and `msb secret remove`, inspect the active store with `msb secret status` or `msb doctor`, and move existing inline secrets (or transfer secrets between stores) with `msb secret migrate`.
 
@@ -22,9 +30,9 @@ msb secret migrate --dry-run
 msb secret migrate
 ```
 
-See [Secrets](/security/secrets) and [Secret commands](/cli/secret-commands).
+See [Secrets](/security/secrets), [Secret commands](/cli/secret-commands), and [Host configuration](/configuration#secrets).
 
-### Live env/workdir and mount modifications
+### Live updates and mounts
 
 Environment variable and working-directory updates now apply live to future commands in running local sandboxes without a restart. `msb modify` and the SDKs can also add, replace, and remove mounts with `--next-start` or `--restart`.
 
@@ -41,7 +49,7 @@ Validate a Sandboxfile in CI or before creation without touching a backend or st
 msb check sandboxfile Sandboxfile
 ```
 
-### Cloud `performance` compute tier
+### Cloud `performance` tier
 
 The dedicated Cloud compute tier is renamed from `standard` to `performance` across all five SDKs (`standard` remains accepted as a compatibility alias).
 

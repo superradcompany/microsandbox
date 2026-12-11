@@ -326,7 +326,17 @@ After upgrading, we recommend running `msb secret migrate` (local backend only; 
    msb secret migrate
    ```
 
-On headless Linux or CI hosts without a desktop keyring daemon, configure `"secrets": { "store": "file" }` in `config.json` (or set `MSB_SECRET_STORE=file`) before running `msb secret migrate` and subsequent sandbox operations. Run `msb secret status` or `msb doctor` to verify the active store and where it was configured.
+On headless Linux or CI hosts without a desktop keyring daemon, set `secrets.store` to `"file"` in `config.json` (or set `MSB_SECRET_STORE=file`) before running `msb secret migrate` and subsequent sandbox operations:
+
+```json config.json
+{
+  "secrets": {
+    "store": "file"
+  }
+}
+```
+
+Run `msb secret status` or `msb doctor` to verify the active store and where it was configured.
 
 **Data-preservation and compatibility limits:**
 
