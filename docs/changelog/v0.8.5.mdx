@@ -49,14 +49,15 @@ The dedicated Cloud compute tier is renamed from `standard` to `performance` acr
 - Added inline `ReadFile` and `WriteFile` agent RPCs for faster file transfers.
 - Reused Cloud agent connections and skipped per-exec lookups, and switched Cloud volume lookups to direct by-name routes.
 - Trimmed boot `fsync` calls, sealed Linux init `memfd`, and eliminated unnecessary launch-probe spawns.
+- Disabled Nagle batching on guest-facing TCP relays by default to avoid delayed-ACK stalls; re-enable it with `network.tcp.nagle` in [host configuration](/configuration#network).
 
 ## Fixes
 
 - **Runtime and exec:** prevented exec stalls during continuous output, ended metrics streams on sandbox stop, read rotated `runtime.log` files in log streams, guarded session config refreshes by run ID, and closed teardown races in stop and checkpoint cleanup.
 - **Storage and images:** deleted superseded disk layers after compaction and stopped-disk growth, canonicalized unordered OCI config sets in the cache, and fixed flat-root patch and snapshot support.
-- **Networking and security:** added ICMP echo relay on Windows, allowed explicit IP literals in plain HTTP secret matching, preserved IPv6 zones on host nameservers, discarded queued ingress on full restore, let snapshot restore set DNS rebind protection, rejected ICMP rules with port filters, accepted `network.tls.intercepted_ports` in YAML configs, and kept server-first lines out of CONNECT tunnels.
+- **Networking and security:** refreshed host DNS resolvers in running sandboxes on network configuration changes, added ICMP echo relay on Windows, allowed explicit IP literals in plain HTTP secret matching, preserved IPv6 zones on host nameservers, discarded queued ingress on full restore, let snapshot restore set DNS rebind protection, rejected ICMP rules with port filters, accepted `network.tls.intercepted_ports` in YAML configs, and kept server-first lines out of CONNECT tunnels.
 - **Linux, macOS, and Windows:** enabled non-root guest `/dev/kvm` access, supported musl `ioctl` and control-message types, fixed hidden xattr reads on mounts, skipped host-deleted files during macOS snapshot capture, enforced private storage permissions regardless of umask, honored redirected stdout during Windows exec attach, kept detached Windows runtimes in a job object, accepted TrustedInstaller grants for Windows TLS storage, and fixed Windows root-inode, rename, and unsupported-name edge cases.
-- **Distribution:** added RubyGems publishing for source and platform gems and switched Python wheels to PEP 440 versions.
+- **Distribution:** added RubyGems publishing for source and platform gems, switched Python wheels to PEP 440 versions, and updated locked Rust dependencies to clear security advisories.
 
 ## Upgrade notes
 
