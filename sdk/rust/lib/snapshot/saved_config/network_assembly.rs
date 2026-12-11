@@ -4,7 +4,8 @@ use std::fmt;
 
 use microsandbox_types::snapshot::saved_config::SavedNetworkConfig;
 use microsandbox_types::{
-    DnsConfig, DnsConfigPatch, NetworkSpec, NetworkSpecPatch, TlsConfig, TlsConfigPatch,
+    DnsConfig, DnsConfigPatch, NetworkSpec, NetworkSpecPatch, TcpConfigPatch, TlsConfig,
+    TlsConfigPatch, UdpConfigPatch,
 };
 
 use super::{
@@ -153,10 +154,15 @@ fn policy_patch(input: &NetworkSpecPatch) -> NetworkSpecPatch {
         enabled: input.enabled,
         policy: input.policy.clone(),
         strict: input.strict,
-        max_tcp_connections: input.max_tcp_connections,
-        max_inbound_tcp_connections: input.max_inbound_tcp_connections,
-        max_udp_connections: input.max_udp_connections,
-        tcp_accept_queue_size: input.tcp_accept_queue_size,
+        tcp: TcpConfigPatch {
+            max_connections: input.tcp.max_connections,
+            max_inbound_connections: input.tcp.max_inbound_connections,
+            accept_queue_size: input.tcp.accept_queue_size,
+            ..TcpConfigPatch::new()
+        },
+        udp: UdpConfigPatch {
+            max_connections: input.udp.max_connections,
+        },
         nat64_prefixes: input.nat64_prefixes.clone(),
         rate_limiter: input.rate_limiter.clone(),
         http: input.http.clone(),
@@ -184,10 +190,10 @@ fn copy_policy(source: &NetworkSpec, target: &mut NetworkSpec) {
     target.enabled = source.enabled;
     target.policy = source.policy.clone();
     target.strict = source.strict;
-    target.max_tcp_connections = source.max_tcp_connections;
-    target.max_inbound_tcp_connections = source.max_inbound_tcp_connections;
-    target.max_udp_connections = source.max_udp_connections;
-    target.tcp_accept_queue_size = source.tcp_accept_queue_size;
+    target.tcp.max_connections = source.tcp.max_connections;
+    target.tcp.max_inbound_connections = source.tcp.max_inbound_connections;
+    target.udp.max_connections = source.udp.max_connections;
+    target.tcp.accept_queue_size = source.tcp.accept_queue_size;
     target.rate_limiter = source.rate_limiter.clone();
     target.nat64_prefixes = source.nat64_prefixes.clone();
     target.http = source.http.clone();
@@ -295,12 +301,12 @@ fn reset(field: NetworkPolicyClear, policy: &mut NetworkSpec) {
             .get_or_insert_with(TlsConfig::default)
             .scoped_verify_upstream
             .clear(),
-        MaxTcpConnections => policy.max_tcp_connections = defaults.max_tcp_connections,
+        MaxTcpConnections => policy.tcp.max_connections = defaults.tcp.max_connections,
         MaxInboundTcpConnections => {
-            policy.max_inbound_tcp_connections = defaults.max_inbound_tcp_connections
+            policy.tcp.max_inbound_connections = defaults.tcp.max_inbound_connections
         }
-        MaxUdpConnections => policy.max_udp_connections = defaults.max_udp_connections,
-        TcpAcceptQueueSize => policy.tcp_accept_queue_size = defaults.tcp_accept_queue_size,
+        MaxUdpConnections => policy.udp.max_connections = defaults.udp.max_connections,
+        TcpAcceptQueueSize => policy.tcp.accept_queue_size = defaults.tcp.accept_queue_size,
         EgressRateLimit => {
             policy
                 .rate_limiter

@@ -2859,16 +2859,16 @@ fn apply_network_opts(
                 });
             }
             if let Some(max) = max_conn {
-                n = n.max_tcp_connections(max);
+                n = n.tcp(|t| t.max_connections(max));
             }
             if let Some(max) = max_udp_conn {
-                n = n.max_udp_connections(max);
+                n = n.udp(|u| u.max_connections(max));
             }
             if let Some(value) = max_inbound_tcp_connections {
-                n = n.max_inbound_tcp_connections(value);
+                n = n.tcp(|t| t.max_inbound_connections(value));
             }
             if let Some(size) = tcp_accept_queue_size {
-                n = n.tcp_accept_queue_size(size);
+                n = n.tcp(|t| t.accept_queue_size(size));
             }
             if let Some(pool) = ipv4_pool {
                 n = n.ipv4_pool(pool);

@@ -14,7 +14,7 @@ use microsandbox::sandbox::{
 #[cfg(feature = "net")]
 use microsandbox::sandbox::{
     DnsConfigPatch, HttpConfigPatch, NetworkPolicy, NetworkProfile, NetworkSpecPatch,
-    SecretsConfigPatch, TlsConfigPatch,
+    SecretsConfigPatch, TcpConfigPatch, TlsConfigPatch, UdpConfigPatch,
 };
 use microsandbox::{SandboxConfig, SandboxConfigPatch};
 use microsandbox_image::RegistryAuth;
@@ -405,11 +405,17 @@ struct NetworkConfigInput {
     // Endpoint and authentication replace together. Do not add nested patch merging:
     // a higher-priority endpoint must never inherit credentials for the old proxy.
     proxy: Option<ProxyInput>,
+    // Deprecated flat transport keys kept for backward compatibility with existing
+    // `sandbox.yml` / `--net-conf` files (`deny_unknown_fields`). Prefer `tcp.*` and `udp.*`.
     #[serde(alias = "max_connections")]
     max_tcp_connections: Option<usize>,
     max_udp_connections: Option<usize>,
     tcp_accept_queue_size: Option<u32>,
     max_inbound_tcp_connections: Option<usize>,
+    #[config_patch(nested)]
+    tcp: Option<TcpInput>,
+    #[config_patch(nested)]
+    udp: Option<UdpInput>,
     #[config_patch(nested)]
     http: Option<HttpInput>,
 }
@@ -441,6 +447,21 @@ struct HttpInput {
     deny_message: Option<String>,
     network_deny_message: Option<String>,
     secret_deny_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
+#[serde(default, deny_unknown_fields)]
+struct TcpInput {
+    max_connections: Option<usize>,
+    max_inbound_connections: Option<usize>,
+    accept_queue_size: Option<u32>,
+    nagle: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
+#[serde(default, deny_unknown_fields)]
+struct UdpInput {
+    max_connections: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
@@ -543,6 +564,76 @@ impl NetworkInput {
             unreachable!("preset was normalized to an object")
         };
         input
+    }
+
+    fn normalize_transport_aliases(&mut self) -> anyhow::Result<()> {
+        if let Self::Object(input) = self {
+            input.normalize_transport_aliases()?;
+        }
+        Ok(())
+    }
+}
+
+impl NetworkConfigInput {
+    /// Reject flat/nested transport duplicates within a single source, then move
+    /// deprecated flat keys into `tcp` / `udp` so higher-precedence files can
+    /// override lower-precedence files regardless of spelling.
+    fn normalize_transport_aliases(&mut self) -> anyhow::Result<()> {
+        if let Some(max) = self.max_udp_connections.take() {
+            if self.udp.as_ref().and_then(|u| u.max_connections).is_some() {
+                anyhow::bail!(
+                    "network.max_udp_connections and network.udp.max_connections cannot both be set"
+                );
+            }
+            tracing::warn!(
+                "network.max_udp_connections is deprecated; use network.udp.max_connections"
+            );
+            self.udp.get_or_insert_default().max_connections = Some(max);
+        }
+        if let Some(max) = self.max_tcp_connections.take() {
+            if self.tcp.as_ref().and_then(|t| t.max_connections).is_some() {
+                anyhow::bail!(
+                    "network.max_tcp_connections and network.tcp.max_connections cannot both be set"
+                );
+            }
+            tracing::warn!(
+                "network.max_tcp_connections is deprecated; use network.tcp.max_connections"
+            );
+            self.tcp.get_or_insert_default().max_connections = Some(max);
+        }
+        if let Some(value) = self.max_inbound_tcp_connections.take() {
+            if self
+                .tcp
+                .as_ref()
+                .and_then(|t| t.max_inbound_connections)
+                .is_some()
+            {
+                anyhow::bail!(
+                    "network.max_inbound_tcp_connections and network.tcp.max_inbound_connections cannot both be set"
+                );
+            }
+            tracing::warn!(
+                "network.max_inbound_tcp_connections is deprecated; use network.tcp.max_inbound_connections"
+            );
+            self.tcp.get_or_insert_default().max_inbound_connections = Some(value);
+        }
+        if let Some(size) = self.tcp_accept_queue_size.take() {
+            if self
+                .tcp
+                .as_ref()
+                .and_then(|t| t.accept_queue_size)
+                .is_some()
+            {
+                anyhow::bail!(
+                    "network.tcp_accept_queue_size and network.tcp.accept_queue_size cannot both be set"
+                );
+            }
+            tracing::warn!(
+                "network.tcp_accept_queue_size is deprecated; use network.tcp.accept_queue_size"
+            );
+            self.tcp.get_or_insert_default().accept_queue_size = Some(size);
+        }
+        Ok(())
     }
 }
 
@@ -751,7 +842,7 @@ fn resolve_with_host_sources(
     let mut image = None;
     let mut registry_auth = None;
     for source in sources.iter() {
-        let contribution = match source.kind {
+        let mut contribution = match source.kind {
             SandboxConfigKind::Root => {
                 let contribution = load_root(&source.path)?;
                 let contribution_image = contribution
@@ -843,6 +934,10 @@ fn resolve_with_host_sources(
                 }
             }
         };
+
+        if let Some(network) = &mut contribution.network {
+            network.normalize_transport_aliases()?;
+        }
 
         SandboxConfigInputPatch::from_present_fields(contribution).apply_to(&mut input);
     }
@@ -1720,10 +1815,11 @@ fn materialize_network_patch(
     use crate::commands::common::parse_port_mapping;
     use crate::net_rule::parse_rule_token;
 
-    let input = input
+    let mut input = input
         .cloned()
         .map(NetworkInput::into_object)
         .unwrap_or_default();
+    input.normalize_transport_aliases()?;
     let tls_present = input.tls.is_some();
     let mut patch = NetworkSpecPatch::new();
     if let Some(proxy) = &input.proxy {
@@ -1881,19 +1977,34 @@ fn materialize_network_patch(
     if let Some(enabled) = input.trust_host_cas {
         patch = patch.trust_host_cas(enabled);
     }
-    if let Some(max) = input.max_tcp_connections {
-        patch = patch.max_tcp_connections(max);
+    if let Some(udp_input) = input.udp.as_ref() {
+        let mut udp = UdpConfigPatch::new();
+        if let Some(max) = udp_input.max_connections {
+            udp = udp.max_connections(max);
+        }
+        if !udp.is_empty() {
+            patch = patch.udp(udp);
+        }
     }
-    if let Some(max) = input.max_udp_connections {
-        patch = patch.max_udp_connections(max);
-    }
-    if let Some(value) = input.max_inbound_tcp_connections {
-        patch = patch.max_inbound_tcp_connections(value);
-    }
-    if let Some(size) = input.tcp_accept_queue_size {
-        // Refuse here rather than at launch, where the runtime would reject the whole network.
-        microsandbox_network::config::TcpAcceptQueueSize::try_from(size)?;
-        patch = patch.tcp_accept_queue_size(size);
+    if let Some(tcp_input) = input.tcp.as_ref() {
+        let mut tcp = TcpConfigPatch::new();
+        if let Some(max) = tcp_input.max_connections {
+            tcp = tcp.max_connections(max);
+        }
+        if let Some(value) = tcp_input.max_inbound_connections {
+            tcp = tcp.max_inbound_connections(value);
+        }
+        if let Some(size) = tcp_input.accept_queue_size {
+            // Refuse here rather than at launch, where the runtime would reject the whole network.
+            microsandbox_network::config::TcpAcceptQueueSize::try_from(size)?;
+            tcp = tcp.accept_queue_size(size);
+        }
+        if let Some(nagle) = tcp_input.nagle {
+            tcp = tcp.nagle(nagle);
+        }
+        if !tcp.is_empty() {
+            patch = patch.tcp(tcp);
+        }
     }
     if let Some(http) = input.http {
         let mut value = HttpConfigPatch::new();
@@ -2111,7 +2222,101 @@ mod tests {
         materialize_network_patch(Some(&input), None, None)
             .unwrap()
             .apply_to(&mut network);
-        assert_eq!(network.max_inbound_tcp_connections, Some(0));
+        assert_eq!(network.tcp.max_inbound_connections, Some(0));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn nested_transport_config_materializes_and_rejects_flat_duplicates() {
+        let input: NetworkInput = serde_json::from_value(serde_json::json!({
+            "tcp": {
+                "max_connections": 64,
+                "max_inbound_connections": 16,
+                "accept_queue_size": 2048,
+                "nagle": true
+            },
+            "udp": {
+                "max_connections": 32
+            }
+        }))
+        .unwrap();
+        let mut network = microsandbox_types::NetworkSpec::default();
+        materialize_network_patch(Some(&input), None, None)
+            .unwrap()
+            .apply_to(&mut network);
+        assert_eq!(network.tcp.max_connections, Some(64));
+        assert_eq!(network.tcp.max_inbound_connections, Some(16));
+        assert_eq!(network.tcp.accept_queue_size, Some(2048));
+        assert_eq!(network.tcp.nagle, Some(true));
+        assert_eq!(network.udp.max_connections, Some(32));
+
+        for duplicate in [
+            serde_json::json!({"max_tcp_connections": 10, "tcp": {"max_connections": 20}}),
+            serde_json::json!({"max_inbound_tcp_connections": 10, "tcp": {"max_inbound_connections": 20}}),
+            serde_json::json!({"tcp_accept_queue_size": 1024, "tcp": {"accept_queue_size": 2048}}),
+            serde_json::json!({"max_udp_connections": 10, "udp": {"max_connections": 20}}),
+        ] {
+            let input: NetworkInput = serde_json::from_value(duplicate.clone()).unwrap();
+            assert!(
+                materialize_network_patch(Some(&input), None, None).is_err(),
+                "{duplicate}"
+            );
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn mixed_flat_and_nested_transport_override_files_merge_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let flat_base = dir.path().join("flat-base.yml");
+        std::fs::write(
+            &flat_base,
+            "image: alpine\nnetwork:\n  max_tcp_connections: 64\n  max_inbound_tcp_connections: 16\n  tcp_accept_queue_size: 1024\n  max_udp_connections: 32\n",
+        )
+        .unwrap();
+        let nested_override = dir.path().join("nested-override.yml");
+        std::fs::write(
+            &nested_override,
+            "tcp:\n  max_connections: 128\n  max_inbound_connections: 32\n  accept_queue_size: 4096\n  nagle: true\nudp:\n  max_connections: 64\n",
+        )
+        .unwrap();
+
+        let sources = SandboxConfigSources::default()
+            .source(SandboxConfigKind::Root, flat_base)
+            .source(SandboxConfigKind::Network, nested_override);
+        let resolved = resolve(&sources).unwrap();
+        let mut network = microsandbox_types::NetworkSpec::default();
+        resolved.config_patch.network.apply_to(&mut network);
+        assert_eq!(network.tcp.max_connections, Some(128));
+        assert_eq!(network.tcp.max_inbound_connections, Some(32));
+        assert_eq!(network.tcp.accept_queue_size, Some(4096));
+        assert_eq!(network.tcp.nagle, Some(true));
+        assert_eq!(network.udp.max_connections, Some(64));
+
+        // Reverse order: nested base overridden by flat keys preserves untouched nested fields.
+        let nested_base = dir.path().join("nested-base.yml");
+        std::fs::write(
+            &nested_base,
+            "image: alpine\nnetwork:\n  tcp:\n    max_connections: 64\n    accept_queue_size: 2048\n    nagle: true\n  udp:\n    max_connections: 32\n",
+        )
+        .unwrap();
+        let flat_override = dir.path().join("flat-override.yml");
+        std::fs::write(
+            &flat_override,
+            "max_tcp_connections: 256\nmax_udp_connections: 96\n",
+        )
+        .unwrap();
+
+        let reverse = SandboxConfigSources::default()
+            .source(SandboxConfigKind::Root, nested_base)
+            .source(SandboxConfigKind::Network, flat_override);
+        let resolved = resolve(&reverse).unwrap();
+        let mut network = microsandbox_types::NetworkSpec::default();
+        resolved.config_patch.network.apply_to(&mut network);
+        assert_eq!(network.tcp.max_connections, Some(256));
+        assert_eq!(network.tcp.accept_queue_size, Some(2048));
+        assert_eq!(network.tcp.nagle, Some(true));
+        assert_eq!(network.udp.max_connections, Some(96));
     }
 
     #[cfg(feature = "net")]
@@ -2208,7 +2413,7 @@ mod tests {
         materialize_network_patch(Some(&input(4096)), None, None)
             .unwrap()
             .apply_to(&mut network);
-        assert_eq!(network.tcp_accept_queue_size, Some(4096));
+        assert_eq!(network.tcp.accept_queue_size, Some(4096));
 
         for invalid in [0, 2_147_483_648] {
             let error = materialize_network_patch(Some(&input(invalid)), None, None).unwrap_err();
@@ -2647,7 +2852,8 @@ ADD:
         assert_eq!(tls.block_quic, Some(true));
         assert_eq!(network.strict, Some(true));
         assert_eq!(network.trust_host_cas, Some(false));
-        assert_eq!(network.max_tcp_connections, Some(20));
+        assert!(network.max_tcp_connections.is_none());
+        assert_eq!(network.tcp.and_then(|tcp| tcp.max_connections), Some(20));
 
         let secrets = input.secrets.unwrap();
         let token = &secrets["TOKEN"];
@@ -3110,7 +3316,7 @@ secrets:
             config.spec.runtime.scripts.get("start").unwrap(),
             "#!/bin/bash\npython app.py\n"
         );
-        assert_eq!(config.spec.network.max_tcp_connections, Some(64));
+        assert_eq!(config.spec.network.tcp.max_connections, Some(64));
         assert!(config.spec.network.http.deny_response);
         assert_eq!(
             config.spec.network.http.deny_response_format,

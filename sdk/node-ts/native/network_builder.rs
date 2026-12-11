@@ -252,7 +252,7 @@ impl JsNetworkBuilder {
     pub fn max_connections(&mut self, max: f64) -> Result<&Self> {
         let max = crate::numeric::safe_integer(max, "max")?;
         let prev = self.take_inner();
-        self.inner = Some(prev.max_connections(max as usize));
+        self.inner = Some(prev.tcp(|t| t.max_connections(max as usize)));
         Ok(self)
     }
 
@@ -261,7 +261,7 @@ impl JsNetworkBuilder {
     pub fn max_tcp_connections(&mut self, max: f64) -> Result<&Self> {
         let max = crate::numeric::safe_integer(max, "max")?;
         let prev = self.take_inner();
-        self.inner = Some(prev.max_tcp_connections(max as usize));
+        self.inner = Some(prev.tcp(|t| t.max_connections(max as usize)));
         Ok(self)
     }
 
@@ -270,7 +270,7 @@ impl JsNetworkBuilder {
     pub fn max_udp_connections(&mut self, max: f64) -> Result<&Self> {
         let max = crate::numeric::safe_integer(max, "max")?;
         let prev = self.take_inner();
-        self.inner = Some(prev.max_udp_connections(max as usize));
+        self.inner = Some(prev.udp(|u| u.max_connections(max as usize)));
         Ok(self)
     }
 
@@ -279,7 +279,7 @@ impl JsNetworkBuilder {
     pub fn max_inbound_tcp_connections(&mut self, value: f64) -> Result<&Self> {
         let value = crate::numeric::safe_integer(value, "maxInboundTcpConnections")?;
         let prev = self.take_inner();
-        self.inner = Some(prev.max_inbound_tcp_connections(value as usize));
+        self.inner = Some(prev.tcp(|t| t.max_inbound_connections(value as usize)));
         Ok(self)
     }
 
@@ -289,7 +289,7 @@ impl JsNetworkBuilder {
     pub fn tcp_accept_queue_size(&mut self, size: f64) -> Result<&Self> {
         let size = accept_queue_size(size).map_err(napi::Error::from_reason)?;
         let prev = self.take_inner();
-        self.inner = Some(prev.tcp_accept_queue_size(size));
+        self.inner = Some(prev.tcp(|t| t.accept_queue_size(size)));
         Ok(self)
     }
 

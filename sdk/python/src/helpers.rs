@@ -1961,16 +1961,16 @@ fn apply_network(
         ));
     }
     if let Some(max) = tcp.or(legacy) {
-        builder = builder.network(|n| n.max_tcp_connections(max));
+        builder = builder.network(|n| n.tcp(|t| t.max_connections(max)));
     }
     if let Some(max) = extract_opt::<usize>(net, "max_udp_connections")? {
-        builder = builder.network(|n| n.max_udp_connections(max));
+        builder = builder.network(|n| n.udp(|u| u.max_connections(max)));
     }
     if let Some(value) = extract_opt::<usize>(net, "max_inbound_tcp_connections")? {
-        builder = builder.network(|n| n.max_inbound_tcp_connections(value));
+        builder = builder.network(|n| n.tcp(|t| t.max_inbound_connections(value)));
     }
     if let Some(size) = extract_opt::<u32>(net, "tcp_accept_queue_size")? {
-        builder = builder.network(|n| n.tcp_accept_queue_size(size));
+        builder = builder.network(|n| n.tcp(|t| t.accept_queue_size(size)));
     }
 
     // Strict hostname policy.

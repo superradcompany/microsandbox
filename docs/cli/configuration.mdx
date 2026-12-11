@@ -85,7 +85,7 @@ Scoped files contain one group of settings without its wrapper key. Unrelated fi
 | Flag | Accepted fields |
 | --- | --- |
 | `--file PATH`, `--conf PATH` | Any sandbox configuration field |
-| `--net-conf PATH` | `policy`, `allow`, `deny`, `ports`, `dns`, `tls`, `strict`, `proxy`, `trust_host_cas`, `max_tcp_connections`, `max_udp_connections`, `max_inbound_tcp_connections`, `tcp_accept_queue_size` |
+| `--net-conf PATH` | `policy`, `allow`, `deny`, `ports`, `dns`, `tls`, `strict`, `proxy`, `trust_host_cas`, `tcp`, `udp`, `http` |
 | `--resource-conf PATH` | `cpus`, `memory`, `max_duration`, `idle_timeout`, `rlimits` |
 | `--runtime-conf PATH` | `workdir`, `shell`, `user`, `hostname`, `security`, `entrypoint`, `cmd`, `env`, `labels`, `init` |
 | `--fs-conf PATH` | `mounts`, `patch_files`, `patches` |
@@ -413,14 +413,31 @@ Project envelope fields such as `sandboxes`, `volumes`, and `layers`, plus per-p
 
 ### UDP session limit
 
-Set `max_udp_connections` in the network configuration, or pass `--max-udp-connections 512`. The default is unlimited in single-tenant mode and 1,024 relay sessions in multi-tenant mode; zero explicitly selects unlimited. At capacity, new sessions evict the least recently active session.
+Set `udp.max_connections` in the network configuration, or pass `--max-udp-connections 512`. The default is unlimited in single-tenant mode and 1,024 relay sessions in multi-tenant mode; zero explicitly selects unlimited. At capacity, new sessions evict the least recently active session.
 
-`max_connections` and `--max-connections` remain deprecated TCP-only aliases for `max_tcp_connections` and `--max-tcp-connections`. Specifying both TCP names in one configuration or command is an error. The UDP limit is independent.
+`max_connections` and `--max-connections` remain deprecated TCP-only aliases for `tcp.max_connections` and `--max-tcp-connections`. Specifying both TCP names, or both a deprecated flat key and its nested `tcp.*` / `udp.*` equivalent, in one configuration or command is an error. The UDP limit is independent.
+
+### TCP and UDP settings
+
+Group transport connection limits and relay options under `network.tcp` and `network.udp`:
+
+```yaml
+network:
+  tcp:
+    max_connections: 256
+    max_inbound_connections: 0
+    accept_queue_size: 4096
+    nagle: false
+  udp:
+    max_connections: 512
+```
+
+The flat `max_tcp_connections`, `max_inbound_tcp_connections`, `tcp_accept_queue_size`, and `max_udp_connections` keys (and the `max_connections` alias) are deprecated and log a warning when used; specifying both a flat key and its nested equivalent in the same configuration is an error.
 
 ### Published-port accept queue size
 
-Set `tcp_accept_queue_size` in the network configuration, or pass `--tcp-accept-queue-size 4096`, to change how many not-yet-accepted connections each published TCP port queues on the host. The default is 1,024, and values from 1 to 2,147,483,647 are accepted; the host kernel caps the effective depth at its own `somaxconn`. See [Published ports](/cli/sandbox-commands#published-ports).
+Set `tcp.accept_queue_size` (deprecated flat alias: `tcp_accept_queue_size`) in the network configuration, or pass `--tcp-accept-queue-size 4096`, to change how many not-yet-accepted connections each published TCP port queues on the host. The default is 1,024, and values from 1 to 2,147,483,647 are accepted; the host kernel caps the effective depth at its own `somaxconn`. See [Published ports](/cli/sandbox-commands#published-ports).
 
 ### Published-port connection limit
 
-`max_inbound_tcp_connections` (or `--max-inbound-tcp-connections`) limits active inbound TCP connections across published ports; zero means unlimited. Omission uses the runtime default: unlimited in **0.7.9+**, or **256** in older versions. Unsupported overrides fail with an upgrade-required error. Also applies to restore and fork children. See [Published ports](/cli/sandbox-commands#published-ports).
+`tcp.max_inbound_connections` (deprecated flat alias: `max_inbound_tcp_connections`, CLI flag `--max-inbound-tcp-connections`) limits active inbound TCP connections across published ports; zero means unlimited. Omission uses the runtime default: unlimited in **0.7.9+**, or **256** in older versions. Unsupported overrides fail with an upgrade-required error. Also applies to restore and fork children. See [Published ports](/cli/sandbox-commands#published-ports).

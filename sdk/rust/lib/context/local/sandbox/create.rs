@@ -608,11 +608,11 @@ impl LocalContext {
 
                     // Capture resolves automatic nesting to its actual execution mode. Recheck
                     // managed policy before publishing or launching the child, as for archives.
-                    let caller_tcp_nagle = config.network_tcp_nagle_before_host_override;
+                    let caller_tcp = config.network_tcp_before_host_override;
                     config = SandboxBuilder::from(config.clone())
                         .finish(Some(&self.inner.config), None)?;
-                    if let Some(tcp_nagle) = caller_tcp_nagle {
-                        config.spec.network.tcp_nagle = tcp_nagle;
+                    if let Some(tcp) = caller_tcp {
+                        config.spec.network.tcp = tcp;
                     }
                     self.resolve_tcp_config(&mut config);
                     launch_contract::validate_runtime_config(&config, self.config()).await?;

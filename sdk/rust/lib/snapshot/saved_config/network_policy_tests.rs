@@ -92,10 +92,10 @@ fn literals_keep_policy_order_false_zero_empty_and_independent_limits() {
     assert_eq!(policy.rules.len(), 2);
     assert_eq!(policy.rules[0].action, microsandbox_types::Action::Allow);
     assert_eq!(policy.rules[1].action, microsandbox_types::Action::Deny);
-    assert_eq!(actual.max_tcp_connections, Some(0));
-    assert_eq!(actual.max_inbound_tcp_connections, Some(12));
-    assert_eq!(actual.max_udp_connections, Some(0));
-    assert_eq!(actual.tcp_accept_queue_size, Some(128));
+    assert_eq!(actual.tcp.max_connections, Some(0));
+    assert_eq!(actual.tcp.max_inbound_connections, Some(12));
+    assert_eq!(actual.udp.max_connections, Some(0));
+    assert_eq!(actual.tcp.accept_queue_size, Some(128));
     assert!(actual.nat64_prefixes.is_empty());
     assert!(!actual.http.deny_response);
     assert_eq!(actual.http.network_deny_message.as_deref(), Some(""));

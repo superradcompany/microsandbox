@@ -4718,7 +4718,7 @@ mod tests {
     fn http_default_intent_survives_layering_persistence_and_ffi_without_weakening_requests() {
         let make = || SandboxBuilder::new("http-intent").image("alpine");
         let finish = |builder: SandboxBuilder| builder.finish(None, None).unwrap();
-        let implicit = finish(make().network(|network| network.max_tcp_connections(8)));
+        let implicit = finish(make().network(|network| network.tcp(|t| t.max_connections(8))));
         assert!(implicit.has_implicit_http_defaults());
         assert!(
             finish(make().network(|network| network.http(|http| http)))
@@ -6423,13 +6423,13 @@ mod tests {
     async fn test_builder_network_preserves_explicit_unlimited() {
         let config = SandboxBuilder::new("test")
             .image("alpine")
-            .network(|n| n.max_tcp_connections(0))
+            .network(|n| n.tcp(|t| t.max_connections(0)))
             .build()
             .await
             .unwrap();
-        assert_eq!(config.spec.network.max_tcp_connections, Some(0));
+        assert_eq!(config.spec.network.tcp.max_connections, Some(0));
         assert_eq!(
-            config.local_network_config().unwrap().max_tcp_connections,
+            config.local_network_config().unwrap().tcp.max_connections,
             Some(ConnectionLimit::Unlimited)
         );
     }
@@ -6439,13 +6439,13 @@ mod tests {
     async fn test_builder_network_preserves_explicit_unlimited_udp() {
         let config = SandboxBuilder::new("test")
             .image("alpine")
-            .network(|n| n.max_udp_connections(0))
+            .network(|n| n.udp(|u| u.max_connections(0)))
             .build()
             .await
             .unwrap();
-        assert_eq!(config.spec.network.max_udp_connections, Some(0));
+        assert_eq!(config.spec.network.udp.max_connections, Some(0));
         assert_eq!(
-            config.local_network_config().unwrap().max_udp_connections,
+            config.local_network_config().unwrap().udp.max_connections,
             Some(ConnectionLimit::Unlimited)
         );
     }
@@ -6456,25 +6456,26 @@ mod tests {
         let config = SandboxBuilder::new("test")
             .image("alpine")
             .port(8080, 80)
-            .network(|n| n.tcp_accept_queue_size(4096).max_inbound_tcp_connections(0))
+            .network(|n| n.tcp(|t| t.accept_queue_size(4096).max_inbound_connections(0)))
             .build()
             .await
             .unwrap();
-        assert_eq!(config.spec.network.tcp_accept_queue_size, Some(4096));
-        assert_eq!(config.spec.network.max_inbound_tcp_connections, Some(0));
+        assert_eq!(config.spec.network.tcp.accept_queue_size, Some(4096));
+        assert_eq!(config.spec.network.tcp.max_inbound_connections, Some(0));
         assert_eq!(config.spec.network.ports.len(), 1);
         assert_eq!(
             config
                 .local_network_config()
                 .unwrap()
-                .tcp_accept_queue_size
+                .tcp
+                .accept_queue_size
                 .map(microsandbox_network::config::TcpAcceptQueueSize::get),
             Some(4096)
         );
 
         let error = SandboxBuilder::new("test")
             .image("alpine")
-            .network(|n| n.tcp_accept_queue_size(0))
+            .network(|n| n.tcp(|t| t.accept_queue_size(0)))
             .build()
             .await
             .unwrap_err();
@@ -6491,7 +6492,7 @@ mod tests {
             .image("alpine")
             .port(8080, 80)
             .secret_env("OPENAI_API_KEY", "secret", "api.openai.com")
-            .network(|n| n.max_tcp_connections(128).strict(true))
+            .network(|n| n.tcp(|t| t.max_connections(128)).strict(true))
             .build()
             .await
             .unwrap();
@@ -6503,7 +6504,7 @@ mod tests {
         let network = config.local_network_config().unwrap();
         assert_eq!(network.secrets.secrets.len(), 1);
         assert_eq!(
-            network.max_tcp_connections,
+            network.tcp.max_connections,
             Some(ConnectionLimit::from(128))
         );
         assert!(network.strict);

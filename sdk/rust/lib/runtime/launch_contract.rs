@@ -106,7 +106,7 @@ impl LaunchContract {
         msb_path: &Path,
         network: &microsandbox_network::config::NetworkConfig,
     ) -> MicrosandboxResult<()> {
-        if self.machine && network.max_inbound_tcp_connections.is_some() {
+        if self.machine && network.tcp.max_inbound_connections.is_some() {
             require_capability(
                 msb_path,
                 |capabilities| capabilities.max_inbound_tcp_connections,
@@ -115,11 +115,11 @@ impl LaunchContract {
             .await?;
         }
 
-        if self.machine && network.tcp_accept_queue_size.is_some() {
+        if self.machine && network.tcp.accept_queue_size.is_some() {
             require_tcp_accept_queue_size(msb_path).await?;
         }
 
-        if self.machine && network.tcp_nagle == Some(true) {
+        if self.machine && network.tcp.nagle == Some(true) {
             require_tcp_nagle(msb_path).await?;
         }
 
@@ -190,19 +190,19 @@ impl LaunchContract {
             )));
         }
 
-        if network.max_udp_connections.is_some() {
+        if network.udp.max_connections.is_some() {
             return unsupported("UDP connection limits");
         }
-        if network.max_inbound_tcp_connections.is_some() {
+        if network.tcp.max_inbound_connections.is_some() {
             return unsupported("inbound tcp connection limits");
         }
-        if network.tcp_accept_queue_size.is_some() {
+        if network.tcp.accept_queue_size.is_some() {
             return unsupported("TCP accept queue size");
         }
-        if network.tcp_nagle == Some(true) {
-            return unsupported("network.tcp_nagle");
+        if network.tcp.nagle == Some(true) {
+            return unsupported("network.tcp.nagle");
         }
-        if let Some(limit) = network.max_tcp_connections {
+        if let Some(limit) = network.tcp.max_connections {
             let Some(cap) = limit.cap() else {
                 return unsupported("unlimited network connections");
             };
@@ -294,30 +294,72 @@ impl LaunchContract {
         Ok(value)
     }
 
-    /// Send default-off policy explicitly when the selected runtime supports it.
+    /// Send default-off policy explicitly when the selected runtime supports it,
+    /// and downgrade nested `network.tcp` / `network.udp` fields to legacy flat keys
+    /// for older `machine` runtimes that predate `tcp_config` / `udp_config`.
     pub(crate) async fn encode_for_runtime(
         self,
         path: &Path,
         launch: &LaunchConfig,
     ) -> MicrosandboxResult<Value> {
         let mut value = self.encode(launch)?;
+
+        #[cfg(feature = "net")]
+        let (has_tcp_config_fields, has_udp_config_fields) =
+            launch.network.as_ref().map_or((false, false), |network| {
+                (
+                    !network.config().tcp.is_default(),
+                    !network.config().udp.is_default(),
+                )
+            });
+
+        #[cfg(not(feature = "net"))]
+        let (has_tcp_config_fields, has_udp_config_fields) = (false, false);
+
+        let needs_capabilities = launch.nested_virt == Some(true)
+            || (self.machine
+                && (launch.nested_virt != Some(true)
+                    || has_tcp_config_fields
+                    || has_udp_config_fields));
+        let runtime_capabilities = if needs_capabilities {
+            Some(capabilities(path).await?)
+        } else {
+            None
+        };
+
         if launch.nested_virt == Some(true) {
-            validate_nested_host(capabilities(path).await?.as_ref())?;
+            validate_nested_host(
+                runtime_capabilities
+                    .as_deref()
+                    .expect("capabilities probed for nested_virt"),
+            )?;
         }
 
-        if self.machine && launch.nested_virt != Some(true) {
-            let capabilities = capabilities(path).await?;
-            if !capabilities.protocols.contains(&2) {
-                if launch.nested_virt.is_none() {
-                    return Ok(value);
-                }
-                return Err(MicrosandboxError::Runtime(upgrade_required(
-                    "nested virtualization policy",
-                )));
+        if self.machine {
+            let capabilities = runtime_capabilities
+                .as_deref()
+                .expect("capabilities probed for machine launch");
+            #[cfg(feature = "net")]
+            if has_tcp_config_fields && !capabilities.tcp_config {
+                downgrade_tcp_config_fields(&mut value["network"]["config"]);
             }
+            #[cfg(feature = "net")]
+            if has_udp_config_fields && !capabilities.udp_config {
+                downgrade_udp_config_fields(&mut value["network"]["config"]);
+            }
+            if launch.nested_virt != Some(true) {
+                if !capabilities.protocols.contains(&2) {
+                    if launch.nested_virt.is_none() {
+                        return Ok(value);
+                    }
+                    return Err(MicrosandboxError::Runtime(upgrade_required(
+                        "nested virtualization policy",
+                    )));
+                }
 
-            if capabilities.nested_virt.is_some() {
-                value["nested_virt"] = false.into();
+                if capabilities.nested_virt.is_some() {
+                    value["nested_virt"] = false.into();
+                }
             }
         }
 
@@ -424,12 +466,22 @@ impl LaunchContract {
             } else {
                 &mut value["network"]
             };
-            // Explicit UDP limits and accept queue sizes were rejected above; omit the new optional
-            // keys entirely when encoding a previous producer's network object.
+            // Explicit UDP limits, inbound caps, accept queue sizes, and Nagle were rejected
+            // above; project supported TCP limits back to the legacy flat key and strip newer keys.
             if let Some(fields) = network.as_object_mut() {
+                if let Some(max_connections) = fields
+                    .get_mut("tcp")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|tcp| tcp.remove("max_connections"))
+                {
+                    fields.insert("max_connections".into(), max_connections);
+                }
                 fields.remove("max_udp_connections");
+                fields.remove("max_inbound_tcp_connections");
                 fields.remove("tcp_accept_queue_size");
                 fields.remove("tcp_nagle");
+                fields.remove("tcp");
+                fields.remove("udp");
             }
             // Pin the previous default at the boundary; omission on the current contract
             // intentionally has a different meaning and must not broaden an old launch.
@@ -1111,9 +1163,64 @@ async fn require_tcp_nagle(path: &Path) -> MicrosandboxResult<()> {
     require_capability(
         path,
         |capabilities| capabilities.tcp_nagle,
-        "network.tcp_nagle",
+        "network.tcp.nagle",
     )
     .await
+}
+
+#[cfg(feature = "net")]
+fn downgrade_tcp_config_fields(network: &mut Value) {
+    let Some(fields) = network.as_object_mut() else {
+        return;
+    };
+
+    let mut moved = Vec::new();
+    let remove_tcp = if let Some(tcp) = fields.get_mut("tcp").and_then(Value::as_object_mut) {
+        for (nested, legacy) in [
+            ("max_connections", "max_connections"),
+            ("max_inbound_connections", "max_inbound_tcp_connections"),
+            ("accept_queue_size", "tcp_accept_queue_size"),
+            ("nagle", "tcp_nagle"),
+        ] {
+            if let Some(value) = tcp.remove(nested) {
+                moved.push((legacy, value));
+            }
+        }
+        tcp.is_empty()
+    } else {
+        false
+    };
+
+    if remove_tcp {
+        fields.remove("tcp");
+    }
+
+    for (legacy, value) in moved {
+        fields.insert(legacy.into(), value);
+    }
+}
+
+#[cfg(feature = "net")]
+fn downgrade_udp_config_fields(network: &mut Value) {
+    let Some(fields) = network.as_object_mut() else {
+        return;
+    };
+
+    let mut moved = None;
+    let remove_udp = if let Some(udp) = fields.get_mut("udp").and_then(Value::as_object_mut) {
+        moved = udp.remove("max_connections");
+        udp.is_empty()
+    } else {
+        false
+    };
+
+    if remove_udp {
+        fields.remove("udp");
+    }
+
+    if let Some(value) = moved {
+        fields.insert("max_udp_connections".into(), value);
+    }
 }
 
 /// This is a security prerequisite for every start, rather than an optional feature.
@@ -1395,7 +1502,7 @@ mod tests {
             header_fields: false,
         };
         contract.validate_launch_intent(&config).unwrap();
-        config.spec.network.max_udp_connections = Some(50);
+        config.spec.network.udp.max_connections = Some(50);
         assert!(
             contract
                 .validate_launch_intent(&config)
@@ -2202,13 +2309,13 @@ mod tests {
             .await
             .unwrap();
 
-        network.tcp_nagle = Some(false);
+        network.tcp.nagle = Some(false);
         machine
             .require_network_capabilities(&dir.path().join("no-probe"), &network)
             .await
             .unwrap();
 
-        network.tcp_nagle = Some(true);
+        network.tcp.nagle = Some(true);
         let probe_fail = script(dir.path(), "probe-fail-tcp-nagle", "exit 1");
         assert!(
             machine
@@ -2226,7 +2333,7 @@ mod tests {
                 .require_network_capabilities(&path, &network)
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("network.tcp_nagle"), "{error}");
+            assert!(error.to_string().contains("network.tcp.nagle"), "{error}");
         }
 
         let path = script(
@@ -2238,6 +2345,143 @@ mod tests {
             .require_network_capabilities(&path, &network)
             .await
             .unwrap();
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    #[tokio::test]
+    async fn encode_for_runtime_downgrades_tcp_config_for_older_machine_runtimes() {
+        use microsandbox_network::{
+            ResolvedNetworkConfig,
+            config::{ConnectionLimit, NetworkConfig, TcpAcceptQueueSize, TcpConfig, UdpConfig},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let machine = LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        };
+        let launch_without_nagle = LaunchConfig {
+            network: Some(ResolvedNetworkConfig::new(
+                NetworkConfig {
+                    tcp: TcpConfig {
+                        max_connections: Some(ConnectionLimit::from(64)),
+                        max_inbound_connections: Some(ConnectionLimit::from(16)),
+                        accept_queue_size: Some(TcpAcceptQueueSize::try_from(4096).unwrap()),
+                        nagle: None,
+                    },
+                    udp: UdpConfig {
+                        max_connections: Some(ConnectionLimit::from(32)),
+                    },
+                    ..Default::default()
+                },
+                None,
+            )),
+            ..Default::default()
+        };
+
+        // An older `machine` runtime without `tcp_config` / `udp_config` expects legacy flat keys.
+        let legacy_machine = script(
+            dir.path(),
+            "legacy-machine-tcp",
+            r#"printf '%s' '{"protocols":[2,1],"max_inbound_tcp_connections":true,"tcp_accept_queue_size":true}'"#,
+        );
+        let downgraded = machine
+            .encode_for_runtime(&legacy_machine, &launch_without_nagle)
+            .await
+            .unwrap();
+        let net = &downgraded["network"]["config"];
+        assert_eq!(net["max_connections"], 64);
+        assert_eq!(net["max_inbound_tcp_connections"], 16);
+        assert_eq!(net["tcp_accept_queue_size"], 4096);
+        assert_eq!(net["max_udp_connections"], 32);
+        assert!(net.get("tcp").is_none());
+        assert!(net.get("udp").is_none());
+
+        // A v0.8.5 runtime with `tcp_nagle` but without `tcp_config` expects flat `tcp_nagle` too.
+        let launch_with_nagle = LaunchConfig {
+            network: Some(ResolvedNetworkConfig::new(
+                NetworkConfig {
+                    tcp: TcpConfig {
+                        max_connections: Some(ConnectionLimit::from(64)),
+                        max_inbound_connections: Some(ConnectionLimit::from(16)),
+                        accept_queue_size: Some(TcpAcceptQueueSize::try_from(4096).unwrap()),
+                        nagle: Some(true),
+                    },
+                    udp: UdpConfig {
+                        max_connections: Some(ConnectionLimit::from(32)),
+                    },
+                    ..Default::default()
+                },
+                None,
+            )),
+            ..Default::default()
+        };
+        let nagle_only_machine = script(
+            dir.path(),
+            "nagle-only-machine-tcp",
+            r#"printf '%s' '{"protocols":[2,1],"max_inbound_tcp_connections":true,"tcp_accept_queue_size":true,"tcp_nagle":true}'"#,
+        );
+        let mixed = machine
+            .encode_for_runtime(&nagle_only_machine, &launch_with_nagle)
+            .await
+            .unwrap();
+        let net = &mixed["network"]["config"];
+        assert_eq!(net["max_connections"], 64);
+        assert_eq!(net["max_inbound_tcp_connections"], 16);
+        assert_eq!(net["tcp_accept_queue_size"], 4096);
+        assert_eq!(net["max_udp_connections"], 32);
+        assert_eq!(net["tcp_nagle"], true);
+        assert!(net.get("tcp").is_none());
+        assert!(net.get("udp").is_none());
+
+        // A Nagle-only launch also downgrades `tcp.nagle` to flat `tcp_nagle` for v0.8.5 runtimes.
+        let launch_nagle_only = LaunchConfig {
+            network: Some(ResolvedNetworkConfig::new(
+                NetworkConfig {
+                    tcp: TcpConfig {
+                        nagle: Some(true),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )),
+            ..Default::default()
+        };
+        let nagle_only_encoded = machine
+            .encode_for_runtime(&nagle_only_machine, &launch_nagle_only)
+            .await
+            .unwrap();
+        let net = &nagle_only_encoded["network"]["config"];
+        assert_eq!(net["tcp_nagle"], true);
+        assert!(net.get("tcp").is_none());
+
+        // A current runtime advertising `tcp_config` and `udp_config` receives the canonical nested objects.
+        let current_machine = script(
+            dir.path(),
+            "current-machine-tcp",
+            r#"printf '%s' '{"protocols":[2,1],"max_inbound_tcp_connections":true,"tcp_accept_queue_size":true,"tcp_config":true,"udp_config":true,"tcp_nagle":true}'"#,
+        );
+        let canonical = machine
+            .encode_for_runtime(&current_machine, &launch_with_nagle)
+            .await
+            .unwrap();
+        let net = &canonical["network"]["config"];
+        assert!(net.get("max_connections").is_none());
+        assert!(net.get("max_inbound_tcp_connections").is_none());
+        assert!(net.get("tcp_accept_queue_size").is_none());
+        assert!(net.get("max_udp_connections").is_none());
+        assert_eq!(
+            net["tcp"],
+            json!({
+                "max_connections": 64,
+                "max_inbound_connections": 16,
+                "accept_queue_size": 4096,
+                "nagle": true
+            })
+        );
+        assert_eq!(net["udp"], json!({"max_connections": 32}));
     }
 
     #[cfg(unix)]
@@ -2366,6 +2610,8 @@ mod tests {
             "storage_reader": true,
             "required_restore_backing": true,
             "tcp_accept_queue_size": true,
+            "tcp_config": true,
+            "udp_config": true,
             "tcp_nagle": true,
             "http_deny_message": true,
             "http_deny_json": true,
@@ -3220,10 +3466,27 @@ mod encoding {
             }
             .encode(&launch)
             .unwrap();
-            assert_eq!(current["network"]["config"]["max_connections"], 8);
-            assert_eq!(
-                current["network"]["config"]["max_udp_connections"],
-                json!(requested)
+            assert_eq!(current["network"]["config"]["tcp"]["max_connections"], 8);
+            match requested {
+                Some(value) => {
+                    assert_eq!(
+                        current["network"]["config"]["udp"]["max_connections"],
+                        value
+                    );
+                }
+                None => {
+                    assert!(current["network"]["config"].get("udp").is_none());
+                }
+            }
+            assert!(
+                current["network"]["config"]
+                    .get("max_udp_connections")
+                    .is_none()
+            );
+            assert!(
+                current["network"]["config"]
+                    .get("max_connections")
+                    .is_none()
             );
             assert!(
                 current["network"]["config"]
@@ -3279,13 +3542,24 @@ mod encoding {
             .unwrap();
             match requested {
                 Some(value) => {
-                    assert_eq!(current["network"]["config"]["tcp_accept_queue_size"], value)
+                    assert_eq!(
+                        current["network"]["config"]["tcp"]["accept_queue_size"],
+                        value
+                    );
+                    assert!(
+                        current["network"]["config"]
+                            .get("tcp_accept_queue_size")
+                            .is_none()
+                    );
                 }
-                None => assert!(
-                    current["network"]["config"]
-                        .get("tcp_accept_queue_size")
-                        .is_none()
-                ),
+                None => {
+                    assert!(current["network"]["config"].get("tcp").is_none());
+                    assert!(
+                        current["network"]["config"]
+                            .get("tcp_accept_queue_size")
+                            .is_none()
+                    );
+                }
             }
             for patch in 0..=18 {
                 let result = LaunchContract {
@@ -3859,12 +4133,18 @@ mod protocol {
     #[cfg(feature = "net")]
     #[test]
     fn legacy_codec_refuses_tcp_nagle_settings() {
-        use microsandbox_network::{ResolvedNetworkConfig, config::NetworkConfig};
+        use microsandbox_network::{
+            ResolvedNetworkConfig,
+            config::{NetworkConfig, TcpConfig},
+        };
 
         let config = LaunchConfig {
             network: Some(ResolvedNetworkConfig::new(
                 NetworkConfig {
-                    tcp_nagle: Some(true),
+                    tcp: TcpConfig {
+                        nagle: Some(true),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
                 None,
@@ -3883,7 +4163,7 @@ mod protocol {
         };
         assert_eq!(
             serde_json::from_slice::<Value>(&encode_bytes(&config, current).unwrap()).unwrap()["network"]
-                ["config"]["tcp_nagle"],
+                ["config"]["tcp"]["nagle"],
             json!(true)
         );
         let default = LaunchConfig {
@@ -3895,7 +4175,7 @@ mod protocol {
             !serde_json::from_slice::<Value>(&encoded_default).unwrap()["network"]["config"]
                 .as_object()
                 .unwrap()
-                .contains_key("tcp_nagle")
+                .contains_key("tcp")
         );
     }
 

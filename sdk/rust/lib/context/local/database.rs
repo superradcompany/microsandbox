@@ -690,7 +690,7 @@ mod tests {
                 // request that the selected previous runtime cannot honor.
                 let rejected = destination.sandboxes().builder("catalog-unsupported")
                     .image("alpine:3.21").cpus(1).memory(256u32).max_duration(std::time::Duration::from_secs(120))
-                    .network(|network| network.max_udp_connections(0).http(|http| http.deny_response(false)))
+                    .network(|network| network.udp(|u| u.max_connections(0)).http(|http| http.deny_response(false)))
                     .create().await;
                 let error = match rejected {
                     Ok(unexpected) => {
@@ -725,7 +725,7 @@ mod tests {
                     #[cfg(feature = "net")]
                     {
                         let error = destination.sandboxes().builder(&name).image("alpine:3.21")
-                            .network(|network| network.max_udp_connections(0).http(|http| http.deny_response(false))).replace()
+                            .network(|network| network.udp(|u| u.max_connections(0)).http(|http| http.deny_response(false))).replace()
                             .create().await.err().expect("unsupported replacement must fail");
                         assert!(error.to_string().contains("UDP connection limits"), "{error}");
                     }

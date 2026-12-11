@@ -856,7 +856,60 @@ fn strict(self, enabled: bool) -> Self
 
 Require hostname-based policy allows to use an inspectable request authority. Default: `true`. Plain HTTP exposes that authority in `Host`; HTTPS only exposes it when TLS interception is enabled and not bypassed. Without that visibility, strict mode denies HTTPS that would otherwise be allowed only by a hostname rule.
 
+#### <span className="msb-recv">network.</span><span className="msb-hn">tcp()</span>
+
+```rust
+fn tcp(self, configure: impl FnOnce(TcpBuilder) -> TcpBuilder) -> Self
+```
+
+Configure TCP connection limits, published-port accept-queue depth, and relay Nagle batching through [`TcpBuilder`](#tcpbuilder). Settings merge with any prior `tcp()`, `max_tcp_connections()`, `max_inbound_tcp_connections()`, or `tcp_accept_queue_size()` calls.
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::Sandbox;
+
+let sb = Sandbox::builder("agent")
+    .image("python")
+    .network(|n| {
+        n.tcp(|t| {
+            t.max_connections(256)
+                .max_inbound_connections(0)
+                .accept_queue_size(4096)
+                .nagle(false)
+        })
+    })
+    .create()
+    .await?;
+```
+
+</Accordion>
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">udp()</span>
+
+```rust
+fn udp(self, configure: impl FnOnce(UdpBuilder) -> UdpBuilder) -> Self
+```
+
+Configure UDP relay settings through [`UdpBuilder`](#udpbuilder). Settings merge with any prior `udp()` or `max_udp_connections()` calls.
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::Sandbox;
+
+let sb = Sandbox::builder("agent")
+    .image("python")
+    .network(|n| n.udp(|u| u.max_connections(512)))
+    .create()
+    .await?;
+```
+
+</Accordion>
+
 #### <span className="msb-recv">network.</span><span className="msb-hn">max_inbound_tcp_connections()</span>
+
+Deprecated: prefer [`network.tcp(|t| t.max_inbound_connections(...))`](#network-tcp).
 
 ```rust
 fn max_inbound_tcp_connections(self, max: usize) -> Self
@@ -867,6 +920,8 @@ Limit active inbound TCP connections across published ports; `0` means unlimited
 `RestoreBuilder`, `ForkBuilder`, and `ForkManyBuilder` expose the same setter for the child's published ports.
 
 #### <span className="msb-recv">network.</span><span className="msb-hn">tcp_accept_queue_size()</span>
+
+Deprecated: prefer [`network.tcp(|t| t.accept_queue_size(...))`](#network-tcp).
 
 ```rust
 fn tcp_accept_queue_size(self, size: u32) -> Self
@@ -903,6 +958,8 @@ Add a NAT64 `/96` prefix for policy classification. Destinations inside NAT64 pr
 
 #### <span className="msb-recv">network.</span><span className="msb-hn">max_udp_connections()</span>
 
+Deprecated: prefer [`network.udp(|u| u.max_connections(...))`](#network-udp).
+
 ```rust
 fn max_udp_connections(self, max: usize) -> Self
 ```
@@ -911,7 +968,7 @@ Set the runtime UDP relay session limit. Omission is unlimited in single-tenant 
 
 #### <span className="msb-recv">network.</span><span className="msb-hn">max_tcp_connections()</span>
 
-`max_connections` remains a deprecated alias for this builder method. The last call sets the TCP limit. Either method can be combined with the UDP limit.
+Deprecated: prefer [`network.tcp(|t| t.max_connections(...))`](#network-tcp). `max_connections` also remains a deprecated alias. The last call sets the TCP limit. Either method can be combined with the UDP limit.
 
 ```rust
 fn max_tcp_connections(self, max: usize) -> Self
@@ -1249,6 +1306,88 @@ pub struct HttpConfig {
 ```
 
 Return the HTTP configuration stored in `NetworkConfig.http`. [`network.http()`](#network-http) calls this automatically.
+
+## TcpBuilder
+
+#### <span className="msb-recv">TcpBuilder::</span><span className="msb-hn">new()</span>
+
+```rust
+fn new() -> Self
+```
+
+Create TCP settings with defaults. [`network.tcp()`](#network-tcp) supplies this builder automatically.
+
+#### <span className="msb-recv">tcp.</span><span className="msb-hn">max_connections()</span>
+
+```rust
+fn max_connections(self, max: usize) -> Self
+```
+
+Set the concurrent TCP connection cap; `0` selects unlimited.
+
+#### <span className="msb-recv">tcp.</span><span className="msb-hn">max_inbound_connections()</span>
+
+<Tooltip tip="Published-port connection limits are not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+```rust
+fn max_inbound_connections(self, max: usize) -> Self
+```
+
+Set the active inbound TCP connection cap across published ports; `0` selects unlimited.
+
+#### <span className="msb-recv">tcp.</span><span className="msb-hn">accept_queue_size()</span>
+
+<Tooltip tip="Published-port accept-queue sizing is not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+```rust
+fn accept_queue_size(self, size: u32) -> Self
+```
+
+Set the accept-queue depth for published TCP port listeners (`1..=i32::MAX`). Default: `1024`.
+
+#### <span className="msb-recv">tcp.</span><span className="msb-hn">nagle()</span>
+
+<Tooltip tip="Guest-facing TCP relay Nagle tuning is not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+```rust
+fn nagle(self, enabled: bool) -> Self
+```
+
+Enable or disable Nagle batching on guest-facing TCP relays. Default: disabled (`false`).
+
+#### <span className="msb-recv">tcp.</span><span className="msb-hn">build()</span>
+
+```rust
+fn build(self) -> Result<TcpConfig, BuildError>
+```
+
+Return the TCP configuration stored in `NetworkConfig.tcp`. [`network.tcp()`](#network-tcp) merges into `NetworkConfig.tcp` automatically.
+
+## UdpBuilder
+
+#### <span className="msb-recv">UdpBuilder::</span><span className="msb-hn">new()</span>
+
+```rust
+fn new() -> Self
+```
+
+Create UDP settings with defaults. [`network.udp()`](#network-udp) supplies this builder automatically.
+
+#### <span className="msb-recv">udp.</span><span className="msb-hn">max_connections()</span>
+
+```rust
+fn max_connections(self, max: usize) -> Self
+```
+
+Set the concurrent UDP relay session limit; `0` selects unlimited.
+
+#### <span className="msb-recv">udp.</span><span className="msb-hn">build()</span>
+
+```rust
+fn build(self) -> UdpConfig
+```
+
+Return the UDP configuration stored in `NetworkConfig.udp`. [`network.udp()`](#network-udp) calls this automatically.
 
 ## NetworkRateLimiterBuilder
 

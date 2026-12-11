@@ -388,7 +388,7 @@ impl SmoltcpNetwork {
         };
         let gateway_ipv6 = guest_ipv6.map(gateway_from_guest_ipv6);
 
-        let tcp_nagle = config.tcp_nagle.unwrap_or(false);
+        let tcp_nagle = config.tcp.nagle.unwrap_or(false);
         if tcp_nagle {
             tracing::info!("Nagle enabled for guest-facing TCP relays");
         }
@@ -537,7 +537,7 @@ impl SmoltcpNetwork {
         let platform_policy = self.platform_policy.clone();
         let dns_config = config.dns.clone();
         let tls_state = self.tls_state.clone();
-        let tcp_accept_queue_size = config.tcp_accept_queue_size.unwrap_or_default();
+        let tcp_accept_queue_size = config.tcp.accept_queue_size.unwrap_or_default();
         let published_ports = {
             // Install reservations under the same lock used to activate them.
             let mut activation = self
@@ -561,9 +561,9 @@ impl SmoltcpNetwork {
             }
         };
         let strict = config.strict;
-        let max_tcp_connections = config.max_tcp_connections.and_then(ConnectionLimit::cap);
-        let max_udp_connections = config.max_udp_connections;
-        let max_inbound_tcp_connections = config.max_inbound_tcp_connections;
+        let max_tcp_connections = config.tcp.max_connections.and_then(ConnectionLimit::cap);
+        let max_udp_connections = config.udp.max_connections;
+        let max_inbound_tcp_connections = config.tcp.max_inbound_connections;
         let secrets = self.secrets.clone();
         let activation_gate = self.activation_gate.take();
         let outbound_proxy = self.config.outbound_proxy().cloned().map(Arc::new);
@@ -845,12 +845,14 @@ fn enforce_deployment_profile(
 
     let config = config.config_mut();
     config
-        .max_tcp_connections
+        .tcp
+        .max_connections
         .get_or_insert(ConnectionLimit::Limited(
             DEFAULT_MULTI_TENANT_MAX_TCP_CONNECTIONS,
         ));
     config
-        .max_udp_connections
+        .udp
+        .max_connections
         .get_or_insert(ConnectionLimit::Limited(
             DEFAULT_MULTI_TENANT_MAX_UDP_CONNECTIONS,
         ));
@@ -1143,7 +1145,7 @@ mod tests {
             address: "127.0.0.1:1080".parse().unwrap(),
             credentials: None,
         });
-        config.max_tcp_connections = Some(ConnectionLimit::from(257));
+        config.tcp.max_connections = Some(ConnectionLimit::from(257));
         config.policy = NetworkPolicy::allow_all();
         let mut resolved = resolved(config);
 
@@ -1165,7 +1167,7 @@ mod tests {
         assert!(config.dns.rebind_protection);
         assert!(!config.trust_host_cas);
         assert!(config.outbound_proxy.is_none());
-        assert_eq!(config.max_tcp_connections, Some(ConnectionLimit::from(257)));
+        assert_eq!(config.tcp.max_connections, Some(ConnectionLimit::from(257)));
         assert!(resolved.config().outbound_proxy.is_none());
         assert!(resolved.outbound_proxy().is_none());
         // Tenant policy stays intact and is intersected with the platform
@@ -1233,7 +1235,8 @@ mod tests {
                 assert_eq!(
                     config
                         .config()
-                        .max_tcp_connections
+                        .tcp
+                        .max_connections
                         .and_then(ConnectionLimit::cap),
                     expected
                 );
@@ -1243,7 +1246,8 @@ mod tests {
                 assert_eq!(
                     config
                         .config()
-                        .max_tcp_connections
+                        .tcp
+                        .max_connections
                         .and_then(ConnectionLimit::cap),
                     expected
                 );
@@ -1271,10 +1275,10 @@ mod tests {
                     .map(ConnectionLimit::from);
                 enforce_deployment_profile(&mut config, profile, &MultiTenantConfig::default())
                     .unwrap();
-                assert_eq!(config.config().max_udp_connections, expected);
+                assert_eq!(config.config().udp.max_connections, expected);
                 enforce_deployment_profile(&mut config, profile, &MultiTenantConfig::default())
                     .unwrap();
-                assert_eq!(config.config().max_udp_connections, expected);
+                assert_eq!(config.config().udp.max_connections, expected);
             }
         }
     }
@@ -1666,7 +1670,7 @@ mod tests {
         for limit in [10000, usize::MAX] {
             let mut config = NetworkConfig::default();
             config.tls.enabled = false;
-            config.max_tcp_connections = Some(ConnectionLimit::from(limit));
+            config.tcp.max_connections = Some(ConnectionLimit::from(limit));
             let net = SmoltcpNetwork::build(
                 resolved(config),
                 0,

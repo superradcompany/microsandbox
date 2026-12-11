@@ -6,7 +6,8 @@ use std::fmt;
 use microsandbox_types::snapshot::saved_config::{SavedNetworkConfig, SavedRateLimit, SavedValue};
 use microsandbox_types::{
     DnsConfigPatch, HttpConfigPatch, NetworkPolicy, NetworkRateLimiterConfigPatch,
-    NetworkSpecPatch, PortRange, RateLimiterConfig, Rule, TlsConfigPatch, TokenBucketConfig,
+    NetworkSpecPatch, PortRange, RateLimiterConfig, Rule, TcpConfigPatch, TlsConfigPatch,
+    TokenBucketConfig, UdpConfigPatch,
 };
 
 use crate::{MicrosandboxError, MicrosandboxResult};
@@ -281,34 +282,39 @@ pub fn select_network_policy_defaults(
             })
             .collect(),
     });
-    selected.defaults.max_tcp_connections = capacity(
-        max_tcp_connections.as_ref(),
-        "network.max_tcp_connections",
-        explicit.max_tcp_connections.is_some(),
-        retain(NetworkPolicyClear::MaxTcpConnections),
-        &mut observations,
-    )?;
-    selected.defaults.max_inbound_tcp_connections = capacity(
-        max_inbound_tcp_connections.as_ref(),
-        "network.max_inbound_tcp_connections",
-        explicit.max_inbound_tcp_connections.is_some(),
-        retain(NetworkPolicyClear::MaxInboundTcpConnections),
-        &mut observations,
-    )?;
-    selected.defaults.max_udp_connections = capacity(
-        max_udp_connections.as_ref(),
-        "network.max_udp_connections",
-        explicit.max_udp_connections.is_some(),
-        retain(NetworkPolicyClear::MaxUdpConnections),
-        &mut observations,
-    )?;
-    selected.defaults.tcp_accept_queue_size = select(
-        tcp_accept_queue_size.as_ref(),
-        "network.tcp_accept_queue_size",
-        explicit.tcp_accept_queue_size.is_some(),
-        retain(NetworkPolicyClear::TcpAcceptQueueSize),
-        &mut observations,
-    );
+    selected.defaults.tcp = TcpConfigPatch {
+        max_connections: capacity(
+            max_tcp_connections.as_ref(),
+            "network.max_tcp_connections",
+            explicit.tcp.max_connections.is_some(),
+            retain(NetworkPolicyClear::MaxTcpConnections),
+            &mut observations,
+        )?,
+        max_inbound_connections: capacity(
+            max_inbound_tcp_connections.as_ref(),
+            "network.max_inbound_tcp_connections",
+            explicit.tcp.max_inbound_connections.is_some(),
+            retain(NetworkPolicyClear::MaxInboundTcpConnections),
+            &mut observations,
+        )?,
+        accept_queue_size: select(
+            tcp_accept_queue_size.as_ref(),
+            "network.tcp_accept_queue_size",
+            explicit.tcp.accept_queue_size.is_some(),
+            retain(NetworkPolicyClear::TcpAcceptQueueSize),
+            &mut observations,
+        ),
+        nagle: None,
+    };
+    selected.defaults.udp = UdpConfigPatch {
+        max_connections: capacity(
+            max_udp_connections.as_ref(),
+            "network.max_udp_connections",
+            explicit.udp.max_connections.is_some(),
+            retain(NetworkPolicyClear::MaxUdpConnections),
+            &mut observations,
+        )?,
+    };
     selected.defaults.nat64_prefixes = select(
         nat64_prefixes.as_ref(),
         "network.nat64_prefixes",
