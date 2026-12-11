@@ -859,12 +859,16 @@ async fn reconcile_stale_active(
         return Ok(false);
     };
 
-    // NOTE: `pid_is_alive` treats zombies as dead, but still cannot
-    // distinguish a genuinely live runtime from an unrelated process that
-    // reused the PID after a reboot. A post-reboot stale row whose PID was
-    // reused therefore stays Running until that PID exits. Addressing this
-    // needs a boot-id or process-start-time check stored alongside the PID;
-    // left as a known, pre-existing limitation.
+    // Both transition and lifecycle guards are held above, so no current runtime
+    // can own this sandbox. On Unix, older v0.6.x runtimes predate the lifecycle
+    // lock but bind their deterministic socket before inserting the run row, so
+    // endpoint liveness fences legacy runtimes without letting a reused numeric
+    // PID wedge stale-active reconciliation.
+    #[cfg(unix)]
+    if socket_paths.may_be_live().await? {
+        return Ok(false);
+    }
+    #[cfg(not(unix))]
     if run.pid.is_some_and(pid_is_alive) {
         return Ok(false);
     }
@@ -1593,6 +1597,10 @@ mod tests {
         #[cfg(unix)]
         let live = insert_sandbox(&db, "live", SandboxStatus::Running, false).await;
         #[cfg(unix)]
+        let _live_guard = crate::ipc::try_acquire_lifecycle_guard(&run_dir, "live")
+            .unwrap()
+            .expect("live sandbox lifecycle guard should be acquired");
+        #[cfg(unix)]
         insert_run(
             &db,
             live,
@@ -1856,5 +1864,54 @@ mod tests {
             #[cfg(unix)]
             assert!(!agent_socket.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_stale_active_reaps_reused_pid_when_guard_and_sockets_are_free() {
+        let (dir, db) = test_db().await;
+        let run_dir = dir.path().join("run");
+        let id = insert_sandbox(&db, "reused-pid", SandboxStatus::Running, false).await;
+        insert_run(
+            &db,
+            id,
+            Some(std::process::id() as i32),
+            run_entity::RunStatus::Running,
+        )
+        .await;
+        let model = lifecycle_sandboxes()
+            .filter(sandbox_entity::Column::Id.eq(id))
+            .into_model::<LifecycleSandbox>()
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A live legacy Unix runtime without a lifecycle guard still answers on its endpoint.
+        let legacy_socket =
+            SandboxSocketPaths::in_sandboxes_dir(&run_dir, dir.path(), "reused-pid")
+                .runtime
+                .legacy_agent;
+        std::fs::create_dir_all(legacy_socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&legacy_socket).unwrap();
+        assert!(
+            !reconcile_stale_active(&db, dir.path(), &run_dir, &model)
+                .await
+                .unwrap(),
+            "live legacy runtime endpoint must preserve the Running row"
+        );
+        assert_eq!(status_of(&db, id).await, Some(SandboxStatus::Running));
+        drop(listener);
+        std::fs::remove_file(&legacy_socket).unwrap();
+
+        // With both lifecycle_guard free and no answering endpoint, a reused numeric PID
+        // belonging to an unrelated process must not block stale-active reconciliation.
+        assert!(
+            reconcile_stale_active(&db, dir.path(), &run_dir, &model)
+                .await
+                .unwrap(),
+            "reused unrelated PID must not block stale-active reconciliation"
+        );
+        assert_eq!(status_of(&db, id).await, Some(SandboxStatus::Crashed));
     }
 }
