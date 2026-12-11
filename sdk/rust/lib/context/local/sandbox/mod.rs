@@ -6,6 +6,7 @@
 //! methods; [`LocalContext::create_sandbox`] is its entry point.
 
 mod create;
+pub(crate) use create::RETAINED_SANDBOX_PREFIX;
 #[cfg(target_os = "linux")]
 mod process_exit;
 #[cfg(target_os = "macos")]
@@ -1019,34 +1020,8 @@ impl LocalContext {
                         &sandbox.name,
                     )?;
                 }
-                let superseded_refs = ManagedSecretRefs::superseded_active(
-                    &sandbox.config,
-                    sandbox.active_config.as_deref(),
-                    sandbox.caller_config_overrides.as_deref(),
-                );
-                let (terminal_status, reason) = Self::stale_runtime_terminal_state(sandbox.status);
-                if Self::mark_sandbox_runtime_stale(
-                    pools.write(),
-                    sandbox.id,
-                    None,
-                    terminal_status,
-                    reason,
-                )
-                .await?
-                {
-                    let secrets_dir = socket_roots
-                        .and_then(|(run_dir, _)| run_dir.parent())
-                        .map(|home| home.join(SECRETS_SUBDIR))
-                        .unwrap_or_else(|| resolve_home().join(SECRETS_SUBDIR));
-                    ManagedSecretStore::cleanup_at(secrets_dir, superseded_refs).await;
-                }
-
-                return microsandbox_db::catalog::sandbox_query(pools.read())
-                    .await?
-                    .filter(sandbox_entity::Column::Id.eq(sandbox.id))
-                    .one(pools.read())
-                    .await?
-                    .ok_or_else(|| crate::MicrosandboxError::SandboxNotFound(sandbox.name));
+                return Self::finalize_stale_sandbox_runtime(pools, sandbox, None, socket_roots)
+                    .await;
             }
 
             return Ok(sandbox);
@@ -1090,6 +1065,18 @@ impl LocalContext {
             }
             crate::runtime::remove_socket_artifacts_at(run_dir, sandboxes_dir, &sandbox.name)?;
         }
+
+        Self::finalize_stale_sandbox_runtime(pools, sandbox, Some(run.id), socket_roots).await
+    }
+
+    /// Mark a stale sandbox runtime terminal, clean up superseded managed secrets if the
+    /// transition succeeded, and reload the updated catalog row.
+    async fn finalize_stale_sandbox_runtime(
+        pools: &DbPools,
+        sandbox: sandbox_entity::Model,
+        run_id: Option<i32>,
+        socket_roots: Option<(&Path, &Path)>,
+    ) -> MicrosandboxResult<sandbox_entity::Model> {
         let superseded_refs = ManagedSecretRefs::superseded_active(
             &sandbox.config,
             sandbox.active_config.as_deref(),
@@ -1099,7 +1086,7 @@ impl LocalContext {
         if Self::mark_sandbox_runtime_stale(
             pools.write(),
             sandbox.id,
-            Some(run.id),
+            run_id,
             terminal_status,
             reason,
         )

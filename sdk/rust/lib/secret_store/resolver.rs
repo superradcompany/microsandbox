@@ -206,7 +206,7 @@ mod tests {
         }))
         .unwrap();
         let saved = serde_json::to_value(&config).unwrap();
-        let resolver = LocalSecretResolver::new(SecretStore::from_env().unwrap());
+        let resolver = LocalSecretResolver::new(SecretStore::from_ambient().unwrap());
 
         assert!(config.clone().resolve(&resolver).is_err());
 

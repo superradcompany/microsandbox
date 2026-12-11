@@ -12,6 +12,7 @@ use microsandbox_utils::copy::{FastCopyStrategy, fast_copy_with_strategy};
 
 use crate::MicrosandboxResult;
 use crate::config::{GlobalConfig, layers::BackendConfig};
+use crate::secret_store::backend::SECRET_STORE_ENV_VAR;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -245,17 +246,27 @@ fn runtime_section(config: MicrosandboxResult<BackendConfig>) -> (Section, Vec<P
             return runtime_section_from_results(
                 None,
                 Some(error.to_string()),
+                None,
                 Err(unavailable.clone()),
                 Err(unavailable),
             );
         }
     };
+
+    let secret_store = Some(
+        sources
+            .secret_store_status()
+            .map(|status| status.to_string())
+            .map_err(|error| error.to_string()),
+    );
+
     let config = sources.resolved_config();
     let base = config.home();
     let msb = resolve_msb_runtime_file(config);
     let libkrunfw = resolve_libkrunfw_runtime_file(config);
 
-    let (mut section, problems) = runtime_section_from_results(Some(&base), None, msb, libkrunfw);
+    let (mut section, problems) =
+        runtime_section_from_results(Some(&base), None, secret_store, msb, libkrunfw);
 
     // `clone=auto` is only cheap when both artifacts live on a filesystem whose native clone
     // primitive succeeds. Probe the configured home itself so bind mounts and per-directory
@@ -270,6 +281,7 @@ fn runtime_section(config: MicrosandboxResult<BackendConfig>) -> (Section, Vec<P
 fn runtime_section_from_results(
     base: Option<&Path>,
     config_error: Option<String>,
+    secret_store: Option<Result<String, String>>,
     msb: Result<PathBuf, String>,
     libkrunfw: Result<PathBuf, String>,
 ) -> (Section, Vec<Problem>) {
@@ -278,6 +290,15 @@ fn runtime_section_from_results(
         None => Check::fail("MSB_HOME", "unavailable"),
     };
     let mut checks = vec![Check::info("Version", &format!("v{PACKAGE_VERSION}")), home];
+    let mut secret_store_error = None;
+    match secret_store {
+        Some(Ok(detail)) => checks.push(Check::info("Secret store", &detail)),
+        Some(Err(error)) => {
+            checks.push(Check::fail("Secret store", "invalid"));
+            secret_store_error = Some(error);
+        }
+        None => {}
+    }
     if config_error.is_some() {
         checks.push(Check::fail("config", "invalid"));
     }
@@ -287,6 +308,17 @@ fn runtime_section_from_results(
     ]);
 
     let mut problems = Vec::new();
+    if let Some(error) = secret_store_error {
+        let hint = format!(
+            "set {SECRET_STORE_ENV_VAR} to `keyring` or `file`, \
+            or unset it to use config.json or the default keyring"
+        );
+
+        problems.push(Problem::new(
+            "host secret store configuration is invalid",
+            vec![error, hint],
+        ));
+    }
     if let Some(error) = config_error {
         problems.push(Problem::new(
             "microsandbox config could not be read",
@@ -436,6 +468,10 @@ fn unsupported_host_section() -> (Section, Vec<Problem>) {
 
 #[cfg(test)]
 mod tests {
+    use std::{env, fs};
+
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -541,6 +577,7 @@ mod tests {
         let (section, problems) = runtime_section_from_results(
             Some(Path::new("C:/Users/me/.microsandbox")),
             None,
+            Some(Ok("keyring (default)".to_string())),
             Ok(msb.clone()),
             Ok(libkrunfw.clone()),
         );
@@ -549,10 +586,13 @@ mod tests {
         assert_eq!(section.checks[0].label, "Version");
         assert_eq!(section.checks[0].value, format!("v{PACKAGE_VERSION}"));
         assert_eq!(section.checks[1].label, "MSB_HOME");
-        assert_eq!(section.checks[2].state, CheckState::Pass);
-        assert_eq!(section.checks[2].value, msb.display().to_string());
+        assert_eq!(section.checks[2].label, "Secret store");
+        assert_eq!(section.checks[2].state, CheckState::Info);
+        assert_eq!(section.checks[2].value, "keyring (default)");
         assert_eq!(section.checks[3].state, CheckState::Pass);
-        assert_eq!(section.checks[3].value, libkrunfw.display().to_string());
+        assert_eq!(section.checks[3].value, msb.display().to_string());
+        assert_eq!(section.checks[4].state, CheckState::Pass);
+        assert_eq!(section.checks[4].value, libkrunfw.display().to_string());
     }
 
     #[test]
@@ -560,12 +600,13 @@ mod tests {
         let (section, problems) = runtime_section_from_results(
             Some(Path::new("/home/me/.microsandbox")),
             None,
+            Some(Ok("keyring (default)".to_string())),
             Err("resolved path is not a file: /tmp/msb".to_string()),
             Err("searched: /tmp/libkrunfw.so.5.6.1".to_string()),
         );
 
-        assert_eq!(section.checks[2].state, CheckState::Fail);
         assert_eq!(section.checks[3].state, CheckState::Fail);
+        assert_eq!(section.checks[4].state, CheckState::Fail);
         assert_eq!(problems.len(), 1);
         assert!(problems[0].hints[0].contains("/tmp/msb"));
         assert!(problems[0].hints[1].contains("/tmp/libkrunfw.so.5.6.1"));
@@ -576,6 +617,7 @@ mod tests {
         let (section, problems) = runtime_section_from_results(
             Some(Path::new("/home/me/.microsandbox")),
             Some("failed to parse config `/home/me/.microsandbox/config.json`".to_string()),
+            None,
             Ok(PathBuf::from("/usr/bin/msb")),
             Ok(PathBuf::from("/usr/lib/libkrunfw.so.5.6.1")),
         );
@@ -586,6 +628,88 @@ mod tests {
         assert_eq!(
             problems[0].headline,
             "microsandbox config could not be read"
+        );
+    }
+
+    #[test]
+    fn runtime_section_reports_secret_store_source_and_invalid_env() {
+        let _env_guard = crate::test_support::lock_env();
+        let previous = [SECRET_STORE_ENV_VAR, "MSB_PATH", "MSB_LIBKRUNFW_PATH"]
+            .map(|name| (name, env::var_os(name)));
+        let _restore = scopeguard::guard(previous, |previous| {
+            for (name, value) in previous {
+                // SAFETY: the shared environment lock remains held during restoration.
+                unsafe {
+                    match value {
+                        Some(value) => env::set_var(name, value),
+                        None => env::remove_var(name),
+                    }
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.json");
+        let managed = dir.path().join("managed.json");
+        let msb = dir.path().join("msb");
+        let libkrunfw = dir.path().join("libkrunfw");
+        fs::write(&msb, "").unwrap();
+        fs::write(&libkrunfw, "").unwrap();
+        // SAFETY: environment-dependent SDK tests hold the shared lock.
+        unsafe {
+            env::remove_var(SECRET_STORE_ENV_VAR);
+            env::set_var("MSB_PATH", &msb);
+            env::set_var("MSB_LIBKRUNFW_PATH", &libkrunfw);
+        }
+
+        // User config selects file mode.
+        fs::write(
+            &user,
+            json!({
+                "home": dir.path(),
+                "secrets": {"store": "file"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (section, problems) = runtime_section(BackendConfig::load_from(&user, Some(&managed)));
+        assert!(problems.is_empty());
+        let check = section
+            .checks
+            .iter()
+            .find(|check| check.label == "Secret store")
+            .unwrap();
+        assert_eq!(check.state, CheckState::Info);
+        assert_eq!(check.value, "file (config.json)");
+
+        // Managed policy overrides user config and env.
+        // SAFETY: environment-dependent SDK tests hold the shared lock.
+        unsafe { env::set_var(SECRET_STORE_ENV_VAR, "file") };
+        fs::write(&managed, r#"{"overrides":{"secrets":{"store":"keyring"}}}"#).unwrap();
+        let (section, problems) = runtime_section(BackendConfig::load_from(&user, Some(&managed)));
+        assert!(problems.is_empty());
+        let check = section
+            .checks
+            .iter()
+            .find(|check| check.label == "Secret store")
+            .unwrap();
+        assert_eq!(check.state, CheckState::Info);
+        assert_eq!(check.value, "keyring (managed.json)");
+
+        // Invalid MSB_SECRET_STORE surfaces as a failing check and problem.
+        // SAFETY: environment-dependent SDK tests hold the shared lock.
+        unsafe { env::set_var(SECRET_STORE_ENV_VAR, "plaintext") };
+        let (section, problems) = runtime_section(BackendConfig::load_from(&user, Some(&managed)));
+        let check = section
+            .checks
+            .iter()
+            .find(|check| check.label == "Secret store")
+            .unwrap();
+        assert_eq!(check.state, CheckState::Fail);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.headline.contains("secret store"))
         );
     }
 }

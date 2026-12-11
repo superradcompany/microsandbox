@@ -35,6 +35,8 @@ mod replacement;
 mod restore;
 mod root_growth;
 
+pub(crate) use replacement::RETAINED_SANDBOX_PREFIX;
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,7 +79,7 @@ use crate::sandbox::{
     remove_dir_if_exists, validate_env, validate_guest_workdir, validate_hostname, validate_labels,
     validate_sandbox_name, validate_volume_mounts, validate_workdir,
 };
-use crate::secret_store::{ManagedSecretRefs, SecretStoreMode};
+use crate::secret_store::ManagedSecretRefs;
 use crate::timing::{self, TARGET};
 use crate::{MicrosandboxError, MicrosandboxResult};
 use cleanup::CreationCleanup;
@@ -196,7 +198,7 @@ impl LocalContext {
             Self::validate_rootfs_source(&image)?;
         }
         // Fail closed on invalid MSB_SECRET_STORE before pulling images or staging restore work.
-        SecretStoreMode::from_env()?;
+        self.secret_store_status()?;
 
         let restoring = options.snapshot_reference.is_some()
             || options.snapshot_archive_source.is_some()
@@ -492,10 +494,11 @@ impl LocalContext {
         Box::pin(self.recover_replacement(&config.spec.name, None)).await?;
 
         let is_branch = config.branch_source.is_some();
-        let mut staged_secrets = self
-            .managed_secrets()
-            .stage_create(&mut config, is_branch)
-            .await?;
+        let mut staged_secrets = Some(
+            self.managed_secrets()
+                .stage_create(&mut config, is_branch)
+                .await?,
+        );
 
         let reserved = Box::pin(async {
             if config.replace_existing {
@@ -529,14 +532,26 @@ impl LocalContext {
             // to the reservation transaction separately from the legacy configuration JSON.
             reserved_config.restored_exec_limits = config.retained_exec_limits();
             let reserved_config_json = serde_json::to_string(&reserved_config)?;
-            let sandbox_id = Self::insert_with_replacement(
-                db.write(),
-                &reserved_config,
-                SandboxStatus::Starting,
-                true,
-                attempt.as_ref().and_then(|a| a.token.as_deref()),
-            )
-            .await?;
+            let staged = staged_secrets
+                .take()
+                .expect("staged secrets available before reservation commit");
+            let write_db = db.write().clone();
+            let attempt_token = attempt.as_ref().and_then(|a| a.token.clone());
+            let sandbox_id = staged
+                .commit_with(
+                    async move {
+                        Self::insert_with_replacement(
+                            &write_db,
+                            &reserved_config,
+                            SandboxStatus::Starting,
+                            true,
+                            attempt_token.as_deref(),
+                        )
+                        .await
+                    },
+                    |result| result.is_ok(),
+                )
+                .await?;
             Ok::<_, MicrosandboxError>((
                 preparation,
                 lifecycle_guard,
@@ -546,12 +561,11 @@ impl LocalContext {
         })
         .await;
         let (preparation, lifecycle_guard, reserved_config_json, sandbox_id) = match reserved {
-            Ok(values) => {
-                staged_secrets.disarm();
-                values
-            }
+            Ok(values) => values,
             Err(error) => {
-                staged_secrets.rollback().await;
+                if let Some(staged) = staged_secrets.take() {
+                    staged.rollback().await;
+                }
                 return Err(error);
             }
         };

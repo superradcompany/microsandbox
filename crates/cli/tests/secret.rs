@@ -101,7 +101,16 @@ fn secret_commands_supply_profile_credentials_without_printing_values() {
         dir: dir.path(),
         reference: &reference,
     };
-    std::fs::write(dir.path().join("config.json"), "invalid config").unwrap();
+    let config = serde_json::json!({
+        "active_profile": "work",
+        "profiles": {"work": {
+            "kind": "remote",
+            "api_key_ref": format!("keyring:dev.microsandbox.secret:{reference}")
+        }}
+    });
+    // Profile references a credential that has not been provisioned yet; `msb secret set`
+    // must still succeed without resolving the active backend.
+    fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
 
     for value in ["disposable-cli-secret-one", "disposable-cli-secret-two"] {
         let output = set(dir.path(), &reference, value);
@@ -114,14 +123,6 @@ fn secret_commands_supply_profile_credentials_without_printing_values() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains(value));
     }
 
-    let config = serde_json::json!({
-        "active_profile": "work",
-        "profiles": {"work": {
-            "kind": "remote",
-            "api_key_ref": format!("keyring:dev.microsandbox.secret:{reference}")
-        }}
-    });
-    std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
     let output = command(dir.path(), &["context", "--format", "json"])
         .output()
         .unwrap();
@@ -473,8 +474,34 @@ async fn secret_migrate_to_flag_and_doctor_honor_configured_home_without_rewriti
         "expected doctor to inspect configured home, got:\n{doctor_combined}"
     );
 
-    // Explicit `--to file` + `--sandbox` works without MSB_SECRET_STORE=file, reminds the user
-    // about MSB_SECRET_STORE=file, and never rewrites `config.json`.
+    // Running `--to file` on legacy plaintext while keyring is still active refuses to strand the
+    // row in an inactive store, leaving config.json and the file store untouched.
+    let inactive_out = run_with_config_only(&[
+        "secret",
+        "migrate",
+        "--sandbox",
+        "custom-home-box",
+        "--to",
+        "file",
+    ])
+    .output()
+    .unwrap();
+    assert!(!inactive_out.status.success());
+    let inactive_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&inactive_out.stdout),
+        String::from_utf8_lossy(&inactive_out.stderr)
+    );
+    assert!(
+        inactive_combined.contains("inactive `file` store"),
+        "expected inactive-store refusal, got:\n{inactive_combined}"
+    );
+    assert!(!inactive_combined.contains(sentinel));
+    assert!(!configured_home.join("secrets").exists());
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), original_config);
+
+    // Once `MSB_SECRET_STORE=file` activates the file store (without rewriting config.json),
+    // `--to file` + `--sandbox` migrates cleanly into the configured home.
     let migrate_out = run_with_config_only(&[
         "secret",
         "migrate",
@@ -483,6 +510,7 @@ async fn secret_migrate_to_flag_and_doctor_honor_configured_home_without_rewriti
         "--to",
         "file",
     ])
+    .env("MSB_SECRET_STORE", "file")
     .output()
     .unwrap();
     assert!(
@@ -495,7 +523,6 @@ async fn secret_migrate_to_flag_and_doctor_honor_configured_home_without_rewriti
         String::from_utf8_lossy(&migrate_out.stdout),
         String::from_utf8_lossy(&migrate_out.stderr)
     );
-    assert!(migrate_combined.contains("MSB_SECRET_STORE=file"));
     assert!(!migrate_combined.contains(sentinel));
     assert_eq!(fs::read_to_string(&config_path).unwrap(), original_config);
     assert_eq!(
@@ -503,5 +530,134 @@ async fn secret_migrate_to_flag_and_doctor_honor_configured_home_without_rewriti
             .unwrap()
             .count(),
         1
+    );
+}
+
+#[test]
+fn global_config_secret_store_drives_status_set_remove_and_doctor() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let configured_home = dir.path().join("configured-home");
+    fs::create_dir_all(&configured_home).unwrap();
+
+    // Configure file store and custom home purely via config.json (MSB_SECRET_STORE unset).
+    let config = serde_json::json!({
+        "home": configured_home,
+        "secrets": {
+            "store": "file"
+        }
+    });
+    fs::write(&config_path, config.to_string()).unwrap();
+
+    let run_config_only = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_msb"));
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("MSB_") {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.env("MSB_CONFIG_PATH", &config_path)
+            .env("NO_COLOR", "1")
+            .args(args);
+        cmd
+    };
+
+    // `msb secret status --format json` reports file mode from config.json and the anchored dir.
+    let status_out = run_config_only(&["secret", "status", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["mode"], "file");
+    assert_eq!(status_json["source"], "user_config");
+    assert_eq!(
+        status_json["source_path"],
+        config_path.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        status_json["file_dir"],
+        configured_home.join("secrets").to_string_lossy().as_ref()
+    );
+    assert!(status_json.get("managed").is_none());
+
+    // `msb doctor` shows the active store and source.
+    let doctor_out = run_config_only(&["doctor"]).output().unwrap();
+    let doctor_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&doctor_out.stdout),
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    assert!(
+        doctor_combined.contains("file (config.json)"),
+        "expected doctor to report file (config.json), got:\n{doctor_combined}"
+    );
+
+    // `msb secret set` and `remove` use the configured file store without MSB_SECRET_STORE.
+    let value = "config-driven-file-secret-sentinel";
+    let mut child = run_config_only(&["secret", "set", "team/config-key", "--value-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(value.as_bytes())
+        .unwrap();
+    let set_out = child.wait_with_output().unwrap();
+    assert!(
+        set_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let user_dir = configured_home.join("secrets").join("user");
+    assert_eq!(fs::read_dir(&user_dir).unwrap().count(), 1);
+
+    let remove_out = run_config_only(&["secret", "remove", "team/config-key"])
+        .output()
+        .unwrap();
+    assert!(
+        remove_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remove_out.stderr)
+    );
+    assert_eq!(fs::read_dir(&user_dir).unwrap().count(), 0);
+
+    // MSB_SECRET_STORE overrides config.json.
+    let env_override = run_config_only(&["secret", "status", "--format", "json"])
+        .env("MSB_SECRET_STORE", "keyring")
+        .output()
+        .unwrap();
+    assert!(env_override.status.success());
+    let env_json: serde_json::Value = serde_json::from_slice(&env_override.stdout).unwrap();
+    assert_eq!(env_json["mode"], "keyring");
+    assert_eq!(env_json["source"], "env");
+
+    // Corrupt config.json fails closed when MSB_SECRET_STORE is unset.
+    fs::write(&config_path, "not valid json").unwrap();
+    let corrupt_status = run_config_only(&["secret", "status"]).output().unwrap();
+    assert!(!corrupt_status.status.success());
+    assert!(
+        String::from_utf8_lossy(&corrupt_status.stderr).contains("failed to parse config"),
+        "expected parse error, got: {}",
+        String::from_utf8_lossy(&corrupt_status.stderr)
+    );
+
+    // `--prune-source` without `--to` fails closed before opening the catalog.
+    fs::write(&config_path, config.to_string()).unwrap();
+    let prune_without_to = run_config_only(&["secret", "migrate", "--prune-source"])
+        .output()
+        .unwrap();
+    assert!(!prune_without_to.status.success());
+    let prune_err = String::from_utf8_lossy(&prune_without_to.stderr);
+    assert!(
+        prune_err.contains("--prune-source") && prune_err.contains("--to"),
+        "expected --prune-source requires --to error, got: {prune_err}"
     );
 }

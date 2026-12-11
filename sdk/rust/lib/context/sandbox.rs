@@ -124,6 +124,7 @@ pub enum SandboxIdentity {
 }
 
 /// Local handle state. Snapshot of the database row + active PID, if any.
+#[derive(Clone)]
 pub struct SandboxRecordLocalState {
     /// SQLite row id for this sandbox.
     pub db_id: i32,

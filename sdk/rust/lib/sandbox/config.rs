@@ -3251,6 +3251,7 @@ mod layering_tests {
             snapshots: _,
             dns: _,
             network: _,
+            secrets: _,
         } = crate::config::GlobalConfig::default();
         // Every global field is mapped here, excluded below, or handled separately.
         // Each mapped field has its own null semantics; omission always stays sparse.
@@ -3385,6 +3386,7 @@ mod layering_tests {
             json!({"snapshots":{"max_filesystem_state_mib":64}}),
             json!({"dns":{"nameservers":["9.9.9.9"]}}),
             json!({"network":{"tcp":{"nagle":true}}}),
+            json!({"secrets":{"store":"file"}}),
             json!({"sandbox_defaults":{"oci":{"root_disk":{"kind":"tmpfs"},"upper_size_mib":null}}}),
         ] {
             let global: GlobalConfigPatch = serde_json::from_value(input.clone()).unwrap();

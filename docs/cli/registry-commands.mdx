@@ -59,6 +59,6 @@ msb registries
 
 ## Headless authentication
 
-For CI, configure `registries.hosts.<host>.auth.password_env` in `~/.microsandbox/config.json`. Advanced setups can use `secret_name` to reference a file under `~/.microsandbox/secrets/registries/`.
+For CI, configure `registries.hosts.<host>.auth.password_env` in `~/.microsandbox/config.json`. Advanced setups can use `secret_name` to reference a single owner-private file (no path separators or symlinks, `chmod 600` on Unix) under `~/.microsandbox/secrets/registries/`.
 
 Credentials are resolved in this order: explicit SDK auth, OS credential store, registry auth configuration, Docker configuration, then anonymous access.
