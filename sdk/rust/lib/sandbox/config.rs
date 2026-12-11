@@ -1000,6 +1000,9 @@ impl SandboxConfig {
         if let Some(previous) = self.launch_cmd_before_override.take() {
             self.spec.runtime.cmd = previous;
         }
+        if let LaunchIntent::Foreground { command } = &self.launch_intent {
+            self.active_foreground_command = command.clone();
+        }
         self.launch_intent = LaunchIntent::None;
         self.resumed_from_full_snapshot = true;
     }
@@ -3595,6 +3598,24 @@ mod layering_tests {
         );
         assert_eq!(
             active.clone_for_persistence().active_foreground_command(),
+            None
+        );
+
+        config.suppress_launch_for_full_restore();
+        assert_eq!(
+            config
+                .clone_for_active_persistence()
+                .active_foreground_command(),
+            Some(
+                &[
+                    "acp".to_string(),
+                    "--config".to_string(),
+                    "/overlay.yml".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(
+            config.clone_for_persistence().active_foreground_command(),
             None
         );
     }

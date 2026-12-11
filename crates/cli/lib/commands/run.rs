@@ -279,6 +279,15 @@ async fn run_new(
         .launch_info()
         .is_some_and(|info| info.init_owns_boot_workload)
     {
+        if exec_opts.stream {
+            if let Err(error) = sandbox.stop().await {
+                ui::warn(&format!("failed to stop sandbox: {error}"));
+            }
+            super::finish_stopped_memory_cleanup().await;
+            anyhow::bail!(
+                "`--stream` is not supported for init-owned workloads; pass `--init none` or run the command with `msb exec --stream`"
+            );
+        }
         let observe = observe_init_owned_workload(&sandbox, launch_started_at);
         let result = match exec_opts.timeout {
             Some(duration) => match tokio::time::timeout(duration, observe).await {
