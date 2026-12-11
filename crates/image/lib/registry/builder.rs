@@ -12,7 +12,10 @@ use crate::{
     platform::Platform,
 };
 
-use super::client::{Registry, resolve_platform_digest};
+use super::{
+    client::{Registry, resolve_platform_digest},
+    mirror::RegistryMirror,
+};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -25,6 +28,7 @@ pub struct RegistryBuilder {
     pub(super) auth: oci_client::secrets::RegistryAuth,
     pub(super) insecure_registries: Vec<String>,
     pub(super) extra_ca_certs: Vec<Vec<u8>>,
+    pub(super) mirrors: Vec<RegistryMirror>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -40,6 +44,7 @@ impl RegistryBuilder {
             auth: oci_client::secrets::RegistryAuth::Anonymous,
             insecure_registries: Vec::new(),
             extra_ca_certs: Vec::new(),
+            mirrors: Vec::new(),
         }
     }
 
@@ -63,6 +68,16 @@ impl RegistryBuilder {
     /// Add PEM-encoded CA root certificates to trust.
     pub fn extra_ca_certs(mut self, certs: Vec<Vec<u8>>) -> Self {
         self.extra_ca_certs = certs;
+        self
+    }
+
+    /// Add pull-through mirrors, tried in order before the registry an image names.
+    ///
+    /// A mirror is only consulted for references on its own upstream registry. A mirror
+    /// host that must be reached over plain HTTP also has to be listed through
+    /// [`Self::add_insecure_registries`].
+    pub fn mirrors(mut self, mirrors: Vec<RegistryMirror>) -> Self {
+        self.mirrors.extend(mirrors);
         self
     }
 
@@ -112,6 +127,7 @@ impl RegistryBuilder {
         Ok(Registry {
             client,
             auth: self.auth,
+            mirrors: self.mirrors.into(),
             platform: self.platform,
             cache: self.cache,
         })

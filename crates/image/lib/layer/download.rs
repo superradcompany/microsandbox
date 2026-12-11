@@ -15,7 +15,7 @@ use crate::{
     cache::{GlobalCache, lock::CacheLockGuard},
     digest::Digest,
     error::{ImageError, ImageResult},
-    retry::retry_transient,
+    retry::RetryPolicy,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -68,7 +68,8 @@ impl Layer {
     /// Download the layer blob to the cache.
     ///
     /// Uses cross-process `flock()` to prevent races. Supports resumption
-    /// via partial `.part` files.
+    /// via partial `.part` files. Blob requests are retried under `retry`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn download(
         &self,
         client: &oci_client::Client,
@@ -77,6 +78,7 @@ impl Layer {
         force: bool,
         progress: Option<&crate::progress::PullProgressSender>,
         layer_index: usize,
+        retry: RetryPolicy,
     ) -> ImageResult<()> {
         let started_at = Instant::now();
         let tar_path = &self.tar_path;
@@ -158,10 +160,11 @@ impl Layer {
             match download_start {
                 DownloadStart::Fresh => {
                     let operation = format!("pull layer {digest_display}");
-                    let stream = retry_transient(&operation, || {
-                        client.pull_blob_stream(image_ref, digest_display.as_str())
-                    })
-                    .await?;
+                    let stream = retry
+                        .run(&operation, || {
+                            client.pull_blob_stream(image_ref, digest_display.as_str())
+                        })
+                        .await?;
                     let file = tokio::fs::OpenOptions::new()
                         .create(true)
                         .truncate(true)
@@ -176,15 +179,16 @@ impl Layer {
                 }
                 DownloadStart::Resume(offset) => {
                     let operation = format!("resume layer {digest_display}");
-                    let blob = retry_transient(&operation, || {
-                        client.pull_blob_stream_partial(
-                            image_ref,
-                            digest_display.as_str(),
-                            offset,
-                            None,
-                        )
-                    })
-                    .await?;
+                    let blob = retry
+                        .run(&operation, || {
+                            client.pull_blob_stream_partial(
+                                image_ref,
+                                digest_display.as_str(),
+                                offset,
+                                None,
+                            )
+                        })
+                        .await?;
 
                     match blob {
                         BlobResponse::Partial(stream) => {

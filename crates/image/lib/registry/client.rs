@@ -42,7 +42,7 @@ use crate::{
     platform::Platform,
     progress::{self, PullProgress, PullProgressHandle, PullProgressSender},
     pull::{PullOptions, PullPolicy, PullResult, RootfsMaterialization},
-    retry::retry_transient,
+    retry::{RetryPolicy, Retryable},
     tar::{self, Compression},
     tree::{
         DeviceNode, DirectoryNode, FileData, FileTree, RegularFileId, RegularFileNode,
@@ -50,7 +50,7 @@ use crate::{
     },
 };
 
-use super::{RegistryBuilder, manifest::OciManifest};
+use super::{RegistryBuilder, manifest::OciManifest, mirror::RegistryMirror};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -70,8 +70,29 @@ const MAX_LAYER_PIPELINE_CONCURRENCY: usize = 16;
 pub struct Registry {
     pub(super) client: Client,
     pub(super) auth: oci_client::secrets::RegistryAuth,
+    pub(super) mirrors: Arc<[RegistryMirror]>,
     pub(super) platform: Platform,
     pub(super) cache: GlobalCache,
+}
+
+/// One place an image can be fetched from: a mirror, or the registry the image names.
+#[derive(Clone)]
+struct PullSource {
+    reference: oci_client::Reference,
+    auth: oci_client::secrets::RegistryAuth,
+    /// Mirrors get one attempt because the next source is the better remedy; the
+    /// registry the image names has no fallback, so its transient failures are retried.
+    retry: RetryPolicy,
+}
+
+/// A manifest resolved for the target platform, with the sources able to serve its blobs.
+struct ResolvedManifest {
+    manifest: OciManifest,
+    manifest_digest: String,
+    manifest_bytes: Vec<u8>,
+    config_bytes: Vec<u8>,
+    /// The source that served the manifest, followed by the sources not yet tried.
+    sources: Arc<[PullSource]>,
 }
 
 /// Resolved manifest layer descriptor used during download/materialization.
@@ -92,7 +113,7 @@ struct LayerPipelineFailure {
 }
 
 struct MaterializeLayersRequest<'a> {
-    oci_ref: &'a oci_client::Reference,
+    sources: Arc<[PullSource]>,
     manifest_digest: &'a Digest,
     layer_descriptors: &'a [LayerDescriptor],
     diff_ids: &'a [String],
@@ -290,16 +311,19 @@ impl Registry {
         let expected = reference.digest().ok_or_else(|| {
             ImageError::ManifestParse("snapshot metadata requires a digest-pinned reference".into())
         })?;
-        let (manifest_bytes, digest, config_bytes) =
-            self.fetch_manifest_and_config(reference).await?;
+        let ResolvedManifest {
+            manifest,
+            manifest_digest: digest,
+            manifest_bytes: resolved,
+            config_bytes,
+            sources,
+        } = self.resolve_manifest(reference).await?;
+        let pull_auth = served_auth_provenance(&sources);
         if digest != expected {
             return Err(ImageError::ManifestParse(
                 "snapshot manifest digest differs from pinned reference".into(),
             ));
         }
-        let (manifest, config_bytes, resolved) = self
-            .parse_and_resolve_manifest(&manifest_bytes, config_bytes, reference)
-            .await?;
         let (config, diff_ids) = ImageConfig::parse(&config_bytes)?;
         let layers = self.extract_layer_digests(&manifest)?;
         if layers.len() != diff_ids.len() {
@@ -326,11 +350,7 @@ impl Registry {
         };
         let mut result = cached_pull_result(&metadata)?;
         self.cache
-            .write_image_metadata_with_provenance_async(
-                reference,
-                &metadata,
-                pull_auth_provenance(&self.auth),
-            )
+            .write_image_metadata_with_provenance_async(reference, &metadata, pull_auth)
             .await?;
         result.cached = false;
         Ok((result, metadata))
@@ -474,7 +494,7 @@ impl Registry {
             .collect::<Vec<_>>();
 
         self.materialize_layer_stage(MaterializeLayersRequest {
-            oci_ref: reference,
+            sources: self.pull_sources(reference).into(),
             manifest_digest: &manifest_digest,
             layer_descriptors: &layer_descriptors,
             diff_ids: &diff_ids,
@@ -555,6 +575,7 @@ impl Registry {
         let options = options.clone();
         let client = self.client.clone();
         let auth = self.auth.clone();
+        let mirrors = Arc::clone(&self.mirrors);
         let platform = self.platform.clone();
 
         let cache = self.cache.clone();
@@ -563,6 +584,7 @@ impl Registry {
             let registry = Self {
                 client,
                 auth,
+                mirrors,
                 platform,
                 cache,
             };
@@ -583,6 +605,7 @@ impl Registry {
         let scoped = Self {
             client: self.client.clone(),
             auth: self.auth.clone(),
+            mirrors: Arc::clone(&self.mirrors),
             platform: self.platform.clone(),
             cache: self.cache.operation_or_new(),
         };
@@ -601,7 +624,6 @@ impl Registry {
             .await?;
         let pull_started_at = Instant::now();
         let ref_str: Arc<str> = reference.to_string().into();
-        let oci_ref = reference;
         let image_lock_path = self.cache.image_lock_path(reference);
         let image_lock_guard = CacheLockGuard::acquire_async(&image_lock_path).await?;
         // Lock files are intentionally never deleted — stable inodes prevent
@@ -667,16 +689,19 @@ impl Registry {
         // Its returned digest identifies that platform manifest, so comparing it
         // with an index pin would reject a valid pull. Retain the platform digest
         // for materialization and cache identity.
-        let (manifest_bytes, manifest_digest, config_bytes) =
-            self.fetch_manifest_and_config(oci_ref).await?;
+        //
+        // For multi-platform images this also fetches the platform-specific
+        // manifest and config. Layer blobs come from the source that answered.
+        let ResolvedManifest {
+            manifest,
+            manifest_digest,
+            manifest_bytes: resolved_manifest_bytes,
+            config_bytes,
+            sources,
+        } = self.resolve_manifest(reference).await?;
+        let pull_auth = served_auth_provenance(&sources);
 
         let manifest_digest: Digest = manifest_digest.parse()?;
-
-        // Determine media type from manifest bytes. For multi-platform images,
-        // this also fetches the platform-specific config bytes.
-        let (manifest, config_bytes, resolved_manifest_bytes) = self
-            .parse_and_resolve_manifest(&manifest_bytes, config_bytes, oci_ref)
-            .await?;
 
         // Step 3: Parse config.
         let (image_config, diff_ids) = ImageConfig::parse(&config_bytes)?;
@@ -738,7 +763,7 @@ impl Registry {
 
         // Materialize the shared EROFS layer stage and requested compositions.
         self.materialize_layer_stage(MaterializeLayersRequest {
-            oci_ref,
+            sources,
             manifest_digest: &manifest_digest,
             layer_descriptors: &layer_descriptors,
             diff_ids: &diff_ids,
@@ -785,11 +810,7 @@ impl Registry {
                 .collect(),
         };
         self.cache
-            .write_image_metadata_with_provenance_async(
-                reference,
-                &cached_image,
-                pull_auth_provenance(&self.auth),
-            )
+            .write_image_metadata_with_provenance_async(reference, &cached_image, pull_auth)
             .await?;
 
         tracing::debug!(
@@ -815,19 +836,98 @@ impl Registry {
         Ok((result, cached_image))
     }
 
-    /// Fetch manifest and config from the registry.
+    /// List where `reference` can be fetched from: its mirrors in order, then its registry.
+    fn pull_sources(&self, reference: &oci_client::Reference) -> Vec<PullSource> {
+        let mut sources = Vec::new();
+
+        for mirror in self.mirrors.iter() {
+            if mirror.serves(reference) {
+                sources.push(PullSource {
+                    reference: mirror.rewrite(reference),
+                    auth: mirror.client_auth(),
+                    retry: RetryPolicy::single_attempt(),
+                });
+            }
+        }
+
+        sources.push(PullSource {
+            reference: reference.clone(),
+            auth: self.auth.clone(),
+            retry: RetryPolicy::default(),
+        });
+
+        sources
+    }
+
+    /// Resolve the platform manifest and config, falling back from mirrors to the registry.
     ///
-    /// Retries transient registry failures so a throttled mirror request does
-    /// not fail an otherwise healthy pull.
-    async fn fetch_manifest_and_config(
+    /// Any mirror failure moves on to the next source. Only the failure of the registry
+    /// the image names is returned, so errors always describe the requested reference.
+    async fn resolve_manifest(
         &self,
         reference: &oci_client::Reference,
-    ) -> ImageResult<(Vec<u8>, String, Vec<u8>)> {
-        let operation = format!("pull manifest and config for {reference}");
-        let (manifest, manifest_digest, config) = retry_transient(&operation, || {
-            self.client.pull_manifest_and_config(reference, &self.auth)
+    ) -> ImageResult<ResolvedManifest> {
+        let sources = self.pull_sources(reference);
+        let registry_index = sources.len() - 1;
+
+        for index in 0..registry_index {
+            match self.resolve_manifest_from(&sources[index..]).await {
+                Ok(resolved) => {
+                    tracing::debug!(
+                        reference = %reference,
+                        mirror = %sources[index].reference,
+                        "resolved image manifest from registry mirror"
+                    );
+
+                    return Ok(resolved);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        reference = %reference,
+                        mirror = %sources[index].reference,
+                        reason = %mirror_failure_reason(&error),
+                        "registry mirror failed to resolve image; trying next source"
+                    );
+                }
+            }
+        }
+
+        self.resolve_manifest_from(&sources[registry_index..]).await
+    }
+
+    /// Resolve the platform manifest and config from the first of `sources`.
+    ///
+    /// The remaining sources are recorded as blob fallbacks, never consulted here.
+    async fn resolve_manifest_from(&self, sources: &[PullSource]) -> ImageResult<ResolvedManifest> {
+        let source = &sources[0];
+        let (manifest_bytes, manifest_digest, config_bytes) =
+            self.fetch_manifest_and_config(source).await?;
+        let (manifest, config_bytes, resolved_manifest_bytes) = self
+            .parse_and_resolve_manifest(&manifest_bytes, config_bytes, source)
+            .await?;
+
+        Ok(ResolvedManifest {
+            manifest,
+            manifest_digest,
+            manifest_bytes: resolved_manifest_bytes,
+            config_bytes,
+            sources: sources.into(),
         })
-        .await?;
+    }
+
+    /// Fetch manifest and config from one source.
+    async fn fetch_manifest_and_config(
+        &self,
+        source: &PullSource,
+    ) -> ImageResult<(Vec<u8>, String, Vec<u8>)> {
+        let operation = format!("pull manifest and config for {}", source.reference);
+        let (manifest, manifest_digest, config) = source
+            .retry
+            .run(&operation, || {
+                self.client
+                    .pull_manifest_and_config(&source.reference, &source.auth)
+            })
+            .await?;
 
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|e| ImageError::ManifestParse(format!("failed to serialize manifest: {e}")))?;
@@ -844,7 +944,7 @@ impl Registry {
         &self,
         manifest_bytes: &[u8],
         config_bytes: Vec<u8>,
-        reference: &oci_client::Reference,
+        source: &PullSource,
     ) -> ImageResult<(OciManifest, Vec<u8>, Vec<u8>)> {
         // Try to detect media type from the JSON.
         let media_type = detect_manifest_media_type(manifest_bytes);
@@ -853,8 +953,7 @@ impl Registry {
 
         if manifest.is_index() {
             // Resolve platform-specific manifest and fetch its config.
-            self.resolve_platform_manifest(manifest_bytes, reference)
-                .await
+            self.resolve_platform_manifest(manifest_bytes, source).await
         } else {
             Ok((manifest, config_bytes, manifest_bytes.to_vec()))
         }
@@ -866,8 +965,9 @@ impl Registry {
     async fn resolve_platform_manifest(
         &self,
         index_bytes: &[u8],
-        reference: &oci_client::Reference,
+        source: &PullSource,
     ) -> ImageResult<(OciManifest, Vec<u8>, Vec<u8>)> {
+        let reference = &source.reference;
         let index: oci_spec::image::ImageIndex = serde_json::from_slice(index_bytes)
             .map_err(|e| ImageError::ManifestParse(format!("failed to parse index: {e}")))?;
 
@@ -934,8 +1034,14 @@ impl Registry {
             ImageError::ManifestParse(format!("failed to parse platform reference: {e}"))
         })?;
 
+        let platform_source = PullSource {
+            reference: platform_ref,
+            auth: source.auth.clone(),
+            retry: source.retry,
+        };
+
         let (manifest_bytes, _digest, config_bytes) =
-            self.fetch_manifest_and_config(&platform_ref).await?;
+            self.fetch_manifest_and_config(&platform_source).await?;
 
         let media_type = detect_manifest_media_type(&manifest_bytes);
         let manifest = OciManifest::parse(&manifest_bytes, &media_type)?;
@@ -982,7 +1088,7 @@ impl Registry {
         request: MaterializeLayersRequest<'_>,
     ) -> ImageResult<()> {
         let MaterializeLayersRequest {
-            oci_ref,
+            sources,
             manifest_digest,
             layer_descriptors,
             diff_ids,
@@ -1068,7 +1174,7 @@ impl Registry {
             .map(|(i, layer_desc)| {
                 let layer = Layer::new(layer_desc.digest.clone(), &self.cache);
                 let client = self.client.clone();
-                let oci_ref = oci_ref.clone();
+                let sources = Arc::clone(&sources);
                 let size = layer_desc.size;
                 let progress = progress.clone();
                 let media_type = layer_desc.media_type.clone();
@@ -1135,9 +1241,16 @@ impl Registry {
                         });
                     }
                     if staged_tar_path.is_none()
-                        && let Err(error) = layer
-                            .download(&client, &oci_ref, size, force, progress.as_ref(), i)
-                            .await
+                        && let Err(error) = download_layer_from_sources(
+                            &layer,
+                            &client,
+                            &sources,
+                            size,
+                            force,
+                            progress.as_ref(),
+                            i,
+                        )
+                        .await
                     {
                         return Err(LayerPipelineFailure { error });
                     }
@@ -1953,6 +2066,61 @@ async fn wait_for_layer_tree_pipeline(
     Ok(results)
 }
 
+/// Download a layer blob from the first source that can serve it.
+///
+/// Blobs are content-addressed and verified against their digest, so a blob a mirror
+/// cannot serve is safely fetched from the next source. The last source is the registry
+/// the image names, and only its failure is returned.
+async fn download_layer_from_sources(
+    layer: &Layer,
+    client: &Client,
+    sources: &[PullSource],
+    expected_size: Option<u64>,
+    force: bool,
+    progress: Option<&PullProgressSender>,
+    layer_index: usize,
+) -> ImageResult<()> {
+    let registry_index = sources
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| ImageError::Io(io::Error::other("layer download has no pull source")))?;
+    let mut failure = None;
+
+    for (index, source) in sources.iter().enumerate() {
+        // Only the source that served the manifest has authenticated so far.
+        client
+            .store_auth_if_needed(source.reference.resolve_registry(), &source.auth)
+            .await;
+
+        let downloaded = layer
+            .download(
+                client,
+                &source.reference,
+                expected_size,
+                force,
+                progress,
+                layer_index,
+                source.retry,
+            )
+            .await;
+
+        match downloaded {
+            Ok(()) => return Ok(()),
+            Err(error) if index < registry_index => {
+                tracing::warn!(
+                    layer_index,
+                    mirror = %source.reference,
+                    reason = %mirror_failure_reason(&error),
+                    "registry mirror failed to serve layer; trying next source"
+                );
+            }
+            Err(error) => failure = Some(error),
+        }
+    }
+
+    Err(failure.unwrap_or_else(|| ImageError::Io(io::Error::other("layer download failed"))))
+}
+
 async fn resolve_cached_pull_result_async(
     cache: &GlobalCache,
     reference: &oci_client::Reference,
@@ -2175,11 +2343,34 @@ fn is_authenticated(auth: &oci_client::secrets::RegistryAuth) -> bool {
     !matches!(auth, oci_client::secrets::RegistryAuth::Anonymous)
 }
 
+/// Describe a mirror failure for logs without echoing registry-supplied text.
+///
+/// Registry errors embed request URLs and response bodies, and blob requests are
+/// commonly redirected to signed URLs, so only their log-safe reason is reported.
+fn mirror_failure_reason(error: &ImageError) -> String {
+    match error {
+        ImageError::Registry(error) => error.reason(),
+        other => other.to_string(),
+    }
+}
+
 fn pull_auth_provenance(auth: &oci_client::secrets::RegistryAuth) -> CacheAuthProvenance {
     if is_authenticated(auth) {
         CacheAuthProvenance::Authenticated
     } else {
         CacheAuthProvenance::Anonymous
+    }
+}
+
+/// Record the credentials of the source that served the manifest.
+///
+/// A manifest served by an authenticated mirror is recorded as authenticated even when
+/// the registry the image names was not contacted, so an unauthenticated cache lookup
+/// never reuses content that needed credentials to obtain.
+fn served_auth_provenance(sources: &[PullSource]) -> CacheAuthProvenance {
+    match sources.first() {
+        Some(source) => pull_auth_provenance(&source.auth),
+        None => CacheAuthProvenance::Unknown,
     }
 }
 
@@ -2195,14 +2386,22 @@ fn json_bytes_to_string(bytes: &[u8], context: &str) -> ImageResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use tempfile::tempdir;
+    use std::sync::{Arc, Mutex};
 
+    use microsandbox_types::RegistryAuth;
     use oci_client::manifest::{ImageIndexEntry, Platform as OciPlatform};
+    use sha2::{Digest as _, Sha256};
+    use tempfile::tempdir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
 
     use super::{
-        LayerDescriptor, MaterializeLayersRequest, Platform, layer_work_path,
-        read_erofs_layer_metadata, resolve_cached_metadata_pull_result_async,
-        resolve_cached_pull_result, resolve_platform_digest,
+        Layer, LayerDescriptor, MaterializeLayersRequest, Platform, RegistryMirror,
+        download_layer_from_sources, layer_work_path, read_erofs_layer_metadata,
+        resolve_cached_metadata_pull_result_async, resolve_cached_pull_result,
+        resolve_platform_digest,
     };
     use crate::{
         cache::{CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, GlobalCache},
@@ -2216,6 +2415,330 @@ mod tests {
             FileData, FileTree, InodeMetadata, RegularFileId, RegularFileNode, TreeNode, Xattr,
         },
     };
+
+    const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+
+    /// A request path with the content type and body a [`FakeRegistry`] answers it with.
+    type Route = (String, &'static str, Vec<u8>);
+
+    /// A plain-HTTP registry that serves fixed bodies and records every requested path.
+    ///
+    /// Unknown paths answer `500` by default, which is how a mirror that cannot serve
+    /// a manifest or blob looks to the client, and is a failure the client would retry
+    /// on a source with no fallback. `/v2/` always answers `200` so the anonymous auth
+    /// probe succeeds.
+    struct FakeRegistry {
+        address: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeRegistry {
+        async fn start(routes: Vec<Route>) -> Self {
+            Self::start_with_missing_status(routes, "500 Internal Server Error").await
+        }
+
+        /// Answer unknown paths with `missing_status` instead of the retryable `500`.
+        async fn start_with_missing_status(
+            routes: Vec<Route>,
+            missing_status: &'static str,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let routes = Arc::new(routes);
+            let recorded = Arc::clone(&requests);
+
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let routes = Arc::clone(&routes);
+                    let recorded = Arc::clone(&recorded);
+
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => request.extend_from_slice(&chunk[..read]),
+                            }
+                        }
+
+                        let request = String::from_utf8_lossy(&request);
+                        let path = request.split_whitespace().nth(1).unwrap_or("").to_owned();
+                        recorded.lock().unwrap().push(path.clone());
+
+                        let route = routes.iter().find(|(route, _, _)| *route == path);
+                        let (status, content_type, body) = match route {
+                            Some((_, content_type, body)) => ("200 OK", *content_type, &body[..]),
+                            None if path == "/v2/" => ("200 OK", "application/json", &b"{}"[..]),
+                            None => (missing_status, "text/plain", &b""[..]),
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+
+            Self { address, requests }
+        }
+
+        fn requested(&self, path: &str) -> bool {
+            self.request_count(path) > 0
+        }
+
+        fn request_count(&self, path: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|seen| *seen == path)
+                .count()
+        }
+    }
+
+    fn sha256_digest(bytes: &[u8]) -> String {
+        format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    }
+
+    /// Routes serving a single-platform image with no layers under `repository:1`.
+    fn image_routes(repository: &str) -> (Vec<Route>, String) {
+        let config =
+            br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#
+                .to_vec();
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST_MEDIA_TYPE,
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": sha256_digest(&config),
+                "size": config.len(),
+            },
+            "layers": [],
+        }))
+        .unwrap();
+        let manifest_digest = sha256_digest(&manifest);
+
+        let routes = vec![
+            (
+                format!("/v2/{repository}/manifests/1"),
+                OCI_MANIFEST_MEDIA_TYPE,
+                manifest,
+            ),
+            (
+                format!("/v2/{repository}/blobs/{}", sha256_digest(&config)),
+                "application/octet-stream",
+                config,
+            ),
+        ];
+
+        (routes, manifest_digest)
+    }
+
+    /// Build a registry client that reaches `upstream` through `mirror` first.
+    fn mirrored_registry(
+        cache: GlobalCache,
+        upstream: &FakeRegistry,
+        mirror: &FakeRegistry,
+    ) -> super::Registry {
+        super::Registry::builder(Platform::default(), cache)
+            .add_insecure_registries(vec![upstream.address.clone(), mirror.address.clone()])
+            .mirrors(vec![RegistryMirror {
+                upstream: upstream.address.clone(),
+                registry: mirror.address.clone(),
+                repository_prefix: "hub".into(),
+                auth: RegistryAuth::Anonymous,
+            }])
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn manifest_resolves_from_the_mirror_and_keeps_the_registry_as_fallback() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let (mirror_routes, manifest_digest) = image_routes("hub/library/app");
+        let mirror = FakeRegistry::start(mirror_routes).await;
+        let upstream = FakeRegistry::start(image_routes("library/app").0).await;
+        let registry = mirrored_registry(cache, &upstream, &mirror);
+        let reference: oci_client::Reference = format!("{}/library/app:1", upstream.address)
+            .parse()
+            .unwrap();
+
+        let resolved = registry.resolve_manifest(&reference).await.unwrap();
+
+        assert_eq!(resolved.manifest_digest, manifest_digest);
+        assert_eq!(resolved.sources.len(), 2);
+        assert_eq!(resolved.sources[0].reference.registry(), mirror.address);
+        assert_eq!(
+            resolved.sources[0].reference.repository(),
+            "hub/library/app"
+        );
+        assert_eq!(resolved.sources[1].reference, reference);
+        assert!(mirror.requested("/v2/hub/library/app/manifests/1"));
+        assert!(!upstream.requested("/v2/library/app/manifests/1"));
+    }
+
+    #[tokio::test]
+    async fn manifest_falls_back_to_the_registry_when_the_mirror_fails() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let mirror = FakeRegistry::start(Vec::new()).await;
+        let (upstream_routes, manifest_digest) = image_routes("library/app");
+        let upstream = FakeRegistry::start(upstream_routes).await;
+        let registry = mirrored_registry(cache, &upstream, &mirror);
+        let reference: oci_client::Reference = format!("{}/library/app:1", upstream.address)
+            .parse()
+            .unwrap();
+
+        let resolved = registry.resolve_manifest(&reference).await.unwrap();
+
+        assert_eq!(resolved.manifest_digest, manifest_digest);
+        assert_eq!(resolved.sources.len(), 1);
+        assert_eq!(resolved.sources[0].reference, reference);
+        // A failing mirror is asked once: the next source is the remedy, not a retry.
+        assert_eq!(mirror.request_count("/v2/hub/library/app/manifests/1"), 1);
+        assert!(upstream.requested("/v2/library/app/manifests/1"));
+    }
+
+    #[tokio::test]
+    async fn manifest_failure_reports_the_registry_error_not_the_mirror_error() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let mirror = FakeRegistry::start(Vec::new()).await;
+        // A permanent failure, so the registry's own retries do not slow the test.
+        let upstream = FakeRegistry::start_with_missing_status(Vec::new(), "404 Not Found").await;
+        let registry = mirrored_registry(cache, &upstream, &mirror);
+        let reference: oci_client::Reference = format!("{}/library/app:1", upstream.address)
+            .parse()
+            .unwrap();
+
+        let error = match registry.resolve_manifest(&reference).await {
+            Ok(_) => panic!("resolution must fail when every source fails"),
+            Err(error) => error.to_string(),
+        };
+
+        assert!(upstream.requested("/v2/library/app/manifests/1"));
+        assert!(error.contains(&upstream.address), "{error}");
+        assert!(!error.contains(&mirror.address), "{error}");
+    }
+
+    #[tokio::test]
+    async fn layer_download_falls_back_to_the_registry_when_the_mirror_cannot_serve_it() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let blob = b"layer bytes served by the registry".to_vec();
+        let digest = sha256_digest(&blob);
+        let mirror = FakeRegistry::start(Vec::new()).await;
+        let upstream = FakeRegistry::start(vec![(
+            format!("/v2/library/app/blobs/{digest}"),
+            "application/octet-stream",
+            blob.clone(),
+        )])
+        .await;
+        let registry = mirrored_registry(cache.clone(), &upstream, &mirror);
+        let reference: oci_client::Reference = format!("{}/library/app:1", upstream.address)
+            .parse()
+            .unwrap();
+        let sources = registry.pull_sources(&reference);
+        let layer = Layer::new(parse_digest(&digest), &cache);
+
+        download_layer_from_sources(
+            &layer,
+            &registry.client,
+            &sources,
+            Some(blob.len() as u64),
+            false,
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(layer.tar_path_ref()).unwrap(), blob);
+        assert_eq!(
+            mirror.request_count(&format!("/v2/hub/library/app/blobs/{digest}")),
+            1
+        );
+        assert!(upstream.requested(&format!("/v2/library/app/blobs/{digest}")));
+    }
+
+    #[tokio::test]
+    async fn layer_download_rejects_a_mirror_blob_that_does_not_match_its_digest() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let blob = b"genuine layer bytes".to_vec();
+        let digest = sha256_digest(&blob);
+        let tampered = b"tampered layer byte".to_vec();
+        let mirror = FakeRegistry::start(vec![(
+            format!("/v2/hub/library/app/blobs/{digest}"),
+            "application/octet-stream",
+            tampered,
+        )])
+        .await;
+        let upstream = FakeRegistry::start(vec![(
+            format!("/v2/library/app/blobs/{digest}"),
+            "application/octet-stream",
+            blob.clone(),
+        )])
+        .await;
+        let registry = mirrored_registry(cache.clone(), &upstream, &mirror);
+        let reference: oci_client::Reference = format!("{}/library/app:1", upstream.address)
+            .parse()
+            .unwrap();
+        let sources = registry.pull_sources(&reference);
+        let layer = Layer::new(parse_digest(&digest), &cache);
+
+        download_layer_from_sources(
+            &layer,
+            &registry.client,
+            &sources,
+            Some(blob.len() as u64),
+            false,
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+
+        assert!(mirror.requested(&format!("/v2/hub/library/app/blobs/{digest}")));
+        assert_eq!(std::fs::read(layer.tar_path_ref()).unwrap(), blob);
+    }
+
+    #[test]
+    fn cache_provenance_follows_the_source_that_served_the_manifest() {
+        let reference: oci_client::Reference = "docker.io/library/app:1".parse().unwrap();
+        let source = |auth| super::PullSource {
+            reference: reference.clone(),
+            auth,
+            retry: super::RetryPolicy::default(),
+        };
+        let anonymous = || source(oci_client::secrets::RegistryAuth::Anonymous);
+        let authenticated = || {
+            source(oci_client::secrets::RegistryAuth::Basic(
+                "robot".into(),
+                "token".into(),
+            ))
+        };
+
+        let served_by_authenticated_mirror = [authenticated(), anonymous()];
+        let served_by_anonymous_mirror = [anonymous(), authenticated()];
+
+        assert_eq!(
+            super::served_auth_provenance(&served_by_authenticated_mirror),
+            CacheAuthProvenance::Authenticated
+        );
+        assert_eq!(
+            super::served_auth_provenance(&served_by_anonymous_mirror),
+            CacheAuthProvenance::Anonymous
+        );
+    }
 
     #[test]
     fn test_platform_resolver_prefers_exact_variant() {
@@ -2934,7 +3457,7 @@ mod tests {
 
         registry
             .materialize_layer_stage(MaterializeLayersRequest {
-                oci_ref: &reference,
+                sources: registry.pull_sources(&reference).into(),
                 manifest_digest: &manifest_digest,
                 layer_descriptors: &[LayerDescriptor {
                     digest: descriptor_digest,
@@ -2970,7 +3493,7 @@ mod tests {
 
         registry
             .materialize_layer_stage(MaterializeLayersRequest {
-                oci_ref: &reference,
+                sources: registry.pull_sources(&reference).into(),
                 manifest_digest: &manifest_digest,
                 layer_descriptors: &[LayerDescriptor {
                     digest: descriptor_digest,
@@ -3887,6 +4410,7 @@ mod tests {
                 false,
                 None,
                 0,
+                super::RetryPolicy::default(),
             )
             .await
             .unwrap();

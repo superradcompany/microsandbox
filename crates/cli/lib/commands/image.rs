@@ -315,6 +315,7 @@ async fn run_pull_inner(
         .auth(config.auth)
         .extra_ca_certs(config.ca_certs)
         .add_insecure_registries(config.insecure_registries)
+        .mirrors(config.mirrors.into_iter().map(Into::into).collect())
         .build()?;
 
     let pulled = registry

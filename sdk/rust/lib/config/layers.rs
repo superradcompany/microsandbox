@@ -11,7 +11,8 @@ use tokio::sync::Semaphore;
 
 use super::{
     GlobalConfig, GlobalConfigPatch, OciSandboxDefaultsPatch, PatchesConfig, PathsConfigPatch,
-    persistence::ManagedConfig, registry::RegistrySettingsPatch,
+    persistence::ManagedConfig,
+    registry::{RegistryMirror, RegistrySettingsPatch},
 };
 use crate::context::{ContextKind, ContextSelectionSource};
 use crate::host_file::HostFilePolicy;
@@ -463,6 +464,34 @@ impl BackendConfig {
             RegistrySettingsPatch::from_defaults(&self.defaults, hostname),
             RegistrySettingsPatch::from_managed(&self.managed, hostname),
         )
+    }
+
+    /// Resolve the mirrors configured for `hostname`, each with its own host's auth policy.
+    pub(crate) fn registry_mirrors(
+        &self,
+        hostname: &str,
+    ) -> MicrosandboxResult<Vec<RegistryMirror>> {
+        let config = self.resolved_config();
+        let locations = config.registry_mirror_locations(hostname)?;
+        let mut mirrors = Vec::with_capacity(locations.len());
+
+        for location in locations {
+            let auth = self
+                .registry_layers(&location.registry)
+                .build()
+                .into_config()
+                .resolve_auth(&location.registry, config)?;
+
+            mirrors.push(RegistryMirror {
+                upstream: hostname.to_owned(),
+                registry: location.registry,
+                repository_prefix: location.repository_prefix,
+                auth,
+                insecure: location.insecure,
+            });
+        }
+
+        Ok(mirrors)
     }
 
     /// Include the built-in SSH timeout, saved settings, and managed overrides.

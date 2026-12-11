@@ -69,6 +69,18 @@ impl RetryPolicy {
         }
     }
 
+    /// A policy that reports the first failure without retrying.
+    ///
+    /// Used where another source can serve the same request, so waiting on a
+    /// failing one only delays the fallback.
+    pub(crate) const fn single_attempt() -> Self {
+        Self {
+            max_attempts: 1,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }
+    }
+
     /// Run an operation, retrying transient failures with backoff.
     ///
     /// Returns the first success, or the last error once the failure is no
@@ -149,20 +161,6 @@ impl Default for RetryPolicy {
             max_delay: DEFAULT_MAX_DELAY,
         }
     }
-}
-
-//--------------------------------------------------------------------------------------------------
-// Functions
-//--------------------------------------------------------------------------------------------------
-
-/// Run an operation with the default retry policy.
-pub(crate) async fn retry_transient<T, E, F, Fut>(operation: &str, attempt_fn: F) -> Result<T, E>
-where
-    E: Retryable,
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, E>>,
-{
-    RetryPolicy::default().run(operation, attempt_fn).await
 }
 
 //--------------------------------------------------------------------------------------------------

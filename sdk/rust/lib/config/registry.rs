@@ -28,6 +28,9 @@ const REGISTRY_KEYRING_SERVICE: &str = "dev.microsandbox.registry";
 /// Maximum byte size accepted for a `{home}/secrets/registries/<secret_name>` credential file.
 const MAX_REGISTRY_SECRET_BYTES: usize = 64 * 1024;
 
+/// Names under which Docker Hub may be configured, in lookup order.
+const DOCKER_HUB_ALIASES: [&str; 3] = ["docker.io", "index.docker.io", "registry-1.docker.io"];
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -44,6 +47,9 @@ const MAX_REGISTRY_SECRET_BYTES: usize = 64 * 1024;
 ///       "ghcr.io": {
 ///         "auth": { "username": "user", "store": "keyring" }
 ///       }
+///     },
+///     "mirrors": {
+///       "docker.io": ["https://harbor.example.com/dockerhub-proxy"]
 ///     }
 ///   }
 /// }
@@ -62,6 +68,16 @@ pub struct RegistriesConfig {
     #[serde(default)]
     #[config_patch(nested, merge)]
     pub hosts: HashMap<String, RegistryEntry>,
+
+    /// Pull-through mirrors keyed by the registry hostname they stand in for.
+    ///
+    /// Each entry is `[scheme://]host[:port][/path]`. Mirrors are tried in order before the
+    /// registry itself, which remains the final fallback. An `http://` scheme selects plain
+    /// HTTP. Credentials and other per-host settings for a mirror come from its own
+    /// `hosts` entry.
+    #[serde(default)]
+    #[config_patch(merge)]
+    pub mirrors: HashMap<String, Vec<String>>,
 }
 
 /// Configuration for a single OCI registry.
@@ -124,6 +140,31 @@ pub struct RegistryConfig {
     pub ca_certs: Vec<Vec<u8>>,
     /// Registry hosts that use plain HTTP.
     pub insecure_registries: Vec<String>,
+    /// Pull-through mirrors to try, in order, before the registry itself.
+    pub mirrors: Vec<RegistryMirror>,
+}
+
+/// A pull-through registry mirror with its credentials resolved.
+#[derive(Debug, Clone)]
+pub struct RegistryMirror {
+    /// Registry hostname this mirror stands in for.
+    pub upstream: String,
+    /// Mirror host, with an optional port.
+    pub registry: String,
+    /// Repository path prepended to the original repository. Empty for a host-level mirror.
+    pub repository_prefix: String,
+    /// Resolved credentials for the mirror host.
+    pub auth: RegistryAuth,
+    /// Access the mirror over plain HTTP instead of HTTPS.
+    pub insecure: bool,
+}
+
+/// A configured mirror location split into the parts a pull needs.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MirrorLocation {
+    pub(crate) registry: String,
+    pub(crate) repository_prefix: String,
+    pub(crate) insecure: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +220,33 @@ impl GlobalConfig {
             .collect()
     }
 
+    /// Parse the mirrors configured for a registry hostname, in the order they are tried.
+    ///
+    /// Docker Hub is matched under any of its usual names. Returns an error naming the
+    /// entry when a mirror location is malformed.
+    pub(crate) fn registry_mirror_locations(
+        &self,
+        hostname: &str,
+    ) -> MicrosandboxResult<Vec<MirrorLocation>> {
+        let aliases: &[&str] = if DOCKER_HUB_ALIASES.contains(&hostname) {
+            &DOCKER_HUB_ALIASES
+        } else {
+            &[hostname]
+        };
+
+        let configured = aliases
+            .iter()
+            .find_map(|alias| self.registries.mirrors.get(*alias));
+        let Some(configured) = configured else {
+            return Ok(Vec::new());
+        };
+
+        configured
+            .iter()
+            .map(|location| MirrorLocation::parse(hostname, location))
+            .collect()
+    }
+
     /// Resolve registry authentication for a given hostname.
     ///
     /// Resolution order:
@@ -229,6 +297,73 @@ impl GlobalConfig {
         };
 
         entry.resolve(hostname, &self.secrets_dir()).map(Some)
+    }
+}
+
+impl MirrorLocation {
+    /// Split `[scheme://]host[:port][/path]` into a host, repository prefix, and protocol.
+    fn parse(upstream: &str, location: &str) -> MicrosandboxResult<Self> {
+        let invalid = |reason: &str| {
+            MicrosandboxError::InvalidConfig(format!(
+                "registry mirror `{location}` for {upstream}: {reason}"
+            ))
+        };
+
+        let (insecure, address) = match location.split_once("://") {
+            Some(("https", address)) => (false, address),
+            Some(("http", address)) => (true, address),
+            Some((scheme, _)) => {
+                return Err(invalid(&format!(
+                    "unsupported scheme `{scheme}`; use `https` or `http`"
+                )));
+            }
+            None => (false, location),
+        };
+
+        let address = address.trim_end_matches('/');
+        let (registry, repository_prefix) = address.split_once('/').unwrap_or((address, ""));
+
+        if registry.is_empty() {
+            return Err(invalid("missing registry host"));
+        }
+
+        let is_host_char =
+            |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']');
+        if !registry.chars().all(is_host_char) {
+            return Err(invalid("registry host must be `host` or `host:port`"));
+        }
+
+        let is_path_char =
+            |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-');
+        let valid_prefix = repository_prefix.is_empty()
+            || repository_prefix
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment.chars().all(is_path_char));
+        if !valid_prefix {
+            return Err(invalid(
+                "path must be lowercase repository components separated by `/`",
+            ));
+        }
+
+        Ok(Self {
+            registry: registry.to_owned(),
+            repository_prefix: repository_prefix.to_owned(),
+            insecure,
+        })
+    }
+}
+
+impl RegistryConfig {
+    /// Try `mirrors` before the registry, reaching plain-HTTP mirrors without TLS.
+    pub(crate) fn with_mirrors(mut self, mirrors: Vec<RegistryMirror>) -> Self {
+        for mirror in &mirrors {
+            if mirror.insecure && !self.insecure_registries.contains(&mirror.registry) {
+                self.insecure_registries.push(mirror.registry.clone());
+            }
+        }
+
+        self.mirrors = mirrors;
+        self
     }
 }
 
@@ -324,13 +459,7 @@ impl RegistrySettings {
         hostname: &str,
         config: &GlobalConfig,
     ) -> MicrosandboxResult<RegistryConfig> {
-        let auth = match self.auth {
-            AuthSource::Automatic => config.resolve_registry_auth(hostname)?,
-            AuthSource::Configured => config
-                .resolve_configured_registry_auth(hostname)?
-                .unwrap_or(RegistryAuth::Anonymous),
-            AuthSource::Explicit(auth) => auth,
-        };
+        let auth = self.auth.resolve(hostname, config)?;
         let mut ca_certs = Vec::with_capacity(self.ca_certs.len());
         for cert in self.ca_certs {
             ca_certs.push(cert.resolve().await?);
@@ -344,7 +473,29 @@ impl RegistrySettings {
             auth,
             ca_certs,
             insecure_registries,
+            mirrors: Vec::new(),
         })
+    }
+
+    /// Resolve only the credentials selected for `hostname`.
+    pub(crate) fn resolve_auth(
+        self,
+        hostname: &str,
+        config: &GlobalConfig,
+    ) -> MicrosandboxResult<RegistryAuth> {
+        self.auth.resolve(hostname, config)
+    }
+}
+
+impl AuthSource {
+    fn resolve(self, hostname: &str, config: &GlobalConfig) -> MicrosandboxResult<RegistryAuth> {
+        match self {
+            Self::Automatic => config.resolve_registry_auth(hostname),
+            Self::Configured => Ok(config
+                .resolve_configured_registry_auth(hostname)?
+                .unwrap_or(RegistryAuth::Anonymous)),
+            Self::Explicit(auth) => Ok(auth),
+        }
     }
 }
 
@@ -423,6 +574,18 @@ impl RegistrySettingsPatch {
 impl Overlay for RegistrySettingsPatch {
     fn overlay(self, higher: Self) -> Self {
         self.overlay(higher)
+    }
+}
+
+#[cfg(feature = "local")]
+impl From<RegistryMirror> for microsandbox_image::RegistryMirror {
+    fn from(mirror: RegistryMirror) -> Self {
+        Self {
+            upstream: mirror.upstream,
+            registry: mirror.registry,
+            repository_prefix: mirror.repository_prefix,
+            auth: mirror.auth,
+        }
     }
 }
 
@@ -1372,5 +1535,150 @@ mod tests {
                 .to_string();
             assert!(err.contains("chmod 600"), "{err}");
         }
+    }
+
+    fn location(registry: &str, repository_prefix: &str, insecure: bool) -> MirrorLocation {
+        MirrorLocation {
+            registry: registry.into(),
+            repository_prefix: repository_prefix.into(),
+            insecure,
+        }
+    }
+
+    #[test]
+    fn mirror_location_splits_scheme_host_and_path() {
+        let cases = [
+            (
+                "https://harbor.example.com/dockerhub-proxy",
+                location("harbor.example.com", "dockerhub-proxy", false),
+            ),
+            (
+                "harbor.example.com/team/hub/",
+                location("harbor.example.com", "team/hub", false),
+            ),
+            (
+                "http://localhost:5050",
+                location("localhost:5050", "", true),
+            ),
+            ("mirror.example", location("mirror.example", "", false)),
+        ];
+
+        for (configured, expected) in cases {
+            let parsed = MirrorLocation::parse("docker.io", configured).unwrap();
+
+            assert_eq!(parsed, expected, "{configured}");
+        }
+    }
+
+    #[test]
+    fn mirror_location_rejects_malformed_entries() {
+        let cases = [
+            ("ftp://mirror.example", "unsupported scheme `ftp`"),
+            ("https://", "missing registry host"),
+            ("https://user@mirror.example", "registry host must be"),
+            ("mirror.example/Proxy", "path must be lowercase"),
+            ("mirror.example/a//b", "path must be lowercase"),
+            ("mirror.example/proxy?x=1", "path must be lowercase"),
+        ];
+
+        for (configured, expected) in cases {
+            let error = MirrorLocation::parse("docker.io", configured)
+                .unwrap_err()
+                .to_string();
+
+            assert!(error.contains(expected), "{configured}: {error}");
+            assert!(error.contains("for docker.io"), "{configured}: {error}");
+        }
+    }
+
+    #[test]
+    fn mirror_lookup_matches_docker_hub_aliases_only_for_docker_hub() {
+        let config: GlobalConfig = serde_json::from_str(
+            r#"{"registries":{"mirrors":{
+            "registry-1.docker.io":["https://harbor.example.com/dockerhub-proxy"],
+            "ghcr.io":["http://localhost:5050/ghcr", "second.example"]
+        }}}"#,
+        )
+        .unwrap();
+
+        let docker_hub = config.registry_mirror_locations("docker.io").unwrap();
+        let ghcr = config.registry_mirror_locations("ghcr.io").unwrap();
+        let unrelated = config.registry_mirror_locations("quay.io").unwrap();
+
+        assert_eq!(
+            docker_hub,
+            [location("harbor.example.com", "dockerhub-proxy", false)]
+        );
+        assert_eq!(
+            ghcr,
+            [
+                location("localhost:5050", "ghcr", true),
+                location("second.example", "", false)
+            ]
+        );
+        assert!(unrelated.is_empty());
+    }
+
+    #[test]
+    fn mirror_lookup_reports_malformed_entry_only_for_its_registry() {
+        let config: GlobalConfig = serde_json::from_str(
+            r#"{"registries":{"mirrors":{"ghcr.io":["ftp://mirror.example"]}}}"#,
+        )
+        .unwrap();
+
+        let unaffected = config.registry_mirror_locations("docker.io").unwrap();
+        let error = config.registry_mirror_locations("ghcr.io").unwrap_err();
+
+        assert!(unaffected.is_empty());
+        assert!(matches!(error, MicrosandboxError::InvalidConfig(_)));
+    }
+
+    #[tokio::test]
+    async fn managed_mirrors_replace_user_mirrors_and_use_the_mirror_hosts_auth() {
+        // `PATH` is always set, which keeps the configured credential lookup hermetic.
+        let user = serde_json::from_str(
+            r#"{"registries":{"mirrors":{
+            "docker.io":["https://user-mirror.example"],
+            "ghcr.io":["https://user-ghcr.example"]
+        }}}"#,
+        )
+        .unwrap();
+        let managed = serde_json::from_str(
+            r#"{"registries":{
+            "hosts":{"corp-mirror.example:8080":{
+                "auth":{"username":"robot","password_env":"PATH"}
+            }},
+            "mirrors":{"docker.io":["http://corp-mirror.example:8080/hub"]}
+        }}"#,
+        )
+        .unwrap();
+        let layers = BackendConfig::new(user, managed);
+
+        let mirrors = layers.registry_mirrors("docker.io").unwrap();
+        let kept_user_mirrors = layers
+            .resolved_config()
+            .registry_mirror_locations("ghcr.io")
+            .unwrap();
+        let config = RegistryConfig {
+            auth: RegistryAuth::Anonymous,
+            ca_certs: Vec::new(),
+            insecure_registries: Vec::new(),
+            mirrors: Vec::new(),
+        }
+        .with_mirrors(mirrors);
+
+        assert_eq!(config.mirrors.len(), 1);
+        let mirror = &config.mirrors[0];
+        assert_eq!(mirror.upstream, "docker.io");
+        assert_eq!(mirror.registry, "corp-mirror.example:8080");
+        assert_eq!(mirror.repository_prefix, "hub");
+        assert!(
+            matches!(&mirror.auth, RegistryAuth::Basic { username, .. } if username == "robot")
+        );
+        assert_eq!(config.insecure_registries, ["corp-mirror.example:8080"]);
+        assert_eq!(
+            kept_user_mirrors,
+            [location("user-ghcr.example", "", false)]
+        );
     }
 }
