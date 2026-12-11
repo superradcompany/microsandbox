@@ -7,6 +7,11 @@
 //! Statuses that reach us as [`OciDistributionError::ServerError`] keep their
 //! code and are classified by status.
 
+use std::{
+    error::Error,
+    io::{self, ErrorKind},
+};
+
 use oci_client::errors::{OciDistributionError, OciErrorCode};
 
 use crate::retry::Retryable;
@@ -31,7 +36,7 @@ impl Retryable for OciDistributionError {
                 .iter()
                 .any(|error| error.code == OciErrorCode::Toomanyrequests),
             OciDistributionError::RequestError(source) => {
-                source.is_timeout() || source.is_connect()
+                source.is_timeout() || source.is_connect() || has_transient_io_source(source)
             }
             OciDistributionError::IoError(source) => is_transient_io_kind(source.kind()),
             _ => false,
@@ -62,7 +67,10 @@ impl Retryable for OciDistributionError {
             OciDistributionError::RequestError(source) if source.is_timeout() => {
                 "request timeout".to_string()
             }
-            OciDistributionError::RequestError(_) => "connection failure".to_string(),
+            OciDistributionError::RequestError(source) if source.is_connect() => {
+                "connection failure".to_string()
+            }
+            OciDistributionError::RequestError(_) => "request transport failure".to_string(),
             OciDistributionError::IoError(source) => format!("io {:?}", source.kind()),
             _ => "registry error".to_string(),
         }
@@ -81,14 +89,29 @@ fn is_transient_status(code: u16) -> bool {
     matches!(code, 408 | 429) || ((500..=599).contains(&code) && !matches!(code, 501 | 505))
 }
 
+/// Find transport failures wrapped by the HTTP client, such as an incomplete
+/// response body.
+fn has_transient_io_source(error: &dyn Error) -> bool {
+    let mut source = error.source();
+    while let Some(error) = source {
+        if let Some(io_error) = error.downcast_ref::<io::Error>()
+            && is_transient_io_kind(io_error.kind())
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 /// Whether an I/O failure is a transient connection problem.
-fn is_transient_io_kind(kind: std::io::ErrorKind) -> bool {
+fn is_transient_io_kind(kind: ErrorKind) -> bool {
     matches!(
         kind,
-        std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::TimedOut
-            | std::io::ErrorKind::UnexpectedEof
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::TimedOut
+            | ErrorKind::UnexpectedEof
     )
 }
 

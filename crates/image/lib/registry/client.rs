@@ -2992,6 +2992,7 @@ mod tests {
         throttle_manifest_requests: usize,
         /// Layer blob requests rejected with `429 TOOMANYREQUESTS` before serving.
         throttle_blob_requests: usize,
+        truncate_first_manifest: bool,
     }
 
     /// Reply with a throttling error in the OCI distribution error envelope.
@@ -3243,6 +3244,10 @@ mod tests {
                             bytes.len()
                         );
                         let _ = stream.write_all(header.as_bytes());
+                        if options.truncate_first_manifest && seen == 0 {
+                            let _ = stream.write_all(&bytes[..bytes.len() / 2]);
+                            continue;
+                        }
                         let _ = stream.write_all(bytes);
                     } else if path.ends_with(&format!("/blobs/{config_digest}")) {
                         let header = format!(
@@ -3448,6 +3453,32 @@ mod tests {
             2,
             "throttled layer request must be retried"
         );
+    }
+
+    #[tokio::test]
+    async fn test_pull_retries_truncated_manifest() {
+        let server = MockOciRegistry::start_with_manifests(
+            None,
+            MockManifestOptions {
+                truncate_first_manifest: true,
+                ..Default::default()
+            },
+        );
+        let reference = server.reference(&format!("library/public@{}", server.manifest_digest));
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache)
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let result = registry
+            .pull(&reference, &PullOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
+        assert_eq!(server.manifest_requests(), 2);
     }
 
     #[tokio::test]
