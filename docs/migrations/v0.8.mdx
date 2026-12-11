@@ -1,62 +1,47 @@
 ---
 title: "Migrating from v0.7 to v0.8"
 sidebarTitle: "v0.7 to v0.8"
-description: "Prepare SDK applications, local runtime versions, and snapshot workflows for v0.8."
+description: "Update SDK calls, local runtimes, snapshots, and stored secrets when upgrading from v0.7 to v0.8."
 ---
 
-<Note>
-v0.8.0 is upcoming. These instructions describe the changes merged for that release; the latest published release is v0.7.16.
-</Note>
-
-v0.8 changes how SDK applications select a destination, access resources, and inspect their state. Start with the full SDK package you already use. Smaller local-only and remote-only packages are optional.
+v0.8 changes how SDKs select a destination, interact with resources, and inspect live state. Keep using the full `microsandbox` package you already install; smaller local-only and remote-only packages are optional.
 
 ## Before upgrading
 
-1. **Review your SDK calls.** Follow [SDK contexts and unified resources](/migrations/v0.8#sdk-api-migration) for language-specific replacements.
-2. **Update SDK applications and CLI jobs that share a local home together.** Keep a backup of important data. Stop a sandbox while copying its disks so that the backup is consistent.
-3. **Check the selected runtime.** Updating an SDK does not replace the runtime in an already-running VM. Independent or pinned runtime installations need a compatible SDK/runtime pair. See [runtime setup](/sdk/setup).
-4. **Test your normal lifecycle.** Create or start a sandbox, execute a command, stop it, restart it, and verify application data before updating the rest of your installation.
+1. **Review SDK call sites** against [SDK API migration](#sdk-api-migration).
+2. **Update SDK apps and CLI jobs sharing a local home together.** Back up important data first (stop sandboxes before copying disks).
+3. **Keep SDK and runtime versions compatible.** Upgrading an SDK does not replace the runtime inside already-running VMs. Running VMs keep their existing runtime and guest agent until restarted. See [runtime setup](/sdk/setup).
+4. **Verify one sandbox end to end** (create/start, exec, stop, restart, data check) before rolling out broadly.
 
-Already-running VMs can continue during a catalog upgrade. They keep their original runtime and guest agent until restarted. Do not assume that a working connection to an existing VM proves that the same SDK can launch its runtime.
+Cloud users do not perform local catalog or storage migration; update SDK code for the API changes below.
 
-Cloud users do not perform local catalog or storage migration. Update SDK code against the capabilities supported by the service.
+<Accordion title="Runtime and policy changes in v0.8.2–v0.8.4">
 
-In v0.8.2 and later, strict hostname policy also applies to UDP egress. The `msb` runtime enforces it, so upgrading only the SDK leaves an older runtime's UDP behavior in place. Upgrade `msb` and restart running sandboxes to apply it. See [strict hostname policy](/networking/overview).
+- **Strict UDP egress (v0.8.2+):** Strict hostname policy now covers UDP egress and is enforced by `msb`. Upgrade `msb` and restart running sandboxes to apply it. See [strict hostname policy](/networking/overview).
+- **OCI cache provenance (v0.8.2+):** Unauthenticated pulls reuse only public or locally loaded cache entries; older cached entries are checked once on next reuse. On multi-tenant hosts, clear or rotate private layers in `$MSB_HOME/cache`. The `"multi-tenant"` [deployment profile](/configuration) also enables `snapshots.copy_files` and (on Unix) `runtime.strict_host_files` and `runtime.patches` staging.
+- **Strict non-HTTP rejection (v0.8.4+):** Strict hostname policy rejects non-HTTP payloads on intercepted TLS and plain TCP connections allowed only by hostname rules (WebSockets pass after upgrade). Upgrade `msb` and restart sandboxes, or allow other protocols via IP/CIDR rules or `network.strict: false`. See [hostname rules and HTTPS](/networking/overview#hostname-rules-and-https).
+- **Linux `CAP_NET_BIND_SERVICE` stop/kill fallback (v0.8.4+):** Runtimes from `v0.8.3` and earlier lack the ownership record needed when `/proc` descriptors cannot be inspected. If an updated SDK or CLI refuses to stop one, shut it down with `request_stop`, then restart on the updated runtime.
 
-In v0.8.2 and later, cached images record how they were pulled, and unauthenticated pulls reuse only public or locally loaded entries. Images cached by an older release are checked against the registry once, on the first pull that would reuse them. On multi-tenant hosts, clear or rotate any private layers already in `$MSB_HOME/cache`. The `"multi-tenant"` [`deployment_profile`](/configuration) also turns on `snapshots.copy_files` and, on Unix, `runtime.strict_host_files` and `runtime.patches` staging.
-
-In v0.8.4 and later, strict hostname policy also rejects non-HTTP payloads on intercepted TLS and plain TCP connections that only a hostname rule allows. WebSocket frames pass after the upstream server confirms the upgrade. The `msb` runtime enforces this, so upgrade `msb` and restart running sandboxes to apply it. To keep another protocol to such a destination, allow it with an IP, CIDR or group rule, or set `network.strict: false`. See [hostname rules and HTTPS](/networking/overview#hostname-rules-and-https).
-
-In v0.8.4 and later on Linux, stop and kill can verify a runtime whose `/proc` descriptors the caller cannot inspect, for example a runtime that holds `CAP_NET_BIND_SERVICE`. Runtimes from v0.8.3 and earlier do not publish the ownership record this fallback needs. If the updated SDK or CLI refuses to stop such a sandbox, shut it down gracefully with `request_stop`, then start it again with the updated runtime. See [wait for a state](/sandboxes/lifecycle#wait-for-a-state).
+</Accordion>
 
 ## SDK API migration
 
-Resource lookups return objects you can use directly. In the snapshot API, `Snapshot` represents a history and `Checkpoint` represents one immutable capture. Existing checkpoint IDs continue to identify the same artifacts.
+### Contexts and backend selection
 
-### Migrate snapshot lookups
+<span id="inspect-and-retain-configured-selection" />
 
-| What you have | Rust | Go |
-| --- | --- | --- |
-| Group name | `ctx.snapshots().get(name).await?` | `provider.Snapshots().Get(ctx, name)` |
-| Checkpoint ID | `ctx.checkpoints().get(id).await?` | `provider.Checkpoints().Get(ctx, id)` |
+Keep unqualified calls (`Sandbox.builder`, `Sandbox.create`, `Sandbox.get`, etc.) for the configured destination (local by default). Replace removed global backend setters and backend-info getters with an explicit `RemoteContext`, `LocalContext`, or the [configured-context resolver](/sdk/overview#capture-the-configured-destination).
 
-In TypeScript and Python, use `await ctx.snapshots.get(name)` or `await ctx.checkpoints.get(id)`. In Ruby, use `ctx.snapshots.get(name)` or `ctx.checkpoints.get(id)`. In Go, change individual artifact declarations from `*microsandbox.Snapshot` to `*microsandbox.Checkpoint`. Local groups can spawn from their head or a selected member. Cloud supports individual disk checkpoints through the checkpoint collection.
+- **Remote constructors:** Key-only constructors honor `MSB_API_URL`. Pass explicit URLs with `RemoteContext::with_url` (Rust), `NewRemoteContextWithURL` (Go), `RemoteContext.withUrl` (TypeScript), or `RemoteContext.with_url` (Python/Ruby).
+- **Remote derivation:** Derive from an existing context with `to_builder()` (Rust), `toBuilder()` (TypeScript), `replace(...)` (Python), `with(...)` (Ruby), or `WithOptions(...)` (Go). Rust custom `reqwest::Client` instances now always use the context's API key for `Authorization`.
+- **Resource selectors and Rust state renames:** Explicit `local()` / `remote()` selectors (`SandboxLocal()` / `SandboxRemote()` in Go) return plural collections. Rust instance accessors `.local()` / `.cloud()` are renamed to `.local_state()` / `.remote_state()`, and `SandboxCloudState` / `VolumeCloudState` become `SandboxRemoteState` / `VolumeRemoteState`.
+- **CLI flags and enums:** `--local` and `--remote` override active-profile selection while enforcing `allowed_backends`; `MSB_BACKEND=remote` is accepted alongside `cloud`. Rust `ContextSelectionSource` adds a `Managed` variant (`"managed"`) that exhaustive matches must handle.
 
-### Keep unqualified resource calls
+See [SDK contexts](/cloud/overview#sdk-contexts) for full examples.
 
-Keep `Sandbox.builder`, `Sandbox::builder`, `Sandbox.create`, and Go's `CreateSandbox` for ordinary resource operations. Use the matching resource or collection for lookups and lists. These calls honor the configured backend and use local when unset. An API key alone supplies credentials.
+### Resources and lifecycle
 
-Replace global backend setters and scoped overrides with an explicit `RemoteContext` or custom `LocalContext`. Builders and returned resources retain that destination. See [context selection](/operations/backends#sdk-contexts) for complete language examples. TypeScript and Python collections are synchronous properties (`context.sandboxes`); Rust and Go use methods (`context.sandboxes()` and `context.Sandboxes()`). Ruby uses ordinary method access. Use the selected context’s collections to keep related operations on the same provider.
-
-### Inspect and retain configured selection
-
-Replace removed backend-info getters with the [configured-context resolver](/sdk/overview#capture-the-configured-destination). Inspect metadata on the returned context, then use its collections to keep operations on the same destination even when the saved profile changes. This does not restore mutable global backend setters.
-
-`ContextSelectionSource` now includes `Managed` (`"managed"` in serialized metadata) when managed configuration chooses the destination. Rust applications with exhaustive matches on this enum must add that arm. Saved user profile selection continues to report `ActiveProfile` (`"active_profile"`).
-
-### Use the returned resource directly
-
-`get` and `list` do not start a stopped sandbox. Execution, filesystem and SSH operations prepare the receiver when needed. `ensure_running` explicitly performs that same preparation and returns no new owning object. `get_running` combines lookup and preparation without creating a missing resource.
+`get` and `list` return live resource handles without starting stopped sandboxes. Calling `shell`, `exec`, filesystem, or SSH methods prepares the sandbox automatically when needed; use `ensure_running` only when you need [explicit preparation ahead of work](/sandboxes/lifecycle#prepare-ahead-of-time).
 
 <CodeGroup>
 ```typescript TypeScript
@@ -93,150 +78,63 @@ output = sb.shell("echo ready")
 ```
 </CodeGroup>
 
-Explicit static `start` and `start_detached` are strict: they start an existing stopped resource and fail if it is already running. They do not perform connect-or-start. There is no separate instance `start`; use `ensure_running` only when you need [explicit preparation ahead of work](/sandboxes/lifecycle#prepare-ahead-of-time). Ordinary execution needs no preparation call.
+Key behavioral changes:
 
-When preparation starts a stopped local sandbox, the receiving resource retains the new run's ownership. Connecting to an already running sandbox acquires no new shutdown ownership. Remote resources do not gain client-scope shutdown ownership. Use explicit stop or destroy when that is the intended action. See [lifecycle](/sandboxes/lifecycle) for cleanup and detachment.
-
-### Read current state explicitly
-
-Identity (`id`, `name`, `context`) is synchronous and performs no I/O. A captured name is a lookup label; resource operations target the captured stable identity and must not act on a replacement that reused that name.
-
-Mutable inspection and configuration perform fresh backend lookups. Rust `config()` now returns `Result<SandboxConfigInspection>` asynchronously rather than borrowing a captured configuration. TypeScript uses `await sb.config()`, Python uses `await sb.config()`, Go uses `sb.Config(ctx)`, and Ruby's `config` performs the lookup. Keep the returned value yourself when you want an observation without further I/O.
-
-Use `info` to obtain related fields together. `status` and `last_failure_message` are live convenience methods. No refresh call is required, and a failed live lookup does not silently fall back to cached state. Inspection observes one moment; it does not prevent subsequent changes. Configuration means the latest persisted settings, which may require restart before they apply to a running VM.
-
-Volume quota, usage, capacity, and labels also require live inspection: `await volume.info()` in TypeScript/Python, `volume.info().await?` in Rust, `volume.Info(ctx)` in Go, and `volume.info` in Ruby. A missing provider measurement remains unknown rather than becoming zero.
-
-Local context `build()` is synchronous and validates configuration immediately; the catalog opens lazily. Profile writers use `kind: "remote"` or `kind: "local"`, while readers still accept `backend` and `cloud`. Older SDKs may reject profiles rewritten in the new format.
-
-### Update cleanup and execution code
-
-Use `destroy` on a volume or individual checkpoint to delete it through its retained provider. Removing a snapshot group deletes its history. A cloud checkpoint selected by a mutable host-volume path cannot guarantee exact deletion. Use an explicit collection operation if you intend to remove the resource currently at that path.
-
-`wait_for_status` signals completion only. Keep using the original resource and call `info` afterward if a new observation is needed. Checkpoint `manifest` and `state` load metadata lazily through fallible I/O; get/list do not eagerly read every artifact.
-
-Execution retains its terminal outcome. A later wait returns the same recorded completion after an earlier wait, collection, or terminal event read. This does not rerun the command or replay its output. Cancelling a caller's wait is not proof that the command finished.
-
-Rust `client()` is now asynchronous and returns an owned `Arc<AgentClient>` bound to the selected local run. Filesystem handles are owned run-bound objects with explicit asynchronous close. Idle filesystem/SSH accessors do not keep a run alive; active operations and open handles retain the run they selected.
-
-### Memory values in Python
-
-Memory options accept integer MiB or `Size`, including `Size.gib(1)`. A `Size` value must represent a nonnegative whole number of MiB within the option's integer range; fractional MiB and overflow raise an error before creation or modification. Existing integer inputs keep their MiB meaning.
-
-### Captured launch outcomes
-
-Rust `sandbox.launch_info()` returns optional `SandboxLaunchInfo` for the receiver's retained session. Its `init_owns_boot_workload` and `resumed_from_full_snapshot` flags describe preparation outcomes, not persisted settings or live status. An unprepared lookup returns `None`. The CLI uses these outcomes to avoid executing an init-owned workload twice and to report full-restore warnings. Continue using `config().await?` for current persisted configuration and `status().await?` for current lifecycle state.
-
-### Remote context construction
-
-Key-only constructors now honor `MSB_API_URL`. To pin an endpoint, pass its URL explicitly. In Rust, replace `new(url, key)` with `with_url(url, key)` and `with_api_key(key)` with `new(key)`. In Go, use `NewRemoteContextWithURL(url, key)` for the two-argument form.
-
-TypeScript keeps `new RemoteContext({ apiKey })` and adds `RemoteContext.withUrl(url, apiKey, options?)`. Python keeps `RemoteContext(api_key=...)` and adds `RemoteContext.with_url(url, api_key, ...)`. Ruby keeps `RemoteContext.new(api_key: ...)` and adds `RemoteContext.with_url(url, api_key, ...)`. Existing URL options/keywords remain supported. Builders, explicit environment loading and named profiles retain their roles. See [remote endpoints](/cloud/overview#another-endpoint).
-
-This is a public source API change. Runtime protocols, stored configuration, resource identity and the local fallback are unchanged.
-
-### Remote context derivation and authentication
-
-Use Rust `to_builder()` or TypeScript `toBuilder()` to derive through the existing fluent builder. Python uses `replace(...)`, Ruby uses `with(...)`, and Go uses `WithOptions(...)`; these SDKs do not gain context builders. Derivation preserves captured configuration and native-provider ownership. Existing resources keep their original credentials and endpoint. See [the language examples](/cloud/overview#more-options).
-
-Rust custom HTTP clients now use the context's API key for Authorization, consistently with agent connections. A different default Authorization header on a supplied `reqwest::Client` no longer overrides that key. Pass the intended credential to `RemoteContext` or its derived builder. Custom transport, timeout and user-agent settings retain their existing precedence. Runtime protocols and persisted configuration formats are unchanged.
-
-### Resource selectors and state accessors
-
-Explicit resource-type `local()` / `remote()` selectors return the existing plural collections before builder/create/get/list. Go uses `SandboxLocal()` / `SandboxRemote()` and corresponding Volume/Snapshot functions. Remote selection reads environment credentials; unqualified calls use the configured destination. See [usage and feature availability](/cloud/overview#resource-selectors).
-
-Rust's previous instance `.local()` and `.cloud()` state accessors are now `.local_state()` and `.remote_state()`. Public `SandboxCloudState` and `VolumeCloudState` become `SandboxRemoteState` and `VolumeRemoteState`. This source-breaking rename frees the resource-type selector names. State access remains synchronous and does not replace live inspection. Runtime protocols and persisted field spellings are unchanged.
-
-CLI `--local` / `--remote` override ordinary and managed active-profile selection but still enforce `allowed_backends`. Remote flags use environment credentials; omit them for named-profile credential resolution. `MSB_BACKEND=remote` is accepted alongside legacy `cloud`. Diagnostic JSON uses `remote` for the remote kind. Explicit flag-selected contexts use the existing `programmatic` source value. See [CLI precedence](/cloud/overview#precedence).
+- **Strict static `start` / `start_detached`:** Fail if the sandbox is already running instead of connecting.
+- **Live inspection:** `info`, `status`, `config`, and volume `info` perform fresh backend lookups with no separate refresh call. Rust `config()` and `client()` are now `async`.
+- **Async handles and cleanup:** Use `destroy` on volumes and individual checkpoints; removing a snapshot group deletes its history. Rust filesystem handles are owned run-bound objects with explicit async close.
+- **Metrics streams on stop:** Metrics subscriptions now end cleanly when a sandbox stops instead of emitting per-interval errors (`null` in TypeScript, `(nil, nil)` in Go, `StopAsyncIteration` in Python, stream completion in Rust). Open a new stream after restarting.
 
 ### Configuration result shape
 
-`config()` returns a dedicated inspection result rather than creation input. This intentionally changes the public Rust and Go return types and the serialized shape used by TypeScript, Python and Ruby. The result always performs a fresh backend lookup; retaining it gives a snapshot, not a live object. A persisted value is not proof that it has been applied to the running VM.
+`config()` now returns a dedicated inspection envelope (`kind`, `name`, `spec`, `unavailable`, `redacted`) rather than creation input. Do not pass an inspection result back into a creation builder.
 
-The serialized envelope has `kind` (`local` or `remote`), `name`, `spec`, `unavailable` and `redacted`. Local `spec` is the persisted task specification, excluding process-local creation options. Remote `spec` is the provider's allowlisted view: OCI reference (or null for an unavailable non-OCI source), resource sizes, runtime settings, environment, labels, resource limits, lifecycle, mount presentation and redacted network metadata. Remote mounts do not expose source identities, and secret descriptors do not contain values or vault paths. Omitted init, security-profile, patches and other unreported fields remain unavailable, never silently defaulted.
+- Read runtime settings from `inspection.spec.runtime` (TypeScript/Python/Ruby), `inspection.Spec.Runtime` (Go), or `inspection.runtime()` / `local_spec()` / `remote_spec()` (Rust).
+- Remote responses omit mount source identities and secret values; check `unavailable` and `redacted` (snake_case wire paths in all SDKs) instead of assuming defaults.
+- Inspected pull policies and log levels match creation spellings (`"if-missing"`, `PullPolicy.IF_MISSING`, `PullPolicyIfMissing`) instead of persisted spellings like `IfMissing`.
 
-Rust uses `inspection.runtime()` and pattern matching on `inspection.settings`, or `local_spec()`/`remote_spec()`. TypeScript reads `inspection.spec.runtime.shell`; Python and Ruby read `inspection["spec"]["runtime"]["shell"]`. Go reads `inspection.Spec.Runtime.Shell` (a pointer, nil when unset). TypeScript camel-cases object keys; the strings in `unavailable` and `redacted` remain snake_case wire paths in every SDK. Use `Kind`/`kind` before interpreting backend-specific source and resource fields.
+### Snapshots and checkpoints
 
-In TypeScript, Python and Go, inspected log levels and local pull policies use the same choices as creation. Replace comparisons against the persisted spelling `IfMissing` with `"if-missing"`, `PullPolicy.IF_MISSING`, or `PullPolicyIfMissing`, respectively. Go named-volume options and snapshot state kinds also use named string types.
+`Snapshot` now represents a snapshot history, while `Checkpoint` represents one immutable capture (existing checkpoint IDs still work).
 
-Do not feed the result back into a creation builder. Keep creation input separately if your application needs to reproduce a task; a redacted inspection response cannot supply withheld source references or credentials. Fetching an existing resource preserves its returned runtime settings for shell and default-command execution without an explicit `ensure_running` call.
+| Lookup | TypeScript / Python / Ruby | Rust | Go |
+| --- | --- | --- | --- |
+| History by name | `ctx.snapshots.get(name)` | `ctx.snapshots().get(name).await?` | `provider.Snapshots().Get(ctx, name)` |
+| Capture by ID | `ctx.checkpoints.get(id)` | `ctx.checkpoints().get(id).await?` | `provider.Checkpoints().Get(ctx, id)` |
 
-### Typed resource and job values
+In Go, update individual artifact types from `*microsandbox.Snapshot` to `*microsandbox.Checkpoint`. On the CLI, create histories with `msb snapshot create` and append captures with `msb snapshot checkpoint`. See [Snapshot commands](/cli/snapshot-commands).
 
-Job log filters accept `stdout`, `stderr`, `output` and `stdin_error`. An unrecognized source now raises a validation error.
+### Typed values and timeouts
 
-- **Rust** — Match `snapshot.state_kind()` against `SnapshotStateKind::File` or `Checkpoint`. Use `.as_str()` when forwarding the tag, including an unknown indexed value. For job logs, replace `vec!["stderr".into()]` with `vec![JobOutputSource::Stderr]` and compare `entry.source` with the same enum. Dynamic inputs can use `name.parse::<JobOutputSource>()?`. [Job log options](/sdk/rust/execution#joblogoptions)
-- **TypeScript** — `volume.kind` and `(await volume.info()).kind` both return `"dir" | "disk"`. Narrow dynamic pull policies, log levels and job output filters before passing them to the SDK. Fluent configuration callbacks return the configured builder.
-- **Python** — `(await sb.info())["status"]` returns a `SandboxStatus`, `context.kind` a `ContextKind`, and `(await volume.info())["kind"]` a `VolumeKind`. Job event tags narrow the payload to output, a replay gap or completed job information. Use `JobState.RUNNING` to compare job state.
-- **Go** — Use `JobStateRunning` for job state and `[]JobOutputSource{JobOutputStdout, JobOutputStderr}` for log filters. Progress phases, modification dispositions and live resize outcomes also have named string types. Use `string(value)` when passing one to a function requiring a string.
-- **Ruby** — Change `sb.status == "running"` to `sb.status == :running`, including comparisons against `sb.info.fetch("status")`. Context and volume kinds, snapshot kind accessors, job/event tags and log sources return symbols. Use `job.info` for live metadata. Ruby's `job.inspect` formats the object locally.
+Unrecognized job log filters (outside `stdout`, `stderr`, `output`, `stdin_error`) now raise a validation error. Lifetime (`max_duration`) and idle limits must be non-negative whole seconds.
 
-### Lifetime limits and command timeouts
+| SDK | Typed value updates | Timeout / lifetime updates |
+| --- | --- | --- |
+| **TypeScript** | `volume.kind` returns `"dir" \| "disk"`; narrow pull policies, log levels, and log filters. | Rename `maxDuration` to `maxDurationSeconds`, `idleTimeout` to `idleTimeoutSeconds`, and exec `timeout` to `timeoutMilliseconds`. |
+| **Rust** | Match `snapshot.state_kind()` against `SnapshotStateKind`; use `JobOutputSource` for job logs. | Pass `Duration` (whole seconds) to `max_duration` and `idle_timeout`. |
+| **Python** | `info()["status"]`, `context.kind`, and `volume.info()["kind"]` return typed enums (`SandboxStatus`, `ContextKind`, `VolumeKind`, `JobState`). | Pass numeric seconds or `datetime.timedelta` (whole seconds for lifetime/idle limits). |
+| **Go** | Use `JobStateRunning`, `JobOutputSource`, and named string types for dispositions/outcomes. | Keep `time.Duration`; sub-second lifetime/idle limits fail with `ErrInvalidConfig`. |
+| **Ruby** | Status, kinds, job tags, and log sources return symbols (`sb.status == :running`). Use `job.info` for live metadata. | Existing numeric second limits apply. |
 
-| SDK | Migration |
-|---|---|
-| Rust | Pass `Duration::from_secs(60)` to `max_duration` or `idle_timeout` on create and restore builders. |
-| TypeScript | Rename `maxDuration` to `maxDurationSeconds`, `idleTimeout` to `idleTimeoutSeconds`, and exec builder `timeout` to `timeoutMilliseconds`. |
-| Python | Pass numeric seconds or `datetime.timedelta`. For example, `timeout=timedelta(milliseconds=500)` and `timeout=0.5` set the same command deadline. |
-| Go | Keep using `time.Duration`. For a two-second limit, pass `2 * time.Second` to the create or restore option. Passing `1500 * time.Millisecond` now fails with error kind `ErrInvalidConfig`. |
+## Smaller SDK packages (optional)
 
-For these SDKs, maximum lifetime and idle limits must be non-negative whole seconds. Choose the intended whole-second limit explicitly when migrating fractional values. Omission and explicit zero retain their operation-specific meanings.
+<span id="sdk-distribution-migration" />
 
-### Metrics streams end when a sandbox stops
-
-A streaming metrics subscription no longer surfaces a stopped sandbox as a per-interval error. Previously each tick returned a `"not running; metrics are unavailable"` error; the stream now ends once the sandbox stops, after any snapshots already produced. Go `MetricsStreamHandle.Recv` returns `(nil, nil)`, TypeScript `metricsStream.recv()` returns `null`, Python `async for` raises `StopAsyncIteration`, and the Rust stream completes. Open a fresh stream after a restart; an ended stream does not follow the new run.
-
-## Update snapshot workflows
-
-`Snapshot` now represents a history; `Checkpoint` represents one immutable capture. Use snapshot collections for histories and checkpoint collections for individual captures. Existing checkpoint IDs still identify the same artifacts.
-
-On the CLI, create a history with `msb snapshot create` and append captures with `msb snapshot checkpoint`. Review scripts using the older snapshot command structure against the [snapshot command reference](/cli/snapshot-commands).
-
-Keep an untouched copy of important archives before testing imports or restores. Do not assume a newer archive or rewritten catalog can be opened by an older release. See [snapshots](/sandboxes/snapshots) for restore modes and external resource bindings.
-
-## SDK distribution migration
-
-These packages are unreleased and are not part of v0.7.15. When available, install matching SDK and native-library versions.
-
-Keep `npm install microsandbox` or `pip install microsandbox` to keep the full package. Switching to a smaller package is optional. The [API migration](/migrations/v0.8#sdk-api-migration) applies independently of package selection.
-
-### Choose what gets installed
+Keep `npm install microsandbox`, `pip install microsandbox`, or `github.com/superradcompany/microsandbox/sdk/go` if you want the full package. Smaller local-only and remote-only packages are optional and use the same API:
 
 | Language | Full | Local only | Remote only |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | TypeScript | `microsandbox` | `@microsandbox/local` | `@microsandbox/remote` |
 | Python | `microsandbox` | `microsandbox-local` | `microsandbox-remote` |
 | Go | `github.com/superradcompany/microsandbox/sdk/go` | `…/sdk/go/local` | `…/sdk/go/remote` |
 
-Lean TypeScript packages and Python wheels deliver the selected native binding. They omit the host `msb` executable, `libkrunfw` firmware and runtime launcher. Lean Go modules contain wrappers only; provision their selected native library explicitly. Local execution also needs a compatible host runtime pair, following [bring your own runtime](/sdk/setup#bring-your-own-runtime). Remote execution needs no host runtime.
+Lean local packages omit the bundled `msb` binary and `libkrunfw` firmware (provision them separately via [bring your own runtime](/sdk/setup#bring-your-own-runtime)). Lean remote packages need no host runtime.
 
-Rust package defaults and Ruby distribution are unchanged by this packaging migration. They still participate in the context and resource API migration.
+<Accordion title="Lean imports and Go FFI setup">
 
-### Update imports
+Python uses separate distributions (`microsandbox_local`, `microsandbox_remote`), not extras; npm uses scoped packages (`@microsandbox/local`, `@microsandbox/remote`), not subpath exports. Both local and remote packages can be installed together.
 
-For local use, change the package you import:
-
-<CodeGroup>
-```typescript TypeScript
-import { Sandbox } from "@microsandbox/local";
-
-const sb = await Sandbox.builder("worker").image("python").create();
-```
-
-```python Python
-from microsandbox_local import Sandbox
-
-sb = await Sandbox.create("worker", image="python")
-```
-</CodeGroup>
-
-Python uses separate distributions, not `microsandbox[local]` or `microsandbox[remote]` extras. Each owns a separate import package. npm uses separately installable scoped packages, not `microsandbox/local` or `microsandbox/remote` subpath imports.
-
-Local and remote packages can be installed together. Existing objects keep their original connection. A remote-only installation requires a [RemoteContext](/cloud/overview#sdk-contexts); trying to run locally reports a missing-package error.
-
-### Provision Go FFI explicitly
-
-Add the selected module and install one exact-version native asset from trusted release metadata. Replace the placeholders with the released SDK version, artifact URL or offline path, and independently trusted SHA-256:
+For lean Go modules, install the verified native FFI asset and call `local.Load("")` (or `remote.NewContext(path, apiKey)`) before creating resources:
 
 ```bash
 go get github.com/superradcompany/microsandbox/sdk/go/local@VERSION
@@ -244,89 +142,30 @@ go run github.com/superradcompany/microsandbox/sdk/go/core/cmd/ffi-setup@VERSION
   --kind local --source EXACT_URL_OR_FILE --sha256 TRUSTED_SHA256
 ```
 
-Setup accepts `--target` for cross-target provisioning and `--cache` for a custom cache. It verifies and copies the selected FFI only, and never installs the host runtime. Module installation, import and first use do not download native files.
+See [SDK setup](/sdk/setup) for full distribution details.
 
-Load the verified local provider before using the following example with a local destination. An empty path selects the verified default cache; a nonempty path selects an explicitly trusted preinstalled library:
-
-```go
-import (
-    "context"
-
-    msb "github.com/superradcompany/microsandbox/sdk/go/core"
-    "github.com/superradcompany/microsandbox/sdk/go/local"
-)
-
-func create(ctx context.Context) (*msb.Sandbox, error) {
-    if _, err := local.Load(""); err != nil { return nil, err }
-    return msb.CreateSandbox(ctx, "worker", msb.WithImage("python"))
-}
-```
-
-For remote operations, provision `--kind remote` and use `remote.NewContextWithURL(path, url, apiKey)`. Full and smaller packages use the same object types. Objects keep using the library they were created with.
-
-### Verify the installation
-
-Use matching package and native versions. A missing provider should produce an installation error, and an incompatible provider should be rejected before resource operations. Removing one lean provider must leave the other usable. Full and lean providers may coexist without overwriting each other’s package files.
-
-A package download size differs from its installed size. Include the platform native package in npm totals, the selected wheel in Python totals, and the separately provisioned FFI in Go totals. Count the external local runtime separately. Build measurements are platform-specific and are not claims about a published registry payload.
-
-Use `remote.NewContext(path, apiKey)` with `MSB_API_URL` or the hosted default; `remote.NewContextWithURL(path, url, apiKey)` selects an explicit endpoint. The path selects the native library, not the remote service.
-
-## Images loaded from local archives
-
-If you loaded an image from a local archive before v0.8.2, creating a new sandbox from that image after upgrading can fail with `Not authorized`. Older releases did not record how the image entered the cache, so Microsandbox checks the registry before using the cached image. Existing sandboxes can still restart from their pinned disks.
-
-Use these steps for an image you originally loaded from a local archive. The CLI commands operate on the default local image cache.
-
-1. Reload the original archive if you still have it.
-
-   ```bash
-   msb image load -i my-app.tar
-   ```
-
-   If the archive is gone and the complete image is still cached, save the cached image and load the new archive.
-
-   ```bash
-   msb image save -o recovered.tar my-app:latest
-   msb image load -i recovered.tar
-   ```
-
-2. Start a new sandbox from the reloaded tag with registry pulls disabled.
-
-   ```bash
-   msb run --pull never my-app:latest
-   ```
-
-Replace `my-app:latest` with the image's actual name and tag. Leave explicit registry credentials unset when creating a sandbox from the reloaded image.
-
-Saving and reloading can change the image digest. New sandboxes can use the reloaded tag. References pinned to the old digest still require the original image.
-
-## Existing local storage
-
-The protected storage layout was introduced in v0.7.12. It is not a new v0.8 migration. If an older sandbox cannot start because its storage needs attention, use [Sandbox storage migration](/migrations/v0.7#sandbox-storage-migration). Do not recreate the sandbox or remove migration records to bypass a refusal.
-
-When using a release with mount modification, remove or replace the last saved mount of an active named directory volume with a restart, or stop the sandbox before editing it. On Windows, follow the same rule for named disk volumes. Older tools use saved configuration to check whether a volume is in use. Retaining the saved mount until the guest stops protects the volume during a mixed-version upgrade.
+</Accordion>
 
 ## Migrating legacy plaintext secrets
 
-Local sandboxes created before `v0.8.5` persisted literal secret values inline in `msb.db`. Starting in `v0.8.5`, new local literal secrets are stored automatically in the host secret store under the reserved `msb-managed/` namespace, and existing rows continue to work unchanged.
+Local sandboxes created before `v0.8.5` stored literal secrets inline in `msb.db`. Starting in `v0.8.5`, new local literal secrets are stored automatically in the host secret store under `msb-managed/`, and existing rows keep working unchanged.
 
-After upgrading, we recommend running `msb secret migrate` (local backend only; also available via `LocalContext::migrate_secrets` in the Rust SDK) to move existing inline secrets into the host store and rebuild `msb.db` to clear historical pages:
+After upgrading, run `msb secret migrate` (local backend only; `LocalContext::migrate_secrets` in Rust) to move existing inline secrets into the host store and compact `msb.db`:
 
-1. Check whether legacy rows remain without modifying SQLite or the store.
+1. Check whether legacy rows remain without modifying SQLite or the store:
 
    ```bash
    msb doctor
    msb secret migrate --dry-run
    ```
 
-2. Run the migration (use `--sandbox <NAME>` to migrate one sandbox, or `--to <keyring|file>` to copy sandbox-referenced entries into an explicit store without editing `config.json`). Cross-store `--to` migrations keep source copies intact until you switch your active store and verify sandboxes; pass `--to <keyring|file> --prune-source` afterward to remove verified old `msb-managed/` copies from the previous store.
+2. Migrate existing rows (add `--sandbox <NAME>` for one sandbox, or `--to <keyring|file>` followed by `--prune-source` for cross-store moves):
 
    ```bash
    msb secret migrate
    ```
 
-On headless Linux or CI hosts without a desktop keyring daemon, set `secrets.store` to `"file"` in `config.json` (or set `MSB_SECRET_STORE=file`) before running `msb secret migrate` and subsequent sandbox operations:
+On headless Linux or CI hosts without a keyring daemon, set `secrets.store` to `"file"` in `config.json` (or `MSB_SECRET_STORE=file`) before migrating, then verify with `msb secret status`:
 
 ```json config.json
 {
@@ -336,21 +175,43 @@ On headless Linux or CI hosts without a desktop keyring daemon, set `secrets.sto
 }
 ```
 
-Run `msb secret status` or `msb doctor` to verify the active store and where it was configured.
+<Accordion title="Migration safety and compatibility limits">
 
-**Data-preservation and compatibility limits:**
+- Each entry is written and read-back verified before SQLite updates; concurrent changes or starting rows are skipped and staged entries rolled back.
+- Catalog compaction (`VACUUM` and WAL truncation) runs automatically. If a running sandbox holds the database busy, stop sandboxes and re-run `msb secret migrate` to finish compaction.
+- External backups, snapshots, and exported artifacts are untouched. Host secret-store entries belong to the local OS user and do not travel in snapshot exports.
+- Pre-`v0.8.5` SDKs and CLIs cannot resolve `SecretSource::Store` references.
 
-- Each migrated entry is written and read-back verified in the host store before its SQLite row is updated; if a sandbox row changes concurrently or is starting, its row is skipped and newly staged managed entries are rolled back.
-- Catalog compaction (`VACUUM` and WAL truncation) runs automatically after migration to reclaim historical pages. If a running sandbox holds the database busy, migrated rows stay committed; stop running sandboxes and re-run `msb secret migrate` to finish compaction.
-- External database backups, snapshots, and exported artifacts created before migration are not modified. Host secret-store entries belong to the local host user and are not transferred by snapshot exports.
-- Pre-`v0.8.5` SDKs and CLIs cannot resolve `SecretSource::Store` references; keep the updated `v0.8.5+` runtime and SDKs once rows are migrated.
+</Accordion>
+
+## Images loaded from local archives
+
+If you loaded an image from a local archive before `v0.8.2`, creating a new sandbox from it can fail with `Not authorized` because older releases did not record cache provenance. Existing sandboxes can still restart from their pinned disks.
+
+1. Reload the archive (or save and reload it if the original archive is gone):
+
+   ```bash
+   msb image load -i my-app.tar
+   ```
+
+   ```bash
+   msb image save -o recovered.tar my-app:latest
+   msb image load -i recovered.tar
+   ```
+
+2. Start new sandboxes from the reloaded tag with pulls disabled:
+
+   ```bash
+   msb run --pull never my-app:latest
+   ```
+
+Saving and reloading can change the image digest; references pinned to the old digest still need the original image.
 
 ## Returning to an older release
 
-Keep the original backup and runtime pair until the upgrade is verified. Older tools may refuse the catalog, saved settings, or snapshots written by a newer release. Follow the CLI's compatibility checks; replacing a binary alone does not convert stored data.
+Keep your pre-upgrade backup and matching runtime pair until the upgrade is verified; older tools may refuse catalogs, saved configs, or snapshots written by newer releases.
 
-Released v0.7 SDKs and CLIs refuse a v0.8.0 runtime with `no tested sandbox launch contract for runtime 0.8.0`. This affects the v0.7 release line, not only v0.7.16. Use matching versions or a launcher update that explicitly supports the selected runtime. Do not change version metadata to bypass the check.
-
-In v0.8.2 and later, a sandbox or snapshot can use an isolated image cache (`image_cache_dir`). Managed downgrade to v0.8.1 or earlier refuses while any sandbox configuration or retained snapshot uses one, even after the source sandbox is removed. Older SDKs and CLIs ignore the setting and can reuse authenticated cache entries without checking provenance, so give older tools a separate cache root.
-
-In v0.8.3 and later on Windows, a new TLS signing key can be stored under `%LOCALAPPDATA%\microsandbox-credentials` when `MSB_HOME` is on a shared drive that cannot protect it. SDKs and CLIs through v0.8.2 know only the original key layout. Use v0.8.3 or later to capture, restore, or remove sandboxes created with these profile-backed credentials. See [storage on a shared drive](/troubleshooting/windows#storage-on-a-shared-drive).
+- **v0.7 SDKs/CLIs with v0.8 runtimes:** Released v0.7 clients refuse v0.8 runtimes (`no tested sandbox launch contract for runtime 0.8.0`). Keep matching versions or upgrade the launcher.
+- **v0.8.2+ isolated image caches:** Downgrading to `v0.8.1` or earlier is refused while any sandbox or retained snapshot uses `image_cache_dir`. Give older tools a separate cache root.
+- **v0.8.3+ Windows shared-drive TLS keys:** Keys stored under `%LOCALAPPDATA%\microsandbox-credentials` require `v0.8.3+` to capture, restore, or remove. See [storage on a shared drive](/troubleshooting/windows#storage-on-a-shared-drive).
+- **Protected storage (v0.7.12+):** If an older sandbox cannot start due to storage layout, follow [Sandbox storage migration](/migrations/v0.7#sandbox-storage-migration).

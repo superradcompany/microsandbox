@@ -445,13 +445,18 @@
             "group": "Releases",
             "icon": "tag",
             "pages": [
-              "changelog/v0.9.0-rc.2",
-              "changelog/v0.8.5",
-              "changelog/v0.8.4",
-              "changelog/v0.8.3",
-              "changelog/v0.8.2",
-              "changelog/v0.8.1",
-              "changelog/v0.8.0",
+              {
+                "group": "v0.8",
+                "expanded": true,
+                "pages": [
+                  "changelog/v0.8.5",
+                  "changelog/v0.8.4",
+                  "changelog/v0.8.3",
+                  "changelog/v0.8.2",
+                  "changelog/v0.8.1",
+                  "changelog/v0.8.0"
+                ]
+              },
               {
                 "group": "v0.7",
                 "expanded": false,
@@ -473,12 +478,20 @@
                   "changelog/v0.7.2",
                   "changelog/v0.7.1",
                   "changelog/v0.7.0"
-                ],
-                "icon": "bolt"
+                ]
+              },
+              {
+                "group": "Pre-releases",
+                "icon": "flask",
+                "expanded": false,
+                "pages": [
+                  "changelog/v0.9.0-rc.2"
+                ]
               },
               {
                 "group": "Past updates",
                 "icon": "clock-rotate-left",
+                "expanded": false,
                 "pages": [
                   {
                     "group": "September 2026",
