@@ -11,7 +11,9 @@ December 10, 2026 · [GitHub release](https://github.com/superradcompany/microsa
 
 ### Host secret store, auto-storage, and migration
 
-New local sandboxes and secret updates now store literal secret values in the host secret store instead of inline in the local SQLite catalog. The store uses the OS credential store (`keyring`) by default. For headless or CI hosts without a keyring daemon, set `MSB_SECRET_STORE=file` to opt into an owner-private file backend (`0700` directories and `0600` files on Unix, owner-only ACLs on Windows, and symlink refusal; values are stored unencrypted on disk).
+New local sandboxes and secret updates now store literal secret values in the host secret store instead of inline in the local SQLite catalog. The store uses the OS credential store (`keyring`) by default.
+
+For headless or CI hosts without a keyring daemon, set `MSB_SECRET_STORE=file` to opt into an owner-private file backend (`0700` directories and `0600` files on Unix, owner-only ACLs on Windows, and symlink refusal; values are stored unencrypted on disk).
 
 Manage user-owned credentials with `msb secret set` and `msb secret remove`. If you have existing local sandboxes with inline secrets, we recommend running `msb secret migrate` to move them into the host store (you can also use it to transfer sandbox-referenced secrets between `keyring` and `file`). `msb doctor` reports any remaining inline secrets without modifying the catalog.
 
@@ -25,7 +27,9 @@ See [Secrets](/security/secrets) and [Secret commands](/cli/secret-commands).
 
 ### Live environment/workdir updates and mount modifications
 
-Environment variable and working-directory changes now apply live to future commands in running local sandboxes without a restart; running processes keep their existing values. Removing environment variables on older agents requires an explicit `--restart` or `--next-start`. `msb modify` and the SDKs can also add, replace, and remove mounts with `--next-start` or `--restart`.
+Environment variable and working-directory changes now apply live to future commands in running local sandboxes without a restart; running processes keep their existing values. Removing environment variables on older agents requires an explicit `--restart` or `--next-start`.
+
+`msb modify` and the SDKs can also add, replace, and remove mounts with `--next-start` or `--restart`.
 
 ```bash
 msb modify worker -v /host/apps:/opt/apps:ro --next-start
