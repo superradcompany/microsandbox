@@ -11,11 +11,9 @@ December 10, 2026 · [GitHub release](https://github.com/superradcompany/microsa
 
 ### Host secret store, auto-storage, and migration
 
-New local sandboxes and secret updates now store literal secret values in the host secret store instead of inline in the local SQLite catalog. The store uses the OS credential store (`keyring`) by default.
+New local sandboxes and secret updates now store literal secret values in the host secret store instead of inline in `msb.db`. The OS credential store (`keyring`) is used by default; headless and CI hosts can opt into the owner-private file store with `"secrets": { "store": "file" }` in `config.json`, `MSB_SECRET_STORE=file`, or `managed.json`.
 
-For headless or CI hosts without a keyring daemon, configure `"secrets": { "store": "file" }` in `config.json` (or set `MSB_SECRET_STORE=file`, or enforce a store via `managed.json`) to opt into an owner-private file backend (`0700` directories and `0600` files on Unix, owner-only ACLs on Windows, and symlink refusal; values are stored unencrypted on disk).
-
-Manage user-owned credentials with `msb secret set` and `msb secret remove`, and inspect the active store and where it was configured with `msb secret status` or `msb doctor`. If you have existing local sandboxes with inline secrets, we recommend running `msb secret migrate` to move them into the host store (or use `--to <keyring|file>` to copy sandbox-referenced secrets across stores while keeping source copies intact until cutover, followed by `--prune-source` to clean up old managed copies). `msb doctor` also reports any remaining inline secrets without modifying the catalog.
+Manage credentials with `msb secret set` and `msb secret remove`, inspect the active store with `msb secret status` or `msb doctor`, and move existing inline secrets (or transfer secrets between stores) with `msb secret migrate`.
 
 ```bash
 msb secret status
@@ -26,11 +24,9 @@ msb secret migrate
 
 See [Secrets](/security/secrets) and [Secret commands](/cli/secret-commands).
 
-### Live environment/workdir updates and mount modifications
+### Live env/workdir and mount modifications
 
-Environment variable and working-directory changes now apply live to future commands in running local sandboxes without a restart; running processes keep their existing values. Removing environment variables on older agents requires an explicit `--restart` or `--next-start`.
-
-`msb modify` and the SDKs can also add, replace, and remove mounts with `--next-start` or `--restart`.
+Environment variable and working-directory updates now apply live to future commands in running local sandboxes without a restart. `msb modify` and the SDKs can also add, replace, and remove mounts with `--next-start` or `--restart`.
 
 ```bash
 msb modify worker -v /host/apps:/opt/apps:ro --next-start
@@ -47,26 +43,24 @@ msb check sandboxfile Sandboxfile
 
 ### Cloud `performance` compute tier
 
-The dedicated Cloud compute tier is renamed from `standard` to `performance` across all five SDKs. `standard` remains accepted as a compatibility alias.
+The dedicated Cloud compute tier is renamed from `standard` to `performance` across all five SDKs (`standard` remains accepted as a compatibility alias).
 
 ## Performance
 
 - Added inline `ReadFile` and `WriteFile` agent RPCs for faster file transfers.
-- Reused Cloud agent connections and skipped per-exec lookups, and switched Cloud volume lookups to direct by-name routes.
+- Reused Cloud agent connections, skipped per-exec lookups, and switched Cloud volume lookups to direct by-name routes.
 - Trimmed boot `fsync` calls, sealed Linux init `memfd`, and eliminated unnecessary launch-probe spawns.
-- Disabled Nagle batching on guest-facing TCP relays by default to avoid delayed-ACK stalls; re-enable it with `network.tcp.nagle` in [host configuration](/configuration#network).
+- Disabled Nagle batching on guest-facing TCP relays by default to avoid delayed-ACK stalls; re-enable it via `network.tcp.nagle` in [host configuration](/configuration#network).
 
 ## Fixes
 
-- **Runtime and exec:** prevented exec stalls during continuous output, ended metrics streams on sandbox stop, read rotated `runtime.log` files in log streams, guarded session config refreshes by run ID, and closed teardown races in stop and checkpoint cleanup.
-- **Storage and images:** deleted superseded disk layers after compaction and stopped-disk growth, canonicalized unordered OCI config sets in the cache, and fixed flat-root patch and snapshot support.
-- **Networking and security:** refreshed host DNS resolvers in running sandboxes on network configuration changes, added ICMP echo relay on Windows, allowed explicit IP literals in plain HTTP secret matching, preserved IPv6 zones on host nameservers, discarded queued ingress on full restore, let snapshot restore set DNS rebind protection, rejected ICMP rules with port filters, accepted `network.tls.intercepted_ports` in YAML configs, and kept server-first lines out of CONNECT tunnels.
-- **Linux, macOS, and Windows:** enabled non-root guest `/dev/kvm` access, supported musl `ioctl` and control-message types, fixed hidden xattr reads on mounts, skipped host-deleted files during macOS snapshot capture, enforced private storage permissions regardless of umask, honored redirected stdout during Windows exec attach, kept detached Windows runtimes in a job object, accepted TrustedInstaller grants for Windows TLS storage, and fixed Windows root-inode, rename, and unsupported-name edge cases.
-- **Distribution:** added RubyGems publishing for source and platform gems, switched Python wheels to PEP 440 versions, and updated locked Rust dependencies to clear security advisories.
+- **Runtime and storage:** prevented exec stalls during continuous output, closed teardown races in stop and checkpoint cleanup, cleaned up superseded disk layers after compaction, and fixed flat-root patch and snapshot support.
+- **Networking and security:** refreshed host DNS resolvers on network changes, added Windows ICMP echo relay, fixed IPv6 zone and IP-literal secret matching edge cases, and kept server-first lines out of CONNECT tunnels.
+- **Platform compatibility:** enabled non-root guest `/dev/kvm`, added musl `ioctl`/control-message support, fixed hidden xattr reads on mounts, enforced private storage permissions regardless of umask, and resolved Windows exec attach, job-object, rename, and TLS storage edge cases.
+- **Distribution:** added RubyGems publishing for source and platform gems, switched Python wheels to PEP 440 versions, and updated locked Rust dependencies to clear advisories.
 
 ## Upgrade notes
 
-- Existing local sandboxes continue to work unchanged after upgrading. We recommend running `msb secret migrate` to move inline secrets into the host secret store and rebuild `msb.db` to clear historical pages, or running `msb doctor` first to check whether any remain. Migration does not modify external backups or copies; rotate credentials if an older catalog was copied or shared.
-- On headless Linux or CI environments without a desktop keyring daemon, configure `"secrets": { "store": "file" }` in `config.json` or set `MSB_SECRET_STORE=file`, then verify with `msb secret status`.
+- Existing local sandboxes continue to work unchanged. Run `msb secret migrate` to move existing inline secrets into the host secret store and rebuild `msb.db`, or run `msb doctor` first to check if any remain.
 - Registry `auth.secret_name` files now require a single filename component (no path separators or traversal), no symlinks or hardlinks, and owner-only permissions (`chmod 600` on Unix).
-- If you loaded images from local archives before v0.8.2, see [Images loaded from local archives](/migrations/v0.8#images-loaded-from-local-archives) for recovery steps.
+- If you loaded images from local archives before v0.8.2, see [Images loaded from local archives](/migrations/v0.8#images-loaded-from-local-archives).
