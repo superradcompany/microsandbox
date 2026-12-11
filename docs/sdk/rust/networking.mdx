@@ -321,7 +321,7 @@ Open a multi-rule batch closure. Direction must be set inside via [`.egress()`](
 fn build(self) -> Result<NetworkPolicy, BuildError>
 ```
 
-Consume the builder and produce a [`NetworkPolicy`](#networkpolicy). Lazy-parses every `.ip()` / `.cidr()` / `.domain()` / `.domain_suffix()` input and validates the direction-set and ICMP-egress-only invariants. It also emits a `tracing::warn!` for each shadowed rule pair, meaning a rule fully covered by an earlier one in the same direction. The shadow check covers only `Ip` / `Cidr` / `Group` destinations. Builds still succeed when a shadow is detected. Returns the first [`BuildError`](#builderror) encountered.
+Consume the builder and produce a [`NetworkPolicy`](#networkpolicy). Lazy-parses every `.ip()` / `.cidr()` / `.domain()` / `.domain_suffix()` input and validates the direction-set, ICMP-egress-only, and ICMP-without-ports invariants. It also emits a `tracing::warn!` for each shadowed rule pair, meaning a rule fully covered by an earlier one in the same direction. The shadow check covers only `Ip` / `Cidr` / `Group` destinations. Builds still succeed when a shadow is detected. Returns the first [`BuildError`](#builderror) encountered.
 
 <p className="msb-label">Returns</p>
 
@@ -388,7 +388,7 @@ Add [`Udp`](#protocol) to the protocols set.
 fn icmpv4(&mut self) -> &mut Self
 ```
 
-Add [`Icmpv4`](#protocol) to the protocols set. Egress-only: an ICMP protocol on an `Ingress` or `Any` rule fails build with [`BuildError::IngressDoesNotSupportIcmp`](#builderror).
+Add [`Icmpv4`](#protocol) to the protocols set. Egress-only: an ICMP protocol on an `Ingress` or `Any` rule fails build with [`BuildError::IngressDoesNotSupportIcmp`](#builderror). ICMP has no ports, so a rule that also sets a port filter fails build with [`BuildError::IcmpDoesNotSupportPorts`](#builderror).
 
 #### <span className="msb-recv">rule.</span><span className="msb-hn">icmpv6()</span>
 
@@ -1562,7 +1562,7 @@ Groups are disjoint with one carve-out: `Metadata` takes precedence over `LinkLo
 | `Icmpv4` | `"icmpv4"` |
 | `Icmpv6` | `"icmpv6"` |
 
-ICMP protocols are egress-only. A rule with direction `Ingress` or `Any` carrying an ICMP protocol fails build with [`BuildError::IngressDoesNotSupportIcmp`](#builderror).
+ICMP protocols are egress-only. A rule with direction `Ingress` or `Any` carrying an ICMP protocol fails build with [`BuildError::IngressDoesNotSupportIcmp`](#builderror). A rule carrying an ICMP protocol and a port filter fails build with [`BuildError::IcmpDoesNotSupportPorts`](#builderror).
 
 ### Nameserver
 
@@ -1648,6 +1648,7 @@ Errors surfaced by the builders' `build()` methods. The same enum covers [`Netwo
 | `InvalidDomain { rule_index, raw, source }` | `.domain` / `.domain_suffix` got a value that failed `DomainName` parse |
 | `InvalidPortRange { rule_index, lo, hi }` | `.port_range(lo, hi)` had `lo > hi` |
 | `IngressDoesNotSupportIcmp { rule_index }` | ICMP protocol on a non-egress rule |
+| `IcmpDoesNotSupportPorts { rule_index }` | ICMP protocol on a rule with a port filter |
 | `InvalidSecretConfig { source }` | A secret entry failed validation |
 | `InvalidRateLimitConfig { direction, source }` | A rate limiter had no buckets, a zero bucket size, or a zero refill interval |
 | `EmptyNetworkRateLimiter` | `rate_limiter()` configured neither egress nor ingress |

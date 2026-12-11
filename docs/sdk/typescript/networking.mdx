@@ -1014,7 +1014,7 @@ Open a multi-rule batch closure. Direction must be set inside via `.egress()`, `
 build(): NetworkPolicy
 ```
 
-Materialize the accumulated state into a [`NetworkPolicy`](#networkpolicy). Lazily parses every recorded `.ip()` / `.cidr()` / `.domain()` / `.domainSuffix()` input, validates direction-set and ICMP-egress-only invariants, and emits a host-side warning for each shadowed rule pair.
+Materialize the accumulated state into a [`NetworkPolicy`](#networkpolicy). Lazily parses every recorded `.ip()` / `.cidr()` / `.domain()` / `.domainSuffix()` input, validates direction-set, ICMP-egress-only, and ICMP-without-ports invariants, and emits a host-side warning for each shadowed rule pair.
 
 <p className="msb-label">Returns</p>
 
@@ -1079,7 +1079,7 @@ Add `udp` to the protocols set.
 icmpv4(): this
 ```
 
-Add `icmpv4` to the protocols set. Egress-only; an ICMP rule on an `ingress` or `any` direction fails build.
+Add `icmpv4` to the protocols set. Egress-only; an ICMP rule on an `ingress` or `any` direction fails build. ICMP has no ports, so an ICMP rule that also sets a port filter fails build too.
 
 #### <span className="msb-recv">rule.</span><span className="msb-hn">icmpv6()</span>
 
