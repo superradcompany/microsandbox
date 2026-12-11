@@ -6,6 +6,8 @@ use microsandbox_image::Reference;
 use microsandbox_protocol::bootstrap::{
     validate_nonempty_bootstrap_string, validate_unique_rlimit_resource,
 };
+#[cfg(all(feature = "local", feature = "net"))]
+use microsandbox_types::{OutboundProxy, SecretSource};
 
 #[cfg(feature = "local")]
 use super::{
@@ -58,6 +60,10 @@ impl SandboxConfig {
             parse_image_reference(&oci.reference)?;
         }
         SandboxBuilder::validate_contents(&mut config)?;
+
+        #[cfg(feature = "net")]
+        validate_offline_secret_store_refs(&config)?;
+
         let mut seen_rlimits = Vec::new();
         for rlimit in &config.spec.rlimits {
             let resource = rlimit.resource.as_str();
@@ -105,6 +111,39 @@ pub(crate) fn parse_image_reference(reference: &str) -> MicrosandboxResult<Refer
     reference.parse().map_err(|error| {
         MicrosandboxError::InvalidConfig(format!("invalid image reference: {error}"))
     })
+}
+
+/// Reject malformed or reserved caller-supplied host secret-store references offline.
+#[cfg(all(feature = "local", feature = "net"))]
+fn validate_offline_secret_store_refs(config: &SandboxConfig) -> MicrosandboxResult<()> {
+    use crate::secret_store::backend::SecretStore;
+
+    if let Some(secrets) = &config.spec.network.secrets {
+        for entry in &secrets.secrets {
+            if let Some(SecretSource::Store { reference }) = &entry.source {
+                SecretStore::verify_user_reference(reference)?;
+            }
+        }
+    }
+
+    if let Some(proxy) = &config.spec.network.outbound_proxy {
+        let password = match proxy {
+            OutboundProxy::HttpConnect {
+                credentials: Some(credentials),
+                ..
+            } => Some(&credentials.password),
+            OutboundProxy::Socks5 {
+                credentials: Some(credentials),
+                ..
+            } => Some(&credentials.password),
+            _ => None,
+        };
+        if let Some(SecretSource::Store { reference }) = password {
+            SecretStore::verify_user_reference(reference)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Compare supplied paths; callers choose literal or canonical host identity.
