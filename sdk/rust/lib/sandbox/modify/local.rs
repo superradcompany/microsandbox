@@ -1027,6 +1027,16 @@ pub(super) async fn apply(
             .await?;
         }
     }
+    // Serialize SDK writes to the saved and active config across independent callers. Disk
+    // growth below checks the saved config under sandbox ownership, so holding this lock from
+    // before any growth through the save makes a growth and its capacity one step: no other
+    // caller can grow the same disk or save between them.
+    let live_modify_lock = match builder.backend.as_local() {
+        Some(local) if !plan.changes.is_empty() => {
+            Some(acquire_live_modify_lock(local, &builder.name).await?)
+        }
+        _ => None,
+    };
     // Grow the real upper.ext4 before persisting the new desired size:
     // the persisted value may only ever claim capacity the file actually
     // has. A running sandbox under `--next-start` keeps its mounted upper
@@ -1065,11 +1075,7 @@ pub(super) async fn apply(
     }
     let mut saved_config_json = handle.config_json().to_owned();
     if !plan.changes.is_empty() {
-        // Serialize SDK writes to the saved and active config across independent callers.
-        let _live_modify_lock = match builder.backend.as_local() {
-            Some(local) => Some(acquire_live_modify_lock(local, &builder.name).await?),
-            None => None,
-        };
+        let _live_modify_lock = live_modify_lock;
         let saved_mounts = config.spec.mounts.clone();
         config.apply_modification(&builder.patch);
         config.update_secrets(&builder.patch)?;
@@ -1566,8 +1572,9 @@ async fn grow_root_disk_now(
 
 /// Grow sandbox-owned disk volumes to their requested capacities while the sandbox is stopped.
 ///
-/// `transition_timeout` bounds only the wait for the sandbox transition guard; `None`
-/// waits indefinitely.
+/// The caller holds the live modify lock from before this call through the save of the grown
+/// capacities, so `config` stays the saved config until then. `transition_timeout` bounds
+/// only the wait for the sandbox transition guard; `None` waits indefinitely.
 async fn grow_owned_disks_now(
     backend: &Arc<dyn Context>,
     name: &str,
@@ -3015,7 +3022,9 @@ fn preflight_owned_disk_growth(
 
     let sandbox_dir = local.sandboxes_dir().join(&builder.name);
     for growth in owned_disk_growths(&saved.spec.mounts, &builder.patch) {
-        let Some(message) = owned_volumes::disk_growth_conflict(&sandbox_dir, &growth.guest) else {
+        let Some(message) =
+            owned_volumes::disk_growth_conflict(&sandbox_dir, &growth.guest, growth.target_mib)
+        else {
             continue;
         };
         plan.conflicts.push(ModificationConflict {
@@ -11338,6 +11347,111 @@ mod tests {
 
         let saved = saved_config(&backend).await;
         assert_eq!(owned_disk_capacity_mib(&saved, "/data"), 512);
+        owned_volumes::validate(&sandbox, &saved.spec.mounts).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_growth_smaller_than_the_image_is_refused() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let sandbox =
+            stopped_sandbox_with_owned_disks(&backend, vec![owned_disk_mount("/data", 256)]).await;
+        // An earlier growth to 1024 MiB ended before its capacity was saved.
+        owned_volumes::grow_disks(&sandbox, &[owned_disk_mount("/data", 1024)]).unwrap();
+        let builder =
+            |mib| SandboxModificationBuilder::new(backend.clone(), "api").volume_size("/data", mib);
+
+        let plan = builder(512).dry_run().await.unwrap();
+        let error = builder(512).apply().await.unwrap_err().to_string();
+
+        assert_eq!(plan.conflicts.len(), 1, "{:?}", plan.conflicts);
+        assert!(
+            plan.conflicts[0]
+                .message
+                .contains("its image is already 1024 MiB"),
+            "{}",
+            plan.conflicts[0].message
+        );
+        assert!(error.contains("its image is already 1024 MiB"), "{error}");
+        assert_eq!(
+            owned_disk_capacity_mib(&saved_config(&backend).await, "/data"),
+            256
+        );
+        assert_eq!(owned_disk_image_mib(&sandbox, "/data"), 1024);
+
+        // The size the image actually has is saved.
+        builder(1024).apply().await.unwrap();
+        let saved = saved_config(&backend).await;
+        assert_eq!(owned_disk_capacity_mib(&saved, "/data"), 1024);
+        owned_volumes::validate(&sandbox, &saved.spec.mounts).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_growth_waits_for_the_config_lock_it_saves_under() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let sandbox =
+            stopped_sandbox_with_owned_disks(&backend, vec![owned_disk_mount("/data", 256)]).await;
+        let builder =
+            |mib| SandboxModificationBuilder::new(backend.clone(), "api").volume_size("/data", mib);
+        // Time an unblocked growth and its save, to watch a blocked one for longer.
+        let started = std::time::Instant::now();
+        builder(384).apply().await.unwrap();
+        let unblocked = started.elapsed();
+
+        let other_caller = acquire_live_modify_lock(backend.as_local().unwrap(), "api")
+            .await
+            .unwrap();
+        let mut apply = Box::pin(builder(512).apply());
+
+        // Growth is part of the save, so it must not start while another caller saves.
+        let watched = std::time::Instant::now();
+        while watched.elapsed() < (unblocked * 4).max(Duration::from_secs(2)) {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), apply.as_mut())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(owned_disk_image_mib(&sandbox, "/data"), 384);
+        }
+        drop(other_caller);
+        apply.await.unwrap();
+
+        let saved = saved_config(&backend).await;
+        assert_eq!(owned_disk_capacity_mib(&saved, "/data"), 512);
+        assert_eq!(owned_disk_image_mib(&sandbox, "/data"), 512);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_owned_growths_leave_the_image_at_its_saved_capacity() {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let backend = backend_with_runtime(&base, None).await;
+        let sandbox =
+            stopped_sandbox_with_owned_disks(&backend, vec![owned_disk_mount("/data", 256)]).await;
+        let builder =
+            |mib| SandboxModificationBuilder::new(backend.clone(), "api").volume_size("/data", mib);
+
+        let (smaller, larger) = tokio::join!(builder(512).apply(), builder(1024).apply());
+
+        // A caller that planned against 256 MiB and grows after the other's save sees a
+        // changed sandbox; one that planned after it grows from the saved capacity.
+        assert!(
+            smaller.is_ok() || larger.is_ok(),
+            "{:?} {:?}",
+            smaller.map(|_| ()),
+            larger.map(|_| ())
+        );
+        let saved = saved_config(&backend).await;
+        assert_eq!(
+            u64::from(owned_disk_capacity_mib(&saved, "/data")),
+            owned_disk_image_mib(&sandbox, "/data")
+        );
         owned_volumes::validate(&sandbox, &saved.spec.mounts).unwrap();
     }
 

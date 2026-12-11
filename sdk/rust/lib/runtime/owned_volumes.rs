@@ -23,6 +23,49 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
+/// Name prefix of the private directory in the sandbox root where an owned disk grows.
+const GROW_STAGE_PREFIX: &str = ".owned-volume-grow-";
+
+/// Bytes of an ext4 block group, the unit growth adds metadata for.
+const EXT4_GROUP_BYTES: u64 = 128 * BYTES_PER_MIB;
+
+/// Free space growth needs beyond the copy: per-group bitmaps, plus backup superblocks
+/// and descriptor tables, which this bounds generously.
+const GROW_METADATA_HEADROOM: u64 = 64 * BYTES_PER_MIB;
+
+//--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+/// Why a staged copy of an owned disk image could not grow. The image itself is untouched.
+#[derive(Debug)]
+enum StagedGrowError {
+    /// The host filesystem cannot hold the copy that growth works on.
+    NoSpace { needed: u64, available: u64 },
+
+    /// The ext4 resizer refused or failed.
+    Ext4(Ext4Error),
+
+    /// Copying, syncing, or replacing the image failed.
+    Io(std::io::Error),
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl From<std::io::Error> for StagedGrowError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<Ext4Error> for StagedGrowError {
+    fn from(error: Ext4Error) -> Self {
+        Self::Ext4(error)
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
@@ -195,23 +238,40 @@ pub(crate) fn validate(sandbox_dir: &Path, mounts: &[VolumeMount]) -> Microsandb
     Ok(())
 }
 
-/// Explain why the owned disk at `guest` cannot grow in place — `None` when it can.
+/// Explain why the owned disk at `guest` cannot grow in place to `target_mib` — `None`
+/// when it can.
 ///
 /// A modification asks before it stops a VM or saves a capacity. This is an observation
 /// without disk ownership; [`grow_disks`] decides again under it.
-pub(crate) fn disk_growth_conflict(sandbox_dir: &Path, guest: &str) -> Option<String> {
-    let message = growable_disk_image(sandbox_dir, guest).err()?;
+pub(crate) fn disk_growth_conflict(
+    sandbox_dir: &Path,
+    guest: &str,
+    target_mib: u32,
+) -> Option<String> {
+    let message = growable_disk_image(sandbox_dir, guest)
+        .and_then(|_| disk_capacity(sandbox_dir, guest))
+        .and_then(|current_bytes| {
+            match oversized_image(current_bytes, u64::from(target_mib) * BYTES_PER_MIB) {
+                Some(message) => Err(message),
+                None => Ok(()),
+            }
+        })
+        .err()?;
     Some(format!("owned volume {guest} cannot grow: {message}"))
 }
 
 /// Grow the owned disks in `mounts` whose image is smaller than its configured capacity.
 ///
-/// A disk that is already large enough is left alone, so repeating an interrupted growth
-/// finishes it. This blocks on disk I/O. The caller owns the stopped sandbox's lifecycle
-/// and storage; each grown disk's own lock is taken here.
+/// Each image grows as a private copy that replaces it only once complete, so a failed or
+/// interrupted growth leaves the image as it was; the next call removes leftover copies.
+/// An image already at its capacity is left alone, so repeating a growth whose capacity was
+/// not saved finishes it; one larger than its capacity is refused. This blocks on disk I/O.
+/// The caller owns the stopped sandbox's lifecycle and storage; each grown disk's own lock
+/// is taken here.
 pub(crate) fn grow_disks(sandbox_dir: &Path, mounts: &[VolumeMount]) -> MicrosandboxResult<()> {
+    remove_grow_stages(sandbox_dir)?;
     for mount in mounts {
-        grow_disk(sandbox_dir, mount)?;
+        grow_disk(sandbox_dir, mount, &available_space)?;
     }
 
     Ok(())
@@ -374,7 +434,13 @@ fn owned_disk_lock_path(sandbox_dir: &Path, guest: &str) -> PathBuf {
 }
 
 /// Grow one owned disk's writable image to its configured capacity, if it is smaller.
-fn grow_disk(sandbox_dir: &Path, mount: &VolumeMount) -> MicrosandboxResult<()> {
+///
+/// `available` reports the free bytes of the filesystem holding a directory.
+fn grow_disk(
+    sandbox_dir: &Path,
+    mount: &VolumeMount,
+    available: &dyn Fn(&Path) -> std::io::Result<u64>,
+) -> MicrosandboxResult<()> {
     let VolumeMount::Owned {
         guest,
         storage: OwnedVolumeStorage::Disk { capacity_mib },
@@ -391,7 +457,13 @@ fn grow_disk(sandbox_dir: &Path, mount: &VolumeMount) -> MicrosandboxResult<()> 
     let target_bytes = u64::from(*capacity_mib) * BYTES_PER_MIB;
     // The caller saves this capacity next, so a disk that cannot be read must not pass.
     let current_bytes = disk_capacity(sandbox_dir, guest).map_err(refusal)?;
-    if current_bytes >= target_bytes {
+    // Growth replaces an image only once it is complete, so an image at its target is one
+    // whose growth finished before its capacity was saved. A larger one would make that
+    // capacity unbootable, so it is refused rather than counted as grown.
+    if let Some(message) = oversized_image(current_bytes, target_bytes) {
+        return Err(refusal(message));
+    }
+    if current_bytes == target_bytes {
         return Ok(());
     }
 
@@ -403,14 +475,186 @@ fn grow_disk(sandbox_dir: &Path, mount: &VolumeMount) -> MicrosandboxResult<()> 
     };
 
     let path = growable_disk_image(sandbox_dir, guest).map_err(refusal)?;
-    grow_image(&path, target_bytes).map_err(|error| match error {
-        Ext4Error::ExceedsGdtCapacity { max_size_bytes, .. } => {
+    grow_staged_copy(&path, target_bytes, sandbox_dir, available).map_err(|error| match error {
+        StagedGrowError::NoSpace { needed, available } => refusal(format!(
+            "growing it needs {} MiB of free host disk space for a copy of its image, and {} MiB is available",
+            needed.div_ceil(BYTES_PER_MIB),
+            available / BYTES_PER_MIB
+        )),
+        StagedGrowError::Ext4(Ext4Error::ExceedsGdtCapacity { max_size_bytes, .. }) => {
             let max_mib = max_size_bytes / BYTES_PER_MIB;
             refusal(format!("its ext4 image can grow to at most {max_mib} MiB"))
         }
-        other => MicrosandboxError::Custom(format!("grow owned volume {guest}: {other}")),
+        StagedGrowError::Ext4(other) => {
+            MicrosandboxError::Custom(format!("grow owned volume {guest}: {other}"))
+        }
+        StagedGrowError::Io(other) => {
+            MicrosandboxError::Custom(format!("grow owned volume {guest}: {other}"))
+        }
     })?;
 
+    Ok(())
+}
+
+/// Why an image of `current_bytes` cannot take a capacity of `target_bytes`, if it is larger.
+fn oversized_image(current_bytes: u64, target_bytes: u64) -> Option<String> {
+    (current_bytes > target_bytes).then(|| {
+        let current_mib = current_bytes.div_ceil(BYTES_PER_MIB);
+        format!(
+            "its image is already {current_mib} MiB, larger than {} MiB, and owned disks never shrink; request at least {current_mib} MiB",
+            target_bytes / BYTES_PER_MIB
+        )
+    })
+}
+
+/// Grow `image` to `target_bytes` through a private copy in `stage_parent`, then replace it.
+///
+/// The resizer extends its file before it writes the metadata that uses the new space, and
+/// an image it failed on must be discarded. Only the copy is ever resized: the original is
+/// replaced by one rename after the copy's growth is complete and synced. A filesystem with
+/// copy-on-write clones makes the copy cheap; elsewhere it costs the image's allocated size,
+/// which is checked against the free space first.
+fn grow_staged_copy(
+    image: &Path,
+    target_bytes: u64,
+    stage_parent: &Path,
+    available: &dyn Fn(&Path) -> std::io::Result<u64>,
+) -> Result<(), StagedGrowError> {
+    let source = std::fs::metadata(image)?;
+    let stage = tempfile::Builder::new()
+        .prefix(GROW_STAGE_PREFIX)
+        .tempdir_in(stage_parent)?;
+    #[cfg(unix)]
+    microsandbox_utils::private_file::harden_existing_directory(stage.path())?;
+    let staged = stage.path().join("disk.raw");
+
+    let added_groups = target_bytes
+        .saturating_sub(source.len())
+        .div_ceil(EXT4_GROUP_BYTES);
+    let headroom = GROW_METADATA_HEADROOM + added_groups * 2 * 4096;
+    let cloned = microsandbox_utils::copy::reflink(image, &staged).is_ok();
+    let needed = if cloned {
+        headroom
+    } else {
+        allocated_bytes(&source) + headroom
+    };
+    let available = available(stage.path())?;
+    if available < needed {
+        return Err(StagedGrowError::NoSpace { needed, available });
+    }
+    if !cloned {
+        // Sparse-aware: holes in the image stay holes in the copy.
+        microsandbox_utils::copy::sparse_copy(image, &staged)?;
+    }
+    std::fs::set_permissions(&staged, source.permissions())?;
+
+    grow_image(&staged, target_bytes)?;
+    // Windows flushes only through a handle opened for writing.
+    File::options().write(true).open(&staged)?.sync_all()?;
+    std::fs::rename(&staged, image)?;
+    if let Some(parent) = image.parent() {
+        sync_directory(parent)?;
+    }
+
+    Ok(())
+}
+
+/// Remove the copies that growth left behind when it was interrupted.
+///
+/// A stage is private to one growth, and growth runs only while the caller owns the
+/// sandbox's lifecycle, so any stage found here has been abandoned.
+fn remove_grow_stages(sandbox_dir: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(sandbox_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(GROW_STAGE_PREFIX)
+        {
+            continue;
+        }
+        // Never follow a link out of the sandbox.
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Host bytes a sparse-aware copy of a file can allocate.
+fn allocated_bytes(metadata: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        metadata.blocks().saturating_mul(512).min(metadata.len())
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.len()
+    }
+}
+
+/// Free bytes available to this process on the filesystem holding `directory`.
+#[cfg(unix)]
+fn available_space(directory: &Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(directory.as_os_str().as_bytes())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `stat` is a valid out-pointer.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: statvfs succeeded, so it initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    // The field types differ between platforms.
+    #[allow(clippy::useless_conversion)]
+    let available = u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize));
+    Ok(available)
+}
+
+/// Free bytes available to this process on the volume holding `directory`.
+#[cfg(windows)]
+fn available_space(directory: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let path: Vec<u16> = directory
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut available = 0_u64;
+    // SAFETY: `path` is NUL-terminated; the unused outputs may be null.
+    if unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(windows)]
+fn sync_directory(_path: &Path) -> std::io::Result<()> {
+    // Windows cannot open a directory for flushing; the replacing rename is atomic.
     Ok(())
 }
 
@@ -829,12 +1073,128 @@ mod tests {
             assert_eq!(ext4_size(&disk_image(&sandbox, "/logs")), 256 * MIB);
             validate(&sandbox, &grown).unwrap();
 
-            // The resizer refuses a size that is not larger, so a repeated call succeeds
-            // only by leaving the image alone. A smaller capacity never shrinks it either.
+            // An image at its capacity already grew, so a repeated call leaves it alone.
             grow_disks(&sandbox, &grown).unwrap();
-            grow_disks(&sandbox, &created).unwrap();
             assert_eq!(ext4_size(&image), 512 * MIB);
+            assert!(grow_stages(&sandbox).is_empty());
         }
+    }
+
+    /// Leftover growth stages in the sandbox root.
+    fn grow_stages(sandbox: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(sandbox)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(GROW_STAGE_PREFIX)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_image_larger_than_its_capacity_is_refused_not_counted_as_grown() {
+        let home = tempfile::tempdir().unwrap();
+        let sandbox = home.path().join("source");
+        prepare(
+            &CreationStorage::for_test(&sandbox),
+            &[disk_mount("/data", 256)],
+            false,
+        )
+        .await
+        .unwrap();
+        grow_disks(&sandbox, &[disk_mount("/data", 512)]).unwrap();
+
+        // Saving a smaller capacity than the image has would leave the sandbox unbootable.
+        let conflict = disk_growth_conflict(&sandbox, "/data", 384).unwrap();
+        let error = grow_disks(&sandbox, &[disk_mount("/data", 384)]).unwrap_err();
+
+        assert!(
+            conflict.starts_with("owned volume /data cannot grow: ")
+                && conflict.contains("its image is already 512 MiB"),
+            "{conflict}"
+        );
+        let MicrosandboxError::InvalidConfig(message) = error else {
+            panic!("the refusal changed type: {error:?}");
+        };
+        assert!(
+            message.contains("cannot grow to 384 MiB: its image is already 512 MiB")
+                && message.contains("request at least 512 MiB"),
+            "{message}"
+        );
+        assert_eq!(disk_growth_conflict(&sandbox, "/data", 512), None);
+        assert_eq!(ext4_size(&disk_image(&sandbox, "/data")), 512 * MIB);
+    }
+
+    #[tokio::test]
+    async fn interrupted_growth_leaves_the_image_and_is_redone_from_it() {
+        let home = tempfile::tempdir().unwrap();
+        let sandbox = home.path().join("source");
+        prepare(
+            &CreationStorage::for_test(&sandbox),
+            &[disk_mount("/data", 256)],
+            false,
+        )
+        .await
+        .unwrap();
+        let image = disk_image(&sandbox, "/data");
+        // An interrupted growth leaves its copy extended but with its filesystem unfinished.
+        let stage = sandbox.join(format!("{GROW_STAGE_PREFIX}Ab12Cd"));
+        std::fs::create_dir(&stage).unwrap();
+        microsandbox_utils::copy::sparse_copy(&image, &stage.join("disk.raw")).unwrap();
+        File::options()
+            .write(true)
+            .open(stage.join("disk.raw"))
+            .unwrap()
+            .set_len(512 * MIB)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&image).unwrap().len(), 256 * MIB);
+
+        grow_disks(&sandbox, &[disk_mount("/data", 512)]).unwrap();
+
+        assert_eq!(std::fs::metadata(&image).unwrap().len(), 512 * MIB);
+        assert_eq!(ext4_size(&image), 512 * MIB);
+        assert!(grow_stages(&sandbox).is_empty());
+        validate(&sandbox, &[disk_mount("/data", 512)]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_growth_leaves_the_image_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let sandbox = home.path().join("source");
+        prepare(
+            &CreationStorage::for_test(&sandbox),
+            &[disk_mount("/data", 256)],
+            false,
+        )
+        .await
+        .unwrap();
+        let image = disk_image(&sandbox, "/data");
+        let before = std::fs::metadata(&image).unwrap().modified().unwrap();
+
+        // Too little free space for the copy is refused before anything is written.
+        let full = |_: &Path| Ok(0);
+        let error = grow_disk(&sandbox, &disk_mount("/data", 512), &full).unwrap_err();
+        let MicrosandboxError::InvalidConfig(message) = error else {
+            panic!("the refusal changed type: {error:?}");
+        };
+        assert!(message.contains("free host disk space"), "{message}");
+
+        // The resizer fails on the copy; the image is never extended.
+        let unlimited = |_: &Path| Ok(u64::MAX);
+        let error = grow_disk(&sandbox, &disk_mount("/data", u32::MAX), &unlimited)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("grow owned volume /data"), "{error}");
+
+        let metadata = std::fs::metadata(&image).unwrap();
+        assert_eq!(metadata.len(), 256 * MIB);
+        assert_eq!(metadata.modified().unwrap(), before);
+        assert_eq!(ext4_size(&image), 256 * MIB);
+        assert!(grow_stages(&sandbox).is_empty());
+        validate(&sandbox, &[disk_mount("/data", 256)]).unwrap();
     }
 
     #[tokio::test]
@@ -869,8 +1229,8 @@ mod tests {
         prepare(&CreationStorage::for_test(&sandbox), &created, false)
             .await
             .unwrap();
-        assert_eq!(disk_growth_conflict(&sandbox, "/layered"), None);
-        assert_eq!(disk_growth_conflict(&sandbox, "/shared"), None);
+        assert_eq!(disk_growth_conflict(&sandbox, "/layered", 512), None);
+        assert_eq!(disk_growth_conflict(&sandbox, "/shared", 512), None);
 
         // A snapshot seals the image under a new writable head.
         let runtime = sandbox.join("runtime");
@@ -900,7 +1260,7 @@ mod tests {
             ("/layered", "it has snapshot layers"),
             ("/shared", "its image is shared with another file"),
         ] {
-            let conflict = disk_growth_conflict(&sandbox, guest).unwrap();
+            let conflict = disk_growth_conflict(&sandbox, guest, 512).unwrap();
             assert!(
                 conflict.starts_with(&format!("owned volume {guest} cannot grow: "))
                     && conflict.contains(expected),
