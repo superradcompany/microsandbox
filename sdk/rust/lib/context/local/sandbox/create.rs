@@ -2236,11 +2236,20 @@ impl LocalContext {
                 std::time::Duration::from_secs(5),
             )
             .await?;
-            if Self::load_latest_run(pools.read(), model.id)
-                .await?
+            let latest = Self::load_latest_run(pools.read(), model.id).await?;
+            #[cfg(unix)]
+            let still_alive = Self::unix_recorded_runtime_is_live(
+                latest.as_ref(),
+                run_dir,
+                sandboxes_dir,
+                &config.spec.name,
+            )
+            .await?;
+            #[cfg(not(unix))]
+            let still_alive = latest
                 .and_then(|run| run.pid)
-                .is_some_and(Self::pid_is_alive)
-            {
+                .is_some_and(Self::pid_is_alive);
+            if still_alive {
                 return Err(MicrosandboxError::SandboxStillRunning(format!(
                     "cannot replace sandbox {:?}: its recorded runtime process is still alive",
                     config.spec.name
@@ -4998,7 +5007,26 @@ esac
             .await
             .unwrap();
 
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let run_dir = temp.path().join("run");
+        let lifecycle_guard =
+            microsandbox_runtime::ipc::try_acquire_lifecycle_guard(&run_dir, "running")
+                .unwrap()
+                .unwrap();
+        let guard_fd = lifecycle_guard.as_raw_fd();
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        // Model a live runtime child that owns the sandbox lifecycle lock until killed.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(move || {
+                if libc::fcntl(guard_fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        drop(lifecycle_guard);
         let live_pid = child.id() as i32;
         let waiter = std::thread::spawn(move || {
             let mut child = child;
@@ -5018,7 +5046,6 @@ esac
         let mut forced = test_config("running");
         forced.replace_existing = true;
 
-        let run_dir = temp.path().join("run");
         LocalContext::prepare_create_target(
             &pools,
             &forced,

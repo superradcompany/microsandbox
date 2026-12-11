@@ -222,7 +222,8 @@ impl LocalContext {
         // Older runtimes did not hold the lifecycle lock and published their
         // terminal DB state just before process exit. Preserve upgrade safety
         // by waiting for that recorded owner before the new runtime acquires
-        // and cleans the deterministic socket namespace.
+        // and cleans the deterministic socket namespace, without letting a
+        // reused unrelated PID override free lifecycle ownership.
         let previous_run = Self::load_latest_run(pools.read(), model.id).await?;
         #[cfg(windows)]
         let previous_owner = previous_run
@@ -235,27 +236,42 @@ impl LocalContext {
             })
             .transpose()?
             .flatten();
-        if let Some(pid) = previous_run.and_then(|run| run.pid) {
-            let alive = || -> MicrosandboxResult<bool> {
+        if let Some(pid) = previous_run.as_ref().and_then(|run| run.pid) {
+            #[cfg(unix)]
+            let (run_dir, sandboxes_dir) = (self.config().run_dir(), self.sandboxes_dir());
+            let start = std::time::Instant::now();
+            loop {
+                #[cfg(unix)]
+                let still_alive = Self::unix_recorded_runtime_is_live(
+                    previous_run.as_ref(),
+                    &run_dir,
+                    &sandboxes_dir,
+                    name,
+                )
+                .await?;
                 #[cfg(windows)]
-                if let Some(owner) = &previous_owner {
-                    return Ok(owner
+                let still_alive = if let Some(owner) = &previous_owner {
+                    owner
                         .process
                         .as_ref()
                         .map(|process| process.alive())
                         .transpose()?
-                        .unwrap_or(false));
+                        .unwrap_or(false)
+                } else {
+                    !Self::pid_has_exited(pid)
+                };
+                #[cfg(not(any(unix, windows)))]
+                let still_alive = !Self::pid_has_exited(pid);
+
+                if !still_alive {
+                    break;
                 }
-                Ok(!Self::pid_has_exited(pid))
-            };
-            let start = std::time::Instant::now();
-            while start.elapsed() < Duration::from_secs(5) && alive()? {
+                if start.elapsed() >= Duration::from_secs(5) {
+                    return Err(crate::MicrosandboxError::SandboxStillRunning(format!(
+                        "cannot start sandbox {name:?}: previous runtime pid {pid} is still alive"
+                    )));
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            if alive()? {
-                return Err(crate::MicrosandboxError::SandboxStillRunning(format!(
-                    "cannot start sandbox {name:?}: previous runtime pid {pid} is still alive"
-                )));
             }
         }
 
@@ -433,6 +449,20 @@ impl LocalContext {
     async fn kill_sandbox(&self, name: &str, expected_id: Option<i32>) -> MicrosandboxResult<()> {
         let _transition =
             Self::acquire_sandbox_transition_guard(&self.config().run_dir(), name).await?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (model, run) = {
+            let pools = self.db().await?;
+            let model = microsandbox_db::catalog::sandbox_query(pools.read())
+                .await?
+                .filter(sandbox_entity::Column::Name.eq(name))
+                .one(pools.read())
+                .await?
+                .ok_or_else(|| crate::MicrosandboxError::SandboxNotFound(name.into()))?;
+            ensure_local_identity(name, expected_id, model.id)?;
+            let run = Self::load_active_run(pools.read(), model.id).await?;
+            (model, run)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (model, run) = self
             .sandbox_handle_state_owned(name, expected_id, true)
             .await?;
@@ -929,27 +959,36 @@ impl LocalContext {
         let run = Self::load_latest_run(pools.read(), sandbox.id).await?;
         #[cfg(not(windows))]
         let run = Self::load_active_run(pools.read(), sandbox.id).await?;
-        #[allow(unused_mut)]
-        let mut alive = run
-            .as_ref()
-            .and_then(|run| run.pid)
-            .is_some_and(Self::pid_is_alive);
-        #[cfg(windows)]
-        if let (Some((_, sandboxes_dir)), Some(run)) = (socket_roots, &run)
-            && let Some(owner) = crate::runtime::ownership::recorded_owner(
-                &sandboxes_dir.join(&sandbox.name).join("runtime"),
-                run,
-            )?
-        {
-            alive = owner
-                .process
+        // On Unix with filesystem ownership roots, do not short-circuit on a raw
+        // numeric PID before checking lifecycle ownership: PID reuse after a crash
+        // or reboot would otherwise skip lock/endpoint verification indefinitely.
+        #[cfg(unix)]
+        let check_raw_pid_fast_path = socket_roots.is_none();
+        #[cfg(not(unix))]
+        let check_raw_pid_fast_path = true;
+        if check_raw_pid_fast_path {
+            #[allow(unused_mut)]
+            let mut alive = run
                 .as_ref()
-                .map(|process| process.alive())
-                .transpose()?
-                .unwrap_or(false);
-        }
-        if alive {
-            return Ok(sandbox);
+                .and_then(|run| run.pid)
+                .is_some_and(Self::pid_is_alive);
+            #[cfg(windows)]
+            if let (Some((_, sandboxes_dir)), Some(run)) = (socket_roots, &run)
+                && let Some(owner) = crate::runtime::ownership::recorded_owner(
+                    &sandboxes_dir.join(&sandbox.name).join("runtime"),
+                    run,
+                )?
+            {
+                alive = owner
+                    .process
+                    .as_ref()
+                    .map(|process| process.alive())
+                    .transpose()?
+                    .unwrap_or(false);
+            }
+            if alive {
+                return Ok(sandbox);
+            }
         }
 
         // A dead-PID snapshot is not sufficient: another process may already
@@ -1027,24 +1066,61 @@ impl LocalContext {
             return Ok(sandbox);
         };
 
-        #[allow(unused_mut)]
-        let mut alive = run.pid.is_some_and(Self::pid_is_alive);
-        #[cfg(windows)]
-        if let Some((_, sandboxes_dir)) = socket_roots
-            && let Some(owner) = crate::runtime::ownership::recorded_owner(
-                &sandboxes_dir.join(&sandbox.name).join("runtime"),
-                &run,
-            )?
+        #[cfg(unix)]
+        let _disk_guards = if let Some((run_dir, sandboxes_dir)) = socket_roots {
+            if Self::unix_recorded_runtime_is_live(
+                Some(&run),
+                run_dir,
+                sandboxes_dir,
+                &sandbox.name,
+            )
+            .await?
+            {
+                return Ok(sandbox);
+            }
+            // Fence deferred disk teardown before retiring an active row whose
+            // lifecycle lock and endpoints are already gone.
+            if let Ok(config) = serde_json::from_str::<SandboxConfig>(&sandbox.config) {
+                let Some(guards) = crate::runtime::owned_volumes::try_acquire_disk_guards(
+                    &sandboxes_dir.join(&sandbox.name),
+                    &config.spec.mounts,
+                )?
+                else {
+                    return Ok(sandbox);
+                };
+                Some(guards)
+            } else if run.pid.is_some_and(Self::pid_is_alive) {
+                return Ok(sandbox);
+            } else {
+                None
+            }
+        } else {
+            if run.pid.is_some_and(Self::pid_is_alive) {
+                return Ok(sandbox);
+            }
+            None
+        };
+        #[cfg(not(unix))]
         {
-            alive = owner
-                .process
-                .as_ref()
-                .map(|process| process.alive())
-                .transpose()?
-                .unwrap_or(false);
-        }
-        if alive {
-            return Ok(sandbox);
+            #[allow(unused_mut)]
+            let mut alive = run.pid.is_some_and(Self::pid_is_alive);
+            #[cfg(windows)]
+            if let Some((_, sandboxes_dir)) = socket_roots
+                && let Some(owner) = crate::runtime::ownership::recorded_owner(
+                    &sandboxes_dir.join(&sandbox.name).join("runtime"),
+                    &run,
+                )?
+            {
+                alive = owner
+                    .process
+                    .as_ref()
+                    .map(|process| process.alive())
+                    .transpose()?
+                    .unwrap_or(false);
+            }
+            if alive {
+                return Ok(sandbox);
+            }
         }
 
         if let Some((run_dir, sandboxes_dir)) = socket_roots {
@@ -1358,6 +1434,48 @@ impl LocalContext {
     /// fail with `ECHILD`.
     fn pid_has_exited(pid: i32) -> bool {
         !Self::pid_is_alive(pid)
+    }
+
+    /// Whether a recorded Unix runtime is still live while transition and lifecycle
+    /// guards are already held.
+    ///
+    /// Current runtimes hold `lifecycle_guard` until process exit, and on Linux/macOS
+    /// a departing runtime can still be identified through its inherited lifecycle
+    /// descriptor. Older v0.6.x Unix runtimes predate the lifecycle lock but keep
+    /// their deterministic socket listening until right before exit. A raw numeric
+    /// PID must not override free ownership plus absent endpoints because unrelated
+    /// processes can reuse historical PIDs.
+    #[cfg(unix)]
+    async fn unix_recorded_runtime_is_live(
+        run: Option<&run_entity::Model>,
+        run_dir: &Path,
+        sandboxes_dir: &Path,
+        name: &str,
+    ) -> MicrosandboxResult<bool> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let lock = microsandbox_runtime::ipc::lifecycle_lock_path(run_dir, name);
+            match signals::capture_run_exit(run, &lock) {
+                Ok(Some(observer)) => {
+                    if !observer.has_exited()? {
+                        return Ok(true);
+                    }
+                }
+                Ok(None) => {}
+                // A recycled PID may belong to another user (EACCES/EPERM), or an
+                // older Linux kernel may lack pidfd_open (ENOSYS). Fall through to
+                // the endpoint probe since transition and lifecycle guards are held.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(libc::ENOSYS) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = run;
+
+        let socket_paths = SandboxSocketPaths::in_sandboxes_dir(run_dir, sandboxes_dir, name);
+        Ok(socket_paths.may_be_live().await?)
     }
 
     /// Request graceful termination (SIGTERM).
@@ -1887,6 +2005,12 @@ mod tests {
         let id = LocalContext::insert_sandbox_record(pools.write(), &test_config(name))
             .await
             .unwrap();
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &backend.config().run_dir(),
+            name,
+        )
+        .unwrap()
+        .unwrap();
         run_entity::Entity::insert(run_entity::ActiveModel {
             sandbox_id: Set(id),
             pid: Set(Some(std::process::id() as i32)),
@@ -2481,6 +2605,85 @@ mod tests {
         assert_eq!(selected.source, Some(serde_json::to_value(source).unwrap()));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_stale_run_seals_retained_evidence_before_stopping() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let backend = Arc::new(
+            crate::test_support::local_backend_builder(home.path())
+                .build()
+                .unwrap(),
+        );
+        let pools = backend.db().await.unwrap();
+        let source = test_config("kill-stale");
+        let id = LocalContext::insert_sandbox_record(pools.write(), &source)
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(pools.write(), id, SandboxStatus::Running)
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_active_config(pools.write(), id, &source)
+            .await
+            .unwrap();
+        let run_id = run_entity::Entity::insert(run_entity::ActiveModel {
+            sandbox_id: Set(id),
+            pid: Set(Some(dead_pid())),
+            started_at: Set(Some(chrono::Utc::now().naive_utc())),
+            status: Set(run_entity::RunStatus::Running),
+            ..Default::default()
+        })
+        .exec(pools.write())
+        .await
+        .unwrap()
+        .last_insert_id;
+
+        let owner = microsandbox_runtime::retention::RetentionOwner::for_run(
+            pools.write(),
+            &home.path().join("db/msb.db"),
+            id,
+            run_id,
+            "stale-runtime".into(),
+        )
+        .await
+        .unwrap();
+        let directory = backend.sandboxes_dir().join("kill-stale");
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut journal =
+            microsandbox_runtime::retention::RetentionJournal::begin_start(&directory, owner)
+                .unwrap();
+        journal
+            .confirm(Some(serde_json::to_value(&source).unwrap()))
+            .unwrap();
+
+        backend.kill_sandbox("kill-stale", Some(id)).await.unwrap();
+        assert_eq!(
+            backend
+                .sandbox_handle_state("kill-stale", Some(id))
+                .await
+                .unwrap()
+                .0
+                .status,
+            SandboxStatus::Stopped
+        );
+        let guard = crate::runtime::acquire_sandbox_lifecycle_guard(
+            &backend.config().run_dir(),
+            "kill-stale",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("acquire lifecycle lock to read retained configuration after stale kill");
+        let selected = microsandbox_runtime::retention::select_stopped_configuration(
+            pools.write(),
+            &directory,
+            id,
+            &guard,
+        )
+        .await
+        .unwrap()
+        .expect("stale kill must seal confirmed evidence before clearing active config");
+        assert_eq!(selected.source, Some(serde_json::to_value(source).unwrap()));
+    }
+
     #[tokio::test]
     async fn test_reconcile_sandbox_runtime_state_marks_dead_processes_crashed() {
         #[cfg(unix)]
@@ -2915,5 +3118,139 @@ mod tests {
         // Cleanup the live process.
         unsafe { libc::kill(live_pid, libc::SIGKILL) };
         waiter.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_sandbox_runtime_state_reaps_reused_pid_when_guard_and_sockets_are_free() {
+        let temp = tempfile::Builder::new()
+            .prefix("msb-reused-pid")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let db_path = temp.path().join("test.db");
+        let pools = open_test_pools(&db_path).await;
+
+        let config = test_config("reused-running");
+        let sandbox_id = LocalContext::insert_sandbox_record(pools.write(), &config)
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(pools.write(), sandbox_id, SandboxStatus::Running)
+            .await
+            .unwrap();
+        run_entity::Entity::insert(run_entity::ActiveModel {
+            sandbox_id: Set(sandbox_id),
+            pid: Set(Some(std::process::id() as i32)),
+            status: Set(run_entity::RunStatus::Running),
+            ..Default::default()
+        })
+        .exec(pools.write())
+        .await
+        .unwrap();
+
+        let sandbox = sandbox_entity::Entity::find_by_id(sandbox_id)
+            .one(pools.read())
+            .await
+            .unwrap()
+            .unwrap();
+        let run_dir = temp.path().join("run");
+        let sandboxes_dir = temp.path().join("sandboxes");
+
+        // A live legacy Unix runtime without a lifecycle lock still answers on its endpoint.
+        let legacy_socket = microsandbox_runtime::ipc::SandboxSocketPaths::in_sandboxes_dir(
+            &run_dir,
+            &sandboxes_dir,
+            "reused-running",
+        )
+        .runtime
+        .legacy_agent;
+        std::fs::create_dir_all(legacy_socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&legacy_socket).unwrap();
+        let preserved = LocalContext::reconcile_sandbox_runtime_state_with_paths(
+            &pools,
+            sandbox.clone(),
+            Some((&run_dir, &sandboxes_dir)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            preserved.status,
+            SandboxStatus::Running,
+            "live legacy runtime socket must preserve Running status"
+        );
+        drop(listener);
+        std::fs::remove_file(&legacy_socket).unwrap();
+
+        // With lifecycle_guard free and no answering endpoint, a reused unrelated PID must
+        // not keep a dead Running sandbox wedged.
+        let reconciled = LocalContext::reconcile_sandbox_runtime_state_with_paths(
+            &pools,
+            sandbox,
+            Some((&run_dir, &sandboxes_dir)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reconciled.status, SandboxStatus::Crashed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_sandbox_ignores_reused_historical_pid_when_guard_and_sockets_are_free() {
+        let temp = tempfile::Builder::new()
+            .prefix("msb-start-reused")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let backend = Arc::new(
+            LocalContext::builder()
+                .config_path(temp.path().join("config.json"))
+                .managed_config_path(temp.path().join("managed.json"))
+                .home(temp.path())
+                .build()
+                .unwrap(),
+        );
+        let pools = backend.db().await.unwrap();
+
+        let config = test_config("stopped-wedged");
+        let sandbox_id = LocalContext::insert_sandbox_record(pools.write(), &config)
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(pools.write(), sandbox_id, SandboxStatus::Stopped)
+            .await
+            .unwrap();
+        run_entity::Entity::insert(run_entity::ActiveModel {
+            sandbox_id: Set(sandbox_id),
+            pid: Set(Some(std::process::id() as i32)),
+            status: Set(run_entity::RunStatus::Terminated),
+            terminated_at: Set(Some(chrono::Utc::now().naive_utc())),
+            termination_reason: Set(Some(run_entity::TerminationReason::ShutdownRequested)),
+            ..Default::default()
+        })
+        .exec(pools.write())
+        .await
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let backend_dyn: Arc<dyn Context> = backend.clone();
+        let err = match backend
+            .start_sandbox_with_options(
+                backend_dyn,
+                "stopped-wedged",
+                None,
+                SpawnMode::Detached,
+                super::SandboxStartOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => panic!("synthetic test sandbox has no rootfs or runtime binary"),
+            Err(err) => err,
+        };
+        assert!(
+            !matches!(err, crate::MicrosandboxError::SandboxStillRunning(_)),
+            "reused historical PID must not fail start with SandboxStillRunning: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "start should not spin for 5s waiting on an unrelated reused PID (took {:?})",
+            started.elapsed()
+        );
     }
 }
