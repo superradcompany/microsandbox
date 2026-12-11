@@ -72,6 +72,21 @@ impl LocalContext {
         .ok_or_else(uncertain)?;
         let pools = self.db().await?;
         let active = Self::load_active_run(pools.read(), model.id).await?;
+        // Preserve last-active provenance while lifecycle ownership is still held,
+        // before mark_sandbox_runtime_stale clears active_config.
+        if let Some(active_run) = &active
+            && let Err(error) = microsandbox_runtime::retention::seal_terminal(
+                pools.write(),
+                &sandboxes.join(name),
+                model.id,
+                active_run.id,
+                None,
+                microsandbox_runtime::retention::RetentionTerminalOrigin::ReconciledDeath,
+            )
+            .await
+        {
+            tracing::warn!(sandbox = %name, %error, "stale kill configuration evidence unavailable");
+        }
         let (status, reason) = if signal == libc::SIGKILL {
             (
                 SandboxStatus::Stopped,

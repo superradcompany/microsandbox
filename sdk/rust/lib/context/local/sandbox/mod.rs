@@ -2605,6 +2605,85 @@ mod tests {
         assert_eq!(selected.source, Some(serde_json::to_value(source).unwrap()));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_stale_run_seals_retained_evidence_before_stopping() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let backend = Arc::new(
+            crate::test_support::local_backend_builder(home.path())
+                .build()
+                .unwrap(),
+        );
+        let pools = backend.db().await.unwrap();
+        let source = test_config("kill-stale");
+        let id = LocalContext::insert_sandbox_record(pools.write(), &source)
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(pools.write(), id, SandboxStatus::Running)
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_active_config(pools.write(), id, &source)
+            .await
+            .unwrap();
+        let run_id = run_entity::Entity::insert(run_entity::ActiveModel {
+            sandbox_id: Set(id),
+            pid: Set(Some(dead_pid())),
+            started_at: Set(Some(chrono::Utc::now().naive_utc())),
+            status: Set(run_entity::RunStatus::Running),
+            ..Default::default()
+        })
+        .exec(pools.write())
+        .await
+        .unwrap()
+        .last_insert_id;
+
+        let owner = microsandbox_runtime::retention::RetentionOwner::for_run(
+            pools.write(),
+            &home.path().join("db/msb.db"),
+            id,
+            run_id,
+            "stale-runtime".into(),
+        )
+        .await
+        .unwrap();
+        let directory = backend.sandboxes_dir().join("kill-stale");
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut journal =
+            microsandbox_runtime::retention::RetentionJournal::begin_start(&directory, owner)
+                .unwrap();
+        journal
+            .confirm(Some(serde_json::to_value(&source).unwrap()))
+            .unwrap();
+
+        backend.kill_sandbox("kill-stale", Some(id)).await.unwrap();
+        assert_eq!(
+            backend
+                .sandbox_handle_state("kill-stale", Some(id))
+                .await
+                .unwrap()
+                .0
+                .status,
+            SandboxStatus::Stopped
+        );
+        let guard = crate::runtime::acquire_sandbox_lifecycle_guard(
+            &backend.config().run_dir(),
+            "kill-stale",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("acquire lifecycle lock to read retained configuration after stale kill");
+        let selected = microsandbox_runtime::retention::select_stopped_configuration(
+            pools.write(),
+            &directory,
+            id,
+            &guard,
+        )
+        .await
+        .unwrap()
+        .expect("stale kill must seal confirmed evidence before clearing active config");
+        assert_eq!(selected.source, Some(serde_json::to_value(source).unwrap()));
+    }
+
     #[tokio::test]
     async fn test_reconcile_sandbox_runtime_state_marks_dead_processes_crashed() {
         #[cfg(unix)]
