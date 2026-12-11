@@ -701,6 +701,16 @@ impl LocalContext {
                     host_paths::check_bind_roots_do_not_follow_symlinks(&config)?;
                 }
 
+                // External-mount mappings can add a bind host path with `,`, `;` or `:`.
+                match crate::setup::resolve_runtime(self.config()) {
+                    Ok(runtime) => {
+                        launch_contract::validate_mount_host_paths(&runtime.msb_path, &config)
+                            .await?
+                    }
+                    Err(MicrosandboxError::RuntimeNotInstalled(_)) => {}
+                    Err(error) => return Err(error),
+                }
+
                 if !installed_file_sources.is_empty() {
                     let virtual_size = installed_file_virtual_size.ok_or_else(|| {
                         MicrosandboxError::SnapshotIntegrity(

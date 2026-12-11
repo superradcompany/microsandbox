@@ -820,7 +820,8 @@ jobs:
             checkpoint::migration::namespace::tests `
             checkpoint::tls_identity::tests `
             checkpoint::tls_receipt::tests `
-            checkpoint::launch_staging::tests
+            checkpoint::launch_staging::tests `
+            host_path
 
       - name: Test SDK patches, paths, metrics, volumes, lifecycle, and storage recovery
         shell: pwsh
@@ -828,6 +829,8 @@ jobs:
           $ErrorActionPreference = "Stop"
           cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} -- `
             sandbox::patch::tests::bind_patch_ `
+            wire_separators `
+            mount_host_path `
             host_paths `
             config_paths `
             metrics_lookup `
@@ -847,6 +850,12 @@ jobs:
             legacy_terminal_row_waits_for_exact_process_even_without_its_sidecar `
             modern_lifecycle_lock_release_still_waits_for_recorded_process_exit
           cargo +stable test --no-default-features --features local,net -p microsandbox --test secret_auto_store --target ${{ matrix.rust_target }}
+
+      - name: Test mount host path encoding
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo +stable test -p microsandbox-utils --lib --target ${{ matrix.rust_target }} mount_host_path
 
       - name: Test Windows DNS resolver and strict UDP egress
         shell: pwsh
