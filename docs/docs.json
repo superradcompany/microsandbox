@@ -71,9 +71,12 @@
             ]
           },
           {
-            "group": "Deep dive",
-            "icon": "gauge",
+            "group": "Operations",
+            "icon": "server",
             "pages": [
+              "operations/overview",
+              "operations/supervisor",
+              "operations/jailer",
               "operations/configuration",
               "observability/msb-metrics",
               "sandboxes/optimization"
@@ -230,16 +233,25 @@
         ]
       },
       {
-        "tab": "Managed Cloud",
+        "tab": "Cloud",
         "groups": [
           {
-            "group": "Managed Cloud",
-            "icon": "cloud",
+            "group": "Get started",
+            "icon": "rocket",
             "pages": [
               "cloud/overview",
-              "cloud/connect",
               "cloud/pricing",
               "cloud/limitations"
+            ]
+          },
+          {
+            "group": "Operate",
+            "icon": "server",
+            "pages": [
+              "cloud/services",
+              "cloud/monitoring",
+              "cloud/team-access",
+              "cloud/audit-logs"
             ]
           },
           {
@@ -433,7 +445,12 @@
             "group": "Releases",
             "icon": "tag",
             "pages": [
+              "changelog/v0.9.0-rc.2",
               "changelog/v0.8.5",
+              "changelog/v0.8.4",
+              "changelog/v0.8.3",
+              "changelog/v0.8.2",
+              "changelog/v0.8.1",
               "changelog/v0.8.0",
               {
                 "group": "v0.7",
@@ -535,12 +552,32 @@
   },
   "redirects": [
     {
+      "source": "/api-reference/personal/sandboxes/suggest-a-sandbox-name",
+      "destination": "/api-reference/personal/sandboxes/suggest-a-sandbox-slug"
+    },
+    {
+      "source": "/api-reference/personal/billing/get-estimated-usage-costs",
+      "destination": "/api-reference/personal/billing/get-the-upcoming-invoice-preview-from-the-billing-provider"
+    },
+    {
+      "source": "/api-reference/service-gateway-errors",
+      "destination": "/api-reference/overview#service-gateway-errors"
+    },
+    {
+      "source": "/api-reference/service-audit-events",
+      "destination": "/api-reference/overview#service-audit-events"
+    },
+    {
       "source": "/getting-started/managed-cloud",
       "destination": "/cloud/overview"
     },
     {
+      "source": "/cloud/connect",
+      "destination": "/cloud/overview"
+    },
+    {
       "source": "/operations/backends",
-      "destination": "/cloud/connect"
+      "destination": "/cloud/overview"
     },
     {
       "source": "/cloud/compute-types",
@@ -584,11 +621,11 @@
     },
     {
       "source": "/getting-started/backends",
-      "destination": "/cloud/connect"
+      "destination": "/cloud/overview"
     },
     {
       "source": "/operations/backend-selection",
-      "destination": "/cloud/connect"
+      "destination": "/cloud/overview"
     },
     {
       "source": "/observability/deep-dive",
@@ -809,6 +846,30 @@
     {
       "source": "/migrations/sandbox-storage",
       "destination": "/migrations/v0.7#sandbox-storage-migration"
+    },
+    {
+      "source": "/sandboxes/customize",
+      "destination": "/sandboxes/bootstrap"
+    },
+    {
+      "source": "/examples/systemd-services",
+      "destination": "/how-to/guest/systemd-services"
+    },
+    {
+      "source": "/guides/getting-started",
+      "destination": "/getting-started/quickstart"
+    },
+    {
+      "source": "/quickstart",
+      "destination": "/getting-started/quickstart"
+    },
+    {
+      "source": "/security/tls-interception",
+      "destination": "/networking/tls"
+    },
+    {
+      "source": "/sandboxes/networking/overview",
+      "destination": "/networking/overview"
     }
   ],
   "integrations": {

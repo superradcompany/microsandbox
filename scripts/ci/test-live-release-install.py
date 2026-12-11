@@ -44,7 +44,10 @@ def read_json(url):
 
 
 def snippet(section, label):
-    body = DOCS.read_text().split("## " + section + "\n", 1)[1].split("\n## ", 1)[0]
+    _, heading, rest = DOCS.read_text().partition(f"## {section}\n")
+    if not heading:
+        raise ValueError(f"Missing section {section!r} in {DOCS.name}")
+    body = rest.split("\n## ", 1)[0]
     matches = re.findall(r"```\w+ " + re.escape(label) + r"\n(.*?)```", body, re.S)
     if len(matches) != 1:
         raise ValueError(f"Expected one {label} example in {section}")
@@ -213,15 +216,16 @@ def main():
                 raise RuntimeError("Release list exceeds smoke-test pagination bound")
             candidates = active_candidates(releases)
             record("exact version from docs", lambda: install("Install an exact version", "0.7.13"))
+            rc_section = "Release candidates"
             if candidates:
-                record("published RC", lambda: install("Install a release candidate", max(candidates)[1]))
+                record("published RC", lambda: install(rc_section, max(candidates)[1]))
             else:
                 blocked("published RC installation", "No active RC is published; cannot validate successful RC installation.")
 
                 def no_candidate():
                     before = hashlib.sha256(binary.read_bytes()).hexdigest() if binary.exists() else None
                     try:
-                        run_example("Install a release candidate")
+                        run_example(rc_section)
                     except RuntimeError as error:
                         if "No active RC" not in str(error):
                             raise

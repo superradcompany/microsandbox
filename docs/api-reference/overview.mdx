@@ -6,10 +6,6 @@ keywords: ["cloud API", "REST API", "API keys", "personal access tokens", "endpo
 icon: "book-open"
 ---
 
-<Note>
-  Our managed cloud is in [private beta](/cloud/overview); the API is available to organizations with access.
-</Note>
-
 Our managed cloud REST API manages sandboxes and the accounts around them. Use it directly when an SDK does not cover your workflow, or when you need account, billing, or audit endpoints.
 
 For running code in sandboxes (exec, streaming, PTY, file transfer, SSH), use the [SDKs](/sdk/overview) or [CLI](/cli/overview). They speak the sandbox command channel, which is not part of this REST surface.
@@ -32,7 +28,7 @@ curl https://api.microsandbox.dev/v1/sandboxes \
 ```
 </CodeGroup>
 
-API keys are created in the [dashboard](https://dashboard.microsandbox.dev/access/api-keys). API-key paths infer the organization from the key. Personal-token paths include the organization slug when the request needs an organization.
+API-key paths infer the organization from the key. Personal-token paths include the organization slug when the request needs an organization. See [Team access](/cloud/team-access#choose-credentials) for where to create either credential.
 
 ## Base URL
 
@@ -56,6 +52,26 @@ Errors return an `error` object with a stable machine-readable `code`, a human-r
 ```
 </CodeGroup>
 
+### Service gateway errors
+
+<span id="error-responses" />
+
+These codes are returned by public Service URLs. For errors from creating, updating, or removing a Service, see [handling Service changes](/sdk/errors#service-changes).
+
+When Microsandbox answers instead of your application, the response has an `x-msb-error` header. Microsandbox removes this header from your application's responses, so it always means Microsandbox answered. The body is JSON with the same code in `error.code`, or an HTML page when the client asks for `text/html`.
+
+| Status | `x-msb-error` | Meaning | What to do |
+|--------|---------------|---------|------------|
+| `404` | `not_found` | The Service does not exist, or is disabled or detached. | Check the URL. Enable the Service or set a target. |
+| `429` | `service_busy_inflight` | The target sandbox has too many requests in progress. | Retry with backoff, or use additional Services targeting other sandboxes. |
+| `431` | `request_header_too_large` | The request headers are too large. | Send fewer or smaller headers. |
+| `502` | `port_closed` | Nothing is listening on the target port. | Start your application on that port. |
+| `502` | `guest_closed` | Your application closed the connection or sent an invalid HTTP response. | Check your application's logs. |
+| `503` | `no_target` | The target sandbox was removed. | Set a new target. |
+| `503` | `sandbox_not_running` | The target sandbox is not running. | Start the sandbox, then enable the Service. |
+| `503` | `service_unavailable` | Microsandbox cannot serve the request right now. | Retry. If `Retry-After` is set, wait that many seconds first. |
+| `504` | `upstream_timeout` | The target port did not accept the connection within 10 seconds. | Retry. If it persists, check that your application is running and not overloaded. |
+
 ## Pagination
 
 List endpoints use cursor pagination. Pass `limit` to size the page and `cursor` to continue from a previous response:
@@ -71,6 +87,26 @@ List endpoints use cursor pagination. Pass `limit` to size the page and `cursor`
 </CodeGroup>
 
 Request the next page with `?cursor=<next_cursor>`; `has_more: false` means you have everything.
+
+## Audit events
+
+An audit record includes its `id`, `org_id`, UTC `timestamp`, `event_type`, `actor`, event-specific `payload`, and the `audit` category. See [List audit events](/api-reference/endpoints/audit-events/list-audit-events) for supported filters and [Get an audit event](/api-reference/endpoints/audit-events/get-an-audit-event) to retrieve a record by ID.
+
+### Service audit events
+
+The `payload` includes `org_id` and the fields below. Sandbox references use IDs.
+
+| Event type | When it occurs | Additional payload fields |
+| --- | --- | --- |
+| `service_created` | A Service is created. | `slug`, `sandbox_id`, `port` |
+| `service_rotated` | A Service is pointed at a new target. | `slug`, `from_sandbox_id`, `to_sandbox_id`, `port` |
+| `service_disabled` | A Service is disabled, including when its sandbox stops or fails. | `slug`, `sandbox_id` |
+| `service_enabled` | A Service is enabled on its existing target. | `slug`, `sandbox_id` |
+| `service_deleted` | A Service is removed and its slug is released. | `slug`, `sandbox_id` |
+
+For `service_rotated`, `from_sandbox_id` is `null` when the Service had no target. For `service_enabled` and `service_disabled`, `sandbox_id` can be `null` if the target sandbox was deleted during the change. For `service_deleted`, `sandbox_id` is `null` when the Service was detached.
+
+Each committed Service change records one event. A change that is already in effect records no event. Removing a target sandbox detaches its Service without recording a `service_*` event.
 
 ## Usage and billing
 

@@ -1,0 +1,169 @@
+---
+title: Supervisor
+description: Keep local sandboxes running across client exits and manage their lifecycle with the local supervisor.
+icon: "tower-control"
+---
+
+<Tooltip tip="The local supervisor manages sandboxes on this machine."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+Use the local supervisor when a sandbox should keep running after your CLI or SDK client exits. Microsandbox starts one supervisor per local home when you first request supervised mode.
+
+<Note>
+  These examples use Microsandbox `v0.9.0-rc.2`. See [Install an exact version](/getting-started/versions#install-an-exact-version) for the CLI.
+</Note>
+
+## Create a supervised sandbox
+
+The examples on this page use the local backend. If your CLI normally uses the cloud, [switch back to local](/cloud/overview#switch-back) before continuing.
+
+<Accordion title="Use a managed installation">
+  A managed remote profile takes precedence over `MSB_BACKEND=local`. Where local execution is allowed, add `--local` to sandbox commands to select it for that invocation. For `msb supervisor` commands, use a host where the administrator has selected a local backend. See [CLI backend precedence](/cloud/overview#precedence).
+</Accordion>
+
+<CodeGroup>
+```bash CLI
+msb create --name supervised-demo --supervised alpine
+```
+
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sandbox = await Sandbox.builder("supervised-demo")
+  .image("alpine")
+  .supervised()
+  .create();
+```
+
+```rust Rust
+use microsandbox::Sandbox;
+
+let sandbox = Sandbox::builder("supervised-demo")
+    .image("alpine")
+    .mode(|mode| mode.supervised())
+    .create()
+    .await?;
+```
+
+```python Python
+from microsandbox import Sandbox
+
+sandbox = await Sandbox.create(
+    "supervised-demo", image="alpine", mode="supervised"
+)
+```
+
+```go Go
+import m "github.com/superradcompany/microsandbox/sdk/go"
+
+sandbox, err := m.CreateSandbox(ctx, "supervised-demo",
+    m.WithImage("alpine"),
+    m.WithSupervisedMode(m.SupervisorAutostart),
+)
+if err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+require "microsandbox"
+
+sandbox = Microsandbox::Sandbox.builder("supervised-demo")
+  .image("alpine")
+  .supervised
+  .create
+```
+</CodeGroup>
+
+Connect to the sandbox from a later invocation. When you're done, stop and remove it:
+
+```bash
+msb exec supervised-demo -- echo "Still running"
+msb stop supervised-demo
+msb remove supervised-demo
+```
+
+New local sandboxes use direct mode by default. You can select supervised mode on create with any of the examples above. The CLI and Rust, TypeScript, Python, and Go SDKs also expose supervised restore. The Ruby example uses the SDK from the RC.2 source.
+
+<Accordion title="Restore with supervision">
+  Use `msb restore SNAPSHOT --name restored-demo --supervised` to start a supervised sandbox from a snapshot. Add `--require-running` when a service manager starts the supervisor. Omit the ownership flags to restore in direct mode, or pass `--direct` to choose that mode explicitly.
+</Accordion>
+
+## Manage the supervisor
+
+```bash
+msb supervisor status
+msb supervisor start
+msb supervisor stop
+```
+
+- **Status** shows running sandboxes, pending operations, and the available isolation profiles. Use `--json` for scripts.
+- **Start** starts a background process that stays up until you stop it. The supervisor started on demand exits after an idle period once its work is complete.
+- **Stop** requires all supervised sandboxes to be stopped and all pending work and cleanup to be complete.
+
+Use `--supervised --require-running` in the CLI or `.supervised().require_running()` in the Rust mode builder when a service manager starts the supervisor. Requests fail if the supervisor is unavailable.
+
+For a background supervisor, check `<MSB_HOME>/run/supervisor.log`. For a `systemd --user` service, check `journalctl --user -u msb-supervisor.service`. See the [Jailer guide](/operations/jailer#set-up-the-linux-host) for a working service unit and Linux host confinement setup.
+
+<Accordion title="Startup and shutdown behavior">
+  Clients connect to the home-specific `supervisor.sock`. If the supervisor is unavailable and autostart is allowed, they start `msb supervisor serve` and retry the connection. A home lock ensures concurrent callers converge on one supervisor, and a handshake verifies the home identity.
+
+  A supervisor started on demand waits for active runtimes, pending operations, transient inputs, and cleanup to settle before exiting after its idle period. A manually started supervisor keeps running until an accepted stop request or process termination.
+</Accordion>
+
+## Change how a sandbox starts
+
+An existing sandbox keeps its current ownership until you explicitly change it. Stop it first, then use `msb start NAME --supervised` to hand it to the supervisor, or `msb start NAME --direct` to hand it back when its isolation profile is `none`.
+
+Choose the Linux jailer on create or restore. The isolation profile stays with a jailed sandbox across restarts, so use a new sandbox to change it. See [Run a jailed sandbox](/operations/jailer#run-a-jailed-sandbox) for the CLI and Rust forms.
+
+### Disable supervision globally
+
+Set this in the local [global configuration](/configuration#supervisor):
+
+```json
+{
+  "supervisor": {
+    "enabled": false
+  }
+}
+```
+
+Set `MSB_SUPERVISOR_ENABLED=false` to override the user file. The variable accepts `true` or `false`. Administrator-managed configuration takes precedence. The default is `true`.
+
+The setting applies when a CLI or SDK backend is constructed. Existing supervisors and sandboxes keep running and retain their ownership. New supervised requests are refused. Re-enable supervision to perform lifecycle operations on existing supervised sandboxes. Read-only observation, guest-agent traffic, supervisor status, and safe shutdown remain available. Finish supervised workloads and stop the supervisor before disabling it permanently.
+
+<Accordion title="Client enforcement">
+  The CLI and SDK refuse supervisor connections, autostart, reconnect, and replay while supervision is disabled. `msb supervisor start` and `serve` also refuse startup. The Rust SDK reports `SupervisorDisabled`. Other SDKs report an invalid configuration. Clients that predate this setting can still use the supervisor socket, so use host permissions to control which processes can reach it.
+</Accordion>
+
+## Recover after a supervisor restart
+
+Running microVMs can continue after the supervisor exits. The next supervisor reads its saved operation records and runtime journals to resume prepared work and check work already issued. If it cannot determine the result of an operation, it reports the outcome as uncertain. Reconnect to look up the original request or operation. Dropping an SDK sandbox handle disconnects the client and leaves the sandbox running.
+
+<Accordion title="Operation routing and cleanup">
+  The supervisor records lifecycle changes in `msb.db` before applying them. A retry with the same request ID uses the saved request. The supervisor serializes changes that affect the same sandbox and checks the runtime's boot identity and state revision before sending it commands.
+
+  | Operation | Where it runs |
+  | --- | --- |
+  | Create, start, stop, drain, kill, restart, remove | The home supervisor accepts and records requests over `supervisor.sock`. |
+  | Pause, resume, touch, modify, disk growth, compact | The supervisor coordinates the change. Operations that affect a running VM can use its `control.sock`. |
+  | Fork, branch, snapshot capture, archive, restore | The supervisor reserves affected sandbox identities and coordinates their changes through publication. |
+  | Exec, console attachment, guest files, sessions, SSH, guest events | Clients connect directly to the owning runtime over `agent.sock`. |
+  | Inspect, list, wait, ping, metrics, logs | Read-only operations use the local catalog or existing runtime and observation paths. The direct runtime leaves repair of supervised catalog entries to the supervisor. |
+  | Supervisor status, operation lookup, catalog watches | The supervisor serves status and retained catalog revisions over `supervisor.sock`. |
+  | Image, registry, and named-volume administration | These use the home-level APIs. The supervisor still coordinates changes to individual sandboxes. |
+
+  Only `guest-state/` is exposed inside the VM at `/.msb`. The supervisor keeps runtime journals and recovery state in the host-only `supervised-runs/<boot-id>/` directory. A runtime must advertise the required storage and supervision capabilities before launch.
+
+  When a VM exits unexpectedly, the supervisor checks its ownership lock and run identity before clearing runtime state and releasing its network allocation. This prevents a stale observation from affecting a replacement VM. For an ephemeral sandbox, the supervisor records cleanup as pending, retries it after failures, and releases the name after confirming removal.
+</Accordion>
+
+<Accordion title="Credentials and retries">
+  For supervised create, restore, and modify, the CLI forwards values from `--secret ENV@HOST` to the supervisor in memory. These values and transient registry credentials stay out of SQLite. If the supervisor exits while an operation still needs them, resubmit the original request to supply the inputs again.
+
+  When restarting a stopped sandbox under a persistent systemd supervisor, supply any environment-backed secret values through the service's `EnvironmentFile=` or update them with `msb modify --secret ENV@HOST`. For TLS interception and secret substitution, use ordinary supervised mode or direct mode. See [Secrets](/sandboxes/secrets) for configuration and rotation.
+</Accordion>
+
+<Accordion title="Connection limits">
+  A connection can negotiate up to 1,024 concurrent requests and 256 watches. A watch counts toward both limits and occupies capacity until the terminal response is read, even if the client drops the watch. The server can negotiate lower per-connection limits and applies aggregate limits across connections. Clients reject new watches locally when they reach their limit.
+</Accordion>
