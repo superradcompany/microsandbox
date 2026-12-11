@@ -3984,14 +3984,23 @@ mod tests {
 
         // Now drain the server reply and verify all bytes arrive intact.
         drop(from_tx);
-        let mut received_reply = Vec::with_capacity(reply_payload.len());
-        while let Some(chunk) = to_rx.recv().await {
-            received_reply.extend_from_slice(&chunk);
-        }
+        let received_reply = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut received_reply = Vec::with_capacity(reply_payload.len());
+            while let Some(chunk) = to_rx.recv().await {
+                received_reply.extend_from_slice(&chunk);
+            }
+            received_reply
+        })
+        .await
+        .expect("draining server reply after upload timed out");
         assert_eq!(received_reply, reply_payload);
 
-        let _ = reply_sent_rx.await;
-        proxy_task.await.unwrap();
-        server_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = reply_sent_rx.await;
+            proxy_task.await.unwrap();
+            server_task.await.unwrap();
+        })
+        .await
+        .expect("proxy and server tasks did not finish after reply drain");
     }
 }
