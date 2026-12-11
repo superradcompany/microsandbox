@@ -115,7 +115,7 @@ pub use sandbox::{
 #[cfg(feature = "local")]
 #[doc(hidden)]
 pub use secret_store::register_runtime_secret_cleaner;
-pub use secret_store::{HostSecretStore, SecretStoreMode};
+pub use secret_store::{HostSecretStore, SecretStoreMode, SecretStoreSource, SecretStoreStatus};
 #[cfg(feature = "local")]
 pub use secret_store::{
     LegacySecretInventory, SandboxSecretMigration, SecretMigrationOptions, SecretMigrationReport,

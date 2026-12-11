@@ -163,6 +163,7 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `snapshots` | [reference](#snapshots) | Full snapshot capture and restore limits |
 | `dns` | [reference](#dns) | Host-owned multi-tenant DNS resolvers |
 | `network` | [reference](#network) | Host-owned network settings |
+| `secrets` | [reference](#secrets) | Host-owned secret-store settings |
 | `active_profile` | `null` | Default [backend profile](#profiles) name |
 | `allowed_backends` | `null` | Permitted backends: `["local"]`, `["remote"]`, or both; `null` allows both and an empty list is invalid |
 | `profiles` | [reference](#profiles) | Named [backend profiles](/cloud/connect#profiles) |
@@ -450,7 +451,7 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
 | `username` | Yes | Registry username |
 | `store` | No | Credential store. Only `"keyring"` is supported (macOS Keychain, Windows Credential Manager, Linux Secret Service) |
 | `password_env` | No | Environment variable containing the password or token |
-| `secret_name` | No | Filename under `{home}/secrets/registries/` containing the password or token |
+| `secret_name` | No | Single owner-private filename (no path separators or symlinks, mode `0600` on Unix) under `{home}/secrets/registries/` containing the password or token |
 
 <Note>
   Exactly one of `store`, `password_env`, or `secret_name` must be set per entry. Setting none or more than one is an error.
@@ -541,6 +542,30 @@ By default, guest-facing TCP relays send short segments without waiting for an A
 | `tcp.nagle` | `null` (`false`) | Enable Nagle batching on guest-facing TCP relays for outbound replies and locally published TCP ports. Requires a runtime that supports `tcp_nagle` when set to `true`. |
 
 Restart running sandboxes after changing this setting so new networks pick it up.
+
+## `secrets`
+
+<Tooltip tip="Applies to local host secret storage and CLI secret commands. Cloud sandbox secrets are managed by the cloud service."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+By default, microsandbox stores host secrets in the OS credential store (`keyring`). On headless Linux or CI hosts without a keyring daemon, configure the owner-private file backend in `config.json` or [managed configuration](/enterprise/managed-configuration):
+
+<CodeGroup>
+```json JSON
+{
+  "secrets": {
+    "store": "file"
+  }
+}
+```
+</CodeGroup>
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `store` | `null` (`"keyring"`) | Default host secret-store backend: `"keyring"` (OS credential store) or `"file"` (owner-private unencrypted files under `<home>/secrets/` with `0700` directories, `0600` files on Unix, owner-only ACLs on Windows, and symlink refusal) |
+
+Precedence from highest to lowest: `managed.json` overrides, `MSB_SECRET_STORE` environment variable, programmatic backend overrides, `config.json`, and the built-in `keyring` default. Unknown values fail closed.
+
+Inspect the active store and where it came from with `msb secret status` or `msb doctor`. See [Secret commands](/cli/secret-commands) for managing and migrating stored secrets.
 
 ## `profiles`
 

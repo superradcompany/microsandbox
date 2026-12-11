@@ -66,8 +66,6 @@ use microsandbox_runtime::vm::{MetricsSlotHandoff, StartupCommand};
 #[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
 use microsandbox_types::{CommandResolutionError, SandboxLogLevel, resolve_default_command};
-#[cfg(feature = "net")]
-use microsandbox_utils::SECRETS_SUBDIR;
 use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
 
 use super::lifecycle::acquire_sandbox_lifecycle_guard;
@@ -90,7 +88,7 @@ use crate::runtime::handle::{ProcessHandle, StartupProcess};
 use crate::runtime::launch_contract;
 use crate::sandbox::SecurityProfile;
 #[cfg(feature = "net")]
-use crate::secret_store::{LocalSecretResolver, SecretStore};
+use crate::secret_store::LocalSecretResolver;
 use crate::{
     MicrosandboxError, MicrosandboxResult,
     config::{BlockWritebackConfig, RuntimeConfig},
@@ -370,7 +368,7 @@ impl LocalContext {
             network.http =
                 launch_contract::select_http_deny_response(&resolved_runtime.msb_path, config)
                     .await?;
-            let store = SecretStore::from_env_with_secrets_dir(global.home().join(SECRETS_SUBDIR))?;
+            let store = self.secret_store()?;
             LocalSecretResolver::new(store)
                 .resolve_network(network)
                 .await?

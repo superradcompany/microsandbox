@@ -138,6 +138,14 @@ pub(super) fn resolve_patch(
     )
 }
 
+/// Anchor one optional `home` path relative to its contributing config file.
+pub(crate) fn resolve_home_path(
+    path: &mut Option<PathBuf>,
+    file: Option<&Path>,
+) -> MicrosandboxResult<()> {
+    resolve_fields([("home", path.as_mut())], file)
+}
+
 fn resolve_fields<'a>(
     fields: impl IntoIterator<Item = (&'a str, Option<&'a mut PathBuf>)>,
     file: Option<&Path>,

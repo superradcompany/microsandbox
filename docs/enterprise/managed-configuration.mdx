@@ -70,6 +70,7 @@ Supported CLI and SDK backends apply managed settings on the employee device. Th
 | Outbound proxy | Local sandboxes; cloud creation fails while a proxy is enforced |
 | Registry settings | Host image pulls; cloud pulls use explicit or cloud-stored credentials |
 | Runtime and data paths | The local backend |
+| Host secret store (`secrets.store`) | `msb secret`, `HostSecretStore`, and local sandbox/proxy secret resolution; overrides `config.json` and `MSB_SECRET_STORE` |
 | SSH inactivity timeout | New CLI/SDK SSH sessions, including connections to cloud sandboxes |
 | DNS, destination rules, guest CA trust, published ports | Per-sandbox configuration, rather than individual managed overrides |
 

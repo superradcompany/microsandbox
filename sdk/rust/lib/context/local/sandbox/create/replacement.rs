@@ -15,6 +15,13 @@ use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Prefix used for stopped sandbox rows temporarily parked while a replacement starts.
+pub(crate) const RETAINED_SANDBOX_PREFIX: &str = ".msb-retained-";
+
+//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -65,7 +72,7 @@ impl LocalContext {
         &self,
         name: &str,
     ) -> MicrosandboxResult<()> {
-        if name.starts_with(".msb-retained-") {
+        if name.starts_with(RETAINED_SANDBOX_PREFIX) {
             return Err(MicrosandboxError::Runtime(
                 "sandbox is retained for replacement recovery".into(),
             ));
@@ -89,6 +96,30 @@ impl LocalContext {
         name: &str,
     ) -> MicrosandboxResult<bool> {
         Ok(storage_token(db, name).await?.is_some())
+    }
+
+    /// Whether a specific catalog row is owned by an in-progress replacement (by parked name,
+    /// public name, or `sandbox_replacement` row identity).
+    pub(crate) async fn has_pending_replacement_for_row(
+        db: &impl ConnectionTrait,
+        row_id: i32,
+        name: &str,
+    ) -> MicrosandboxResult<bool> {
+        if name.starts_with(RETAINED_SANDBOX_PREFIX)
+            || Self::has_pending_replacement(db, name).await?
+        {
+            return Ok(true);
+        }
+        if !microsandbox_db::catalog::has_table(db, "sandbox_replacement").await? {
+            return Ok(false);
+        }
+        Ok(db
+            .query_one_raw(sql(
+                "SELECT 1 FROM sandbox_replacement WHERE original = ? OR candidate = ? LIMIT 1",
+                [row_id.into(), row_id.into()],
+            ))
+            .await?
+            .is_some())
     }
 
     /// Caller owns the name transition. An attempt token prevents a returning
@@ -484,7 +515,7 @@ pub(super) async fn park(
     db.transaction(|txn| {
         let token = token.clone();
         async move {
-            let alias = format!(".msb-retained-{original}");
+            let alias = format!("{RETAINED_SANDBOX_PREFIX}{original}");
             let updated = txn.execute_raw(sql(
                 "UPDATE sandbox SET name = ?, status = 'Stopped', ephemeral = 0 WHERE id = ? AND name = ? AND creation_state IS NULL",
                 [alias.into(), original.into(), name.into()],

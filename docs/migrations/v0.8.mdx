@@ -312,13 +312,13 @@ Use `msb secret migrate` (local backend only; also available via `LocalContext::
    msb secret migrate --dry-run
    ```
 
-2. Run the migration (use `--sandbox <NAME>` to migrate one sandbox, or `--to <keyring|file>` to target an explicit store without editing `config.json`).
+2. Run the migration (use `--sandbox <NAME>` to migrate one sandbox, or `--to <keyring|file>` to copy sandbox-referenced entries into an explicit store without editing `config.json`). Cross-store `--to` migrations keep source copies intact until you switch your active store and verify sandboxes; pass `--to <keyring|file> --prune-source` afterward to remove verified old `msb-managed/` copies from the previous store.
 
    ```bash
    msb secret migrate
    ```
 
-On headless Linux or CI hosts without a desktop keyring daemon, set `MSB_SECRET_STORE=file` before running `msb secret migrate` and subsequent sandbox operations.
+On headless Linux or CI hosts without a desktop keyring daemon, configure `"secrets": { "store": "file" }` in `config.json` (or set `MSB_SECRET_STORE=file`) before running `msb secret migrate` and subsequent sandbox operations. Run `msb secret status` or `msb doctor` to verify the active store and where it was configured.
 
 **Data-preservation and compatibility limits:**
 
