@@ -497,7 +497,6 @@
                     "group": "September 2026",
                     "expanded": false,
                     "pages": [
-                      "changelog/2026-09-25",
                       "changelog/2026-09-11",
                       "changelog/2026-09-04"
                     ]
@@ -846,6 +845,10 @@
     {
       "source": "/migrations/sdk-distributions",
       "destination": "/migrations/v0.8#sdk-distribution-migration"
+    },
+    {
+      "source": "/changelog/2026-09-25",
+      "destination": "/changelog/v0.7.3"
     },
     {
       "source": "/repairs/sandbox-storage",
