@@ -551,7 +551,7 @@ impl<'a> LocalManagedSecrets<'a> {
         // Hold the sandbox transition guard and reload the row so concurrent starts cannot save a
         // pre-migration plaintext `active_config` after this migration commits.
         let run_dir = self.local.config().run_dir();
-        let _transition_guard =
+        let transition_guard =
             match LocalContext::acquire_sandbox_transition_guard(&run_dir, &initial_row.name).await
             {
                 Ok(guard) => guard,
@@ -673,7 +673,10 @@ impl<'a> LocalManagedSecrets<'a> {
             let row_for_commit = row.clone();
             match staged
                 .commit_with(
-                    async move { commit_row_cas(&write_db, &row_for_commit, &commit_payload).await },
+                    async move {
+                        let _transition_guard = transition_guard;
+                        commit_row_cas(&write_db, &row_for_commit, &commit_payload).await
+                    },
                     |result| matches!(result, Ok(true)),
                 )
                 .await
@@ -1792,6 +1795,7 @@ async fn commit_row_cas(
                     )
                     .filter(sandbox_entity::Column::Id.eq(row_id))
                     .filter(sandbox_entity::Column::Name.eq(&row_name))
+                    .filter(sandbox_entity::Column::Status.ne(SandboxStatus::Starting))
                     .filter(sandbox_entity::Column::Config.eq(expected_config));
 
                 query = match expected_active {

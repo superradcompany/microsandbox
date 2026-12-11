@@ -100,7 +100,7 @@ impl FileSecretStore {
     ///
     /// Returns `Ok(true)` if published, or `Ok(false)` if an entry already existed without
     /// overwriting it.
-    #[cfg(feature = "local")]
+    #[cfg(any(feature = "local", test))]
     pub(crate) fn set_if_absent(
         &self,
         namespace: SecretNamespace,
@@ -1290,7 +1290,7 @@ fn windows_remove_verified_regular(path: &Path, reference: &str) -> Result<(), S
     verify_windows_single_link_regular(&file).map_err(|error| {
         format!("secret store entry for `{reference}` failed verification before removal: {error}")
     })?;
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     let ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
