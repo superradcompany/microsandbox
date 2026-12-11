@@ -52,6 +52,7 @@ impl Checkpoint {
             reference,
             snapshot_id: manifest.snapshot_id.to_string(),
             group: None,
+            group_id: None,
             head_update: None,
             digest,
             name: None,
