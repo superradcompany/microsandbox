@@ -70,6 +70,9 @@ pub(crate) struct FileSecretStore {
 struct VerifiedNamespaceDir {
     _ancestor_pins: Vec<File>,
     _root_dir: File,
+    /// Used directly for `openat` on Unix; kept open on Windows to pin the directory against
+    /// deletion/replacement for the duration of the operation.
+    #[cfg_attr(not(unix), allow(dead_code))]
     ns_dir: File,
     #[cfg(not(unix))]
     ns_path: PathBuf,
