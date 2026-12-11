@@ -254,3 +254,182 @@ fn no_symlink_root_allows_deep_real_path() {
 // so relative bind mounts keep working under the protective default. This is
 // covered end-to-end at the app level rather than here, because a unit test
 // would have to mutate the shared process CWD and race other parallel tests.
+
+#[cfg(target_os = "linux")]
+mod landlock_tests {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use crate::backends::passthroughfs::{PassthroughConfig, StatVirtualization};
+    use crate::backends::singlefilefs::SingleFileFs;
+    use crate::{DynFileSystem, FsOptions};
+
+    use super::{VolLayout, build_no_symlink, ctx};
+
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+    const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+    const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+
+    #[repr(C)]
+    struct LandlockRulesetAttr {
+        handled_access_fs: u64,
+    }
+
+    #[repr(C, packed)]
+    struct LandlockPathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+
+    /// Confine the calling thread with a minimal Landlock ABI v1 ruleset.
+    ///
+    /// Returns `Ok(false)` when the running kernel has Landlock disabled or
+    /// unsupported so the test skips cleanly on older kernels.
+    fn restrict_thread_landlock(rules: &[(&Path, u64)]) -> std::io::Result<bool> {
+        let attr = LandlockRulesetAttr {
+            handled_access_fs: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
+        };
+        let ruleset_raw = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                &attr as *const LandlockRulesetAttr,
+                std::mem::size_of::<LandlockRulesetAttr>(),
+                0u32,
+            )
+        };
+        if ruleset_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        let ruleset = unsafe { OwnedFd::from_raw_fd(ruleset_raw as i32) };
+
+        for (path, allowed_access) in rules {
+            let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            let fd_raw = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+            if fd_raw < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let target = unsafe { OwnedFd::from_raw_fd(fd_raw) };
+            let rule = LandlockPathBeneathAttr {
+                allowed_access: *allowed_access,
+                parent_fd: target.as_raw_fd(),
+            };
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    ruleset.as_raw_fd(),
+                    LANDLOCK_RULE_PATH_BENEATH,
+                    &rule as *const LandlockPathBeneathAttr,
+                    0u32,
+                )
+            };
+            if ret < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+
+        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ret =
+            unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0u32) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(true)
+    }
+
+    /// Issue #2061: `no_symlink_root` opens `/` with O_PATH, so Landlock does
+    /// not require READ_DIR on `/` to mount a directory beneath it.
+    #[test]
+    fn no_symlink_root_does_not_require_landlock_read_dir_on_root() {
+        let vol = VolLayout::new();
+        let work = vol.tenant_a.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("hello.txt"), b"confined").unwrap();
+
+        let work_for_thread = work.clone();
+        std::thread::spawn(move || {
+            let rules = [
+                (
+                    work_for_thread.as_path(),
+                    LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_READ_FILE,
+                ),
+                (
+                    Path::new("/proc"),
+                    LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_READ_FILE,
+                ),
+            ];
+            if !restrict_thread_landlock(&rules).expect("install landlock ruleset") {
+                return;
+            }
+            assert_eq!(
+                std::fs::read_dir("/").unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "Landlock must deny READ_DIR on /"
+            );
+
+            let fs = build_no_symlink(work_for_thread)
+                .expect("no_symlink_root should mount without READ_DIR on /");
+            fs.lookup(ctx(), 1, &CString::new("hello.txt").unwrap())
+                .expect("lookup inside mounted dir should succeed");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Issue #2075: `SingleFileFs` opens the shared file's parent directory
+    /// with O_PATH, so Landlock does not require READ_DIR on the parent dir.
+    #[test]
+    fn single_file_fs_does_not_require_landlock_read_dir_on_parent() {
+        let vol = VolLayout::new();
+        let shared = vol.tenant_a.join("shared.txt");
+        std::fs::write(&shared, b"single-file-payload").unwrap();
+
+        let parent_for_thread = vol.tenant_a.clone();
+        let shared_for_thread = shared.clone();
+        std::thread::spawn(move || {
+            let rules = [
+                (shared_for_thread.as_path(), LANDLOCK_ACCESS_FS_READ_FILE),
+                (
+                    Path::new("/proc"),
+                    LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_READ_FILE,
+                ),
+            ];
+            if !restrict_thread_landlock(&rules).expect("install landlock ruleset") {
+                return;
+            }
+            assert_eq!(
+                std::fs::read_dir(&parent_for_thread).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "Landlock must deny READ_DIR on the parent directory"
+            );
+
+            let cfg = PassthroughConfig {
+                readonly: true,
+                stat_virtualization: StatVirtualization::Off,
+                ..Default::default()
+            };
+            let fs = SingleFileFs::new(shared_for_thread, "shared.txt".to_string(), cfg)
+                .expect("SingleFileFs should mount without READ_DIR on parent dir");
+            fs.init(FsOptions::empty()).unwrap();
+            let entry = fs
+                .lookup(ctx(), 1, &CString::new("shared.txt").unwrap())
+                .expect("lookup of shared file should succeed");
+            assert!(entry.inode > 1);
+            let (handle, _) = fs
+                .open(ctx(), entry.inode, false, libc::O_RDONLY as u32)
+                .expect("open of shared file should succeed");
+            assert!(handle.is_some());
+            fs.statfs(ctx(), 1)
+                .expect("statfs on O_PATH root fd should succeed");
+        })
+        .join()
+        .unwrap();
+    }
+}
