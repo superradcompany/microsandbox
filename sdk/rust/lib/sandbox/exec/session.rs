@@ -302,9 +302,14 @@ impl ExecOptionsBuilder {
 
     /// Finalize the options. Called automatically when using the closure form.
     ///
-    /// Returns an error if any rlimit entry has `soft > hard`.
+    /// Returns an error if any rlimit entry has `soft > hard`, or if any env
+    /// entry has an empty key, a key containing `=` or NUL, or a value
+    /// containing NUL. Empty values and values containing `=` are accepted.
     pub fn build(self) -> MicrosandboxResult<ExecOptions> {
         validate_rlimits(&self.options.rlimits)?;
+        for var in &self.options.env {
+            crate::sandbox::init::validate_env_pair("exec env", &var.key, &var.value)?;
+        }
         Ok(self.options)
     }
 }
@@ -2034,3 +2039,35 @@ pub(crate) mod agent {
 //--------------------------------------------------------------------------------------------------
 
 pub use microsandbox_types::{Rlimit, RlimitResource};
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::ExecOptionsBuilder;
+
+    #[test]
+    fn build_rejects_invalid_exec_env_pairs() {
+        assert!(ExecOptionsBuilder::default().env("", "x").build().is_err());
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("A=B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("K", "a\0b")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("K", "v=x")
+                .build()
+                .is_ok()
+        );
+    }
+}
