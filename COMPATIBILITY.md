@@ -176,6 +176,24 @@ Resident pause/resume sends one authoritative mutation rather than first observi
 
 The subsequent unreleased generation-9 transport repair routes internal freeze/thaw directly from the coordinator to the existing relay through a bounded in-process queue. Ordinary control/bulk input is gated at complete frames; admitted input remains guest-owned until consumed, while unadmitted input stays source-owned and ordered. The guest keeps stdin/TCP delivery nonblocking with respect to its control loop and preserves accepted input through restore. Private replies and cumulative credit updates never become SDK responses. The immutable frame header, released generation-8 schema, and public sockets are unchanged. Full capture requires an acknowledged bidirectional frame boundary; failure or timeout does not authorize a partial capture.
 
+Live networking uses framed control generation three. The SDK sends one
+`control.network.modify` request and receives `control.network.modify.result`.
+The request carries a sparse network modification. For policy and port edits,
+the SDK resolves incremental changes against the recorded configuration and
+sends their replacements. JSON remains available for capability discovery.
+An older runtime can apply saved changes on restart or next start. The Go and Node SDKs
+check their native library for network modification support before submitting the request.
+
+Clients bind updates to the runtime session. The runtime checks the encoded
+reply against its 1 MiB limit before mutation. The network engine rechecks
+established TCP connections and UDP sessions when a policy changes and closes newly denied flows.
+A session retains its verified DNS names until it closes, even if the DNS answer expires.
+Saving the active and desired configuration uses one catalog transaction, compared against
+the observed run and both prior configurations. Runtime mutation and catalog persistence
+are separate: failure after mutation reports the live effect and does not replay or roll it
+back. Subsequent edits use the recorded configuration as their source of truth; they do not
+read the live policy first and can overwrite an unrecorded runtime change.
+
 ## 5. Launcher-to-Runtime Process Protocol
 
 In v0.7.0, the private launcher is `msb machine`; `msb sandbox` is the public command group and `sbx` is its alias. The current CLI also recognizes previous internal `msb sandbox` launches. The SDK selects the tested v0.6.x launch contract for previous executables and encodes the corresponding arguments and JSON. Public top-level verbs such as `msb run` remain supported.
@@ -497,6 +515,19 @@ Normal x86 boot now declares `krun.poweroff=i8042` in libkrun's default kernel c
 ## 13. Networking, DNS, Published Ports, and Secret Substitution
 
 Gateway DNS rebinding protection also gates local-network discovery. `.local` requires broad native `Private` access; reverse zones containing restricted addresses require authorization of the whole zone, including ordered denies and the platform floor. A single allowed private subnet no longer enables all `.local` discovery. Response owners, embedded names and addresses are checked before caching, including configured NAT64 translations. Restricted ancillary RRsets may be removed from independently complete successful answers; incomplete replies are refused. Removing restricted records clears AD and whole-message signatures and removes signatures covering discarded RRsets. Clients depending on that metadata may fail validation. Explicit guest-selected resolvers retain their answer-address filtering and routing contract, and rebind-off remains an opt-out. No launch, agent, SDK, or persisted schema changes are introduced; older running runtimes retain their previous DNS behavior until restarted with the patched runtime.
+
+The generation-three network modification operation handles policy, published
+ports and packet-processing settings. DNS changes take effect on subsequent
+queries, including queries on established DNS connections. Proxy and TLS
+routing changes apply to new connections. Lowering a connection limit changes
+admission while established connections drain normally.
+
+Live updates prebind new endpoints before changing any listeners. Bind failures
+leave the current mappings intact. Accepted TCP relays retain their destination
+when a mapping is removed or retargeted; changed UDP mappings reset peer state.
+Overlapping bind-address changes require a restart. Updates are refused during
+lifecycle transitions or resident pause. A lost reply or persistence failure may
+follow a live effect and does not authorize automatic replay or imply rollback.
 
 Strict hostname policy is enabled by default. The v0.6.0–v0.6.17 launch gate rejects strict policies containing outbound hostname allow rules, including domain suffixes and rules applying in both directions. Policies without those rules retain their existing behavior on older runtimes because strict enforcement is unused. Explicit `strict: false` remains supported.
 

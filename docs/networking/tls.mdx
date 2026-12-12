@@ -94,6 +94,63 @@ msb create python --name worker --tls-intercept
 ```
 </CodeGroup>
 
+<span id="update-interception-settings" />
+
+<span id="update-settings" />
+
+### Change settings
+
+Keep interception enabled, but [bypass inspection](#bypass-patterns) for downloads.example.com. This replaces the bypass list while preserving other TLS settings. New connections use the updated list. Established connections continue with their original TLS settings. Guest clients must trust the interception CA; see [application trust](#application-trust).
+
+<CodeGroup>
+```typescript TypeScript
+await sb.modify({
+  network: {
+    tls: {
+      bypass: ["downloads.example.com"],
+    },
+  },
+});
+```
+
+```rust Rust
+sb.modify()
+    .network(|n| n.tls(|t| t
+        .bypass(vec!["downloads.example.com".into()])))
+    .apply().await?;
+```
+
+```python Python
+from microsandbox import NetworkModification, TlsModification
+
+await sb.modify(
+    network=NetworkModification(
+        tls=TlsModification(
+            bypass=("downloads.example.com",),
+        ),
+    ),
+)
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{
+        TLS: &m.TLSModification{
+            Bypass:         []string{"downloads.example.com"},
+        },
+    },
+})
+```
+
+```bash CLI
+msb modify worker --tls-bypass downloads.example.com
+```
+</CodeGroup>
+
+On guests that track certificate ownership, you can also enable interception, rotate its CA, or disable interception while the sandbox runs. Existing connections keep their TLS session. Applications that cache trusted roots may need to reload their trust store. Older guests apply certificate changes on restart. If the runtime cannot confirm a trust update or restore the previous certificates, restart the sandbox before applying another live network change.
+
+Interception must stay enabled while configured secrets require TLS identity.
+
 <a id="application-trust"></a>
 
 ## Trusting certificates in applications
@@ -468,6 +525,8 @@ msb run alpine --trust-host-cas -- apk update
 </CodeGroup>
 
 <Note>
+To withdraw host trust from a running sandbox, turn off host CA trust in its network settings. The guest removes the certificates Microsandbox added and keeps roots that were already present.
+
 Host CA trust gives the guest every root certificate trusted by the host. Enable it only when you trust the host's CA store.
 </Note>
 

@@ -92,6 +92,8 @@ Scoped files contain one group of settings without its wrapper key. Unrelated fi
 | `--secret-conf PATH` | A map of secret names to secret definitions |
 | `--script-conf PATH` | A map of script names to shell snippets |
 
+These scoped creation files are for `run` and `create`. `modify --net-conf` uses a separate [sparse update schema](/cli/sandbox-commands#network-files-and-flag-precedence), for policy edits and settings, with omitted fields preserved. Its [file-and-flag precedence](/cli/sandbox-commands#network-files-and-flag-precedence) allows explicit policy flags alongside the file.
+
 For example, `--net-conf` expects this unwrapped document:
 
 <CodeGroup>
@@ -112,7 +114,31 @@ msb run python --net-conf net-policy.yaml
 
 Pass a file containing the `network:` wrapper with `--file`. Use `--net-conf` for the fields inside that wrapper.
 
-`--net-conf` conflicts with `--net`, `--no-net`, `--net-rule`, and the `--net-default*` flags. When a root file supplies network policy, a policy flag can replace it. Rules passed with `--net-rule` are additive and evaluated before rules from the file.
+## Combining files
+
+Root and scoped configuration flags are repeatable and may be interleaved. The
+CLI applies each file from left to right, then applies explicit flags and
+positional arguments. See [Precedence](/operations/configuration#precedence)
+and [Merge precedence](/operations/configuration#merge-precedence) for the
+complete resolution rules.
+
+For `run` and `create`, `--net-conf` cannot be combined with `--net`, `--no-net`, `--net-rule`, or `--net-default*`. When network policy is loaded through a root `--conf` file instead, a policy CLI flag replaces it, while `--net-rule` remains additive and is evaluated before rules loaded from the file.
+
+<CodeGroup>
+```bash Shell
+# Files overlay left to right; --memory wins unless managed policy overrides it.
+msb run python \
+  --conf base.yaml \
+  --resource-conf standard.yaml \
+  --conf project.yaml \
+  --resource-conf large.yaml \
+  --memory 12G
+```
+</CodeGroup>
+
+Relative host paths are resolved against the file that contains them. Paths inside a file listed by `patch_files` are resolved against that patch file.
+
+For sparse configuration without YAML, see [typed patches in the Rust reference](/sdk/rust/configuration#sandbox-configuration-patches), including merge behavior and migration from earlier patch types.
 
 ## Schema
 

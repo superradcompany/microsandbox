@@ -245,8 +245,17 @@ pub struct PortRange {
 pub enum HostnameSource<'a> {
     /// Hostname the client sent in its TLS handshake, normalized for matching.
     Sni(&'a str),
+    /// CONNECT authority resolved by the remote proxy. Its address is unknown.
+    ProxyAuthority(&'a str),
     /// The client supplied no hostname; use only unexpired DNS answers.
     CacheOnly,
+    /// DNS evidence retained by this flow and its optional inspected hostname.
+    Established {
+        /// Hostnames bound to the destination on admission.
+        names: &'a [String],
+        /// Hostname observed on this connection.
+        sni: Option<&'a str>,
+    },
     /// The connection has started, but the client has not sent a hostname yet.
     /// Domain rules may need to wait for the TLS handshake before deciding.
     Deferred,
@@ -257,7 +266,9 @@ impl HostnameSource<'_> {
     pub fn label(&self) -> &'static str {
         match self {
             HostnameSource::Sni(_) => "sni",
+            HostnameSource::ProxyAuthority(_) => "proxy-authority",
             HostnameSource::CacheOnly => "cache",
+            HostnameSource::Established { .. } => "established",
             HostnameSource::Deferred => "deferred",
         }
     }
@@ -724,11 +735,24 @@ impl NetworkPolicy {
         protocol: Protocol,
         shared: &SharedState,
     ) -> Action {
+        self.evaluate_ingress_flow(peer, guest_port, protocol, shared, &[])
+    }
+
+    /// Recheck a published flow with the names verified when its peer was admitted.
+    #[cfg(feature = "engine")]
+    pub(crate) fn evaluate_ingress_flow(
+        &self,
+        peer: SocketAddr,
+        guest_port: u16,
+        protocol: Protocol,
+        shared: &SharedState,
+        names: &[String],
+    ) -> Action {
         for rule in &self.rules {
             if !matches!(rule.direction, Direction::Ingress | Direction::Any) {
                 continue;
             }
-            if !rule_matches(rule, peer.ip(), Some(guest_port), protocol, shared) {
+            if !rule_matches(rule, peer.ip(), Some(guest_port), protocol, shared, names) {
                 continue;
             }
             return rule.action;
@@ -768,8 +792,13 @@ impl NetworkPolicy {
             return evaluation;
         }
 
-        let HostnameSource::Sni(hostname) = source else {
-            return evaluation;
+        let hostname = match source {
+            HostnameSource::Sni(hostname)
+            | HostnameSource::Established {
+                sni: Some(hostname),
+                ..
+            } => hostname,
+            _ => return evaluation,
         };
 
         if !self.hostname_may_authorize_tcp(dst.port(), hostname)
@@ -1130,6 +1159,63 @@ impl PortRange {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl From<Rule> for microsandbox_types::Rule {
+    fn from(rule: Rule) -> Self {
+        Self {
+            direction: match rule.direction {
+                Direction::Egress => microsandbox_types::Direction::Egress,
+                Direction::Ingress => microsandbox_types::Direction::Ingress,
+                Direction::Any => microsandbox_types::Direction::Any,
+            },
+            destination: match rule.destination {
+                Destination::Any => microsandbox_types::Destination::Any,
+                Destination::Cidr(value) => microsandbox_types::Destination::Cidr(value),
+                Destination::Domain(value) => {
+                    microsandbox_types::Destination::Domain(value.to_string())
+                }
+                Destination::DomainSuffix(value) => {
+                    microsandbox_types::Destination::DomainSuffix(value.to_string())
+                }
+                Destination::Group(value) => microsandbox_types::Destination::Group(match value {
+                    DestinationGroup::Public => microsandbox_types::DestinationGroup::Public,
+                    DestinationGroup::Loopback => microsandbox_types::DestinationGroup::Loopback,
+                    DestinationGroup::Private => microsandbox_types::DestinationGroup::Private,
+                    DestinationGroup::LinkLocal => microsandbox_types::DestinationGroup::LinkLocal,
+                    DestinationGroup::Metadata => microsandbox_types::DestinationGroup::Metadata,
+                    DestinationGroup::Multicast => microsandbox_types::DestinationGroup::Multicast,
+                    DestinationGroup::Host => microsandbox_types::DestinationGroup::Host,
+                }),
+            },
+            protocols: rule
+                .protocols
+                .into_iter()
+                .map(|value| match value {
+                    Protocol::Tcp => microsandbox_types::Protocol::Tcp,
+                    Protocol::Udp => microsandbox_types::Protocol::Udp,
+                    Protocol::Icmpv4 => microsandbox_types::Protocol::Icmpv4,
+                    Protocol::Icmpv6 => microsandbox_types::Protocol::Icmpv6,
+                })
+                .collect(),
+            ports: rule
+                .ports
+                .into_iter()
+                .map(|value| microsandbox_types::PortRange {
+                    start: value.start,
+                    end: value.end,
+                })
+                .collect(),
+            action: match rule.action {
+                Action::Allow => microsandbox_types::Action::Allow,
+                Action::Deny => microsandbox_types::Action::Deny,
+            },
+        }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
@@ -1160,6 +1246,7 @@ fn rule_matches(
     port: Option<u16>,
     protocol: Protocol,
     shared: &SharedState,
+    names: &[String],
 ) -> bool {
     if !rule.protocols.is_empty() && !rule.protocols.contains(&protocol) {
         return false;
@@ -1174,7 +1261,16 @@ fn rule_matches(
             return false;
         }
     }
-    matches_destination(&rule.destination, addr, shared)
+    matches!(
+        matches_egress_destination_with_source(
+            &rule.destination,
+            rule.action,
+            addr,
+            shared,
+            HostnameSource::Established { names, sni: None }
+        ),
+        DestinationMatch::Match
+    )
 }
 
 /// Internal three-state result for [`matches_egress_destination_with_source`].
@@ -1220,35 +1316,51 @@ fn matches_egress_destination_with_source(
 ) -> DestinationMatch {
     match dest {
         Destination::Any => DestinationMatch::Match,
+        // A remote resolver supplies the address. An IP allow cannot prove
+        // this target is permitted, and a possible IP deny must be honored.
+        Destination::Cidr(_) | Destination::Group(_)
+            if matches!(source, HostnameSource::ProxyAuthority(_)) =>
+        {
+            action.is_deny().into()
+        }
         Destination::Cidr(network) => matches_cidr(network, addr, shared).into(),
         Destination::Group(group) => matches_group(*group, addr, shared).into(),
-        Destination::Domain(domain) => match source {
-            HostnameSource::Sni(name) => {
-                let name_matches = name == domain.as_str();
-                let cache_matches =
-                    || shared.any_resolved_hostname(addr, |hostname| hostname == domain.as_str());
-                (name_matches && (action.is_deny() || cache_matches())).into()
+        Destination::Domain(domain) => {
+            domain_match(source, action, addr, shared, |name| name == domain.as_str())
+        }
+        Destination::DomainSuffix(suffix) => domain_match(source, action, addr, shared, |name| {
+            matches_suffix(name, suffix.as_str())
+        }),
+    }
+}
+
+#[cfg(feature = "engine")]
+fn domain_match(
+    source: HostnameSource<'_>,
+    action: Action,
+    addr: IpAddr,
+    shared: &SharedState,
+    matches: impl Fn(&str) -> bool,
+) -> DestinationMatch {
+    match source {
+        HostnameSource::ProxyAuthority(host) => matches(host).into(),
+        HostnameSource::Deferred => DestinationMatch::Defer,
+        HostnameSource::CacheOnly => shared.any_resolved_hostname(addr, matches).into(),
+        HostnameSource::Sni(name) => (matches(name)
+            && (action.is_deny() || shared.any_resolved_hostname(addr, matches)))
+        .into(),
+        HostnameSource::Established { names, sni } => {
+            if let Some(name) = sni {
+                if !matches(name) {
+                    return false.into();
+                }
+                if action.is_deny() {
+                    return true.into();
+                }
             }
-            HostnameSource::CacheOnly => shared
-                .any_resolved_hostname(addr, |hostname| hostname == domain.as_str())
-                .into(),
-            HostnameSource::Deferred => DestinationMatch::Defer,
-        },
-        Destination::DomainSuffix(suffix) => match source {
-            HostnameSource::Sni(name) => {
-                let name_matches = matches_suffix(name, suffix.as_str());
-                let cache_matches = || {
-                    shared.any_resolved_hostname(addr, |hostname| {
-                        matches_suffix(hostname, suffix.as_str())
-                    })
-                };
-                (name_matches && (action.is_deny() || cache_matches())).into()
-            }
-            HostnameSource::CacheOnly => shared
-                .any_resolved_hostname(addr, |hostname| matches_suffix(hostname, suffix.as_str()))
-                .into(),
-            HostnameSource::Deferred => DestinationMatch::Defer,
-        },
+            (names.iter().any(|name| matches(name)) || shared.any_resolved_hostname(addr, matches))
+                .into()
+        }
     }
 }
 

@@ -1,3 +1,4 @@
+import { decodeNetworkModifyResult, type NetworkModify, type NetworkModifyResult } from "./network.js";
 import { encodedMessage, encodeRecord, WireError, type EncodedMessage, type InboundFrame } from "@microsandbox/protocol-client";
 import type { Mebibytes } from "@microsandbox/types/size";
 import { ControlClientError } from "./error.js";
@@ -99,6 +100,19 @@ export class UpdateSecrets implements CheckedControlRequest<SecretsResult> {
       return result;
     });
   }
+}
+
+/** Apply one network edit over generation-three framed control. */
+export class ModifyNetwork implements CompatibleControlRequest<NetworkModifyResult> {
+  readonly minGeneration = 3;
+  readonly #payload: Uint8Array;
+  constructor(value: NetworkModify) { this.#payload = encodeRecord(networkRecord(value)); }
+  message(): EncodedMessage { return encodedMessage("control.network.modify", this.#payload.slice()); }
+  decode(frame: InboundFrame): NetworkModifyResult {
+    return checked(frame, "control.network.modify.result", decodeNetworkModifyResult, 3);
+  }
+  jsonRequest(): never { throw new ControlClientError("unsupported_mode"); }
+  decodeJson(): never { throw new ControlClientError("unsupported_mode"); }
 }
 
 abstract class GenerationTwoRequest<T> implements CompatibleControlRequest<T> {
@@ -265,6 +279,19 @@ export class CompactDisks extends GenerationTwoRequest<DiskCompactionResult> {
   decodeJson(reply: JsonReply): DiskCompactionResult {
     return reply.checked(value => jsonDiskCompaction(value.get("compaction")));
   }
+}
+
+/** Optional record fields are omitted on the wire. Null is an explicit clear. */
+function networkRecord(value: unknown, depth = 0): unknown {
+  if (depth > 128) throw new WireError("invalid_record");
+  if (Array.isArray(value)) return value.map(item => networkRecord(item, depth + 1));
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "string") return text(value);
+  if (typeof value === "number" || typeof value === "bigint") return checkedUint(value, 64);
+  if (typeof value !== "object") throw new WireError("invalid_record");
+  return Object.fromEntries(Object.entries(value)
+    .filter(([, field]) => field !== undefined)
+    .map(([key, field]) => [key, networkRecord(field, depth + 1)]));
 }
 
 function compact<T extends object>(value: T): T {

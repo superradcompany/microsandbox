@@ -19,7 +19,9 @@ use super::hpack::check_header_block;
 use crate::engine::addr::normalize_ip_addr;
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
 use crate::netstack::shared::SharedState;
-use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
+use crate::policy::{
+    EgressEvaluation, HostnameSource, NetworkPolicy, NetworkPolicyHandle, Protocol,
+};
 use crate::secrets::config::{
     HostPattern, MAX_SECRET_PLACEHOLDER_BYTES, SecretEntry, SecretViolationAction, SecretsConfig,
 };
@@ -227,6 +229,8 @@ enum HttpAuthorityValidator {
     Policy {
         guest_dst: SocketAddr,
         network_policy: Arc<NetworkPolicy>,
+        live_policy: Option<NetworkPolicyHandle>,
+        names: Vec<String>,
         shared: Arc<SharedState>,
         /// Secret eligibility and passthrough are connection-scoped. Keep their
         /// proven host identity even when network policy also permits another host.
@@ -596,6 +600,21 @@ impl SecretsHandler {
         )
     }
 
+    /// Use current rules for each request on a persistent HTTP connection.
+    pub(crate) fn follow_network_policy(
+        &mut self,
+        policy: Option<NetworkPolicyHandle>,
+        evidence: &[String],
+    ) {
+        if let Some(HttpAuthorityValidator::Policy {
+            live_policy, names, ..
+        }) = self.http_authority.as_mut()
+        {
+            *live_policy = policy;
+            names.extend_from_slice(evidence);
+        }
+    }
+
     /// Create a plain-HTTP handler that enforces egress policy for each HTTP authority.
     pub(crate) fn new_plain_http_policy(
         config: &SecretsConfig,
@@ -616,6 +635,8 @@ impl SecretsHandler {
             Some(HttpAuthorityValidator::Policy {
                 guest_dst,
                 network_policy,
+                live_policy: None,
+                names: shared.flow_hostnames(guest_dst.ip()),
                 shared: shared.clone(),
                 secret_host: config.has_host_scoped_secrets().then(|| host.to_string()),
             }),
@@ -2417,6 +2438,8 @@ fn validate_authority(
         HttpAuthorityValidator::Policy {
             guest_dst,
             network_policy,
+            live_policy,
+            names,
             shared,
             secret_host,
         } => {
@@ -2433,11 +2456,17 @@ fn validate_authority(
             };
             let hostname = hostname.to_ascii_lowercase();
             let authority_dst = SocketAddr::new(guest_dst.ip(), guest_dst.port());
+            let network_policy = live_policy
+                .as_ref()
+                .map_or_else(|| network_policy.clone(), NetworkPolicyHandle::load);
             match network_policy.evaluate_egress_with_source(
                 authority_dst,
                 Protocol::Tcp,
                 shared,
-                HostnameSource::Sni(&hostname),
+                HostnameSource::Established {
+                    names,
+                    sni: Some(&hostname),
+                },
             ) {
                 EgressEvaluation::Allow => Ok(()),
                 EgressEvaluation::Deny | EgressEvaluation::DeferUntilHostname => {
@@ -3783,6 +3812,31 @@ mod tests {
             Arc::new(NetworkPolicy::allow_all()),
             shared,
         )
+    }
+
+    #[test]
+    fn persistent_http_checks_new_authorities_against_the_live_policy() {
+        let policy = NetworkPolicyHandle::new(NetworkPolicy::allow_all());
+        let mut handler = plain_http_policy_handler(&make_config(Vec::new()));
+        handler.follow_network_policy(Some(policy.clone()), &[]);
+        let first = b"GET /one HTTP/1.1\r\nHost: a.example\r\n\r\n";
+        assert_eq!(handler.substitute(first).unwrap().as_ref(), first);
+
+        policy.replace(
+            NetworkPolicy::builder()
+                .default_allow()
+                .egress(|e| e.deny_domains(["b.example"]))
+                .build()
+                .unwrap(),
+        );
+        // The connection's first host remains allowed, but it cannot be reused for B.
+        assert_eq!(handler.substitute(first).unwrap().as_ref(), first);
+        assert_eq!(
+            handler
+                .substitute(b"GET /two HTTP/1.1\r\nHost: b.example\r\n\r\n")
+                .unwrap_err(),
+            SecretViolationAction::Block
+        );
     }
 
     #[test]

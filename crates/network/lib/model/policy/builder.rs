@@ -929,6 +929,54 @@ impl NetworkPolicy {
     pub fn builder() -> NetworkPolicyBuilder {
         NetworkPolicyBuilder::new()
     }
+
+    /// Re-check the rule invariants [`NetworkPolicyBuilder::build`] enforces.
+    ///
+    /// A policy that arrives already typed — deserialized from a stored
+    /// config or from a live update — never passed through the builder, so
+    /// the grammar checks that normally happen at `.build()` time have to be
+    /// applied before the policy is allowed to decide traffic. Inputs serde
+    /// already validates on the way in (domain syntax, CIDR form) are not
+    /// re-checked here.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`BuildError`] found, identified by rule index.
+    pub fn validate(&self) -> Result<(), BuildError> {
+        for (rule_index, rule) in self.rules.iter().enumerate() {
+            if matches!(rule.direction, Direction::Ingress | Direction::Any)
+                && rule
+                    .protocols
+                    .iter()
+                    .any(|p| matches!(p, Protocol::Icmpv4 | Protocol::Icmpv6))
+            {
+                return Err(BuildError::IngressDoesNotSupportIcmp { rule_index });
+            }
+
+            if let Some(range) = rule.ports.iter().find(|range| range.start > range.end) {
+                return Err(BuildError::InvalidPortRange {
+                    rule_index,
+                    lo: range.start,
+                    hi: range.end,
+                });
+            }
+
+            // `DomainName` validates the name itself, but the "a suffix must
+            // scope more than a whole TLD" check lives on the suffix
+            // conversion, which a typed `Destination` bypasses.
+            if let Destination::DomainSuffix(name) = &rule.destination
+                && let Err(source) = name.clone().try_into_suffix()
+            {
+                return Err(BuildError::InvalidDomain {
+                    rule_index,
+                    raw: name.to_string(),
+                    source,
+                });
+            }
+        }
+
+        Ok(())
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1306,5 +1354,102 @@ mod tests {
             }
             other => panic!("expected InvalidDomain, got {other:?}"),
         }
+    }
+
+    /// A policy that never passed through the builder — a stored config or a
+    /// live update — still has to satisfy the rule grammar. `validate`
+    /// re-applies the checks `.build()` would have made.
+    #[test]
+    fn validate_rejects_rules_the_builder_would_not_have_produced() {
+        let rule = |direction, destination, protocols, ports| Rule {
+            direction,
+            destination,
+            protocols,
+            ports,
+            action: Action::Allow,
+        };
+        let suffix: DomainName = "com".parse().unwrap();
+        let cases = [
+            (
+                rule(
+                    Direction::Ingress,
+                    Destination::Any,
+                    vec![Protocol::Icmpv4],
+                    Vec::new(),
+                ),
+                "ICMP protocols are egress-only",
+            ),
+            (
+                rule(
+                    Direction::Any,
+                    Destination::Any,
+                    vec![Protocol::Icmpv6],
+                    Vec::new(),
+                ),
+                "ICMP protocols are egress-only",
+            ),
+            (
+                rule(
+                    Direction::Egress,
+                    Destination::Any,
+                    Vec::new(),
+                    vec![PortRange {
+                        start: 443,
+                        end: 80,
+                    }],
+                ),
+                "invalid port range 443..80",
+            ),
+            (
+                rule(
+                    Direction::Egress,
+                    Destination::DomainSuffix(suffix),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                "match every domain under that TLD",
+            ),
+        ];
+
+        for (rule, expected) in cases {
+            let policy = NetworkPolicy {
+                default_egress: Action::Allow,
+                default_ingress: Action::Allow,
+                rules: vec![rule],
+            };
+            let message = policy
+                .validate()
+                .expect_err("rule should fail validation")
+                .to_string();
+            assert!(
+                message.contains(expected),
+                "expected `{expected}` in `{message}`",
+            );
+        }
+    }
+
+    /// Everything the builder can produce must pass `validate`, otherwise a
+    /// policy would be rejected on the live path after being accepted at boot.
+    #[test]
+    fn validate_accepts_built_policies() {
+        let policy = NetworkPolicy::builder()
+            .default_deny()
+            .egress(|e| e.tcp().port_range(80, 443).allow_public().allow_private())
+            .egress(|e| e.icmpv4().allow_public())
+            .egress(|e| e.deny_domain_suffixes(["bad.example.com"]))
+            .ingress(|i| i.tcp().port(8080).allow().any())
+            .build()
+            .unwrap();
+
+        policy.validate().unwrap();
+        NetworkPolicy::allow_all().validate().unwrap();
+        NetworkPolicy::none().validate().unwrap();
+        NetworkPolicy::from_profiles([
+            crate::policy::NetworkProfile::Public,
+            crate::policy::NetworkProfile::Private,
+            crate::policy::NetworkProfile::Host,
+        ])
+        .validate()
+        .unwrap();
     }
 }

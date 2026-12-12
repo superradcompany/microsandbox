@@ -14,16 +14,17 @@ use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
 use ipnetwork::{Ipv4Network, Ipv6Network};
-use microsandbox_types::HttpConfig;
+use microsandbox_types::{HttpConfig, HttpDenyResponseFormat};
 use microsandbox_utils::ttl_reverse_index::TtlReverseIndex;
 pub use microsandbox_utils::wake_pipe::WakePipe;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 
 use crate::addr::normalize_ip_addr;
 use crate::engine::http_deny::{
-    DEFAULT_HTTP_DENY_MESSAGE, http_forbidden_response, json_http_forbidden_response,
-    render_http_deny_message,
+    DEFAULT_HTTP_DENY_MESSAGE, NETWORK_JSON_DENY_MESSAGE, SECRET_HTTP_DENY_MESSAGE,
+    http_forbidden_response, json_http_forbidden_response, render_http_deny_message,
 };
+use crate::secrets::handler::SecretsHandler;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -98,13 +99,15 @@ pub struct SharedState {
     host_ipv6_networks: OnceLock<Vec<Ipv6Network>>,
 
     /// NAT64 `/96` prefixes used by policy classification.
-    nat64_prefixes: OnceLock<Vec<Ipv6Network>>,
+    boot_nat64_prefixes: OnceLock<Vec<Ipv6Network>>,
+    nat64_prefixes: RwLock<Vec<Ipv6Network>>,
 
     /// Aggregate network counters at the guest/runtime boundary.
     metrics: NetworkMetrics,
 
     /// HTTP denial settings installed before the network starts.
-    http: OnceLock<HttpConfig>,
+    boot_http: OnceLock<HttpConfig>,
+    http: RwLock<Option<HttpConfig>>,
 
     /// Whether guest-facing TCP relay sockets enable Nagle batching.
     pub(crate) tcp_nagle: bool,
@@ -217,64 +220,96 @@ impl SharedState {
             .unwrap_or(&[])
     }
 
-    /// Install HTTP denial settings. The first call wins.
+    /// Install the initial HTTP denial configuration. The first call wins.
     pub fn set_http_config(&self, config: HttpConfig) {
-        let _ = self.http.set(config);
+        if self.boot_http.set(config.clone()).is_ok() {
+            self.replace_http_config(config);
+        }
+    }
+
+    pub(crate) fn replace_http_config(&self, config: HttpConfig) {
+        *self.http.write() = Some(config);
     }
 
     /// Whether readable denial responses were explicitly enabled.
     pub fn http_deny_response_enabled(&self) -> bool {
-        self.http.get().is_some_and(|http| http.deny_response)
+        self.http
+            .read()
+            .as_ref()
+            .is_some_and(|http| http.deny_response)
     }
 
     /// Whether JSON secret denials were explicitly enabled.
     pub fn secret_deny_response_enabled(&self) -> bool {
-        self.http.get().is_some_and(|http| {
-            http.deny_response
-                && http.deny_response_format == microsandbox_types::HttpDenyResponseFormat::Json
+        self.http.read().as_ref().is_some_and(|http| {
+            http.deny_response && http.deny_response_format == HttpDenyResponseFormat::Json
         })
     }
 
     /// Build a network denial using the selected wire contract.
     pub fn network_denial_response(&self, host: &str) -> Vec<u8> {
-        if self.http.get().is_some_and(|http| {
-            http.deny_response_format == microsandbox_types::HttpDenyResponseFormat::Json
-        }) {
-            json_http_forbidden_response(self.network_deny_message(), host)
+        let current = self.http.read();
+        let http = current.as_ref();
+        if http.is_some_and(|config| config.deny_response_format == HttpDenyResponseFormat::Json) {
+            let message = http
+                .and_then(|config| config.network_deny_message.as_deref())
+                .unwrap_or(NETWORK_JSON_DENY_MESSAGE);
+            json_http_forbidden_response(message, host)
         } else {
-            let template = self
-                .http
-                .get()
-                .and_then(|http| http.deny_message.as_deref())
+            let template = http
+                .and_then(|config| config.deny_message.as_deref())
                 .unwrap_or(DEFAULT_HTTP_DENY_MESSAGE);
             http_forbidden_response(&render_http_deny_message(template, host))
         }
     }
 
-    /// Return the configured network-denial message without interpolation.
+    /// Return the boot-time network-denial message without interpolation.
     pub fn network_deny_message(&self) -> &str {
-        self.http
+        self.boot_http
             .get()
             .and_then(|http| http.network_deny_message.as_deref())
-            .unwrap_or(crate::engine::http_deny::NETWORK_JSON_DENY_MESSAGE)
+            .unwrap_or(NETWORK_JSON_DENY_MESSAGE)
     }
 
-    /// Return the configured secret-denial message without interpolation.
+    /// Return the boot-time secret-denial message without interpolation.
     pub fn secret_deny_message(&self) -> &str {
-        self.http
+        self.boot_http
             .get()
             .and_then(|http| http.secret_deny_message.as_deref())
-            .unwrap_or(crate::engine::http_deny::SECRET_HTTP_DENY_MESSAGE)
+            .unwrap_or(SECRET_HTTP_DENY_MESSAGE)
     }
 
-    /// Set NAT64 prefixes. Called once before policy evaluation starts.
+    /// Render a secret denial using the current HTTP configuration.
+    pub(crate) fn secret_denial_response(&self, handler: &SecretsHandler) -> Option<Vec<u8>> {
+        let current = self.http.read();
+        let message = current
+            .as_ref()
+            .and_then(|http| http.secret_deny_message.as_deref())
+            .unwrap_or(SECRET_HTTP_DENY_MESSAGE);
+        handler.http1_violation_response(message)
+    }
+
+    /// Install initial NAT64 prefixes. The first call wins.
     pub fn set_nat64_prefixes(&self, prefixes: Vec<Ipv6Network>) {
-        let _ = self.nat64_prefixes.set(prefixes);
+        if self.boot_nat64_prefixes.set(prefixes.clone()).is_ok() {
+            self.replace_nat64_prefixes(prefixes);
+        }
     }
 
-    /// NAT64 prefixes used by policy classification.
+    /// Return the NAT64 prefixes installed at startup.
     pub fn nat64_prefixes(&self) -> &[Ipv6Network] {
-        self.nat64_prefixes.get().map(Vec::as_slice).unwrap_or(&[])
+        self.boot_nat64_prefixes
+            .get()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn replace_nat64_prefixes(&self, prefixes: Vec<Ipv6Network>) {
+        *self.nat64_prefixes.write() = prefixes;
+    }
+
+    pub(crate) fn active_nat64_prefixes(&self) -> RwLockReadGuard<'_, Vec<Ipv6Network>> {
+        self.nat64_prefixes.read()
     }
 
     /// Install a host-side termination hook.
@@ -366,6 +401,16 @@ impl SharedState {
             result.entry(*addr).or_default().push(key.hostname.clone());
         });
         result
+    }
+
+    /// Capture the DNS evidence for one admitted flow before cache expiry.
+    pub(crate) fn flow_hostnames(&self, addr: IpAddr) -> Vec<String> {
+        let mut names = Vec::new();
+        self.any_resolved_hostname(addr, |name| {
+            names.push(name.to_owned());
+            false
+        });
+        names
     }
 
     /// Best-effort expiry maintenance for resolved hostnames.
@@ -483,9 +528,11 @@ impl SharedStateBuilder {
             host_ipv4_networks: OnceLock::new(),
             host_ipv6: OnceLock::new(),
             host_ipv6_networks: OnceLock::new(),
-            nat64_prefixes: OnceLock::new(),
+            boot_nat64_prefixes: OnceLock::new(),
+            nat64_prefixes: RwLock::default(),
             metrics: NetworkMetrics::default(),
-            http: OnceLock::new(),
+            boot_http: OnceLock::new(),
+            http: RwLock::default(),
             tcp_nagle: self.tcp_nagle,
         }
     }

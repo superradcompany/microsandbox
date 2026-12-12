@@ -20,6 +20,12 @@ pub(crate) fn safe_integer(value: f64, name: &str) -> Result<u64> {
     Ok(value as u64)
 }
 
+/// Validate a JavaScript number before narrowing it to an unsigned 16-bit integer.
+pub(crate) fn uint16(value: f64, name: &str) -> Result<u16> {
+    u16::try_from(safe_integer(value, name)?)
+        .map_err(|_| Error::from_reason(format!("{name} out of u16 range")))
+}
+
 pub(crate) fn uint32(value: f64, name: &str) -> Result<u32> {
     u32::try_from(safe_integer(value, name)?)
         .map_err(|_| Error::from_reason(format!("{name} out of u32 range")))

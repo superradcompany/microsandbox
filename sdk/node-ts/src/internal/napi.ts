@@ -1,3 +1,6 @@
+import type { PublishedPortModification, NetworkInterfaceModificationNative, DnsModificationNative, TlsModificationNative, NetworkRateLimitModificationNative, HttpModificationNative } from "../modify.js";
+import type { OutboundProxy } from "../network-config.js";
+import type { ViolationAction as SecretViolationAction } from "../violation-action.js";
 import { createRequire } from "node:module";
 import type { LogLevel } from "../log-level.js";
 import type { PullPolicy } from "../pull-policy.js";
@@ -36,6 +39,7 @@ export interface NativeBindings {
   readonly providerInfo: () => string;
   readonly Context: new (optionsJson: string) => NapiContext;
   readonly supportsPortModification?: () => boolean;
+  readonly supportsNetworkModification?: () => boolean;
   readonly supportsSecretPolicyModification?: () => boolean;
   readonly supportsModifyMounts?: () => boolean;
   readonly setPackagedMsbPath: (path: string) => void;
@@ -446,10 +450,46 @@ export interface NapiSandboxTouchResult {
   readonly activitySeq: number;
 }
 
+export interface NapiNetworkModifyOptions {
+  enabled?: boolean;
+  interface?: NetworkInterfaceModificationNative;
+  portsReplace?: readonly PublishedPortModification[];
+  portsAdd?: readonly PublishedPortModification[];
+  portsRemove?: readonly PublishedPortModification[];
+  dns?: DnsModificationNative;
+  tls?: TlsModificationNative;
+  strict?: boolean;
+  maxTcpConnections?: number;
+  clearMaxTcpConnections?: boolean;
+  maxInboundTcpConnections?: number;
+  maxUdpConnections?: number;
+  clearMaxInboundTcpConnections?: boolean;
+  clearMaxUdpConnections?: boolean;
+  tcpAcceptQueueSize?: number;
+  clearTcpAcceptQueueSize?: boolean;
+  rateLimiter?: NetworkRateLimitModificationNative;
+  clearRateLimiter?: boolean;
+  nat64Prefixes?: readonly string[];
+  trustHostCAs?: boolean;
+  http?: HttpModificationNative;
+  outboundProxy?: OutboundProxy;
+  clearOutboundProxy?: boolean;
+  secretViolationAction?: SecretViolationAction;
+
+  replace?: NapiBuiltNetworkPolicy;
+  rulesReplace?: readonly NapiBuiltNetworkPolicyRule[];
+  rulesAdd?: readonly NapiBuiltNetworkPolicyRule[];
+  rulesPrepend?: readonly NapiBuiltNetworkPolicyRule[];
+  rulesRemove?: readonly NapiBuiltNetworkPolicyRule[];
+  defaultEgress?: string;
+  defaultIngress?: string;
+}
+
 /** Native option object accepted by `modify()`. */
 export interface NapiSandboxModifyOptions {
   ports?: import("../modify.js").ModifyPort[];
   portsRemove?: import("../modify.js").ModifyPortEndpoint[];
+  network?: NapiNetworkModifyOptions;
   cpus?: number;
   maxCpus?: number;
   memoryMib?: number;

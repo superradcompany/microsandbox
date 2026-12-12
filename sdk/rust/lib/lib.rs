@@ -86,10 +86,11 @@ pub use sandbox::ssh::{
 #[cfg(any(feature = "local", feature = "cloud"))]
 pub use sandbox::{
     ChangeKind, ConfigPlannedChange, ModificationConflict, ModificationDisposition,
-    ModificationPolicy, ModificationWarning, PlannedChange, ResourceConvergenceState, ResourceKind,
-    ResourceResizeStatus, SandboxModificationBuilder, SandboxModificationPatch,
-    SandboxModificationPlan, SecretChangeKind, SecretModificationPatch, SecretPatchBuilder,
-    SecretPlannedChange, SecretSource,
+    ModificationPolicy, ModificationWarning, NetworkModification, NetworkModificationBuilder,
+    PlannedChange, ResourceConvergenceState, ResourceKind, ResourceResizeStatus,
+    SandboxModificationBuilder, SandboxModificationPatch, SandboxModificationPlan,
+    SecretChangeKind, SecretModificationPatch, SecretPatchBuilder, SecretPlannedChange,
+    SecretSource,
 };
 #[cfg(feature = "net")]
 pub use sandbox::{
@@ -106,6 +107,10 @@ pub use sandbox::{
     SandboxResourcesPatch, SandboxRuntimeOptionsPatch, SandboxSpecPatch, SandboxTouchResult,
     StorageRecovery, StorageRecoveryOptions, StorageRecoverySelection, VsockSpecPatch,
     validate_sandbox_name,
+};
+pub use sandbox::{
+    Ipv4Network, Ipv6Network, OutboundProxySpec, ScopedUpstreamCaCert, ScopedVerifyUpstream,
+    TokenBucketConfig,
 };
 #[cfg(feature = "local")]
 pub use sandbox::{

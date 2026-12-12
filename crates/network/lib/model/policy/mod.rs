@@ -7,6 +7,8 @@
 mod builder;
 #[cfg(feature = "engine")]
 pub use crate::engine::policy::destination;
+#[cfg(feature = "engine")]
+pub use crate::engine::policy::handle;
 mod name;
 mod types;
 
@@ -16,6 +18,8 @@ mod types;
 
 #[cfg(feature = "engine")]
 pub use crate::engine::policy::destination::*;
+#[cfg(feature = "engine")]
+pub use crate::engine::policy::handle::NetworkPolicyHandle;
 pub use builder::{BuildError, NetworkPolicyBuilder, RuleBuilder, RuleDestinationBuilder};
 pub use name::{DomainName, DomainNameError};
 pub use types::*;

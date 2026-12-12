@@ -3,8 +3,17 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "net")]
+use microsandbox_network::network::NetworkSettingsHandle;
+#[cfg(feature = "net")]
+use microsandbox_network::policy::NetworkPolicyHandle;
+#[cfg(feature = "net")]
+use microsandbox_network::ports::PortPublisherHandle;
+#[cfg(feature = "net")]
+use microsandbox_network::secrets::handle::SecretsHandle;
 use microsandbox_protocol::bootstrap::GuestBootstrap;
 use microsandbox_protocol::control::ControlError as FramedControlError;
 use microsandbox_protocol::resize::{ResizeRequest, ResizeResponse, ResizeTarget};
@@ -15,14 +24,17 @@ use sha2::{Digest as _, Sha256};
 use super::resize::ResizeTracker;
 use super::resize_observer::ResizeObserver;
 use crate::checkpoint::{CheckpointCoordinator, CheckpointResult, UserPause};
-use crate::control::*;
+use crate::control::{PauseControlState, *};
 use crate::metrics::ConfirmedMemoryLimit;
 use crate::relay::RelayIdleState;
 use crate::runner::jobs::JobManager;
+use crate::runner::workload_control::WorkloadControl;
 use crate::vm::VmConfig;
 
 #[path = "executor/labels.rs"]
 mod labels;
+#[path = "executor/network.rs"]
+mod network;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -39,14 +51,23 @@ const RUNTIME_BOOT_ID_FILE: &str = "runtime-boot-id";
 /// One in-process authority for all host-owned runtime mutations.
 pub struct RuntimeControlExecutor {
     pub(super) signal_runtime: tokio::runtime::Handle,
-    signal_workload: std::sync::Arc<crate::runner::workload_control::WorkloadControl>,
+    signal_workload: Arc<WorkloadControl>,
     jobs: Arc<JobManager>,
     pause_observation: std::sync::RwLock<ControlResponse>,
-    resident_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    resident_paused: Arc<AtomicBool>,
     pub(super) vm: msb_krun::VmControl,
     pub(super) agent_sock: PathBuf,
     #[cfg(feature = "net")]
-    secrets: Option<microsandbox_network::secrets::handle::SecretsHandle>,
+    secrets: Option<SecretsHandle>,
+    #[cfg(feature = "net")]
+    network_policy: Option<NetworkPolicyHandle>,
+    #[cfg(feature = "net")]
+    network_ports: Option<PortPublisherHandle>,
+    #[cfg(feature = "net")]
+    network_settings: Option<NetworkSettingsHandle>,
+    /// Host side of the guest's `/.msb/tls` mount, holding the raw trust bundles.
+    #[cfg(feature = "net")]
+    guest_tls_dir: PathBuf,
     pub(super) state: Mutex<ExecutorState>,
     pub(super) resize_observer: ResizeObserver,
     retention_db: microsandbox_db::DbWriteConnection,
@@ -56,6 +77,8 @@ pub struct RuntimeControlExecutor {
 }
 
 pub(super) struct ExecutorState {
+    #[cfg(feature = "net")]
+    guest_trust_uncertain: bool,
     runtime_boot_id: String,
     pub(super) resize: ResizeTracker,
     revision: u64,
@@ -87,17 +110,15 @@ impl RuntimeControlExecutor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         vm: msb_krun::VmControl,
-        #[cfg(feature = "net")] secrets: Option<
-            microsandbox_network::secrets::handle::SecretsHandle,
-        >,
+        #[cfg(feature = "net")] secrets: Option<SecretsHandle>,
         runtime_dir: &Path,
         vm_config: &VmConfig,
         guest_bootstrap: &GuestBootstrap,
         runtime: tokio::runtime::Handle,
         agent_sock: &Path,
         relay_idle: Arc<RelayIdleState>,
-        workload_control: std::sync::Arc<crate::runner::workload_control::WorkloadControl>,
-        resident_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        workload_control: Arc<WorkloadControl>,
+        resident_paused: Arc<AtomicBool>,
         inherited_memory: Option<crate::checkpoint::LocalMemoryPin>,
         device_bindings: crate::checkpoint::CheckpointDeviceBindings,
         memory_limit: ConfirmedMemoryLimit,
@@ -107,7 +128,7 @@ impl RuntimeControlExecutor {
         retention_db: microsandbox_db::DbWriteConnection,
     ) -> Result<Self, String> {
         let runtime_boot_id = retention.record().owner.runtime_boot_id.clone();
-        let jobs = crate::runner::jobs::JobManager::open(
+        let jobs = JobManager::open(
             runtime_boot_id.clone(),
             runtime_dir
                 .parent()
@@ -128,6 +149,9 @@ impl RuntimeControlExecutor {
             device_bindings,
         )?;
         checkpoint.inherit_local_memory(inherited_memory);
+        #[cfg(feature = "net")]
+        let guest_tls_dir =
+            crate::checkpoint::layout::guest_root(runtime_dir)?.join(network::GUEST_TLS_DIR);
         Ok(Self {
             mounted_filesystems: mounted_filesystems.guest_evidence(guest_bootstrap),
             managed_block_mounts: crate::runner::storage_observation::managed_block_mounts(
@@ -137,11 +161,11 @@ impl RuntimeControlExecutor {
             runtime_script_root,
             retention_db,
             signal_runtime: runtime.clone(),
-            signal_workload: std::sync::Arc::clone(&workload_control),
+            signal_workload: Arc::clone(&workload_control),
             jobs,
             pause_observation: std::sync::RwLock::new(ControlResponse {
                 ok: true,
-                pause: Some(crate::control::PauseControlState {
+                pause: Some(PauseControlState {
                     paused: false,
                     recovery_required: false,
                     capture_unavailable: None,
@@ -158,6 +182,14 @@ impl RuntimeControlExecutor {
                 vm_config.max_memory_mib,
                 memory_limit,
             ),
+            #[cfg(feature = "net")]
+            network_policy: None,
+            #[cfg(feature = "net")]
+            network_ports: None,
+            #[cfg(feature = "net")]
+            network_settings: None,
+            #[cfg(feature = "net")]
+            guest_tls_dir,
             state: Mutex::new(ExecutorState {
                 resize: ResizeTracker::new(runtime_boot_id.clone()),
                 runtime_boot_id,
@@ -166,6 +198,8 @@ impl RuntimeControlExecutor {
                 dedup: BTreeMap::new(),
                 dedup_order: VecDeque::new(),
                 checkpoint,
+                #[cfg(feature = "net")]
+                guest_trust_uncertain: false,
                 user_pause: None,
                 retention,
             }),
@@ -1163,6 +1197,9 @@ impl RuntimeControlExecutor {
                     disk_compact_owned: true,
                     root_disk_grow: true,
                     pause_resume: self.vm.clock_sync_supported(),
+                    // Discovery reports runtime support before the client chooses a transport.
+                    network_modify: self.network_modify_supported(),
+                    network_guest_trust: self.network_guest_trust_supported(),
                 }),
                 ..Default::default()
             },
@@ -1345,7 +1382,7 @@ fn new_runtime_boot_id() -> String {
 fn pause_response(state: &ExecutorState) -> ControlResponse {
     ControlResponse {
         ok: true,
-        pause: Some(crate::control::PauseControlState {
+        pause: Some(PauseControlState {
             paused: state.user_pause.is_some(),
             recovery_required: state.lifecycle == RuntimeLifecycle::Quiesced
                 && state.user_pause.is_none(),

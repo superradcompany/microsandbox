@@ -33,6 +33,7 @@ from microsandbox.types import (
     MountConfig,
     NamedVolumeMode,
     Network,
+    NetworkModification,
     NetworkPolicy,
     OutboundProxy,
     PatchConfig,
@@ -556,6 +557,7 @@ class Sandbox:
         mounts_rm: builtins.list[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
         ports_rm: Sequence[PortEndpoint] | None = None,
+        network: NetworkModification | None = None,
         policy: ModificationPolicy | None = None,
         dry_run: bool = False,
     ) -> SandboxModificationPlan: ...
@@ -578,6 +580,7 @@ class Sandbox:
         mounts_rm: builtins.list[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
         ports_rm: Sequence[PortEndpoint] | None = None,
+        network: NetworkModification | None = None,
         policy: ModificationPolicy | None = None,
         dry_run: bool = False,
     ) -> SandboxModificationResult: ...

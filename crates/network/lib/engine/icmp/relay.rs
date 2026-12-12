@@ -18,7 +18,7 @@ use smoltcp::wire::{
 };
 
 use crate::netstack::{poll::PollLoopConfig, shared::SharedState};
-use crate::policy::{NetworkPolicy, Protocol};
+use crate::policy::{NetworkPolicy, NetworkPolicyHandle, Protocol};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -116,7 +116,7 @@ impl IcmpRelay {
         &self,
         frame: &[u8],
         config: &PollLoopConfig,
-        policy: &NetworkPolicy,
+        network_policy: &NetworkPolicyHandle,
         platform_policy: Option<&NetworkPolicy>,
     ) -> bool {
         let Ok(eth) = EthernetFrame::new_checked(frame) else {
@@ -125,10 +125,10 @@ impl IcmpRelay {
 
         match eth.ethertype() {
             EthernetProtocol::Ipv4 if matches!(self.backend_v4, EchoBackend::Available) => {
-                self.try_relay_icmpv4(&eth, config, policy, platform_policy)
+                self.try_relay_icmpv4(&eth, config, network_policy, platform_policy)
             }
             EthernetProtocol::Ipv6 if matches!(self.backend_v6, EchoBackend::Available) => {
-                self.try_relay_icmpv6(&eth, config, policy, platform_policy)
+                self.try_relay_icmpv6(&eth, config, network_policy, platform_policy)
             }
             _ => false,
         }
@@ -171,7 +171,7 @@ impl IcmpRelay {
         &self,
         eth: &EthernetFrame<&[u8]>,
         config: &PollLoopConfig,
-        policy: &NetworkPolicy,
+        network_policy: &NetworkPolicyHandle,
         platform_policy: Option<&NetworkPolicy>,
     ) -> bool {
         let Ok(ipv4) = Ipv4Packet::new_checked(eth.payload()) else {
@@ -199,12 +199,14 @@ impl IcmpRelay {
             return false; // Not an echo request — fall through.
         };
 
-        // Policy check.
+        // Policy check. ICMP has no admitted flow to pin a snapshot to, so the
+        // current tenant policy is loaded for each relayed echo request.
         if platform_policy.is_some_and(|platform| {
             platform
                 .evaluate_egress_ip(IpAddr::V4(dst_ip), Protocol::Icmpv4, &self.shared)
                 .is_deny()
-        }) || policy
+        }) || network_policy
+            .load()
             .evaluate_egress_ip(IpAddr::V4(dst_ip), Protocol::Icmpv4, &self.shared)
             .is_deny()
         {
@@ -261,7 +263,7 @@ impl IcmpRelay {
         &self,
         eth: &EthernetFrame<&[u8]>,
         config: &PollLoopConfig,
-        policy: &NetworkPolicy,
+        network_policy: &NetworkPolicyHandle,
         platform_policy: Option<&NetworkPolicy>,
     ) -> bool {
         let Ok(ipv6) = Ipv6Packet::new_checked(eth.payload()) else {
@@ -294,12 +296,13 @@ impl IcmpRelay {
             return false; // Not an echo request — fall through.
         };
 
-        // Policy check.
+        // Policy check. Loaded per echo request, as in the IPv4 path.
         if platform_policy.is_some_and(|platform| {
             platform
                 .evaluate_egress_ip(IpAddr::V6(dst_ip), Protocol::Icmpv6, &self.shared)
                 .is_deny()
-        }) || policy
+        }) || network_policy
+            .load()
             .evaluate_egress_ip(IpAddr::V6(dst_ip), Protocol::Icmpv6, &self.shared)
             .is_deny()
         {

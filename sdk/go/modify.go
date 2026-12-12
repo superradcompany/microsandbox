@@ -75,6 +75,9 @@ const (
 // ModifyOptions describes a requested sandbox modification. Zero-valued
 // fields are left unchanged (0 is not a valid CPU, memory, or disk size).
 type ModifyOptions struct {
+	// Network updates the sandbox's networking settings. The plan reports which changes apply live.
+	Network *NetworkModification
+
 	// CPUs sets the desired effective vCPU count.
 	CPUs uint8
 
@@ -307,6 +310,11 @@ func (s *Sandbox) WaitUntilResizedWithTimeout(ctx context.Context, timeout time.
 // requireModifyCapabilities rejects options that an older native library
 // would accept but not apply.
 func requireModifyCapabilities(opts ModifyOptions) error {
+	if opts.Network != nil {
+		if err := ffi.RequireNetworkModification(); err != nil {
+			return err
+		}
+	}
 	if len(opts.Ports) > 0 || len(opts.PortsRemove) > 0 {
 		if err := ffi.RequirePortModification(); err != nil {
 			return err
@@ -427,15 +435,20 @@ type modifySecretSource struct {
 }
 
 type modifyRequest struct {
-	Patch  modifyPatch `json:"patch"`
-	Policy string      `json:"policy,omitempty"`
-	DryRun bool        `json:"dry_run,omitempty"`
+	Network *modifyNetwork `json:"network,omitempty"`
+	Patch   modifyPatch    `json:"patch"`
+	Policy  string         `json:"policy,omitempty"`
+	DryRun  bool           `json:"dry_run,omitempty"`
 }
 
 // buildModifyRequestJSON serializes ModifyOptions into the FFI wire shape.
 // Map entries are emitted in sorted key order so identical options always
 // produce identical requests (and plan ordering).
 func buildModifyRequestJSON(opts ModifyOptions) (string, error) {
+	network, err := buildModifyNetwork(opts.Network)
+	if err != nil {
+		return "", err
+	}
 	patch := modifyPatch{
 		EnvRemove:     opts.EnvRemove,
 		LabelsRemove:  opts.LabelsRemove,
@@ -488,9 +501,10 @@ func buildModifyRequestJSON(opts ModifyOptions) (string, error) {
 	}
 
 	raw, err := json.Marshal(modifyRequest{
-		Patch:  patch,
-		Policy: string(opts.Policy),
-		DryRun: opts.DryRun,
+		Network: network,
+		Patch:   patch,
+		Policy:  string(opts.Policy),
+		DryRun:  opts.DryRun,
 	})
 	if err != nil {
 		return "", fmt.Errorf("marshal modify request: %w", err)
@@ -723,15 +737,18 @@ func diskImageFormat(format, host string) (string, error) {
 	}
 }
 
-// prepareModifyMounts is the mount step shared by Modify and
+// prepareModifyMounts is the host-path step shared by Modify and
 // ModifyWithResizeTracking: it refuses mount changes this sandbox's native
-// library would ignore, then anchors their host paths. Options without mount
-// changes are returned unchanged.
+// library would ignore, then anchors local mount and TLS host paths.
 func (s *Sandbox) prepareModifyMounts(opts ModifyOptions) (ModifyOptions, error) {
 	if err := checkModifyMounts(opts, s.inner.Library().ModifyMountsSupported); err != nil {
 		return opts, err
 	}
-	return anchorModifyMounts(opts, s.ContextKind())
+	opts, err := anchorModifyMounts(opts, s.ContextKind())
+	if err != nil {
+		return opts, err
+	}
+	return anchorModifyNetworkTLS(opts, s.ContextKind())
 }
 
 // anchorModifyMounts makes relative bind and disk paths absolute before the
@@ -754,6 +771,64 @@ func anchorModifyMounts(opts ModifyOptions, kind ContextKind) (ModifyOptions, er
 		mounts[guest] = mount
 	}
 	opts.Mounts = mounts
+	return opts, nil
+}
+
+// anchorModifyNetworkTLS makes relative TLS certificate and key paths absolute
+// before the native call runs on another goroutine. Only local backends read
+// them on this host; caller-owned structs and slices are never mutated.
+func anchorModifyNetworkTLS(opts ModifyOptions, kind ContextKind) (ModifyOptions, error) {
+	if kind != ContextLocal || opts.Network == nil || opts.Network.TLS == nil {
+		return opts, nil
+	}
+	netCopy := *opts.Network
+	tlsCopy := *opts.Network.TLS
+	var cwd string
+
+	if tlsCopy.UpstreamCACert != nil {
+		certs := make([]string, len(tlsCopy.UpstreamCACert))
+		for i, p := range tlsCopy.UpstreamCACert {
+			abs, err := localHostPath(p, &cwd)
+			if err != nil {
+				return opts, fmt.Errorf("microsandbox: resolve TLS upstream CA path %q: %w", p, err)
+			}
+			certs[i] = abs
+		}
+		tlsCopy.UpstreamCACert = certs
+	}
+	if tlsCopy.ScopedUpstreamCACert != nil {
+		scoped := make([]ScopedUpstreamCACert, len(tlsCopy.ScopedUpstreamCACert))
+		for i, entry := range tlsCopy.ScopedUpstreamCACert {
+			abs, err := localHostPath(entry.Path, &cwd)
+			if err != nil {
+				return opts, fmt.Errorf("microsandbox: resolve scoped TLS upstream CA path %q: %w", entry.Path, err)
+			}
+			entry.Path = abs
+			scoped[i] = entry
+		}
+		tlsCopy.ScopedUpstreamCACert = scoped
+	}
+	if tlsCopy.InterceptCA != nil {
+		caCopy := *tlsCopy.InterceptCA
+		if caCopy.CertPath != nil {
+			abs, err := localHostPath(*caCopy.CertPath, &cwd)
+			if err != nil {
+				return opts, fmt.Errorf("microsandbox: resolve TLS intercept CA cert path %q: %w", *caCopy.CertPath, err)
+			}
+			caCopy.CertPath = &abs
+		}
+		if caCopy.KeyPath != nil {
+			abs, err := localHostPath(*caCopy.KeyPath, &cwd)
+			if err != nil {
+				return opts, fmt.Errorf("microsandbox: resolve TLS intercept CA key path %q: %w", *caCopy.KeyPath, err)
+			}
+			caCopy.KeyPath = &abs
+		}
+		tlsCopy.InterceptCA = &caCopy
+	}
+
+	netCopy.TLS = &tlsCopy
+	opts.Network = &netCopy
 	return opts, nil
 }
 

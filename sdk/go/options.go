@@ -3,6 +3,7 @@ package microsandbox
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -1282,6 +1283,13 @@ const (
 	// HTTPDenyResponseJSON enables JSON network and secret denials.
 	HTTPDenyResponseJSON HTTPDenyResponseFormat = "json"
 )
+
+// networkPolicyOnly rejects every explicitly supplied non-policy setting.
+func networkPolicyOnly(config NetworkConfig) bool {
+	config.Rules, config.DefaultEgress, config.DefaultIngress = nil, "", ""
+	// Check the entire remainder so new settings cannot be silently ignored.
+	return reflect.DeepEqual(config, NetworkConfig{})
+}
 
 // HTTPConfig configures HTTP denial responses.
 type HTTPConfig struct {

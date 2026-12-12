@@ -41,6 +41,7 @@ mod exec_adapter;
 mod execution_result;
 mod ffi_error;
 mod jobs;
+mod modify;
 mod persistent_resource;
 mod provider;
 mod resize;
@@ -67,6 +68,7 @@ use std::{
     time::Duration,
 };
 
+use crate::modify::SandboxModifyOpts;
 use base64::Engine;
 #[cfg(feature = "local")]
 use microsandbox::sandbox::all_sandbox_metrics_local;
@@ -2766,82 +2768,21 @@ fn sandbox_touch_result_json(result: microsandbox::sandbox::SandboxTouchResult) 
     .to_string()
 }
 
-/// Wire shape for `msb_sandbox_modify` / `msb_sandbox_handle_modify`. The
-/// patch is the canonical serde shape of `SandboxModificationPatch`.
-#[derive(serde::Deserialize)]
-struct SandboxModifyOpts {
-    #[serde(default)]
-    patch: microsandbox::sandbox::SandboxModificationPatch,
-    #[serde(default)]
-    policy: Option<String>,
-    #[serde(default)]
-    dry_run: bool,
-}
-
 /// Capability marker: this library's modify patch understands `mounts` and
 /// `mounts_remove`. Older libraries lack the symbol and would ignore the fields.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_sandbox_modify_mounts_supported() -> bool {
     true
 }
-
 /// Capability marker for published-port modification in the Go bindings.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_port_modification() -> bool {
     true
 }
-
-/// Capability marker for secret policy modification in the Go bindings.
+/// Capability marker for network modification in the Go bindings.
 #[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_secret_policy_modification() -> bool {
+pub extern "C" fn msb_supports_network_modification() -> bool {
     true
-}
-
-fn parse_sandbox_modify_opts(raw: &str) -> Result<SandboxModifyOpts, FfiError> {
-    serde_json::from_str(raw)
-        .map_err(|e| FfiError::invalid_argument(format!("invalid modify opts JSON: {e}")))
-}
-
-fn parse_modify_policy(
-    policy: Option<&str>,
-) -> Result<microsandbox::sandbox::ModificationPolicy, FfiError> {
-    use microsandbox::sandbox::ModificationPolicy;
-    match policy.unwrap_or("no_restart") {
-        "no_restart" => Ok(ModificationPolicy::NoRestart),
-        "next_start" => Ok(ModificationPolicy::NextStart),
-        "restart" => Ok(ModificationPolicy::Restart),
-        other => Err(FfiError::invalid_argument(format!(
-            "unknown modify policy {other:?}; expected \"no_restart\", \"next_start\", or \"restart\""
-        ))),
-    }
-}
-
-fn configure_modify(
-    builder: microsandbox::sandbox::SandboxModificationBuilder,
-    patch: microsandbox::sandbox::SandboxModificationPatch,
-    policy: microsandbox::sandbox::ModificationPolicy,
-) -> microsandbox::sandbox::SandboxModificationBuilder {
-    use microsandbox::sandbox::ModificationPolicy;
-    let builder = builder.with_patch(patch);
-    match policy {
-        ModificationPolicy::NoRestart => builder,
-        ModificationPolicy::NextStart => builder.next_start(),
-        ModificationPolicy::Restart => builder.restart(),
-    }
-}
-
-async fn run_modify(
-    builder: microsandbox::sandbox::SandboxModificationBuilder,
-    dry_run: bool,
-) -> Result<String, FfiError> {
-    let plan = if dry_run {
-        builder.dry_run().await
-    } else {
-        builder.apply().await
-    }
-    .map_err(FfiError::from)?;
-    serde_json::to_string(&plan)
-        .map_err(|e| FfiError::internal(format!("serialize modification plan: {e}")))
 }
 
 #[unsafe(no_mangle)]
@@ -3377,12 +3318,11 @@ pub unsafe extern "C" fn msb_sandbox_handle_modify(
 ) -> *mut c_char {
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
-        let opts = parse_sandbox_modify_opts(&unsafe { cstr(opts_json) }?)?;
-        let policy = parse_modify_policy(opts.policy.as_deref())?;
+        let opts: SandboxModifyOpts = unsafe { cstr(opts_json) }?.parse()?;
+        let policy = opts.policy()?;
         Ok(Box::pin(async move {
             let h = sandbox_record(&name).await.map_err(FfiError::from)?;
-            let builder = configure_modify(h.modify(), opts.patch, policy);
-            run_modify(builder, opts.dry_run).await
+            opts.run(h.modify(), policy).await
         }))
     })
 }
@@ -3958,13 +3898,10 @@ pub unsafe extern "C" fn msb_sandbox_modify(
     buf_len: usize,
 ) -> *mut c_char {
     run_c(cancel_id, buf, buf_len, || {
-        let opts = parse_sandbox_modify_opts(&unsafe { cstr(opts_json) }?)?;
-        let policy = parse_modify_policy(opts.policy.as_deref())?;
+        let opts: SandboxModifyOpts = unsafe { cstr(opts_json) }?.parse()?;
+        let policy = opts.policy()?;
         let sb = get(handle)?;
-        Ok(Box::pin(async move {
-            let builder = configure_modify(sb.modify(), opts.patch, policy);
-            run_modify(builder, opts.dry_run).await
-        }))
+        Ok(Box::pin(async move { opts.run(sb.modify(), policy).await }))
     })
 }
 
@@ -8010,6 +7947,12 @@ fn agent_error(err: microsandbox::AgentClientError) -> FfiError {
     FfiError::from(MicrosandboxError::AgentClient(err))
 }
 
+/// Whether secret policy modification is supported.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_secret_policy_modification() -> bool {
+    true
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -8751,52 +8694,5 @@ mod tests {
             }
             other => panic!("expected domain destination, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn sandbox_modify_opts_parses_secret_specs() {
-        use microsandbox::sandbox::SecretSource;
-
-        // Mirrors the wire shape emitted by the Go SDK's buildModifyRequestJSON.
-        let opts = parse_sandbox_modify_opts(
-            r#"{"patch":{"secrets":[
-                {"name":"API_KEY","source":{"kind":"env","var":"HOST_API_KEY"},"placeholder":"$API_KEY","allowed_hosts":["api.example.com"]},
-                {"name":"DB_PASS","source":{"kind":"store","reference":"vault://prod/db"}},
-                {"name":"STRIPE_KEY","value":"sk_test_123"}
-            ],"secrets_remove":["OLD"]}}"#,
-        )
-        .unwrap_or_else(|e| panic!("{}", e.message));
-
-        let secrets = &opts.patch.secrets;
-        assert_eq!(secrets.len(), 3);
-
-        assert_eq!(secrets[0].name, "API_KEY");
-        assert_eq!(
-            secrets[0].source,
-            Some(SecretSource::Env {
-                var: "HOST_API_KEY".to_string()
-            })
-        );
-        assert_eq!(secrets[0].placeholder.as_deref(), Some("$API_KEY"));
-        assert_eq!(secrets[0].allowed_hosts, ["api.example.com"]);
-        assert!(secrets[0].value.is_empty());
-
-        assert_eq!(secrets[1].name, "DB_PASS");
-        assert_eq!(
-            secrets[1].source,
-            Some(SecretSource::Store {
-                reference: "vault://prod/db".to_string()
-            })
-        );
-
-        assert_eq!(secrets[2].name, "STRIPE_KEY");
-        assert!(secrets[2].source.is_none());
-        assert!(*secrets[2].value == *"sk_test_123", "value mismatch");
-
-        assert_eq!(opts.patch.secrets_remove, ["OLD"]);
-
-        // Debug output of the patch must redact the raw secret material.
-        let debug = format!("{:?}", opts.patch);
-        assert!(!debug.contains("sk_test_123"), "debug output leaks value");
     }
 }

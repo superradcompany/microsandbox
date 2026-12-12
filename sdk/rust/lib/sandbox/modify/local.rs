@@ -62,8 +62,7 @@ use crate::sandbox::{
     Sandbox, SandboxConfig, SandboxRecord, SandboxStatus, validate_volume_mounts,
 };
 
-#[path = "modify_ports.rs"]
-mod ports;
+use super::{network, ports};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -151,15 +150,89 @@ struct ActiveConfigUpdate {
 /// Live-control operations the running sandbox process actually serves,
 /// discovered through the control socket's `capabilities` op.
 #[derive(Debug, Clone, Copy, Default)]
-struct LiveControl {
+pub(super) struct LiveControl {
     /// Host understands root growth; the runtime separately preflights its guest.
-    root_disk_grow: bool,
+    pub(super) root_disk_grow: bool,
     /// CPU and memory resize targets are served.
-    cpu_resize: bool,
-    memory_resize: bool,
+    pub(super) cpu_resize: bool,
+    pub(super) memory_resize: bool,
 
     /// Secret rotation, removal, and allowed-host updates are served.
-    secrets: bool,
+    pub(super) secrets: bool,
+    /// `control.network.modify` is served: policy, published ports, and live settings.
+    pub(super) network: bool,
+    /// The running guest can also change what it trusts: TLS interception and host CAs.
+    pub(super) guest_trust: bool,
+}
+
+/// Shared planning state for port and network rules.
+pub(super) struct ModificationPlanner<'a> {
+    #[cfg(test)]
+    pub(super) name: String,
+    pub(super) status: SandboxStatus,
+    pub(super) config: &'a SandboxConfig,
+    pub(super) active: Option<&'a SandboxConfig>,
+    pub(super) live: LiveControl,
+    pub(super) patch: &'a SandboxModificationPatch,
+    pub(super) policy: ModificationPolicy,
+    pub(super) changes: Vec<PlannedChange>,
+    pub(super) conflicts: Vec<ModificationConflict>,
+    pub(super) warnings: Vec<ModificationWarning>,
+}
+
+impl<'a> ModificationPlanner<'a> {
+    #[cfg(test)]
+    pub(super) fn new(
+        name: String,
+        status: SandboxStatus,
+        config: &'a SandboxConfig,
+        active: Option<&'a SandboxConfig>,
+        live: LiveControl,
+        patch: &'a SandboxModificationPatch,
+        policy: ModificationPolicy,
+    ) -> Self {
+        Self {
+            name,
+            status,
+            config,
+            active,
+            live,
+            patch,
+            policy,
+            changes: Vec::new(),
+            conflicts: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn build(self) -> SandboxModificationPlan {
+        build_plan(
+            self.name,
+            self.status,
+            self.config,
+            self.active,
+            self.live,
+            false,
+            self.patch.clone(),
+            self.policy,
+        )
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        running_status(self.status)
+    }
+
+    pub(super) fn spec_change(
+        &self,
+        field: &str,
+        kind: ChangeKind,
+        before: Option<String>,
+        after: Option<String>,
+        reason: &str,
+    ) -> PlannedChange {
+        spec_change(field, kind, before, after, self.status, self.policy, reason)
+    }
 }
 
 /// Owned catalog identity and CAS guard extracted from a [`SandboxRecord`] so cancellation-safe
@@ -181,7 +254,7 @@ impl SandboxConfig {
     /// Only changed fields are recorded, so unrelated inherited defaults remain
     /// free to change on rebuild. Secret changes are applied separately. This
     /// updates configuration in memory; it does not persist it or change the VM.
-    fn apply_modification(&mut self, patch: &SandboxModificationPatch) {
+    pub(super) fn apply_modification(&mut self, patch: &SandboxModificationPatch) {
         let config_patch = self.config_patch_for_modification(patch);
         config_patch.clone().apply_to(self);
 
@@ -208,6 +281,8 @@ impl SandboxConfig {
         patch: &SandboxModificationPatch,
     ) -> crate::sandbox::SandboxConfigPatch {
         let SandboxModificationPatch {
+            // Network policy and settings are applied by network.rs.
+            network: _,
             cpus,
             max_cpus,
             memory_mib,
@@ -305,7 +380,7 @@ impl SandboxConfig {
 
         if !ports.is_empty() || !ports_remove.is_empty() {
             // The planner validated the complete resulting set before mutation.
-            spec.network.ports = Some(ports::desired(self, patch));
+            spec.network.ports = Some(self.modified_ports(patch));
         }
 
         result
@@ -338,7 +413,10 @@ impl SandboxConfig {
     /// literal secret inputs into the host secret store as `msb-managed/` references before
     /// calling this method so durable rows never store new plaintext.
     #[cfg(feature = "net")]
-    fn update_secrets(&mut self, patch: &SandboxModificationPatch) -> MicrosandboxResult<()> {
+    pub(super) fn update_secrets(
+        &mut self,
+        patch: &SandboxModificationPatch,
+    ) -> MicrosandboxResult<()> {
         if patch.secrets.is_empty() && patch.secrets_remove.is_empty() {
             return Ok(());
         }
@@ -387,7 +465,10 @@ impl SandboxConfig {
 
     /// Accept an unchanged secret configuration; reject secret edits without networking support.
     #[cfg(not(feature = "net"))]
-    fn update_secrets(&mut self, patch: &SandboxModificationPatch) -> MicrosandboxResult<()> {
+    pub(super) fn update_secrets(
+        &mut self,
+        patch: &SandboxModificationPatch,
+    ) -> MicrosandboxResult<()> {
         if patch.secrets.is_empty() && patch.secrets_remove.is_empty() {
             return Ok(());
         }
@@ -432,12 +513,30 @@ impl From<LiveControl> for SecretPlanCapability {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Verify that `handle` is still the same local sandbox the builder was taken from.
+fn check_bound_identity(
+    builder: &SandboxModificationBuilder,
+    handle: &SandboxRecord,
+) -> MicrosandboxResult<()> {
+    if let (Some(expected), Some(local_state)) = (builder.expected_local_id, handle.local_state())
+        && expected != local_state.db_id
+    {
+        return Err(MicrosandboxError::SandboxReplaced {
+            name: builder.name.clone(),
+            expected: expected.to_string(),
+            actual: local_state.db_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Plan `builder`'s patch against a local sandbox without applying anything.
 pub(super) async fn dry_run(
     mut builder: SandboxModificationBuilder,
 ) -> MicrosandboxResult<SandboxModificationPlan> {
     if builder.backend.as_local().is_some() {
         resolve_patch_mount_paths(&mut builder.patch)?;
+        builder.resolve_network_paths()?;
     }
 
     let handle = builder
@@ -445,11 +544,13 @@ pub(super) async fn dry_run(
         .sandbox_ops()
         .get(builder.backend.clone(), &builder.name)
         .await?;
+    check_bound_identity(&builder, &handle)?;
     let status = handle.status_snapshot();
     let config = handle.config()?;
     let active = handle.active_config().ok().flatten();
     let (live, session) = live_control(
         &builder.backend,
+        &handle,
         &builder.name,
         status,
         &builder.patch,
@@ -482,16 +583,13 @@ pub(super) async fn dry_run(
     );
     let restart_required =
         preflight_mount_changes(&mut builder, &mut plan, status, &config, active.as_ref()).await?;
-    if ports::requested(&builder.patch) && plan.conflicts.is_empty() {
-        if handle.local_state().is_none() {
-            return Err(MicrosandboxError::local_only(Operation::SandboxModify));
-        }
-        if let Err(error) = ports::preflight(&config, active.as_ref(), &builder.patch, status) {
-            plan.conflicts.push(ModificationConflict {
-                field: "port".into(),
-                message: error.to_string(),
-            });
-        }
+    if plan.conflicts.is_empty()
+        && let Err(error) = builder.preflight_ports(&config, active.as_ref(), status)
+    {
+        plan.conflicts.push(ModificationConflict {
+            field: "port".into(),
+            message: error.to_string(),
+        });
     }
     if plan.conflicts.is_empty()
         && let Err(error) =
@@ -592,6 +690,7 @@ pub(super) async fn apply(
 ) -> MicrosandboxResult<SandboxModificationResult> {
     if builder.backend.as_local().is_some() {
         resolve_patch_mount_paths(&mut builder.patch)?;
+        builder.resolve_network_paths()?;
     }
 
     // Applies through this sandbox and its clones run one at a time, so each reads the
@@ -606,6 +705,7 @@ pub(super) async fn apply(
         .sandbox_ops()
         .get(builder.backend.clone(), &builder.name)
         .await?;
+    check_bound_identity(&builder, &handle)?;
 
     #[cfg(feature = "local")]
     if let (Some(local), Some(state)) = (builder.backend.as_local(), handle.local_state()) {
@@ -621,6 +721,7 @@ pub(super) async fn apply(
     let mut active_json = handle.active_config_json().map(str::to_owned);
     let (live, session) = live_control(
         &builder.backend,
+        &handle,
         &builder.name,
         status,
         &builder.patch,
@@ -655,12 +756,33 @@ pub(super) async fn apply(
         preflight_mount_changes(&mut builder, &mut plan, status, &config, active.as_ref()).await?;
 
     validate_apply_supported(&plan)?;
-    if ports::requested(&builder.patch) {
-        if handle.local_state().is_none() {
-            return Err(MicrosandboxError::local_only(Operation::SandboxModify));
-        }
-        ports::preflight(&config, active.as_ref(), &builder.patch, status)?;
-    }
+    builder.preflight_ports(&config, active.as_ref(), status)?;
+    let expected_saved = handle.config_json().to_owned();
+    let network_planned = plan.changes.iter().any(|change| {
+        matches!(change, PlannedChange::Config(change) if change.field == "network.policy")
+    });
+    let network_target = if network_planned {
+        builder
+            .patch
+            .network
+            .as_ref()
+            .map(|patch| config.resolve_network_policy(patch))
+            .transpose()?
+    } else {
+        None
+    };
+    // Assemble the single live network request, including the caller-resolved proxy
+    // password, before stopping a VM or issuing any control mutation.
+    let live_network = if restart_required {
+        None
+    } else {
+        network::LiveNetworkRequest::from_plan(
+            &plan,
+            &builder.patch,
+            &config,
+            network_target.as_ref(),
+        )?
+    };
     enum LiveSpecCommit {
         DesiredOnly,
         Catalog,
@@ -1068,19 +1190,95 @@ pub(super) async fn apply(
         let saved_mounts = config.spec.mounts.clone();
         config.apply_modification(&builder.patch);
         config.update_secrets(&builder.patch)?;
+        config.apply_network_settings(&builder.patch)?;
+        if let Some(policy) = &network_target {
+            config.spec.network.policy = Some(policy.clone());
+            config
+                .caller_config_overrides
+                .get_or_insert_with(Default::default)
+                .spec
+                .network
+                .policy = Some(policy.clone());
+        }
         apply_mount_patch_to_config(&mut config, &builder.patch)?;
-        match live_spec_commit {
-            LiveSpecCommit::Runtime {
-                owner,
-                include_exec_defaults,
-            } => {
-                let (Some(active), Some(expected_json)) = (active.as_mut(), active_json.clone())
-                else {
-                    return Err(MicrosandboxError::ControlStateChanged);
-                };
-                active.update_live_settings(&builder.patch);
-                let exec_defaults =
-                    include_exec_defaults.then(|| {
+        if let Some(live_network) = live_network {
+            let control = control_session(&session)?;
+            let active_ref = active
+                .as_mut()
+                .ok_or(MicrosandboxError::ControlStateChanged)?;
+
+            // The runtime applies policy, ports, and settings together or not at all.
+            live_network.send(control, active_ref).await?;
+
+            if matches!(live_spec_commit, LiveSpecCommit::DesiredOnly) {
+                let staged = mem::replace(&mut staged_secrets, StagedManagedSecrets::empty());
+                let control_clone = control.clone();
+                let backend = builder.backend.clone();
+                let active_json_clone = active_json.clone();
+                let expected_saved_clone = expected_saved.clone();
+                let active_clone = active_ref.clone();
+                let config_clone = config.clone();
+                staged
+                    .commit_with(
+                        async move {
+                            let local = backend
+                                .as_local()
+                                .ok_or(MicrosandboxError::ControlStateChanged)?;
+                            let db = local.db().await?;
+                            control_clone
+                                .persist_network_config(
+                                    db.write(),
+                                    active_json_clone.as_deref(),
+                                    &expected_saved_clone,
+                                    &active_clone,
+                                    &config_clone,
+                                )
+                                .await
+                                .map_err(|error| {
+                                    MicrosandboxError::Runtime(format!(
+                                        "network changes are live but could not be saved: {error}; replace the complete live settings to reconcile them, or restart to use the saved configuration"
+                                    ))
+                                })
+                        },
+                        |result| result.is_ok(),
+                    )
+                    .await?;
+                saved_config_json = serde_json::to_string(&config)?;
+                active_json = Some(serde_json::to_string(active_ref)?);
+                staged_committed_to_db = true;
+            } else {
+                persist_active_config(&builder.backend, control, &mut active_json, active_ref)
+                    .await
+                    .map_err(|error| {
+                        MicrosandboxError::Runtime(format!(
+                            "network changes are live but could not be saved: {error}; replace the complete live settings to reconcile them, or restart to use the saved configuration"
+                        ))
+                    })?;
+            }
+        }
+        let network_saved_directly = !restart_required
+            && matches!(live_spec_commit, LiveSpecCommit::DesiredOnly)
+            && plan.changes.iter().any(|change| {
+                matches!(
+                    change,
+                    PlannedChange::Config(change)
+                        if change.disposition == ModificationDisposition::Live
+                            && (change.field == "port" || change.field.starts_with("network."))
+                )
+            });
+        if !network_saved_directly {
+            match live_spec_commit {
+                LiveSpecCommit::Runtime {
+                    owner,
+                    include_exec_defaults,
+                } => {
+                    let (Some(active), Some(expected_json)) =
+                        (active.as_mut(), active_json.clone())
+                    else {
+                        return Err(MicrosandboxError::ControlStateChanged);
+                    };
+                    active.update_live_settings(&builder.patch);
+                    let exec_defaults = include_exec_defaults.then(|| {
                         microsandbox_protocol::labels::ExecDefaultsUpdate {
                             env_set: patched_env(&builder.patch)
                                 .filter(|var| !builder.patch.env_remove.contains(&var.key))
@@ -1092,110 +1290,112 @@ pub(super) async fn apply(
                             }),
                         }
                     });
-                let staged = mem::replace(&mut staged_secrets, StagedManagedSecrets::empty());
-                let session_clone = control_session(&session)?.clone();
-                let stored_state = handle
-                    .local_state()
-                    .ok_or(MicrosandboxError::ControlStateChanged)?
-                    .clone();
-                let config_clone = config.clone();
-                let active_patch = crate::context::local::control::ActiveSpecPatch {
-                    labels_set: builder.patch.labels.iter().cloned().collect(),
-                    labels_remove: builder.patch.labels_remove.clone(),
-                    exec_defaults,
-                };
-                staged
-                    .commit_with(
-                        async move {
-                            session_clone
-                                .update_labels(
-                                    owner,
-                                    &expected_json,
-                                    &stored_state,
+                    let staged = mem::replace(&mut staged_secrets, StagedManagedSecrets::empty());
+                    let session_clone = control_session(&session)?.clone();
+                    let stored_state = handle
+                        .local_state()
+                        .ok_or(MicrosandboxError::ControlStateChanged)?
+                        .clone();
+                    let config_clone = config.clone();
+                    let active_patch = crate::context::local::control::ActiveSpecPatch {
+                        labels_set: builder.patch.labels.iter().cloned().collect(),
+                        labels_remove: builder.patch.labels_remove.clone(),
+                        exec_defaults,
+                    };
+                    staged
+                        .commit_with(
+                            async move {
+                                session_clone
+                                    .update_labels(
+                                        owner,
+                                        &expected_json,
+                                        &stored_state,
+                                        &config_clone,
+                                        active_patch,
+                                    )
+                                    .await
+                                    .map_err(MicrosandboxError::ControlClient)
+                            },
+                            |result| match result {
+                                Ok(()) => true,
+                                Err(error) => should_preserve_staged_after_control_error(error),
+                            },
+                        )
+                        .await?;
+                    staged_committed_to_db = true;
+                }
+                LiveSpecCommit::Catalog => {
+                    let (Some(active), Some(expected_json)) =
+                        (active.as_mut(), active_json.clone())
+                    else {
+                        return Err(MicrosandboxError::ControlStateChanged);
+                    };
+                    active.update_live_settings(&builder.patch);
+                    let active_update = Some(ActiveConfigUpdate {
+                        expected_json,
+                        active_config_json: serde_json::to_string(active)?,
+                    });
+                    let staged = mem::replace(&mut staged_secrets, StagedManagedSecrets::empty());
+                    let backend = builder.backend.clone();
+                    let target = PersistTarget::from_record(&handle)?;
+                    let config_clone = config.clone();
+                    staged
+                        .commit_with(
+                            async move {
+                                persist_config_target(
+                                    &backend,
+                                    &target,
                                     &config_clone,
-                                    active_patch,
+                                    active_update,
+                                    None,
                                 )
                                 .await
-                                .map_err(MicrosandboxError::ControlClient)
-                        },
-                        |result| match result {
-                            Ok(()) => true,
-                            Err(error) => should_preserve_staged_after_control_error(error),
-                        },
-                    )
-                    .await?;
-                staged_committed_to_db = true;
-            }
-            LiveSpecCommit::Catalog => {
-                let (Some(active), Some(expected_json)) = (active.as_mut(), active_json.clone())
-                else {
-                    return Err(MicrosandboxError::ControlStateChanged);
-                };
-                active.update_live_settings(&builder.patch);
-                let active_update = Some(ActiveConfigUpdate {
-                    expected_json,
-                    active_config_json: serde_json::to_string(active)?,
-                });
-                let staged = mem::replace(&mut staged_secrets, StagedManagedSecrets::empty());
-                let backend = builder.backend.clone();
-                let target = PersistTarget::from_record(&handle)?;
-                let config_clone = config.clone();
-                staged
-                    .commit_with(
-                        async move {
-                            persist_config_target(
-                                &backend,
-                                &target,
-                                &config_clone,
-                                active_update,
-                                None,
-                            )
-                            .await
-                        },
-                        |result| result.is_ok(),
-                    )
-                    .await?;
-                staged_committed_to_db = true;
-            }
-            LiveSpecCommit::DesiredOnly => {
-                let staged = mem::replace(&mut staged_secrets, StagedManagedSecrets::empty());
-                let backend = builder.backend.clone();
-                let target = PersistTarget::from_record(&handle)?;
-                let config_clone = config.clone();
-                let saved_mounts_clone = saved_mounts.clone();
-                let active_json_clone = active_json.clone();
-                saved_config_json = staged
-                    .commit_with(
-                        async move {
-                            let expected_state = if restart_required {
-                                ExpectedSandboxState::StoppedForRestart
-                            } else {
-                                ExpectedSandboxState::AsPlanned {
-                                    status,
-                                    active_config_json: active_json_clone.as_deref(),
-                                }
-                            };
-                            persist_desired_config_target(
-                                &backend,
-                                &target,
-                                &config_clone,
-                                &saved_mounts_clone,
-                                expected_state,
-                                transition_timeout,
-                            )
-                            .await
-                        },
-                        |result| result.is_ok(),
-                    )
-                    .await?;
-                staged_committed_to_db = true;
+                            },
+                            |result| result.is_ok(),
+                        )
+                        .await?;
+                    staged_committed_to_db = true;
+                }
+                LiveSpecCommit::DesiredOnly => {
+                    let staged = mem::replace(&mut staged_secrets, StagedManagedSecrets::empty());
+                    let backend = builder.backend.clone();
+                    let target = PersistTarget::from_record(&handle)?;
+                    let config_clone = config.clone();
+                    let saved_mounts_clone = saved_mounts.clone();
+                    let active_json_clone = active_json.clone();
+                    saved_config_json = staged
+                        .commit_with(
+                            async move {
+                                let expected_state = if restart_required {
+                                    ExpectedSandboxState::StoppedForRestart
+                                } else {
+                                    ExpectedSandboxState::AsPlanned {
+                                        status,
+                                        active_config_json: active_json_clone.as_deref(),
+                                    }
+                                };
+                                persist_desired_config_target(
+                                    &backend,
+                                    &target,
+                                    &config_clone,
+                                    &saved_mounts_clone,
+                                    expected_state,
+                                    transition_timeout,
+                                )
+                                .await
+                            },
+                            |result| result.is_ok(),
+                        )
+                        .await?;
+                    staged_committed_to_db = true;
+                }
             }
         }
     }
     if restart_required {
         let backend = &builder.backend;
         let handle = &handle;
-        start_or_restore_inner(
+        Box::pin(start_or_restore_inner(
             backend,
             handle,
             saved_config_json,
@@ -1203,7 +1403,7 @@ pub(super) async fn apply(
             transition_timeout,
             Some(&mut restart_restored_previous),
             |reservations, expected_config| async move {
-                let sandbox = start_after_modify(
+                let sandbox = Box::pin(start_after_modify(
                     backend,
                     handle,
                     restart_mode,
@@ -1212,7 +1412,7 @@ pub(super) async fn apply(
                         disk_reservations: reservations,
                         expected_config: Some(&expected_config),
                     },
-                )
+                ))
                 .await?;
                 // Both the requested start and a successful rollback replace the stopped run.
                 if let Some(refresh) = refresh {
@@ -1220,7 +1420,7 @@ pub(super) async fn apply(
                 }
                 Ok(())
             },
-        )
+        ))
         .await?;
     } else {
         drop(named_volume_locks);
@@ -1370,15 +1570,20 @@ fn build_plan(
         &mut changes,
         &mut conflicts,
     );
-    ports::plan(
+    let mut planner = ModificationPlanner {
+        #[cfg(test)]
+        name: name.clone(),
         status,
         config,
         active,
-        &patch,
+        live,
+        patch: &patch,
         policy,
-        &mut changes,
-        &mut conflicts,
-    );
+        changes,
+        conflicts,
+        warnings,
+    };
+    planner.push_port_changes();
     let saved = secret_settings(config);
     let running_secrets: Option<BTreeMap<String, RunningSecret>> = active.map(|active| {
         secret_settings(active)
@@ -1396,15 +1601,20 @@ fn build_plan(
         secrets: &desired,
         secrets_remove: &patch.secrets_remove,
     });
-    changes.extend(secrets.changes);
-    warnings.extend(secrets.warnings);
+    planner.changes.extend(secrets.changes);
+    planner.warnings.extend(secrets.warnings);
     // Surface the implied TLS enable as its own change rather than flipping
     // a config field invisibly: it keeps the dry-run honest and routes the
     // patch through the restart path, the only way interception can start.
     // Check the post-patch secret set so removals, TLS-identity opt-outs, and
     // mixed secret sets cannot make the plan disagree with persisted state.
-    if secret_patch_requires_tls_enable(config, &patch) {
-        changes.push(spec_change(
+    let explicit_tls_change = patch
+        .network
+        .as_ref()
+        .and_then(|network| network.tls.as_ref())
+        .is_some_and(|tls| !tls.is_empty());
+    if secret_patch_requires_tls_enable(config, &patch) && !explicit_tls_change {
+        planner.changes.push(spec_change(
             TLS_FIELD,
             ChangeKind::Updated,
             Some("interception disabled".to_string()),
@@ -1414,6 +1624,33 @@ fn build_plan(
             TLS_INTERCEPTION_REQUIRES_RESTART,
         ));
     }
+    planner.push_network_changes();
+    if policy == ModificationPolicy::Restart
+        && planner.changes.iter().any(|change| match change {
+            PlannedChange::Config(change) => {
+                change.disposition == ModificationDisposition::RequiresRestart
+            }
+            PlannedChange::Secret(change) => {
+                change.disposition == ModificationDisposition::RequiresRestart
+            }
+        })
+    {
+        for change in &mut planner.changes {
+            // Network edits apply as one unit, so a restart carries all of them.
+            if let PlannedChange::Config(change) = change
+                && (change.field == "port" || change.field.starts_with("network."))
+                && change.disposition == ModificationDisposition::Live
+            {
+                change.disposition = ModificationDisposition::RequiresRestart;
+                change.reason = Some(
+                    "applied when the sandbox restarts; existing TCP connections will close".into(),
+                );
+            }
+        }
+    }
+    let changes = planner.changes;
+    let mut conflicts = planner.conflicts;
+    let warnings = planner.warnings;
     push_resource_conflicts(config, &patch, &mut conflicts);
     push_root_disk_size_conflicts(config, &patch, &mut conflicts);
     push_spec_conflicts(&patch, &mut conflicts);
@@ -1603,6 +1840,7 @@ async fn grow_root_disk_now(
 /// Discover which live-control operations the running sandbox serves.
 async fn live_control(
     backend: &Arc<dyn Context>,
+    handle: &SandboxRecord,
     name: &str,
     status: SandboxStatus,
     patch: &SandboxModificationPatch,
@@ -1613,20 +1851,34 @@ async fn live_control(
         || !patch.env.is_empty()
         || !patch.env_remove.is_empty()
         || patch.workdir.is_some()
+        || ports::requested(patch)
         || patch.root_disk_size_mib.is_some()
         || patch.cpus.is_some()
         || patch.memory_mib.is_some()
         || !patch.secrets.is_empty()
-        || !patch.secrets_remove.is_empty();
+        || !patch.secrets_remove.is_empty()
+        || patch
+            .network
+            .as_ref()
+            .is_some_and(|network| network.has_policy_changes() || network.has_settings_changes());
     if !running_status(status) || !needs_control || policy == ModificationPolicy::NextStart {
         return Ok((LiveControl::default(), None));
     }
     let Some(local) = backend.as_local() else {
         return Ok((LiveControl::default(), None));
     };
+    let Some(selected) = handle.local_state() else {
+        return Ok((LiveControl::default(), None));
+    };
     let Some(session) = local.control_session(name).await? else {
         return Ok((LiveControl::default(), None));
     };
+    let run = local.control_run_identity(name, selected.db_id).await?;
+    if !session.matches_run(run) {
+        return Err(crate::MicrosandboxError::ControlClient(Arc::new(
+            microsandbox_control_client::ControlClientError::RuntimeChanged,
+        )));
+    }
     let caps = session.capabilities();
     Ok((
         LiveControl {
@@ -1634,6 +1886,8 @@ async fn live_control(
             cpu_resize: caps.cpu_resize,
             memory_resize: caps.memory_resize,
             secrets: caps.secrets_update,
+            network: caps.network_modify,
+            guest_trust: caps.network_modify && caps.network_guest_trust,
         },
         Some(session),
     ))
@@ -1767,6 +2021,22 @@ fn build_prospective_config(
     prospective
         .update_secrets(patch)
         .map_err(|error| (Some(secret_plan::SECRET_FIELD), error))?;
+    prospective
+        .apply_network_settings(patch)
+        .map_err(|error| (Some("network"), error))?;
+    if let Some(network) = &patch.network {
+        if network.has_policy_changes() {
+            let policy = config
+                .resolve_network_policy(network)
+                .map_err(|error| (Some("network.policy"), error))?;
+            prospective.spec.network.policy = Some(policy);
+        }
+        if network.has_settings_changes() {
+            prospective
+                .validate_network_settings()
+                .map_err(|error| (Some("network"), error))?;
+        }
+    }
     apply_mount_patch_to_config(&mut prospective, patch)
         .map_err(|error| (Some(MOUNT_FIELD), error))?;
 
@@ -5794,6 +6064,7 @@ mod tests {
                 cpu_resize: true,
                 memory_resize: true,
                 secrets: false,
+                ..Default::default()
             },
             false,
             patch.clone(),
@@ -7174,6 +7445,7 @@ mod tests {
                     cpu_resize: live_memory_supported,
                     memory_resize: live_memory_supported,
                     secrets: false,
+                    ..Default::default()
                 },
                 false,
                 patch.clone(),
@@ -7208,6 +7480,7 @@ mod tests {
                     cpu_resize,
                     memory_resize,
                     secrets: false,
+                    ..Default::default()
                 },
                 false,
                 SandboxModificationPatch {
@@ -7250,6 +7523,7 @@ mod tests {
                 cpu_resize: true,
                 memory_resize: true,
                 secrets: false,
+                ..Default::default()
             },
             false,
             patch.clone(),
@@ -7596,6 +7870,7 @@ mod tests {
                 cpu_resize: true,
                 memory_resize: true,
                 secrets: true,
+                ..Default::default()
             },
             false,
             patch.clone(),
@@ -7653,6 +7928,7 @@ mod tests {
                         cpu_resize: false,
                         memory_resize: false,
                         secrets: false,
+                        ..Default::default()
                     },
                     false,
                     SandboxModificationPatch {
@@ -12111,6 +12387,7 @@ mod tests {
                 cpu_resize: false,
                 memory_resize: false,
                 secrets: true,
+                ..Default::default()
             },
             false,
             patch,
@@ -12139,6 +12416,7 @@ mod tests {
                 cpu_resize: false,
                 memory_resize: false,
                 secrets: true,
+                ..Default::default()
             },
             false,
             removal_patch,
@@ -12173,6 +12451,7 @@ mod tests {
                 cpu_resize: false,
                 memory_resize: false,
                 secrets: true,
+                ..Default::default()
             },
             false,
             patch,
@@ -12211,6 +12490,7 @@ mod tests {
                 cpu_resize: false,
                 memory_resize: false,
                 secrets: true,
+                ..Default::default()
             },
             false,
             patch,
@@ -12946,6 +13226,7 @@ mod tests {
                 cpu_resize: false,
                 memory_resize: false,
                 secrets: true,
+                ..Default::default()
             },
             false,
             patch.clone(),
@@ -13023,6 +13304,7 @@ mod tests {
                 cpu_resize: false,
                 memory_resize: false,
                 secrets: true,
+                ..Default::default()
             },
             false,
             patch.clone(),
@@ -13078,6 +13360,7 @@ mod tests {
                 cpu_resize: false,
                 memory_resize: false,
                 secrets: true,
+                ..Default::default()
             },
             false,
             patch.clone(),
@@ -13101,6 +13384,7 @@ mod tests {
                 cpu_resize: false,
                 memory_resize: false,
                 secrets: true,
+                ..Default::default()
             },
             false,
             removal_patch.clone(),
@@ -13559,5 +13843,930 @@ mod tests {
         assert!(!should_preserve_staged_after_control_error(
             &MicrosandboxError::ControlClient(Arc::new(ControlClientError::UnsupportedMode))
         ));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn nested_network_edits_accumulate_and_preserve_existing_rules() {
+        use crate::{NetworkAction, NetworkRule};
+
+        let mut config = SandboxConfig::default();
+        let existing = microsandbox_types::Rule {
+            direction: microsandbox_types::Direction::Egress,
+            destination: microsandbox_types::Destination::Domain("existing.example".into()),
+            protocols: vec![],
+            ports: vec![],
+            action: microsandbox_types::Action::Allow,
+        };
+        config.spec.network.policy = Some(microsandbox_types::NetworkPolicy {
+            rules: vec![existing.clone()],
+            default_egress: microsandbox_types::Action::Allow,
+            default_ingress: microsandbox_types::Action::Deny,
+        });
+
+        let temp = tempdir().unwrap();
+        let backend: Arc<dyn Context> = Arc::new(
+            crate::test_support::local_backend_builder(temp.path())
+                .build()
+                .unwrap(),
+        );
+        let builder = SandboxModificationBuilder::new(backend, "test")
+            .network(|n| n.default_egress(NetworkAction::Deny))
+            .network(|n| n.add_rule(NetworkRule::allow_dns()));
+        let policy = config
+            .resolve_network_policy(builder.patch.network.as_ref().unwrap())
+            .unwrap();
+
+        assert_eq!(policy.default_egress, microsandbox_types::Action::Deny);
+        assert_eq!(policy.default_ingress, microsandbox_types::Action::Deny);
+        assert_eq!(
+            policy.rules,
+            vec![existing, NetworkRule::allow_dns().into()]
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn network_policy_uses_restart_for_old_runtimes_and_combined_changes() {
+        let config = SandboxConfig::default();
+        for (live_policy, other_restart_change) in [(true, true), (false, false)] {
+            let plan = build_plan(
+                "api".into(),
+                SandboxStatus::Running,
+                &config,
+                Some(&config),
+                LiveControl {
+                    network: live_policy,
+                    ..Default::default()
+                },
+                false,
+                SandboxModificationPatch {
+                    max_cpus: other_restart_change.then_some(config.spec.resources.max_cpus + 1),
+                    network: Some(microsandbox_types::modify::NetworkModification {
+                        default_ingress: Some(microsandbox_types::Action::Deny),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ModificationPolicy::Restart,
+            );
+            assert!(plan.conflicts.is_empty());
+            validate_apply_supported(&plan)
+                .expect("explicit restart should allow the policy change");
+            assert!(plan_requires_restart(&plan));
+            let network = plan
+                .changes
+                .iter()
+                .find_map(|change| match change {
+                    PlannedChange::Config(change) if change.field == "network.policy" => {
+                        Some(change)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                network.disposition,
+                ModificationDisposition::RequiresRestart
+            );
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn network_policy_restart_preserves_pending_rules_without_an_active_match() {
+        let active = SandboxConfig::default();
+        let mut saved = active.clone();
+        let pending: microsandbox_types::Rule = serde_json::from_value(serde_json::json!({
+            "direction": "egress", "destination": {"domain": "a.example"},
+            "protocols": [], "ports": [], "action": "allow"
+        }))
+        .unwrap();
+        let added: microsandbox_types::Rule = serde_json::from_value(serde_json::json!({
+            "direction": "egress", "destination": {"domain": "b.example"},
+            "protocols": [], "ports": [], "action": "allow"
+        }))
+        .unwrap();
+        let mut saved_policy = saved.effective_network_policy().unwrap();
+        saved_policy.rules.push(pending.clone());
+        saved.spec.network.policy = Some(saved_policy.clone());
+
+        for recorded in [Some(&active), None] {
+            for live in [false, true] {
+                for additions in [vec![added.clone()], Vec::new()] {
+                    let mut expected = saved_policy.clone();
+                    expected.rules.extend(additions.clone());
+                    for mode in [ModificationPolicy::Restart, ModificationPolicy::NoRestart] {
+                        let plan = build_plan(
+                            "api".into(),
+                            SandboxStatus::Running,
+                            &saved,
+                            recorded,
+                            LiveControl {
+                                network: live,
+                                ..Default::default()
+                            },
+                            false,
+                            SandboxModificationPatch {
+                                network: Some(microsandbox_types::modify::NetworkModification {
+                                    rules_add: additions.clone(),
+                                    default_ingress: Some(saved_policy.default_ingress),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            mode,
+                        );
+                        if mode == ModificationPolicy::NoRestart {
+                            assert!(validate_apply_supported(&plan).is_err());
+                            continue;
+                        }
+                        validate_apply_supported(&plan)
+                            .expect("restart must accept saved policy edits");
+                        assert!(plan_requires_restart(&plan));
+                        let change = plan
+                            .changes
+                            .iter()
+                            .find_map(|change| match change {
+                                PlannedChange::Config(change)
+                                    if change.field == "network.policy" =>
+                                {
+                                    Some(change)
+                                }
+                                _ => None,
+                            })
+                            .unwrap();
+                        let after: microsandbox_types::NetworkPolicy =
+                            serde_json::from_str(change.after.as_deref().unwrap()).unwrap();
+                        assert_eq!(after, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn network_settings_preserve_omissions_and_reject_invalid_updates_before_persisting() {
+        let temp = tempdir().unwrap();
+        let backend: Arc<dyn Context> = Arc::new(
+            LocalContext::builder()
+                .config_path(temp.path().join("config.json"))
+                .managed_config_path(temp.path().join("managed.json"))
+                .home(temp.path())
+                .build()
+                .unwrap(),
+        );
+        let pools = backend.as_local().unwrap().db().await.unwrap();
+        let mut current = SandboxConfig::default();
+        current.spec.name = "network-settings".into();
+        current.spec.network.ports = serde_json::from_value(serde_json::json!([
+            {"host_port": 18080, "guest_port": 80, "host_bind": "127.0.0.1", "protocol": "tcp"}
+        ]))
+        .unwrap();
+        current.spec.network.dns = Some(microsandbox_types::DnsConfig {
+            nameservers: vec!["1.1.1.1".into()],
+            rebind_protection: false,
+            query_timeout_ms: 5000,
+        });
+        current.spec.network.interface = Some(microsandbox_types::InterfaceOverrides {
+            mtu: Some(1400),
+            mac: Some([2, 0, 0, 0, 0, 1]),
+            ..Default::default()
+        });
+        current.spec.network.max_tcp_connections = Some(40);
+        current.spec.network.http.deny_message = Some("old message".into());
+        current.caller_config_overrides = Some(Box::new(
+            crate::SandboxConfigPatch::from_present_fields(current.clone()),
+        ));
+        let model = sandbox_entity::ActiveModel {
+            name: Set(current.spec.name.clone()),
+            config: Set(serde_json::to_string(&current).unwrap()),
+            caller_config_overrides: Set(current
+                .caller_config_overrides_json(&serde_json::to_string(&current).unwrap())
+                .unwrap()),
+            active_config: Set(None),
+            status: Set(SandboxStatus::Stopped),
+            ephemeral: Set(false),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+        let patch: SandboxModificationPatch = serde_json::from_value(serde_json::json!({
+            "network": {"enabled": false, "default_egress": "allow", "dns": {"query_timeout_ms": 7000}, "max_tcp_connections": null,
+                "http": {"deny_message": null}}
+        }))
+        .unwrap();
+        let plan = SandboxModificationBuilder::new(backend.clone(), &current.spec.name)
+            .with_patch(patch)
+            .network(|network| network.interface(|interface| interface.clear_mtu()))
+            .apply()
+            .await
+            .unwrap();
+        assert!(plan.applied);
+        assert!(
+            plan.changes
+                .iter()
+                .all(|change| matches!(change, PlannedChange::Config(change)
+                    if change.disposition == ModificationDisposition::NextStart))
+        );
+        let row = sandbox_entity::Entity::find_by_id(model.id)
+            .one(pools.read())
+            .await
+            .unwrap()
+            .unwrap();
+        let saved: SandboxConfig = serde_json::from_str(&row.config).unwrap();
+        assert!(!saved.spec.network.enabled);
+        assert_eq!(
+            saved.effective_network_policy().unwrap().default_egress,
+            microsandbox_types::Action::Allow
+        );
+        let dns = saved.spec.network.dns.as_ref().unwrap();
+        assert_eq!(dns.query_timeout_ms, 7000);
+        assert_eq!(dns.nameservers, ["1.1.1.1"]);
+        assert!(!dns.rebind_protection);
+        assert!(saved.spec.network.max_tcp_connections.is_none());
+        let interface = saved.spec.network.interface.as_ref().unwrap();
+        assert!(interface.mtu.is_none());
+        assert_eq!(interface.mac, Some([2, 0, 0, 0, 0, 1]));
+        assert!(saved.spec.network.http.deny_message.is_none());
+        let reloaded =
+            SandboxConfig::from_stored(&row.config, row.caller_config_overrides.as_deref())
+                .unwrap();
+        let overrides = &reloaded
+            .caller_config_overrides
+            .as_ref()
+            .unwrap()
+            .spec
+            .network;
+        assert_eq!(overrides.dns.as_ref().unwrap().query_timeout_ms, Some(7000));
+        assert!(overrides.max_tcp_connections.is_none());
+        assert!(overrides.interface.as_ref().unwrap().mtu.is_none());
+        assert!(overrides.http.deny_message.is_none());
+        assert_eq!(saved.spec.network.ports[0].host_port, 18080);
+        assert!(row.active_config.is_none());
+
+        for network in [
+            serde_json::json!({"enabled": true, "ports_add": [{"host_port": 18080, "guest_port": 81, "host_bind": "127.0.0.1"}]}),
+            serde_json::json!({"enabled": true, "ports_add": [{"host_port": 18080, "guest_port": 81, "host_bind": "0.0.0.0"}]}),
+            serde_json::json!({"nat64_prefixes": ["64:ff9b::/64"]}),
+            serde_json::json!({"interface": {"ipv4_pool": "10.0.0.0/31"}}),
+            serde_json::json!({"tcp_accept_queue_size": 0}),
+            serde_json::json!({"outbound_proxy": {"protocol": "socks5", "address": "127.0.0.1:1080", "credentials": {"username": "", "password": {"kind": "env", "var": "PROXY_PASSWORD"}}}}),
+            serde_json::json!({"rate_limiter": {"egress": {"bandwidth": {"size": 0, "refill_time_ms": 1000}}}}),
+            serde_json::json!({"ports_replace": [], "ports_add": []}),
+            serde_json::json!({"ports_remove": [{"host_port": 80, "guest_port": 80, "host_bind": "not-an-address"}]}),
+        ] {
+            let patch = serde_json::from_value(serde_json::json!({"network": network})).unwrap();
+            assert!(
+                SandboxModificationBuilder::new(backend.clone(), &current.spec.name)
+                    .with_patch(patch)
+                    .apply()
+                    .await
+                    .is_err()
+            );
+            let unchanged = sandbox_entity::Entity::find_by_id(model.id)
+                .one(pools.read())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(unchanged.config, row.config);
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn network_settings_use_boot_dispositions_and_preserve_live_policy_behavior() {
+        let saved = SandboxConfig::default();
+        let noop: SandboxModificationPatch =
+            serde_json::from_value(serde_json::json!({"network": {
+                "dns": {"query_timeout_ms": 5000}, "tls": {"cache": {}},
+                "rate_limiter": {"egress": {}}, "interface": {}
+            }}))
+            .unwrap();
+        let plan = build_plan(
+            "test".into(),
+            SandboxStatus::Running,
+            &saved,
+            Some(&saved),
+            LiveControl::default(),
+            false,
+            noop,
+            ModificationPolicy::NoRestart,
+        );
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+        let clear_absent: SandboxModificationPatch =
+            serde_json::from_value(serde_json::json!({"network": {
+                "rate_limiter": {"egress": {"bandwidth": null}}
+            }}))
+            .unwrap();
+        let plan = build_plan(
+            "test".into(),
+            SandboxStatus::Running,
+            &saved,
+            Some(&saved),
+            LiveControl::default(),
+            false,
+            clear_absent,
+            ModificationPolicy::NoRestart,
+        );
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+        let rate_patch: SandboxModificationPatch = serde_json::from_value(serde_json::json!({"network": {
+            "rate_limiter": {"egress": {"bandwidth": {"size": 1024, "refill_time_ms": 1000}}, "ingress": {}}
+        }}))
+        .unwrap();
+        let plan = build_plan(
+            "test".into(),
+            SandboxStatus::Stopped,
+            &saved,
+            None,
+            LiveControl::default(),
+            false,
+            rate_patch,
+            ModificationPolicy::NoRestart,
+        );
+        assert!(
+            plan.conflicts.is_empty(),
+            "empty sibling patch must be ignored: {:?}",
+            plan.conflicts
+        );
+        let secret_config = config_with_secret("API_KEY", SECRET_SENTINEL);
+        let disable_tls: SandboxModificationPatch =
+            serde_json::from_value(serde_json::json!({"network": {"tls": {"enabled": false}}}))
+                .unwrap();
+        let plan = build_plan(
+            "test".into(),
+            SandboxStatus::Running,
+            &secret_config,
+            Some(&secret_config),
+            LiveControl::default(),
+            false,
+            disable_tls,
+            ModificationPolicy::Restart,
+        );
+        assert!(!plan.conflicts.is_empty());
+        assert!(
+            !serde_json::to_string(&plan)
+                .unwrap()
+                .contains(SECRET_SENTINEL)
+        );
+
+        // DNS applies in place on a running sandbox; enabling or disabling the NIC restarts.
+        use ModificationDisposition::{Live, NextStart, RequiresRestart, Unsupported};
+        for (status, policy, dns, enabled) in [
+            (
+                SandboxStatus::Stopped,
+                ModificationPolicy::NoRestart,
+                NextStart,
+                NextStart,
+            ),
+            (
+                SandboxStatus::Running,
+                ModificationPolicy::NextStart,
+                NextStart,
+                NextStart,
+            ),
+            (
+                SandboxStatus::Running,
+                ModificationPolicy::Restart,
+                Live,
+                RequiresRestart,
+            ),
+            (
+                SandboxStatus::Running,
+                ModificationPolicy::NoRestart,
+                Live,
+                RequiresRestart,
+            ),
+            (
+                SandboxStatus::Starting,
+                ModificationPolicy::Restart,
+                Unsupported,
+                Unsupported,
+            ),
+        ] {
+            for (field, disposition, network) in [
+                (
+                    "network.dns",
+                    dns,
+                    serde_json::json!({"dns": {"query_timeout_ms": 1234}, "default_egress": "allow"}),
+                ),
+                (
+                    "network.enabled",
+                    enabled,
+                    serde_json::json!({"enabled": false, "default_egress": "allow"}),
+                ),
+            ] {
+                let patch: SandboxModificationPatch =
+                    serde_json::from_value(serde_json::json!({"network": network})).unwrap();
+                let plan = build_plan(
+                    "test".into(),
+                    status,
+                    &saved,
+                    Some(&saved),
+                    LiveControl {
+                        network: true,
+                        ..Default::default()
+                    },
+                    false,
+                    patch,
+                    policy,
+                );
+                assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+                assert!(
+                    plan.changes
+                        .iter()
+                        .any(|change| matches!(change, PlannedChange::Config(change)
+                            if change.field == field && change.disposition == disposition)),
+                    "{field} under {status:?}/{policy:?}: {:?}",
+                    plan.changes
+                );
+                // A restart carries every network edit; nothing is half-applied live.
+                if disposition == RequiresRestart && policy == ModificationPolicy::Restart {
+                    assert!(
+                        !plan
+                            .changes
+                            .iter()
+                            .any(|change| matches!(change, PlannedChange::Config(change)
+                                if change.disposition == Live))
+                    );
+                }
+                assert_eq!(
+                    validate_apply_supported(&plan).is_ok(),
+                    match disposition {
+                        NextStart | Live => true,
+                        RequiresRestart => policy == ModificationPolicy::Restart,
+                        _ => false,
+                    }
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn multi_tenant_plans_reject_host_owned_network_edits() {
+        let mut sandbox = SandboxConfig::default();
+        sandbox.spec.deployment_profile = microsandbox_types::DeploymentProfile::MultiTenant;
+        for edit in [
+            serde_json::json!({"tls":{"upstream_ca_cert":["host.pem"]}}),
+            serde_json::json!({"tls":{"intercept_ca":{"key_path":"host.key"}}}),
+            serde_json::json!({"tls":{"scoped_upstream_ca_cert":[{"pattern":"example.org","path":"host.pem"}]}}),
+            serde_json::json!({"dns":{"rebind_protection":false}}),
+            serde_json::json!({"nat64_prefixes":["fd00::/96"]}),
+            serde_json::json!({"trust_host_cas":true}),
+        ] {
+            let patch: SandboxModificationPatch =
+                serde_json::from_value(serde_json::json!({"network": edit})).unwrap();
+            for policy in [ModificationPolicy::NoRestart, ModificationPolicy::NextStart] {
+                let plan = build_plan(
+                    "test".into(),
+                    SandboxStatus::Running,
+                    &sandbox,
+                    Some(&sandbox),
+                    LiveControl {
+                        network: true,
+                        guest_trust: true,
+                        ..Default::default()
+                    },
+                    false,
+                    patch.clone(),
+                    policy,
+                );
+                assert!(
+                    validate_apply_supported(&plan).is_err(),
+                    "{edit}: {policy:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn live_dns_edit_leaves_deferred_ports_and_mtu_pending() {
+        let active = SandboxConfig::default();
+        let mut saved = active.clone();
+        let deferred: SandboxModificationPatch = serde_json::from_value(serde_json::json!({"network": {
+            "interface": {"mtu": 1400}, "ports_replace": [
+                {"host_port": 8080, "guest_port": 80, "host_bind": "127.0.0.1", "protocol": "tcp"}
+            ]
+        }}))
+        .unwrap();
+        saved.apply_network_settings(&deferred).unwrap();
+        let edit: SandboxModificationPatch = serde_json::from_value(
+            serde_json::json!({"network":{"dns":{"query_timeout_ms": 7000}}}),
+        )
+        .unwrap();
+        let plan = build_plan(
+            "test".into(),
+            SandboxStatus::Running,
+            &saved,
+            Some(&active),
+            LiveControl {
+                network: true,
+                ..Default::default()
+            },
+            false,
+            edit,
+            ModificationPolicy::NoRestart,
+        );
+        assert!(plan.conflicts.is_empty());
+        assert!(
+            matches!(plan.changes.as_slice(), [PlannedChange::Config(change)]
+                if change.field == "network.dns" && change.disposition == ModificationDisposition::Live),
+            "{:?}",
+            plan.changes
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn pending_network_settings_can_be_activated_without_changing_saved_values() {
+        let mut active = SandboxConfig::default();
+        active.spec.network.ports = serde_json::from_value(serde_json::json!([
+            {"host_port": 8080, "guest_port": 80, "host_bind": "127.0.0.1", "protocol": "tcp"},
+            {"host_port": 8081, "guest_port": 81, "host_bind": "127.0.0.1", "protocol": "tcp"}
+        ]))
+        .unwrap();
+        for network in [
+            serde_json::json!({"dns": {"query_timeout_ms": 7000}}),
+            serde_json::json!({"ports_replace": [
+                {"host_port": 8080, "guest_port": 3000, "host_bind": "127.0.0.1", "protocol": "tcp"},
+                {"host_port": 8082, "guest_port": 82, "host_bind": "127.0.0.1", "protocol": "tcp"}
+            ]}),
+        ] {
+            let patch: SandboxModificationPatch =
+                serde_json::from_value(serde_json::json!({"network": network})).unwrap();
+            let mut saved = active.clone();
+            saved.apply_network_settings(&patch).unwrap();
+
+            for policy in [
+                ModificationPolicy::Restart,
+                ModificationPolicy::NoRestart,
+                ModificationPolicy::NextStart,
+            ] {
+                let plan = build_plan(
+                    "pending-settings".into(),
+                    SandboxStatus::Running,
+                    &saved,
+                    Some(&active),
+                    LiveControl::default(),
+                    false,
+                    patch.clone(),
+                    policy,
+                );
+                assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+                if policy == ModificationPolicy::NextStart {
+                    assert!(plan.changes.is_empty(), "repeated saves should be no-ops");
+                    continue;
+                }
+                assert!(
+                    plan_requires_restart(&plan),
+                    "pending settings must activate under {policy:?}"
+                );
+                assert_eq!(
+                    validate_apply_supported(&plan).is_ok(),
+                    policy == ModificationPolicy::Restart
+                );
+                if network.get("ports_replace").is_some() {
+                    let rows: Vec<_> = plan
+                        .changes
+                        .iter()
+                        .filter_map(|change| match change {
+                            PlannedChange::Config(change) if change.field == "network.ports" => {
+                                Some((
+                                    change.change,
+                                    change.before.as_deref(),
+                                    change.after.as_deref(),
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        rows,
+                        vec![
+                            (
+                                ChangeKind::Updated,
+                                Some("127.0.0.1:8080:80/tcp"),
+                                Some("127.0.0.1:8080:3000/tcp")
+                            ),
+                            (ChangeKind::Added, None, Some("127.0.0.1:8082:82/tcp")),
+                            (ChangeKind::Removed, Some("127.0.0.1:8081:81/tcp"), None),
+                        ]
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn network_settings_report_the_combined_target_and_reject_unknown_fields() {
+        for network in [
+            serde_json::json!({"dns_typo": {}}),
+            serde_json::json!({"dns": {"timeout_typo": 1}}),
+        ] {
+            assert!(
+                serde_json::from_value::<SandboxModificationPatch>(
+                    serde_json::json!({"network": network})
+                )
+                .is_err()
+            );
+        }
+        let saved = config_with_plain_http_secret_and_tls_disabled("API_KEY", SECRET_SENTINEL);
+        let patch: SandboxModificationPatch = serde_json::from_value(serde_json::json!({
+            "network": {"tls": {"bypass": ["example.com"]}},
+            "secrets": [{"name": "API_KEY", "require_tls_identity": true}]
+        }))
+        .unwrap();
+        let plan = build_plan(
+            "test".into(),
+            SandboxStatus::Stopped,
+            &saved,
+            None,
+            LiveControl::default(),
+            false,
+            patch,
+            ModificationPolicy::NoRestart,
+        );
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+        let tls: Vec<_> = plan
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                PlannedChange::Config(change) if change.field == "network.tls" => Some(change),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tls.len(), 1);
+        let after: serde_json::Value =
+            serde_json::from_str(tls[0].after.as_ref().unwrap()).unwrap();
+        assert_eq!(after["enabled"], true);
+        assert_eq!(after["bypass"], serde_json::json!(["example.com"]));
+        assert!(
+            !serde_json::to_string(&plan)
+                .unwrap()
+                .contains(SECRET_SENTINEL)
+        );
+    }
+
+    #[cfg(all(feature = "net", unix))]
+    #[test]
+    fn network_modification_pins_only_new_tls_paths() {
+        const CHILD: &str = "MSB_MODIFY_TLS_PATHS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sandbox::modify::local::tests::network_modification_pins_only_new_tls_paths",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let created = base.join("created");
+        let modified = base.join("modified");
+        let consumed = base.join("consumed");
+        for dir in [&created, &modified, &consumed] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::create_dir_all(modified.join("actual/child")).unwrap();
+        std::os::unix::fs::symlink(modified.join("actual/child"), modified.join("link")).unwrap();
+        std::env::set_current_dir(&created).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let backend: Arc<dyn Context> = Arc::new(
+                LocalContext::builder()
+                    .home(base.join("home"))
+                    .config_path(base.join("config.json"))
+                    .managed_config_path(base.join("managed.json"))
+                    .build()
+                    .unwrap(),
+            );
+            let pools = backend.as_local().unwrap().db().await.unwrap();
+            let mut current = SandboxConfig::default();
+            current.spec.name = "tls-paths".into();
+            let mut tls = microsandbox_types::TlsConfig::default();
+            tls.intercept_ca.cert_path = Some("legacy-cert.pem".into());
+            tls.intercept_ca.key_path = Some("legacy-key.pem".into());
+            current.spec.network.tls = Some(tls);
+            let model = sandbox_entity::ActiveModel {
+                name: Set(current.spec.name.clone()),
+                config: Set(serde_json::to_string(&current).unwrap()),
+                status: Set(SandboxStatus::Stopped),
+                ephemeral: Set(false),
+                ..Default::default()
+            }
+            .insert(pools.write())
+            .await
+            .unwrap();
+            std::env::set_current_dir(&modified).unwrap();
+            let patch: SandboxModificationPatch = serde_json::from_value(serde_json::json!({"network": {"tls": {
+                "intercept_ca": {"cert_path": "link/../missing-cert.pem"},
+                "upstream_ca_cert": ["missing-upstream.pem"],
+                "scoped_upstream_ca_cert": [{"pattern": "example.com", "path": "missing-scoped.pem"}]
+            }}}))
+            .unwrap();
+            let builder =
+                SandboxModificationBuilder::new(backend.clone(), &current.spec.name)
+                    .with_patch(patch);
+            let plan = builder.clone().dry_run().await.unwrap();
+            let after = plan
+                .changes
+                .iter()
+                .find_map(|change| match change {
+                    PlannedChange::Config(change) if change.field == "network.tls" => {
+                        change.after.as_ref()
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let after: serde_json::Value = serde_json::from_str(after).unwrap();
+            assert_eq!(
+                after["intercept_ca"]["cert_path"],
+                modified.join("link/../missing-cert.pem").to_str().unwrap()
+            );
+            builder.apply().await.unwrap();
+            std::env::set_current_dir(&consumed).unwrap();
+            let row = sandbox_entity::Entity::find_by_id(model.id)
+                .one(pools.read())
+                .await
+                .unwrap()
+                .unwrap();
+            let saved: SandboxConfig = serde_json::from_str(&row.config).unwrap();
+            let tls = saved.spec.network.tls.unwrap();
+            assert_eq!(
+                tls.intercept_ca.cert_path.unwrap().as_os_str(),
+                modified.join("link/../missing-cert.pem").as_os_str()
+            );
+            assert_eq!(
+                tls.intercept_ca.key_path.unwrap().as_os_str(),
+                "legacy-key.pem"
+            );
+            assert_eq!(
+                tls.upstream_ca_cert,
+                [modified.join("missing-upstream.pem")]
+            );
+            assert_eq!(
+                tls.scoped_upstream_ca_cert[0].path,
+                modified.join("missing-scoped.pem")
+            );
+        });
+        std::env::set_current_dir(&base).unwrap();
+    }
+
+    #[test]
+    fn network_edits_survive_config_rebuild() {
+        for (edit, expected) in [
+            (
+                serde_json::json!({"ports_replace": []}),
+                serde_json::json!({"ports": []}),
+            ),
+            (
+                serde_json::json!({"secret_violation_action": "block"}),
+                serde_json::json!({"secrets": {"violation_action": "block"}}),
+            ),
+            (
+                serde_json::json!({"outbound_proxy": null}),
+                serde_json::json!({"outbound_proxy": null}),
+            ),
+        ] {
+            let mut current = config(2, 1024);
+            current.spec.image = RootfsSource::oci("alpine");
+            current.spec.network.ports = serde_json::from_value(serde_json::json!([
+                {"host_port": 18080, "guest_port": 80, "host_bind": "127.0.0.1", "protocol": "tcp"}
+            ]))
+            .unwrap();
+            current.spec.network.outbound_proxy =
+                Some(microsandbox_types::OutboundProxy::HttpConnect {
+                    address: "127.0.0.1:3128".into(),
+                    credentials: None,
+                });
+            current.spec.network.secrets = Some(Default::default());
+            current.caller_config_overrides = Some(Box::new(
+                crate::SandboxConfigPatch::from_present_fields(current.clone()),
+            ));
+            let patch = serde_json::from_value(serde_json::json!({"network": edit})).unwrap();
+            current.apply_network_settings(&patch).unwrap();
+            let resolved = serde_json::to_string(&current).unwrap();
+            let overrides = current
+                .caller_config_overrides_json(&resolved)
+                .unwrap()
+                .unwrap();
+            let loaded = SandboxConfig::from_stored(&resolved, Some(&overrides)).unwrap();
+            let defaults = crate::config::layers::BackendConfig::new(
+                serde_json::from_value(serde_json::json!({"sandbox_defaults": {
+                    "outbound_proxy": {"protocol": "http_connect", "address": "127.0.0.1:8080"}
+                }}))
+                .unwrap(),
+                Default::default(),
+            );
+            let rebuilt = crate::sandbox::SandboxBuilder::from(loaded)
+                .finish(Some(&defaults), None)
+                .unwrap();
+            let actual = serde_json::to_value(&rebuilt.spec.network).unwrap();
+            for (key, value) in expected.as_object().unwrap() {
+                if key == "secrets" {
+                    assert_eq!(
+                        actual[key]["violation_action"], value["violation_action"],
+                        "{edit}"
+                    );
+                } else {
+                    assert_eq!(&actual[key], value, "{edit}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_modify_handle_cannot_plan_or_change_a_replacement() {
+        let temp = tempdir().unwrap();
+        let backend: Arc<dyn Context> = Arc::new(
+            LocalContext::builder()
+                .config_path(temp.path().join("config.json"))
+                .managed_config_path(temp.path().join("managed.json"))
+                .home(temp.path().join("home"))
+                .build()
+                .unwrap(),
+        );
+        let pools = backend.as_local().unwrap().db().await.unwrap();
+        let config = config(1, 512);
+        let json = serde_json::to_string(&config).unwrap();
+        let original = sandbox_entity::ActiveModel {
+            name: Set(config.spec.name.clone()),
+            config: Set(json.clone()),
+            status: Set(SandboxStatus::Stopped),
+            ephemeral: Set(false),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+        let old = backend.sandboxes().get(&config.spec.name).await.unwrap();
+        let prepared = old.modify().label("owner", "stale");
+        sandbox_entity::Entity::delete_by_id(original.id)
+            .exec(pools.write())
+            .await
+            .unwrap();
+        let replacement = sandbox_entity::ActiveModel {
+            id: Set(original.id + 1),
+            name: Set(config.spec.name.clone()),
+            config: Set(json.clone()),
+            status: Set(SandboxStatus::Stopped),
+            ephemeral: Set(false),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+
+        for result in [
+            prepared.clone().dry_run().await,
+            prepared.apply().await,
+            old.modify().label("owner", "stale").apply().await,
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::MicrosandboxError::SandboxReplaced { .. })
+                ),
+                "{result:?}"
+            );
+        }
+        let unchanged = sandbox_entity::Entity::find_by_id(replacement.id)
+            .one(pools.read())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.config, json);
+
+        let current = backend.sandboxes().get(&config.spec.name).await.unwrap();
+        current
+            .modify()
+            .label("owner", "current")
+            .apply()
+            .await
+            .unwrap();
+        let updated = sandbox_entity::Entity::find_by_id(replacement.id)
+            .one(pools.read())
+            .await
+            .unwrap()
+            .unwrap();
+        let updated: SandboxConfig = serde_json::from_str(&updated.config).unwrap();
+        assert_eq!(
+            updated.spec.labels.get("owner").map(String::as_str),
+            Some("current")
+        );
     }
 }

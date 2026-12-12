@@ -569,9 +569,9 @@ impl Sandbox {
         env.spawn_future(async move {
             let builder = {
                 let sb = inner.get().await.ok_or_else(consumed_error)?;
-                configure_modify(sb.modify(), options.as_ref())?
+                sb.modify()
             };
-            run_modify(builder, modify_dry_run(options.as_ref())).await
+            options.unwrap_or_default().run(builder).await
         })
     }
 
@@ -588,9 +588,9 @@ impl Sandbox {
         env.spawn_future(async move {
             let builder = {
                 let sb = inner.get().await.ok_or_else(consumed_error)?;
-                configure_modify(sb.modify(), options.as_ref())?
+                sb.modify()
             };
-            crate::resize::run_modify_tracked(builder, modify_dry_run(options.as_ref())).await
+            options.unwrap_or_default().run_tracked(builder).await
         })
     }
 
@@ -1343,8 +1343,8 @@ pub fn sandbox_touch_result_to_js(
     }
 }
 
-/// Anchor relative `bind` and `disk` mount paths for a local backend while still
-/// on the calling thread, before the modification runs on the async runtime.
+/// Anchor relative host paths (mounts and TLS certificates/keys) for a local backend
+/// while still on the calling thread, before the modification runs on the async runtime.
 pub(crate) fn capture_modify_host_paths(
     options: &mut Option<SandboxModifyOptions>,
     local: bool,
@@ -1352,130 +1352,28 @@ pub(crate) fn capture_modify_host_paths(
     if !local {
         return Ok(());
     }
-    let mounts = options.as_mut().and_then(|options| options.mounts.as_mut());
-    for mount in mounts.into_iter().flatten() {
-        mount.capture_local_host_path()?;
+    let Some(options) = options.as_mut() else {
+        return Ok(());
+    };
+    if let Some(mounts) = options.mounts.as_mut() {
+        for mount in mounts {
+            mount.capture_local_host_path()?;
+        }
+    }
+    if let Some(network) = options.network.as_mut() {
+        network.capture_local_host_paths()?;
     }
     Ok(())
 }
 
-/// Inject the modify options into a core modification builder.
-///
-/// Map entries are sorted so repeated calls with the same options produce the
-/// same patch (and therefore the same plan ordering).
-pub(crate) fn configure_modify(
-    builder: microsandbox::sandbox::SandboxModificationBuilder,
-    options: Option<&SandboxModifyOptions>,
-) -> Result<microsandbox::sandbox::SandboxModificationBuilder> {
-    use microsandbox::sandbox::{EnvVar, SandboxModificationPatch};
-
-    let Some(options) = options else {
-        return Ok(builder);
-    };
-
-    let mut env_pairs: Vec<_> = options
-        .env
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    env_pairs.sort();
-    let mut label_pairs: Vec<_> = options
-        .labels
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    label_pairs.sort();
-
-    // Secret names are sorted so identical options always produce the same
-    // patch (and plan ordering), matching the env/labels handling above.
-    let mut secret_entries: Vec<_> = options
-        .secrets
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    secret_entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-    let secrets = secret_entries
-        .into_iter()
-        .map(|(name, spec)| secret_patch_from_spec(name, spec))
-        .collect::<Result<Vec<_>>>()?;
-
-    let mounts = options
-        .mounts
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|mount| mount.into_core())
-        .collect::<Result<Vec<_>>>()?;
-
-    let patch = SandboxModificationPatch {
-        cpus: options.cpus.map(cpu_count_u8).transpose()?,
-        max_cpus: options.max_cpus.map(cpu_count_u8).transpose()?,
-        memory_mib: options.memory_mib,
-        max_memory_mib: options.max_memory_mib,
-        root_disk_size_mib: options.root_disk_size_mib,
-        env: env_pairs
-            .into_iter()
-            .map(|(key, value)| EnvVar::new(key, value))
-            .collect(),
-        env_remove: options.env_remove.clone().unwrap_or_default(),
-        labels: label_pairs,
-        labels_remove: options.labels_remove.clone().unwrap_or_default(),
-        workdir: options.workdir.clone(),
-        secrets,
-        secrets_remove: options.secrets_remove.clone().unwrap_or_default(),
-        mounts,
-        mounts_remove: options.mounts_remove.clone().unwrap_or_default(),
-        ports: options
-            .ports
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|port| {
-                Ok(microsandbox::sandbox::PublishedPortSpec {
-                    host_port: modify_port_number(port.host_port, "hostPort")?,
-                    guest_port: modify_port_number(port.guest_port, "guestPort")?,
-                    host_bind: port.host_bind.clone().unwrap_or_else(|| "127.0.0.1".into()),
-                    protocol: modify_port_protocol(port.protocol.as_deref())?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?,
-        ports_remove: options
-            .ports_remove
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|port| {
-                Ok(microsandbox::sandbox::PublishedPortKey {
-                    host_port: modify_port_number(port.host_port, "hostPort")?,
-                    host_bind: port.host_bind.clone().unwrap_or_else(|| "127.0.0.1".into()),
-                    protocol: modify_port_protocol(port.protocol.as_deref())?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?,
-    };
-
-    let builder = builder.with_patch(patch);
-    Ok(match options.policy.as_deref().unwrap_or("no_restart") {
-        "no_restart" => builder,
-        "next_start" => builder.next_start(),
-        "restart" => builder.restart(),
-        other => {
-            return Err(Error::from_reason(format!(
-                "unknown policy {other:?}; expected \"no_restart\", \"next_start\", or \"restart\""
-            )));
-        }
-    })
-}
-
-fn modify_port_number(value: f64, name: &str) -> Result<u16> {
+pub(crate) fn modify_port_number(value: f64, name: &str) -> Result<u16> {
     u16::try_from(crate::numeric::safe_integer(value, name)?)
         .map_err(|_| Error::from_reason(format!("{name} must be between 1 and 65535")))
 }
 
-fn modify_port_protocol(protocol: Option<&str>) -> Result<microsandbox::sandbox::PortProtocol> {
+pub(crate) fn modify_port_protocol(
+    protocol: Option<&str>,
+) -> Result<microsandbox::sandbox::PortProtocol> {
     match protocol.unwrap_or("tcp") {
         "tcp" => Ok(microsandbox::sandbox::PortProtocol::Tcp),
         "udp" => Ok(microsandbox::sandbox::PortProtocol::Udp),
@@ -1491,14 +1389,10 @@ pub fn supports_port_modification() -> bool {
     true
 }
 
-/// Whether this native library applies secret policy fields in modify specs.
+/// Whether this native library understands network modification.
 #[napi]
-pub fn supports_secret_policy_modification() -> bool {
+pub fn supports_network_modification() -> bool {
     true
-}
-
-pub(crate) fn modify_dry_run(options: Option<&SandboxModifyOptions>) -> bool {
-    options.and_then(|options| options.dry_run).unwrap_or(false)
 }
 
 pub(crate) async fn run_compact(
@@ -1543,85 +1437,6 @@ pub(crate) fn checked_layer_count(layers: Option<f64>) -> Result<Option<usize>> 
         .transpose()
 }
 
-/// Convert one `secrets` entry into the canonical secret patch, rejecting
-/// specs that set more than one of `env` / `value` / `store` or an unknown
-/// `violationAction`. Errors name only the secret and the field, never the
-/// secret material; the raw value
-/// moves straight into the patch's `Zeroizing` field.
-fn secret_patch_from_spec(
-    name: String,
-    spec: SecretModifySpec,
-) -> Result<microsandbox::sandbox::SecretModificationPatch> {
-    use microsandbox::sandbox::{SecretModificationPatch, SecretSource};
-
-    let set: Vec<_> = [
-        ("env", spec.env.is_some()),
-        ("value", spec.value.is_some()),
-        ("store", spec.store.is_some()),
-    ]
-    .into_iter()
-    .filter(|(_, present)| *present)
-    .map(|(key, _)| format!("{key:?}"))
-    .collect();
-    if set.len() > 1 {
-        return Err(Error::from_reason(format!(
-            "secret {name:?}: {} are mutually exclusive; set at most one",
-            set.join(" and ")
-        )));
-    }
-
-    let violation_action = spec
-        .violation_action
-        .as_deref()
-        .map(crate::secret_builder::parse_violation_action)
-        .transpose()
-        .map_err(|error| Error::from_reason(format!("secret {name:?}: {}", error.reason)))?;
-    let source = match (spec.env, spec.store) {
-        (Some(var), _) => Some(SecretSource::Env { var }),
-        (_, Some(reference)) => Some(SecretSource::Store { reference }),
-        _ => None,
-    };
-    Ok(SecretModificationPatch {
-        name,
-        source,
-        value: spec.value.unwrap_or_default().into(),
-        placeholder: spec.placeholder,
-        allowed_hosts: spec.allowed_hosts.unwrap_or_default(),
-        substitution: spec.substitution.map(substitution_from_spec),
-        passthrough_hosts: spec.allow_placeholder_for.unwrap_or_default(),
-        violation_action,
-        require_tls_identity: spec.require_tls_identity,
-    })
-}
-
-/// A supplied substitution replaces the whole stored rule, so omitted
-/// locations take the create defaults rather than the stored values.
-fn substitution_from_spec(
-    spec: SecretModifySubstitution,
-) -> microsandbox::sandbox::SecretSubstitution {
-    let defaults = microsandbox::sandbox::SecretSubstitution::default();
-    microsandbox::sandbox::SecretSubstitution {
-        headers: spec.headers.unwrap_or(defaults.headers),
-        header_fields: spec.header_fields.unwrap_or(defaults.header_fields),
-        query: spec.query.unwrap_or(defaults.query),
-        body: spec.body.unwrap_or(defaults.body),
-    }
-}
-
-/// Drive dry-run or apply and serialize the resulting plan to JSON.
-pub(crate) async fn run_modify(
-    builder: microsandbox::sandbox::SandboxModificationBuilder,
-    dry_run: bool,
-) -> Result<String> {
-    let plan = if dry_run {
-        builder.dry_run().await
-    } else {
-        builder.apply().await
-    }
-    .map_err(to_napi_error)?;
-    serde_json::to_string(&plan).map_err(|e| Error::from_reason(e.to_string()))
-}
-
 pub(crate) fn resize_status_json(
     status: microsandbox::MicrosandboxResult<Vec<microsandbox::sandbox::ResourceResizeStatus>>,
 ) -> Result<String> {
@@ -1639,10 +1454,6 @@ pub(crate) fn resize_wait_timeout(timeout_ms: Option<f64>) -> Result<Option<Dura
             .map_err(|_| Error::from_reason("resize wait timeout is out of range")),
         None => Ok(None),
     }
-}
-
-fn cpu_count_u8(cpus: u32) -> Result<u8> {
-    u8::try_from(cpus).map_err(|_| Error::from_reason(format!("cpu count {cpus} exceeds 255")))
 }
 
 pub(crate) fn exit_status_to_js(status: std::process::ExitStatus) -> ExitStatus {
@@ -1669,156 +1480,8 @@ fn consumed_error() -> napi::Error {
     napi::Error::from_reason("Sandbox handle has been consumed (removed or disposed)")
 }
 
-//--------------------------------------------------------------------------------------------------
-// Tests
-//--------------------------------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use microsandbox::sandbox::{SecretSource, SecretSubstitution, SecretViolationAction};
-
-    use super::*;
-
-    fn spec() -> SecretModifySpec {
-        SecretModifySpec::default()
-    }
-
-    fn locations(substitution: Option<SecretSubstitution>) -> (bool, Vec<String>, bool, bool) {
-        let substitution = substitution.expect("substitution should be set");
-        (
-            substitution.headers,
-            substitution.header_fields,
-            substitution.query,
-            substitution.body,
-        )
-    }
-
-    #[test]
-    fn partial_substitution_takes_create_defaults() {
-        let patch = secret_patch_from_spec(
-            "API_KEY".into(),
-            SecretModifySpec {
-                substitution: Some(SecretModifySubstitution {
-                    header_fields: Some(vec!["authorization".into()]),
-                    ..SecretModifySubstitution::default()
-                }),
-                ..spec()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            locations(patch.substitution),
-            (true, vec!["authorization".into()], false, false)
-        );
-
-        let patch = secret_patch_from_spec(
-            "API_KEY".into(),
-            SecretModifySpec {
-                substitution: Some(SecretModifySubstitution {
-                    query: Some(true),
-                    ..SecretModifySubstitution::default()
-                }),
-                ..spec()
-            },
-        )
-        .unwrap();
-        assert_eq!(locations(patch.substitution), (true, vec![], true, false));
-    }
-
-    #[test]
-    fn omitted_policy_fields_leave_the_stored_policy_alone() {
-        let patch = secret_patch_from_spec("API_KEY".into(), spec()).unwrap();
-        assert!(patch.substitution.is_none());
-        assert_eq!(patch.violation_action, None);
-        assert_eq!(patch.require_tls_identity, None);
-        assert!(patch.passthrough_hosts.is_empty());
-    }
-
-    #[test]
-    fn violation_action_parses_and_rejects_unknown_values() {
-        let patch = secret_patch_from_spec(
-            "API_KEY".into(),
-            SecretModifySpec {
-                violation_action: Some("block-and-terminate".into()),
-                ..spec()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            patch.violation_action,
-            Some(SecretViolationAction::BlockAndTerminate)
-        );
-
-        let error = secret_patch_from_spec(
-            "API_KEY".into(),
-            SecretModifySpec {
-                violation_action: Some("explode".into()),
-                ..spec()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.reason,
-            "secret \"API_KEY\": invalid secret violation action: explode"
-        );
-    }
-
-    #[test]
-    fn explicit_false_tls_identity_is_kept() {
-        let patch = secret_patch_from_spec(
-            "API_KEY".into(),
-            SecretModifySpec {
-                require_tls_identity: Some(false),
-                ..spec()
-            },
-        )
-        .unwrap();
-        assert_eq!(patch.require_tls_identity, Some(false));
-    }
-
-    #[test]
-    fn allow_placeholder_for_maps_to_passthrough_hosts() {
-        let patch = secret_patch_from_spec(
-            "API_KEY".into(),
-            SecretModifySpec {
-                allow_placeholder_for: Some(vec!["api.anthropic.com".into()]),
-                ..spec()
-            },
-        )
-        .unwrap();
-        assert_eq!(patch.passthrough_hosts, vec!["api.anthropic.com"]);
-    }
-
-    #[test]
-    fn secret_sources_stay_mutually_exclusive() {
-        let error = secret_patch_from_spec(
-            "API_KEY".into(),
-            SecretModifySpec {
-                env: Some("HOST_KEY".into()),
-                value: Some("dummy".into()),
-                substitution: Some(SecretModifySubstitution::default()),
-                ..spec()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.reason,
-            "secret \"API_KEY\": \"env\" and \"value\" are mutually exclusive; set at most one"
-        );
-
-        let patch = secret_patch_from_spec(
-            "API_KEY".into(),
-            SecretModifySpec {
-                env: Some("HOST_KEY".into()),
-                ..spec()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            patch.source,
-            Some(SecretSource::Env {
-                var: "HOST_KEY".into()
-            })
-        );
-    }
+/// Whether this native library applies secret policy fields in modify specs.
+#[napi]
+pub fn supports_secret_policy_modification() -> bool {
+    true
 }

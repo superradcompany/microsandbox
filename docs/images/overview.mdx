@@ -233,6 +233,42 @@ Use `msb image prune` to remove cached images that are not used by any sandbox o
 
 `msb load` accepts Docker image archives and OCI Image Layout archives. By default, `msb save` exports from the materialized EROFS cache as a Docker archive. Use `--format oci` to export as an OCI Image Layout archive instead. The expanded forms are `msb image load` and `msb image save`. The exported image should run the same way after `msb load`, but it is a regenerated archive: manifest digest and layer digests can differ from the original registry image.
 
+<span id="grow-the-root-disk" />
+
+### Grow disk
+
+Set the initial size when [configuring the root disk](/sandboxes/optimization#storage). This grows that sandbox’s 8 GiB root to 16 GiB without restarting. Local sandboxes support growth of owned managed or flat ext4 roots, including roots backed by checkpoint layers:
+
+<CodeGroup>
+```typescript TypeScript
+await sb.modify({ rootDiskSize: 16384 });
+```
+
+```rust Rust
+sb.modify().root_disk_size(16384).apply().await?;
+```
+
+```python Python
+await sb.modify(root_disk_size=16384)
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{RootDiskSizeMiB: 16384})
+```
+
+```bash CLI
+msb modify worker --root-disk 16G
+```
+</CodeGroup>
+
+Microsandbox briefly pauses the VM to extend its writable disk, resumes it, then asks ext4 to make the space usable. Existing snapshots and sealed backing layers stay unchanged. A stopped sandbox grows before the new size is persisted.
+
+Growth is explicit and grow-only. The ext4 image must have enough reserved metadata headroom; older runtimes and filesystems without online-resize support return an error instead of silently restarting. User-supplied disks and cloud sandboxes remain unsupported. Choose next-start to defer growth or restart to apply growth during the restart.
+
+If the disk grows but guest filesystem expansion fails, the error reports incomplete growth. Retry the same target, or stop and restart to finish recovery. Microsandbox never truncates the disk to roll back; snapshots and compaction stay blocked until recovery completes.
+
+Tmpfs roots can grow or shrink on restart or the next start. Named volumes and mount capacity are managed separately; see [Volumes](/sandboxes/volumes) and [Images](/images/overview).
+
 ## Disk images
 
 <Note>

@@ -27,7 +27,7 @@ use super::forwarder::{DnsForwarder, DnsForwarderHandle};
 use super::proxies::udp::UdpProxy;
 use crate::config::DnsConfig;
 use crate::netstack::{poll::GatewayIps, shared::SharedState};
-use crate::policy::NetworkPolicy;
+use crate::policy::{NetworkPolicy, NetworkPolicyHandle};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -92,10 +92,11 @@ impl DnsInterceptor {
     pub(crate) fn new(
         sockets: &mut SocketSet<'_>,
         dns_config: DnsConfig,
+        updates: super::DnsConfigHandle,
         shared: Arc<SharedState>,
         tokio_handle: &tokio::runtime::Handle,
         gateway_ips: Arc<HashSet<IpAddr>>,
-        network_policy: Arc<NetworkPolicy>,
+        network_policy: NetworkPolicyHandle,
         platform_policy: Option<Arc<NetworkPolicy>>,
         gateway: GatewayIps,
         gateway_mac: [u8; 6],
@@ -129,6 +130,7 @@ impl DnsInterceptor {
         // that waits for its shared handle and drains intercepted queries.
         let forwarder_handle = DnsForwarder::spawn(
             tokio_handle,
+            updates,
             normalized,
             gateway_ips,
             network_policy,

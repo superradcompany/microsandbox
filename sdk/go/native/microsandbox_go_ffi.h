@@ -72,9 +72,9 @@ bool msb_sandbox_modify_mounts_supported(void);
 bool msb_supports_port_modification(void);
 
 /**
- * Capability marker for secret policy modification in the Go bindings.
+ * Capability marker for network modification in the Go bindings.
  */
-bool msb_supports_secret_policy_modification(void);
+bool msb_supports_network_modification(void);
 
 char *msb_sandbox_lookup(uint64_t cancel_id,
                          const char *name,
@@ -1073,6 +1073,11 @@ char *msb_sandbox_attach_shell(uint64_t cancel_id,
                                Handle handle,
                                unsigned char *buf,
                                uintptr_t buf_len);
+
+/**
+ * Whether secret policy modification is supported.
+ */
+bool msb_supports_secret_policy_modification(void);
 
 /**
  * Creation is local configuration capture, not a remote lookup or runtime launch.

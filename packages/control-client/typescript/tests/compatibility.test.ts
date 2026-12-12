@@ -73,6 +73,29 @@ function framed(): Transport {
   });
 }
 
+it("preserves discovered network support regardless of the selected transport", async () => {
+  for (const generation of [0, 2, 3]) {
+    const discovery = JSON.stringify({ ok: true,
+      capabilities: { ...caps, network_modify: true },
+      ...(generation === 0 ? {} : { control_protocols: ["json", "cbor"] }),
+    }) + "\n";
+    const dialer = new Dialer(index => new Transport((data, transport) => {
+      if (index === 0) {
+        transport.feed(bytes(discovery));
+      } else {
+        const envelope = decodeEnvelope(data.subarray(9));
+        expect(envelope.t).toBe("control.hello");
+        transport.feed(packet(0, "control.welcome", {
+          protocol: "msb.control", generation, max_frame_size: 4096, max_in_flight: 4,
+        }));
+      }
+    }));
+    const client = await ControlConnection.connectConnector(dialer);
+    expect(client.runtimeCapabilities.network_modify).toBe(true);
+    await client.close();
+  }
+});
+
 it("routes generation-two mutations to JSON before writing to a generation-one framed peer", async () => {
   const writes: string[] = [];
   const dialer = new Dialer(index => new Transport((data, transport) => {

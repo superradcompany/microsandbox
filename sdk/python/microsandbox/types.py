@@ -160,69 +160,6 @@ class ChangeState(StrEnum):
     UNKNOWN = "unknown"
 
 
-class ModificationPolicy(StrEnum):
-    NO_RESTART = "no_restart"
-    NEXT_START = "next_start"
-    RESTART = "restart"
-
-
-class PlannedChangeKind(StrEnum):
-    CONFIG = "config"
-    SECRET = "secret"
-
-
-class ChangeKind(StrEnum):
-    ADDED = "added"
-    UPDATED = "updated"
-    REMOVED = "removed"
-
-
-class SecretChangeKind(StrEnum):
-    ADDED = "added"
-    ROTATED = "rotated"
-    REMOVED = "removed"
-    RENAMED = "renamed"
-    HOSTS_UPDATED = "hosts updated"
-    PLACEHOLDER_UPDATED = "placeholder updated"
-
-
-class ModificationDisposition(StrEnum):
-    LIVE = "live"
-    NEXT_START = "next start"
-    REQUIRES_RESTART = "requires restart"
-    UNSUPPORTED = "unsupported"
-
-
-class ResourceKind(StrEnum):
-    CPUS = "cpus"
-    MEMORY = "memory"
-
-
-class ResizeOutcome(StrEnum):
-    """Operation ownership outcome, separate from resource convergence."""
-
-    PENDING = "pending"
-    APPLIED = "applied"
-    SUPERSEDED = "superseded"
-
-
-class ResizeObservation(StrEnum):
-    """Availability of authoritative evidence for the latest operation read."""
-
-    AVAILABLE = "available"
-    UNSUPPORTED = "unsupported"
-    PAUSED = "paused"
-    UNAVAILABLE = "unavailable"
-
-
-class ResourceConvergenceState(StrEnum):
-    ACCEPTED = "accepted"
-    CONVERGING = "converging"
-    APPLIED = "applied"
-    GUEST_REFUSED = "guest-refused"
-    FAILED = "failed"
-
-
 class StdinMode(StrEnum):
     NULL = "null"
     PIPE = "pipe"
@@ -437,6 +374,7 @@ class SnapshotScope(StrEnum):
     DISK = "disk"
     FULL = "full"
 
+
 class RlimitResource(StrEnum):
     CPU = "cpu"
     FSIZE = "fsize"
@@ -487,26 +425,6 @@ class InitOptions(_InitOptionsRequired, total=False):
     env: dict[str, str]
 
 
-class SecretModifySpec(TypedDict, total=False):
-    """Desired state for one secret passed to ``Sandbox.modify``.
-
-    ``env``, ``value``, and ``store`` are mutually exclusive secret sources.
-    Omitted policy fields preserve existing settings. ``passthrough`` is a
-    deprecated alias for ``allow_placeholder_for``; both host lists are combined.
-    """
-
-    env: str
-    value: str
-    store: str
-    placeholder: str
-    allowed_hosts: list[str]
-    substitution: SecretSubstitution
-    violation_action: ViolationAction
-    require_tls_identity: bool
-    allow_placeholder_for: Sequence[str]
-    passthrough: Sequence[str]
-
-
 class DiskCompactionDiskResult(TypedDict):
     """Per-disk physical counts; bytes are not reclaimed space.
 
@@ -536,114 +454,6 @@ class DiskCompactionResult(TypedDict):
     total_us: int
     pause_us: int
     disks: list[DiskCompactionDiskResult]
-
-
-class ModificationConflict(TypedDict):
-    """A conflict that prevents a sandbox modification from applying."""
-
-    field: str
-    message: str
-
-
-class ModificationWarning(TypedDict):
-    """A non-fatal warning about a requested sandbox modification."""
-
-    field: str
-    message: str
-
-
-class ResourceResizeStatus(TypedDict):
-    """Observed convergence state for one live resource resize."""
-
-    resource: ResourceKind
-    requested: str
-    actual: str
-    enforced: str
-    state: ResourceConvergenceState
-
-
-class CpuResizeTarget(TypedDict):
-    resource: Literal[ResourceKind.CPUS]
-    online: int
-
-
-class MemoryResizeTarget(TypedDict):
-    resource: Literal[ResourceKind.MEMORY]
-    total_mib: int
-
-
-ResizeTarget: TypeAlias = CpuResizeTarget | MemoryResizeTarget
-
-
-class ResizeOperation(TypedDict):
-    """Identity-bound retained request; status is evidence, not authority to rebind it."""
-
-    id: str
-    runtime_boot_id: str
-    generation: int
-    requested_target: ResizeTarget
-    accepted_target: ResizeTarget
-    status: ResourceResizeStatus
-    outcome: ResizeOutcome
-    observation: ResizeObservation
-
-
-class _ConfigPlannedChangeRequired(TypedDict):
-    kind: Literal[PlannedChangeKind.CONFIG]
-    field: str
-    change: ChangeKind
-    disposition: ModificationDisposition
-
-
-class ConfigPlannedChange(_ConfigPlannedChangeRequired, total=False):
-    """One planned non-secret configuration change."""
-
-    before: str
-    after: str
-    reason: str
-
-
-class _SecretPlannedChangeRequired(TypedDict):
-    kind: Literal[PlannedChangeKind.SECRET]
-    field: str
-    name: str
-    change: SecretChangeKind
-    disposition: ModificationDisposition
-
-
-class SecretPlannedChange(_SecretPlannedChangeRequired, total=False):
-    """One planned secret change with secret values omitted."""
-
-    before_ref: str
-    after_ref: str
-    allow_hosts: list[str]
-    reason: str
-
-
-PlannedChange: TypeAlias = ConfigPlannedChange | SecretPlannedChange
-
-
-class _SandboxModificationPlanRequired(TypedDict):
-    sandbox: str
-    status: SandboxStatus
-    applied: bool
-    policy: ModificationPolicy
-    changes: list[PlannedChange]
-    conflicts: list[ModificationConflict]
-    warnings: list[ModificationWarning]
-
-
-class SandboxModificationPlan(_SandboxModificationPlanRequired, total=False):
-    """Typed result returned by sandbox modification operations."""
-
-    resize_status: list[ResourceResizeStatus]
-
-
-class SandboxModificationResult(TypedDict):
-    """Plan and operations accepted by this call; None means tracking was unavailable or unused."""
-
-    plan: SandboxModificationPlan
-    resize_operations: list[ResizeOperation] | None
 
 
 class ExecOptions(TypedDict, total=False):
@@ -914,10 +724,18 @@ class MountConfig:
             if self.quota_mib is not None:
                 d["quota_mib"] = self.quota_mib
         elif self.kind == MountKind.OWNED:
-            if any(value is not None for value in (
-                self.bind, self.named, self.named_mode, self.named_kind,
-                self.disk, self.format, self.fstype,
-            )):
+            if any(
+                value is not None
+                for value in (
+                    self.bind,
+                    self.named,
+                    self.named_mode,
+                    self.named_kind,
+                    self.disk,
+                    self.format,
+                    self.fstype,
+                )
+            ):
                 raise ValueError(
                     "OWNED mounts cannot specify a source, name, mode, format or fstype"
                 )
@@ -933,10 +751,15 @@ class MountConfig:
                     raise ValueError("disk-backed OWNED mounts require positive size_mib")
                 if self.quota_mib is not None:
                     raise ValueError("quota_mib is only valid for directory-backed OWNED mounts")
-                if any(value is not None for value in (
-                    self.stat_virtualization, self.host_permissions,
-                    self.override_uid, self.override_gid,
-                )):
+                if any(
+                    value is not None
+                    for value in (
+                        self.stat_virtualization,
+                        self.host_permissions,
+                        self.override_uid,
+                        self.override_gid,
+                    )
+                ):
                     raise ValueError(
                         "metadata policies are not supported for disk-backed OWNED mounts"
                     )
@@ -966,16 +789,12 @@ class MountConfig:
             if host_permissions is not None:
                 d["host_permissions"] = host_permissions
             if (self.override_uid is None) != (self.override_gid is None):
-                raise ValueError(
-                    "MountConfig.override_uid and override_gid must be set together"
-                )
+                raise ValueError("MountConfig.override_uid and override_gid must be set together")
             if self.override_uid is not None:
                 uid = _mount_owner_id(self.override_uid, "MountConfig.override_uid")
                 gid = _mount_owner_id(self.override_gid, "MountConfig.override_gid")
                 if stat_virtualization == StatVirtualization.OFF.value:
-                    raise ValueError(
-                        "mount owner cannot be combined with stat_virtualization=OFF"
-                    )
+                    raise ValueError("mount owner cannot be combined with stat_virtualization=OFF")
                 if self.kind == MountKind.NAMED and named_kind == VolumeKind.DISK.value:
                     raise ValueError("mount owner is not supported for disk-backed named volumes")
                 d["override_uid"] = uid
@@ -1078,7 +897,6 @@ class RootDisk:
         derived from the file extension unless given (vmdk is not supported)."""
         return RootDiskConfig(kind=RootDiskKind.DISK_IMAGE, path=path, format=format, fstype=fstype)
 
-
     @staticmethod
     def flat(
         size_mib: int | None = None,
@@ -1093,6 +911,7 @@ class RootDisk:
             fstype=fstype,
             clone=clone,
         )
+
 
 @dataclass(frozen=True, slots=True)
 class ImageSource:
@@ -1323,9 +1142,7 @@ class SecretSubstitution:
 
     def _to_dict(self) -> dict:
         if self.header_fields and not self.headers:
-            raise ValueError(
-                "SecretSubstitution.header_fields requires headers to be enabled"
-            )
+            raise ValueError("SecretSubstitution.header_fields requires headers to be enabled")
         d: dict = {}
         if not self.headers:
             d["headers"] = False
@@ -1872,6 +1689,7 @@ class TokenBucket:
     ``refill_time_ms``. ``one_time_burst`` grants extra startup tokens that
     are spent before the regular budget and never refill.
     """
+
     size: int
     """Bucket capacity in tokens: bytes for bandwidth, frames for ops."""
     refill_time_ms: int
@@ -1893,6 +1711,7 @@ class RateLimiter:
     Caps bandwidth (bytes) and packet rate (frames) independently; a
     missing bucket leaves that dimension unlimited.
     """
+
     bandwidth: TokenBucket | None = None
     """Bandwidth bucket. One token is one byte of frame data."""
     ops: TokenBucket | None = None
@@ -2204,3 +2023,43 @@ class SnapshotGroupInfo(TypedDict):
     head: str | None
     checkpoint_count: int
     source: SnapshotSourceBinding | None
+
+
+# Preserve the existing types-module imports for callers.
+# isort: off
+from .modify import (  # noqa: E402
+    UNSET as UNSET,
+    CertCacheModification as CertCacheModification,
+    ChangeKind as ChangeKind,
+    ConfigPlannedChange as ConfigPlannedChange,
+    CpuResizeTarget as CpuResizeTarget,
+    DnsModification as DnsModification,
+    HttpModification as HttpModification,
+    InterceptCaModification as InterceptCaModification,
+    MemoryResizeTarget as MemoryResizeTarget,
+    ModificationConflict as ModificationConflict,
+    ModificationDisposition as ModificationDisposition,
+    ModificationPolicy as ModificationPolicy,
+    ModificationWarning as ModificationWarning,
+    NetworkInterfaceModification as NetworkInterfaceModification,
+    NetworkModification as NetworkModification,
+    NetworkRateLimitModification as NetworkRateLimitModification,
+    PlannedChange as PlannedChange,
+    PlannedChangeKind as PlannedChangeKind,
+    RateLimitModification as RateLimitModification,
+    ResizeObservation as ResizeObservation,
+    ResizeOperation as ResizeOperation,
+    ResizeOutcome as ResizeOutcome,
+    ResizeTarget as ResizeTarget,
+    ResourceConvergenceState as ResourceConvergenceState,
+    ResourceKind as ResourceKind,
+    ResourceResizeStatus as ResourceResizeStatus,
+    SandboxModificationPlan as SandboxModificationPlan,
+    SandboxModificationResult as SandboxModificationResult,
+    SecretChangeKind as SecretChangeKind,
+    SecretModifySpec as SecretModifySpec,
+    SecretPlannedChange as SecretPlannedChange,
+    TlsModification as TlsModification,
+    Unset as Unset,
+)
+# isort: on

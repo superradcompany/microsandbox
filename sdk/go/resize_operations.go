@@ -118,10 +118,8 @@ func (s *Sandbox) waitForResizeOperations(ctx context.Context, operations []Resi
 }
 
 func trackedModifyRequest(opts ModifyOptions) (string, error) {
-	if len(opts.Ports) > 0 || len(opts.PortsRemove) > 0 {
-		if err := ffi.RequirePortModification(); err != nil {
-			return "", wrapFFI(err)
-		}
+	if err := requireModifyCapabilities(opts); err != nil {
+		return "", wrapFFI(err)
 	}
 	options, err := buildModifyRequestJSON(opts)
 	if err != nil {

@@ -140,7 +140,8 @@ impl ConnectTarget {
             }
         }
 
-        SocketAddr::new(fallback.ip(), self.port)
+        // A domain target has no known IP until the remote proxy resolves it.
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), self.port)
     }
 }
 
@@ -248,11 +249,12 @@ impl TcpProxy {
         // refines over-allow when the cache matched a shared CDN IP;
         // CacheOnly is the non-TLS fallback path so Domain rules still
         // gate plain HTTP / SSH / etc.
+        if let Some(name) = sni.as_deref() {
+            proxy_connect.record_hostname(name);
+        }
+        let network_policy = proxy_connect.current_policy(&network_policy);
         let strict_hostname_only = if hostname_policy_deferred {
-            let source = match sni.as_deref() {
-                Some(name) => HostnameSource::Sni(name),
-                None => HostnameSource::CacheOnly,
-            };
+            let source = proxy_connect.policy_source(guest_dst, sni.as_deref());
 
             let (evaluation, allowed_by_hostname) = network_policy
                 .evaluate_tcp_egress(guest_dst, &shared, source, &dns_forwarder)
@@ -471,14 +473,33 @@ impl TcpProxy {
             )
         } else if !secrets.secrets.is_empty() {
             Some(match http_host {
-                Some(host) => {
+                Some(host) if proxy_connect.policy_handle().is_none() => {
                     SecretsHandler::new_plain_http(&secrets, &host, guest_dst.ip(), &shared)
                 }
+                Some(host) => SecretsHandler::new_plain_http_policy(
+                    &secrets,
+                    &host,
+                    guest_dst,
+                    network_policy.clone(),
+                    shared.clone(),
+                ),
                 None => SecretsHandler::new_plain_http_invalid_host(&secrets),
             })
         } else {
             None
         };
+
+        let mut first_flight = Some(Vec::new());
+        name_from_first_flight(&mut first_flight, &initial_buf, &proxy_connect);
+        if let Some(handler) = secrets_handler.as_mut() {
+            handler.follow_network_policy(
+                proxy_connect.policy_handle(),
+                proxy_connect.flow_names(guest_dst),
+            );
+        }
+        if connection_denied(&proxy_connect, &network_policy, guest_dst, &shared) {
+            return Ok(());
+        }
 
         // Replay the buffered first flight — run through secrets handler first.
         if !initial_buf.is_empty() {
@@ -492,8 +513,7 @@ impl TcpProxy {
                             shared.trigger_termination();
                         } else if shared.secret_deny_response_enabled()
                             && !upstream_response_started
-                            && let Some(response) =
-                                h.http1_violation_response(shared.secret_deny_message())
+                            && let Some(response) = shared.secret_denial_response(h)
                         {
                             let _ = to_smoltcp.send(Bytes::from(response)).await;
                             shared.proxy_wake.wake();
@@ -528,6 +548,21 @@ impl TcpProxy {
                 data = from_smoltcp.recv(), if !guest_eof => {
                     match data {
                         Some(bytes) => {
+                            name_from_first_flight(&mut first_flight, &bytes, &proxy_connect);
+                            if connection_denied(&proxy_connect, &network_policy, guest_dst, &shared) {
+                                break;
+                            }
+                            if secrets_handler.is_none()
+                                && proxy_connect.policy_handle().is_some()
+                                && classify_http_request(&bytes) == Some(true)
+                            {
+                                let host = extract_http_host(&bytes).unwrap_or_default();
+                                let mut handler = SecretsHandler::new_plain_http_policy(
+                                    &secrets, &host, guest_dst, network_policy.clone(), shared.clone(),
+                                );
+                                handler.follow_network_policy(proxy_connect.policy_handle(), proxy_connect.flow_names(guest_dst));
+                                secrets_handler = Some(handler);
+                            }
                             if let Some(tls_state) = late_connect_state.take()
                                 && could_be_connect_request(&bytes)
                             {
@@ -566,7 +601,7 @@ impl TcpProxy {
                                             shared.trigger_termination();
                                         } else if shared.secret_deny_response_enabled()
                                             && !upstream_response_started
-                                            && let Some(response) = h.http1_violation_response(shared.secret_deny_message())
+                                            && let Some(response) = shared.secret_denial_response(h)
                                         {
                                             let _ = to_smoltcp.send(Bytes::from(response)).await;
                                             shared.proxy_wake.wake();
@@ -717,6 +752,19 @@ async fn handle_connect_tunnel(
     let connect_req =
         parse_connect_request(buffer_connect_request(initial_buf, &mut from_smoltcp).await?)?;
 
+    let tunnel_dst = connect_req.target.guest_dst(guest_dst, &shared);
+    let authority = connect_req.target.expected_sni.as_deref().filter(|_| {
+        tunnel_dst.ip().is_unspecified() && connect_req.target.host.parse::<IpAddr>().is_err()
+    });
+    proxy_connect.record_tunnel_destination(tunnel_dst, authority, &shared);
+    if let Some(host) = connect_req.target.expected_sni.as_deref() {
+        proxy_connect.record_hostname(host);
+    }
+    let network_policy = proxy_connect.current_policy(&network_policy);
+    if connection_denied(&proxy_connect, &network_policy, tunnel_dst, &shared) {
+        return Ok(());
+    }
+
     let connect_headers =
         match sanitize_connect_headers(connect_req.header_bytes(), &tls_state.secrets.load()) {
             Ok(headers) => headers,
@@ -746,7 +794,7 @@ async fn handle_connect_tunnel(
                 tunnel_dst,
                 Protocol::Tcp,
                 &shared,
-                HostnameSource::Sni(expected_sni),
+                proxy_connect.policy_source(tunnel_dst, Some(expected_sni)),
             )
         {
             tracing::debug!(
@@ -1397,6 +1445,64 @@ pub(crate) async fn peek_for_sni(
     (buf, canonical)
 }
 
+/// Check newly discovered names before forwarding their bytes upstream.
+fn connection_denied(
+    state: &ProxyConnectState,
+    initial: &Arc<NetworkPolicy>,
+    destination: SocketAddr,
+    shared: &SharedState,
+) -> bool {
+    if state.policy_handle().is_none() {
+        return false;
+    }
+    let policy = state.current_policy(initial);
+    let source = state.policy_source(destination, state.hostname());
+    let denied = |policy: &NetworkPolicy| {
+        policy.evaluate_egress_with_source(destination, Protocol::Tcp, shared, source)
+            == EgressEvaluation::Deny
+    };
+    if !denied(&policy) && !state.platform_policy().is_some_and(denied) {
+        return false;
+    }
+    state.mark_policy_denied();
+    shared.proxy_wake.wake();
+    true
+}
+
+/// Record TLS SNI from a bounded first flight. Plain HTTP keeps its DNS-based admission identity.
+fn name_from_first_flight(
+    first_flight: &mut Option<Vec<u8>>,
+    bytes: &[u8],
+    proxy_connect: &ProxyConnectState,
+) {
+    let Some(flight) = first_flight.as_mut() else {
+        return;
+    };
+    let remaining = PEEK_BUF_SIZE.saturating_sub(flight.len());
+    flight.extend_from_slice(&bytes[..remaining.min(bytes.len())]);
+    if flight.is_empty() {
+        return;
+    }
+
+    if flight.first() != Some(&0x16) {
+        *first_flight = None;
+        return;
+    }
+
+    match sni::peek_client_hello(flight) {
+        Some(hello) => {
+            if let Some(name) = hello.server_name {
+                proxy_connect.record_hostname(&name);
+            }
+            *first_flight = None;
+        }
+        None if flight.len() >= PEEK_BUF_SIZE => {
+            *first_flight = None;
+        }
+        None => {}
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -1540,6 +1646,18 @@ mod tests {
         );
         let proxy_connect = Arc::new(ProxyConnectState::new());
 
+        // The proxy resolves example.com. Its address has no DNS binding in
+        // the sandbox, and the policy explicitly allows the CONNECT authority.
+        let policy = NetworkPolicy::builder()
+            .default_deny()
+            .egress(|e| e.port(3128).allow_public())
+            .egress(|e| e.port(80).allow_domains(["example.com"]))
+            .build()
+            .unwrap();
+        proxy_connect.follow_policy(
+            crate::policy::NetworkPolicyHandle::new(policy.clone()),
+            None,
+        );
         handle_connect_tunnel(
             http_proxy_addr,
             UpstreamTcpTarget::direct(http_proxy_addr),
@@ -1547,7 +1665,7 @@ mod tests {
             from_rx,
             to_tx,
             Arc::new(SharedState::new(4)),
-            Arc::new(NetworkPolicy::default()),
+            Arc::new(policy),
             tls_state,
             false,
             proxy_connect.clone(),
@@ -1568,6 +1686,18 @@ mod tests {
             proxy_connect.status(),
             ProxyConnectStatus::Connected
         ));
+    }
+
+    #[test]
+    fn plain_http_keeps_dns_as_its_connection_identity() {
+        let state = ProxyConnectState::new();
+        let mut flight = Some(Vec::new());
+        name_from_first_flight(
+            &mut flight,
+            b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            &state,
+        );
+        assert!(state.hostname().is_none());
     }
 
     #[test]

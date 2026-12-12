@@ -23,7 +23,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 //--------------------------------------------------------------------------------------------------
 
 /// Outside every leased SDK correlation range; restore activation uses it before the relay runs.
-pub(crate) const WORKLOAD_CONTROL_ID: u32 = u32::MAX;
+pub(crate) const WORKLOAD_CONTROL_ID: u32 = microsandbox_protocol::core::WORKLOAD_CONTROL_ID;
+/// Pending-reply identity for guest trust updates. The executor serializes them, and their
+/// acknowledgement carries no attempt identity.
+pub(crate) const TLS_TRUST_ATTEMPT: &str = "tls-trust";
 const PRIVATE_QUEUE_CAPACITY: usize = 2;
 
 //--------------------------------------------------------------------------------------------------
@@ -151,6 +154,13 @@ impl WorkloadControl {
             .clone()
             .map(Some)
             .ok_or_else(|| "ready workload transport writer is unavailable".into())
+    }
+
+    /// Whether the ready guest agent understands `message` on this channel.
+    #[cfg(any(feature = "net", test))]
+    pub(crate) fn guest_supports(&self, message: MessageType) -> bool {
+        self.ready()
+            .is_ok_and(|(generation, _)| message.is_available_at(generation))
     }
 
     pub(crate) fn ready(&self) -> Result<(u8, GuestReady), String> {
@@ -402,6 +412,7 @@ impl WorkloadControl {
             MessageType::WorkloadFreeze
                 | MessageType::WorkloadThaw
                 | MessageType::ExecDefaultsUpdate
+                | MessageType::TlsTrustUpdate
         ) {
             return Err("non-lifecycle request on private workload channel".into());
         }
@@ -474,6 +485,9 @@ impl WorkloadControl {
                     .attempt_id,
             ),
             MessageType::ExecDefaultsUpdated => (MessageType::ExecDefaultsUpdate, String::new()),
+            MessageType::TlsTrustUpdated => {
+                (MessageType::TlsTrustUpdate, TLS_TRUST_ATTEMPT.to_owned())
+            }
             MessageType::CoreError => {
                 let error = message
                     .payload::<CoreError>()
@@ -487,6 +501,7 @@ impl WorkloadControl {
                 };
                 let attempt = match (request, error.workload_failure) {
                     (MessageType::ExecDefaultsUpdate, _) => String::new(),
+                    (MessageType::TlsTrustUpdate, _) => TLS_TRUST_ATTEMPT.to_owned(),
                     (_, Some(failure)) => failure.attempt_id,
                     _ => return Err("private workload error omitted its attempt".into()),
                 };
@@ -494,6 +509,12 @@ impl WorkloadControl {
             }
             _ => return Err("unexpected reserved workload reply".into()),
         };
+        self.complete(request, &attempt, message);
+        Ok(())
+    }
+
+    /// Deliver a reply to its pending request; an abandoned request just drains.
+    fn complete(&self, request: MessageType, attempt: &str, message: Message) {
         let mut state = self.state.lock().unwrap();
         if let Some(index) = state
             .pending
@@ -503,7 +524,6 @@ impl WorkloadControl {
             let pending = state.pending.remove(index);
             let _ = pending.reply.send(Ok(message));
         }
-        Ok(())
     }
 
     pub(crate) fn close(&self) {
@@ -738,6 +758,71 @@ mod tests {
         assert!(!task.is_finished());
         control.close();
         assert!(task.await.unwrap().unwrap_err().contains("closed"));
+    }
+
+    #[tokio::test]
+    async fn guest_trust_updates_need_a_new_agent_and_complete_on_either_reply() {
+        use microsandbox_protocol::core::{CoreErrorKind, Pong, TlsTrustUpdate};
+
+        let older = transport();
+        let _older_writes = older.start();
+        assert!(!older.guest_supports(MessageType::TlsTrustUpdate));
+        let control = WorkloadControl::new();
+        control.install_ready(
+            MessageType::TlsTrustUpdate.min_protocol_version(),
+            Ready {
+                workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
+                ..Ready::default()
+            },
+            false,
+        );
+        let mut writes = control.start();
+        assert!(control.guest_supports(MessageType::TlsTrustUpdate));
+        let update = Message::with_payload(
+            MessageType::TlsTrustUpdate,
+            0,
+            &TlsTrustUpdate {
+                interception_ca: Some("ca".into()),
+                host_cas: None,
+            },
+        )
+        .unwrap();
+
+        let task_control = Arc::clone(&control);
+        let request = update.clone();
+        let task =
+            tokio::spawn(async move { task_control.request(request, TLS_TRUST_ATTEMPT).await });
+        writes.recv().await.unwrap();
+        control
+            .reply(
+                Message::with_payload(MessageType::TlsTrustUpdated, WORKLOAD_CONTROL_ID, &Pong {})
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(task.await.unwrap().unwrap().t, MessageType::TlsTrustUpdated);
+
+        // A guest refusal names the operation but carries no workload attempt.
+        let task_control = Arc::clone(&control);
+        let task =
+            tokio::spawn(async move { task_control.request(update, TLS_TRUST_ATTEMPT).await });
+        writes.recv().await.unwrap();
+        control
+            .reply(
+                Message::with_payload(
+                    MessageType::CoreError,
+                    WORKLOAD_CONTROL_ID,
+                    &CoreError {
+                        kind: CoreErrorKind::CapabilityUnavailable,
+                        message: "read-only trust store".into(),
+                        offending_type: Some(MessageType::TlsTrustUpdate.as_str().into()),
+                        init_failure: None,
+                        workload_failure: None,
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(task.await.unwrap().unwrap().t, MessageType::CoreError);
     }
 
     #[test]

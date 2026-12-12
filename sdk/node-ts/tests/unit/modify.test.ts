@@ -3,12 +3,22 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const native = vi.hoisted(
   () =>
     ({}) as {
+      NetworkPolicyBuilder?: unknown;
       supportsSecretPolicyModification?: () => boolean;
+      supportsNetworkModification?: () => boolean;
+      supportsPortModification?: () => boolean;
       supportsModifyMounts?: () => boolean;
     },
 );
-vi.mock("../../dist/internal/napi.js", () => ({ napi: native }));
+vi.mock("../../dist/internal/napi.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../dist/internal/napi.js")>();
+  native.NetworkPolicyBuilder = actual.napi.NetworkPolicyBuilder;
+  native.supportsNetworkModification = actual.napi.supportsNetworkModification;
+  native.supportsPortModification = actual.napi.supportsPortModification;
+  return { ...actual, napi: native };
+});
 import {
+  requireModifyCapabilities,
   modificationPlanFromJson,
   modifyOptionsToNapi,
   resizeStatusFromJson,
@@ -19,9 +29,36 @@ import { UnsupportedOperationError } from "../../dist/errors.js";
 import type { NapiSandbox } from "../../dist/internal/napi.js";
 import { Sandbox } from "../../dist/sandbox.js";
 
+import { NetworkPolicyBuilder } from "../../dist/index.js";
+
 describe("modifyOptionsToNapi", () => {
   it("returns undefined for omitted options", () => {
     expect(modifyOptionsToNapi(undefined)).toBeUndefined();
+  });
+
+  it("rejects network edits with an older native binding", () => {
+    const supported = native.supportsNetworkModification;
+    try {
+      delete native.supportsNetworkModification;
+      expect(() => requireModifyCapabilities({ network: { strict: true } })).toThrow(/network/i);
+    } finally {
+      native.supportsNetworkModification = supported;
+    }
+  });
+
+  it("rejects misspelled network settings before sending the patch", () => {
+    for (const network of [{ strcit: true }, { dns: { nameserver: [] } }]) {
+      expect(() => modifyOptionsToNapi({ network } as ModifyOptions)).toThrow(/unknown/i);
+    }
+  });
+
+  it("rejects misspelled options on the request, port endpoints, and replacement policy", () => {
+    for (const options of [
+      { dryrun: true, cpus: 2 },
+      { ports: [{ hostPort: 8080, guestPort: 80, hostBnd: "127.0.0.1" }] },
+      { portsRemove: [{ hostPort: 8080, guestPort: 80 }] },
+      { network: { replace: { defaultEgess: "deny" } } },
+    ]) expect(() => modifyOptionsToNapi(options as ModifyOptions)).toThrow(/unknown/i);
   });
 
   it("maps memory and disk sizes onto the MiB native fields", () => {
@@ -41,6 +78,7 @@ describe("modifyOptionsToNapi", () => {
         dryRun: true,
       }),
     ).toEqual({
+      network: undefined,
       cpus: 2,
       maxCpus: 8,
       memoryMib: 1024,
@@ -55,6 +93,39 @@ describe("modifyOptionsToNapi", () => {
       secretsRemove: undefined,
       policy: "next_start",
       dryRun: true,
+    });
+  });
+
+  it("encodes policy destinations without changing hostname spelling or rule order", () => {
+    const request = modifyOptionsToNapi({ network: {
+      rulesPrepend: [{ action: "deny", direction: "egress", destination: { kind: "domainSuffix", suffix: "my-host.example" }, protocols: [], ports: [] }],
+      rulesAdd: [{ action: "allow", direction: "egress", destination: { kind: "group", group: "link-local" }, protocols: ["tcp"], ports: [{ start: 443, end: 443 }] }],
+      defaultIngress: "deny",
+    } });
+    expect(request!.network).toEqual({
+      rulesPrepend: [{ action: "deny", direction: "egress", destination: { kind: "domainSuffix", suffix: "my-host.example" }, protocols: [], ports: [] }],
+      rulesAdd: [{ action: "allow", direction: "egress", destination: { kind: "group", group: "link-local" }, protocols: ["tcp"], ports: [{ start: 443, end: 443 }] }],
+      defaultIngress: "deny",
+    });
+  });
+
+  it("preserves explicit rule clearing without supplying defaults", () => {
+    const network = modifyOptionsToNapi({ network: { rulesReplace: [] } })!.network!;
+    expect(network.rulesReplace).toEqual([]);
+    expect(network.defaultEgress).toBeUndefined();
+    expect(network.defaultIngress).toBeUndefined();
+    expect(modifyOptionsToNapi({ network: {} })!.network!.rulesReplace).toBeUndefined();
+  });
+
+  it("accepts a policy builder for complete replacement", () => {
+    const policy = new NetworkPolicyBuilder().defaultDeny()
+      .defaultIngress("allow")
+      .egress(rule => rule.tcp().port(443).allowDomain("api.example.com"));
+    const request = modifyOptionsToNapi({ network: { replace: policy } });
+    expect(request!.network!.replace).toEqual({
+      defaultEgress: "deny", defaultIngress: "allow",
+      rules: [{ direction: "egress", action: "allow", protocols: ["tcp"],
+        ports: [{ start: 443, end: 443 }], destination: { kind: "domain", domain: "api.example.com" } }],
     });
   });
 
@@ -334,5 +405,20 @@ describe("modify mounts native capability", () => {
     native.supportsModifyMounts = () => true;
     await sandbox.modify({ mounts: [mount] });
     expect(modify).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("network modification mapping", () => {
+  it("preserves nested omissions and maps explicit network clears", () => {
+    const network = modifyOptionsToNapi({network: {
+      enabled: false, dns: {queryTimeoutMs: 7000}, maxTcpConnections: null,
+      portsReplace: [], tls: {interceptCa: {certPath: null, keyPath: null}},
+    }})!.network!;
+    expect(network.enabled).toBe(false);
+    expect(network.dns).toEqual({queryTimeoutMs: 7000});
+    expect(network.clearMaxTcpConnections).toBe(true);
+    expect(network.clearMaxUdpConnections).toBeUndefined();
+    expect(network.portsReplace).toEqual([]);
+    expect(network.tls?.interceptCa).toEqual({clearCertPath: true, clearKeyPath: true});
   });
 });

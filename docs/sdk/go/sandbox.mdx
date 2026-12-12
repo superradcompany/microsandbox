@@ -698,13 +698,35 @@ After a successful apply, this sandbox object uses the config the running VM now
 
 `RootDiskSizeMiB` grows owned managed and flat ext4 roots live, including checkpoint-backed roots. Tmpfs root disks can change in either direction on the next boot. User-supplied disk images are rejected.
 
-Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
+Labels update live. Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
 Secret specs are keyed by stable secret name. Each `SecretModifySpec` selects at most one source (`Env`, `Value`, or `Store`) and may also set `Placeholder`, `AllowedHosts`, and the settings listed under [`SecretModifySpec`](#secretmodifyspec); omitting a source updates only the other supplied fields. Plans expose only safe references and metadata; raw secret values never appear in a plan. Removal is explicit through `SecretsRemove`.
 
 Changing a secret's substitution rules, violation action, TLS identity requirement, or placeholder passthrough hosts requires a restart if the sandbox is running. Use `ModificationPolicyRestart` to apply now, or `ModificationPolicyNextStart` to save for the next start.
 
 A live CPU or memory resize can take a moment to settle. The immediate result's `ResizeStatus` reports `"accepted"` after the runtime accepts each target; it does not confirm guest completion. The plan's `Applied` field describes applying the modification request, not usable guest capacity. See [`SandboxModificationPlan`](#sandboxmodificationplan).
+
+<p className="msb-label">Network rules</p>
+
+Append an outgoing rule without replacing existing rules or default actions:
+
+<Accordion title="Example">
+
+```go
+_, err := sandbox.Modify(ctx, microsandbox.ModifyOptions{
+    Network: &microsandbox.NetworkModification{
+        RulesAdd: []microsandbox.PolicyRule{{
+            Action: microsandbox.PolicyActionAllow,
+            Direction: microsandbox.PolicyDirectionEgress,
+            Destination: "registry.npmjs.org",
+        }},
+    },
+})
+```
+
+</Accordion>
+
+See [network policy updates](/networking/overview#change-defaults) for ordering, connection behavior, restart policies, and recovery.
 
 <p className="msb-label">Parameters</p>
 
@@ -2557,6 +2579,119 @@ Stop the stream and release Rust-side resources
 
 ## Types
 
+### NetworkModification
+
+Network edits for `Modify`. Full-policy replacement excludes other rule and default-action edits; it can be combined with network settings. `Replace` accepts only `Rules`, `DefaultEgress`, and `DefaultIngress` from `NetworkConfig` (omitted defaults are egress deny and ingress allow). Pointer fields use `nil` for omission; nullable fields also have a `Clear<Field>` boolean (such as `ClearMaxTCPConnections`), and setting and clearing the same field is rejected. Slices use `nil` for omission and a non-nil empty slice to clear a list.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Replace</code><span className="msb-type">*NetworkConfig</span></div>
+    <div className="msb-param-desc">Replace all rules and both default actions. Cannot be combined with other policy edits.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>RulesReplace</code><span className="msb-type">[]PolicyRule</span></div>
+    <div className="msb-param-desc">Replace only the rules; preserve unspecified defaults. A non-nil empty slice clears all rules; a `nil` slice leaves rules unchanged. Cannot be combined with full replacement or `RulesAdd`/`RulesPrepend`/`RulesRemove`.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>RulesAdd</code><span className="msb-type">[]PolicyRule</span></div>
+    <div className="msb-param-desc">Append rules after existing rules.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>RulesPrepend</code><span className="msb-type">[]PolicyRule</span></div>
+    <div className="msb-param-desc">Insert rules before existing rules, preserving supplied order.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>RulesRemove</code><span className="msb-type">[]PolicyRule</span></div>
+    <div className="msb-param-desc">Remove every matching rule; an absent rule is a no-op.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DefaultEgress</code><span className="msb-type">PolicyAction</span></div>
+    <div className="msb-param-desc">Default action for unmatched outgoing traffic.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DefaultIngress</code><span className="msb-type">PolicyAction</span></div>
+    <div className="msb-param-desc">Default action for unmatched incoming traffic.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Enabled</code><span className="msb-type">*bool</span></div>
+    <div className="msb-param-desc">Enable or disable networking without deleting saved rules.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Interface</code><span className="msb-type">*NetworkInterfaceModification</span></div>
+    <div className="msb-param-desc">Sparse interface settings: `MAC`, `MTU`, `IPv4Address`, `IPv4Pool`, `IPv6Address`, `IPv6Pool` (with matching `Clear*` booleans).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>PortsReplace</code><span className="msb-type">[]PublishedPort</span></div>
+    <div className="msb-param-desc">Replace all port mappings; a non-nil empty slice removes them all. Excludes `PortsAdd` and `PortsRemove`.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>PortsAdd</code><span className="msb-type">[]PublishedPort</span></div>
+    <div className="msb-param-desc">Add port mappings; exact duplicates are ignored.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>PortsRemove</code><span className="msb-type">[]PublishedPort</span></div>
+    <div className="msb-param-desc">Remove exact mappings, including host bind address, both ports, and protocol.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DNS</code><span className="msb-type">*DNSModification</span></div>
+    <div className="msb-param-desc">Sparse DNS settings: `RebindProtection`, `Nameservers` (empty slice restores host resolver selection), `QueryTimeoutMs`.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>TLS</code><span className="msb-type">*TLSModification</span></div>
+    <div className="msb-param-desc">Sparse TLS settings: `Enabled`, `InterceptedPorts`, `Bypass`, `VerifyUpstream`, `BlockQUICOnIntercept`, `UpstreamCACert`, `ScopedUpstreamCACert`, `ScopedVerifyUpstream`, `InterceptCA` (`CertPath`, `KeyPath`), `Cache` (`Capacity`, `ValidityHours`). Disabling interception is rejected while TLS-identity secrets require it.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Strict</code><span className="msb-type">*bool</span></div>
+    <div className="msb-param-desc">Require inspectable authority for hostname-based allows.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MaxTCPConnections</code><span className="msb-type">*uint</span></div>
+    <div className="msb-param-desc">TCP connection cap; zero means unlimited. Clear with `ClearMaxTCPConnections`.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MaxInboundTCPConnections</code><span className="msb-type">*uint</span></div>
+    <div className="msb-param-desc">Active inbound TCP connection cap across published ports; zero means unlimited. Clear with `ClearMaxInboundTCPConnections`.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MaxUDPConnections</code><span className="msb-type">*uint</span></div>
+    <div className="msb-param-desc">UDP session cap; zero means unlimited. Clear with `ClearMaxUDPConnections`.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>TCPAcceptQueueSize</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Published TCP listener queue size, from 1 through 2147483647. Clear with `ClearTCPAcceptQueueSize`. Requires a restart or next start.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>RateLimiter</code><span className="msb-type">*NetworkRateLimitModification</span></div>
+    <div className="msb-param-desc">Sparse egress and ingress token buckets (`Egress`, `Ingress`, each with `Bandwidth` and `Ops`). Clear with `ClearRateLimiter`.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>NAT64Prefixes</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">List of IPv6 `/96` prefixes; a non-nil empty slice removes them all.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>TrustHostCAs</code><span className="msb-type">*bool</span></div>
+    <div className="msb-param-desc">Copy trusted host CAs into the guest trust store.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>HTTP</code><span className="msb-type">*HTTPModification</span></div>
+    <div className="msb-param-desc">Sparse HTTP denial response settings: `DenyResponse`, `DenyMessage`, `DenyResponseFormat`, `NetworkDenyMessage`, `SecretDenyMessage`.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>OutboundProxy</code><span className="msb-type">*OutboundProxy</span></div>
+    <div className="msb-param-desc">Typed HTTP CONNECT, SOCKS4, or SOCKS5 proxy. Passwords use host-side secret sources. Clear with `ClearOutboundProxy`.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>SecretViolationAction</code><span className="msb-type">SecretViolationAction</span></div>
+    <div className="msb-param-desc">Global action: block, block-and-log, or block-and-terminate. Per-secret overrides remain intact.</div>
+  </div>
+</div>
+
+Every nested setting also has a [CLI modify flag](/cli/sandbox-commands#network-settings-flags). Published-port values and rate-limit buckets use the existing port and token-bucket types. TLS CA paths refer to host files; for local sandboxes, relative paths are resolved against the process working directory when the modify operation begins and saved as absolute paths for later starts.
+
+Preview the modification to see which fields need a restart on the selected runtime. Next-start saves the whole request for the next boot. See [Live Modify](/networking/overview#more-settings) and [network policy updates](/networking/overview#change-defaults) for shared behavior.
+
 ### SandboxPingResult
 
 <p className="msb-backref">Returned by <a href="#sb-ping">Ping()</a></p>
@@ -2584,6 +2719,12 @@ Explicit idle-refresh result.
 <p className="msb-backref">Used by <a href="#sb-modify">Modify()</a></p>
 
 A requested sandbox modification. Zero-valued fields are left unchanged (`0` is not a valid CPU, memory, or disk size).
+
+#### <span className="msb-hn">Network</span>
+
+[`*NetworkModification`](#networkmodification)
+
+Network policy and settings edits; omitted fields preserve saved values.
 
 #### <span className="msb-hn">CPUs</span>
 

@@ -37,6 +37,15 @@ mod config_patch;
 /// enabling deserialization. Its `set_*` method accepts `Option<T>`; existing setters and
 /// `clear_*` retain their meanings. Merge fields expose a borrowing `get_*` method; other fields are accessed directly.
 ///
+/// For an existing sparse API, `#[config_patch(target = Config)]` generates methods
+/// on the annotated struct instead of creating a second patch type. Each field must
+/// be atomic `Option<T>` (omit/set) or `Option<Option<T>>` (omit/clear/set), matching
+/// a field on the target. The struct owns its serde representation and must be Clone.
+/// This mode generates setters, `is_empty`, and a borrowing `apply_to`. Its `clear_*`
+/// methods explicitly clear nullable target values; assigning `None` to a patch field
+/// removes that edit. Existing configuration-derived patches keep their clear semantics.
+/// Nested edits and collection operations remain explicit on the enclosing API.
+///
 /// Every fluent setter, replacement, clear, and `overlay` method also has a
 /// `_mut` counterpart taking `&mut self` and returning `&mut Self`. Fluent methods delegate
 /// to these mutable implementations, so both APIs use the same merge behavior.

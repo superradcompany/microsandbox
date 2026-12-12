@@ -8,7 +8,7 @@ from pathlib import Path
 from microsandbox import ModificationNotConfirmedError
 
 STUB_PATH = Path(__file__).parent.parent / "microsandbox" / "_microsandbox.pyi"
-TYPES_PATH = Path(__file__).parent.parent / "microsandbox" / "types.py"
+MODIFY_PATH = Path(__file__).parent.parent / "microsandbox" / "modify.py"
 
 EXPECTED_KWARGS = [
     "cpus",
@@ -27,6 +27,7 @@ EXPECTED_KWARGS = [
     "mounts_rm",
     "ports",
     "ports_rm",
+    "network",
     "policy",
     "dry_run",
 ]
@@ -47,7 +48,7 @@ def _stub_tree() -> ast.Module:
 
 
 def test_secret_modify_spec_keys() -> None:
-    tree = ast.parse(TYPES_PATH.read_text())
+    tree = ast.parse(MODIFY_PATH.read_text())
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == "SecretModifySpec":
             keys = [

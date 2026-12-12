@@ -15,20 +15,22 @@ To isolate a sandbox from the network:
 
 <CodeGroup>
 ```typescript TypeScript
-import { Sandbox } from "microsandbox";
+import { NetworkPolicy, Sandbox } from "microsandbox";
 
+// Keep the device, but deny incoming and outgoing traffic.
 await using sb = await Sandbox.builder("isolated")
     .image("python")
-    .disableNetwork()
+    .network((n) => n.policy(NetworkPolicy.none()))
     .create();
 ```
 
 ```rust Rust
-use microsandbox::Sandbox;
+use microsandbox::{NetworkPolicy, Sandbox};
 
+// Keep the device, but deny incoming and outgoing traffic.
 let sb = Sandbox::builder("isolated")
     .image("python")
-    .network(|n| n.enabled(false))
+    .network(|n| n.policy(NetworkPolicy::none()))
     .create()
     .await?;
 ```
@@ -36,10 +38,12 @@ let sb = Sandbox::builder("isolated")
 ```python Python
 from microsandbox import Network, Sandbox
 
+# Keep the device, but deny incoming and outgoing traffic.
 sb = await Sandbox.create("isolated", image="python", network=Network.none())
 ```
 
 ```go Go
+// Keep the device, but deny incoming and outgoing traffic.
 sb, err := m.CreateSandbox(ctx, "isolated",
     m.WithImage("python"),
     m.WithNetwork(m.NetworkPolicy.None()),
@@ -51,13 +55,77 @@ sb = Microsandbox::Sandbox.create("isolated", image: "python", network: :none)
 ```
 
 ```bash CLI
+# Keep the device, but deny incoming and outgoing traffic.
 msb create python --name isolated --no-net
 ```
 </CodeGroup>
 
-Disabling the network device and denying all traffic are different: a deny-all policy leaves the device present. The examples below show the available option for each client.
+Disabling the network device and denying all traffic are different: a deny-all policy leaves the device present.
 
-Ruby exposes network disablement, host/port allowlists, proxies, and basic TLS interception. Deployment profiles, policy profiles, NAT64, port publishing, and rate limits require TypeScript, Rust, Python, Go, or the CLI; see the [Ruby networking reference](/sdk/ruby/networking) for its available options.
+### Enable or disable networking
+
+The isolated sandbox above still has a network device, with traffic denied by its policy. Remove the device, then re-enable it later. Each change restarts the sandbox and interrupts its workload. The saved access rules stay unchanged.
+
+<CodeGroup>
+```typescript TypeScript
+await sb.modify({ network: { enabled: false }, policy: "restart" });
+
+// Later, re-enable networking with the saved rules.
+await sb.modify({ network: { enabled: true }, policy: "restart" });
+```
+
+```rust Rust
+sb.modify().network(|n| n.enabled(false)).restart().apply().await?;
+
+// Later, re-enable networking with the saved rules.
+sb.modify().network(|n| n.enabled(true)).restart().apply().await?;
+```
+
+```python Python
+from microsandbox import ModificationPolicy, NetworkModification
+
+await sb.modify(
+    network=NetworkModification(enabled=False),
+    policy=ModificationPolicy.RESTART,
+)
+
+# Later, re-enable networking with the saved rules.
+await sb.modify(
+    network=NetworkModification(enabled=True),
+    policy=ModificationPolicy.RESTART,
+)
+```
+
+```go Go
+enabled := false
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{Enabled: &enabled},
+    Policy:  m.ModificationPolicyRestart,
+})
+if err != nil {
+    return err
+}
+
+// Later, re-enable networking with the saved rules.
+enabled = true
+_, err = sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{Enabled: &enabled},
+    Policy:  m.ModificationPolicyRestart,
+})
+if err != nil {
+    return err
+}
+```
+
+```bash CLI
+msb modify isolated --net-enabled=false --restart
+
+# Later, re-enable networking with the saved rules.
+msb modify isolated --net-enabled=true --restart
+```
+</CodeGroup>
+
+To leave a running sandbox unchanged, [save the change for its next start](/sandboxes/tuning#choose-when-to-apply) instead. Re-enabling networking does not relax its access rules.
 
 ## Deployment profiles
 
@@ -136,7 +204,9 @@ Each TCP socket allocates 128 KiB of buffers. An outbound cap of 1,024 allows up
 
 </Accordion>
 
-## High-level profiles
+<span id="high-level-profiles" />
+
+## Policy profiles
 
 Combine `public`, `private`, and `host` to allow those destination groups. Use `none` to deny all traffic or `all` to allow all traffic. This example allows public and private networks:
 
@@ -185,7 +255,9 @@ msb create python --name worker --net "public,private"
 
 Add `host` for services on your machine; see [Reaching the host](#reaching-the-host). Duplicate profiles are ignored. Explicit rules placed before profile rules take precedence.
 
-## Low-level custom policies
+<span id="low-level-custom-policies" />
+
+## Custom policies
 
 For finer control, set default actions and add rules. The first matching rule wins. This example allows public HTTPS and gateway DNS while denying other outbound traffic:
 
@@ -258,6 +330,158 @@ msb create alpine --name restricted-worker \
 </CodeGroup>
 
 Rules can match destination groups, IPs, CIDRs, domains, and ports. See the [CLI rule syntax](/cli/sandbox-commands#network-rule-syntax) or an [SDK reference](#reference) for exact options.
+
+<span id="update-access-rules" />
+
+<span id="edit-rules" />
+
+### Change defaults
+
+For a local sandbox, temporarily allow unmatched outgoing traffic, then restore the deny default. This broadens access beyond HTTPS and DNS while the allow default is active; existing rules and platform restrictions still apply. Neither update requires a restart:
+
+<CodeGroup>
+```typescript TypeScript
+await sb.modify({ network: { defaultEgress: "allow" } });
+
+// Restore the original default.
+await sb.modify({ network: { defaultEgress: "deny" } });
+```
+
+```rust Rust
+use microsandbox::NetworkAction;
+
+sb.modify().network(|n| n.default_egress(NetworkAction::Allow)).apply().await?;
+
+// Restore the original default.
+sb.modify().network(|n| n.default_egress(NetworkAction::Deny)).apply().await?;
+```
+
+```python Python
+from microsandbox import Action, NetworkModification
+
+await sb.modify(network=NetworkModification(default_egress=Action.ALLOW))
+
+# Restore the original default.
+await sb.modify(network=NetworkModification(default_egress=Action.DENY))
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{DefaultEgress: m.PolicyActionAllow},
+})
+if err != nil { return err }
+
+// Restore the original default.
+_, err = sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{DefaultEgress: m.PolicyActionDeny},
+})
+if err != nil {
+    return err
+}
+```
+
+```bash CLI
+msb modify restricted-worker --net-default-egress allow
+
+# Restore the original default.
+msb modify restricted-worker --net-default-egress deny
+```
+</CodeGroup>
+
+Successful updates persist across restarts. The new policy applies to new and existing TCP connections. Connections it denies close; allowed connections stay open. Intercepted DNS connections stay open and check the policy for each query. Outgoing UDP and published-port incoming UDP use current rules per datagram. Replies on already-admitted outbound UDP sessions retain their existing handling.
+
+<span id="add-and-remove-a-rule" />
+
+### Add or remove rules
+
+With the deny default restored, allow public HTTP on port 80 alongside the existing HTTPS and DNS rules. Remove that rule later to block HTTP connections again, including existing connections that no other rule allows. Other rules and both defaults stay unchanged. An earlier matching deny rule would take precedence over an appended allow rule.
+
+<CodeGroup>
+```typescript TypeScript
+import type { Rule } from "microsandbox";
+
+const rule: Rule = {
+  action: "allow", direction: "egress",
+  destination: { kind: "group", group: "public" },
+  protocols: ["tcp"],
+  ports: [{ start: 80, end: 80 }],
+};
+await sb.modify({ network: { rulesAdd: [rule] } });
+// Later:
+await sb.modify({ network: { rulesRemove: [rule] } });
+```
+
+```rust Rust
+use microsandbox::NetworkPolicy;
+
+let policy = NetworkPolicy::builder()
+    .egress(|r| r.tcp().port(80).allow_public())
+    .build()?;
+let rule = policy.rules[0].clone();
+sb.modify().network(|n| n.add_rule(rule.clone())).apply().await?;
+// Later:
+sb.modify().network(|n| n.remove_rule(rule)).apply().await?;
+```
+
+```python Python
+from microsandbox import DestGroup, Destination, NetworkModification, Protocol, Rule
+
+rule = Rule.allow(destination=Destination.group(DestGroup.PUBLIC), protocol=Protocol.TCP, port=80)
+await sb.modify(network=NetworkModification(rules_add=(rule,)))
+# Later:
+await sb.modify(network=NetworkModification(rules_remove=(rule,)))
+```
+
+```go Go
+rule := m.PolicyRule{
+    Action: m.PolicyActionAllow, Direction: m.PolicyDirectionEgress,
+    Destination: "public", Protocol: m.PolicyProtocolTCP, Port: "80",
+}
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{RulesAdd: []m.PolicyRule{rule}},
+})
+if err != nil {
+    return err
+}
+// Later:
+_, err = sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{RulesRemove: []m.PolicyRule{rule}},
+})
+if err != nil {
+    return err
+}
+```
+
+```bash CLI
+msb modify restricted-worker --net-rule-add allow@public:tcp:80
+# Later, remove the same rule.
+msb modify restricted-worker --net-rule-rm allow@public:tcp:80
+```
+</CodeGroup>
+
+<Accordion title="Rule order and replacement">
+Rules are evaluated in order; the first matching rule wins. Incremental edits remove matching rules first, then prepend in supplied order, then append. Removal compares normalized rules, so equivalent domain casing matches; it removes every match. Omitted fields preserve their existing values.
+
+Replacing the rule list preserves unspecified defaults. An empty list clears all rules; omitting it leaves them unchanged. You can also change default actions in the same request, but cannot combine replacement with adding, prepending, or removing rules.
+
+A complete policy replacement replaces every rule and both default actions. It cannot be combined with incremental rule or default edits. Use an incremental edit when you want to retain the rest of the policy.
+</Accordion>
+
+<Accordion title="Pending changes and older runtimes">
+The next-start modification policy changes only the saved configuration. If saved and running policies differ, incremental live edits are refused. Apply the edits with a restart, replace the complete policy for a live update, or save the edits for the next start.
+
+The restart policy uses saved configuration when the running policy is unrecorded, differs from the saved policy, or the runtime lacks live-update support. Older runtimes otherwise reject live updates as unsupported. Restarting closes existing connections.
+
+See [Choose when to apply](/sandboxes/tuning#choose-when-to-apply) for examples of both policies.
+</Accordion>
+
+<Accordion title="Limits and recovery">
+Live updates must fit within a 1 MiB encoded control reply. Oversized policies are rejected before mutation; larger policies can be saved for the next start.
+
+See [network settings](#more-settings) for changes to ports, DNS, TLS and the guest interface. Platform restrictions still apply. Guest DNS caches can delay a retry after a hostname is allowed.
+
+If the policy changes live but saving it fails, the error reports the live effect. The update is not rolled back. Replace the complete policy to reconcile it, or restart to use the saved configuration.
+</Accordion>
 
 ## NAT64 prefixes
 
@@ -469,6 +693,187 @@ CLI `-p` and YAML `ports` lists also accept inclusive, equal-length port ranges:
 On Windows, the first published port may trigger a Windows Defender Firewall prompt for `msb.exe` because the runtime opens a host listening socket. For local development, keep the bind address on `127.0.0.1`. Only allow private/public network access in the firewall prompt when you intentionally bind a published port beyond loopback.
 
 </Accordion>
+<span id="update-published-ports" />
+
+<span id="update-ports" />
+
+### Change ports
+
+**Add a mapping**
+
+Publish port 9090 alongside the existing 8080-to-80 mapping while the sandbox runs:
+
+<CodeGroup>
+```typescript TypeScript
+await sb.modify({
+  network: {
+    portsAdd: [
+      {
+        hostPort: 9090,
+        guestPort: 9090,
+        protocol: "tcp",
+        hostBind: "127.0.0.1",
+      },
+    ],
+  },
+});
+```
+
+```rust Rust
+use microsandbox::sandbox::{PortProtocol, PublishedPortSpec};
+
+sb.modify()
+    .network(|n| n.add_port(PublishedPortSpec {
+        host_port: 9090, guest_port: 9090,
+        protocol: PortProtocol::Tcp, host_bind: "127.0.0.1".into(),
+    }))
+    .apply().await?;
+```
+
+```python Python
+from microsandbox import NetworkModification, PortBinding
+
+await sb.modify(
+    network=NetworkModification(ports_add=(PortBinding.tcp(9090, 9090),)),
+)
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{
+        PortsAdd: []m.PortBinding{{HostPort: 9090, GuestPort: 9090}},
+    },
+})
+```
+
+```bash CLI
+msb modify api --port-add 9090:9090
+```
+</CodeGroup>
+
+This adds a mapping without replacing existing ports. Use next-start to save it without changing the running sandbox.
+
+<span id="change-host-endpoints" />
+
+**Change one mapping**
+
+Adding a mapping rejects an occupied endpoint. To redirect an existing endpoint, use the update operation below instead. Keep these operations in separate requests.
+
+Redirect host port 8080 from guest port 80 to 3000, then remove that mapping when it is no longer needed. A mapping is identified by its
+host address, host port, and protocol. The default is loopback (`127.0.0.1`) and TCP.
+Removal is explicit; leaving out a mapping does not remove it.
+
+<CodeGroup>
+
+```typescript TypeScript
+await sb.modify({
+  ports: [{ hostPort: 8080, guestPort: 3000 }],
+});
+
+// Later:
+await sb.modify({ portsRemove: [{ hostPort: 8080 }] });
+```
+
+```rust Rust
+use microsandbox::sandbox::{PortProtocol, PublishedPortKey};
+
+sb.modify().port(8080, 3000).apply().await?;
+
+// Later:
+sb.modify().remove_port(PublishedPortKey {
+    host_bind: "127.0.0.1".into(),
+    host_port: 8080,
+    protocol: PortProtocol::Tcp,
+}).apply().await?;
+```
+
+```python Python
+from microsandbox import PortEndpoint
+
+await sb.modify(ports={8080: 3000})
+
+# Later:
+await sb.modify(ports_rm=[PortEndpoint(8080)])
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Ports: []m.PortBinding{{HostPort: 8080, GuestPort: 3000}},
+})
+if err != nil {
+    return err
+}
+
+// Later:
+_, err = sb.Modify(ctx, m.ModifyOptions{
+    PortsRemove: []m.PortEndpoint{{HostPort: 8080}},
+})
+if err != nil {
+    return err
+}
+```
+```bash CLI
+msb modify api -p 8080:3000
+
+# Later:
+msb modify api --port-rm 8080
+```
+</CodeGroup>
+
+On runtimes with live port support, new TCP connections use the updated destination. Established TCP connections keep their original destination, even after their mapping is removed. UDP mappings switch immediately and discard their previous peer state. Stopped sandboxes save changes for their next start.
+
+New endpoints are bound before any live mapping changes. If a bind fails, existing mappings remain unchanged. Changing a bind address that overlaps an existing listener requires a restart, as do port edits on older runtimes or sandboxes started without a guest IP address. Preview the plan before applying it. If a live update succeeds but saving it fails, replace the complete port list to reconcile it, or restart to use the saved configuration. Port modification is supported only for local sandboxes.
+
+<span id="clear-overrides-and-port-mappings" />
+
+**Clear all mappings**
+
+Clear every published port mapping on the next start. An empty replacement list removes all mappings; leaving the list out preserves them.
+
+<CodeGroup>
+```typescript TypeScript
+await sb.modify({
+  network: {
+    portsReplace: [],
+  },
+  policy: "next_start",
+});
+```
+
+```rust Rust
+sb.modify()
+    .network(|n| n.replace_ports([]))
+    .next_start().apply().await?;
+```
+
+```python Python
+from microsandbox import ModificationPolicy, NetworkModification
+
+await sb.modify(
+    network=NetworkModification(
+        ports_replace=(),
+    ),
+    policy=ModificationPolicy.NEXT_START,
+)
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{
+        PortsReplace: []m.PortBinding{},
+    },
+    Policy: m.ModificationPolicyNextStart,
+})
+```
+
+```bash CLI
+msb modify api --clear-ports --next-start
+```
+</CodeGroup>
+
+To replace mappings instead of clearing them, supply the desired ports in the replacement list. To remove one mapping by its host endpoint, use the example above. Port replacement cannot be combined with additions or removals.
+
+Mappings that claim the same host port and protocol on the same address, or overlap a wildcard bind, are rejected before applying. Known host-port conflicts are rejected before applying, but ports are not reserved for startup. A startup bind failure is logged and leaves that mapping unavailable. If it remains occupied, free the endpoint or remove that mapping before applying further port changes.
 
 ## Rate limits
 
@@ -553,6 +958,68 @@ For each direction, you can configure a bandwidth bucket measured in bytes per r
 The `--net-ingress-*` flags mirror the egress flags for inbound traffic (`--net-ingress-bandwidth`, `--net-ingress-bandwidth-burst`, `--net-ingress-ops`, `--net-ingress-ops-burst`). Sizes accept raw bytes plus `K`, `M`, and `G` suffixes; the interval defaults to one second when omitted. A frame larger than the bandwidth bucket is delivered once and the limiter then pauses long enough to pay it off, so oversized packets are throttled instead of stuck.
 
 </Accordion>
+<span id="update-rate-limits" />
+
+### Change limits
+
+Raise outbound bandwidth from 1 to 2 MiB/s and remove the startup burst on the next start. The 1,000-packet-per-second limit stays unchanged. Supplying a bandwidth bucket replaces that bucket, including its burst.
+
+<CodeGroup>
+```typescript TypeScript
+await sb.modify({
+  network: {
+    rateLimiter: {
+      egress: {
+        bandwidth: {
+          size: 2097152,
+          refillTimeMs: 1000,
+          oneTimeBurst: 0,
+        },
+      },
+    },
+  },
+  policy: "next_start",
+});
+```
+
+```rust Rust
+use microsandbox::TokenBucketConfig;
+
+sb.modify()
+    .network(|n| n.rate_limiter(|r| r.egress(|e| e.bandwidth(TokenBucketConfig {
+        size: 2_097_152, refill_time_ms: 1000, one_time_burst: 0,
+    }))))
+    .next_start().apply().await?;
+```
+
+```python Python
+from microsandbox import ModificationPolicy, NetworkModification, NetworkRateLimitModification, RateLimitModification, TokenBucket
+
+await sb.modify(
+    network=NetworkModification(rate_limiter=NetworkRateLimitModification(
+        egress=RateLimitModification(bandwidth=TokenBucket(size=2_097_152, refill_time_ms=1000)),
+    )),
+    policy=ModificationPolicy.NEXT_START,
+)
+```
+
+```go Go
+// Import "time" for the refill interval.
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{RateLimiter: &m.NetworkRateLimitModification{
+        Egress: &m.RateLimitModification{Bandwidth: &m.TokenBucketConfig{
+            Size: 2_097_152, RefillTime: time.Second,
+        }},
+    }},
+    Policy: m.ModificationPolicyNextStart,
+})
+```
+
+```bash CLI
+msb modify throttled --net-egress-bandwidth 2M/1s --net-egress-bandwidth-burst 0 --next-start
+```
+</CodeGroup>
+You can clear the bandwidth limit while preserving the packet-rate limit. Clearing the last limit for a direction removes its limiter.
 
 <span id="what-a-denied-http-request-sees" />
 
@@ -763,6 +1230,17 @@ msb create python --name devbox --net "public,host"
 </CodeGroup>
 
 Guest `127.0.0.1` is inside the sandbox, not the host. On cloud, the `host` group refers to the cloud worker, not the machine running your SDK.
+
+## More settings
+
+A running local sandbox can change its access rules, published ports, resolver and outbound proxy. Device and bandwidth settings take effect on restart or next start. [Preview the modification](/sandboxes/tuning#choose-when-to-apply) to see when each change applies.
+
+- [Networking](#enable-or-disable-networking): enable or disable the network device.
+- [Ports](#change-ports): add, replace, or remove published mappings.
+- [DNS](/networking/dns#change-resolver): change resolvers.
+- [TLS](/networking/tls#change-settings): update interception, verification, and bypass hosts.
+- [Proxies](/networking/outbound-proxy#change-proxy): switch or clear the outbound proxy.
+- [Rate limits](#change-limits): update bandwidth and packet-rate limits.
 
 ## Reference
 

@@ -643,7 +643,7 @@ msb touch --label app=engine
 
 `msb mod` is a shorter alias for `msb modify`.
 
-Change a running sandbox's configuration. Every change is planned and applied all-or-nothing. CPU and memory resize live within the `max_cpus` / `max_memory` ceilings, and labels, env, and workdir change live; other changes that can't apply live need `--restart` or `--next-start`.
+Change a running sandbox's configuration. Validation runs before applying changes; a failure after a live update does not roll it back. CPU and memory resize live within the `max_cpus` / `max_memory` ceilings, and labels, env, workdir, and supported network settings change live; other changes that can't apply live need `--restart` or `--next-start`.
 
 <CodeGroup>
 ```bash Shell
@@ -669,13 +669,13 @@ Resize can take time. The immediate output and JSON `resize_status` report the [
 
 On runtimes that support guest confirmation, pending resizes are observed in the background even when no caller waits. CPU and memory share one bounded query; paused sandboxes wait for resume, and unsupported guests receive no observation request. A response from before an intervening runtime change cannot confirm completion afterward. When `--restart` actually restarts the sandbox, `--wait` returns after that startup completes; it does not wait for live-resize history in the fresh runtime.
 
-Env and workdir changes on a running sandbox apply to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their values until a restart; the plan reports this as a warning. With `--next-start`, new commands keep the current values until the next start. See [Set command defaults](/sandboxes/tuning#environment-and-workdir) for the limits.
+Labels update live. Env and workdir changes on a running sandbox apply to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their values until a restart; the plan reports this as a warning. With `--next-start`, new commands keep the current values until the next start. See [Set command defaults](/sandboxes/tuning#environment-and-workdir) for the limits.
 
 `--workdir` must be an absolute path. When the change reaches a running sandbox now (live or with `--restart`), modify also checks that the directory exists in the guest before it saves the change or stops the sandbox.
 
 <Accordion title="Secret updates, substitution, and passthrough">
 
-`--secret` reads the same-named host environment variable; inline values are rejected. Options are `query`, `body`, `no-headers`, `headers=[FIELD,...]` (substitute only in those header fields; `headers=*` restores all headers, `*` cannot be combined with named fields, and `headers=` cannot be combined with `no-headers`), and `passthrough=HOST` or `passthrough=[HOST,...]`. Restrict `headers` to the credential header the API reads, since substituting in every header lets a reflecting endpoint return the secret to the guest. Without `query`, `body`, `no-headers`, or `headers=`, modify keeps the secret's current substitution rule. Any of them replaces the whole rule, and unstated locations reset to defaults, so `query` alone re-enables every header. Repeated declarations merge. See [secret updates](/sandboxes/secrets#update-secrets).
+`--secret` reads the same-named host environment variable; inline values are rejected. Options are `query`, `body`, `no-headers`, `headers=[FIELD,...]` (substitute only in those header fields; `headers=*` restores all headers, `*` cannot be combined with named fields, and `headers=` cannot be combined with `no-headers`), and `passthrough=HOST` or `passthrough=[HOST,...]`. Restrict `headers` to the credential header the API reads, since substituting in every header lets a reflecting endpoint return the secret to the guest. Without `query`, `body`, `no-headers`, or `headers=`, modify keeps the secret's current substitution rule. Any of them replaces the whole rule, and unstated locations reset to defaults, so `query` alone re-enables every header. Repeated declarations merge. See [secret updates](/sandboxes/secrets#rotate-secrets).
 
 </Accordion>
 
@@ -693,11 +693,155 @@ Env and workdir changes on a running sandbox apply to commands started afterward
 | `--secret`, `--secret-rm` | Add or rotate a secret (`NAME[:OPTIONS]@HOST[,HOST...]`), or remove one |
 | `--secret-violation-action` | Set the sandbox-wide blocking action for placeholder violations |
 | `-p`, `--port` | Add or update `[BIND_ADDR:]HOST[-END]:GUEST[-END][/tcp\|udp]`; ranges must have equal lengths and other mappings stay unchanged |
-| `--port-rm` | Remove `[BIND_ADDR:]HOST[/tcp\|udp]`; defaults to loopback TCP |
+| `--port-rm` | Remove `[BIND_ADDR:]HOST[/tcp\|udp]` or an exact `[BIND_ADDR:]HOST:GUEST[/tcp\|udp]` mapping; defaults to loopback TCP |
+| `--net-conf PATH` | Network policy and settings updates from YAML or JSON; omitted fields are preserved |
+| `--port-add` | Add `[BIND:]HOST:GUEST[/tcp\|udp]` mappings; applies live when supported, or on restart/next start |
+| `--net-rule-add`, `--net-rule-prepend`, `--net-rule-rm` | Append, prepend, or remove matching access rules |
+| `--net-rules` | Replace the complete rule list, preserving unspecified defaults; an empty string clears it |
+| `--net-default`, `--net-default-egress`, `--net-default-ingress` | Set unmatched-traffic defaults to `allow` or `deny` |
 | `--dry-run` | Show the plan without applying anything |
 | `--next-start` | Save changes for the next start without mutating a running VM |
 | `--restart` | Restart if needed so restart-required changes become active now |
 | `--format json` | Emit the plan/result as JSON |
+
+Use the network flags below or `--net-conf` for network policy edits and settings, including interface overrides, DNS, TLS, ports, limits, and global secret defaults. The file is an unwrapped update: omit the `network:` wrapper. It uses a separate schema from `run` and `create`; individual secret entries still use `--secret`. Omitted fields are preserved, explicit null clears optional fields, and an empty list clears a replacement list.
+
+#### Network settings flags
+
+See [network settings examples](/networking/overview#more-settings) for common changes across the CLI and SDKs.
+
+Ports, DNS, outbound proxies and connection limits can change live on supported runtimes. Established TCP connections keep their destination after a port edit. Preview the request with `--dry-run` to see which settings require a restart.
+
+Boolean flags accept `=true` or `=false`; omitting the value means true. Omission preserves the saved setting. A clear flag removes a nullable override, or empties a list. Setting and clearing the same field in one command is rejected.
+
+| Flag | Clear flag | Value |
+| --- | --- | --- |
+| `--net-enabled` | — | Boolean; disable the interface without deleting the saved policy. Enabling rechecks saved port mappings for host-port conflicts. Unlike creation's `--no-net`, this controls the interface itself. |
+| `--net-mac` | `--clear-net-mac` | Six hex octets, such as `02:00:00:00:00:01` |
+| `--net-mtu` | `--clear-net-mtu` | Guest interface MTU |
+| `--net-ipv4-address`, `--net-ipv6-address` | `--clear-net-ipv4-address`, `--clear-net-ipv6-address` | Guest IP address |
+| `--net-ipv4-pool`, `--net-ipv6-pool` | `--clear-net-ipv4-pool`, `--clear-net-ipv6-pool` | CIDR used to derive guest addresses |
+| `--dns-rebind-protection` | — | Boolean |
+| `--dns-nameserver` | `--clear-dns-nameserver` | Repeatable `IP` or `IP:PORT`; replaces the nameserver list |
+| `--dns-query-timeout-ms` | — | Per-query timeout in milliseconds |
+| `--port-replace` | `--clear-ports` | Repeatable `[BIND:]HOST:GUEST[/tcp\|udp]`; replaces all mappings |
+| `--tls-intercept` | — | Boolean |
+| `--tls-intercept-port` | `--clear-tls-intercept-port` | Repeatable TCP port; replaces the list |
+| `--tls-bypass` | `--clear-tls-bypass` | Repeatable host pattern; replaces the list |
+| `--tls-verify-upstream` | — | Boolean |
+| `--tls-block-quic` | — | Boolean; block QUIC on intercepted ports |
+| `--tls-upstream-ca-cert` | `--clear-tls-upstream-ca-cert` | Repeatable PEM path; replaces the list |
+| `--tls-upstream-ca-cert-for` | `--clear-tls-upstream-ca-cert-for` | Repeatable `PATTERN=PATH`; replaces scoped CA entries |
+| `--tls-verify-upstream-for` | `--clear-tls-verify-upstream-for` | Repeatable `PATTERN=true` or `PATTERN=false`; replaces scoped verification entries |
+| `--tls-intercept-ca-cert`, `--tls-intercept-ca-key` | `--clear-tls-intercept-ca-cert`, `--clear-tls-intercept-ca-key` | Interception CA certificate and key paths |
+| `--tls-cache-capacity` | — | Interception certificate cache capacity |
+| `--tls-cache-validity-hours` | — | Interception certificate validity in hours |
+| `--http-deny-response` | — | Boolean; return HTTP denial responses |
+| `--http-deny-message` | `--clear-http-deny-message` | Plain-text denial message |
+| `--http-deny-response-format` | | Denial response format (`json` or `text`) |
+| `--http-network-deny-message` | `--clear-http-network-deny-message` | JSON network denial message |
+| `--http-secret-deny-message` | `--clear-http-secret-deny-message` | JSON secret denial message |
+| `--net-strict` | — | Boolean; require inspectable authority for hostname allows |
+| `--max-tcp-connections`, `--max-inbound-tcp-connections`, `--max-udp-connections` | `--clear-max-tcp-connections`, `--clear-max-inbound-tcp-connections`, `--clear-max-udp-connections` | Connection/session caps; zero means unlimited |
+| `--tcp-accept-queue-size` | `--clear-tcp-accept-queue-size` | TCP listener queue size, from 1 through 2147483647 |
+| `--net-nat64-prefix` | `--clear-net-nat64-prefix` | Repeatable IPv6 /96 prefix; replaces the list |
+| `--trust-host-cas` | — | Boolean; copy host trusted CAs into the guest trust store |
+| `--proxy` | `--clear-proxy` | `http://IP:PORT`, `socks4://IP:PORT`, or `socks5://IP:PORT`; replaces the proxy |
+| `--socks4-user-id` | — | Optional SOCKS4 user ID; requires `--proxy` |
+| `--socks5-username`, `--socks5-password-env` | — | SOCKS5 credentials; requires both flags and `--proxy`. The password remains a host environment reference. |
+| `--http-connect-username`, `--http-connect-password-env` | — | HTTP CONNECT credentials; requires both flags and an `http://` proxy. The password remains a host environment reference. |
+| `--net-egress-bandwidth`, `--net-ingress-bandwidth` | `--clear-net-egress-bandwidth`, `--clear-net-ingress-bandwidth` | `SIZE[/DURATION]`, such as `1M/1s`; replaces the selected bucket |
+| `--net-egress-ops`, `--net-ingress-ops` | `--clear-net-egress-ops`, `--clear-net-ingress-ops` | `COUNT[/DURATION]`, such as `1000/1s`; replaces the selected bucket |
+| `--net-egress-bandwidth-burst`, `--net-ingress-bandwidth-burst` | — | Startup burst size; requires the matching bandwidth flag |
+| `--net-egress-ops-burst`, `--net-ingress-ops-burst` | — | Startup burst count; requires the matching ops flag |
+| — | `--clear-net-egress`, `--clear-net-ingress`, `--clear-net-rate-limiter` | Remove one direction's limits or all network limits |
+
+Rate intervals default to one second. A supplied bucket resets its startup burst to zero unless the matching burst flag is present. Setting `--proxy` without authentication flags removes previous proxy credentials. Clear flags for a whole rate limiter or direction cannot be combined with child rate flags in the same command. Clearing a direction's last bandwidth or ops bucket automatically removes that direction's limiter.
+
+Relative certificate paths supplied by flags resolve from the working directory; paths from `--net-conf` resolve beside that file. The complete configuration is validated before applying the plan. Known host-port conflicts are checked before applying; ports are not reserved, so startup checks the final bind and host resources again.
+
+```bash
+msb modify worker --net-mtu 1400 --dns-nameserver 1.1.1.1 \
+  --dns-query-timeout-ms 7000 --clear-max-tcp-connections --next-start
+```
+
+#### Network files and flag precedence
+
+Policy fields are `replace`, `rules_replace`, `rules_add`, `rules_prepend`, `rules_remove`, `default_egress`, and `default_ingress`. Within a full policy `replace`, omitted defaults are `deny` for egress and `allow` for ingress. Outside `replace`, omitted defaults preserve their current values. File and flag edits follow the same live-update and restart rules.
+
+The file is loaded first, then flags are applied:
+
+- `--net-default` overrides both file defaults. Alternatively, `--net-default-egress` and `--net-default-ingress` override only their matching defaults. The shorthand cannot be combined with direction-specific flags.
+- `--net-rules` overrides the file's `rules_replace`; an empty string clears the rules. Defaults are preserved unless supplied in the file or flags.
+- `--net-rule-add`, `--net-rule-prepend`, and `--net-rule-rm` extend the corresponding file operations, with file entries followed by flag entries. Removal runs first, then prepends, then appends.
+- `--port-add`, `-p`, and either form of `--port-rm` can be combined and extend the file's port edits. `-p` updates an existing host endpoint or adds it if absent; `--port-add` adds a mapping. Endpoint removals match the host address, port, and protocol; exact removals also match the guest port. `--port-replace` or `--clear-ports` overrides the file's `ports_replace` and cannot be combined with incremental port edits.
+- Other settings flags override only their matching fields, preserving omitted siblings. For example, `--net-mtu` preserves the file's interface addresses, and `--dns-query-timeout-ms` preserves its nameservers. Repeated list flags replace the corresponding file list; clear flags override it with null or an empty list. `--secret-violation-action` overrides the file's `secret_violation_action`.
+
+Adding ports or replacing them with a nonempty list requires networking to be enabled in the resulting configuration. You can remove or clear saved mappings while networking is disabled.
+
+Conflicts are checked after combining the sources. Full policy `replace` cannot be combined with other policy edits. `rules_replace` cannot be combined with rule add/prepend/remove, and `ports_replace` cannot be combined with port add/remove. Flags do not discard conflicting operations from the file. Configuration conflicts appear in the dry-run plan, including JSON output; malformed arguments are reported as parse errors.
+
+For example, save this as `network-update.yml`:
+
+```yaml
+default_egress: allow
+dns:
+  query_timeout_ms: 7000
+rules_replace:
+  - direction: egress
+    action: allow
+    destination: { domain: api.example.com }
+    protocols: [tcp]
+    ports: [{ start: 443, end: 443 }]
+```
+
+```bash
+msb modify api --net-conf network-update.yml \
+  --net-default-egress deny \
+  --net-rules 'allow@registry.npmjs.org:tcp:443' \
+  --next-start
+```
+
+This saves the DNS timeout from the file, but uses `deny` and the registry rule from the flags. The file's API rule is replaced. Without those two policy flags, the file's default and rule would be used.
+
+Relative TLS certificate and key paths resolve beside the file. Use `ports_replace`, `ports_add`, or `ports_remove` for port-list edits. Each entry requires `host_port` and `guest_port`; `protocol` defaults to `tcp` and `host_bind` to `127.0.0.1`. See [network settings](/networking/overview#more-settings) for more examples.
+
+<Accordion title="Clear an override from a file">
+Save this as `network-update.yml` to change the DNS timeout and clear the saved connection limit while preserving other settings:
+
+```yaml
+# Change the timeout while preserving DNS nameservers and rebinding protection.
+dns:
+  query_timeout_ms: 7000
+# Null clears a saved override.
+max_tcp_connections: null
+```
+
+```bash
+msb modify worker --net-conf network-update.yml --next-start
+```
+</Accordion>
+
+Network access rules can change without restarting a running sandbox:
+
+```bash
+msb modify api --net-rule-add 'allow@registry.npmjs.org'
+msb modify api --net-rule-prepend 'deny@blocked.example'
+msb modify api --net-rule-rm 'allow@registry.npmjs.org'
+msb modify api --net-default-egress deny
+```
+
+Rules are evaluated in order; the first match wins. Add appends, prepend inserts before
+existing rules, and removal deletes every exact matching rule. When combined, removal
+runs first, then prepends in supplied order, then appends. `--net-rules` replaces the
+whole rule list and preserves both default actions unless
+`--net-default*` is supplied;
+`--net-rules ''` explicitly clears it. Replacement cannot be combined with add/prepend/remove.
+
+Use `--next-start` to save the policy without changing the running sandbox, or
+`--restart` to apply changes that need a restart, including updates on older runtimes.
+See [network policy updates](/networking/overview#change-defaults) for connection behavior,
+pending-policy conflicts, limits, and recovery after a failed save.
 
 See [live changes](/sandboxes/tuning) for resize behavior. Use `msb modify --help` for the full flag list.
 
@@ -723,6 +867,8 @@ msb modify api --compact --layers 3
 The writable layer is excluded. Fewer than two sealed layers or no eligible disks means no change. See [compaction recovery](/sandboxes/snapshots#compact-disks) before applying.
 
 <span id="msb-sandbox-exec" />
+
+
 
 ## msb exec
 
