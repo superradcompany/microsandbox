@@ -8,10 +8,13 @@ Set MSB_TEST_IMAGE to override the default Alpine image.
 import asyncio
 import http.client
 import ipaddress
+import json
 import os
+import signal
 import socket
 import tempfile
 from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import BaseRequestHandler, UDPServer
@@ -87,13 +90,13 @@ def udp_origin(port):
 
 
 @asynccontextmanager
-async def sandbox(name, **options):
+async def sandbox(name, *, record_events=True, **options):
     instance = await Sandbox.create(
         name,
         image=os.environ.get("MSB_TEST_IMAGE", "mirror.gcr.io/library/alpine:latest"),
         memory=256,
         max_duration=120,
-        network_policy_events=True,
+        network_policy_events=record_events,
         **options,
     )
     try:
@@ -239,6 +242,16 @@ async def check_network_rules(default):
                     ("connection", "ingress", "tcp", published_addr, ingress_outcome),
                 },
             )
+            if default_allow:
+                data = await replay_network_events("net-allow")
+                ingress = next(
+                    event for event in data
+                    if event["kind"] == "connection"
+                    and event["details"]["destination"] == published_addr
+                )
+                assert ingress["category"] == "network" and ingress["outcome"] == "denied"
+                assert ingress["details"]["direction"] == "ingress"
+                assert ingress["details"]["peer"].startswith("127.0.0.1:")
     print(f"PASS default {default.value} with explicit rules: DNS, TCP/UDP egress and TCP ingress")
 
 
@@ -299,6 +312,14 @@ async def check_secret(case, *, permitted=False, passthrough=False, violation=No
                 assert len(events) == 1 and events[0].outcome == "substituted"
                 assert events[0].secret_env_var == TOKEN_NAME
                 assert events[0].field == "authorization"
+                data = await replay_network_events(f"secret-{case}")
+                (substitution,) = [event for event in data if event["kind"] == "secret"]
+                assert substitution["category"] == "network"
+                assert substitution["outcome"] == "substituted"
+                assert substitution["details"]["secret_env_var"] == TOKEN_NAME
+                assert substitution["details"]["field"] == "authorization"
+                assert substitution["details"]["path"] == "/credential"
+                assert DUMMY_TOKEN not in json.dumps(substitution)
             elif not passthrough and violation in {
                 ViolationAction.BLOCK_AND_LOG,
                 ViolationAction.BLOCK_AND_TERMINATE,
@@ -310,6 +331,124 @@ async def check_secret(case, *, permitted=False, passthrough=False, violation=No
     print(f"PASS secret {case}")
 
 
+async def network_events_cli(*args, follow=False):
+    flags = ["--follow"] if follow else []
+    return await asyncio.create_subprocess_exec(
+        os.environ["MSB_PATH"],
+        "sandbox",
+        "events",
+        "--json",
+        *args,
+        *flags,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+
+async def replay_network_events(*args):
+    process = await network_events_cli(*args)
+    stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=15)
+    assert process.returncode == 0, stderr.decode()
+    return [json.loads(line) for line in stdout.splitlines()]
+
+
+async def check_cli_aggregation():
+    network = Network(policy=NetworkPolicy(default_egress=Action.DENY))
+    before = "first-run.invalid"
+    later = "discovered-sandbox.invalid"
+    after = "restarted-sandbox.invalid"
+    disabled = "recording-disabled.invalid"
+    replaced = "reused-sandbox-name.invalid"
+
+    async def expect_event(follower, name, destination):
+        async def read():
+            while line := await follower.stdout.readline():
+                event = json.loads(line)
+                if event["details"]["destination"] == destination:
+                    assert event["sandbox"] == name
+                    assert event["version"] == 1 and event["category"] == "network"
+                    assert event["kind"] == "dns" and event["outcome"] == "denied"
+                    assert event["run_id"] > 0
+                    assert event["timestamp_ms"] > 0 and event["cursor"]
+                    assert "destination" not in event
+                    assert event["details"] == {
+                        "destination": destination,
+                        "direction": "egress",
+                        "protocol": "udp",
+                        "reason": "query_policy",
+                    }
+                    return event
+            raise AssertionError(f"follower exited before showing {destination}")
+
+        try:
+            return await asyncio.wait_for(read(), timeout=20)
+        except asyncio.TimeoutError as error:
+            raise AssertionError(f"follower did not show {destination}") from error
+
+    async with sandbox("audit-first", network=network) as first:
+        follower = await network_events_cli("--all", follow=True)
+        try:
+            assert not (await lookup(first, before)).success
+            first_event = await expect_event(follower, "audit-first", before)
+
+            async with sandbox("audit-late", network=network) as late:
+                assert not (await lookup(late, later)).success
+                late_event = await expect_event(follower, "audit-late", later)
+                await late.stop()
+
+                async with sandbox(
+                    "audit-off", record_events=False, network=network
+                ) as off:
+                    assert not (await lookup(off, disabled)).success
+
+                    restarted = await first.restart()
+                    assert not (await lookup(restarted, after)).success
+                    restart_event = await expect_event(follower, "audit-first", after)
+                    assert first_event["run_id"] != restart_event["run_id"]
+
+                    named = [
+                        event
+                        for event in await replay_network_events("audit-first")
+                        if event["details"]["destination"] in {before, after}
+                    ]
+                    assert [
+                        (event["details"]["destination"], event["run_id"])
+                        for event in named
+                    ] == [
+                        (before, first_event["run_id"]),
+                        (after, restart_event["run_id"]),
+                    ]
+
+                    cutoff = datetime.fromtimestamp(
+                        (first_event["timestamp_ms"] + 1) / 1000, tz=timezone.utc
+                    ).isoformat()
+                    combined = await replay_network_events("--all", "--since", cutoff)
+                    assert {
+                        (event["sandbox"], event["details"]["destination"], event["run_id"])
+                        for event in combined
+                        if event["details"]["destination"] in {before, later, after, disabled}
+                    } == {
+                        ("audit-first", after, restart_event["run_id"]),
+                        ("audit-late", later, late_event["run_id"]),
+                    }
+
+            async with sandbox("audit-late", network=network) as replacement:
+                assert not (await lookup(replacement, replaced)).success
+                replacement_event = await expect_event(follower, "audit-late", replaced)
+                assert replacement_event["run_id"] != late_event["run_id"]
+        finally:
+            if follower.returncode is None:
+                follower.send_signal(signal.SIGINT)
+            try:
+                _, stderr = await asyncio.wait_for(follower.communicate(), timeout=5)
+            except asyncio.TimeoutError:
+                follower.kill()
+                await follower.wait()
+                raise
+            assert follower.returncode == 0, stderr.decode()
+    print("PASS CLI discovery, restart attribution, and bounded replay")
+
+
 async def main():
     for default in (Action.ALLOW, Action.DENY):
         await check_network_rules(default)
@@ -318,6 +457,7 @@ async def main():
     await check_secret("passthrough", passthrough=True, violation=ViolationAction.BLOCK_AND_LOG)
     for action in ViolationAction:
         await check_secret(action.value, violation=action)
+    await check_cli_aggregation()
 
 
 if __name__ == "__main__":

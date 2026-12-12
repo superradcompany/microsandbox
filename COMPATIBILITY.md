@@ -559,6 +559,14 @@ Network policy records use one dedicated tracing target and versioned JSON
 messages in the existing host runtime log. The generic log line and its
 rotation remain compatible with older readers. The network event stream reads
 only the host runtime log, and its opaque cursor resumes the same stream.
+Network policy records can include an optional `run_id` assigned by the
+producer. Readers can replay earlier records without a run ID. The CLI omits
+the JSON field for those records rather than inferring a run from the current
+sandbox state.
+
+`msb sandbox events --json` has its own output version. Its `category` and
+`kind` identify the event, and `details` contains their specific fields. CLI
+output versioning is independent of the runtime's stored record format.
 
 Sources: [`crates/protocol/lib/heartbeat.rs`](crates/protocol/lib/heartbeat.rs), [`crates/runtime/lib/runner/heartbeat.rs`](crates/runtime/lib/runner/heartbeat.rs), [`crates/runtime/lib/client/boot_error.rs`](crates/runtime/lib/client/boot_error.rs), and [`crates/runtime/lib/runner/exec_log.rs`](crates/runtime/lib/runner/exec_log.rs).
 

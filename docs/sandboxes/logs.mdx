@@ -157,6 +157,13 @@ violations on a local Linux or macOS sandbox. Set `network_policy_events: true`
 in the sandbox YAML or pass `--network-policy-events` at creation. Recording
 works at the default log level.
 
+```bash
+msb sandbox events --all --follow
+```
+
+Pass a sandbox name in place of `--all` to watch one sandbox. See
+[`msb sandbox events`](/cli/sandbox-commands#msb-sandbox-events) for time filters and JSON output.
+
 <CodeGroup>
 ```typescript TypeScript
 const sandbox = await Sandbox.builder("audit-demo")

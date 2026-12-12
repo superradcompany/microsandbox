@@ -881,7 +881,7 @@ impl Sandbox {
         &self,
         opts: &crate::logs::NetworkEventStreamOptions,
     ) -> MicrosandboxResult<crate::logs::NetworkEventStream> {
-        crate::logs::network_event_stream(self.backend.as_ref(), &self.name, opts).await
+        crate::logs::network_event_stream(self.backend.as_ref(), &self.name, opts, None).await
     }
 
     /// Replay a filtered log snapshot, then follow new entries.

@@ -14,6 +14,7 @@ pub mod completion;
 pub mod context;
 pub mod copy;
 pub mod create;
+pub mod events;
 pub mod exec;
 pub mod image;
 pub mod inspect;

@@ -825,6 +825,8 @@ fn run(
         relay.install_command_bindings(bindings, &boot_id);
         Ok::<_, RuntimeError>((relay, db, run_db_id))
     })?;
+    #[cfg(feature = "net")]
+    microsandbox_network::set_vm_process_run_id(run_db_id);
 
     #[cfg(target_os = "linux")]
     let _run_owner = {

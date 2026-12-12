@@ -372,13 +372,14 @@ pub(crate) async fn network_event_stream(
     backend: &dyn crate::context::Context,
     name: &str,
     opts: &NetworkEventStreamOptions,
+    registry: Option<&LogRegistry>,
 ) -> MicrosandboxResult<NetworkEventStream> {
     #[cfg(all(unix, feature = "local"))]
     if let Some(local) = backend.as_local() {
-        return network_event::stream_local(local, name, opts).await;
+        return network_event::stream_local(local, name, opts, registry).await;
     }
     #[cfg(not(all(unix, feature = "local")))]
-    let _ = (backend, name, opts);
+    let _ = (backend, name, opts, registry);
 
     Err(crate::MicrosandboxError::local_only(
         crate::Operation::SandboxNetworkEventStream,

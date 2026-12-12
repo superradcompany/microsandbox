@@ -29,6 +29,9 @@ pub const VERSION: u8 = 1;
 pub struct NetworkEventRecord {
     /// Log record schema version.
     pub version: u8,
+    /// Runtime run that made the decision, when recorded by the producer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<i32>,
     /// Decision category.
     pub kind: NetworkEventKind,
     /// Policy outcome.
@@ -116,6 +119,7 @@ impl NetworkEventRecord {
     ) -> Self {
         Self {
             version: VERSION,
+            run_id: None,
             kind,
             outcome,
             destination,

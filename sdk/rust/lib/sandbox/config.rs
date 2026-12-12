@@ -627,6 +627,11 @@ impl OciSandboxDefaultsPatch {
 }
 
 impl SandboxConfig {
+    /// Whether the sandbox is configured to record network policy events.
+    pub fn records_network_policy_events(&self) -> bool {
+        self.network_policy_events
+    }
+
     /// Return the resolved OCI manifest digest pinned at sandbox creation, if any.
     pub fn manifest_digest(&self) -> Option<&str> {
         self.manifest_digest.as_deref()

@@ -865,6 +865,51 @@ The `s` field in JSON output identifies the source:
   If startup failed, logs include the failure stage and a troubleshooting hint.
 </Tip>
 
+## msb sandbox events
+
+Read recorded network policy decisions for one local sandbox or across the
+selected local home. Enable recording with `--network-policy-events` when
+creating a sandbox. See [Network policy events](/sandboxes/logs#network-policy-events).
+
+```bash
+msb sandbox events web --follow
+msb sandbox events --all --follow
+msb sandbox events --all --since 10m --json
+```
+
+`--follow` replays retained events, then waits for new ones until you press
+Ctrl-C. With `--all`, it also discovers new sandboxes with recording enabled.
+Events retain their order within each sandbox. The combined output can
+interleave entries from different sandboxes.
+
+Use `--since` with an RFC 3339 timestamp or a relative duration such as `10m`.
+`--json` emits one event per line. Filter on top-level fields such as
+`category`, `kind`, and `outcome`. Event-specific fields are in `details`.
+`run_id` is present when the runtime recorded it.
+
+<Accordion title="JSON example">
+
+```json
+{
+  "version": 1,
+  "sandbox": "web",
+  "run_id": 42,
+  "timestamp_ms": 1797033600000,
+  "cursor": "<opaque cursor>",
+  "category": "network",
+  "outcome": "denied",
+  "kind": "dns",
+  "details": {
+    "destination": "blocked.example",
+    "direction": "egress",
+    "protocol": "udp",
+    "reason": "query_policy"
+  }
+}
+```
+
+</Accordion>
+
 <a id="msb-ls"></a>
 
 <span id="msb-sandbox-list" />

@@ -1,6 +1,7 @@
 //! Shared publisher for final network policy decisions.
 
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 
 use microsandbox_types::Direction;
 use microsandbox_types::network_event::{
@@ -10,17 +11,32 @@ use microsandbox_types::network_event::{
 use crate::policy::Protocol;
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+static VM_PROCESS_RUN_ID: OnceLock<i32> = OnceLock::new();
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// Attribute events to the single VM run owned by the runtime subprocess.
+#[doc(hidden)]
+pub fn set_vm_process_run_id(run_id: i32) {
+    let _ = VM_PROCESS_RUN_ID.set(run_id);
+}
 
 pub(crate) fn enabled() -> bool {
     tracing::enabled!(target: TARGET, tracing::Level::DEBUG)
 }
 
 pub(crate) fn emit(build: impl FnOnce() -> NetworkEventRecord) {
-    if enabled()
-        && let Ok(record) = serde_json::to_string(&build())
-    {
+    if enabled() {
+        let mut record = build();
+        record.run_id = VM_PROCESS_RUN_ID.get().copied();
+        let Ok(record) = serde_json::to_string(&record) else {
+            return;
+        };
         tracing::debug!(target: TARGET, "{record}");
     }
 }

@@ -29,7 +29,7 @@ const TOP_LEVEL_COMMAND_GROUPS: &[CommandGroup] = &[
         commands: &[
             "run", "create", "restore", "modify", "start", "stop", "pause", "resume", "fork",
             "restart", "wait", "ping", "touch", "list", "status", "metrics", "remove", "exec",
-            "copy", "logs", "ssh", "inspect", "sandbox",
+            "copy", "logs", "events", "ssh", "inspect", "sandbox",
         ],
     },
     CommandGroup {

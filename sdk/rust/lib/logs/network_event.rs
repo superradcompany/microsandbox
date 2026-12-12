@@ -16,7 +16,7 @@ use microsandbox_types::network_event::{RECORD_PREFIX, VERSION};
 
 use super::{LogCursor, LogStreamStart};
 #[cfg(all(unix, feature = "local"))]
-use super::{LogEngine, LogFileConfig, LogFileFormat, LogSource, SandboxLogger};
+use super::{LogEngine, LogFileConfig, LogFileFormat, LogRegistry, LogSource, SandboxLogger};
 #[cfg(all(unix, feature = "local"))]
 use crate::MicrosandboxError;
 use crate::MicrosandboxResult;
@@ -91,6 +91,7 @@ pub(super) async fn stream_local(
     local: &LocalContext,
     name: &str,
     opts: &NetworkEventStreamOptions,
+    registry: Option<&LogRegistry>,
 ) -> MicrosandboxResult<NetworkEventStream> {
     crate::sandbox::validate_sandbox_name(name)?;
     let logger = SandboxLogger::for_local(local, name);
@@ -100,16 +101,33 @@ pub(super) async fn stream_local(
 
     // The system stream also reads guest console output. Only the host runtime
     // log is authoritative for policy events.
-    let engine = LogEngine::new(
-        logger.log_dir,
-        RUNTIME_LOG,
-        vec![LogSource::System],
-        &opts.start,
-        opts.until,
-        opts.follow,
-        logger.host_file_policy,
-    )
-    .await?;
+    let sources = vec![LogSource::System];
+    let engine = if let Some(registry) = registry.filter(|_| opts.follow) {
+        let log_dir = logger.log_dir.clone();
+        let host_file_policy = logger.host_file_policy.clone();
+        let registration = registry.register(logger).await?;
+        LogEngine::new_registry(
+            log_dir,
+            RUNTIME_LOG,
+            sources,
+            &opts.start,
+            opts.until,
+            registration.subscribe(),
+            host_file_policy,
+        )
+        .await?
+    } else {
+        LogEngine::new(
+            logger.log_dir,
+            RUNTIME_LOG,
+            sources,
+            &opts.start,
+            opts.until,
+            opts.follow,
+            logger.host_file_policy,
+        )
+        .await?
+    };
     let stream = engine.into_stream().filter_map(|entry| async move {
         let entry = match entry {
             Ok(entry) => entry,
@@ -187,7 +205,7 @@ mod tests {
         fs::write(log_dir.join("kernel.log"), injected).unwrap();
 
         let opts = NetworkEventStreamOptions::default();
-        let mut first = stream_local(&local, "sbx", &opts).await.unwrap();
+        let mut first = stream_local(&local, "sbx", &opts, None).await.unwrap();
         let event = first.next().await.unwrap().unwrap();
         assert_eq!(event.record.outcome, NetworkEventOutcome::Denied);
         assert_eq!(event.record.reason.as_deref(), Some("query_policy"));
@@ -198,7 +216,7 @@ mod tests {
 
         let cursor = event.cursor.to_string().parse().unwrap();
         let opts = NetworkEventStreamOptions::new(LogStreamStart::From(cursor), None, true);
-        let mut live = stream_local(&local, "sbx", &opts).await.unwrap();
+        let mut live = stream_local(&local, "sbx", &opts, None).await.unwrap();
         let event = tokio::time::timeout(Duration::from_secs(2), live.next())
             .await
             .unwrap()
@@ -210,7 +228,7 @@ mod tests {
         assert_eq!(secret.field.as_deref(), Some("authorization"));
 
         let opts = NetworkEventStreamOptions::new(LogStreamStart::From(event.cursor), None, false);
-        let mut exhausted = stream_local(&local, "sbx", &opts).await.unwrap();
+        let mut exhausted = stream_local(&local, "sbx", &opts, None).await.unwrap();
         assert!(exhausted.next().await.is_none());
     }
 }

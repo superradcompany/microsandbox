@@ -4,8 +4,8 @@ use clap::{Args, Subcommand};
 use microsandbox::LogLevel;
 
 use super::{
-    branch, copy, create, exec, inspect, jobs, list, logs, metrics, modify, pause, ping, ps,
-    remove, restart, restore, run, start, stop, touch, wait,
+    branch, copy, create, events, exec, inspect, jobs, list, logs, metrics, modify, pause, ping,
+    ps, remove, restart, restore, run, start, stop, touch, wait,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -105,6 +105,9 @@ pub enum SandboxCommands {
     /// Show captured output from a sandbox.
     Logs(logs::LogsArgs),
 
+    /// Read recorded network policy events.
+    Events(events::EventsArgs),
+
     /// Show detailed sandbox configuration and status.
     Inspect(inspect::InspectArgs),
 }
@@ -162,6 +165,7 @@ pub async fn run(command: SandboxCommands, log_level: Option<LogLevel>) -> anyho
         SandboxCommands::Eof(args) => jobs::eof(args).await,
         SandboxCommands::Copy(args) => copy::run(args).await,
         SandboxCommands::Logs(args) => logs::run(args).await,
+        SandboxCommands::Events(args) => events::run(args).await,
         SandboxCommands::Inspect(args) => inspect::run(args).await,
     }
 }

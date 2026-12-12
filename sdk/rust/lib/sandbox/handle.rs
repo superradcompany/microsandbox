@@ -496,7 +496,18 @@ impl SandboxRecord {
         &self,
         opts: &crate::logs::NetworkEventStreamOptions,
     ) -> MicrosandboxResult<crate::logs::NetworkEventStream> {
-        crate::logs::network_event_stream(self.backend.as_ref(), &self.name, opts).await
+        crate::logs::network_event_stream(self.backend.as_ref(), &self.name, opts, None).await
+    }
+
+    /// Open a network event stream that shares the registry's filesystem watcher.
+    #[doc(hidden)]
+    pub async fn network_event_stream_with_registry(
+        &self,
+        opts: &crate::logs::NetworkEventStreamOptions,
+        registry: &crate::logs::LogRegistry,
+    ) -> MicrosandboxResult<crate::logs::NetworkEventStream> {
+        crate::logs::network_event_stream(self.backend.as_ref(), &self.name, opts, Some(registry))
+            .await
     }
 
     /// Replay a filtered log snapshot, then follow new entries.
