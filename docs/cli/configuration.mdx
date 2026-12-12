@@ -316,7 +316,7 @@ network:
 ```
 </CodeGroup>
 
-SOCKS4 accepts `user_id` instead of SOCKS5's `username` and `password_env`. SOCKS5 requires both authentication fields together. Literal password fields are rejected; `password_env` remains a destination environment reference until the existing credential resolver reads it. The same protocol and authentication checks apply to CLI flags and config files.
+SOCKS4 accepts `user_id`. HTTP CONNECT (`http://`) and SOCKS5 (`socks5://`) accept `username` paired with either `password_env` (a host environment variable name) or `password_store` (a user-owned host secret-store reference created with `msb secret set`). `password_env` and `password_store` are mutually exclusive, and literal password fields are rejected. References resolve on the host when the sandbox starts, and `password_store` rejects the reserved `msb-managed/` prefix. The same protocol and authentication checks apply to CLI flags and config files.
 
 A higher-priority file replaces the complete `proxy` value, including authentication; it cannot change the endpoint while inheriting credentials for the previous endpoint. The object therefore always requires `url`. A plain URL selects an unauthenticated proxy. An omitted or null `proxy` leaves lower-priority settings in place. Explicit `--proxy` and its authentication flags replace the file's complete proxy setting. These settings work for image-backed and snapshot-backed create/run. Older CLIs without this additive file field reject the configuration; existing files that omit it retain their behavior.
 
@@ -336,15 +336,29 @@ Ranges pair ports in ascending order and expand into individual mappings before 
 
 ### Secrets
 
-Every secret requires a non-empty destination allowlist. When `value` is omitted, the host environment variable with the same name is used. An exact `${NAME}` value records `NAME` as the host-side source instead of copying its plaintext into durable config.
+Every secret requires a non-empty destination allowlist. Supply its value in one of three ways:
+
+- Omit `value` to read the host environment variable with the same name.
+- Set `value` to a single-key object (values inside `store`, `env`, and `raw` are kept verbatim without `${...}` interpolation):
+  - `store`: a user-owned host secret-store reference created with `msb secret set <ref>` (local sandboxes only; rejects the reserved `msb-managed/` prefix).
+  - `env`: a host environment variable name.
+  - `raw`: a literal secret value kept verbatim without `${...}` interpolation.
+- Set `value` to a string: an exact `${NAME}` reference records `NAME` as the host-side environment source without copying plaintext into durable config, and any other string is interpolated as a literal value.
+
+In layered configs (`--file` or `--secret-conf`), setting `value` in a higher-priority file replaces the secret's source while preserving `allow` and substitution rules from lower layers.
 
 <CodeGroup>
 ```yaml YAML
 secrets:
   OPENAI_API_KEY:
+    value:
+      store: "openai-key"
     allow: ["api.openai.com"]
+  GITHUB_TOKEN:
+    allow: ["api.github.com"]
   DATABASE_URL:
-    value: "${DB_DSN}"
+    value:
+      env: "DB_DSN"
     allow: ["db.internal"]
     substitution:
       headers: false

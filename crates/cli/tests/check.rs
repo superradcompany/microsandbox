@@ -220,6 +220,31 @@ fn rejects_semantic_errors_beyond_yaml_materialization() {
         (r#"init: {cmd: /init, args: ["\0"]}"#, "NUL"),
         #[cfg(feature = "net")]
         ("secrets: {TOKEN: {}}", "allowed host"),
+        #[cfg(feature = "net")]
+        (
+            "secrets: {TOKEN: {value: {env: TOKEN, store: team/key}, allow: [example.com]}}",
+            "value must contain exactly one of `store`, `env`, or `raw`",
+        ),
+        #[cfg(feature = "net")]
+        (
+            "secrets: {TOKEN: {value: {env: '123BAD'}, allow: [example.com]}}",
+            "invalid environment variable name",
+        ),
+        #[cfg(feature = "net")]
+        (
+            "secrets: {TOKEN: {value: {store: ''}, allow: [example.com]}}",
+            "cannot be empty",
+        ),
+        #[cfg(feature = "net")]
+        (
+            "secrets: {TOKEN: {value: {store: 'msb-managed/reserved'}, allow: [example.com]}}",
+            "reserved `msb-managed/` prefix",
+        ),
+        #[cfg(feature = "net")]
+        (
+            "network: {proxy: {url: 'socks5://127.0.0.1:1080', username: user, password_store: 'msb-managed/proxy'}}",
+            "reserved `msb-managed/` prefix",
+        ),
     ] {
         let output = check(dir.path(), &format!("image: alpine\n{fields}\n"));
         assert_eq!(
@@ -246,6 +271,8 @@ fn external_paths_and_snapshot_metadata_are_not_required() {
         "image: {bind: ./missing-root}\nmounts: [{disk: ./missing.raw, target: /data}]\npatches: [{copy_file: {src: ./missing-file, dst: /etc/config}}]\n",
         "image: {snapshot: missing-group}\n",
         "image: {snapshot: ./missing.msb}\n",
+        #[cfg(feature = "net")]
+        "image: alpine\nsecrets: {TOKEN: {value: {store: 'team/api-key'}, allow: [example.com]}, DB_URL: {value: {env: HOST_DB_URL}, allow: [db.example.com]}, LEGACY_PASS: {value: {raw: 'p@ss${not-an-env}'}, allow: [legacy.example.com]}}\nnetwork: {proxy: {url: 'socks5://127.0.0.1:1080', username: user, password_store: 'proxy/prod'}}\n",
     ] {
         let output = check(dir.path(), contents);
         assert!(
