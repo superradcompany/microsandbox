@@ -189,11 +189,8 @@ mod tests {
 
     #[test]
     fn stored_records_preserve_the_shared_event_contract() {
-        let fixtures: Vec<Value> = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../protocol-fixtures/sandbox-events-v1.json"
-        )))
-        .unwrap();
+        let fixtures: Vec<Value> =
+            serde_json::from_str(include_str!("fixtures/sandbox-events-v1.json")).unwrap();
 
         for fixture in fixtures {
             let stored = &fixture["stored"];

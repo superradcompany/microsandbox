@@ -1,0 +1,26 @@
+[
+  {
+    "stored": {"version": 1, "kind": "dns", "outcome": "denied", "destination": "blocked.example", "direction": "egress", "protocol": "udp", "reason": "query_policy"},
+    "exported": {
+      "version": 1, "sandbox": "sbx", "timestamp_ms": 1767225600000, "cursor": "AQAAAAAAAAAAAAAAAAAAAAA=",
+      "category": "network", "kind": "dns", "outcome": "denied",
+      "details": {"destination": "blocked.example", "direction": "egress", "protocol": "udp", "reason": "query_policy"}
+    }
+  },
+  {
+    "stored": {"version": 1, "run_id": 42, "kind": "secret", "outcome": "substituted", "destination": "api.example:443", "direction": "egress", "protocol": "http/2", "secret_env_var": "TOKEN", "location": "header", "field": "authorization", "method": "GET", "path": "/v1", "http2_stream_id": 1},
+    "exported": {
+      "version": 1, "sandbox": "sbx", "run_id": 42, "timestamp_ms": 1767225601000, "cursor": "AQAAAAAAAAAAAAAAAAAAAAA=",
+      "category": "network", "kind": "secret", "outcome": "substituted",
+      "details": {"destination": "api.example:443", "direction": "egress", "protocol": "http/2", "secret_env_var": "TOKEN", "location": "header", "field": "authorization", "method": "GET", "path": "/v1", "http2_stream_id": 1}
+    }
+  },
+  {
+    "stored": {"version": 1, "run_id": 42, "kind": "connection", "outcome": "allowed", "destination": "127.0.0.1:8080", "direction": "ingress", "protocol": "tcp", "peer": "127.0.0.1:53000", "guest_dst": "172.16.0.2:80"},
+    "exported": {
+      "version": 1, "sandbox": "sbx", "run_id": 42, "timestamp_ms": 1767225602000, "cursor": "AQAAAAAAAAAAAAAAAAAAAAA=",
+      "category": "network", "kind": "connection", "outcome": "allowed",
+      "details": {"destination": "127.0.0.1:8080", "direction": "ingress", "protocol": "tcp", "peer": "127.0.0.1:53000", "guest_dst": "172.16.0.2:80"}
+    }
+  }
+]

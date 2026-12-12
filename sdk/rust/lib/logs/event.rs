@@ -398,11 +398,8 @@ mod tests {
         let log_dir = super::super::log_dir_for_local(&local, "sbx");
         fs::create_dir_all(&log_dir).unwrap();
         let runtime_log = log_dir.join("runtime.log");
-        let fixtures: Vec<Value> = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../packages/protocol-fixtures/sandbox-events-v1.json"
-        )))
-        .unwrap();
+        let fixtures: Vec<Value> =
+            serde_json::from_str(include_str!("fixtures/sandbox-events-v1.json")).unwrap();
         let [dns, secret, connection] = fixtures.as_slice() else {
             panic!("expected DNS, secret, and connection fixtures");
         };
