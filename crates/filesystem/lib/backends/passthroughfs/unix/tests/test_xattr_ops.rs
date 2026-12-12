@@ -425,3 +425,68 @@ fn test_symlink_xattr_roundtrip() {
         LINUX_ENODATA,
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_real_host_symlink_xattr_queries_are_empty_in_relaxed_and_off() {
+    // Linux cannot attach user.* xattrs to real symlinks, and the host's
+    // llistxattr returns 0 for them. Guest queries must match that empty
+    // result instead of failing with ELOOP when the backend tries to open the
+    // symlink. Relaxed and Off create real host symlinks; Strict uses a
+    // file-backed regular file and follows the normal xattr path.
+    for stat_virtualization in [StatVirtualization::Relaxed, StatVirtualization::Off] {
+        let sb = TestSandbox::with_config(|mut cfg| {
+            cfg.stat_virtualization = stat_virtualization;
+            cfg
+        });
+
+        let target = b"/host/real-target";
+        std::os::unix::fs::symlink(
+            std::str::from_utf8(target).unwrap(),
+            sb.root.join("real-link"),
+        )
+        .unwrap();
+
+        let entry = sb.lookup_root("real-link").unwrap();
+        let (st, _) = sb.fs.getattr(sb.ctx(), entry.inode, None).unwrap();
+        assert_eq!(
+            st.st_mode & libc::S_IFMT,
+            libc::S_IFLNK,
+            "host-created symlink must remain a real symlink in {stat_virtualization:?}"
+        );
+        assert_eq!(
+            sb.fs.readlink(sb.ctx(), entry.inode).unwrap().as_slice(),
+            target
+        );
+
+        match sb.fs.listxattr(sb.ctx(), entry.inode, 0).unwrap() {
+            ListxattrReply::Count(count) => assert_eq!(count, 0),
+            ListxattrReply::Names(_) => panic!("expected Count for size=0 query"),
+        }
+        match sb.fs.listxattr(sb.ctx(), entry.inode, 4096).unwrap() {
+            ListxattrReply::Names(names) => assert!(names.is_empty()),
+            ListxattrReply::Count(_) => panic!("expected Names for non-zero size query"),
+        }
+
+        TestSandbox::assert_errno(
+            sb.fs
+                .getxattr(sb.ctx(), entry.inode, &TestSandbox::cstr("user.test"), 256),
+            LINUX_ENODATA,
+        );
+        TestSandbox::assert_errno(
+            sb.fs.setxattr(
+                sb.ctx(),
+                entry.inode,
+                &TestSandbox::cstr("user.test"),
+                b"v",
+                0,
+            ),
+            LINUX_EPERM,
+        );
+        TestSandbox::assert_errno(
+            sb.fs
+                .removexattr(sb.ctx(), entry.inode, &TestSandbox::cstr("user.test")),
+            LINUX_EPERM,
+        );
+    }
+}

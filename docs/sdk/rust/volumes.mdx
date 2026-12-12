@@ -1653,9 +1653,11 @@ Stat virtualization policy for a virtiofs-backed mount. Default: `Strict`. Set v
 
 | Variant | Description |
 |---------|-------------|
-| `Strict` | Fail-closed: probe the host backing path; require xattr support |
-| `Relaxed` | Opportunistic: apply the overlay when present; tolerate missing xattr support |
-| `Off` | Literal host metadata: do not read or apply the override xattr |
+| `Strict` | Fail-closed: probe the host backing path; require xattr support. On Linux, guest-created symlinks are file-backed regular files so the overlay can carry guest ownership and mode. |
+| `Relaxed` | Opportunistic: apply the overlay when present; tolerate missing xattr support. Guest-created symlinks are real host symlinks, so use this when host tools need them. |
+| `Off` | Literal host metadata: do not read or apply the override xattr. Guest-created symlinks are real host symlinks. |
+
+See [Volumes](/sandboxes/volumes#stat-virtualization) for symlink host-visibility and containment behavior.
 
 ### HostPermissions
 
