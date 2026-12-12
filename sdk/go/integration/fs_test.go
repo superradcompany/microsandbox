@@ -419,6 +419,109 @@ func TestFsReadOnNonexistentReturnsTypedError(t *testing.T) {
 	}
 }
 
+// TestFsStatMetadataFields verifies the full stat metadata reaches Go.
+func TestFsStatMetadataFields(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	if err := fs.WriteString(ctx, "/tmp/meta-stat.txt", "metadata"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	stat, err := fs.Stat(ctx, "/tmp/meta-stat.txt")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if stat.Kind != microsandbox.FsEntryKindFile || stat.IsDir {
+		t.Fatalf("kind = %q isDir=%v", stat.Kind, stat.IsDir)
+	}
+	if stat.Size <= 0 {
+		t.Fatalf("Size = %d", stat.Size)
+	}
+	if stat.ModTime.IsZero() || stat.AccessTime.IsZero() {
+		t.Fatalf("times = %v / %v", stat.ModTime, stat.AccessTime)
+	}
+	if stat.ModTime.Before(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("ModTime out of range: %v", stat.ModTime)
+	}
+	if !stat.CreateTime.IsZero() {
+		t.Fatalf("sandbox guest should not report CreateTime: %v", stat.CreateTime)
+	}
+	// Root-owned files report 0; the value must still decode without error.
+	_ = stat.UID
+	_ = stat.GID
+}
+
+// TestFsStatReadonly verifies Readonly is passed through from the backend.
+func TestFsStatReadonly(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	if err := fs.WriteString(ctx, "/tmp/meta-readonly.txt", "x"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if _, err := sb.Exec(ctx, "chmod", []string{"0444", "/tmp/meta-readonly.txt"}); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = sb.Exec(ctx, "chmod", []string{"0644", "/tmp/meta-readonly.txt"})
+	})
+
+	stat, err := fs.Stat(ctx, "/tmp/meta-readonly.txt")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if !stat.Readonly {
+		t.Fatal("Readonly = false for mode 0444")
+	}
+}
+
+// TestFsListMetadataFields verifies list entries carry metadata and that a
+// symlink is reported as a symlink by List, not by the follow-on Stat.
+func TestFsListMetadataFields(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	if err := fs.Mkdir(ctx, "/tmp/meta-list"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if err := fs.WriteString(ctx, "/tmp/meta-list/file.txt", "list metadata"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if _, err := sb.Exec(ctx, "ln", []string{"-s", "file.txt", "/tmp/meta-list/link"}); err != nil {
+		t.Fatalf("ln: %v", err)
+	}
+
+	entries, err := fs.List(ctx, "/tmp/meta-list")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var fileEntry, linkEntry *microsandbox.FsEntry
+	for i := range entries {
+		switch {
+		case strings.HasSuffix(entries[i].Path, "file.txt"):
+			fileEntry = &entries[i]
+		case strings.HasSuffix(entries[i].Path, "link"):
+			linkEntry = &entries[i]
+		}
+	}
+	if fileEntry == nil || linkEntry == nil {
+		t.Fatalf("entries missing: %#v", entries)
+	}
+	if fileEntry.Kind != microsandbox.FsEntryKindFile {
+		t.Fatalf("file kind = %q", fileEntry.Kind)
+	}
+	if fileEntry.Size <= 0 || fileEntry.ModTime.IsZero() || fileEntry.AccessTime.IsZero() {
+		t.Fatalf("file metadata = %#v", fileEntry)
+	}
+	if linkEntry.Kind != microsandbox.FsEntryKindSymlink {
+		t.Fatalf("link kind = %q", linkEntry.Kind)
+	}
+}
+
 // cancelOnWrite makes the cancellation boundary independent of host throughput.
 type cancelOnWrite struct{ cancel context.CancelFunc }
 

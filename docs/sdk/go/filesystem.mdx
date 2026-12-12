@@ -726,10 +726,14 @@ A single directory listing entry.
 | Kind | [`FsEntryKind`](#fsentrykind) | Entry type |
 | Size | `int64` | File size in bytes |
 | Mode | `uint32` | Unix permission bits |
+| UID | `uint32` | Owner user ID |
+| GID | `uint32` | Owner group ID |
+| AccessTime | `time.Time` | Last access time; zero value if the guest did not report one |
+| ModTime | `time.Time` | Last modification time; zero value if the guest did not report one |
 
 ### FsEntryKind
 
-<p className="msb-backref">Used by <a href="#fsentry">FsEntry.Kind</a></p>
+<p className="msb-backref">Used by <a href="#fsentry">FsEntry.Kind</a> and <a href="#fsstat">FsStat.Kind</a></p>
 
 Classifies a directory listing entry. Defined as `type FsEntryKind string`.
 
@@ -749,7 +753,19 @@ Detailed file metadata.
 | Field | Type | Description |
 |-------|------|-------------|
 | Path | `string` | File path |
+| Kind | [`FsEntryKind`](#fsentrykind) | Resolved entry type (`Stat` follows a final symlink) |
 | Size | `int64` | File size in bytes |
 | Mode | `uint32` | Unix permission bits |
+| UID | `uint32` | Owner user ID |
+| GID | `uint32` | Owner group ID |
+| Readonly | `bool` | Whether the entry is read-only, as reported by the backend |
+| AccessTime | `time.Time` | Last access time; zero value if the guest did not report one |
 | ModTime | `time.Time` | Last modified timestamp; zero value if the guest did not report one |
-| IsDir | `bool` | Whether the path is a directory |
+| CreateTime | `time.Time` | Creation time; currently zero for sandbox guest filesystem calls |
+| IsDir | `bool` | Whether the path is a directory; mirrors `Kind` |
+
+Timestamps have whole-second precision and are zero when the guest does not
+report one. `Stat` follows a final symlink and reports the target's kind; use
+`List` to identify a symlink entry. `CreateTime` is currently zero for sandbox
+guest filesystem calls because the guest does not report creation time.
+`UID`/`GID` may be zero on backends without POSIX ownership.
