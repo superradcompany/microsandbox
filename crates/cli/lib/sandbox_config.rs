@@ -21,7 +21,7 @@ use microsandbox::{SandboxConfig, SandboxConfigPatch};
 use microsandbox_image::RegistryAuth;
 use microsandbox_types::HttpDenyResponseFormat;
 use microsandbox_types_macros::ConfigPatch;
-use serde::de::{self, DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use serde_saphyr::granit_parser::{Event, Parser};
@@ -485,15 +485,11 @@ enum SecretValueInput {
     Object(SecretValueObject),
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "net"), allow(dead_code))]
 enum SecretValueObject {
-    #[serde(rename = "env", alias = "$msb_env")]
     Env(String),
-    #[serde(rename = "store")]
     Store(String),
-    #[serde(rename = "raw")]
     Raw(String),
 }
 
@@ -745,12 +741,29 @@ impl<'de> Deserialize<'de> for SecretValueInput {
                 Ok(SecretValueInput::Literal(value))
             }
 
-            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
             where
                 A: MapAccess<'de>,
             {
-                SecretValueObject::deserialize(MapAccessDeserializer::new(map))
-                    .map(SecretValueInput::Object)
+                let Some((key, value)) = map.next_entry::<String, String>()? else {
+                    return Err(de::Error::custom(
+                        "value must contain exactly one of `store`, `env`, or `raw`",
+                    ));
+                };
+                if map.next_entry::<String, de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom(
+                        "value must contain exactly one of `store`, `env`, or `raw`",
+                    ));
+                }
+                let object = match key.as_str() {
+                    "store" => SecretValueObject::Store(value),
+                    "env" | "$msb_env" => SecretValueObject::Env(value),
+                    "raw" => SecretValueObject::Raw(value),
+                    _ => {
+                        return Err(de::Error::unknown_field(&key, &["store", "env", "raw"]));
+                    }
+                };
+                Ok(SecretValueInput::Object(object))
             }
         }
 
@@ -831,7 +844,11 @@ fn resolve_with_host_sources(
             }
             SandboxConfigKind::Network => {
                 reject_scoped_wrapper(&source.path, "network", "--net-conf")?;
-                let network = load_typed::<NetworkConfigInput>(&source.path, "network config")?;
+                let network = load_typed_at::<NetworkConfigInput>(
+                    &source.path,
+                    "network config",
+                    vec!["network".to_string()],
+                )?;
                 SandboxConfigInput {
                     network: Some(NetworkInput::Object(Box::new(network))),
                     ..SandboxConfigInput::default()
@@ -1034,8 +1051,9 @@ fn reject_yaml_extensions(text: &str, path: &Path) -> anyhow::Result<()> {
 fn interpolate_value(value: &mut Value, path: &mut Vec<String>) -> anyhow::Result<()> {
     match value {
         Value::String(text) => {
-            if is_secret_raw_value_path(path) {
-                // Keep `secrets.<NAME>.value.raw` verbatim without `${...}` interpolation.
+            if is_uninterpolated_secret_field_path(path) {
+                // Keep secret source identifiers (`env`, `store`, `password_env`,
+                // `password_store`) and `value.raw` verbatim without `${...}` expansion.
             } else if is_secret_value_path(path)
                 && let Some(name) = exact_env_reference(text)
             {
@@ -1067,11 +1085,19 @@ fn is_secret_value_path(path: &[String]) -> bool {
     path.last().is_some_and(|part| part == "value") && path.iter().any(|part| part == "secrets")
 }
 
-fn is_secret_raw_value_path(path: &[String]) -> bool {
+fn is_uninterpolated_secret_field_path(path: &[String]) -> bool {
     matches!(
         path,
-        [secrets, _, value, raw]
-            if secrets == "secrets" && value == "value" && raw == "raw"
+        [secrets, _, value, key]
+            if secrets == "secrets"
+                && value == "value"
+                && matches!(key.as_str(), "raw" | "env" | "store" | "$msb_env")
+    ) || matches!(
+        path,
+        [network, proxy, field]
+            if network == "network"
+                && proxy == "proxy"
+                && matches!(field.as_str(), "password_env" | "password_store")
     )
 }
 
@@ -3469,7 +3495,9 @@ secrets:
         assert_eq!(by_name["LITERAL_ENV_SYNTAX"].source, None);
         assert_eq!(by_name["LITERAL_ENV_SYNTAX"].value.as_str(), "${PATH}");
 
-        // Scoped --secret-conf also keeps value.raw verbatim without interpolation.
+        // Scoped --secret-conf also keeps value.raw verbatim without interpolation,
+        // and source identifiers (`value.env`, `value.store`, `network.proxy.password_store`)
+        // never expand `${...}` environment variables into identifiers or diagnostics.
         let scoped_raw = write_config(
             dir.path(),
             "scoped-raw.yaml",
@@ -3478,6 +3506,10 @@ SCOPED_PASS:
   value:
     raw: "raw${unexpanded}"
   allow: [scoped.example.com]
+UNINTERPOLATED_STORE:
+  value:
+    store: "team/${PATH}"
+  allow: [store.example.com]
 "#,
         );
         let resolved = resolve(
@@ -3486,9 +3518,46 @@ SCOPED_PASS:
         .unwrap();
         let mut spec = microsandbox_types::SandboxSpec::default();
         resolved.config_patch.apply_to(&mut spec);
-        let scoped = &spec.network.secrets.unwrap().secrets[0];
-        assert_eq!(scoped.source, None);
-        assert_eq!(scoped.value.as_str(), "raw${unexpanded}");
+        let scoped_by_name: BTreeMap<String, _> = spec
+            .network
+            .secrets
+            .unwrap()
+            .secrets
+            .into_iter()
+            .map(|entry| (entry.env_var.clone(), entry))
+            .collect();
+        assert_eq!(scoped_by_name["SCOPED_PASS"].source, None);
+        assert_eq!(
+            scoped_by_name["SCOPED_PASS"].value.as_str(),
+            "raw${unexpanded}"
+        );
+        assert_eq!(
+            scoped_by_name["UNINTERPOLATED_STORE"].source,
+            Some(SecretSource::store("team/${PATH}"))
+        );
+
+        let uninterpolated_proxy = write_config(
+            dir.path(),
+            "uninterpolated-proxy.yaml",
+            r#"
+proxy:
+  url: socks5://127.0.0.1:1080
+  username: guest
+  password_store: "proxy/${PATH}"
+"#,
+        );
+        let resolved = resolve(
+            &SandboxConfigSources::default()
+                .source(SandboxConfigKind::Network, uninterpolated_proxy),
+        )
+        .unwrap();
+        let mut spec = microsandbox_types::SandboxSpec::default();
+        resolved.config_patch.apply_to(&mut spec);
+        let proxy = serde_json::to_value(spec.network.outbound_proxy.unwrap()).unwrap();
+        assert_eq!(
+            proxy["credentials"]["password"]["reference"],
+            "proxy/${PATH}"
+        );
 
         // Higher layer switching from env string to value.store replaces value and inherits allow.
         let base_value = write_config(
@@ -3569,6 +3638,16 @@ secrets:
         // Reject invalid object shapes, empty/bad env names, and invalid store references.
         for (name, yaml, needle) in [
             (
+                "empty-obj.yaml",
+                r#"
+secrets:
+  API_KEY:
+    value: {}
+    allow: [api.example.com]
+"#,
+                "value must contain exactly one of `store`, `env`, or `raw`",
+            ),
+            (
                 "both.yaml",
                 r#"
 secrets:
@@ -3578,7 +3657,7 @@ secrets:
       store: service/api-key
     allow: [api.example.com]
 "#,
-                "invalid length 2",
+                "value must contain exactly one of `store`, `env`, or `raw`",
             ),
             (
                 "unknown.yaml",
@@ -3589,7 +3668,18 @@ secrets:
       unknown: foo
     allow: [api.example.com]
 "#,
-                "unknown variant `unknown`",
+                "unknown field `unknown`",
+            ),
+            (
+                "braced-env.yaml",
+                r#"
+secrets:
+  API_KEY:
+    value:
+      env: "${PATH}"
+    allow: [api.example.com]
+"#,
+                r#"invalid environment variable name "${PATH}""#,
             ),
             (
                 "bad-env.yaml",

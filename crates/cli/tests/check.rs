@@ -223,7 +223,7 @@ fn rejects_semantic_errors_beyond_yaml_materialization() {
         #[cfg(feature = "net")]
         (
             "secrets: {TOKEN: {value: {env: TOKEN, store: team/key}, allow: [example.com]}}",
-            "invalid length 2",
+            "value must contain exactly one of `store`, `env`, or `raw`",
         ),
         #[cfg(feature = "net")]
         (

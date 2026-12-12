@@ -339,11 +339,13 @@ Ranges pair ports in ascending order and expand into individual mappings before 
 Every secret requires a non-empty destination allowlist. Supply its value in one of three ways:
 
 - Omit `value` to read the host environment variable with the same name.
-- Set `value` to a single-key object:
+- Set `value` to a single-key object (values inside `store`, `env`, and `raw` are kept verbatim without `${...}` interpolation):
   - `store`: a user-owned host secret-store reference created with `msb secret set <ref>` (local sandboxes only; rejects the reserved `msb-managed/` prefix).
   - `env`: a host environment variable name.
   - `raw`: a literal secret value kept verbatim without `${...}` interpolation.
 - Set `value` to a string: an exact `${NAME}` reference records `NAME` as the host-side environment source without copying plaintext into durable config, and any other string is interpolated as a literal value.
+
+In layered configs (`--file` or `--secret-conf`), setting `value` in a higher-priority file replaces the secret's source while preserving `allow` and substitution rules from lower layers.
 
 <CodeGroup>
 ```yaml YAML
