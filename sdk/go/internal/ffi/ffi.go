@@ -4534,10 +4534,14 @@ func (s *Sandbox) AttachShell(ctx context.Context) (int, error) {
 
 // FsEntry is a single directory listing entry.
 type FsEntry struct {
-	Path string `json:"path"`
-	Kind string `json:"kind"` // "file" | "dir" | "symlink" | "other"
-	Size int64  `json:"size"`
-	Mode uint32 `json:"mode"`
+	Path         string `json:"path"`
+	Kind         string `json:"kind"` // "file" | "directory" | "symlink" | "other"
+	Size         int64  `json:"size"`
+	Mode         uint32 `json:"mode"`
+	UID          uint32 `json:"uid"`
+	GID          uint32 `json:"gid"`
+	AccessedUnix *int64 `json:"accessed_unix"`
+	ModifiedUnix *int64 `json:"modified_unix"`
 }
 
 // FsStat is file or directory metadata.
@@ -4545,19 +4549,39 @@ type FsStat struct {
 	Kind         string `json:"kind"`
 	Size         int64  `json:"size"`
 	Mode         uint32 `json:"mode"`
+	UID          uint32 `json:"uid"`
+	GID          uint32 `json:"gid"`
 	Readonly     bool   `json:"readonly"`
+	AccessedUnix *int64 `json:"accessed_unix"`
 	ModifiedUnix *int64 `json:"modified_unix"`
+	CreatedUnix  *int64 `json:"created_unix"`
 }
 
 // IsDir reports whether the entry is a directory.
 func (s *FsStat) IsDir() bool { return s.Kind == "directory" }
 
+// AccessTime returns the access timestamp, or the zero value if absent.
+func (e *FsEntry) AccessTime() time.Time { return unixOrZero(e.AccessedUnix) }
+
 // ModTime returns the modified timestamp, or the zero value if absent.
-func (s *FsStat) ModTime() time.Time {
-	if s.ModifiedUnix == nil {
+func (e *FsEntry) ModTime() time.Time { return unixOrZero(e.ModifiedUnix) }
+
+// AccessTime returns the access timestamp, or the zero value if absent.
+func (s *FsStat) AccessTime() time.Time { return unixOrZero(s.AccessedUnix) }
+
+// ModTime returns the modified timestamp, or the zero value if absent.
+func (s *FsStat) ModTime() time.Time { return unixOrZero(s.ModifiedUnix) }
+
+// CreatedTime returns the creation timestamp, or the zero value if absent.
+func (s *FsStat) CreatedTime() time.Time { return unixOrZero(s.CreatedUnix) }
+
+// unixOrZero converts optional Unix seconds to a time, returning the zero
+// value when the guest did not report the timestamp.
+func unixOrZero(seconds *int64) time.Time {
+	if seconds == nil {
 		return time.Time{}
 	}
-	return time.Unix(*s.ModifiedUnix, 0)
+	return time.Unix(*seconds, 0)
 }
 
 // FsRead reads a file from the sandbox. Files larger than ~750 KiB may
