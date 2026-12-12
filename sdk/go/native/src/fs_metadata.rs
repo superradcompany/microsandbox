@@ -123,6 +123,8 @@ mod tests {
 
         let json = fs_metadata_json(&meta);
         assert_eq!(json["kind"], "directory");
+        assert_eq!(json["size"], 4096);
+        assert_eq!(json["mode"], 0o555);
         assert_eq!(json["uid"], 0);
         assert_eq!(json["gid"], 0);
         assert_eq!(json["readonly"], true);

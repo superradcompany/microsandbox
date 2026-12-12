@@ -735,7 +735,7 @@ A single directory listing entry.
 
 <p className="msb-backref">Used by <a href="#fsentry">FsEntry.Kind</a> and <a href="#fsstat">FsStat.Kind</a></p>
 
-Classifies a directory listing entry. Defined as `type FsEntryKind string`.
+Classifies a filesystem entry. Defined as `type FsEntryKind string`.
 
 | Constant | Value | Description |
 |----------|-------|-------------|
@@ -760,12 +760,13 @@ Detailed file metadata.
 | GID | `uint32` | Owner group ID |
 | Readonly | `bool` | Whether the entry is read-only, as reported by the backend |
 | AccessTime | `time.Time` | Last access time; zero value if the guest did not report one |
-| ModTime | `time.Time` | Last modified timestamp; zero value if the guest did not report one |
+| ModTime | `time.Time` | Last modification time; zero value if the guest did not report one |
 | CreateTime | `time.Time` | Creation time; currently zero for sandbox guest filesystem calls |
 | IsDir | `bool` | Whether the path is a directory; mirrors `Kind` |
 
 Timestamps have whole-second precision and are zero when the guest does not
 report one. `Stat` follows a final symlink and reports the target's kind; use
 `List` to identify a symlink entry. `CreateTime` is currently zero for sandbox
-guest filesystem calls because the guest does not report creation time.
+guest filesystem calls because the guest does not report creation time; backends
+that do report it may populate the field.
 `UID`/`GID` may be zero on backends without POSIX ownership.

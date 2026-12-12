@@ -439,6 +439,9 @@ func TestFsStatMetadataFields(t *testing.T) {
 	if stat.Size <= 0 {
 		t.Fatalf("Size = %d", stat.Size)
 	}
+	if stat.Readonly {
+		t.Fatal("Readonly = true for a freshly written file")
+	}
 	if stat.ModTime.IsZero() || stat.AccessTime.IsZero() {
 		t.Fatalf("times = %v / %v", stat.ModTime, stat.AccessTime)
 	}
@@ -488,6 +491,7 @@ func TestFsListMetadataFields(t *testing.T) {
 	if err := fs.Mkdir(ctx, "/tmp/meta-list"); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}
+	t.Cleanup(func() { _ = fs.RemoveDir(ctx, "/tmp/meta-list") })
 	if err := fs.WriteString(ctx, "/tmp/meta-list/file.txt", "list metadata"); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
@@ -513,6 +517,14 @@ func TestFsListMetadataFields(t *testing.T) {
 	}
 	if fileEntry.Kind != microsandbox.FsEntryKindFile {
 		t.Fatalf("file kind = %q", fileEntry.Kind)
+	}
+	// Stat follows a final symlink, so it reports the target's kind.
+	linkStat, err := fs.Stat(ctx, "/tmp/meta-list/link")
+	if err != nil {
+		t.Fatalf("Stat(link): %v", err)
+	}
+	if linkStat.Kind != microsandbox.FsEntryKindFile || linkStat.IsDir {
+		t.Fatalf("link stat = %q isDir=%v", linkStat.Kind, linkStat.IsDir)
 	}
 	if fileEntry.Size <= 0 || fileEntry.ModTime.IsZero() || fileEntry.AccessTime.IsZero() {
 		t.Fatalf("file metadata = %#v", fileEntry)

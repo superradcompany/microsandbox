@@ -4557,9 +4557,6 @@ type FsStat struct {
 	CreatedUnix  *int64 `json:"created_unix"`
 }
 
-// IsDir reports whether the entry is a directory.
-func (s *FsStat) IsDir() bool { return s.Kind == "directory" }
-
 // AccessTime returns the access timestamp, or the zero value if absent.
 func (e *FsEntry) AccessTime() time.Time { return unixOrZero(e.AccessedUnix) }
 

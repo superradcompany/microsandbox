@@ -80,6 +80,9 @@ func TestFsEntryFromFFIMapsMetadata(t *testing.T) {
 	if got.Kind != FsEntryKindSymlink || got.UID != 1000 || got.GID != 1001 {
 		t.Fatalf("entry = %#v", got)
 	}
+	if got.Size != 7 || got.Mode != 0o777 {
+		t.Fatalf("size/mode = %d/%o", got.Size, got.Mode)
+	}
 	if !got.AccessTime.Equal(time.Unix(accessed, 0)) ||
 		!got.ModTime.Equal(time.Unix(modified, 0)) {
 		t.Fatalf("times = %v / %v", got.AccessTime, got.ModTime)
@@ -112,5 +115,27 @@ func TestFsStatFromFFIMapsKindAndMetadata(t *testing.T) {
 		!got.ModTime.Equal(time.Unix(modified, 0)) ||
 		!got.CreateTime.Equal(time.Unix(created, 0)) {
 		t.Fatalf("times = %v / %v / %v", got.AccessTime, got.ModTime, got.CreateTime)
+	}
+}
+
+func TestFsStatFromFFINonDirectoryWithoutCreated(t *testing.T) {
+	got := fsStatFromFFI("/tmp/file", &ffi.FsStat{
+		Kind:         "file",
+		Size:         3,
+		Mode:         0o644,
+		Readonly:     false,
+		AccessedUnix: nil,
+		ModifiedUnix: nil,
+		CreatedUnix:  nil,
+	})
+
+	if got.Kind != FsEntryKindFile {
+		t.Fatalf("Kind = %q", got.Kind)
+	}
+	if got.IsDir {
+		t.Fatal("IsDir = true for a non-directory kind")
+	}
+	if !got.CreateTime.IsZero() {
+		t.Fatalf("absent CreatedUnix should yield zero CreateTime: %v", got.CreateTime)
 	}
 }
