@@ -41,6 +41,7 @@ mod exec_adapter;
 mod exec_options;
 mod execution_result;
 mod ffi_error;
+mod fs_metadata;
 mod jobs;
 mod persistent_resource;
 mod provider;
@@ -77,7 +78,7 @@ use microsandbox::{
     SnapshotReference, UnsupportedReason, UpperVerifyStatus, configured_context,
     logs::{LogOptions, LogSource},
     sandbox::{
-        DeploymentProfile, FsEntryKind, PullPolicy, SecurityProfile,
+        DeploymentProfile, PullPolicy, SecurityProfile,
         exec::{ExecControl, ExecEvent, ExecHandle, ExecSink, Rlimit},
         fs::{FsReadStream, FsWriteSink},
         ssh::{SftpClient, SshClient, SshServer, SshStdioStream},
@@ -93,6 +94,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     exec_options::{ExecOpts, configure_exec_options, decode_exec_stdin},
+    fs_metadata::{fs_entry_json, fs_metadata_json},
     rlimit::decode_go_rlimits,
 };
 
@@ -5015,17 +5017,7 @@ pub unsafe extern "C" fn msb_fs_list(
         let path = unsafe { cstr(path) }?;
         Ok(Box::pin(async move {
             let entries = sb.fs().list(&path).await.map_err(FfiError::from)?;
-            let out: Vec<_> = entries
-                .iter()
-                .map(|e| {
-                    serde_json::json!({
-                        "path": e.path,
-                        "kind": kind_str(e.kind),
-                        "size": e.size,
-                        "mode": e.mode,
-                    })
-                })
-                .collect();
+            let out: Vec<_> = entries.iter().map(fs_entry_json).collect();
             Ok(serde_json::to_string(&out).unwrap_or_else(|_| "[]".into()))
         }))
     })
@@ -5044,14 +5036,7 @@ pub unsafe extern "C" fn msb_fs_stat(
         let path = unsafe { cstr(path) }?;
         Ok(Box::pin(async move {
             let m = sb.fs().stat(&path).await.map_err(FfiError::from)?;
-            Ok(serde_json::json!({
-                "kind": kind_str(m.kind),
-                "size": m.size,
-                "mode": m.mode,
-                "readonly": m.readonly,
-                "modified_unix": m.modified.map(|t| t.timestamp()),
-            })
-            .to_string())
+            Ok(fs_metadata_json(&m).to_string())
         }))
     })
 }
@@ -7976,15 +7961,6 @@ pub unsafe extern "C" fn msb_sandbox_attach_shell(
 // ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
-
-fn kind_str(kind: FsEntryKind) -> &'static str {
-    match kind {
-        FsEntryKind::File => "file",
-        FsEntryKind::Directory => "directory",
-        FsEntryKind::Symlink => "symlink",
-        FsEntryKind::Other => "other",
-    }
-}
 
 fn agent_error(err: microsandbox::AgentClientError) -> FfiError {
     FfiError::from(MicrosandboxError::AgentClient(err))
