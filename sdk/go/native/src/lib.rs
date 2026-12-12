@@ -35,6 +35,7 @@
 // be repetitive without adding signal.
 #![allow(clippy::missing_safety_doc)]
 
+mod capabilities;
 mod context;
 mod creation_progress;
 mod exec_adapter;
@@ -2804,48 +2805,6 @@ struct SandboxModifyOpts {
 /// `mounts_remove`. Older libraries lack the symbol and would ignore the fields.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_sandbox_modify_mounts_supported() -> bool {
-    true
-}
-
-/// Capability marker for published-port modification in the Go bindings.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_port_modification() -> bool {
-    true
-}
-
-/// Capability marker for secret policy modification in the Go bindings.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_secret_policy_modification() -> bool {
-    true
-}
-
-/// Capability marker for fixed stdin bytes in the Go bindings.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_exec_stdin_bytes() -> bool {
-    true
-}
-
-/// Capability marker for metrics sampling create options in the Go bindings.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_metrics_sample_options() -> bool {
-    true
-}
-
-/// Capability marker for attach resource limits in the Go bindings.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_attach_rlimits() -> bool {
-    true
-}
-
-/// Capability marker for per-exec resource limits in the Go bindings.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_exec_rlimits() -> bool {
-    true
-}
-
-/// Capability marker for sandbox-wide resource limits in the Go bindings.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_sandbox_rlimits() -> bool {
     true
 }
 
@@ -7118,10 +7077,6 @@ pub unsafe extern "C" fn msb_snapshot_import_with_base(
         }))
     })
 }
-
-/// Advertise enforcement of the snapshot import byte limit.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_snapshot_import_budget() {}
 
 /// Import an archive with group selection without changing the existing import ABI.
 #[unsafe(no_mangle)]

@@ -66,41 +66,6 @@ char *msb_sandbox_create(uint64_t cancel_id,
  */
 bool msb_sandbox_modify_mounts_supported(void);
 
-/**
- * Capability marker for published-port modification in the Go bindings.
- */
-bool msb_supports_port_modification(void);
-
-/**
- * Capability marker for secret policy modification in the Go bindings.
- */
-bool msb_supports_secret_policy_modification(void);
-
-/**
- * Capability marker for fixed stdin bytes in the Go bindings.
- */
-bool msb_supports_exec_stdin_bytes(void);
-
-/**
- * Capability marker for metrics sampling create options in the Go bindings.
- */
-bool msb_supports_metrics_sample_options(void);
-
-/**
- * Capability marker for attach resource limits in the Go bindings.
- */
-bool msb_supports_attach_rlimits(void);
-
-/**
- * Capability marker for per-exec resource limits in the Go bindings.
- */
-bool msb_supports_exec_rlimits(void);
-
-/**
- * Capability marker for sandbox-wide resource limits in the Go bindings.
- */
-bool msb_supports_sandbox_rlimits(void);
-
 char *msb_sandbox_lookup(uint64_t cancel_id,
                          const char *name,
                          unsigned char *buf,
@@ -933,11 +898,6 @@ char *msb_snapshot_import_with_base(uint64_t cancel_id,
                                     uintptr_t buf_len);
 
 /**
- * Advertise enforcement of the snapshot import byte limit.
- */
-void msb_supports_snapshot_import_budget(void);
-
-/**
  * Import an archive with group selection without changing the existing import ABI.
  */
 char *msb_snapshot_import_with_options(uint64_t cancel_id,
@@ -1098,6 +1058,46 @@ char *msb_sandbox_attach_shell(uint64_t cancel_id,
                                Handle handle,
                                unsigned char *buf,
                                uintptr_t buf_len);
+
+/**
+ * Capability marker for published-port modification in the Go bindings.
+ */
+bool msb_supports_port_modification(void);
+
+/**
+ * Capability marker for secret policy modification in the Go bindings.
+ */
+bool msb_supports_secret_policy_modification(void);
+
+/**
+ * Capability marker for fixed stdin bytes in the Go bindings.
+ */
+bool msb_supports_exec_stdin_bytes(void);
+
+/**
+ * Capability marker for metrics sampling create options in the Go bindings.
+ */
+bool msb_supports_metrics_sample_options(void);
+
+/**
+ * Capability marker for attach resource limits in the Go bindings.
+ */
+bool msb_supports_attach_rlimits(void);
+
+/**
+ * Capability marker for per-exec resource limits in the Go bindings.
+ */
+bool msb_supports_exec_rlimits(void);
+
+/**
+ * Capability marker for sandbox-wide resource limits in the Go bindings.
+ */
+bool msb_supports_sandbox_rlimits(void);
+
+/**
+ * Advertise enforcement of the snapshot import byte limit.
+ */
+void msb_supports_snapshot_import_budget(void);
 
 /**
  * Creation is local configuration capture, not a remote lookup or runtime launch.

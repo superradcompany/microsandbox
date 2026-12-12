@@ -1647,6 +1647,9 @@ const KindLibraryNotLoaded = "library_not_loaded"
 var (
 	loadOnce sync.Once
 	loadErr  error
+	// loadedPath records the path a successful load opened. Reads after Load
+	// returns are safe because sync.Once publishes them with happens-before.
+	loadedPath string
 )
 
 // Load opens the shared library at path and resolves every msb_* symbol.
@@ -1661,6 +1664,8 @@ func Load(path string) error {
 		defer C.free(unsafe.Pointer(cPath))
 		if errMsg := C.load_microsandbox(cPath); errMsg != nil {
 			loadErr = fmt.Errorf("%s", C.GoString(errMsg))
+		} else {
+			loadedPath = path
 		}
 	})
 	return loadErr

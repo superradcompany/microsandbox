@@ -135,6 +135,11 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	if err := Load(path); err != nil {
 		t.Fatal(err)
 	}
+	// Load is process-global. An earlier test that loaded the older library
+	// would make every marker assertion here pass against the wrong one.
+	if loadedPath != "" && loadedPath != path {
+		t.Skipf("native library already loaded from %s; run this check in a fresh process to verify %s", loadedPath, path)
+	}
 	library := defaultLibrary()
 	if err := library.requireExecStdinBytes(); err != nil {
 		t.Errorf("exec stdin marker missing: %v", err)
