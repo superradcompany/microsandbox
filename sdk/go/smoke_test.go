@@ -206,3 +206,17 @@ func TestSmokeImageListEmpty(t *testing.T) {
 		t.Fatalf("fresh MSB_HOME should have zero cached images, got %d", len(images))
 	}
 }
+
+func TestSmokeImagePruneDanglingEmpty(t *testing.T) {
+	ctx := smokeSetup(t)
+	report, err := Image.PruneDangling(ctx)
+	if err != nil {
+		t.Fatalf("Image.PruneDangling: %v", err)
+	}
+	if report == nil {
+		t.Fatal("Image.PruneDangling returned a nil report")
+	}
+	if report.ImageRefsRemoved != 0 {
+		t.Fatalf("dangling-only prune removed %d image references; want 0", report.ImageRefsRemoved)
+	}
+}

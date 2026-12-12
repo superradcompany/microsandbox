@@ -8,7 +8,7 @@ use std::time::Instant;
 use clap::{Args, Subcommand, ValueEnum};
 use console::style;
 use microsandbox::config::RegistryOptions;
-use microsandbox::image::Image;
+use microsandbox::image::{Image, ImagePruneOptions};
 use microsandbox_image::{ImageArchiveFormat, ImageLoadOptions, Registry};
 
 use crate::ui::{self, OutputFormat};
@@ -156,6 +156,10 @@ pub struct ImagePruneArgs {
     /// Can be specified multiple times.
     #[arg(long = "exclude-from", value_name = "PATH")]
     pub exclude_from: Vec<PathBuf>,
+
+    /// Remove only dangling image manifests that no image reference points to.
+    #[arg(long)]
+    pub dangling_only: bool,
 
     /// Output format (json).
     #[arg(long, value_name = "FORMAT", value_enum)]
@@ -842,6 +846,7 @@ pub async fn run_remove(args: ImageRemoveArgs) -> anyhow::Result<()> {
 
 /// Execute `msb image prune`.
 pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
+    validate_prune_filters(args.dangling_only, &args.exclude_from)?;
     let excluded_refs = load_exclude_from_files(&args.exclude_from)?;
     let backend = crate::commands::common::resolve_local_backend()?;
     let local = crate::commands::common::local_backend_ref(&backend)?;
@@ -851,7 +856,7 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
             anyhow::bail!("non-interactive terminal; use --yes to prune cached images");
         }
 
-        eprint!("Remove all cached images not used by sandboxes? [y/N] ");
+        eprint!("{}", prune_confirmation_prompt(args.dangling_only));
         io::stderr().flush()?;
 
         let mut input = String::new();
@@ -864,7 +869,11 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
         }
     }
 
-    let report = Image::prune_local_with_keep(local, &excluded_refs).await?;
+    let options = ImagePruneOptions {
+        dangling_only: args.dangling_only,
+        keep_references: excluded_refs,
+    };
+    let report = Image::prune_local_with_options(local, &options).await?;
 
     if args.format == Some(OutputFormat::Json) {
         let json = serde_json::json!({
@@ -971,6 +980,25 @@ fn resolve_materialization(
             pull::PullMaterialization::Layered
         }
     }))
+}
+
+/// Reject filter combinations that cannot affect a dangling-only prune.
+fn validate_prune_filters(dangling_only: bool, exclude_from: &[PathBuf]) -> anyhow::Result<()> {
+    if dangling_only && !exclude_from.is_empty() {
+        anyhow::bail!(
+            "--exclude-from has no effect with --dangling-only because no image references are removed"
+        );
+    }
+    Ok(())
+}
+
+/// Confirmation prompt for `msb image prune`.
+fn prune_confirmation_prompt(dangling_only: bool) -> &'static str {
+    if dangling_only {
+        "Remove dangling cached images? [y/N] "
+    } else {
+        "Remove all cached images not used by sandboxes? [y/N] "
+    }
 }
 
 /// Load and validate OCI image references from one or more `--exclude-from` files.
@@ -1098,6 +1126,30 @@ mod tests {
             dir_err
                 .to_string()
                 .contains("failed to read --exclude-from file")
+        );
+    }
+
+    #[test]
+    fn dangling_only_rejects_exclude_from() {
+        let error = validate_prune_filters(true, &[PathBuf::from("keep.txt")]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--exclude-from has no effect with --dangling-only")
+        );
+        validate_prune_filters(true, &[]).unwrap();
+        validate_prune_filters(false, &[PathBuf::from("keep.txt")]).unwrap();
+    }
+
+    #[test]
+    fn confirmation_prompt_distinguishes_dangling_only() {
+        assert_eq!(
+            prune_confirmation_prompt(true),
+            "Remove dangling cached images? [y/N] "
+        );
+        assert_eq!(
+            prune_confirmation_prompt(false),
+            "Remove all cached images not used by sandboxes? [y/N] "
         );
     }
 

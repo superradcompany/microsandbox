@@ -98,6 +98,30 @@ println!("{:?}", report.bytes_reclaimed);
 
 </Accordion>
 
+Remove cached image data that is not used by any sandbox or indexed snapshot, including idle image references.
+
+#### <span className="msb-recv">Image::</span><span className="msb-hn">prune_with_options()</span>
+
+```rust
+async fn prune_with_options(options: &ImagePruneOptions) -> MicrosandboxResult<ImagePruneReport>
+```
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::{Image, ImagePruneOptions};
+
+let options = ImagePruneOptions {
+    dangling_only: true,
+    ..Default::default()
+};
+let report = Image::prune_with_options(&options).await?;
+```
+
+</Accordion>
+
+Remove cached image data according to `options`. With `dangling_only`, only manifests with no image reference and no sandbox or snapshot pin are removed, together with their exclusive fsmeta, VMDK, and layer artifacts. Every tagged or digest reference is kept and no image reference is removed.
+
 ---
 
 #### <span className="msb-recv">Image::</span><span className="msb-hn">load()</span>
@@ -189,6 +213,12 @@ async fn remove_local(local: &LocalContext, reference: &str, force: bool) -> Mic
 
 ```rust
 async fn prune_local(local: &LocalContext) -> MicrosandboxResult<ImagePruneReport>
+```
+
+#### <span className="msb-recv">Image::</span><span className="msb-hn">prune_local_with_options()</span>
+
+```rust
+async fn prune_local_with_options(local: &LocalContext, options: &ImagePruneOptions) -> MicrosandboxResult<ImagePruneReport>
 ```
 
 #### <span className="msb-recv">Image::</span><span className="msb-hn">load_local()</span>
@@ -353,11 +383,30 @@ Metadata for one image layer.
 | `erofs_size_bytes` | `Option<i64>` | EROFS image size in bytes |
 | `position` | `i32` | Layer position, where `0` is the bottom |
 
+### ImagePruneOptions
+
+<p className="msb-backref">Used by <a href="#imageprune_with_options">prune_with_options()</a> · <a href="#imageprune_local_with_options">prune_local_with_options()</a></p>
+
+Options for removing cached image data.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>dangling_only</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Remove only manifests with no image reference and no sandbox or snapshot pin.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>keep_references</code><span className="msb-type">Vec&lt;String&gt;</span></div>
+    <div className="msb-param-desc">OCI references to preserve from reference removal; must be empty with <code>dangling_only</code>.</div>
+  </div>
+</div>
+
 ### ImagePruneReport
 
-<p className="msb-backref">Returned by <a href="#imageprune">prune()</a></p>
+<p className="msb-backref">Returned by <a href="#imageprune">prune()</a> · <a href="#imageprune_with_options">prune_with_options()</a></p>
 
-Summary of cached image data removed by [`Image::prune()`](#imageprune).
+Summary of cached image data removed by [`Image::prune()`](#imageprune) and [`Image::prune_with_options()`](#imageprune_with_options).
 
 | Field | Type | Description |
 |-------|------|-------------|

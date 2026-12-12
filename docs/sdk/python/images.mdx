@@ -286,7 +286,7 @@ Delete a cached image. When `force` is `False`, an image still referenced by one
 
 ```python
 @staticmethod
-async def prune() -> ImagePruneReport
+async def prune(*, dangling_only: bool = False) -> ImagePruneReport
 ```
 
 <Accordion title="Example">
@@ -294,11 +294,22 @@ async def prune() -> ImagePruneReport
 ```python
 report = await Image.prune()
 print(f"{report.layers_removed} layers, {report.bytes_reclaimed} bytes")
+
+dangling = await Image.prune(dangling_only=True)
 ```
 
 </Accordion>
 
-Remove cached image data that is not used by any sandbox or indexed snapshot. The returned report counts the removed refs, manifests, layers, fsmeta files, and VMDK files, plus any measured bytes reclaimed.
+Remove cached image data that is not used by any sandbox or indexed snapshot. The returned report counts the removed refs, manifests, layers, fsmeta files, and VMDK files, plus any measured bytes reclaimed. With `dangling_only=True`, only manifests with no image reference and no sandbox or snapshot pin are removed, together with their exclusive artifacts; every referenced image is kept and no image reference is removed.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>dangling_only</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Remove only manifests with no image reference and no sandbox or snapshot pin. Default <code>False</code>.</div>
+  </div>
+</div>
 
 <p className="msb-label">Returns</p>
 

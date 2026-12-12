@@ -1,0 +1,63 @@
+package ffi
+
+/*
+#include "provider.h"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdbool.h>
+bool provider_has_msb_image_prune_with_options(msb_library *library);
+char * provider_call_msb_image_prune_with_options(msb_library *library, uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len);
+*/
+import "C"
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"unsafe"
+)
+
+// ImagePruneOptions selects a narrower prune mode.
+type ImagePruneOptions struct {
+	// DanglingOnly removes only manifests with no image reference and no
+	// sandbox or snapshot pin. It never removes an image reference.
+	DanglingOnly bool `json:"dangling_only"`
+}
+
+// ImagePruneWithOptions removes cached image data under the requested mode.
+func ImagePruneWithOptions(ctx context.Context, options ImagePruneOptions) (*ImagePruneReportInfo, error) {
+	return defaultLibrary().ImagePruneWithOptions(ctx, options)
+}
+
+// ImagePruneWithOptions removes cached image data under the requested mode.
+// Dangling-only requires a native SDK that provides
+// msb_image_prune_with_options and is refused before dispatch otherwise.
+func (library *Library) ImagePruneWithOptions(ctx context.Context, options ImagePruneOptions) (*ImagePruneReportInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := library.ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if !bool(C.provider_has_msb_image_prune_with_options(library.table)) {
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support dangling-only image pruning; update the native SDK"}
+	}
+	payload, err := json.Marshal(options)
+	if err != nil {
+		return nil, err
+	}
+	cOptions := C.CString(string(payload))
+	defer C.free(unsafe.Pointer(cOptions))
+	out, err := library.call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_image_prune_with_options(library.table, cancelID, cOptions, buf, bufLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var info ImagePruneReportInfo
+	if err := json.Unmarshal([]byte(out), &info); err != nil {
+		return nil, fmt.Errorf("parse image_prune_with_options: %w", err)
+	}
+	return &info, nil
+}

@@ -1,3 +1,4 @@
+import { UnsupportedOperationError } from "./errors.js";
 import { withMappedErrors } from "./internal/error-mapping.js";
 import { napi } from "./internal/napi.js";
 import type {
@@ -97,9 +98,20 @@ export class Image {
     await withMappedErrors(() => napi.imageRemove(reference, opts.force));
   }
 
-  /** Remove cached image data that is not used by sandboxes. */
-  static async prune(): Promise<ImagePruneReport> {
-    const raw = await withMappedErrors(() => napi.imagePrune());
+  /**
+   * Remove cached image data that is not used by sandboxes. `danglingOnly`
+   * removes only manifests with no image reference or pin, and never removes
+   * an image reference.
+   */
+  static async prune(
+    opts: { danglingOnly?: boolean } = {},
+  ): Promise<ImagePruneReport> {
+    if (opts.danglingOnly && !napi.supportsDanglingOnlyImagePrune?.()) {
+      throw new UnsupportedOperationError(
+        "Native SDK does not support dangling-only image pruning; update the native SDK",
+      );
+    }
+    const raw = await withMappedErrors(() => napi.imagePrune(opts.danglingOnly));
     return {
       imageRefsRemoved: raw.imageRefsRemoved,
       manifestsRemoved: raw.manifestsRemoved,
