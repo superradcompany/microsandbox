@@ -1485,6 +1485,21 @@ impl SandboxBuilder {
         self
     }
 
+    /// Append multiple sandbox-wide resource limits.
+    ///
+    /// An empty iterator leaves the builder's existing limits unchanged. See
+    /// [`rlimit`](Self::rlimit).
+    pub fn rlimits(mut self, limits: impl IntoIterator<Item = Rlimit>) -> Self {
+        let limits = limits.into_iter().collect::<Vec<_>>();
+        if limits.is_empty() {
+            return self;
+        }
+
+        self.list_for_append(|config| &mut config.spec.rlimits)
+            .extend(limits);
+        self
+    }
+
     /// Register a script that will be mounted at `/.msb/scripts/<name>` in
     /// the guest. Scripts are added to `PATH` so they can be invoked by name
     /// via [`exec`](super::Sandbox::exec).
@@ -3310,7 +3325,7 @@ impl From<SandboxConfig> for SandboxBuilder {
 #[cfg(all(test, feature = "local"))]
 mod tests {
     use super::{
-        BackendConfig, ConfigSource, RootfsSource, SandboxBuilder, SandboxConfig,
+        BackendConfig, ConfigSource, Rlimit, RootfsSource, SandboxBuilder, SandboxConfig,
         SandboxConfigPatch, SecurityProfile, checkpoint_network_override_conflicts,
     };
     use crate::config::GlobalConfigPatch;
@@ -6250,6 +6265,95 @@ mod tests {
         assert_eq!(config.spec.rlimits[0].resource, RlimitResource::Nofile);
         assert_eq!(config.spec.rlimits[0].soft, 65_535);
         assert_eq!(config.spec.rlimits[0].hard, 65_535);
+    }
+
+    #[tokio::test]
+    async fn test_builder_rlimits_appends_in_order() {
+        let config = SandboxBuilder::new("test")
+            .image("alpine")
+            .rlimits([
+                Rlimit {
+                    resource: RlimitResource::Nofile,
+                    soft: 1_024,
+                    hard: 2_048,
+                },
+                Rlimit {
+                    resource: RlimitResource::Core,
+                    soft: 0,
+                    hard: 0,
+                },
+            ])
+            .build()
+            .await
+            .unwrap();
+
+        assert_eq!(config.spec.rlimits.len(), 2);
+        assert_eq!(config.spec.rlimits[0].resource, RlimitResource::Nofile);
+        assert_eq!(config.spec.rlimits[0].soft, 1_024);
+        assert_eq!(config.spec.rlimits[0].hard, 2_048);
+        assert_eq!(config.spec.rlimits[1].resource, RlimitResource::Core);
+        assert_eq!(config.spec.rlimits[1].soft, 0);
+        assert_eq!(config.spec.rlimits[1].hard, 0);
+    }
+
+    #[tokio::test]
+    async fn test_builder_rlimits_rejects_inverted_range() {
+        let error = SandboxBuilder::new("test")
+            .image("alpine")
+            .rlimits([Rlimit {
+                resource: RlimitResource::Nofile,
+                soft: 9,
+                hard: 8,
+            }])
+            .build()
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("soft"));
+    }
+
+    #[test]
+    fn test_builder_empty_rlimits_collection_is_a_no_op() {
+        let mut original = SandboxBuilder::new("existing")
+            .image("alpine")
+            .rlimit(RlimitResource::Nofile, 1_024)
+            .finish(None, None)
+            .unwrap();
+        original.caller_config_overrides = None;
+
+        let builder = SandboxBuilder::from(original).rlimits([]);
+        assert!(builder.config.spec.rlimits.is_none());
+
+        let rebuilt = builder.finish(None, None).unwrap();
+        assert_eq!(rebuilt.spec.rlimits.len(), 1);
+        assert_eq!(rebuilt.spec.rlimits[0].resource, RlimitResource::Nofile);
+        assert_eq!(rebuilt.spec.rlimits[0].soft, 1_024);
+    }
+
+    #[test]
+    fn test_builder_rlimits_appends_to_existing_config() {
+        let mut original = SandboxBuilder::new("existing")
+            .image("alpine")
+            .rlimit(RlimitResource::Nofile, 1_024)
+            .finish(None, None)
+            .unwrap();
+        original.caller_config_overrides = None;
+
+        let rebuilt = SandboxBuilder::from(original)
+            .rlimits([Rlimit {
+                resource: RlimitResource::Core,
+                soft: 0,
+                hard: 0,
+            }])
+            .finish(None, None)
+            .unwrap();
+
+        assert_eq!(rebuilt.spec.rlimits.len(), 2);
+        assert_eq!(rebuilt.spec.rlimits[0].resource, RlimitResource::Nofile);
+        assert_eq!(rebuilt.spec.rlimits[0].soft, 1_024);
+        assert_eq!(rebuilt.spec.rlimits[1].resource, RlimitResource::Core);
+        assert_eq!(rebuilt.spec.rlimits[1].soft, 0);
+        assert_eq!(rebuilt.spec.rlimits[1].hard, 0);
     }
 
     #[cfg(feature = "net")]

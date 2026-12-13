@@ -60,12 +60,8 @@ pub(crate) fn configure_exec_options(
     if let Some(user) = opts.user {
         builder = builder.user(user);
     }
-    for (key, value) in opts.env {
-        builder = builder.env(key, value);
-    }
-    for limit in rlimits {
-        builder = builder.rlimit_range(limit.resource, limit.soft, limit.hard);
-    }
+    builder = builder.envs(opts.env);
+    builder = builder.rlimits(rlimits);
     builder
 }
 
@@ -133,19 +129,41 @@ mod tests {
     }
 
     #[test]
-    fn configure_exec_options_applies_rlimits() {
-        let mut opts: ExecOpts =
-            serde_json::from_str(r#"{"rlimits":[{"resource":"nofile","soft":64,"hard":128}]}"#)
-                .expect("decode exec opts");
+    fn configure_exec_options_applies_rlimits_in_order() {
+        let mut opts: ExecOpts = serde_json::from_str(
+            r#"{"rlimits":[{"resource":"nofile","soft":64,"hard":128},{"resource":"core","soft":0,"hard":0}]}"#,
+        )
+        .expect("decode exec opts");
         let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))
             .unwrap_or_else(|error| panic!("{}", error.message));
         let built = configure_exec_options(ExecOptionsBuilder::default(), opts, None, rlimits)
             .build()
             .unwrap_or_else(|error| panic!("{error}"));
-        assert_eq!(built.rlimits.len(), 1);
+        assert_eq!(built.rlimits.len(), 2);
         assert_eq!(built.rlimits[0].resource, RlimitResource::Nofile);
         assert_eq!(built.rlimits[0].soft, 64);
         assert_eq!(built.rlimits[0].hard, 128);
+        assert_eq!(built.rlimits[1].resource, RlimitResource::Core);
+        assert_eq!(built.rlimits[1].soft, 0);
+        assert_eq!(built.rlimits[1].hard, 0);
+    }
+
+    #[test]
+    fn configure_exec_options_preserves_duplicate_rlimit_resources() {
+        let mut opts: ExecOpts = serde_json::from_str(
+            r#"{"rlimits":[{"resource":"nofile","soft":64,"hard":128},{"resource":"nofile","soft":32,"hard":64}]}"#,
+        )
+        .expect("decode exec opts");
+        let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        let built = configure_exec_options(ExecOptionsBuilder::default(), opts, None, rlimits)
+            .build()
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(built.rlimits.len(), 2);
+        assert_eq!(built.rlimits[0].resource, RlimitResource::Nofile);
+        assert_eq!(built.rlimits[0].soft, 64);
+        assert_eq!(built.rlimits[1].resource, RlimitResource::Nofile);
+        assert_eq!(built.rlimits[1].soft, 32);
     }
 
     #[test]

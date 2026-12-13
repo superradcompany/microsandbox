@@ -300,6 +300,13 @@ impl ExecOptionsBuilder {
         self
     }
 
+    /// Append multiple resource limits. An empty iterator leaves the existing
+    /// limits unchanged. See [`rlimit`](Self::rlimit).
+    pub fn rlimits(mut self, limits: impl IntoIterator<Item = Rlimit>) -> Self {
+        self.options.rlimits.extend(limits);
+        self
+    }
+
     /// Finalize the options. Called automatically when using the closure form.
     ///
     /// Returns an error if any rlimit entry has `soft > hard`.
@@ -1174,6 +1181,7 @@ pub(crate) mod agent {
         use super::*;
         use crate::{
             agent::AgentClient,
+            sandbox::exec::{ExecOptionsBuilder, Rlimit, RlimitResource},
             test_support::{expect_closed, expect_silence, pooled_agent_connection},
         };
         use microsandbox_protocol::{codec, core::Ready, message::PROTOCOL_VERSION};
@@ -1219,6 +1227,42 @@ pub(crate) mod agent {
                 sender,
                 peer,
             )
+        }
+
+        #[test]
+        fn rlimits_appends_in_order_and_build_rejects_inverted_range() {
+            let options = ExecOptionsBuilder::default()
+                .rlimits([
+                    Rlimit {
+                        resource: RlimitResource::Nofile,
+                        soft: 64,
+                        hard: 128,
+                    },
+                    Rlimit {
+                        resource: RlimitResource::Core,
+                        soft: 0,
+                        hard: 0,
+                    },
+                ])
+                .build()
+                .unwrap();
+
+            assert_eq!(options.rlimits.len(), 2);
+            assert_eq!(options.rlimits[0].resource, RlimitResource::Nofile);
+            assert_eq!(options.rlimits[0].soft, 64);
+            assert_eq!(options.rlimits[0].hard, 128);
+            assert_eq!(options.rlimits[1].resource, RlimitResource::Core);
+            assert_eq!(options.rlimits[1].soft, 0);
+            assert_eq!(options.rlimits[1].hard, 0);
+
+            let inverted = ExecOptionsBuilder::default()
+                .rlimits([Rlimit {
+                    resource: RlimitResource::Nofile,
+                    soft: 9,
+                    hard: 8,
+                }])
+                .build();
+            assert!(inverted.is_err());
         }
 
         #[tokio::test]

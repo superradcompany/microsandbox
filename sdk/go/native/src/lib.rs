@@ -2627,9 +2627,7 @@ pub unsafe extern "C" fn msb_sandbox_create(
             if opts.disable_metrics_sample.unwrap_or(false) {
                 builder = builder.disable_metrics_sample();
             }
-            for limit in rlimits {
-                builder = builder.rlimit_range(limit.resource, limit.soft, limit.hard);
-            }
+            builder = builder.rlimits(rlimits);
             // `registry` overwrites insecure and ca_certs wholesale, so all
             // three overrides have to be applied in one call.
             let registry_auth =
@@ -2650,12 +2648,10 @@ pub unsafe extern "C" fn msb_sandbox_create(
                     r
                 });
             }
-            for (k, v) in opts.env.unwrap_or_default() {
-                builder = builder.env(k, v);
+            if let Some(env) = opts.env {
+                builder = builder.envs(env);
             }
-            for (k, v) in opts.labels {
-                builder = builder.label(k, v);
-            }
+            builder = builder.labels(opts.labels);
             // Top-level ports.
             for (host, guest) in &opts.ports {
                 builder = builder.port(*host, *guest);
@@ -7870,18 +7866,14 @@ pub unsafe extern "C" fn msb_sandbox_attach(
             tokio::select! {
                 r = sb.attach_with(&cmd_str, |mut b| {
                     b = b.args(opts.args);
-                    for limit in rlimits {
-                        b = b.rlimit_range(limit.resource, limit.soft, limit.hard);
-                    }
+                    b = b.rlimits(rlimits);
                     if let Some(cwd) = opts.cwd {
                         b = b.cwd(cwd);
                     }
                     if let Some(user) = opts.user {
                         b = b.user(user);
                     }
-                    for (k, v) in opts.env {
-                        b = b.env(k, v);
-                    }
+                    b = b.envs(opts.env);
                     if let Some(keys) = opts.detach_keys {
                         b = b.detach_keys(keys);
                     }
@@ -7928,18 +7920,14 @@ pub unsafe extern "C" fn msb_sandbox_attach_default(
             tokio::select! {
                 result = sb.attach_default_with(|mut builder| {
                     builder = builder.args(opts.args);
-                    for limit in rlimits {
-                        builder = builder.rlimit_range(limit.resource, limit.soft, limit.hard);
-                    }
+                    builder = builder.rlimits(rlimits);
                     if let Some(cwd) = opts.cwd {
                         builder = builder.cwd(cwd);
                     }
                     if let Some(user) = opts.user {
                         builder = builder.user(user);
                     }
-                    for (key, value) in opts.env {
-                        builder = builder.env(key, value);
-                    }
+                    builder = builder.envs(opts.env);
                     if let Some(keys) = opts.detach_keys {
                         builder = builder.detach_keys(keys);
                     }

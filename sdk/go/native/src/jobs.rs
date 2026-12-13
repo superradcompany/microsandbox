@@ -156,12 +156,8 @@ async fn dispatch(sandbox_handle: u64, value: Value) -> Result<Value, FfiError> 
                 if let Some(user) = launch.user {
                     b = b.user(user);
                 }
-                for (key, value) in launch.env {
-                    b = b.env(key, value);
-                }
-                for limit in rlimits {
-                    b = b.rlimit_range(limit.resource, limit.soft, limit.hard);
-                }
+                b = b.envs(launch.env);
+                b = b.rlimits(rlimits);
                 if let Some(ms) = launch.timeout_ms {
                     b = b.timeout(Duration::from_millis(ms));
                 }
