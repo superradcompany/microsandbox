@@ -42,6 +42,7 @@ Follow the repository's `AGENTS.md` for commit, compatibility, and validation ru
 
 - Convert Go wire values once, before the async block.
 - Keep the core builder as the final authority; validate again there.
+- Apply repeatable options through the owning builder for new and changed option paths, as described in [GUIDELINES.md](../../../GUIDELINES.md#apply-repeatable-options-through-the-owning-builder). Use collection methods such as `args`, `envs`, and `rlimits` instead of looping at each call site; existing adapters can be migrated incrementally.
 - Preserve option-order semantics. If two options set the same concept, define last-wins or reject the combination explicitly.
 - When a shared helper replaces duplicated inline configuration, verify every entry point still compiles and has coverage.
 
