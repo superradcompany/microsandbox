@@ -40,6 +40,7 @@ Follow the repository's `AGENTS.md` for commit, compatibility, and validation ru
 
 ## Native application checks
 
+- Resolve owned-response entry points such as `msb_fs_list_owned` optionally; the symbol's presence is the capability. Keep the legacy fixed-buffer entry point compact so older SDKs retain its existing buffer reach.
 - Convert Go wire values once, before the async block.
 - Keep the core builder as the final authority; validate again there.
 - Apply repeatable options through the owning builder for new and changed option paths, as described in [GUIDELINES.md](../../../GUIDELINES.md#apply-repeatable-options-through-the-owning-builder). Use collection methods such as `args`, `envs`, and `rlimits` instead of looping at each call site; existing adapters can be migrated incrementally.

@@ -2,9 +2,11 @@
 //!
 //! # Calling convention
 //!
-//! Every exported `msb_*` function takes a caller-provided output buffer
+//! Most exported `msb_*` functions take a caller-provided output buffer
 //! (`*mut u8`, `size_t`) into which a null-terminated UTF-8 JSON document is
-//! written on success. The return value is:
+//! written on success. Owned-response entry points such as `msb_fs_list_owned`
+//! instead write an exact-size Rust-owned allocation through output slots; Go
+//! copies it and releases it with `msb_agent_free_bytes`. The return value is:
 //!
 //!   - `NULL` on success.
 //!   - A heap-allocated, null-terminated C string containing a JSON-encoded
@@ -30,9 +32,9 @@
 //! goroutines are safe.
 
 // Every `pub unsafe extern "C"` boundary function carries the same implicit
-// contract (caller-provided buffer, valid C strings, owned handles) covered
-// once in the module-level docs above; per-function `# Safety` blocks would
-// be repetitive without adding signal.
+// contract (caller-provided buffer or owned output slots, valid C strings,
+// owned handles) covered once in the module-level docs above; per-function
+// `# Safety` blocks would be repetitive without adding signal.
 #![allow(clippy::missing_safety_doc)]
 
 mod capabilities;
@@ -44,6 +46,7 @@ mod execution_result;
 mod ffi_error;
 mod fs_metadata;
 mod jobs;
+mod owned_response;
 mod persistent_resource;
 mod provider;
 mod resize;

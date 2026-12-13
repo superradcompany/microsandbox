@@ -28,6 +28,8 @@ func TestFsEntryDecodesMetadataFields(t *testing.T) {
 	}
 }
 
+// TestFsEntryDecodesLegacyResponse covers the compact msb_fs_list fallback:
+// an older native provider omits metadata keys, so they decode as zero values.
 func TestFsEntryDecodesLegacyResponse(t *testing.T) {
 	raw := []byte(`{"path":"/tmp/a","kind":"file","size":1,"mode":420}`)
 
@@ -35,8 +37,8 @@ func TestFsEntryDecodesLegacyResponse(t *testing.T) {
 	if err := json.Unmarshal(raw, &entry); err != nil {
 		t.Fatal(err)
 	}
-	if entry.Kind != "file" {
-		t.Fatalf("Kind = %q", entry.Kind)
+	if entry.Path != "/tmp/a" || entry.Kind != "file" || entry.Size != 1 || entry.Mode != 420 {
+		t.Fatalf("compact entry = %#v", entry)
 	}
 	if entry.UID != 0 || entry.GID != 0 {
 		t.Fatalf("legacy owner = %d:%d", entry.UID, entry.GID)

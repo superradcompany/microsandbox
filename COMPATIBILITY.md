@@ -755,7 +755,13 @@ When a marker is missing, the call is refused before dispatch or any side effect
 
 Calls that do not use these options remain supported against older providers through their existing entry points. Older Go callers against a newer provider are likewise unaffected; the extra marker symbols are unused by them, and every existing symbol keeps its signature and behavior.
 
-The filesystem metadata additions in this release add no marker. They are additive response data that a provider predating them simply omits. Directory entries from `msb_fs_list` carry the existing path, kind, size and mode plus uid, gid, access time and modification time. Metadata from `msb_fs_stat` carries the same identity and timestamp fields and additionally reports read-only state and creation time, so those two are stat-only. The Go decoder reads the absent JSON keys as zero values, so no capability check gates or fails these calls.
+## Go SDK filesystem metadata
+
+`FsEntry` gained `UID`, `GID`, `AccessTime` and `ModTime`. `FsStat` gained `Kind`, `UID`, `GID`, `Readonly`, `AccessTime` and `CreateTime`; `IsDir` already existed. Adding fields to these Go structs breaks unkeyed (positional) composite literals: existing callers that spelled every field positionally no longer compile and must switch to keyed fields such as `FsEntry{Path: ..., Kind: ...}`. Existing field names and types are unchanged, and keyed literals that set only the old fields remain valid.
+
+`msb_fs_list` keeps its compact payload and its reach for older Go SDKs: each entry carries only path, kind, size and mode, so directories that fit an older caller's 1 MiB buffer still list successfully. The optional `msb_fs_list_owned` native entry point returns exact-size Rust-owned JSON containing the full metadata. It is selected by symbol presence, released through the existing `msb_agent_free_bytes` function, and adds no runtime protocol, catalog or archive format requirement.
+
+A new Go SDK loaded against an older native bundle that lacks `msb_fs_list_owned` falls back to the compact `msb_fs_list` response for `List` and reports zero values for the `FsEntry` fields that response omits. `Stat` is unaffected by the list fallback: `msb_fs_stat` stays a fixed-buffer entry point, older decoders ignore its additional keys, and only fields absent from an older `msb_fs_stat` payload read as zero.
 
 ## CLI configuration proxy input
 

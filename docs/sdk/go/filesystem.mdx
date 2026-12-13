@@ -770,3 +770,8 @@ report one. `Stat` follows a final symlink and reports the target's kind; use
 guest filesystem calls because the guest does not report creation time; backends
 that do report it may populate the field.
 `UID`/`GID` may be zero on backends without POSIX ownership.
+
+On a loaded native provider that predates the owned `msb_fs_list_owned` entry
+point, `List` falls back to the compact `msb_fs_list` payload and leaves its
+additional metadata fields at zero values. `Stat` is unaffected by that list
+fallback: only fields absent from an older `msb_fs_stat` payload read as zero.

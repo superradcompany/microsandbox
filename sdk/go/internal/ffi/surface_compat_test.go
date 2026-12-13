@@ -23,6 +23,13 @@ func requireOlderSurfaceLibrary(t *testing.T) {
 	}
 }
 
+func TestFsListOwnedAbsentFromOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	if defaultLibrary().hasFsListOwned() {
+		t.Fatal("older native library unexpectedly exports msb_fs_list_owned")
+	}
+}
+
 func expectUnsupported(t *testing.T, err error) {
 	t.Helper()
 	var nativeError *Error
@@ -155,5 +162,8 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if err := library.requireSandboxRlimits(); err != nil {
 		t.Errorf("sandbox rlimit marker missing: %v", err)
+	}
+	if !library.hasFsListOwned() {
+		t.Error("msb_fs_list_owned symbol missing from current native library")
 	}
 }

@@ -23,8 +23,9 @@
 //     side MUST free it with call_msb_free_string immediately after reading.
 //
 // Raw agent calls (`msb_agent_*`) return scalars and allocated CBOR bodies.
-// Snapshot-object owned calls return allocated JSON. Go MUST copy both kinds
-// of allocated byte buffer and release them with call_msb_agent_free_bytes.
+// Snapshot-object and filesystem-list owned calls return allocated JSON. Go
+// MUST copy those allocated byte buffers and release them with
+// call_msb_agent_free_bytes.
 //
 // Sandboxes are identified across the boundary by opaque uint64 handles
 // allocated by the Rust side. Call (*Sandbox).Close to release.
@@ -36,8 +37,8 @@
 // Go pointers across calls. Error strings returned by Rust are heap-allocated
 // by Rust and freed by Go via call_msb_free_string. Output JSON is written
 // into a Go-owned buffer; Rust does not retain that pointer. Raw agent byte
-// outputs and snapshot-object owned responses are allocated by Rust, copied
-// by Go, then released through call_msb_agent_free_bytes.
+// outputs and snapshot-object or filesystem-list owned responses are allocated
+// by Rust, copied by Go, then released through call_msb_agent_free_bytes.
 //
 // # Thread safety
 //
@@ -187,6 +188,7 @@ typedef char *(*msb_exec_id_fn)(uint64_t exec_handle, uint8_t *buf, size_t buf_l
 typedef char *(*msb_fs_read_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_write_fn)(uint64_t cancel_id, uint64_t handle, const char *path, const char *data_b64, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_list_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_list_owned_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len);
 typedef char *(*msb_fs_stat_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_copy_from_host_fn)(uint64_t cancel_id, uint64_t handle, const char *host_path, const char *guest_path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_copy_to_host_fn)(uint64_t cancel_id, uint64_t handle, const char *guest_path, const char *host_path, uint8_t *buf, size_t buf_len);
@@ -400,6 +402,7 @@ struct msb_library {
     msb_fs_read_fn ptr_msb_fs_read;
     msb_fs_write_fn ptr_msb_fs_write;
     msb_fs_list_fn ptr_msb_fs_list;
+    msb_fs_list_owned_fn ptr_msb_fs_list_owned;
     msb_fs_stat_fn ptr_msb_fs_stat;
     msb_fs_copy_from_host_fn ptr_msb_fs_copy_from_host;
     msb_fs_copy_to_host_fn ptr_msb_fs_copy_to_host;
@@ -699,6 +702,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_fs_read);
 	RESOLVE(msb_fs_write);
 	RESOLVE(msb_fs_list);
+	RESOLVE_OPTIONAL(msb_fs_list_owned);
 	RESOLVE(msb_fs_stat);
 	RESOLVE(msb_fs_copy_from_host);
 	RESOLVE(msb_fs_copy_to_host);
@@ -1173,6 +1177,12 @@ char * provider_call_msb_fs_list(msb_library *library, uint64_t cancel_id, uint6
 	return library->ptr_msb_fs_list ? library->ptr_msb_fs_list(cancel_id, handle, path, buf, buf_len) : NULL;
 }
 char * call_msb_fs_list(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) { return provider_call_msb_fs_list(&default_library, cancel_id, handle, path, buf, buf_len); }
+bool provider_has_msb_fs_list_owned(msb_library *library) { return library->ptr_msb_fs_list_owned != NULL; }
+bool has_msb_fs_list_owned(void) { return provider_has_msb_fs_list_owned(&default_library); }
+char * provider_call_msb_fs_list_owned(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len) {
+	return library->ptr_msb_fs_list_owned(cancel_id, handle, path, out, len);
+}
+char * call_msb_fs_list_owned(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len) { return provider_call_msb_fs_list_owned(&default_library, cancel_id, handle, path, out, len); }
 char * provider_call_msb_fs_stat(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_stat ? library->ptr_msb_fs_stat(cancel_id, handle, path, buf, buf_len) : NULL;
 }
@@ -4634,17 +4644,69 @@ func (s *Sandbox) FsList(ctx context.Context, path string) ([]FsEntry, error) {
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 
-	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
-		return C.provider_call_msb_fs_list(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
-	})
-	if err != nil {
-		return nil, err
+	var payload []byte
+	if s.lib().hasFsListOwned() {
+		owned, err := s.lib().fsListOwned(ctx, uint64(s.h()), cPath)
+		if err != nil {
+			return nil, err
+		}
+		payload = owned
+	} else {
+		out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+			return C.provider_call_msb_fs_list(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
+		})
+		if err != nil {
+			return nil, err
+		}
+		payload = []byte(out)
 	}
+
 	var entries []FsEntry
-	if err := json.Unmarshal([]byte(out), &entries); err != nil {
+	if err := json.Unmarshal(payload, &entries); err != nil {
 		return nil, fmt.Errorf("parse fs_list: %w", err)
 	}
 	return entries, nil
+}
+
+// hasFsListOwned reports whether the selected provider exports the optional
+// exact-size filesystem list entry point.
+func (library *Library) hasFsListOwned() bool {
+	return bool(C.provider_has_msb_fs_list_owned(library.table))
+}
+
+// Successful completion wins a cancellation race: the exact-size response is
+// already allocated, so always join before releasing the input/slots.
+//
+// fsListOwned uses the optional exact-size response entry point. When the
+// loaded provider predates it, FsList keeps using the compact fixed-buffer
+// msb_fs_list payload so older native bundles remain usable.
+func (library *Library) fsListOwned(ctx context.Context, handle uint64, path *C.char) ([]byte, error) {
+	out, length, cleanup := library.allocRustBytesOut()
+	defer cleanup()
+	defer library.freeRustBytes(out, length)
+	cancelID := C.provider_call_msb_cancel_alloc(library.table)
+	done := make(chan *C.char, 1)
+	go func() {
+		done <- C.provider_call_msb_fs_list_owned(library.table, cancelID, C.uint64_t(handle), path, out, length)
+	}()
+	var failure *C.char
+	select {
+	case failure = <-done:
+	case <-ctx.Done():
+		C.provider_call_msb_cancel_trigger(library.table, cancelID)
+		failure = <-done
+	}
+	if failure != nil {
+		err := library.errorFromPtr(failure)
+		if native, ok := err.(*Error); ok && native.Kind == KindCancelled && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	// Move ownership before copying, so a panicking copy cannot free the allocation twice.
+	ptr, size := *out, *length
+	*out, *length = nil, 0
+	return library.takeRustBytes(ptr, size), nil
 }
 
 // FsStat returns metadata for a file or directory.

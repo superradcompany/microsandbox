@@ -1152,6 +1152,24 @@ char *msb_execution_result(uint64_t cancel_id,
                            uintptr_t *out_len);
 
 /**
+ * List a guest directory and transfer an exact-size JSON response.
+ *
+ * Older native bundles do not export this symbol. Go selects the compact
+ * fixed-buffer `msb_fs_list` path instead, so this owned response can include
+ * metadata without shrinking the legacy entry's 1 MiB reach.
+ *
+ * # Safety
+ * `path` must point to a readable NUL-terminated string. `out_ptr` and
+ * `out_len` must point to writable slots that do not alias each other or any
+ * input. Free successful output with `msb_agent_free_bytes`.
+ */
+char *msb_fs_list_owned(uint64_t cancel_id,
+                        uint64_t handle,
+                        const char *path,
+                        unsigned char **out_ptr,
+                        uintptr_t *out_len);
+
+/**
  * Run a cancellable managed-job operation. Cancellation never terminates a job.
  * The caller supplies borrowed request text and a writable output buffer.
  */
