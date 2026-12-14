@@ -93,10 +93,10 @@ class SelectionTests(unittest.TestCase):
 
     def test_runtime_selection_parsing(self):
         for args, expected in [
-            (["--runtime", "libkrun"], "libkrun"),
-            (["--runtime", "unkernel"], "unkernel"),
+            (["--runtime", "vm"], "vm"),
+            (["--runtime", "wasm"], "wasm"),
             (["--runtime", "all"], "all"),
-            (["--with-unkernel"], "all"),
+            (["--with-wasm"], "all"),
         ]:
             result = subprocess.run(
                 ["sh", "-c", '. "$1"; shift; parse_selection "$@"; printf "%s" "$RUNTIME"',
@@ -113,7 +113,7 @@ class SelectionTests(unittest.TestCase):
             text=True, capture_output=True, timeout=5,
         )
         self.assertNotEqual(bad.returncode, 0)
-        self.assertIn("Runtime must be libkrun, unkernel, or all", bad.stderr)
+        self.assertIn("Runtime must be vm, wasm, or all", bad.stderr)
 
 
 class LiveSmokeSelectionTests(unittest.TestCase):

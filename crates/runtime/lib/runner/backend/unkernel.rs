@@ -23,8 +23,8 @@ use microsandbox_protocol::bootstrap::{
     BootstrapBlockRoot, BootstrapBlockRootUpper, GuestBootstrap,
 };
 use microsandbox_protocol::{
-    AGENT_ASLR_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_PREFIX, AGENT_BACKEND_UNKERNEL,
-    AGENT_ROOTFS_SHARE_CMDLINE_PREFIX, AGENT_RUNTIME_FS_CMDLINE_PREFIX,
+    AGENT_ASLR_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_WASM,
+    AGENT_BACKEND_WASM, AGENT_ROOTFS_SHARE_CMDLINE_PREFIX, AGENT_RUNTIME_FS_CMDLINE_PREFIX,
     AGENT_TRANSPORT_DUAL_PORT_CMDLINE, AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX,
     AGENT_VSOCK_9P_PORT_DEFAULT, AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX,
     AGENT_VSOCK_BULK_PORT_DEFAULT, AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX,
@@ -489,7 +489,7 @@ impl UnkernelBackend {
         let mut cmdline_parts = vec![
             "console=hvc0".to_owned(),
             "rdinit=/init".to_owned(),
-            format!("{AGENT_BACKEND_CMDLINE_PREFIX}{AGENT_BACKEND_UNKERNEL}"),
+            format!("{AGENT_BACKEND_CMDLINE_PREFIX}{AGENT_BACKEND_CMDLINE_WASM}"),
             format!("{AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX}{AGENT_VSOCK_CONTROL_PORT_DEFAULT}"),
             format!("{AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX}{AGENT_VSOCK_9P_PORT_DEFAULT}"),
             format!("{AGENT_RUNTIME_FS_CMDLINE_PREFIX}9p"),
@@ -1288,7 +1288,7 @@ impl Drop for VsockDgramStreamBridge {
 
 impl VmBackend for UnkernelBackend {
     fn name(&self) -> &'static str {
-        AGENT_BACKEND_UNKERNEL
+        AGENT_BACKEND_WASM
     }
 
     fn kind(&self) -> VmBackendKind {
@@ -1684,7 +1684,7 @@ fn resolve_unkernel_checkpoint_dir(dir: &Path) -> RuntimeResult<PathBuf> {
     }
 
     Err(RuntimeError::Custom(
-        "unkernel runtime cannot restore a libkrun full checkpoint (use --runtime libkrun)".into(),
+        "wasm runtime cannot restore a vm full checkpoint (use --runtime vm)".into(),
     ))
 }
 
@@ -1692,7 +1692,7 @@ fn resolve_unkernel_manifest_memory(
     dir: &Path,
     manifest: &UnkernelCheckpointManifest,
 ) -> RuntimeResult<PathBuf> {
-    if manifest.backend != AGENT_BACKEND_UNKERNEL || manifest.version != 1 {
+    if manifest.backend != AGENT_BACKEND_WASM || manifest.version != 1 {
         return Err(RuntimeError::Custom(format!(
             "unsupported unkernel checkpoint manifest (backend={}, version={})",
             manifest.backend, manifest.version

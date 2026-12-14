@@ -18,15 +18,32 @@ path = "bin/uniffi_bindgen.rs"
 required-features = ["bindgen-cli"]
 
 [features]
-default = []
+default = ["net"]
+# Embedded `microsandbox-network` smoltcp engine (Policy, DNS, HTTP/SOCKS proxy, TLS MITM, Secrets)
+# over raw L2 Ethernet frames with zero libkrun or msb binary dependencies.
+net = ["dep:microsandbox-network", "microsandbox-network/engine", "tokio/net"]
+# Desktop local VM runtime (`msb` + `vm` / `--runtime wasm`) + native SSH.
+# Enabled for macOS, Linux, and Windows desktop builds; omitted on iOS and Android.
+local = ["microsandbox/local", "microsandbox/ssh", "tokio/net"]
+# Managed Cloud backend over HTTPS/WebSocket + native SSH.
+cloud = ["microsandbox/cloud", "microsandbox/ssh", "tokio/net"]
 # Only enabled when generating Swift / Kotlin bindings on the host; never linked into mobile binaries.
 bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
 microsandbox = { workspace = true, default-features = false, features = ["net"] }
+microsandbox-network = { workspace = true, default-features = false, optional = true }
+microsandbox-types.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { version = "1.53.3", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time"] }
 uniffi = { version = "0.29", default-features = false, features = ["scaffolding-ffi-buffer-fns"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+smoltcp = { workspace = true, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }

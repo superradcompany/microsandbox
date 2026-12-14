@@ -329,7 +329,7 @@ public final class Snapshot: Sendable {
     public let group: String
     public let name: String
     public let metadata: SnapshotMetadata
-    private let engine: any SandboxEngine
+    internal let engine: any SandboxEngine
 
     public init(metadata: SnapshotMetadata, engine: any SandboxEngine) {
         self.id = metadata.id
@@ -791,7 +791,7 @@ public struct SandboxInfo: Sendable, Codable, Equatable {
         id: String,
         name: String,
         status: SandboxStatus,
-        runtime: String = "unkernel",
+        runtime: String = "wasm",
         inWorker: Bool = false,
         cpus: Int,
         memoryMib: Int,

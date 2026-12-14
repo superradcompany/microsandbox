@@ -5,7 +5,11 @@ description: Inspect HTTPS traffic and manage certificate trust
 icon: "lock"
 ---
 
-<Tooltip tip="TLS inspection and host CA trust are not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+  <span className="msb-pill msb-pill-browser"><Icon icon="globe" size={11} /> Browser</span>
+</div>
 
 TLS inspection lets microsandbox inspect HTTPS traffic. This enables URL policy checks, request logging, and secure secret injection for matching hosts.
 
@@ -47,6 +51,10 @@ A server might already have processed a request when the snapshot was taken. Mic
 Enable interception with the default settings as shown below. Configuring TLS options also enables it, so no separate shortcut is needed when setting bypass hosts or custom certificates.
 
 <CodeGroup>
+```bash CLI
+msb create python --name worker --tls-intercept
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -89,8 +97,18 @@ require "microsandbox"
 sb = Microsandbox::Sandbox.create("worker", image: "python", intercept_tls: true)
 ```
 
-```bash CLI
-msb create python --name worker --tls-intercept
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .interceptTls()
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .interceptTls()
+    .create()
 ```
 </CodeGroup>
 
@@ -104,6 +122,14 @@ a helper script that configures common applications to trust the Microsandbox TL
 Save it as `./msb-trust.sh`, copy it into the sandbox, and run it after boot.
 
 <CodeGroup>
+```bash CLI
+msb create ubuntu:24.04 --name app \
+  --tls-intercept \
+  --copy-file ./msb-trust.sh:/msb-trust.sh
+
+msb exec app -- sh /msb-trust.sh all
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -185,12 +211,26 @@ puts setup.stdout
 sb.detach
 ```
 
-```bash CLI
-msb create ubuntu:24.04 --name app \
-  --tls-intercept \
-  --copy-file ./msb-trust.sh:/msb-trust.sh
+```swift Swift
+let sb = try await Sandbox.builder("app")
+    .image("ubuntu:24.04")
+    .interceptTls()
+    .patch { $0.copyFile(src: trustScriptPath, dst: "/msb-trust.sh") }
+    .create()
 
-msb exec app -- sh /msb-trust.sh all
+let setup = try await sb.shell("sh /msb-trust.sh all")
+print(setup.stdout())
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("app")
+    .image("ubuntu:24.04")
+    .interceptTls()
+    .patch { copyFile(trustScriptPath, "/msb-trust.sh") }
+    .create()
+
+val setup = sb.shell("sh /msb-trust.sh all")
+println(setup.stdout())
 ```
 </CodeGroup>
 
@@ -210,6 +250,10 @@ maintenance effort when deciding which applications to support.
 TLS interception applies to port `443` by default. To inspect HTTPS on non-standard ports—including under default strict hostname mode, where non-intercepted HTTPS fails closed—list every port to intercept. Setting custom ports replaces the `[443]` default, so include `443` when standard HTTPS is also needed.
 
 <CodeGroup>
+```bash CLI
+msb create python --name worker --tls-intercept-port 443 --tls-intercept-port 8442
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -255,8 +299,18 @@ network:
     intercepted_ports: [443, 8442]
 ```
 
-```bash CLI
-msb create python --name worker --tls-intercept-port 443 --tls-intercept-port 8442
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .network { $0.tls { $0.interceptedPorts([443, 8442]) } }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .network { tls { interceptedPorts(listOf(443, 8442)) } }
+    .create()
 ```
 </CodeGroup>
 
@@ -267,6 +321,13 @@ Some clients trust a specific certificate or public key instead of the guest's t
 Add their hosts to the bypass list. Exact domains such as `api.example.com` and wildcards such as `*.apple.com` are supported. Bypassed traffic stays encrypted between the guest and upstream server, so content-based policy checks and secret injection do not apply.
 
 <CodeGroup>
+```bash CLI
+msb create python --name worker \
+  --tls-intercept \
+  --tls-bypass "pinned-api.example.com" \
+  --tls-bypass "*.gov"
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -314,11 +375,22 @@ sb, err := m.CreateSandbox(ctx, "worker",
 )
 ```
 
-```bash CLI
-msb create python --name worker \
-  --tls-intercept \
-  --tls-bypass "pinned-api.example.com" \
-  --tls-bypass "*.gov"
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .network {
+        $0.tls { $0.bypass("pinned-api.example.com").bypass("*.gov") }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .network {
+        tls { bypass("pinned-api.example.com").bypass("*.gov") }
+    }
+    .create()
 ```
 </CodeGroup>
 
@@ -333,6 +405,14 @@ Additional CA certificates apply only to the configured upstream connections; th
 - a host pattern that skips upstream verification
 
 <CodeGroup>
+```bash CLI
+msb create python --name agent \
+  --tls-intercept \
+  --tls-upstream-ca-cert /etc/ssl/corp-root.pem \
+  --tls-upstream-ca-cert-for 'api.internal.example.com=./certs/api-ca.pem' \
+  --tls-no-verify-upstream-for '*.preview.internal'
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -398,12 +478,30 @@ if err != nil {
 }
 ```
 
-```bash CLI
-msb create python --name agent \
-  --tls-intercept \
-  --tls-upstream-ca-cert /etc/ssl/corp-root.pem \
-  --tls-upstream-ca-cert-for 'api.internal.example.com=./certs/api-ca.pem' \
-  --tls-no-verify-upstream-for '*.preview.internal'
+```swift Swift
+let sb = try await Sandbox.builder("agent")
+    .image("alpine")
+    .network {
+        $0.tls {
+            $0.upstreamCaCert(corpRootPath)
+                .upstreamCaCertFor("api.internal.example.com", apiCaPath)
+                .verifyUpstreamFor("*.preview.internal", false)
+        }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("agent")
+    .image("alpine")
+    .network {
+        tls {
+            upstreamCaCert(corpRootPath)
+                .upstreamCaCertFor("api.internal.example.com", apiCaPath)
+                .verifyUpstreamFor("*.preview.internal", false)
+        }
+    }
+    .create()
 ```
 </CodeGroup>
 
@@ -429,6 +527,10 @@ Corporate proxies often replace server certificates with certificates signed by 
 Enable host CA trust to copy trusted host roots into the guest when it starts:
 
 <CodeGroup>
+```bash CLI
+msb run alpine --trust-host-cas -- apk update
+```
+
 ```typescript TypeScript
 await using sb = await Sandbox.builder("devbox")
   .image("alpine")
@@ -460,10 +562,6 @@ sb, err := m.CreateSandbox(ctx, "devbox",
         TrustHostCAs: &trustHostCAs,
     }),
 )
-```
-
-```bash CLI
-msb run alpine --trust-host-cas -- apk update
 ```
 </CodeGroup>
 

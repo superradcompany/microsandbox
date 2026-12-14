@@ -242,7 +242,7 @@ data class SnapshotCreateResult(
 
 class Snapshot internal constructor(
     val metadata: SnapshotMetadata,
-    private val engine: SandboxEngine,
+    internal val engine: SandboxEngine,
 ) {
     val id: String get() = metadata.id
     val group: String get() = metadata.group
@@ -660,7 +660,7 @@ data class SandboxInfo(
     val id: String,
     val name: String,
     val status: SandboxStatus,
-    val runtime: String = "unkernel",
+    val runtime: String = "wasm",
     val inWorker: Boolean = false,
     val cpus: Int = 1,
     val memoryMib: Int = 256,
@@ -673,7 +673,7 @@ data class SandboxInfo(
             id = obj.string("id") ?: obj.requireString("name"),
             name = obj.requireString("name"),
             status = SandboxStatus.fromWire(obj.string("status")),
-            runtime = obj.string("runtime") ?: "unkernel",
+            runtime = obj.string("runtime") ?: "wasm",
             inWorker = obj.bool("inWorker") ?: false,
             cpus = obj.int("cpus") ?: 1,
             memoryMib = obj.int("memoryMib") ?: 256,

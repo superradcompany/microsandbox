@@ -2,6 +2,10 @@
 
 #![warn(missing_docs)]
 #![allow(clippy::module_inception)]
+#![cfg_attr(
+    not(all(feature = "local", feature = "cloud")),
+    allow(dead_code, unused_imports, unused_variables, unused_mut)
+)]
 
 #[cfg(doctest)]
 mod api_boundary;
@@ -42,8 +46,6 @@ pub use agent::{
 };
 #[cfg(feature = "local")]
 pub use config::set_sdk_libkrunfw_path as set_libkrunfw_path;
-#[cfg(feature = "net")]
-pub use context::parse_portable_network_policy;
 pub use context::{
     BridgeByteStream, BridgeContext, BridgeTransport, Checkpoints, CloudCreateSandboxRequest,
     CloudCreateSandboxResponse, CloudCreateServiceRequest, CloudErrorBody, CloudErrorDetails,
@@ -55,6 +57,10 @@ pub use context::{
     Snapshots, VolumeInner, VolumeOps, VolumeRemoteState, Volumes, bridge_error_code,
     bridge_error_json, build_portable_sandbox_config, build_portable_volume_config,
     configured_context, default_local_context, resolve_context, resolve_default_backend,
+};
+#[cfg(feature = "net")]
+pub use context::{
+    parse_portable_network_config, parse_portable_network_policy, parse_portable_outbound_proxy,
 };
 /// Previous name for [`ComputeType`].
 #[deprecated(note = "use ComputeType instead")]

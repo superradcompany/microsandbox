@@ -29,7 +29,7 @@ struct BuilderSerializationTests {
             .memory(Size.mib(256))
             .maxMemory(Size.mib(512))
             .memory64(true)
-            .runtime(.unkernel)
+            .runtime(.wasm)
             .hostname("custom-host")
             .workdir("/app")
             .shell("/bin/sh")
@@ -152,7 +152,7 @@ struct BuilderSerializationTests {
 
         #expect(json["name"] as? String == "full-spec")
         #expect(json["image"] as? String == "alpine")
-        #expect(json["runtime"] as? String == "unkernel")
+        #expect(json["runtime"] as? String == "wasm")
         #expect(json["cpus"] as? Int == 2)
         #expect(json["maxCpus"] as? Int == 4)
         #expect(json["memoryMib"] as? Int == 256)

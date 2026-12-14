@@ -9,12 +9,13 @@
 
 #![warn(missing_docs)]
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::DateTime;
 use futures::future::BoxFuture;
 use microsandbox::{
-    BridgeContext, BridgeTransport, Context, MicrosandboxError, MicrosandboxResult,
+    BridgeContext, BridgeTransport, Context, MicrosandboxError, MicrosandboxResult, Sandbox,
     build_portable_sandbox_config, build_portable_volume_config, parse_portable_network_policy,
     validate_sandbox_name as rust_validate_sandbox_name,
 };
@@ -22,6 +23,9 @@ use serde_json::{Value, json};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 mod c_abi;
+#[cfg(feature = "net")]
+pub mod network;
+mod runtime_ops;
 
 uniffi::setup_scaffolding!();
 
@@ -74,6 +78,18 @@ pub enum NativeBridgeError {
         /// Detailed error message.
         detail: String,
     },
+    /// Snapshot was not found.
+    #[error("{detail}")]
+    SnapshotNotFound {
+        /// Detailed error message.
+        detail: String,
+    },
+    /// Snapshot already exists.
+    #[error("{detail}")]
+    SnapshotAlreadyExists {
+        /// Detailed error message.
+        detail: String,
+    },
     /// Operation is unsupported on this backend/platform.
     #[error("{detail}")]
     Unsupported {
@@ -111,11 +127,16 @@ struct ForeignBridgeAdapter {
     inline: bool,
 }
 
-/// Rust-backed [`BridgeContext`] client exported to Swift and Kotlin via UniFFI.
+/// Rust-backed [`Context`] client exported to Swift, Kotlin, and Dart.
+///
+/// Backed by [`BridgeContext`] on mobile Wasm/WebView targets, [`LocalContext`](microsandbox::LocalContext)
+/// on desktop targets (`--features local`), or [`RemoteContext`](microsandbox::RemoteContext)
+/// for Managed Cloud (`--features cloud`).
 #[derive(uniffi::Object)]
 pub struct NativeBridgeClient {
     runtime: Runtime,
-    context: Arc<BridgeContext>,
+    context: Arc<dyn Context>,
+    sandboxes: Mutex<HashMap<String, Sandbox>>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -133,6 +154,8 @@ impl NativeBridgeError {
             Self::SandboxNotRunning { .. } => "SANDBOX_NOT_RUNNING",
             Self::VolumeNotFound { .. } => "VOLUME_NOT_FOUND",
             Self::VolumeAlreadyExists { .. } => "VOLUME_ALREADY_EXISTS",
+            Self::SnapshotNotFound { .. } => "SNAPSHOT_NOT_FOUND",
+            Self::SnapshotAlreadyExists { .. } => "SNAPSHOT_ALREADY_EXISTS",
             Self::Unsupported { .. } => "UNSUPPORTED",
             Self::Transport { .. } => "TRANSPORT_ERROR",
         }
@@ -151,16 +174,42 @@ impl NativeBridgeClient {
         });
         Ok(Arc::new(Self {
             runtime,
-            context: BridgeContext::new(adapter),
+            context: BridgeContext::new(adapter) as Arc<dyn Context>,
+            sandboxes: Mutex::new(HashMap::new()),
         }))
     }
 
-    /// Build, validate, and create a sandbox through `sdk/rust` [`BridgeContext`].
+    /// Construct a desktop [`LocalContext`](microsandbox::LocalContext) client
+    /// backed by `msb` (`libkrun` KVM/HVF/WHP by default, or `unkernel`).
+    #[uniffi::constructor]
+    pub fn new_local(options_json: Option<String>) -> Result<Arc<Self>, NativeBridgeError> {
+        let context = runtime_ops::build_local_context(options_json.as_deref())?;
+        let runtime = build_native_runtime()?;
+        Ok(Arc::new(Self {
+            runtime,
+            context,
+            sandboxes: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// Construct a Managed Cloud [`RemoteContext`](microsandbox::RemoteContext) client.
+    #[uniffi::constructor]
+    pub fn new_cloud(options_json: Option<String>) -> Result<Arc<Self>, NativeBridgeError> {
+        let context = runtime_ops::build_cloud_context(options_json.as_deref())?;
+        let runtime = build_native_runtime()?;
+        Ok(Arc::new(Self {
+            runtime,
+            context,
+            sandboxes: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// Build, validate, and create a sandbox through `sdk/rust`.
     pub fn create_sandbox(&self, spec_json: String) -> Result<String, NativeBridgeError> {
         let ctx = Arc::clone(&self.context);
-        self.runtime.block_on(async move {
+        let (name, config_json, sandbox) = self.runtime.block_on(async move {
             let spec = parse_json(&spec_json)?;
-            let config = build_portable_sandbox_config(ctx.clone() as Arc<dyn Context>, &spec)
+            let config = build_portable_sandbox_config(Arc::clone(&ctx), &spec)
                 .await
                 .map_err(NativeBridgeError::from)?;
             let config_json =
@@ -172,68 +221,85 @@ impl NativeBridgeClient {
                 .create(config)
                 .await
                 .map_err(NativeBridgeError::from)?;
-            Ok(json!({
-                "name": sandbox.name(),
-                "config": config_json,
-            })
-            .to_string())
+            let name = sandbox.name().to_owned();
+            Ok::<_, NativeBridgeError>((name, config_json, sandbox))
+        })?;
+
+        if let Ok(mut guard) = self.sandboxes.lock() {
+            guard.insert(name.clone(), sandbox);
+        }
+
+        Ok(json!({
+            "name": name,
+            "config": config_json,
         })
+        .to_string())
     }
 
     /// Look up a sandbox by name via `sdk/rust`.
     pub fn get_sandbox(&self, name: String) -> Result<String, NativeBridgeError> {
         let ctx = Arc::clone(&self.context);
-        self.runtime.block_on(async move {
-            let sandbox = ctx
-                .sandboxes()
+        let sandbox = self.runtime.block_on(async move {
+            ctx.sandboxes()
                 .get(&name)
                 .await
-                .map_err(NativeBridgeError::from)?;
-            Ok(json!({ "name": sandbox.name() }).to_string())
-        })
+                .map_err(NativeBridgeError::from)
+        })?;
+        let resolved_name = sandbox.name().to_owned();
+        if let Ok(mut guard) = self.sandboxes.lock() {
+            guard.insert(resolved_name.clone(), sandbox);
+        }
+        Ok(json!({ "name": resolved_name }).to_string())
     }
 
-    /// List sandboxes via `sdk/rust`.
+    /// List sandboxes via `sdk/rust`, returning `{ "items": [SandboxInfo, ...], "nextCursor": ... }`.
     pub fn list_sandboxes(&self) -> Result<String, NativeBridgeError> {
         let ctx = Arc::clone(&self.context);
-        self.runtime.block_on(async move {
-            let page = ctx
-                .sandboxes()
-                .list()
-                .await
-                .map_err(NativeBridgeError::from)?;
-            let items: Vec<Value> = page
-                .sandboxes
-                .iter()
-                .map(|sb| json!({ "name": sb.name() }))
-                .collect();
-            Ok(json!({
-                "items": items,
-                "nextCursor": page.next_cursor,
-            })
-            .to_string())
-        })
+        self.runtime
+            .block_on(async move { runtime_ops::list_sandboxes_json(&ctx).await })
+    }
+
+    /// Inspect a sandbox by name and return JSON `SandboxInfo`.
+    pub fn sandbox_info(&self, name: String) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime
+            .block_on(async move { runtime_ops::sandbox_info_json(&ctx, &name).await })
+    }
+
+    /// Inspect a sandbox's persisted/active configuration and return portable JSON `SandboxConfig`.
+    pub fn sandbox_config(&self, name: String) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime
+            .block_on(async move { runtime_ops::sandbox_config_json(&ctx, &name).await })
     }
 
     /// Start an existing stopped sandbox by name.
     pub fn start_sandbox(&self, name: String) -> Result<String, NativeBridgeError> {
         let ctx = Arc::clone(&self.context);
-        self.runtime.block_on(async move {
-            let sandbox = ctx
-                .sandboxes()
+        let sandbox = self.runtime.block_on(async move {
+            ctx.sandboxes()
                 .start(&name)
                 .await
-                .map_err(NativeBridgeError::from)?;
-            Ok(json!({ "name": sandbox.name() }).to_string())
-        })
+                .map_err(NativeBridgeError::from)
+        })?;
+        let resolved_name = sandbox.name().to_owned();
+        if let Ok(mut guard) = self.sandboxes.lock() {
+            guard.insert(resolved_name.clone(), sandbox);
+        }
+        Ok(json!({ "name": resolved_name }).to_string())
     }
 
     /// Gracefully stop a sandbox by name.
     pub fn stop_sandbox(&self, name: String) -> Result<(), NativeBridgeError> {
+        let retained = self.sandboxes.lock().ok().and_then(|mut g| g.remove(&name));
         let ctx = Arc::clone(&self.context);
         self.runtime.block_on(async move {
+            if let Some(sb) = retained {
+                sb.stop().await.map_err(NativeBridgeError::from)?;
+                return Ok(());
+            }
             ctx.sandbox_ops()
-                .stop(ctx.clone() as Arc<dyn Context>, &name)
+                .stop(ctx.clone(), &name)
                 .await
                 .map_err(NativeBridgeError::from)
         })
@@ -241,17 +307,43 @@ impl NativeBridgeClient {
 
     /// Force-kill a sandbox by name.
     pub fn kill_sandbox(&self, name: String) -> Result<(), NativeBridgeError> {
+        let retained = self.sandboxes.lock().ok().and_then(|mut g| g.remove(&name));
         let ctx = Arc::clone(&self.context);
         self.runtime.block_on(async move {
+            if let Some(sb) = retained {
+                sb.kill().await.map_err(NativeBridgeError::from)?;
+                return Ok(());
+            }
             ctx.sandbox_ops()
-                .kill(ctx.clone() as Arc<dyn Context>, &name)
+                .kill(ctx.clone(), &name)
                 .await
                 .map_err(NativeBridgeError::from)
         })
     }
 
+    /// Stop and remove a sandbox in one operation.
+    pub fn destroy_sandbox(&self, name: String) -> Result<(), NativeBridgeError> {
+        let retained = self.sandboxes.lock().ok().and_then(|mut g| g.remove(&name));
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            if let Some(sb) = retained {
+                sb.destroy().await.map_err(NativeBridgeError::from)?;
+                return Ok(());
+            }
+            let sb = ctx
+                .sandboxes()
+                .get(&name)
+                .await
+                .map_err(NativeBridgeError::from)?;
+            sb.destroy().await.map_err(NativeBridgeError::from)
+        })
+    }
+
     /// Remove a sandbox by name.
     pub fn remove_sandbox(&self, name: String) -> Result<(), NativeBridgeError> {
+        if let Ok(mut g) = self.sandboxes.lock() {
+            g.remove(&name);
+        }
         let ctx = Arc::clone(&self.context);
         self.runtime.block_on(async move {
             ctx.sandboxes()
@@ -261,15 +353,241 @@ impl NativeBridgeClient {
         })
     }
 
+    /// Execute a command inside a sandbox and return JSON `{ status, stdoutBase64, stderrBase64 }`.
+    pub fn exec_sandbox(
+        &self,
+        name: String,
+        cmd: String,
+        options_json: Option<String>,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::exec_sandbox_json(&sb, Some(&cmd), options_json.as_deref()).await
+        })
+    }
+
+    /// Execute the sandbox's default OCI entrypoint/CMD and return JSON output.
+    pub fn exec_default_sandbox(
+        &self,
+        name: String,
+        options_json: Option<String>,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::exec_sandbox_json(&sb, None, options_json.as_deref()).await
+        })
+    }
+
+    /// Execute a shell script inside a sandbox and return JSON output.
+    pub fn shell_sandbox(&self, name: String, script: String) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            let output = sb.shell(&script).await.map_err(NativeBridgeError::from)?;
+            let status = output.status();
+            use base64::Engine as _;
+            Ok(json!({
+                "status": {
+                    "code": status.code,
+                    "success": status.success,
+                },
+                "stdoutBase64": base64::engine::general_purpose::STANDARD.encode(output.stdout_bytes()),
+                "stderrBase64": base64::engine::general_purpose::STANDARD.encode(output.stderr_bytes()),
+            })
+            .to_string())
+        })
+    }
+
+    /// Execute a command inside a sandbox over a native in-process SSH session.
+    ///
+    /// Pass `inactivity_timeout_secs: Some(0)` to disable the inactivity timeout.
+    pub fn ssh_exec(
+        &self,
+        name: String,
+        command: String,
+        inactivity_timeout_secs: Option<u64>,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::ssh_exec_json(&sb, &command, inactivity_timeout_secs).await
+        })
+    }
+
+    /// Read a guest file and return `{ "dataBase64": "..." }`.
+    pub fn fs_read(&self, name: String, path: String) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::fs_read_json(&sb, &path).await
+        })
+    }
+
+    /// Write base64-encoded bytes to a guest file.
+    pub fn fs_write(
+        &self,
+        name: String,
+        path: String,
+        data_base64: String,
+    ) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::fs_write_base64(&sb, &path, &data_base64).await
+        })
+    }
+
+    /// List a guest directory and return a JSON array of entries.
+    pub fn fs_list(&self, name: String, path: String) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::fs_list_json(&sb, &path).await
+        })
+    }
+
+    /// Create a guest directory.
+    pub fn fs_mkdir(&self, name: String, path: String) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            sb.fs().mkdir(&path).await.map_err(NativeBridgeError::from)
+        })
+    }
+
+    /// Remove a guest file.
+    pub fn fs_remove(&self, name: String, path: String) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            sb.fs().remove(&path).await.map_err(NativeBridgeError::from)
+        })
+    }
+
+    /// Remove a guest directory.
+    pub fn fs_remove_dir(&self, name: String, path: String) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            sb.fs()
+                .remove_dir(&path)
+                .await
+                .map_err(NativeBridgeError::from)
+        })
+    }
+
+    /// Copy a file within the guest.
+    pub fn fs_copy(&self, name: String, from: String, to: String) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            sb.fs()
+                .copy(&from, &to)
+                .await
+                .map_err(NativeBridgeError::from)
+        })
+    }
+
+    /// Rename a file or directory within the guest.
+    pub fn fs_rename(
+        &self,
+        name: String,
+        from: String,
+        to: String,
+    ) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            sb.fs()
+                .rename(&from, &to)
+                .await
+                .map_err(NativeBridgeError::from)
+        })
+    }
+
+    /// Stat a guest path and return JSON metadata.
+    pub fn fs_stat(&self, name: String, path: String) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::fs_stat_json(&sb, &path).await
+        })
+    }
+
+    /// Check whether a guest path exists.
+    pub fn fs_exists(&self, name: String, path: String) -> Result<bool, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            sb.fs().exists(&path).await.map_err(NativeBridgeError::from)
+        })
+    }
+
+    /// Copy a host file into the guest.
+    pub fn fs_copy_from_host(
+        &self,
+        name: String,
+        host_path: String,
+        guest_path: String,
+    ) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::fs_copy_from_host(&sb, &host_path, &guest_path).await
+        })
+    }
+
+    /// Copy a guest file to the host.
+    pub fn fs_copy_to_host(
+        &self,
+        name: String,
+        guest_path: String,
+        host_path: String,
+    ) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::fs_copy_to_host(&sb, &guest_path, &host_path).await
+        })
+    }
+
+    /// Return the live sandbox status string (e.g. `"running"`, `"stopped"`).
+    pub fn sandbox_status(&self, name: String) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            let status = sb.status().await.map_err(NativeBridgeError::from)?;
+            Ok(format!("{status:?}").to_lowercase())
+        })
+    }
+
+    /// Ping a running sandbox and return JSON `{ latencyMs }`.
+    pub fn sandbox_ping(&self, name: String) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            let res = sb.ping().await.map_err(NativeBridgeError::from)?;
+            Ok(json!({ "latencyMs": res.latency.as_secs_f64() * 1000.0 }).to_string())
+        })
+    }
+
+    /// Reset a running sandbox's idle timer.
+    pub fn sandbox_touch(&self, name: String) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            let _ = sb.touch().await.map_err(NativeBridgeError::from)?;
+            Ok(())
+        })
+    }
+
     /// Fetch live sandbox metrics via `sdk/rust`.
     pub fn sandbox_metrics(&self, name: String) -> Result<String, NativeBridgeError> {
         let ctx = Arc::clone(&self.context);
         self.runtime.block_on(async move {
-            let sandbox = ctx
-                .sandboxes()
-                .get(&name)
-                .await
-                .map_err(NativeBridgeError::from)?;
+            let sandbox = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
             let metrics = sandbox.metrics().await.map_err(NativeBridgeError::from)?;
             Ok(json!({
                 "cpuPercent": metrics.cpu_percent,
@@ -304,7 +622,7 @@ impl NativeBridgeClient {
             };
             let entries = ctx
                 .sandbox_ops()
-                .logs(ctx.clone() as Arc<dyn Context>, &name, &opts)
+                .logs(ctx.clone(), &name, &opts)
                 .await
                 .map_err(NativeBridgeError::from)?;
             let out: Vec<Value> = entries
@@ -372,6 +690,197 @@ impl NativeBridgeClient {
                 .map_err(NativeBridgeError::from)
         })
     }
+
+    /// Apply a live or next-start modification patch to a sandbox.
+    pub fn sandbox_modify(
+        &self,
+        name: String,
+        options_json: String,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::sandbox_modify_json(&ctx, &sb, &options_json).await
+        })
+    }
+
+    /// Capture a named snapshot for a sandbox and return JSON `SnapshotMetadata`.
+    pub fn sandbox_snapshot(
+        &self,
+        name: String,
+        group: String,
+        options_json: Option<String>,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::sandbox_snapshot_json(&ctx, &sb, &group, options_json.as_deref()).await
+        })
+    }
+
+    /// Fork a sandbox into a new independent sibling sandbox.
+    pub fn sandbox_fork(
+        &self,
+        name: String,
+        new_name: String,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        let (forked, payload) = self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &name).await?;
+            runtime_ops::sandbox_fork_json(&sb, &new_name).await
+        })?;
+        if let Ok(mut guard) = self.sandboxes.lock() {
+            guard.insert(forked.name().to_owned(), forked);
+        }
+        Ok(payload)
+    }
+
+    /// Capture a full snapshot and stop the sandbox (suspend).
+    pub fn sandbox_suspend(
+        &self,
+        name: String,
+        snapshot_id: Option<String>,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        let lookup_name = name.clone();
+        let res = self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &lookup_name).await?;
+            runtime_ops::sandbox_suspend_json(&sb, snapshot_id.as_deref()).await
+        })?;
+        if let Ok(mut guard) = self.sandboxes.lock() {
+            guard.remove(&name);
+        }
+        Ok(res)
+    }
+
+    /// List snapshot histories and return `{ "items": [SnapshotMetadata, ...] }`.
+    pub fn list_snapshots(&self) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime
+            .block_on(async move { runtime_ops::list_snapshots_json(&ctx).await })
+    }
+
+    /// Look up a named snapshot history and return JSON `SnapshotMetadata`.
+    pub fn get_snapshot(&self, name: String) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime
+            .block_on(async move { runtime_ops::get_snapshot_json(&ctx, &name).await })
+    }
+
+    /// Remove a named snapshot history.
+    pub fn remove_snapshot(&self, name: String) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime
+            .block_on(async move { runtime_ops::remove_snapshot(&ctx, &name).await })
+    }
+
+    /// Restore a sandbox from a snapshot name, ID, or path with optional JSON overrides.
+    pub fn restore_snapshot(
+        &self,
+        snapshot: String,
+        overrides_json: Option<String>,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        let (restored, payload) = self.runtime.block_on(async move {
+            runtime_ops::restore_snapshot_json(&ctx, &snapshot, overrides_json.as_deref()).await
+        })?;
+        if let Ok(mut guard) = self.sandboxes.lock() {
+            guard.insert(restored.name().to_owned(), restored);
+        }
+        Ok(payload)
+    }
+
+    /// Start a detached background job inside a sandbox and return JSON `JobInfo`.
+    pub fn start_job(
+        &self,
+        sandbox_name: String,
+        cmd: String,
+        options_json: Option<String>,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &sandbox_name).await?;
+            runtime_ops::job_start_json(&sb, &cmd, options_json.as_deref()).await
+        })
+    }
+
+    /// List detached jobs inside a sandbox and return JSON `JobPage`.
+    pub fn list_jobs(
+        &self,
+        sandbox_name: String,
+        include_all: bool,
+        limit: u32,
+        cursor: Option<String>,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &sandbox_name).await?;
+            runtime_ops::job_list_json(&sb, include_all, limit, cursor.as_deref()).await
+        })
+    }
+
+    /// Inspect a detached job and return JSON `JobInfo`.
+    pub fn inspect_job(
+        &self,
+        sandbox_name: String,
+        job_id: String,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &sandbox_name).await?;
+            runtime_ops::job_inspect_json(&sb, &job_id).await
+        })
+    }
+
+    /// Wait for a detached job to finish and return JSON `JobExit`.
+    pub fn wait_job(
+        &self,
+        sandbox_name: String,
+        job_id: String,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &sandbox_name).await?;
+            runtime_ops::job_wait_json(&sb, &job_id).await
+        })
+    }
+
+    /// Send a POSIX signal to a detached job.
+    pub fn signal_job(
+        &self,
+        sandbox_name: String,
+        job_id: String,
+        signal: i32,
+    ) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &sandbox_name).await?;
+            runtime_ops::job_signal(&sb, &job_id, signal).await
+        })
+    }
+
+    /// Send SIGKILL to a detached job.
+    pub fn kill_job(&self, sandbox_name: String, job_id: String) -> Result<(), NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &sandbox_name).await?;
+            runtime_ops::job_kill(&sb, &job_id).await
+        })
+    }
+
+    /// Read retained logs for a detached job and return a JSON array of `JobLogEntry`.
+    pub fn job_logs(
+        &self,
+        sandbox_name: String,
+        job_id: String,
+        options_json: Option<String>,
+    ) -> Result<String, NativeBridgeError> {
+        let ctx = Arc::clone(&self.context);
+        self.runtime.block_on(async move {
+            let sb = runtime_ops::resolve_sandbox(&ctx, &self.sandboxes, &sandbox_name).await?;
+            runtime_ops::job_logs_json(&sb, &job_id, options_json.as_deref()).await
+        })
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -392,7 +901,8 @@ impl NativeBridgeClient {
         });
         Ok(Arc::new(Self {
             runtime,
-            context: BridgeContext::new(adapter),
+            context: BridgeContext::new(adapter) as Arc<dyn Context>,
+            sandboxes: Mutex::new(HashMap::new()),
         }))
     }
 }
@@ -410,6 +920,8 @@ impl From<MicrosandboxError> for NativeBridgeError {
             MicrosandboxError::SandboxNotRunning(_) => Self::SandboxNotRunning { detail },
             MicrosandboxError::VolumeNotFound(_) => Self::VolumeNotFound { detail },
             MicrosandboxError::VolumeAlreadyExists(_) => Self::VolumeAlreadyExists { detail },
+            MicrosandboxError::SnapshotNotFound(_) => Self::SnapshotNotFound { detail },
+            MicrosandboxError::SnapshotAlreadyExists(_) => Self::SnapshotAlreadyExists { detail },
             MicrosandboxError::Unsupported { .. } => Self::Unsupported { detail },
             _ => Self::Transport { detail },
         }
@@ -427,6 +939,10 @@ impl From<NativeBridgeError> for MicrosandboxError {
             NativeBridgeError::SandboxNotRunning { detail } => Self::SandboxNotRunning(detail),
             NativeBridgeError::VolumeNotFound { detail } => Self::VolumeNotFound(detail),
             NativeBridgeError::VolumeAlreadyExists { detail } => Self::VolumeAlreadyExists(detail),
+            NativeBridgeError::SnapshotNotFound { detail } => Self::SnapshotNotFound(detail),
+            NativeBridgeError::SnapshotAlreadyExists { detail } => {
+                Self::SnapshotAlreadyExists(detail)
+            }
             other => Self::Custom(other.to_string()),
         }
     }
@@ -481,6 +997,34 @@ impl BridgeTransport for ForeignBridgeAdapter {
 #[uniffi::export]
 pub fn sdk_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
+}
+
+/// Return whether this build includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`).
+#[uniffi::export]
+pub fn has_local_runtime() -> bool {
+    cfg!(feature = "local")
+}
+
+/// Return whether this build includes the Managed Cloud backend (`RemoteContext`).
+#[uniffi::export]
+pub fn has_cloud_runtime() -> bool {
+    cfg!(feature = "cloud")
+}
+
+/// Return whether the runtime for this platform is installed and ready.
+///
+/// On desktop builds (`local` feature), checks for a complete `msb` / `libkrunfw`
+/// installation; on mobile builds, returns `true` because the Wasm runtime is bundled.
+#[uniffi::export]
+pub fn is_runtime_installed() -> bool {
+    runtime_ops::is_local_runtime_installed()
+}
+
+/// Ensure a local runtime is ready, reusing an existing installation or downloading
+/// one on desktop (`local` feature). On mobile builds, returns `{ "bundled": true }`.
+#[uniffi::export]
+pub fn ensure_runtime() -> Result<String, NativeBridgeError> {
+    runtime_ops::ensure_local_runtime_json()
 }
 
 /// Validate a sandbox name using the canonical `sdk/rust` rules.
@@ -538,6 +1082,17 @@ fn shared_validation_runtime() -> Result<&'static Runtime, NativeBridgeError> {
     }
 }
 
+fn build_native_runtime() -> Result<Runtime, NativeBridgeError> {
+    #[cfg(any(feature = "local", feature = "cloud"))]
+    {
+        runtime_ops::build_io_runtime()
+    }
+    #[cfg(not(any(feature = "local", feature = "cloud")))]
+    {
+        build_portable_runtime()
+    }
+}
+
 fn build_portable_runtime() -> Result<Runtime, NativeBridgeError> {
     RuntimeBuilder::new_current_thread()
         .enable_time()
@@ -547,7 +1102,7 @@ fn build_portable_runtime() -> Result<Runtime, NativeBridgeError> {
         })
 }
 
-fn parse_json(raw: &str) -> Result<Value, NativeBridgeError> {
+pub(crate) fn parse_json(raw: &str) -> Result<Value, NativeBridgeError> {
     serde_json::from_str(raw).map_err(|e| NativeBridgeError::InvalidConfig {
         detail: e.to_string(),
     })
@@ -736,6 +1291,24 @@ mod tests {
             )
             .is_err()
         );
+        assert!(matches!(
+            validate_network_policy_json("42".to_owned()),
+            Err(NativeBridgeError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            client.restore_snapshot(
+                "missing-snap".to_owned(),
+                Some(json!({ "security": true }).to_string()),
+            ),
+            Err(NativeBridgeError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            client.restore_snapshot(
+                "missing-snap".to_owned(),
+                Some(json!({ "networkPolicy": 42 }).to_string()),
+            ),
+            Err(NativeBridgeError::InvalidConfig { .. })
+        ));
     }
 
     #[test]
@@ -810,5 +1383,106 @@ mod tests {
         assert!(err_str.contains(r#""ok":false"#));
 
         unsafe { c_abi::msb_ffi_client_free(client) };
+    }
+
+    #[test]
+    fn runtime_capability_flags_and_constructors_match_compiled_features() {
+        assert_eq!(has_local_runtime(), cfg!(feature = "local"));
+        assert_eq!(has_cloud_runtime(), cfg!(feature = "cloud"));
+        assert_eq!(
+            c_abi::msb_ffi_has_local_runtime() != 0,
+            cfg!(feature = "local")
+        );
+        assert_eq!(
+            c_abi::msb_ffi_has_cloud_runtime() != 0,
+            cfg!(feature = "cloud")
+        );
+
+        let test_home =
+            std::env::temp_dir().join(format!("msb-uniffi-local-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&test_home);
+        let local_opts = json!({ "home": test_home.to_string_lossy() }).to_string();
+        let local_res = NativeBridgeClient::new_local(Some(local_opts));
+        if cfg!(feature = "local") {
+            let client = local_res.expect("local client should initialize when feature = local");
+            let listed = client
+                .list_sandboxes()
+                .expect("list_sandboxes on LocalContext");
+            let parsed: Value = serde_json::from_str(&listed).expect("valid JSON");
+            assert!(parsed["items"].is_array());
+            let snaps = client
+                .list_snapshots()
+                .expect("list_snapshots on LocalContext");
+            let parsed_snaps: Value = serde_json::from_str(&snaps).expect("valid JSON");
+            assert!(parsed_snaps["items"].is_array());
+        } else {
+            assert!(matches!(
+                local_res,
+                Err(NativeBridgeError::Unsupported { .. })
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&test_home);
+
+        let cloud_res = NativeBridgeClient::new_cloud(Some(
+            json!({
+                "apiKey": "msb_test_key_123",
+                "url": "https://api.microsandbox.invalid"
+            })
+            .to_string(),
+        ));
+        if cfg!(feature = "cloud") {
+            assert!(
+                cloud_res.is_ok(),
+                "cloud client should initialize when feature = cloud"
+            );
+        } else {
+            assert!(matches!(
+                cloud_res,
+                Err(NativeBridgeError::Unsupported { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn portable_config_forwards_runtime_and_metrics_sample_interval() {
+        let built = build_sandbox_config_json(
+            json!({
+                "name": "wasm-metrics-test",
+                "image": "alpine",
+                "runtime": "wasm",
+                "metricsSampleIntervalMs": 2345,
+            })
+            .to_string(),
+        )
+        .expect("valid wasm + metricsSampleIntervalMs spec");
+        let parsed: Value = serde_json::from_str(&built).expect("valid JSON");
+        assert_eq!(parsed["vm_backend"], "wasm");
+        assert_eq!(parsed["runtime"]["metrics_sample_interval_ms"], 2345);
+        assert_eq!(parsed["runtime"]["disable_metrics_sample"], false);
+
+        let disabled_null = build_sandbox_config_json(
+            json!({
+                "name": "metrics-disabled-null",
+                "image": "alpine",
+                "metricsSampleIntervalMs": null,
+            })
+            .to_string(),
+        )
+        .expect("valid metricsSampleIntervalMs: null spec");
+        let parsed_disabled: Value = serde_json::from_str(&disabled_null).expect("valid JSON");
+        assert_eq!(parsed_disabled["runtime"]["disable_metrics_sample"], true);
+
+        let bad_runtime = build_sandbox_config_json(
+            json!({
+                "name": "bad-runtime-test",
+                "image": "alpine",
+                "runtime": "bogus",
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            bad_runtime,
+            Err(NativeBridgeError::InvalidConfig { .. })
+        ));
     }
 }

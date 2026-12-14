@@ -1,6 +1,6 @@
 # Mobile & Wasm SDK API Parity Matrix
 
-Single source of truth tracking full API parity across `@microsandbox/unkernel` (JS/TS), `Microsandbox` (`sdk/swift`, iOS 16+ / macOS 13+), `dev.microsandbox:microsandbox` (`sdk/kotlin`, Android API 26+), and `microsandbox` (`sdk/dart`, Flutter — Phase 2).
+Single source of truth tracking full API parity across `@microsandbox/wasm` (JS/TS), `Microsandbox` (`sdk/swift`, iOS 16+ / macOS 13+), `dev.microsandbox:microsandbox` (`sdk/kotlin`, Android API 26+), and `microsandbox` (`sdk/dart`, Flutter — Phase 2).
 
 Legend:
 - `[x]` Implemented & tested
@@ -9,7 +9,7 @@ Legend:
 - `N/A` Excluded on Wasm / mobile (see [Excluded Hardware/Desktop-Only Items](#excluded-hardwaredesktop-only-items))
 
 > **Verification status (Rust-backed core via `sdk/rust` `BridgeContext`):**
-> - `sdk/wasm` (`microsandbox-wasm`, `wasm32-unknown-unknown`, `opt-level = "z"`, `wasm-opt -Oz`): **1.77 MiB** raw / **659.5 KiB** gzipped; wired into `@microsandbox/unkernel` — **19/19 tests PASS** (Node 24+, live Linux + `agentd` + `worker: true` + `attachXterm` + `msb.v1` WebView bridge + `sdk/wasm` validation & `WasmBridgeClient`).
+> - `sdk/wasm` (`microsandbox-wasm`, `wasm32-unknown-unknown`, `opt-level = "z"`, `wasm-opt -Oz`): **1.77 MiB** raw / **659.5 KiB** gzipped; wired into `@microsandbox/wasm` — **19/19 tests PASS** (Node 24+, live Linux + `agentd` + `worker: true` + `attachXterm` + `msb.v1` WebView bridge + `sdk/wasm` validation & `WasmBridgeClient`).
 > - `sdk/uniffi` (`microsandbox-uniffi`, ARM64 `release-small`): **1.97 MiB** raw / **1.00 MiB (1,020.2 KiB)** gzipped; compiles cleanly for `aarch64-apple-darwin`, `aarch64-apple-ios`, and `aarch64-linux-android`, exporting both UniFFI (Swift/Kotlin) and full `BridgeContext` C-ABI (`dart:ffi`, **0 KB extra binary size**).
 > - `sdk/swift` (`Microsandbox` + generated `MicrosandboxUniFFI` statically linked to `libmicrosandbox_uniffi.a`): **15/15 tests PASS** (`swift build -c release` + `swift test` on Apple Swift 6.3.2, 0 warnings in `Microsandbox`, including single-path `Sandbox.builder` → `RustBackedSandboxEngine` → `sdk/rust` `BridgeContext`).
 > - `sdk/kotlin` (`dev.microsandbox:microsandbox`): Full `:core` + `:android` + generated `uniffi.microsandbox_uniffi` bindings + `RustBackedSandboxEngine` + `AndroidWebViewEngine.makeRustBackedEngine()` implemented (marked `[~]` until compiled/run in CI or a host with Gradle + Android SDK).
@@ -19,7 +19,7 @@ Legend:
 
 ## 1. `SandboxBuilder` (every field & builder)
 
-| Builder / Field | `@microsandbox/unkernel` | Bridge RPC (`msb.v1`) | Swift (`sdk/swift`) | Kotlin (`sdk/kotlin`) | Dart (`sdk/dart`, P2) |
+| Builder / Field | `@microsandbox/wasm` | Bridge RPC (`msb.v1`) | Swift (`sdk/swift`) | Kotlin (`sdk/kotlin`) | Dart (`sdk/dart`, P2) |
 |---|---|---|---|---|---|
 | `Sandbox.builder(name)` / `SandboxBuilder(name)` | [x] | [x] | [x] | [~] | [ ] |
 | `.image(ref)` | [x] | [x] | [x] | [~] | [ ] |
@@ -61,7 +61,7 @@ Legend:
 
 ## 2. Companion Builders
 
-| Builder | `@microsandbox/unkernel` | Bridge RPC | Swift | Kotlin | Dart (P2) |
+| Builder | `@microsandbox/wasm` | Bridge RPC | Swift | Kotlin | Dart (P2) |
 |---|---|---|---|---|---|
 | `ExecOptionsBuilder` (`arg`, `args`, `cwd`, `user`, `env`, `envs`, `timeoutMilliseconds`, `stdinNull`, `stdinPipe`, `stdinBytes`, `tty`, `ttySize`, `rlimit`, `rlimitRange`) | [x] | [x] | [x] | [~] | [ ] |
 | `InitOptionsBuilder` (`arg`, `args`, `env`, `envs`) | [x] | [x] | [x] | [~] | [ ] |
@@ -81,7 +81,7 @@ Legend:
 
 ## 3. `Sandbox` Lifecycle, Execution, Filesystem & Observability
 
-| API | `@microsandbox/unkernel` | Bridge RPC | Swift | Kotlin | Dart (P2) |
+| API | `@microsandbox/wasm` | Bridge RPC | Swift | Kotlin | Dart (P2) |
 |---|---|---|---|---|---|
 | Static: `Sandbox.get`, `getRunning`, `list`, `start`, `remove`, `restoreFrom` | [x] | [x] | [x] | [~] | [ ] |
 | Exec: `exec`, `execWith`, `execStream`, `execStreamWith` | [x] | [x] | [x] | [~] | [ ] |
@@ -104,7 +104,7 @@ Legend:
 
 ## 4. Shared WebView JSON-RPC Bridge Contract (`msb.v1`)
 
-Implemented in [packages/unkernel-runtime/src/webview-host.ts](../packages/unkernel-runtime/src/webview-host.ts) and bundled via [packages/unkernel-runtime/scripts/build-webview-bundle.mjs](../packages/unkernel-runtime/scripts/build-webview-bundle.mjs):
+Implemented in [packages/wasm/src/webview-host.ts](../packages/wasm/src/webview-host.ts) and bundled via [packages/wasm/scripts/build-webview-bundle.mjs](../packages/wasm/scripts/build-webview-bundle.mjs):
 
 - **Native → WebView (`msb.*`):** `msb.host.capabilities`, `msb.sandbox.{create,resume,info,status,config,metrics,logs,ping,touch,modify,snapshot,fork,suspend,restart,stop,destroy,list,remove}`, `msb.exec.{run,default,streamStart,stdin,stdinClose,resize,signal,kill}`, `msb.job.{start,list,inspect,wait,signal,kill,logs}`, `msb.fs.{read,write,list,mkdir,remove,removeDir,copy,rename,stat,exists}`, `msb.volume.{create,list,get,remove}`, `msb.snapshot.{list,get,remove,restore}`.
 - **WebView → Native:** `net.{lookup,connect,write,end,pause,resume,destroy}` (+ `net.{data,end,close,drain}` events), `fs.{stat,readdir,open,read,write,close,mkdir,unlink,rename}`, `store.{save,load,remove}`, plus SDK events `msb.host.ready`, `msb.exec.event`, `msb.console.output`, `msb.boot.progress`.

@@ -2113,9 +2113,13 @@ public final class NetworkBuilder {
 
 // MARK: - SandboxConfig & SandboxBuilder
 
-/// Supported mobile/Wasm runtime selector.
+/// Supported sandbox runtime selector.
+///
+/// Desktop (`NativeRuntimeEngine.local()`) supports both `.vm` and `.wasm`;
+/// mobile (`WKWebViewEngine`) runs `.wasm`.
 public enum SandboxRuntimeName: String, Sendable, Codable, Hashable {
-    case unkernel
+    case vm
+    case wasm
     case auto
 }
 
@@ -2147,7 +2151,7 @@ public struct SandboxConfig: Sendable, Equatable, Codable {
     public let image: String?
     public let imageConfig: BuiltImageConfig?
     public let rootDisk: BuiltRootDiskConfig?
-    public let runtime: SandboxRuntimeName
+    public let runtime: SandboxRuntimeName?
     public let cpus: Int
     public let maxCpus: Int?
     public let memoryMib: Int
@@ -2187,7 +2191,7 @@ public struct SandboxConfig: Sendable, Equatable, Codable {
         image: String? = nil,
         imageConfig: BuiltImageConfig? = nil,
         rootDisk: BuiltRootDiskConfig? = nil,
-        runtime: SandboxRuntimeName = .unkernel,
+        runtime: SandboxRuntimeName? = nil,
         cpus: Int = 1,
         maxCpus: Int? = nil,
         memoryMib: Int = 256,
@@ -2303,7 +2307,7 @@ public struct SandboxConfig: Sendable, Equatable, Codable {
         self.image = try c.decodeIfPresent(String.self, forKey: .image)
         self.imageConfig = try c.decodeIfPresent(BuiltImageConfig.self, forKey: .imageConfig)
         self.rootDisk = try c.decodeIfPresent(BuiltRootDiskConfig.self, forKey: .rootDisk)
-        self.runtime = try c.decodeIfPresent(SandboxRuntimeName.self, forKey: .runtime) ?? .unkernel
+        self.runtime = try c.decodeIfPresent(SandboxRuntimeName.self, forKey: .runtime)
         self.cpus = try c.decodeIfPresent(Int.self, forKey: .cpus) ?? 1
         self.maxCpus = try c.decodeIfPresent(Int.self, forKey: .maxCpus)
         self.memoryMib = try c.decodeIfPresent(Int.self, forKey: .memoryMib) ?? 256
@@ -2353,7 +2357,7 @@ public struct SandboxConfig: Sendable, Equatable, Codable {
         try c.encodeIfPresent(image, forKey: .image)
         try c.encodeIfPresent(imageConfig, forKey: .imageConfig)
         try c.encodeIfPresent(rootDisk, forKey: .rootDisk)
-        try c.encode(runtime, forKey: .runtime)
+        try c.encodeIfPresent(runtime, forKey: .runtime)
         try c.encode(cpus, forKey: .cpus)
         try c.encodeIfPresent(maxCpus, forKey: .maxCpus)
         try c.encode(memoryMib, forKey: .memoryMib)
@@ -2399,7 +2403,7 @@ public final class SandboxBuilder: @unchecked Sendable {
     private var _image: String?
     private var _imageConfig: BuiltImageConfig?
     private var _rootDisk: BuiltRootDiskConfig?
-    private var _runtime: SandboxRuntimeName = .unkernel
+    private var _runtime: SandboxRuntimeName?
     private var _cpus: Int = 1
     private var _maxCpus: Int?
     private var _memoryMib: Int = 256

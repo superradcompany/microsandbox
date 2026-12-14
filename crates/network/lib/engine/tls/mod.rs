@@ -5,9 +5,14 @@
 //! per-domain certificate and re-originating a TLS connection to the real
 //! server.
 
+#[cfg(feature = "engine")]
 pub(crate) mod ca;
+#[cfg(feature = "engine")]
 pub(crate) mod certgen;
+#[cfg(feature = "engine")]
 pub(crate) mod host_cas;
+#[cfg(feature = "engine")]
 pub(crate) mod proxy;
 pub(crate) mod sni;
+#[cfg(feature = "engine")]
 pub mod state;

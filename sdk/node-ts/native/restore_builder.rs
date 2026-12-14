@@ -190,11 +190,8 @@ impl JsRestoreBuilder {
         Ok(self)
     }
 
-    /// Select the local execution runtime: `"libkrun" | "unkernel" | "auto"`.
-    #[napi(
-        js_name = "runtime",
-        ts_args_type = "runtime: 'libkrun' | 'unkernel' | 'auto'"
-    )]
+    /// Select the local execution runtime: `"vm" | "wasm" | "auto"`.
+    #[napi(js_name = "runtime", ts_args_type = "runtime: 'vm' | 'wasm' | 'auto'")]
     pub fn runtime(&mut self, runtime: String) -> Result<&Self> {
         self.inner = Some(self.take_inner()?.runtime(runtime));
         Ok(self)

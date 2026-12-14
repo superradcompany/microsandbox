@@ -357,21 +357,21 @@ check_linux_compatibility() {
 
 usage() {
     cat <<'USAGE'
-Usage: install.sh [--channel stable|rc | --version VERSION] [--runtime libkrun|unkernel|all]
+Usage: install.sh [--channel stable|rc | --version VERSION] [--runtime vm|wasm|all]
 
 No selection installs the latest stable release. RC selection is opt-in.
 VERSION accepts a release tag or SemVer, for example v0.8.0-rc.1.
 
 Runtime selection (--runtime or MSB_INSTALL_RUNTIME):
-  libkrun   Native hardware-virtualized runtime (msb + libkrunfw).
-  unkernel  Portable WebAssembly runtime only (skips libkrunfw; no KVM needed).
+  vm        Native hardware-virtualized runtime (msb + libkrunfw).
+  wasm      Portable WebAssembly runtime only (skips libkrunfw; no KVM needed).
             Installs the lean 13 MB bundle when Node.js >= 24 is on PATH, or
             the standalone SEA worker otherwise.
-  all       Install both libkrun and unkernel.
+  all       Install both vm and wasm.
 
-When omitted, defaults to libkrun on hosts with hardware virtualization
-(macOS arm64, Linux with /dev/kvm) and unkernel on Linux hosts without /dev/kvm.
-Legacy --with-unkernel (or MSB_INSTALL_UNKERNEL=1) is an alias for --runtime all.
+When omitted, defaults to vm on hosts with hardware virtualization
+(macOS arm64, Linux with /dev/kvm) and wasm on Linux hosts without /dev/kvm.
+Legacy --with-wasm (or --with-unkernel / MSB_INSTALL_UNKERNEL=1) is an alias for --runtime all.
 
 Environment: MSB_INSTALL_CHANNEL, MSB_INSTALL_VERSION, MSB_INSTALL_RUNTIME,
              MSB_INSTALL_UNKERNEL, MSB_HOME.
@@ -395,7 +395,7 @@ parse_selection() {
                     --runtime) RUNTIME=$2 ;;
                 esac
                 shift 2 ;;
-            --with-unkernel)
+            --with-wasm|--with-unkernel)
                 WITH_UNKERNEL=1
                 shift ;;
             --help|-h) usage; exit 0 ;;
@@ -409,8 +409,8 @@ parse_selection() {
         RUNTIME="all"
     fi
     case "$RUNTIME" in
-        ''|libkrun|unkernel|all) ;;
-        *) error "Runtime must be libkrun, unkernel, or all" ;;
+        ''|vm|wasm|all) ;;
+        *) error "Runtime must be vm, wasm, or all" ;;
     esac
     if [ -n "$VERSION" ]; then
         VERSION=$(normalize_version "$VERSION") || error "Invalid release version"
@@ -422,10 +422,10 @@ resolve_runtime_choice() {
         return 0
     fi
     if [ "$OS" = "linux" ] && [ ! -e /dev/kvm ]; then
-        RUNTIME="unkernel"
-        info "No /dev/kvm detected; defaulting to portable unkernel runtime (override with --runtime libkrun|all)"
+        RUNTIME="wasm"
+        info "No /dev/kvm detected; defaulting to portable wasm runtime (override with --runtime vm|all)"
     else
-        RUNTIME="libkrun"
+        RUNTIME="vm"
     fi
 }
 
@@ -682,8 +682,8 @@ main() {
     prepare_install_dir
     (umask 022; mkdir -p -m 755 "$BIN_DIR")
 
-    if [ "$RUNTIME" = "unkernel" ]; then
-        # Exclusive unkernel install: fetch standalone msb binary only (skip libkrunfw).
+    if [ "$RUNTIME" = "wasm" ]; then
+        # Exclusive wasm install: fetch standalone msb binary only (skip libkrunfw).
         _msb_asset="msb-${TARGET}"
         info "Downloading msb (${_msb_asset})..."
         download "${_base_url}/${_msb_asset}" "${_tmp_dir}/${_msb_asset}"
@@ -737,16 +737,16 @@ main() {
         success "Installed libkrunfw to $LIB_DIR/"
     fi
 
-    if [ "$RUNTIME" = "unkernel" ] || [ "$RUNTIME" = "all" ]; then
+    if [ "$RUNTIME" = "wasm" ] || [ "$RUNTIME" = "all" ]; then
         if has_node_24; then
             _uk_bundle="msb-unkernel-bundle.tar.gz"
-            info "Node.js >= 24 detected; downloading lean unkernel bundle (${_uk_bundle})..."
+            info "Node.js >= 24 detected; downloading lean wasm bundle (${_uk_bundle})..."
         else
             _uk_bundle="msb-unkernel-worker-${TARGET}.tar.gz"
-            info "Downloading standalone unkernel worker (${_uk_bundle})..."
+            info "Downloading standalone wasm worker (${_uk_bundle})..."
         fi
         download "${_base_url}/${_uk_bundle}" "${_tmp_dir}/${_uk_bundle}"
-        info "Verifying unkernel checksum..."
+        info "Verifying wasm runtime checksum..."
         verify_checksum "$_uk_bundle" "$_checksums"
         _uk_dir="$INSTALL_DIR/unkernel"
         _uk_stage="$INSTALL_DIR/.unkernel-stage-$$"
@@ -755,7 +755,7 @@ main() {
         tar -xzf "$_uk_bundle" -C "$_uk_stage"
         rm -rf "$_uk_dir"
         mv "$_uk_stage" "$_uk_dir"
-        success "Installed unkernel runtime to $_uk_dir/"
+        success "Installed wasm runtime to $_uk_dir/"
     fi
 
     link_commands

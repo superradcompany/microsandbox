@@ -17,6 +17,12 @@ Values may be empty. A valueless label such as `--label gpu` is stored as `gpu="
 Attach labels when you create a sandbox. Labels are repeatable, and a bare key with no value is allowed:
 
 <CodeGroup>
+```bash CLI
+msb create python --name worker \
+  --label app=engine \
+  --label user.id=alice
+```
+
 ```typescript TypeScript
 const sb = await Sandbox.builder("worker")
     .image("python")
@@ -58,10 +64,20 @@ sb = Microsandbox::Sandbox.create(
 )
 ```
 
-```bash CLI
-msb create python --name worker \
-  --label app=engine \
-  --label user.id=alice
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .label("app", "engine")
+    .label("user.id", "alice")
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .label("app", "engine")
+    .label("user.id", "alice")
+    .create()
 ```
 </CodeGroup>
 
@@ -69,11 +85,17 @@ microsandbox imports the OCI image's own labels (`LABEL` instructions, `org.open
 
 ## Change while running
 
-<Tooltip tip="On our managed cloud, modify cannot change labels; set labels at create time."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+</div>
 
 Add, change, or remove labels without recreating the sandbox:
 
 <CodeGroup>
+```bash CLI
+msb modify worker --label tier=web --label-rm stale
+```
+
 ```typescript TypeScript
 await sandbox.modify({ labels: { tier: "web" }, labelsRemove: ["stale"] });
 ```
@@ -92,10 +114,6 @@ sb.Modify(ctx, m.ModifyOptions{
     LabelsRemove: []string{"stale"},
 })
 ```
-
-```bash CLI
-msb modify worker --label tier=web --label-rm stale
-```
 </CodeGroup>
 
 On a running sandbox these changes apply live by default; a stopped sandbox saves them for its next start. See [Update labels](/sandboxes/tuning#update-labels) for how lists, metrics, and the `next_start` policy pick them up.
@@ -105,6 +123,11 @@ On a running sandbox these changes apply live by default; a stopped sandbox save
 This is where labels earn their keep. Find every sandbox carrying a label, from the CLI or an SDK; pass more than one label to require all of them (AND-matched):
 
 <CodeGroup>
+```bash CLI
+msb ps --label app=engine                    # matching sandboxes
+msb ps --label app=engine --label tier=web   # only those with both
+```
+
 ```typescript TypeScript
 const page = await Sandbox.listWith((list) => list.label("app", "engine"));
 ```
@@ -126,14 +149,12 @@ page, err := m.ListSandboxesWith(ctx,
 ```ruby Ruby
 page = Microsandbox::Sandbox.list(labels: { "app" => "engine" })
 ```
-
-```bash CLI
-msb ps --label app=engine                    # matching sandboxes
-msb ps --label app=engine --label tier=web   # only those with both
-```
 </CodeGroup>
 
-<Tooltip tip="Label selection works on our managed cloud except with ping and touch, which are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <Tooltip tip="Label selection works on managed cloud except with ping and touch, which are desktop/server only."><span className="msb-pill msb-pill-note"><Icon icon="cloud" size={11} /> Cloud · no ping/touch <Icon icon="circle-info" size={11} /></span></Tooltip>
+</div>
 
 On the CLI, `--label` also drives the fleet commands directly, so you act on the whole group in one call instead of listing and looping:
 

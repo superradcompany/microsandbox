@@ -20,8 +20,8 @@ Environment overrides:
   MSB_INSTALL_NO_DOCTOR=1  Do not run the post-install doctor check.
   MSB_INSTALL_NO_FIX=1     Do not offer to run msb doctor --fix after a failed doctor check.
   MSB_INSTALL_ASSUME_YES=1 Run the setup fix without prompting if the doctor check fails.
-  MSB_INSTALL_RUNTIME      Runtime to install: libkrun, unkernel, or all. Defaults to libkrun when
-                           a Windows hypervisor is present, or unkernel otherwise.
+  MSB_INSTALL_RUNTIME      Runtime to install: vm, wasm, or all. Defaults to vm when
+                           a Windows hypervisor is present, or wasm otherwise.
   MSB_INSTALL_UNKERNEL=1   Legacy alias for MSB_INSTALL_RUNTIME=all.
 #>
 
@@ -303,8 +303,8 @@ function Resolve-RuntimeSelection {
     }
     if (-not [string]::IsNullOrWhiteSpace($selected)) {
         $normalized = $selected.Trim().ToLowerInvariant()
-        if ($normalized -cnotin @("libkrun", "unkernel", "all")) {
-            throw "Runtime must be libkrun, unkernel, or all (got '$selected')"
+        if ($normalized -cnotin @("vm", "wasm", "all")) {
+            throw "Runtime must be vm, wasm, or all (got '$selected')"
         }
         return $normalized
     }
@@ -312,12 +312,12 @@ function Resolve-RuntimeSelection {
     try {
         $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
         if ($null -ne $cs -and $cs.HypervisorPresent -eq $false) {
-            Write-Info "No Windows hypervisor detected; defaulting to portable unkernel runtime (override with -Runtime libkrun|all)"
-            return "unkernel"
+            Write-Info "No Windows hypervisor detected; defaulting to portable wasm runtime (override with -Runtime vm|all)"
+            return "wasm"
         }
     } catch {
     }
-    return "libkrun"
+    return "vm"
 }
 
 function Test-Node24Available {
@@ -518,8 +518,8 @@ try {
     $checksumsPath = Join-Path $tempDir $checksumsName
     Invoke-Download -Url "$baseUrl/$checksumsName" -Destination $checksumsPath
 
-    if ($runtimeSelection -ceq "unkernel") {
-        # Exclusive unkernel install: download standalone msb.exe only (skip libkrunfw.dll).
+    if ($runtimeSelection -ceq "wasm") {
+        # Exclusive wasm install: download standalone msb.exe only (skip libkrunfw.dll).
         $msbAssetName = "msb-$target.exe"
         $msbAssetPath = Join-Path $tempDir $msbAssetName
         Invoke-Download -Url "$baseUrl/$msbAssetName" -Destination $msbAssetPath
@@ -539,13 +539,13 @@ try {
         $msbPath = Install-Bundle -ExtractDir $extractDir -BinDir $binDir -LibDir $libDir
     }
 
-    if ($runtimeSelection -ceq "unkernel" -or $runtimeSelection -ceq "all") {
+    if ($runtimeSelection -ceq "wasm" -or $runtimeSelection -ceq "all") {
         if (Test-Node24Available) {
             $ukBundleName = "msb-unkernel-bundle.zip"
-            Write-Info "Node.js >= 24 detected; downloading lean unkernel bundle ($ukBundleName)..."
+            Write-Info "Node.js >= 24 detected; downloading lean wasm bundle ($ukBundleName)..."
         } else {
             $ukBundleName = "msb-unkernel-worker-$target.zip"
-            Write-Info "Downloading standalone unkernel worker ($ukBundleName)..."
+            Write-Info "Downloading standalone wasm worker ($ukBundleName)..."
         }
         $ukBundlePath = Join-Path $tempDir $ukBundleName
         $ukDir = Join-Path $installRoot "unkernel"
@@ -558,7 +558,7 @@ try {
             Remove-Item -LiteralPath $ukDir -Recurse -Force
         }
         Move-Item -LiteralPath $ukStageDir -Destination $ukDir
-        Write-Success "Installed unkernel runtime to $ukDir"
+        Write-Success "Installed wasm runtime to $ukDir"
     }
     Add-UserPath -BinDir $binDir
     Invoke-Doctor -MsbPath $msbPath

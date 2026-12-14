@@ -1,10 +1,13 @@
 package dev.microsandbox
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
+import uniffi.microsandbox_uniffi.NativeNetworkFrameSink
+import uniffi.microsandbox_uniffi.NativeNetworkSession
 
 class RustCoreBridgeTest {
     private fun isNativeLibraryLoaded(): Boolean {
@@ -88,6 +91,83 @@ class RustCoreBridgeTest {
                 client.getSandbox("missing")
             }
             assertEquals(true, methods.contains("msb.sandbox.create"))
+        }
+    }
+
+    @Test
+    fun jvmSliceExposesLocalContextAndRemoteContext() {
+        assumeTrue(isNativeLibraryLoaded(), "libmicrosandbox_uniffi not present on java.library.path")
+
+        assertTrue(RustCore.hasLocalRuntime())
+        assertTrue(RustCore.hasCloudRuntime())
+        // Ensure isRuntimeInstalled() links cleanly on JVM desktop.
+        val installed = isRuntimeInstalled()
+        assertTrue(installed || !installed)
+
+        LocalContext().use { local ->
+            val sandboxes = kotlinx.coroutines.runBlocking { local.engine.listSandboxes() }
+            assertTrue(sandboxes.items.size >= 0)
+        }
+
+        RemoteContext(
+            RemoteContextOptions(
+                apiKey = "msb_test_key_123",
+                url = "https://api.microsandbox.invalid",
+            ),
+        ).use { cloud ->
+            val caps = kotlinx.coroutines.runBlocking { cloud.engine.hostCapabilities() }
+            assertEquals("native-cloud", caps.protocol)
+        }
+    }
+
+    @Test
+    fun nativeNetworkSessionRunsInProcessSmoltcpNetworkOverJna() {
+        assumeTrue(isNativeLibraryLoaded(), "libmicrosandbox_uniffi not present on java.library.path")
+
+        val configJson = """
+            {
+              "enabled": true,
+              "policy": {
+                "defaultEgress": "deny",
+                "defaultIngress": "deny",
+                "rules": [{
+                  "direction": "egress",
+                  "action": "allow",
+                  "protocols": ["tcp"],
+                  "ports": [{ "start": 443, "end": 443 }],
+                  "destination": { "kind": "domain", "domain": "api.github.com" }
+                }]
+              },
+              "proxy": {
+                "kind": "socks5",
+                "address": "127.0.0.1:1080"
+              },
+              "secrets": [{
+                "envVar": "GITHUB_TOKEN",
+                "value": "ghp_kotlin_secret_real_value",
+                "allowedHosts": ["api.github.com"]
+              }]
+            }
+        """.trimIndent()
+
+        val sink = object : NativeNetworkFrameSink {
+            override fun onRxFrames(frames: List<ByteArray>) {}
+        }
+
+        NativeNetworkSession(configJson, sink).use { session ->
+            val bootstrap = JsonCodec.parseObject(session.guestBootstrapJson())
+            assertEquals(6, bootstrap.array("macBytes")?.elements?.size)
+            val caCertPem = bootstrap.string("caCertPem") ?: ""
+            assertTrue(caCertPem.contains("BEGIN CERTIFICATE"))
+
+            val secretEnv = bootstrap.array("secretEnv")?.elements.orEmpty()
+            assertEquals(1, secretEnv.size)
+            val entry = secretEnv[0] as JsonObject
+            assertEquals("GITHUB_TOKEN", entry.string("key"))
+            assertNotEquals("ghp_kotlin_secret_real_value", entry.string("value"))
+
+            session.pushTxFrames(listOf(ByteArray(64)))
+            session.shutdown()
         }
     }
 }

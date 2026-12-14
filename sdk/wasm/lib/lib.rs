@@ -2,9 +2,12 @@
 //!
 //! Exposes the real Rust `SandboxBuilder`, `NetworkPolicy` validator,
 //! `VolumeBuilder`, name/config validation, and [`BridgeContext`] lifecycle
-//! orchestration to `@microsandbox/unkernel` (`/web` and Node).
+//! orchestration to `@microsandbox/wasm` (`/web` and Node).
 
 #![warn(missing_docs)]
+
+pub mod network;
+pub(crate) mod tls;
 
 use std::sync::Arc;
 

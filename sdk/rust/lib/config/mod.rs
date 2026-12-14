@@ -364,7 +364,7 @@ pub struct SandboxDefaults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nested_virt: Option<bool>,
 
-    /// Default local sandbox execution runtime (`"libkrun"`, `"unkernel"`, or `"auto"`).
+    /// Default local sandbox execution runtime (`"vm"`, `"wasm"`, or `"auto"`).
     /// Omission auto-selects based on installed runtimes and host capabilities.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
@@ -575,12 +575,12 @@ impl GlobalConfig {
 
         if let Some(runtime) = self.sandbox_defaults.runtime.as_deref() {
             match runtime.trim() {
-                microsandbox_protocol::AGENT_BACKEND_LIBKRUN
-                | microsandbox_protocol::AGENT_BACKEND_UNKERNEL
+                microsandbox_protocol::AGENT_BACKEND_VM
+                | microsandbox_protocol::AGENT_BACKEND_WASM
                 | "auto" => {}
                 other => {
                     return Err(MicrosandboxError::InvalidConfig(format!(
-                        "sandbox_defaults.runtime must be 'libkrun', 'unkernel', or 'auto', got '{other}'"
+                        "sandbox_defaults.runtime must be 'vm', 'wasm', or 'auto', got '{other}'"
                     )));
                 }
             }

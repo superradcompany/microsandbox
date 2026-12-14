@@ -4,6 +4,7 @@ library microsandbox;
 
 export 'src/builders.dart';
 export 'src/errors.dart';
+export 'src/native_context_stub.dart' if (dart.library.ffi) 'src/native_context.dart';
 export 'src/resources.dart';
-export 'src/rust_ffi.dart';
+export 'src/rust_ffi_stub.dart' if (dart.library.ffi) 'src/rust_ffi.dart';
 export 'src/sandbox.dart';

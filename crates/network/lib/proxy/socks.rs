@@ -1,9 +1,9 @@
 //! SOCKS outbound proxy builders, credentials, and transport implementations.
 
 use std::fmt;
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 use std::io;
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use microsandbox_types::SecretSource;
@@ -68,12 +68,13 @@ pub(crate) struct Socks5UdpAssociation {
 }
 
 /// SOCKS5 wire protocol operations shared by TCP and UDP proxying.
-#[cfg(feature = "engine")]
-struct Socks5Protocol;
+#[cfg(feature = "core")]
+pub(super) struct Socks5Protocol;
 
 /// Address returned by a SOCKS5 command reply.
-#[cfg(feature = "engine")]
-enum Socks5ReplyAddress {
+#[cfg(feature = "core")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Socks5ReplyAddress {
     Socket(SocketAddr),
     Domain { name: String, port: u16 },
 }
@@ -295,7 +296,7 @@ impl ResolvedSocks5Credentials {
     }
 
     /// Validates the RFC 1929 one-octet credential lengths.
-    fn validate(&self) -> Result<(), OutboundProxyBuildError> {
+    pub(super) fn validate(&self) -> Result<(), OutboundProxyBuildError> {
         let reason = if self.username.is_empty() {
             "username must not be empty"
         } else if self.username.len() > u8::MAX as usize {
@@ -309,6 +310,18 @@ impl ResolvedSocks5Credentials {
         };
 
         Err(OutboundProxyBuildError::InvalidSocks5Credentials { reason })
+    }
+
+    /// Returns the SOCKS5 username.
+    #[cfg(feature = "core")]
+    pub(super) fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// Returns the SOCKS5 password.
+    #[cfg(feature = "core")]
+    pub(super) fn password(&self) -> &str {
+        self.password.as_str()
     }
 }
 
@@ -692,22 +705,6 @@ impl Socks5Protocol {
         )))
     }
 
-    /// Encodes a socket address in SOCKS5 address form.
-    fn encode_address(output: &mut Vec<u8>, address: SocketAddr) {
-        match address {
-            SocketAddr::V4(address) => {
-                output.push(0x01);
-                output.extend_from_slice(&address.ip().octets());
-                output.extend_from_slice(&address.port().to_be_bytes());
-            }
-            SocketAddr::V6(address) => {
-                output.push(0x04);
-                output.extend_from_slice(&address.ip().octets());
-                output.extend_from_slice(&address.port().to_be_bytes());
-            }
-        }
-    }
-
     /// Returns the encoded length of a SOCKS5 socket address.
     fn address_len(address: SocketAddr) -> usize {
         match address {
@@ -715,9 +712,41 @@ impl Socks5Protocol {
             SocketAddr::V6(_) => 19,
         }
     }
+}
+
+#[cfg(feature = "core")]
+impl Socks5Protocol {
+    /// Encodes a SOCKS5 UDP datagram (`RSV=0, FRAG=0, ATYP, DST.ADDR, DST.PORT, DATA`).
+    pub(super) fn encode_udp_datagram(
+        target: &Socks5ReplyAddress,
+        payload: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        let mut datagram = Vec::with_capacity(24 + payload.len());
+        datagram.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV(2), FRAG=0
+
+        match target {
+            Socks5ReplyAddress::Socket(addr) => Self::encode_address(&mut datagram, *addr),
+            Socks5ReplyAddress::Domain { name, port } => {
+                let bytes = name.as_bytes();
+                if bytes.is_empty() || bytes.len() > u8::MAX as usize {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "SOCKS5 domain name must be 1..=255 bytes",
+                    ));
+                }
+                datagram.push(0x03);
+                datagram.push(bytes.len() as u8);
+                datagram.extend_from_slice(bytes);
+                datagram.extend_from_slice(&port.to_be_bytes());
+            }
+        }
+
+        datagram.extend_from_slice(payload);
+        Ok(datagram)
+    }
 
     /// Decodes a SOCKS5 UDP request header and returns its payload offset and endpoint.
-    fn decode_udp_header(datagram: &[u8]) -> io::Result<(usize, Socks5ReplyAddress)> {
+    pub(super) fn decode_udp_header(datagram: &[u8]) -> io::Result<(usize, Socks5ReplyAddress)> {
         if datagram.len() < 4 || datagram[..2] != [0x00, 0x00] {
             return Err(Self::invalid_response("invalid SOCKS5 UDP header"));
         }
@@ -776,8 +805,24 @@ impl Socks5Protocol {
         Ok((port_offset + 2, endpoint))
     }
 
+    /// Encodes a socket address in SOCKS5 address form.
+    pub(super) fn encode_address(output: &mut Vec<u8>, address: SocketAddr) {
+        match address {
+            SocketAddr::V4(address) => {
+                output.push(0x01);
+                output.extend_from_slice(&address.ip().octets());
+                output.extend_from_slice(&address.port().to_be_bytes());
+            }
+            SocketAddr::V6(address) => {
+                output.push(0x04);
+                output.extend_from_slice(&address.ip().octets());
+                output.extend_from_slice(&address.port().to_be_bytes());
+            }
+        }
+    }
+
     /// Converts a SOCKS5 reply code into a stable diagnostic.
-    fn reply_message(reply: u8) -> &'static str {
+    pub(super) fn reply_message(reply: u8) -> &'static str {
         match reply {
             0x01 => "general server failure",
             0x02 => "connection not allowed by ruleset",
@@ -792,7 +837,7 @@ impl Socks5Protocol {
     }
 
     /// Builds an invalid-data error for malformed SOCKS5 responses.
-    fn invalid_response(message: impl Into<String>) -> io::Error {
+    pub(super) fn invalid_response(message: impl Into<String>) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, message.into())
     }
 }

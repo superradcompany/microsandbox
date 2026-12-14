@@ -11,6 +11,10 @@ Run commands, read their output, and check exit codes without SSH. Execution use
 Sandbox creation is boot-only: configuring an image, ENTRYPOINT, or CMD does not execute that workload. Use the default-workload methods when you want the SDK to resolve the effective OCI `ENTRYPOINT + CMD` and run it. A configured CMD override replaces the image CMD while preserving the effective entrypoint. If neither field supplies an executable, these methods return the typed `NoDefaultCommand` error instead of falling back to a shell.
 
 <CodeGroup>
+```bash CLI
+msb run --cmd "worker.py --once" example/worker:latest
+```
+
 ```typescript TypeScript
 const sb = await Sandbox.builder("worker")
   .image("example/worker:latest")
@@ -44,6 +48,22 @@ sb, err := m.CreateSandbox(ctx, "worker",
 )
 output, err := sb.ExecDefault(ctx)
 ```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .cmd(["sh", "-c", "echo ready"])
+    .create()
+let output = try await sb.execDefault()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .cmd("sh", "-c", "echo ready")
+    .create()
+val output = sb.execDefault()
+```
 </CodeGroup>
 
 The default workload also supports streaming and interactive execution:
@@ -76,6 +96,14 @@ if err != nil {
 defer stream.Close()
 // exitCode, err := sb.AttachDefault(ctx)
 ```
+
+```swift Swift
+let stream = try await sb.execDefaultStream()
+```
+
+```kotlin Kotlin
+val stream = sb.execDefaultStream()
+```
 </CodeGroup>
 
 Consume the stream as shown in [Streaming output](#stream-output). Literal command execution and terminal attachment continue to ignore ENTRYPOINT and CMD.
@@ -85,6 +113,10 @@ Consume the stream as shown in [Streaming output](#stream-output). Literal comma
 Run a command and wait for it to complete. You get back the exit code, stdout, and stderr.
 
 <CodeGroup>
+```bash CLI
+msb exec worker -- python -c "print('hello')"
+```
+
 ```typescript TypeScript
 const output = await sb.exec("python", ["-c", "print('hello')"]);
 console.log(output.stdout()); // "hello\n"
@@ -119,8 +151,18 @@ puts output.success?   # true
 puts output.exit_code  # 0
 ```
 
-```bash CLI
-msb exec worker -- python -c "print('hello')"
+```swift Swift
+let output = try await sb.exec("echo", ["hello"])
+print(output.stdout)   // "hello\n"
+print(output.success)  // true
+print(output.code)     // 0
+```
+
+```kotlin Kotlin
+val output = sb.exec("echo", "hello")
+println(output.stdout()) // "hello\n"
+println(output.success)  // true
+println(output.code)     // 0
 ```
 </CodeGroup>
 
@@ -131,6 +173,13 @@ msb exec worker -- python -c "print('hello')"
 Use a background job for a command that should keep running after you disconnect. The local sandbox must already be running. Starting the job returns an ID you can use to check its progress or reconnect.
 
 <CodeGroup>
+```bash CLI
+msb create alpine --name worker
+job=$(msb exec -d --no-stdin worker -- sh -c 'echo started; sleep 60; echo done')
+msb logs worker --job "$job" --follow
+msb wait worker --job "$job"
+```
+
 ```typescript TypeScript
 const job = await sb.execDetachedWith("sh", (e) => e
     .args(["-c", "echo started; sleep 60; echo done"])
@@ -184,11 +233,22 @@ result = job.wait
 output = job.logs
 ```
 
-```bash CLI
-msb create alpine --name worker
-job=$(msb exec -d --no-stdin worker -- sh -c 'echo started; sleep 60; echo done')
-msb logs worker --job "$job" --follow
-msb wait worker --job "$job"
+```swift Swift
+let job = try await sb.execDetachedWith("sh") {
+    $0.args(["-c", "echo started; sleep 60; echo done"]).stdinNull()
+}
+print(job.id)
+let result = try await job.wait()
+let output = try await job.logs()
+```
+
+```kotlin Kotlin
+val job = sb.execDetachedWith("sh") {
+    args("-c", "echo started; sleep 60; echo done").stdinNull()
+}
+println(job.id)
+val result = job.wait()
+val output = job.logs()
 ```
 </CodeGroup>
 
@@ -258,6 +318,15 @@ A graceful sandbox stop interrupts queued command input while preserving filesys
 These options apply to a single execution and don't change the sandbox's defaults.
 
 <CodeGroup>
+```bash CLI
+msb exec worker \
+  -w /app \
+  -e PYTHONPATH=/app/lib \
+  --timeout 30s \
+  --rlimit nofile=1024 \
+  -- python compute.py
+```
+
 ```typescript TypeScript
 const output = await sb.execWith("python", (e) =>
     e.args(["compute.py"])
@@ -309,13 +378,24 @@ output = sb.exec(
 )
 ```
 
-```bash CLI
-msb exec worker \
-  -w /app \
-  -e PYTHONPATH=/app/lib \
-  --timeout 30s \
-  --rlimit nofile=1024 \
-  -- python compute.py
+```swift Swift
+let output = try await sb.execWith("sh") {
+    $0.args(["-c", "echo $APP_ENV"])
+        .cwd("/app")
+        .env("APP_ENV", "prod")
+        .timeoutMilliseconds(30_000)
+        .rlimit("nofile", 1024)
+}
+```
+
+```kotlin Kotlin
+val output = sb.execWith("sh") {
+    args("-c", "echo \$APP_ENV")
+    cwd("/app")
+    env("APP_ENV", "prod")
+    timeoutMs(30_000)
+    rlimit("nofile", 1024)
+}
 ```
 </CodeGroup>
 
@@ -324,6 +404,10 @@ msb exec worker \
 Run a command through the sandbox's configured shell (defaults to `/bin/sh`). Useful for pipelines, redirects, and other shell syntax that `exec` doesn't interpret.
 
 <CodeGroup>
+```bash CLI
+msb exec worker -- sh -c "ls -la /app && echo done"
+```
+
 ```typescript TypeScript
 const output = await sb.shell("ls -la /app && echo done")
 ```
@@ -344,8 +428,12 @@ output, err := sb.Shell(ctx, "ls -la /app && echo done")
 output = sb.shell("ls -la /app && echo done")
 ```
 
-```bash CLI
-msb exec worker -- sh -c "ls -la /app && echo done"
+```swift Swift
+let output = try await sb.shell("ls -la /app && echo done")
+```
+
+```kotlin Kotlin
+val output = sb.shell("ls -la /app && echo done")
 ```
 </CodeGroup>
 
@@ -356,6 +444,10 @@ msb exec worker -- sh -c "ls -la /app && echo done"
 For long-running processes or large output, streaming gives you stdout, stderr, and exit events as they happen instead of buffering everything until the command finishes.
 
 <CodeGroup>
+```bash CLI
+msb exec --stream --no-stdin worker -- tail -f /var/log/app.log
+```
+
 ```typescript TypeScript
 const handle = await sb.execStream("tail", ["-f", "/var/log/app.log"]);
 
@@ -413,6 +505,32 @@ for {
 }
 ```
 
+```swift Swift
+let handle = try await sb.execStream("tail", ["-f", "/var/log/app.log"])
+
+for try await event in handle.events {
+    switch event {
+    case let .stdout(data): print(String(decoding: data, as: UTF8.self), terminator: "")
+    case let .stderr(data): print(String(decoding: data, as: UTF8.self), terminator: "")
+    case let .exited(code): print("Exited: \(code)")
+    default: break
+    }
+}
+```
+
+```kotlin Kotlin
+val handle = sb.execStream("tail", "-f", "/var/log/app.log")
+
+handle.events.collect { event ->
+    when (event) {
+        is ExecEvent.Stdout -> print(event.data.decodeToString())
+        is ExecEvent.Stderr -> System.err.print(event.data.decodeToString())
+        is ExecEvent.Exited -> println("Exited: ${event.code}")
+        else -> {}
+    }
+}
+```
+
 </CodeGroup>
 
 With the local runtime's dedicated signal channel, `kill()` and other signals
@@ -422,9 +540,23 @@ A timeout reports whether the signal was queued and may still be delivered.
 
 ## Interactive attach
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-cloud"><Icon icon="cloud" size={11} /> Cloud</span>
+  <Tooltip tip="In browser and mobile apps, attach an interactive PTY using execStreamWith({ tty: true }) and connect it to your terminal UI (such as xterm.js)."><span className="msb-pill msb-pill-note"><Icon icon="globe" size={11} /> Browser &amp; Mobile · PTY stream <Icon icon="circle-info" size={11} /></span></Tooltip>
+</div>
+
 Bridges your terminal directly to a process inside the sandbox for a fully interactive PTY session. Useful for debugging, running REPLs, or anything that expects a real terminal.
 
 <CodeGroup>
+```bash CLI
+# Attach to the default shell
+msb exec -t worker
+
+# Attach to a specific command
+msb exec -t worker -e DEBUG=1 -w /app -- python
+```
+
 ```typescript TypeScript
 // Attach to the default shell
 const exitCode = await sb.attachShell();
@@ -478,15 +610,6 @@ if err != nil {
 }
 fmt.Println("python exited with", exitCode)
 ```
-
-```bash CLI
-# Attach to the default shell
-msb exec -t worker
-
-# Attach to a specific command
-msb exec -t worker -e DEBUG=1 -w /app -- python
-```
-
 </CodeGroup>
 
 <Tip>
@@ -498,6 +621,10 @@ msb exec -t worker -e DEBUG=1 -w /app -- python
 Pass input with the command, or stream it through a pipe:
 
 <CodeGroup>
+```bash CLI
+printf 'hello\n' | msb exec --stream worker -- cat
+```
+
 ```typescript TypeScript
 const output = await sandbox.execWith("cat", (e) => e.stdinBytes(Buffer.from("hello\n")));
 console.log(output.stdout());
@@ -537,6 +664,20 @@ fmt.Print(output.Stdout())
 # Input is buffered; streaming stdin is not supported.
 output = sandbox.exec("cat", stdin: "hello\n")
 puts output.stdout
+```
+
+```swift Swift
+let output = try await sandbox.execWith("cat") {
+    $0.stdinBytes(Data("hello\n".utf8))
+}
+print(output.stdout)
+```
+
+```kotlin Kotlin
+val output = sandbox.execWith("cat") {
+    stdinBytes("hello\n")
+}
+println(output.stdout())
 ```
 </CodeGroup>
 
@@ -580,6 +721,23 @@ _ = stdin.Close()
 _, err = handle.Wait(ctx)
 ```
 
+```swift Swift
+let handle = try await sb.execStreamWith("sh") { $0.stdinPipe().tty(true) }
+if let stdin = await handle.takeStdin() {
+    try await stdin.write("echo hello\nexit\n")
+    try await stdin.close()
+}
+_ = try await handle.wait()
+```
+
+```kotlin Kotlin
+val handle = sb.execStreamWith("sh") { stdinPipe().tty(true) }
+handle.takeStdin()?.use { stdin ->
+    stdin.write("echo hello\nexit\n")
+}
+handle.wait()
+```
+
 </CodeGroup>
 
 ## Output and stdin buffering
@@ -593,6 +751,11 @@ Stdin has a 1 MiB allowance per command. Writes wait for capacity and send strai
 Up to 128 executions can be admitted per sandbox. Together, their stdin and output allowances can reach 640 MiB before transport, allocator, and kernel-pipe overhead; this memory is not preallocated. Size sandbox memory and command concurrency for your workload. Older running guests keep their advertised limits, and memory snapshots preserve the limits captured in the snapshot. Clients honor those limits automatically.
 
 ## Session IDs
+
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-cloud"><Icon icon="cloud" size={11} /> Cloud</span>
+</div>
 
 Each streaming exec creates a session ID that you can use to correlate stream events and persisted log entries.
 
@@ -624,4 +787,4 @@ sessionID, err := handle.ID()
 
 ## Reference
 
-For exact execution APIs, see [TypeScript](/sdk/typescript/execution), [Rust](/sdk/rust/execution), [Python](/sdk/python/execution), [Go](/sdk/go/execution), or [Ruby](/sdk/ruby/execution). For command-line execution, see [`msb run`](/cli/sandbox-commands#msb-run) and [`msb exec`](/cli/sandbox-commands#msb-exec).
+For exact execution APIs, see [TypeScript](/sdk/typescript/execution), [Browser](/sdk/typescript/browser/execution), [Rust](/sdk/rust/execution), [Python](/sdk/python/execution), [Go](/sdk/go/execution), [Ruby](/sdk/ruby/execution), [Swift](/sdk/swift/execution), [Kotlin](/sdk/kotlin/execution), or [Dart](/sdk/dart/execution). For command-line execution, see [`msb run`](/cli/sandbox-commands#msb-run) and [`msb exec`](/cli/sandbox-commands#msb-exec).

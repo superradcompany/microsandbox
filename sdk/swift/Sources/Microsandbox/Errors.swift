@@ -1,6 +1,6 @@
 import Foundation
 
-/// Typed error codes matching `@microsandbox/unkernel` (`errors.ts`) and `msb.v1` RPC error payloads.
+/// Typed error codes matching `@microsandbox/wasm` (`errors.ts`) and `msb.v1` RPC error payloads.
 public enum MicrosandboxErrorCode: String, Sendable, Codable, Hashable, CaseIterable {
     case agentClient
     case bootStart

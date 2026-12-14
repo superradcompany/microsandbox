@@ -429,7 +429,7 @@ impl LocalContext {
             ));
         }
         #[cfg(windows)]
-        if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_UNKERNEL {
+        if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_WASM {
             crate::setup::verify_windows_host_prerequisites()?;
         }
         tracing::debug!(

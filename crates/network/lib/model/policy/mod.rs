@@ -5,7 +5,7 @@
 //! index to map destination IPs back to domain names.
 
 mod builder;
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 pub use crate::engine::policy::destination;
 mod name;
 mod types;
@@ -14,7 +14,7 @@ mod types;
 // Re-Exports
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 pub use crate::engine::policy::destination::*;
 pub use builder::{BuildError, NetworkPolicyBuilder, RuleBuilder, RuleDestinationBuilder};
 pub use name::{DomainName, DomainNameError};

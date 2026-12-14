@@ -1,0 +1,64 @@
+---
+title: Terminal
+"og:title": Browser SDK Terminal reference
+description: Attach xterm.js or custom terminal views to browser sandboxes.
+keywords: ["Browser SDK", "xterm", "attachXterm", "attachTerminal", "PTY"]
+---
+
+Import interactive terminal helpers from `@microsandbox/wasm/xterm`.
+
+## attachXterm()
+
+```typescript
+attachXterm(
+  sandbox: Sandbox,
+  terminal: XtermLike,
+  options?: AttachTerminalOptions,
+): Promise<AttachedTerminalSession>
+```
+
+Connect an `xterm.js` `Terminal` instance to a PTY shell inside `sandbox`. Forwards user input, terminal output, and resize events automatically.
+
+<Accordion title="Example">
+
+```typescript
+import { Terminal } from "@xterm/xterm";
+import { Sandbox } from "@microsandbox/wasm";
+import { attachXterm } from "@microsandbox/wasm/xterm";
+
+const term = new Terminal({ convertEol: false });
+term.open(document.getElementById("terminal")!);
+
+const sb = await Sandbox.builder("shell").image("alpine").create();
+const session = await attachXterm(sb, term, {
+  cmd: "/bin/sh",
+  cwd: "/root",
+  env: { TERM: "xterm-256color" },
+});
+
+const exit = await session.wait();
+console.log("Shell exited with code", exit.code);
+```
+
+</Accordion>
+
+## attachTerminal()
+
+```typescript
+attachTerminal(
+  sandbox: Sandbox,
+  adapter: TerminalAdapter,
+  options?: AttachTerminalOptions,
+): Promise<AttachedTerminalSession>
+```
+
+Lower-level helper for connecting custom terminal UIs that expose `write(data)`, `onData(cb)`, `onResize(cb)`, `rows`, and `cols`.
+
+### Returned session (`AttachedTerminalSession`)
+
+| Member | Description |
+|---|---|
+| `wait()` | Resolves with `{ code, success }` when the guest command exits. |
+| `resize(rows, cols)` | Manually update the guest PTY dimensions. |
+| `signal(sig)` / `kill()` | Send a POSIX signal to the attached process. |
+| `detach()` | Detach listeners and close the terminal session. |

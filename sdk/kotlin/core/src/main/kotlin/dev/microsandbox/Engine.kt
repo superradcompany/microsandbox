@@ -75,6 +75,16 @@ interface SandboxEngine : Closeable {
         options: BuiltExecOptions? = null,
     ): ExecStreamSession
 
+    suspend fun sshExec(
+        sandboxId: String,
+        command: String,
+        inactivityTimeoutSecs: Long? = null,
+    ): ExecOutput = throw UnsupportedOperationException(
+        "Native SSH sessions require a JVM desktop or Cloud runtime.",
+    )
+
+    suspend fun startSandbox(name: String): SandboxCreateResult = sandboxRestart(name)
+
     // Detached jobs
     suspend fun startJob(
         sandboxId: String,
@@ -130,15 +140,40 @@ object Microsandbox {
     var defaultEngine: SandboxEngine? = null
         private set
 
+    @Volatile
+    private var defaultEngineFactory: (() -> SandboxEngine)? = null
+
     fun setDefaultEngine(engine: SandboxEngine?) {
         defaultEngine = engine
     }
 
-    fun requireDefaultEngine(): SandboxEngine =
-        defaultEngine
-            ?: throw InvalidConfigException(
-                "No default SandboxEngine configured. Pass an engine via .engine(...) or set Microsandbox.defaultEngine.",
-            )
+    /**
+     * Register a lazy factory used when no explicit engine has been configured
+     * (used by Android auto-initialization so Android apps need zero startup boilerplate).
+     */
+    fun registerDefaultEngineFactory(factory: (() -> SandboxEngine)?) {
+        defaultEngineFactory = factory
+    }
+
+    fun requireDefaultEngine(): SandboxEngine {
+        defaultEngine?.let { return it }
+        synchronized(this) {
+            defaultEngine?.let { return it }
+            defaultEngineFactory?.let { factory ->
+                val created = factory()
+                defaultEngine = created
+                return created
+            }
+            if (RustCore.hasLocalRuntime()) {
+                val local = NativeRuntimeEngine.local()
+                defaultEngine = local
+                return local
+            }
+        }
+        throw InvalidConfigException(
+            "No default SandboxEngine configured. On desktop JVM, load the native local runtime; on Android, include microsandbox-android or call Microsandbox.setDefaultEngine(...).",
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -272,7 +307,7 @@ class HostFsErrnoException(
 
 /**
  * Strictly contained host filesystem bridge implementing the `fs.*` RPC contract
- * expected by `@microsandbox/unkernel`'s `createNativeBridgeShare`.
+ * expected by `@microsandbox/wasm`'s `createNativeBridgeShare`.
  *
  * Security invariants:
  * - Rejects `.`, `..`, empty segments, path separators (`/` and `\`), and NUL bytes.
@@ -367,7 +402,7 @@ class HostFsBridge(
         return current
     }
 
-    /** Dispatch a `fs.*` host-bridge RPC matching `packages/unkernel-runtime/src/bridge.ts`. */
+    /** Dispatch a `fs.*` host-bridge RPC matching `packages/wasm/src/bridge.ts`. */
     fun handleBridgeCall(method: String, params: JsonObject): JsonValue {
         return when (method) {
             "fs.stat" -> {

@@ -7,10 +7,11 @@
 //! name/hostname validation, network policy validation, secret placeholders,
 //! and structured error codes across every platform.
 
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "net")]
+use microsandbox_network::builder::NetworkBuilder;
 #[cfg(feature = "net")]
 use microsandbox_network::policy::{Action, DestinationGroup, NetworkPolicy};
 use microsandbox_types::RlimitResource;
@@ -31,36 +32,74 @@ use crate::{LogLevel, MicrosandboxError, MicrosandboxResult};
 /// parsing, port-range ordering, ICMP direction checks).
 #[cfg(feature = "net")]
 pub fn parse_portable_network_policy(value: &Value) -> MicrosandboxResult<NetworkPolicy> {
+    if !value.is_object() {
+        return Err(MicrosandboxError::InvalidConfig(
+            "network policy must be a JSON object".to_owned(),
+        ));
+    }
+
     let mut builder = NetworkPolicy::builder();
 
-    if let Some(action) = value.get("defaultEgress").and_then(Value::as_str) {
+    if let Some(raw_egress) = value.get("defaultEgress").filter(|v| !v.is_null()) {
+        let action = raw_egress.as_str().ok_or_else(|| {
+            MicrosandboxError::InvalidConfig(
+                "network policy `defaultEgress` must be a string".to_owned(),
+            )
+        })?;
         builder = builder.default_egress(parse_policy_action(action)?);
     }
-    if let Some(action) = value.get("defaultIngress").and_then(Value::as_str) {
+    if let Some(raw_ingress) = value.get("defaultIngress").filter(|v| !v.is_null()) {
+        let action = raw_ingress.as_str().ok_or_else(|| {
+            MicrosandboxError::InvalidConfig(
+                "network policy `defaultIngress` must be a string".to_owned(),
+            )
+        })?;
         builder = builder.default_ingress(parse_policy_action(action)?);
     }
 
-    if let Some(rules) = value.get("rules").and_then(Value::as_array) {
+    if let Some(raw_rules) = value.get("rules").filter(|v| !v.is_null()) {
+        let rules = raw_rules.as_array().ok_or_else(|| {
+            MicrosandboxError::InvalidConfig("network policy `rules` must be an array".to_owned())
+        })?;
         for rule in rules {
-            let direction = match rule.get("direction").and_then(Value::as_str) {
+            if !rule.is_object() {
+                return Err(MicrosandboxError::InvalidConfig(
+                    "network policy rule must be a JSON object".to_owned(),
+                ));
+            }
+            let direction = match rule.get("direction").filter(|v| !v.is_null()) {
                 None => "egress",
-                Some(d @ ("egress" | "ingress" | "any")) => d,
-                Some(other) => {
-                    return Err(MicrosandboxError::InvalidConfig(format!(
-                        "invalid network policy direction `{other}`"
-                    )));
-                }
+                Some(raw) => match raw.as_str() {
+                    Some(d @ ("egress" | "ingress" | "any")) => d,
+                    Some(other) => {
+                        return Err(MicrosandboxError::InvalidConfig(format!(
+                            "invalid network policy direction `{other}`"
+                        )));
+                    }
+                    None => {
+                        return Err(MicrosandboxError::InvalidConfig(
+                            "network policy rule `direction` must be a string".to_owned(),
+                        ));
+                    }
+                },
             }
             .to_owned();
 
-            let action = match rule.get("action").and_then(Value::as_str) {
+            let action = match rule.get("action").filter(|v| !v.is_null()) {
                 None => "allow",
-                Some(a @ ("allow" | "deny")) => a,
-                Some(other) => {
-                    return Err(MicrosandboxError::InvalidConfig(format!(
-                        "invalid network policy action `{other}`"
-                    )));
-                }
+                Some(raw) => match raw.as_str() {
+                    Some(a @ ("allow" | "deny")) => a,
+                    Some(other) => {
+                        return Err(MicrosandboxError::InvalidConfig(format!(
+                            "invalid network policy action `{other}`"
+                        )));
+                    }
+                    None => {
+                        return Err(MicrosandboxError::InvalidConfig(
+                            "network policy rule `action` must be a string".to_owned(),
+                        ));
+                    }
+                },
             }
             .to_owned();
 
@@ -229,6 +268,26 @@ pub async fn build_portable_sandbox_config(
     crate::validate_sandbox_name(name)?;
 
     let mut builder = crate::sandbox::SandboxBuilder::for_context(ctx, name);
+
+    if let Some(raw_runtime) = spec.get("runtime")
+        && !raw_runtime.is_null()
+    {
+        let runtime = raw_runtime.as_str().ok_or_else(|| {
+            MicrosandboxError::InvalidConfig("runtime must be a string".to_owned())
+        })?;
+        if !runtime.is_empty() {
+            match runtime {
+                "vm" | "wasm" | "auto" => {
+                    builder = builder.runtime(runtime);
+                }
+                other => {
+                    return Err(MicrosandboxError::InvalidConfig(format!(
+                        "invalid runtime `{other}` (expected \"vm\", \"wasm\", or \"auto\")"
+                    )));
+                }
+            }
+        }
+    }
 
     if let Some(image) = spec.get("image").and_then(Value::as_str)
         && !image.is_empty()
@@ -419,6 +478,31 @@ pub async fn build_portable_sandbox_config(
             builder = builder.replace();
         }
     }
+    if let Some(raw_disabled) = spec.get("metricsSampleDisabled")
+        && !raw_disabled.is_null()
+    {
+        let disabled = raw_disabled.as_bool().ok_or_else(|| {
+            MicrosandboxError::InvalidConfig("metricsSampleDisabled must be a boolean".to_owned())
+        })?;
+        if disabled {
+            builder = builder.disable_metrics_sample();
+        }
+    }
+    if let Some(raw_interval) = spec.get("metricsSampleIntervalMs") {
+        if raw_interval.is_null() {
+            builder = builder.disable_metrics_sample();
+        } else if let Some(ms) = raw_interval.as_u64() {
+            if ms == 0 {
+                builder = builder.disable_metrics_sample();
+            } else {
+                builder = builder.metrics_sample_interval(Duration::from_millis(ms));
+            }
+        } else {
+            return Err(MicrosandboxError::InvalidConfig(format!(
+                "invalid metricsSampleIntervalMs value: {raw_interval}"
+            )));
+        }
+    }
     if let Some(secs) = spec.get("maxDurationSeconds").and_then(Value::as_u64) {
         builder = builder.max_duration(Duration::from_secs(secs));
     }
@@ -427,101 +511,12 @@ pub async fn build_portable_sandbox_config(
     }
 
     #[cfg(feature = "net")]
-    if let Some(net) = spec.get("network").and_then(Value::as_object) {
-        let enabled = net.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        if !enabled {
+    if let Some(net) = spec.get("network").filter(|v| v.is_object()) {
+        let parsed_net = super::bridge_network::parse_portable_network_config(net)?;
+        if !parsed_net.enabled {
             builder = builder.disable_network();
         } else {
-            let parsed_policy = match net.get("policy") {
-                Some(raw_policy) if !raw_policy.is_null() => {
-                    Some(parse_portable_network_policy(raw_policy)?)
-                }
-                _ => None,
-            };
-
-            let ports = parse_ports(net.get("ports"))?;
-            let max_tcp = net
-                .get("maxTcpConnections")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize);
-            let max_udp = net
-                .get("maxUdpConnections")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize);
-            let strict = net.get("strict").and_then(Value::as_bool).unwrap_or(false);
-            let trust_host_cas = net
-                .get("trustHostCAs")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-
-            let secrets_raw = net
-                .get("secrets")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-
-            builder = builder.network(move |mut nb| {
-                nb = nb
-                    .enabled(true)
-                    .strict(strict)
-                    .trust_host_cas(trust_host_cas);
-                if let Some(policy) = parsed_policy {
-                    nb = nb.policy(policy);
-                }
-                if let Some(v) = max_tcp {
-                    nb = nb.max_tcp_connections(v);
-                }
-                if let Some(v) = max_udp {
-                    nb = nb.max_udp_connections(v);
-                }
-                for port in ports {
-                    nb = match (port.is_udp, port.bind) {
-                        (true, Some(ip)) => nb.port_udp_bind(ip, port.host, port.guest),
-                        (true, None) => nb.port_udp(port.host, port.guest),
-                        (false, Some(ip)) => nb.port_bind(ip, port.host, port.guest),
-                        (false, None) => nb.port(port.host, port.guest),
-                    };
-                }
-                for sec in secrets_raw {
-                    let env_var = sec
-                        .get("envVar")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let value = sec
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let placeholder = sec
-                        .get("placeholder")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let hosts: Vec<String> = sec
-                        .get("allowedHosts")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !env_var.is_empty() {
-                        nb = nb.secret(move |mut sb| {
-                            sb = sb.env(env_var).value(value);
-                            if let Some(ph) = placeholder {
-                                sb = sb.placeholder(ph);
-                            }
-                            for h in hosts {
-                                sb = sb.allow(h);
-                            }
-                            sb
-                        });
-                    }
-                }
-                nb
-            });
+            builder = builder.network(move |_| NetworkBuilder::from_config(parsed_net));
         }
     }
 
@@ -665,52 +660,6 @@ fn parse_policy_action(raw: &str) -> MicrosandboxResult<Action> {
             "invalid network policy action `{other}`"
         ))),
     }
-}
-
-#[cfg(feature = "net")]
-struct ParsedPort {
-    is_udp: bool,
-    bind: Option<IpAddr>,
-    host: u16,
-    guest: u16,
-}
-
-#[cfg(feature = "net")]
-fn parse_ports(raw: Option<&Value>) -> MicrosandboxResult<Vec<ParsedPort>> {
-    let mut out = Vec::new();
-    let Some(arr) = raw.and_then(Value::as_array) else {
-        return Ok(out);
-    };
-    for item in arr {
-        let is_udp = item.get("protocol").and_then(Value::as_str) == Some("udp");
-        let host = item
-            .get("host")
-            .and_then(Value::as_u64)
-            .and_then(|v| u16::try_from(v).ok())
-            .ok_or_else(|| {
-                MicrosandboxError::InvalidConfig("invalid published host port".to_owned())
-            })?;
-        let guest = item
-            .get("guest")
-            .and_then(Value::as_u64)
-            .and_then(|v| u16::try_from(v).ok())
-            .ok_or_else(|| {
-                MicrosandboxError::InvalidConfig("invalid published guest port".to_owned())
-            })?;
-        let bind = match item.get("bind").and_then(Value::as_str) {
-            Some(raw_ip) => Some(raw_ip.parse::<IpAddr>().map_err(|e| {
-                MicrosandboxError::InvalidConfig(format!("invalid port bind IP `{raw_ip}`: {e}"))
-            })?),
-            None => None,
-        };
-        out.push(ParsedPort {
-            is_udp,
-            bind,
-            host,
-            guest,
-        });
-    }
-    Ok(out)
 }
 
 fn parse_rlimit_resource(raw: &str) -> MicrosandboxResult<RlimitResource> {

@@ -230,11 +230,11 @@ pub struct SandboxConfig {
     #[config_patch(nullable)]
     pub image_cache_dir: Option<PathBuf>,
 
-    /// Host VMM backend selected for this local sandbox (`"libkrun"` or `"unkernel"`).
+    /// Host VMM backend selected for this local sandbox (`"vm"` or `"wasm"`).
     ///
     /// Persisted so subsequent restarts, inspection, and listing remember the
     /// sandbox's runtime backend without relying on ambient environment variables.
-    /// `None` represents the default `libkrun` backend.
+    /// `None` represents the default `vm` backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[config_patch(nullable)]
     pub vm_backend: Option<String>,
@@ -870,15 +870,15 @@ impl SandboxConfig {
         }
     }
 
-    /// Return the effective host VMM backend name (`"libkrun"` or `"unkernel"`).
+    /// Return the effective host VMM backend name (`"vm"` or `"wasm"`).
     ///
-    /// Records created without an explicit backend default to `"libkrun"`.
+    /// Records created without an explicit backend default to `"vm"`.
     pub fn effective_vm_backend(&self) -> &str {
         self.vm_backend
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or(microsandbox_protocol::AGENT_BACKEND_LIBKRUN)
+            .unwrap_or(microsandbox_protocol::AGENT_BACKEND_VM)
     }
 
     /// Return the config shape that should be persisted for future starts.
@@ -1372,7 +1372,28 @@ pub(crate) fn sandbox_log_level_from_runtime(level: LogLevel) -> SandboxLogLevel
 pub(crate) fn network_spec_from_config(
     config: &NetworkConfig,
 ) -> MicrosandboxResult<microsandbox_types::NetworkSpec> {
-    Ok(serde_json::from_value(serde_json::to_value(config)?)?)
+    let mut spec: microsandbox_types::NetworkSpec =
+        serde_json::from_value(serde_json::to_value(config)?)?;
+
+    // Avoid materializing empty/default TLS or secrets subdocuments onto the
+    // spec when the caller only disabled networking or left them unset; fork
+    // and snapshot guards treat `Some(_)` as host-backed resource usage.
+    if let Some(tls) = &spec.tls
+        && serde_json::to_value(tls)?
+            == serde_json::to_value(microsandbox_types::TlsConfig::default())?
+    {
+        spec.tls = None;
+    }
+
+    if spec.secrets.as_ref().is_some_and(|s| {
+        s.secrets.is_empty()
+            && s.passthrough_hosts.is_none()
+            && s.violation_action == microsandbox_types::SecretViolationAction::default()
+    }) {
+        spec.secrets = None;
+    }
+
+    Ok(spec)
 }
 
 // Explicit settings already serialize their HTTP fields. Only omission needs an additive
@@ -3476,25 +3497,25 @@ mod layering_tests {
     }
 
     #[test]
-    fn vm_backend_omits_default_and_round_trips_unkernel() {
+    fn vm_backend_omits_default_and_round_trips_wasm() {
         let default_cfg = SandboxConfig::default();
-        assert_eq!(default_cfg.effective_vm_backend(), "libkrun");
+        assert_eq!(default_cfg.effective_vm_backend(), "vm");
         let default_json = serde_json::to_string(&default_cfg).unwrap();
         assert!(!default_json.contains("vm_backend"));
 
         let decoded_legacy: SandboxConfig = serde_json::from_str(&default_json).unwrap();
         assert_eq!(decoded_legacy.vm_backend, None);
-        assert_eq!(decoded_legacy.effective_vm_backend(), "libkrun");
+        assert_eq!(decoded_legacy.effective_vm_backend(), "vm");
 
-        let unkernel_cfg = SandboxConfig {
-            vm_backend: Some("unkernel".to_string()),
+        let wasm_cfg = SandboxConfig {
+            vm_backend: Some("wasm".to_string()),
             ..Default::default()
         };
-        let unkernel_json = serde_json::to_string(&unkernel_cfg).unwrap();
-        assert!(unkernel_json.contains("\"vm_backend\":\"unkernel\""));
-        let decoded_unkernel: SandboxConfig = serde_json::from_str(&unkernel_json).unwrap();
-        assert_eq!(decoded_unkernel.vm_backend.as_deref(), Some("unkernel"));
-        assert_eq!(decoded_unkernel.effective_vm_backend(), "unkernel");
+        let wasm_json = serde_json::to_string(&wasm_cfg).unwrap();
+        assert!(wasm_json.contains("\"vm_backend\":\"wasm\""));
+        let decoded_wasm: SandboxConfig = serde_json::from_str(&wasm_json).unwrap();
+        assert_eq!(decoded_wasm.vm_backend.as_deref(), Some("wasm"));
+        assert_eq!(decoded_wasm.effective_vm_backend(), "wasm");
     }
 
     #[test]

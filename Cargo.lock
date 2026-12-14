@@ -75,7 +75,7 @@ dependencies = [
  "age-core",
  "base64 0.21.7",
  "bech32",
- "chacha20poly1305",
+ "chacha20poly1305 0.10.1",
  "cookie-factory",
  "futures",
  "hmac 0.12.1",
@@ -90,7 +90,7 @@ dependencies = [
  "scrypt 0.11.0",
  "sha2 0.10.9",
  "subtle",
- "x25519-dalek",
+ "x25519-dalek 2.0.1",
  "zeroize",
 ]
 
@@ -101,7 +101,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2bf6a89c984ca9d850913ece2da39e1d200563b0a94b002b253beee4c5acf99"
 dependencies = [
  "base64 0.21.7",
- "chacha20poly1305",
+ "chacha20poly1305 0.10.1",
  "cookie-factory",
  "hkdf 0.12.4",
  "io_tee",
@@ -1272,6 +1272,18 @@ dependencies = [
  "cipher 0.4.4",
  "poly1305 0.8.0",
  "zeroize",
+]
+
+[[package]]
+name = "chacha20poly1305"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
+dependencies = [
+ "aead 0.6.1",
+ "chacha20 0.10.2",
+ "cipher 0.5.2",
+ "poly1305 0.9.1",
 ]
 
 [[package]]
@@ -2802,9 +2814,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -4511,6 +4525,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-socks",
  "tracing",
+ "web-time",
  "windows-sys 0.61.2",
  "x509-parser",
  "zeroize",
@@ -4590,7 +4605,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "cap-primitives",
- "chacha20poly1305",
+ "chacha20poly1305 0.10.1",
  "chrono",
  "ciborium-ll",
  "clap",
@@ -4663,9 +4678,14 @@ dependencies = [
 name = "microsandbox-uniffi"
 version = "0.8.5"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "futures",
+ "libc",
  "microsandbox",
+ "microsandbox-network",
+ "microsandbox-types",
+ "msb_smoltcp",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -4682,6 +4702,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "ureq",
+ "web-time",
  "windows-sys 0.61.2",
 ]
 
@@ -4701,14 +4722,29 @@ dependencies = [
 name = "microsandbox-wasm"
 version = "0.8.5"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "futures",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "js-sys",
+ "lru",
  "microsandbox",
+ "microsandbox-network",
+ "microsandbox-types",
+ "p256",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-rustcrypto",
  "serde_json",
+ "time",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "webpki-roots 1.0.12",
+ "zeroize",
 ]
 
 [[package]]
@@ -5709,6 +5745,12 @@ checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
  "phc",
 ]
+
+[[package]]
+name = "paste"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pbkdf2"
@@ -6893,6 +6935,35 @@ name = "rustls-platform-verifier-android"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
+
+[[package]]
+name = "rustls-rustcrypto"
+version = "0.1.0-pre.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2856ab13701744c79101d343f8cebb5164eec3aafcf3ee1867b5b6033587daa"
+dependencies = [
+ "aead 0.6.1",
+ "aes-gcm",
+ "chacha20poly1305 0.11.0",
+ "crypto-common 0.2.2",
+ "der",
+ "digest 0.11.3",
+ "ecdsa",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
+ "p256",
+ "p384",
+ "paste",
+ "pkcs8",
+ "rsa",
+ "rustls",
+ "rustls-pki-types",
+ "sec1",
+ "sha2 0.11.1",
+ "signature",
+ "x25519-dalek 3.0.0",
+]
 
 [[package]]
 name = "rustls-webpki"
@@ -9807,6 +9878,17 @@ dependencies = [
  "curve25519-dalek 4.1.3",
  "rand_core 0.6.4",
  "serde",
+ "zeroize",
+]
+
+[[package]]
+name = "x25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+dependencies = [
+ "curve25519-dalek 5.1.0",
+ "rand_core 0.10.1",
  "zeroize",
 ]
 

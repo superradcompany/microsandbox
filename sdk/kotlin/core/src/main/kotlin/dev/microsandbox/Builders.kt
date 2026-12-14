@@ -132,15 +132,16 @@ enum class DenyResponseFormat(val wireValue: String) {
 }
 
 enum class SandboxRuntimeName(val wireValue: String) {
-    UNKERNEL("unkernel"),
+    VM("vm"),
+    WASM("wasm"),
     AUTO("auto");
 
     companion object {
         fun fromWire(value: String): SandboxRuntimeName =
             when (value) {
-                "unkernel" -> UNKERNEL
+                "vm" -> VM
+                "wasm" -> WASM
                 "auto" -> AUTO
-                "libkrun" -> throw UnsupportedException("runtime(\"libkrun\") is unavailable in dev.microsandbox:microsandbox")
                 else -> throw InvalidConfigException("invalid runtime: $value")
             }
     }
@@ -1594,7 +1595,7 @@ class NetworkBuilder {
 // ---------------------------------------------------------------------------
 
 /**
- * Immutable wire-serializable sandbox specification matching `@microsandbox/unkernel`
+ * Immutable wire-serializable sandbox specification matching `@microsandbox/wasm`
  * (`builders.ts`) and the `msb.v1` JSON-RPC bridge contract verbatim.
  */
 data class SandboxConfig(
@@ -1602,7 +1603,7 @@ data class SandboxConfig(
     val image: String? = null,
     val imageConfig: BuiltImageConfig? = null,
     val rootDisk: BuiltRootDiskConfig? = null,
-    val runtime: SandboxRuntimeName = SandboxRuntimeName.UNKERNEL,
+    val runtime: SandboxRuntimeName? = null,
     val cpus: Int = 1,
     val maxCpus: Int? = null,
     val memoryMib: Int = 256,
@@ -1641,7 +1642,7 @@ data class SandboxConfig(
         putIfNotNull("image", image)
         putIfNotNull("imageConfig", imageConfig?.toJson())
         putIfNotNull("rootDisk", rootDisk?.toJson())
-        put("runtime", runtime.wireValue)
+        putIfNotNull("runtime", runtime?.wireValue)
         put("cpus", cpus)
         putIfNotNull("maxCpus", maxCpus)
         put("memoryMib", memoryMib)
@@ -1692,7 +1693,7 @@ class SandboxBuilder(
     private var _image: String? = null
     private var _imageConfig: BuiltImageConfig? = null
     private var _rootDisk: BuiltRootDiskConfig? = null
-    private var _runtime: SandboxRuntimeName = SandboxRuntimeName.UNKERNEL
+    private var _runtime: SandboxRuntimeName? = null
     private var _cpus: Int = 1
     private var _maxCpus: Int? = null
     private var _memoryMib: Int = 256

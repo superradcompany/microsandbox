@@ -422,6 +422,38 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterInt32: FfiConverterPrimitive {
+    typealias FfiType = Int32
+    typealias SwiftType = Int32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int32, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
+    typealias FfiType = UInt64
+    typealias SwiftType = UInt64
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt64 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
     typealias FfiType = Int64
     typealias SwiftType = Int64
@@ -431,6 +463,30 @@ fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
     }
 
     public static func write(_ value: Int64, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterBool : FfiConverter {
+    typealias FfiType = Int8
+    typealias SwiftType = Bool
+
+    public static func lift(_ value: Int8) throws -> Bool {
+        return value != 0
+    }
+
+    public static func lower(_ value: Bool) -> Int8 {
+        return value ? 1 : 0
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Bool {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Bool, into buf: inout [UInt8]) {
         writeInt(&buf, lower(value))
     }
 }
@@ -476,16 +532,38 @@ fileprivate struct FfiConverterString: FfiConverter {
     }
 }
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterData: FfiConverterRustBuffer {
+    typealias SwiftType = Data
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        let len: Int32 = try readInt(&buf)
+        return Data(try readBytes(&buf, count: Int(len)))
+    }
+
+    public static func write(_ value: Data, into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        writeBytes(&buf, value)
+    }
+}
+
 
 
 
 /**
- * Rust-backed [`BridgeContext`] client exported to Swift and Kotlin via UniFFI.
+ * Rust-backed [`Context`] client exported to Swift, Kotlin, and Dart.
+ *
+ * Backed by [`BridgeContext`] on mobile Wasm/WebView targets, [`LocalContext`](microsandbox::LocalContext)
+ * on desktop targets (`--features local`), or [`RemoteContext`](microsandbox::RemoteContext)
+ * for Managed Cloud (`--features cloud`).
  */
 public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
 
     /**
-     * Build, validate, and create a sandbox through `sdk/rust` [`BridgeContext`].
+     * Build, validate, and create a sandbox through `sdk/rust`.
      */
     func createSandbox(specJson: String) throws  -> String
 
@@ -495,9 +573,89 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
     func createVolume(specJson: String) throws  -> String
 
     /**
+     * Stop and remove a sandbox in one operation.
+     */
+    func destroySandbox(name: String) throws
+
+    /**
+     * Execute the sandbox's default OCI entrypoint/CMD and return JSON output.
+     */
+    func execDefaultSandbox(name: String, optionsJson: String?) throws  -> String
+
+    /**
+     * Execute a command inside a sandbox and return JSON `{ status, stdoutBase64, stderrBase64 }`.
+     */
+    func execSandbox(name: String, cmd: String, optionsJson: String?) throws  -> String
+
+    /**
+     * Copy a file within the guest.
+     */
+    func fsCopy(name: String, from: String, to: String) throws
+
+    /**
+     * Copy a host file into the guest.
+     */
+    func fsCopyFromHost(name: String, hostPath: String, guestPath: String) throws
+
+    /**
+     * Copy a guest file to the host.
+     */
+    func fsCopyToHost(name: String, guestPath: String, hostPath: String) throws
+
+    /**
+     * Check whether a guest path exists.
+     */
+    func fsExists(name: String, path: String) throws  -> Bool
+
+    /**
+     * List a guest directory and return a JSON array of entries.
+     */
+    func fsList(name: String, path: String) throws  -> String
+
+    /**
+     * Create a guest directory.
+     */
+    func fsMkdir(name: String, path: String) throws
+
+    /**
+     * Read a guest file and return `{ "dataBase64": "..." }`.
+     */
+    func fsRead(name: String, path: String) throws  -> String
+
+    /**
+     * Remove a guest file.
+     */
+    func fsRemove(name: String, path: String) throws
+
+    /**
+     * Remove a guest directory.
+     */
+    func fsRemoveDir(name: String, path: String) throws
+
+    /**
+     * Rename a file or directory within the guest.
+     */
+    func fsRename(name: String, from: String, to: String) throws
+
+    /**
+     * Stat a guest path and return JSON metadata.
+     */
+    func fsStat(name: String, path: String) throws  -> String
+
+    /**
+     * Write base64-encoded bytes to a guest file.
+     */
+    func fsWrite(name: String, path: String, dataBase64: String) throws
+
+    /**
      * Look up a sandbox by name via `sdk/rust`.
      */
     func getSandbox(name: String) throws  -> String
+
+    /**
+     * Look up a named snapshot history and return JSON `SnapshotMetadata`.
+     */
+    func getSnapshot(name: String) throws  -> String
 
     /**
      * Look up a named volume via `sdk/rust`.
@@ -505,14 +663,39 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
     func getVolume(name: String) throws  -> String
 
     /**
+     * Inspect a detached job and return JSON `JobInfo`.
+     */
+    func inspectJob(sandboxName: String, jobId: String) throws  -> String
+
+    /**
+     * Read retained logs for a detached job and return a JSON array of `JobLogEntry`.
+     */
+    func jobLogs(sandboxName: String, jobId: String, optionsJson: String?) throws  -> String
+
+    /**
+     * Send SIGKILL to a detached job.
+     */
+    func killJob(sandboxName: String, jobId: String) throws
+
+    /**
      * Force-kill a sandbox by name.
      */
     func killSandbox(name: String) throws
 
     /**
-     * List sandboxes via `sdk/rust`.
+     * List detached jobs inside a sandbox and return JSON `JobPage`.
+     */
+    func listJobs(sandboxName: String, includeAll: Bool, limit: UInt32, cursor: String?) throws  -> String
+
+    /**
+     * List sandboxes via `sdk/rust`, returning `{ "items": [SandboxInfo, ...], "nextCursor": ... }`.
      */
     func listSandboxes() throws  -> String
+
+    /**
+     * List snapshot histories and return `{ "items": [SnapshotMetadata, ...] }`.
+     */
+    func listSnapshots() throws  -> String
 
     /**
      * List named volumes via `sdk/rust`.
@@ -525,9 +708,34 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
     func removeSandbox(name: String) throws
 
     /**
+     * Remove a named snapshot history.
+     */
+    func removeSnapshot(name: String) throws
+
+    /**
      * Remove a named volume via `sdk/rust`.
      */
     func removeVolume(name: String) throws
+
+    /**
+     * Restore a sandbox from a snapshot name, ID, or path with optional JSON overrides.
+     */
+    func restoreSnapshot(snapshot: String, overridesJson: String?) throws  -> String
+
+    /**
+     * Inspect a sandbox's persisted/active configuration and return portable JSON `SandboxConfig`.
+     */
+    func sandboxConfig(name: String) throws  -> String
+
+    /**
+     * Fork a sandbox into a new independent sibling sandbox.
+     */
+    func sandboxFork(name: String, newName: String) throws  -> String
+
+    /**
+     * Inspect a sandbox by name and return JSON `SandboxInfo`.
+     */
+    func sandboxInfo(name: String) throws  -> String
 
     /**
      * Fetch sandbox log entries via `sdk/rust`.
@@ -540,6 +748,58 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
     func sandboxMetrics(name: String) throws  -> String
 
     /**
+     * Apply a live or next-start modification patch to a sandbox.
+     */
+    func sandboxModify(name: String, optionsJson: String) throws  -> String
+
+    /**
+     * Ping a running sandbox and return JSON `{ latencyMs }`.
+     */
+    func sandboxPing(name: String) throws  -> String
+
+    /**
+     * Capture a named snapshot for a sandbox and return JSON `SnapshotMetadata`.
+     */
+    func sandboxSnapshot(name: String, group: String, optionsJson: String?) throws  -> String
+
+    /**
+     * Return the live sandbox status string (e.g. `"running"`, `"stopped"`).
+     */
+    func sandboxStatus(name: String) throws  -> String
+
+    /**
+     * Capture a full snapshot and stop the sandbox (suspend).
+     */
+    func sandboxSuspend(name: String, snapshotId: String?) throws  -> String
+
+    /**
+     * Reset a running sandbox's idle timer.
+     */
+    func sandboxTouch(name: String) throws
+
+    /**
+     * Execute a shell script inside a sandbox and return JSON output.
+     */
+    func shellSandbox(name: String, script: String) throws  -> String
+
+    /**
+     * Send a POSIX signal to a detached job.
+     */
+    func signalJob(sandboxName: String, jobId: String, signal: Int32) throws
+
+    /**
+     * Execute a command inside a sandbox over a native in-process SSH session.
+     *
+     * Pass `inactivity_timeout_secs: Some(0)` to disable the inactivity timeout.
+     */
+    func sshExec(name: String, command: String, inactivityTimeoutSecs: UInt64?) throws  -> String
+
+    /**
+     * Start a detached background job inside a sandbox and return JSON `JobInfo`.
+     */
+    func startJob(sandboxName: String, cmd: String, optionsJson: String?) throws  -> String
+
+    /**
      * Start an existing stopped sandbox by name.
      */
     func startSandbox(name: String) throws  -> String
@@ -549,9 +809,18 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
      */
     func stopSandbox(name: String) throws
 
+    /**
+     * Wait for a detached job to finish and return JSON `JobExit`.
+     */
+    func waitJob(sandboxName: String, jobId: String) throws  -> String
+
 }
 /**
- * Rust-backed [`BridgeContext`] client exported to Swift and Kotlin via UniFFI.
+ * Rust-backed [`Context`] client exported to Swift, Kotlin, and Dart.
+ *
+ * Backed by [`BridgeContext`] on mobile Wasm/WebView targets, [`LocalContext`](microsandbox::LocalContext)
+ * on desktop targets (`--features local`), or [`RemoteContext`](microsandbox::RemoteContext)
+ * for Managed Cloud (`--features cloud`).
  */
 open class NativeBridgeClient: NativeBridgeClientProtocol, @unchecked Sendable {
     fileprivate let pointer: UnsafeMutableRawPointer!
@@ -614,10 +883,33 @@ public convenience init(transport: NativeBridgeTransport)throws  {
     }
 
 
+    /**
+     * Construct a Managed Cloud [`RemoteContext`](microsandbox::RemoteContext) client.
+     */
+public static func newCloud(optionsJson: String?)throws  -> NativeBridgeClient  {
+    return try  FfiConverterTypeNativeBridgeClient_lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_constructor_nativebridgeclient_new_cloud(
+        FfiConverterOptionString.lower(optionsJson),$0
+    )
+})
+}
+
+    /**
+     * Construct a desktop [`LocalContext`](microsandbox::LocalContext) client
+     * backed by `msb` (`libkrun` KVM/HVF/WHP by default, or `unkernel`).
+     */
+public static func newLocal(optionsJson: String?)throws  -> NativeBridgeClient  {
+    return try  FfiConverterTypeNativeBridgeClient_lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_constructor_nativebridgeclient_new_local(
+        FfiConverterOptionString.lower(optionsJson),$0
+    )
+})
+}
+
 
 
     /**
-     * Build, validate, and create a sandbox through `sdk/rust` [`BridgeContext`].
+     * Build, validate, and create a sandbox through `sdk/rust`.
      */
 open func createSandbox(specJson: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
@@ -639,11 +931,198 @@ open func createVolume(specJson: String)throws  -> String  {
 }
 
     /**
+     * Stop and remove a sandbox in one operation.
+     */
+open func destroySandbox(name: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_destroy_sandbox(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+}
+}
+
+    /**
+     * Execute the sandbox's default OCI entrypoint/CMD and return JSON output.
+     */
+open func execDefaultSandbox(name: String, optionsJson: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_exec_default_sandbox(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterOptionString.lower(optionsJson),$0
+    )
+})
+}
+
+    /**
+     * Execute a command inside a sandbox and return JSON `{ status, stdoutBase64, stderrBase64 }`.
+     */
+open func execSandbox(name: String, cmd: String, optionsJson: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_exec_sandbox(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(cmd),
+        FfiConverterOptionString.lower(optionsJson),$0
+    )
+})
+}
+
+    /**
+     * Copy a file within the guest.
+     */
+open func fsCopy(name: String, from: String, to: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_copy(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(from),
+        FfiConverterString.lower(to),$0
+    )
+}
+}
+
+    /**
+     * Copy a host file into the guest.
+     */
+open func fsCopyFromHost(name: String, hostPath: String, guestPath: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_copy_from_host(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(hostPath),
+        FfiConverterString.lower(guestPath),$0
+    )
+}
+}
+
+    /**
+     * Copy a guest file to the host.
+     */
+open func fsCopyToHost(name: String, guestPath: String, hostPath: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_copy_to_host(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(guestPath),
+        FfiConverterString.lower(hostPath),$0
+    )
+}
+}
+
+    /**
+     * Check whether a guest path exists.
+     */
+open func fsExists(name: String, path: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_exists(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(path),$0
+    )
+})
+}
+
+    /**
+     * List a guest directory and return a JSON array of entries.
+     */
+open func fsList(name: String, path: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_list(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(path),$0
+    )
+})
+}
+
+    /**
+     * Create a guest directory.
+     */
+open func fsMkdir(name: String, path: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_mkdir(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(path),$0
+    )
+}
+}
+
+    /**
+     * Read a guest file and return `{ "dataBase64": "..." }`.
+     */
+open func fsRead(name: String, path: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_read(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(path),$0
+    )
+})
+}
+
+    /**
+     * Remove a guest file.
+     */
+open func fsRemove(name: String, path: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_remove(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(path),$0
+    )
+}
+}
+
+    /**
+     * Remove a guest directory.
+     */
+open func fsRemoveDir(name: String, path: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_remove_dir(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(path),$0
+    )
+}
+}
+
+    /**
+     * Rename a file or directory within the guest.
+     */
+open func fsRename(name: String, from: String, to: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_rename(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(from),
+        FfiConverterString.lower(to),$0
+    )
+}
+}
+
+    /**
+     * Stat a guest path and return JSON metadata.
+     */
+open func fsStat(name: String, path: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_stat(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(path),$0
+    )
+})
+}
+
+    /**
+     * Write base64-encoded bytes to a guest file.
+     */
+open func fsWrite(name: String, path: String, dataBase64: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_write(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(path),
+        FfiConverterString.lower(dataBase64),$0
+    )
+}
+}
+
+    /**
      * Look up a sandbox by name via `sdk/rust`.
      */
 open func getSandbox(name: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
     uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_sandbox(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+})
+}
+
+    /**
+     * Look up a named snapshot history and return JSON `SnapshotMetadata`.
+     */
+open func getSnapshot(name: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_snapshot(self.uniffiClonePointer(),
         FfiConverterString.lower(name),$0
     )
 })
@@ -661,6 +1140,42 @@ open func getVolume(name: String)throws  -> String  {
 }
 
     /**
+     * Inspect a detached job and return JSON `JobInfo`.
+     */
+open func inspectJob(sandboxName: String, jobId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_inspect_job(self.uniffiClonePointer(),
+        FfiConverterString.lower(sandboxName),
+        FfiConverterString.lower(jobId),$0
+    )
+})
+}
+
+    /**
+     * Read retained logs for a detached job and return a JSON array of `JobLogEntry`.
+     */
+open func jobLogs(sandboxName: String, jobId: String, optionsJson: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_job_logs(self.uniffiClonePointer(),
+        FfiConverterString.lower(sandboxName),
+        FfiConverterString.lower(jobId),
+        FfiConverterOptionString.lower(optionsJson),$0
+    )
+})
+}
+
+    /**
+     * Send SIGKILL to a detached job.
+     */
+open func killJob(sandboxName: String, jobId: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_kill_job(self.uniffiClonePointer(),
+        FfiConverterString.lower(sandboxName),
+        FfiConverterString.lower(jobId),$0
+    )
+}
+}
+
+    /**
      * Force-kill a sandbox by name.
      */
 open func killSandbox(name: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
@@ -671,11 +1186,35 @@ open func killSandbox(name: String)throws   {try rustCallWithError(FfiConverterT
 }
 
     /**
-     * List sandboxes via `sdk/rust`.
+     * List detached jobs inside a sandbox and return JSON `JobPage`.
+     */
+open func listJobs(sandboxName: String, includeAll: Bool, limit: UInt32, cursor: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_jobs(self.uniffiClonePointer(),
+        FfiConverterString.lower(sandboxName),
+        FfiConverterBool.lower(includeAll),
+        FfiConverterUInt32.lower(limit),
+        FfiConverterOptionString.lower(cursor),$0
+    )
+})
+}
+
+    /**
+     * List sandboxes via `sdk/rust`, returning `{ "items": [SandboxInfo, ...], "nextCursor": ... }`.
      */
 open func listSandboxes()throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
     uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_sandboxes(self.uniffiClonePointer(),$0
+    )
+})
+}
+
+    /**
+     * List snapshot histories and return `{ "items": [SnapshotMetadata, ...] }`.
+     */
+open func listSnapshots()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_snapshots(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -701,6 +1240,16 @@ open func removeSandbox(name: String)throws   {try rustCallWithError(FfiConverte
 }
 
     /**
+     * Remove a named snapshot history.
+     */
+open func removeSnapshot(name: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_snapshot(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+}
+}
+
+    /**
      * Remove a named volume via `sdk/rust`.
      */
 open func removeVolume(name: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
@@ -708,6 +1257,52 @@ open func removeVolume(name: String)throws   {try rustCallWithError(FfiConverter
         FfiConverterString.lower(name),$0
     )
 }
+}
+
+    /**
+     * Restore a sandbox from a snapshot name, ID, or path with optional JSON overrides.
+     */
+open func restoreSnapshot(snapshot: String, overridesJson: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_restore_snapshot(self.uniffiClonePointer(),
+        FfiConverterString.lower(snapshot),
+        FfiConverterOptionString.lower(overridesJson),$0
+    )
+})
+}
+
+    /**
+     * Inspect a sandbox's persisted/active configuration and return portable JSON `SandboxConfig`.
+     */
+open func sandboxConfig(name: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_config(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+})
+}
+
+    /**
+     * Fork a sandbox into a new independent sibling sandbox.
+     */
+open func sandboxFork(name: String, newName: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_fork(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(newName),$0
+    )
+})
+}
+
+    /**
+     * Inspect a sandbox by name and return JSON `SandboxInfo`.
+     */
+open func sandboxInfo(name: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_info(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+})
 }
 
     /**
@@ -735,6 +1330,127 @@ open func sandboxMetrics(name: String)throws  -> String  {
 }
 
     /**
+     * Apply a live or next-start modification patch to a sandbox.
+     */
+open func sandboxModify(name: String, optionsJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_modify(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(optionsJson),$0
+    )
+})
+}
+
+    /**
+     * Ping a running sandbox and return JSON `{ latencyMs }`.
+     */
+open func sandboxPing(name: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_ping(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+})
+}
+
+    /**
+     * Capture a named snapshot for a sandbox and return JSON `SnapshotMetadata`.
+     */
+open func sandboxSnapshot(name: String, group: String, optionsJson: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_snapshot(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(group),
+        FfiConverterOptionString.lower(optionsJson),$0
+    )
+})
+}
+
+    /**
+     * Return the live sandbox status string (e.g. `"running"`, `"stopped"`).
+     */
+open func sandboxStatus(name: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_status(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+})
+}
+
+    /**
+     * Capture a full snapshot and stop the sandbox (suspend).
+     */
+open func sandboxSuspend(name: String, snapshotId: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_suspend(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterOptionString.lower(snapshotId),$0
+    )
+})
+}
+
+    /**
+     * Reset a running sandbox's idle timer.
+     */
+open func sandboxTouch(name: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_touch(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+}
+}
+
+    /**
+     * Execute a shell script inside a sandbox and return JSON output.
+     */
+open func shellSandbox(name: String, script: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_shell_sandbox(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(script),$0
+    )
+})
+}
+
+    /**
+     * Send a POSIX signal to a detached job.
+     */
+open func signalJob(sandboxName: String, jobId: String, signal: Int32)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_signal_job(self.uniffiClonePointer(),
+        FfiConverterString.lower(sandboxName),
+        FfiConverterString.lower(jobId),
+        FfiConverterInt32.lower(signal),$0
+    )
+}
+}
+
+    /**
+     * Execute a command inside a sandbox over a native in-process SSH session.
+     *
+     * Pass `inactivity_timeout_secs: Some(0)` to disable the inactivity timeout.
+     */
+open func sshExec(name: String, command: String, inactivityTimeoutSecs: UInt64?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_ssh_exec(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(command),
+        FfiConverterOptionUInt64.lower(inactivityTimeoutSecs),$0
+    )
+})
+}
+
+    /**
+     * Start a detached background job inside a sandbox and return JSON `JobInfo`.
+     */
+open func startJob(sandboxName: String, cmd: String, optionsJson: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_start_job(self.uniffiClonePointer(),
+        FfiConverterString.lower(sandboxName),
+        FfiConverterString.lower(cmd),
+        FfiConverterOptionString.lower(optionsJson),$0
+    )
+})
+}
+
+    /**
      * Start an existing stopped sandbox by name.
      */
 open func startSandbox(name: String)throws  -> String  {
@@ -753,6 +1469,18 @@ open func stopSandbox(name: String)throws   {try rustCallWithError(FfiConverterT
         FfiConverterString.lower(name),$0
     )
 }
+}
+
+    /**
+     * Wait for a detached job to finish and return JSON `JobExit`.
+     */
+open func waitJob(sandboxName: String, jobId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_wait_job(self.uniffiClonePointer(),
+        FfiConverterString.lower(sandboxName),
+        FfiConverterString.lower(jobId),$0
+    )
+})
 }
 
 
@@ -1013,6 +1741,438 @@ public func FfiConverterTypeNativeBridgeTransport_lower(_ value: NativeBridgeTra
 
 
 
+
+
+/**
+ * Foreign callback implemented by Swift / Kotlin to receive L2 Ethernet frames
+ * emitted by `SmoltcpNetwork` for delivery to `unkernel`'s `kwnet` device.
+ */
+public protocol NativeNetworkFrameSink: AnyObject, Sendable {
+
+    /**
+     * Deliver one batch of raw L2 Ethernet frames to the guest NIC.
+     */
+    func onRxFrames(frames: [Data])
+
+}
+/**
+ * Foreign callback implemented by Swift / Kotlin to receive L2 Ethernet frames
+ * emitted by `SmoltcpNetwork` for delivery to `unkernel`'s `kwnet` device.
+ */
+open class NativeNetworkFrameSinkImpl: NativeNetworkFrameSink, @unchecked Sendable {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_microsandbox_uniffi_fn_clone_nativenetworkframesink(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_microsandbox_uniffi_fn_free_nativenetworkframesink(pointer, $0) }
+    }
+
+
+
+
+    /**
+     * Deliver one batch of raw L2 Ethernet frames to the guest NIC.
+     */
+open func onRxFrames(frames: [Data])  {try! rustCall() {
+    uniffi_microsandbox_uniffi_fn_method_nativenetworkframesink_on_rx_frames(self.uniffiClonePointer(),
+        FfiConverterSequenceData.lower(frames),$0
+    )
+}
+}
+
+
+}
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceNativeNetworkFrameSink {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // This creates 1-element array, since this seems to be the only way to construct a const
+    // pointer that we can pass to the Rust code.
+    static let vtable: [UniffiVTableCallbackInterfaceNativeNetworkFrameSink] = [UniffiVTableCallbackInterfaceNativeNetworkFrameSink(
+        onRxFrames: { (
+            uniffiHandle: UInt64,
+            frames: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeNativeNetworkFrameSink.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onRxFrames(
+                     frames: try FfiConverterSequenceData.lift(frames)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            let result = try? FfiConverterTypeNativeNetworkFrameSink.handleMap.remove(handle: uniffiHandle)
+            if result == nil {
+                print("Uniffi callback interface NativeNetworkFrameSink: handle missing in uniffiFree")
+            }
+        }
+    )]
+}
+
+private func uniffiCallbackInitNativeNetworkFrameSink() {
+    uniffi_microsandbox_uniffi_fn_init_callback_vtable_nativenetworkframesink(UniffiCallbackInterfaceNativeNetworkFrameSink.vtable)
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeNetworkFrameSink: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<NativeNetworkFrameSink>()
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = NativeNetworkFrameSink
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> NativeNetworkFrameSink {
+        return NativeNetworkFrameSinkImpl(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: NativeNetworkFrameSink) -> UnsafeMutableRawPointer {
+        guard let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: handleMap.insert(obj: value))) else {
+            fatalError("Cast to UnsafeMutableRawPointer failed")
+        }
+        return ptr
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeNetworkFrameSink {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: NativeNetworkFrameSink, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeNetworkFrameSink_lift(_ pointer: UnsafeMutableRawPointer) throws -> NativeNetworkFrameSink {
+    return try FfiConverterTypeNativeNetworkFrameSink.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeNetworkFrameSink_lower(_ value: NativeNetworkFrameSink) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeNativeNetworkFrameSink.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Stateful host networking session wrapping [`SmoltcpNetwork`] over raw L2 frames.
+ *
+ * Dropping or calling [`shutdown`](Self::shutdown) stops the RX pump thread and tears down
+ * the underlying smoltcp poll loop and upstream sockets cleanly.
+ */
+public protocol NativeNetworkSessionProtocol: AnyObject, Sendable {
+
+    /**
+     * Return JSON guest bootstrap metadata (`mac`, `mtu`, `ipv4`, `ipv6`, `hostAlias`,
+     * `caCertPem`, `hostCasCertPem`, and `secretEnv` placeholders).
+     */
+    func guestBootstrapJson()  -> String
+
+    /**
+     * Submit one raw L2 Ethernet frame sent by the guest NIC.
+     */
+    func pushTxFrame(frame: Data)
+
+    /**
+     * Submit a batch of raw L2 Ethernet frames sent by the guest NIC.
+     */
+    func pushTxFrames(frames: [Data])
+
+    /**
+     * Stop substituting a configured secret for future guest connections.
+     */
+    func removeSecret(name: String)
+
+    /**
+     * Rotate the real value of an existing secret for future guest connections.
+     */
+    func rotateSecret(name: String, value: String) throws
+
+    /**
+     * Replace the allowed host list of an existing secret for future guest connections.
+     */
+    func setSecretAllowedHosts(name: String, hosts: [String]) throws
+
+    /**
+     * Stop the RX pump and tear down `SmoltcpNetwork` and its sockets.
+     */
+    func shutdown()
+
+}
+/**
+ * Stateful host networking session wrapping [`SmoltcpNetwork`] over raw L2 frames.
+ *
+ * Dropping or calling [`shutdown`](Self::shutdown) stops the RX pump thread and tears down
+ * the underlying smoltcp poll loop and upstream sockets cleanly.
+ */
+open class NativeNetworkSession: NativeNetworkSessionProtocol, @unchecked Sendable {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_microsandbox_uniffi_fn_clone_nativenetworksession(self.pointer, $0) }
+    }
+    /**
+     * Create and start an in-process `SmoltcpNetwork` from portable `network` JSON.
+     */
+public convenience init(networkConfigJson: String, sink: NativeNetworkFrameSink)throws  {
+    let pointer =
+        try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_constructor_nativenetworksession_new(
+        FfiConverterString.lower(networkConfigJson),
+        FfiConverterTypeNativeNetworkFrameSink_lower(sink),$0
+    )
+}
+    self.init(unsafeFromRawPointer: pointer)
+}
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_microsandbox_uniffi_fn_free_nativenetworksession(pointer, $0) }
+    }
+
+
+
+
+    /**
+     * Return JSON guest bootstrap metadata (`mac`, `mtu`, `ipv4`, `ipv6`, `hostAlias`,
+     * `caCertPem`, `hostCasCertPem`, and `secretEnv` placeholders).
+     */
+open func guestBootstrapJson() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_microsandbox_uniffi_fn_method_nativenetworksession_guest_bootstrap_json(self.uniffiClonePointer(),$0
+    )
+})
+}
+
+    /**
+     * Submit one raw L2 Ethernet frame sent by the guest NIC.
+     */
+open func pushTxFrame(frame: Data)  {try! rustCall() {
+    uniffi_microsandbox_uniffi_fn_method_nativenetworksession_push_tx_frame(self.uniffiClonePointer(),
+        FfiConverterData.lower(frame),$0
+    )
+}
+}
+
+    /**
+     * Submit a batch of raw L2 Ethernet frames sent by the guest NIC.
+     */
+open func pushTxFrames(frames: [Data])  {try! rustCall() {
+    uniffi_microsandbox_uniffi_fn_method_nativenetworksession_push_tx_frames(self.uniffiClonePointer(),
+        FfiConverterSequenceData.lower(frames),$0
+    )
+}
+}
+
+    /**
+     * Stop substituting a configured secret for future guest connections.
+     */
+open func removeSecret(name: String)  {try! rustCall() {
+    uniffi_microsandbox_uniffi_fn_method_nativenetworksession_remove_secret(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+}
+}
+
+    /**
+     * Rotate the real value of an existing secret for future guest connections.
+     */
+open func rotateSecret(name: String, value: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativenetworksession_rotate_secret(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(value),$0
+    )
+}
+}
+
+    /**
+     * Replace the allowed host list of an existing secret for future guest connections.
+     */
+open func setSecretAllowedHosts(name: String, hosts: [String])throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativenetworksession_set_secret_allowed_hosts(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterSequenceString.lower(hosts),$0
+    )
+}
+}
+
+    /**
+     * Stop the RX pump and tear down `SmoltcpNetwork` and its sockets.
+     */
+open func shutdown()  {try! rustCall() {
+    uniffi_microsandbox_uniffi_fn_method_nativenetworksession_shutdown(self.uniffiClonePointer(),$0
+    )
+}
+}
+
+
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeNetworkSession: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = NativeNetworkSession
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> NativeNetworkSession {
+        return NativeNetworkSession(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: NativeNetworkSession) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeNetworkSession {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: NativeNetworkSession, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeNetworkSession_lift(_ pointer: UnsafeMutableRawPointer) throws -> NativeNetworkSession {
+    return try FfiConverterTypeNativeNetworkSession.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeNetworkSession_lower(_ value: NativeNetworkSession) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeNativeNetworkSession.lower(value)
+}
+
+
+
+
 /**
  * Structured errors surfaced across Swift, Kotlin, and Dart FFI boundaries.
  */
@@ -1077,6 +2237,22 @@ public enum NativeBridgeError: Swift.Error {
          */detail: String
     )
     /**
+     * Snapshot was not found.
+     */
+    case SnapshotNotFound(
+        /**
+         * Detailed error message.
+         */detail: String
+    )
+    /**
+     * Snapshot already exists.
+     */
+    case SnapshotAlreadyExists(
+        /**
+         * Detailed error message.
+         */detail: String
+    )
+    /**
      * Operation is unsupported on this backend/platform.
      */
     case Unsupported(
@@ -1129,10 +2305,16 @@ public struct FfiConverterTypeNativeBridgeError: FfiConverterRustBuffer {
         case 7: return .VolumeAlreadyExists(
             detail: try FfiConverterString.read(from: &buf)
             )
-        case 8: return .Unsupported(
+        case 8: return .SnapshotNotFound(
             detail: try FfiConverterString.read(from: &buf)
             )
-        case 9: return .Transport(
+        case 9: return .SnapshotAlreadyExists(
+            detail: try FfiConverterString.read(from: &buf)
+            )
+        case 10: return .Unsupported(
+            detail: try FfiConverterString.read(from: &buf)
+            )
+        case 11: return .Transport(
             detail: try FfiConverterString.read(from: &buf)
             )
 
@@ -1182,13 +2364,23 @@ public struct FfiConverterTypeNativeBridgeError: FfiConverterRustBuffer {
             FfiConverterString.write(detail, into: &buf)
 
 
-        case let .Unsupported(detail):
+        case let .SnapshotNotFound(detail):
             writeInt(&buf, Int32(8))
             FfiConverterString.write(detail, into: &buf)
 
 
-        case let .Transport(detail):
+        case let .SnapshotAlreadyExists(detail):
             writeInt(&buf, Int32(9))
+            FfiConverterString.write(detail, into: &buf)
+
+
+        case let .Unsupported(detail):
+            writeInt(&buf, Int32(10))
+            FfiConverterString.write(detail, into: &buf)
+
+
+        case let .Transport(detail):
+            writeInt(&buf, Int32(11))
             FfiConverterString.write(detail, into: &buf)
 
         }
@@ -1252,6 +2444,30 @@ fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = UInt64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
     typealias SwiftType = Int64?
 
@@ -1272,6 +2488,80 @@ fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
         }
     }
 }
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
+    typealias SwiftType = String?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceData: FfiConverterRustBuffer {
+    typealias SwiftType = [Data]
+
+    public static func write(_ value: [Data], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterData.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Data] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [Data]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterData.read(from: &buf))
+        }
+        return seq
+    }
+}
 /**
  * Validate and build a full `SandboxConfig` JSON through the real `sdk/rust`
  * [`SandboxBuilder`](microsandbox::sandbox::SandboxBuilder).
@@ -1290,6 +2580,46 @@ public func buildVolumeConfigJson(specJson: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
     uniffi_microsandbox_uniffi_fn_func_build_volume_config_json(
         FfiConverterString.lower(specJson),$0
+    )
+})
+}
+/**
+ * Ensure a local runtime is ready, reusing an existing installation or downloading
+ * one on desktop (`local` feature). On mobile builds, returns `{ "bundled": true }`.
+ */
+public func ensureRuntime()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_func_ensure_runtime($0
+    )
+})
+}
+/**
+ * Return whether this build includes the Managed Cloud backend (`RemoteContext`).
+ */
+public func hasCloudRuntime() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_microsandbox_uniffi_fn_func_has_cloud_runtime($0
+    )
+})
+}
+/**
+ * Return whether this build includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`).
+ */
+public func hasLocalRuntime() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_microsandbox_uniffi_fn_func_has_local_runtime($0
+    )
+})
+}
+/**
+ * Return whether the runtime for this platform is installed and ready.
+ *
+ * On desktop builds (`local` feature), checks for a complete `msb` / `libkrunfw`
+ * installation; on mobile builds, returns `true` because the Wasm runtime is bundled.
+ */
+public func isRuntimeInstalled() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_microsandbox_uniffi_fn_func_is_runtime_installed($0
     )
 })
 }
@@ -1343,6 +2673,18 @@ private let initializationResult: InitializationResult = {
     if (uniffi_microsandbox_uniffi_checksum_func_build_volume_config_json() != 20946) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_func_ensure_runtime() != 41036) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_func_has_cloud_runtime() != 15176) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_func_has_local_runtime() != 34911) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_func_is_runtime_installed() != 58990) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_microsandbox_uniffi_checksum_func_sdk_version() != 13987) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1352,22 +2694,85 @@ private let initializationResult: InitializationResult = {
     if (uniffi_microsandbox_uniffi_checksum_func_validate_sandbox_name() != 45198) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_sandbox() != 12938) {
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_sandbox() != 19329) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_volume() != 33281) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_destroy_sandbox() != 29802) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_exec_default_sandbox() != 28879) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_exec_sandbox() != 26526) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_copy() != 3993) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_copy_from_host() != 58590) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_copy_to_host() != 51499) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_exists() != 57910) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_list() != 7852) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_mkdir() != 46790) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_read() != 13488) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_remove() != 51419) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_remove_dir() != 42426) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_rename() != 56748) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_stat() != 55167) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_write() != 26044) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_sandbox() != 58312) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_snapshot() != 22651) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_volume() != 3290) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_inspect_job() != 8279) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_job_logs() != 7742) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_kill_job() != 53695) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_kill_sandbox() != 31397) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_sandboxes() != 1476) {
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_jobs() != 1039) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_sandboxes() != 6894) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_snapshots() != 8911) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_volumes() != 10077) {
@@ -1376,7 +2781,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_sandbox() != 3006) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_snapshot() != 56470) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_volume() != 53564) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_restore_snapshot() != 19790) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_config() != 40685) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_fork() != 32312) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_info() != 22270) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_logs() != 13276) {
@@ -1385,20 +2805,87 @@ private let initializationResult: InitializationResult = {
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_metrics() != 40445) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_modify() != 61263) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_ping() != 47539) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_snapshot() != 59634) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_status() != 17423) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_suspend() != 12629) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_touch() != 3416) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_shell_sandbox() != 58395) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_signal_job() != 42201) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_ssh_exec() != 576) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_start_job() != 58831) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_start_sandbox() != 31050) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_stop_sandbox() != 44267) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_wait_job() != 54318) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgetransport_call() != 9889) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativenetworkframesink_on_rx_frames() != 30762) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_guest_bootstrap_json() != 26667) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_push_tx_frame() != 18285) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_push_tx_frames() != 11611) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_remove_secret() != 32682) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_rotate_secret() != 57299) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_set_secret_allowed_hosts() != 64595) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_shutdown() != 51107) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new() != 10124) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_cloud() != 23848) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_local() != 36230) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_constructor_nativenetworksession_new() != 13042) {
+        return InitializationResult.apiChecksumMismatch
+    }
 
     uniffiCallbackInitNativeBridgeTransport()
+    uniffiCallbackInitNativeNetworkFrameSink()
     return InitializationResult.ok
 }()
 

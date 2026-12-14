@@ -4,7 +4,12 @@ description: Monitor sandbox resource usage
 icon: "chart-line"
 ---
 
-<Tooltip tip="SDK metrics methods and msb metrics are local-only. On our managed cloud, use the dashboard or REST API."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-browser"><Icon icon="globe" size={11} /> Browser</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+  <Tooltip tip="SDK metrics methods and msb metrics are not available on managed cloud; use the dashboard or REST API."><span className="msb-pill msb-pill-note"><Icon icon="cloud" size={11} /> Cloud · dashboard/API <Icon icon="circle-info" size={11} /></span></Tooltip>
+</div>
 
 Query resource usage for a running sandbox: CPU, memory, and more. Get a single point-in-time snapshot, or open a streaming subscription that delivers updates at a fixed interval.
 
@@ -19,6 +24,10 @@ Need continuous shipping to Grafana, Datadog, Prometheus, or any other OTel-comp
 ## Point-in-time
 
 <CodeGroup>
+```bash CLI
+msb metrics worker
+```
+
 ```typescript TypeScript
 const metrics = await sb.metrics();
 console.log(`CPU: ${metrics.cpuPercent.toFixed(1)}%, Mem: ${Math.floor(metrics.memoryBytes / 1024 / 1024)} MB`);
@@ -46,13 +55,31 @@ metrics = sb.metrics.to_h
 puts format("CPU: %.1f%%, Mem: %d MB",
   metrics.fetch("cpu_percent"), metrics.fetch("memory_bytes") / 1024 / 1024)
 ```
+
+```swift Swift
+let metrics = try await sb.metrics()
+print("CPU: \(metrics.cpuPercent)%, Mem: \(metrics.memoryBytes / 1024 / 1024) MB")
+```
+
+```kotlin Kotlin
+val metrics = sb.metrics()
+println("CPU: ${metrics.cpuPercent}%, Mem: ${metrics.memoryBytes / 1024 / 1024} MB")
+```
 </CodeGroup>
 
 ## Streaming
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+</div>
+
 Subscribe to metric updates at a regular interval. Each update arrives as a separate event. Ruby exposes point-in-time metrics only; it does not expose streaming or fleet-wide metrics.
 
 <CodeGroup>
+```bash CLI
+msb metrics --follow --interval 1s
+```
+
 ```typescript TypeScript
 for await (const m of await sb.metricsStream(1000)) {
     console.log(`[${m.timestamp.toISOString()}] CPU: ${m.cpuPercent.toFixed(1)}%`);
@@ -93,6 +120,10 @@ for {
 </CodeGroup>
 
 ## Fleet-wide metrics
+
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+</div>
 
 Get the latest metrics for every running sandbox at once. Useful for dashboards or capacity planning.
 

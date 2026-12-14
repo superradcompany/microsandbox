@@ -1,0 +1,74 @@
+---
+title: Mobile
+description: Diagnose runtime asset bundling, signing, permissions, WebView lifecycle, and memory limits on iOS and Android.
+icon: "mobile"
+---
+
+<Tabs>
+  <Tab title="iOS">
+
+### Runtime assets not found at startup
+
+If `WKWebViewEngine` fails to load or times out during boot, verify that your runtime bundle folder (`WebViewBundle`) is added to the Xcode app target as a **folder reference** (blue folder icon), not a group (yellow folder icon), so relative paths inside the bundle stay intact.
+
+Check that `Bundle.main.url(forResource: "WebViewBundle", withExtension: nil)` returns a non-nil directory containing `index.html`, `runtime.mjs`, `agentd-aarch64`, and your kernel and image files.
+
+### Physical device signing and Developer Mode
+
+To run on a physical iPhone or iPad:
+
+1. Connect the device over USB and trust the Mac.
+2. Enable **Settings → Privacy & Security → Developer Mode** on the device (reboot when prompted).
+3. In Xcode, select your Apple Development team under **Signing & Capabilities** and use a unique Bundle Identifier.
+
+### App memory pressure and backgrounding
+
+iOS aggressively terminates backgrounded apps that hold large memory allocations.
+
+- Keep sandbox memory sized to your workload (for example, `256.mib` for lightweight shells or `512.mib`–`768.mib` for heavier package installs).
+- Suspend active sandboxes with `try await sb.suspend(snapshotId: "primary")` when the app moves to the background, and resume when returning to the foreground.
+
+### Single-vCPU behavior on iOS
+
+On iOS devices where the WebView runs without native WebAssembly JSPI, sandboxes run with a single vCPU (`cpus(1)`). Keep `.cpus(1)` (or let the SDK default) when targeting iOS devices and simulators.
+
+### Outbound network requests fail
+
+- Verify the device has active Wi-Fi or cellular connectivity.
+- If you configured a `NetworkPolicy`, check that the destination domain, IP/CIDR, protocol, and port are allowed by your rules.
+- Ensure you did not pass `.disableNetwork()` when the workload needs internet access.
+
+  </Tab>
+  <Tab title="Android">
+
+### Minimum requirements
+
+- **Android API 26+** (`minSdk = 26`).
+- Up-to-date **Android System WebView** (Chromium-based).
+- `android.permission.INTERNET` in `AndroidManifest.xml` when sandboxes need outbound network access.
+
+### Runtime assets not found
+
+By default, `AndroidWebViewEngine` loads runtime assets from `src/main/assets/msb-runtime/` inside your APK/AAB.
+
+- Confirm `index.html`, `runtime.mjs`, `unkernel.wasm`, `agentd-aarch64`, and any bundled images exist under `src/main/assets/msb-runtime/` (or match your custom `AndroidWebViewEngineConfig(assetPrefix = ...)`).
+- If you store `.erofs` images in app-private storage instead of APK assets, pass `imagesDir = File(filesDir, "images")` in `AndroidWebViewEngineConfig`.
+
+### Native library not found (`UnsatisfiedLinkError`)
+
+Ensure your APK/AAB packages the native libraries for the target ABI (`arm64-v8a` for physical phones and Apple Silicon emulators; `x86_64` for Intel/AMD emulators). Avoid excluding `libmicrosandbox_uniffi.so` in `packagingOptions` or ABI split filters.
+
+### Process killed in the background
+
+Android can terminate background app processes to reclaim memory.
+
+- Call `sb.suspend("primary")` in your Activity or Lifecycle observer (`onStop`) to checkpoint active sandboxes into app-private storage.
+- Restore with `Sandbox.builder("...").resume("primary")` when the user returns.
+
+### Outbound network requests fail
+
+- Confirm `<uses-permission android:name="android.permission.INTERNET" />` is declared in `AndroidManifest.xml`.
+- If you configured a `NetworkPolicy`, check that the destination host, port, and protocol match an allow rule.
+
+  </Tab>
+</Tabs>

@@ -27,6 +27,7 @@ pub fn extract_sni(data: &[u8]) -> Option<String> {
 
 /// Peek at a complete ClientHello without requiring rustls-compatible ciphers
 /// or extensions. Bypass forwards legacy TLS without terminating it.
+#[cfg(any(feature = "engine", test))]
 pub(super) fn parse_client_hello(data: &[u8]) -> Option<ClientHello> {
     parse_client_hello_inner(data, false)
 }

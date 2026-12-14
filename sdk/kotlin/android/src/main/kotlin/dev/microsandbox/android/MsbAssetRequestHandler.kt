@@ -14,7 +14,7 @@ import java.io.RandomAccessFile
 import java.nio.file.Files
 
 /**
- * `WebViewClient` serving bundled `@microsandbox/unkernel` runtime assets and
+ * `WebViewClient` serving bundled `@microsandbox/wasm` runtime assets and
  * local `.erofs` images under `https://msb.local/` with:
  * - Cross-origin isolation headers (`COOP`, `COEP`, `CORP`) so Chromium WebView
  *   enables `crossOriginIsolated`, `SharedArrayBuffer`, and multi-vCPU workers.

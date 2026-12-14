@@ -19,7 +19,7 @@
 //! empty (any-protocol), and likewise for ports. This compresses common
 //! cases like "TCP-or-UDP on 80-or-443 to Public" into a single rule.
 
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 use std::net::{IpAddr, SocketAddr};
 #[cfg(feature = "engine")]
 use std::time::Duration;
@@ -29,10 +29,10 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "engine")]
 use crate::engine::dns::forwarder::{DnsForwarder, DnsForwarderHandle};
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 use crate::netstack::shared::SharedState;
 
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 use super::destination::{matches_cidr, matches_group};
 use super::name::{DomainName, DomainNameError};
 
@@ -278,7 +278,7 @@ pub enum EgressEvaluation {
 
 /// Egress action and the basis of an allow, determined by the same rule walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 pub(crate) struct EgressDecision {
     /// The first matching rule's action, or the egress default.
     pub(crate) action: Action,
@@ -288,7 +288,7 @@ pub(crate) struct EgressDecision {
 
 /// Raw result of the egress rule walk, before the default is applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 enum EgressWalk {
     /// A rule matched and decided.
     Matched(EgressDecision),
@@ -370,7 +370,7 @@ impl NetworkPolicy {
     /// Iterates rules in order, considering only rules where
     /// `direction ∈ {Egress, Any}`. Returns the action from the first
     /// matching rule, or `default_egress` if no rule matches.
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "core")]
     pub fn evaluate_egress(
         &self,
         dst: SocketAddr,
@@ -382,7 +382,7 @@ impl NetworkPolicy {
 
     /// Evaluate an outbound packet using cached DNS and record whether the
     /// winning rule allowed it by hostname.
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "core")]
     pub(crate) fn evaluate_cached_egress(
         &self,
         dst: SocketAddr,
@@ -408,7 +408,7 @@ impl NetworkPolicy {
     /// Evaluate an outbound ICMP packet against the rule list. Like
     /// [`Self::evaluate_egress`] but skips rules with a port filter
     /// (ICMP has no ports).
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "core")]
     pub fn evaluate_egress_ip(
         &self,
         dst: IpAddr,
@@ -452,7 +452,7 @@ impl NetworkPolicy {
     /// [`HostnameSource`] for `Domain` / `DomainSuffix` matching.
     /// Walk order and protocol/port filtering are identical across
     /// sources — only the Domain match predicate varies.
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "core")]
     pub fn evaluate_egress_with_source(
         &self,
         dst: SocketAddr,
@@ -465,7 +465,7 @@ impl NetworkPolicy {
 
     /// Return true when the first matching egress rule is an allow
     /// `Domain` / `DomainSuffix` rule for the supplied hostname source.
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "core")]
     pub fn allows_egress_via_hostname(
         &self,
         dst: SocketAddr,
@@ -507,7 +507,7 @@ impl NetworkPolicy {
     ///
     /// The gateway uses this to decide whether a denied HTTP/HTTPS flow
     /// may be accepted just far enough to answer `403 Forbidden`.
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "core")]
     pub fn egress_denied_by_default(
         &self,
         dst: SocketAddr,
@@ -524,7 +524,7 @@ impl NetworkPolicy {
 
     /// Shared rule walk for the egress public methods. `port = None`
     /// is the ICMP path; rules with a port filter are skipped there.
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "core")]
     fn egress_walk(
         &self,
         addr: IpAddr,
@@ -542,7 +542,7 @@ impl NetworkPolicy {
 
     /// The rule walk itself, keeping "a rule decided" distinct from "fell
     /// through to the default".
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "core")]
     fn egress_walk_outcome(
         &self,
         addr: IpAddr,
@@ -624,7 +624,7 @@ impl NetworkPolicy {
     /// still allow this flow. If not, SYN-time evaluation can deny
     /// immediately instead of deferring only to rediscover the default
     /// deny path after first flight.
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "core")]
     fn deferred_tail_can_allow(
         &self,
         start: usize,
@@ -667,7 +667,7 @@ impl NetworkPolicy {
 
     /// Check whether later rules allow this address without needing a hostname.
     /// A domain deny still needs SNI, so it prevents this shortcut.
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "core")]
     fn deferred_tail_allows_without_hostname(
         &self,
         start: usize,
@@ -716,7 +716,7 @@ impl NetworkPolicy {
     /// matched). `guest_port` is the guest-side listening port; rules'
     /// `ports` filter is matched against `guest_port`, not the peer's
     /// port.
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "core")]
     pub fn evaluate_ingress(
         &self,
         peer: SocketAddr,
@@ -1143,7 +1143,7 @@ fn rule_matches_protocol_and_port(rule: &Rule, protocol: Protocol, port: u16) ->
     true
 }
 
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 fn is_hostname_destination(dest: &Destination) -> bool {
     matches!(dest, Destination::Domain(_) | Destination::DomainSuffix(_))
 }
@@ -1153,7 +1153,7 @@ fn is_hostname_destination(dest: &Destination) -> bool {
 /// The direction filter is applied by the caller (`evaluate_egress` /
 /// `evaluate_ingress`). This function checks only protocol set, port
 /// set, and destination match.
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 fn rule_matches(
     rule: &Rule,
     addr: IpAddr,
@@ -1181,14 +1181,14 @@ fn rule_matches(
 /// `Defer` is reachable only when the source is
 /// [`HostnameSource::Deferred`] and the destination is `Domain` or
 /// `DomainSuffix`.
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 enum DestinationMatch {
     Match,
     NoMatch,
     Defer,
 }
 
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 impl From<bool> for DestinationMatch {
     fn from(matched: bool) -> Self {
         if matched {
@@ -1210,7 +1210,7 @@ impl From<bool> for DestinationMatch {
 /// - Without SNI, use only unexpired DNS answers for the address.
 /// - Before the client sends its hostname, leave the domain decision pending.
 ///   This lets the proxy read SNI and refresh DNS before opening a host socket.
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 fn matches_egress_destination_with_source(
     dest: &Destination,
     action: Action,
@@ -1255,7 +1255,7 @@ fn matches_egress_destination_with_source(
 /// Cache-only destination match used by the ingress evaluator. Ingress
 /// has no SNI concept, so the action-specific egress SNI behavior is
 /// irrelevant here.
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 fn matches_destination(dest: &Destination, addr: IpAddr, shared: &SharedState) -> bool {
     matches!(
         matches_egress_destination_with_source(
@@ -1295,7 +1295,7 @@ fn matches_suffix(hostname: &str, suffix: &str) -> bool {
 // Tests
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(all(test, feature = "engine"))]
+#[cfg(all(test, feature = "core"))]
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::time::Duration;

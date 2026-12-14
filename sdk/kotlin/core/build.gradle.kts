@@ -30,11 +30,11 @@ tasks.test {
 publishing {
     publications {
         create<MavenPublication>("maven") {
-            artifactId = "microsandbox-core"
+            artifactId = "microsandbox-jvm"
             from(components["java"])
             pom {
-                name.set("Microsandbox Core (Kotlin)")
-                description.set("Pure-Kotlin core API, builders, and engine contract for Microsandbox.")
+                name.set("Microsandbox JVM SDK (Kotlin)")
+                description.set("Kotlin JVM desktop/server and Cloud SDK for Microsandbox.")
                 url.set("https://microsandbox.dev")
             }
         }

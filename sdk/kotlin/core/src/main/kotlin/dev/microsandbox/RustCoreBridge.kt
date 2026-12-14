@@ -8,11 +8,30 @@ import uniffi.microsandbox_uniffi.NativeBridgeException
 import uniffi.microsandbox_uniffi.NativeBridgeTransport
 import uniffi.microsandbox_uniffi.buildSandboxConfigJson
 import uniffi.microsandbox_uniffi.buildVolumeConfigJson
+import uniffi.microsandbox_uniffi.ensureRuntime as nativeEnsureRuntime
+import uniffi.microsandbox_uniffi.hasCloudRuntime as nativeHasCloudRuntime
+import uniffi.microsandbox_uniffi.hasLocalRuntime as nativeHasLocalRuntime
+import uniffi.microsandbox_uniffi.isRuntimeInstalled as nativeIsRuntimeInstalled
 import uniffi.microsandbox_uniffi.sdkVersion
 import uniffi.microsandbox_uniffi.validateNetworkPolicyJson
 import uniffi.microsandbox_uniffi.validateSandboxName as nativeValidateSandboxName
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
+
+/** Resolved local runtime paths (`bundled == true` on Android where the Wasm runtime ships in the APK). */
+data class ResolvedRuntime(
+    val msbPath: String?,
+    val libkrunfwPath: String?,
+    val bundled: Boolean,
+)
+
+/** Return `true` if the local runtime is installed (or bundled on Android). */
+fun isRuntimeInstalled(): Boolean = RustCore.isRuntimeInstalled()
+
+/** Reuse an existing desktop runtime or install one if missing; returns `bundled = true` on Android. */
+suspend fun ensureRuntime(): ResolvedRuntime = withContext(Dispatchers.IO) {
+    RustCore.ensureRuntime()
+}
 
 /**
  * Kotlin facade over the compiled `sdk/rust` (`microsandbox-uniffi`) portable core.
@@ -42,6 +61,26 @@ object RustCore {
 
     /** Return the compiled `sdk/rust` (`microsandbox-uniffi`) crate version. */
     fun version(): String = sdkVersion()
+
+    /** Return `true` when this native library includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`). */
+    fun hasLocalRuntime(): Boolean = isAvailable() && nativeHasLocalRuntime()
+
+    /** Return `true` when this native library includes the Managed Cloud backend (`RemoteContext`). */
+    fun hasCloudRuntime(): Boolean = isAvailable() && nativeHasCloudRuntime()
+
+    /** Return `true` when the local runtime is installed (or bundled on Android). */
+    fun isRuntimeInstalled(): Boolean = isAvailable() && nativeIsRuntimeInstalled()
+
+    /** Reuse an existing desktop runtime or install one if missing. */
+    fun ensureRuntime(): ResolvedRuntime {
+        val raw = mapNativeErrors { nativeEnsureRuntime() }
+        val obj = JsonCodec.parseObject(raw)
+        return ResolvedRuntime(
+            msbPath = obj.string("msbPath"),
+            libkrunfwPath = obj.string("libkrunfwPath"),
+            bundled = obj.bool("bundled") ?: false,
+        )
+    }
 
     /** Validate a sandbox name using the canonical `sdk/rust` validator. */
     fun validateSandboxName(name: String) {
@@ -515,6 +554,8 @@ private fun mapNativeError(err: NativeBridgeException): MicrosandboxException {
         is NativeBridgeException.SandboxNotRunning -> SandboxNotRunningException.raw(err.detail, err)
         is NativeBridgeException.VolumeNotFound -> VolumeNotFoundException.raw(err.detail, err)
         is NativeBridgeException.VolumeAlreadyExists -> VolumeAlreadyExistsException.raw(err.detail, err)
+        is NativeBridgeException.SnapshotNotFound -> SnapshotNotFoundException.raw(err.detail, err)
+        is NativeBridgeException.SnapshotAlreadyExists -> SnapshotAlreadyExistsException.raw(err.detail, err)
         is NativeBridgeException.Unsupported -> UnsupportedException(err.detail, err)
         is NativeBridgeException.Transport -> SandboxRuntimeException(err.detail, err)
     }
@@ -529,6 +570,8 @@ private fun mapToNativeError(err: MicrosandboxException): NativeBridgeException 
         MicrosandboxErrorCode.SANDBOX_NOT_RUNNING -> NativeBridgeException.SandboxNotRunning(err.message)
         MicrosandboxErrorCode.VOLUME_NOT_FOUND -> NativeBridgeException.VolumeNotFound(err.message)
         MicrosandboxErrorCode.VOLUME_ALREADY_EXISTS -> NativeBridgeException.VolumeAlreadyExists(err.message)
+        MicrosandboxErrorCode.SNAPSHOT_NOT_FOUND -> NativeBridgeException.SnapshotNotFound(err.message)
+        MicrosandboxErrorCode.SNAPSHOT_ALREADY_EXISTS -> NativeBridgeException.SnapshotAlreadyExists(err.message)
         MicrosandboxErrorCode.UNSUPPORTED, MicrosandboxErrorCode.UNSUPPORTED_OPERATION ->
             NativeBridgeException.Unsupported(err.message)
         else -> NativeBridgeException.Transport(err.message)

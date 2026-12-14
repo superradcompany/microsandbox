@@ -5,8 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 OUT_DIR="${1:-$SCRIPT_DIR/WebViewBundle}"
 
-echo "==> Building @microsandbox/unkernel WebView runtime bundle -> $OUT_DIR"
-node "$REPO_ROOT/packages/unkernel-runtime/scripts/build-webview-bundle.mjs" --out "$OUT_DIR"
+echo "==> Building @microsandbox/wasm WebView runtime bundle -> $OUT_DIR"
+node "$REPO_ROOT/packages/wasm/scripts/build-webview-bundle.mjs" --out "$OUT_DIR"
 
 mkdir -p "$OUT_DIR/images"
 ALPINE_CANDIDATES=(

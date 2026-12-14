@@ -34,6 +34,7 @@ runner = [
     "dep:tempfile",
     "dep:tokio",
     "microsandbox-network?/engine",
+    "microsandbox-network?/krun",
 ]
 download-binaries = ["runner", "microsandbox-filesystem/download-binaries"]
 embed-binaries = ["runner", "microsandbox-filesystem/embed-binaries"]

@@ -1161,7 +1161,7 @@ func TestFFIWireShape_NestedVirt(t *testing.T) {
 }
 
 func TestFFIWireShape_Runtime(t *testing.T) {
-	for _, runtime := range []string{"libkrun", "unkernel", "auto"} {
+	for _, runtime := range []string{"vm", "wasm", "auto"} {
 		got := marshalCreateOptions(t, WithRuntime(runtime))
 		if value, ok := got["runtime"].(string); !ok || value != runtime {
 			t.Fatalf("runtime = %v, want %q", got["runtime"], runtime)

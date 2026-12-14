@@ -32,7 +32,7 @@ pub(crate) const SECRET_HTTP_DENY_MESSAGE: &str = "Request blocked by secret pol
 
 /// Classify a denied first flight as HTTP/1.x, another protocol, or incomplete.
 /// A method prefix alone is not enough to choose a response protocol.
-pub(crate) fn classify_http_request(buf: &[u8]) -> Option<bool> {
+pub fn classify_http_request(buf: &[u8]) -> Option<bool> {
     let mut line = buf;
 
     while let Some(rest) = line.strip_prefix(b"\r\n") {
@@ -89,7 +89,8 @@ pub fn json_http_forbidden_response(message: &str, host: &str) -> Vec<u8> {
 }
 
 /// Build an HTTP/1.1 403 with a stable JSON error for a secret-policy violation.
-pub(crate) fn secret_http_forbidden_response(message: &str, host: &str) -> Vec<u8> {
+/// Build an HTTP/1.1 403 JSON response for a blocked secret placeholder.
+pub fn secret_http_forbidden_response(message: &str, host: &str) -> Vec<u8> {
     forbidden_response("secret_policy_denied", message, host)
 }
 

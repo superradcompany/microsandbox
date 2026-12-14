@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import { createKernel, decodeSnapshot, encodeSnapshot, openDisk, openDistroDisk } from "unkernel";
 
-import { openQcow2Disk } from "../../../packages/unkernel-runtime/dist/node.js";
+import { openQcow2Disk } from "../../../packages/wasm/dist/node.js";
 import { buildAgentdInitrd } from "./initrd.mjs";
 import { serveP9Exports } from "./p9.mjs";
 import { openVmdkExtentDisk } from "./vmdk.mjs";

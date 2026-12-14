@@ -50,7 +50,7 @@ impl<T> BridgeByteStream for T where T: AsyncRead + AsyncWrite + Unpin + Send + 
 /// Host-supplied RPC and byte-stream transport backing [`BridgeContext`].
 ///
 /// Implemented once per host environment:
-/// - Browser `/web` (`wasm-bindgen` driving `@microsandbox/unkernel`)
+/// - Browser `/web` (`wasm-bindgen` driving `@microsandbox/wasm`)
 /// - iOS / macOS (`WKWebViewEngine` via UniFFI)
 /// - Android (`AndroidWebViewEngine` via UniFFI)
 /// - Future native `wakrun` runtime

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'builders.dart';
@@ -116,13 +117,50 @@ class FsMetadata {
       );
 }
 
+/// Result returned when suspending a sandbox to persistent snapshot storage.
+class SuspendResult {
+  final String snapshotId;
+  final int bytes;
+
+  const SuspendResult({required this.snapshotId, required this.bytes});
+
+  factory SuspendResult.fromJson(Map<String, dynamic> json, String fallbackId) => SuspendResult(
+        snapshotId: (json['snapshotId'] as String?) ?? fallbackId,
+        bytes: (json['bytes'] as num?)?.toInt() ?? 0,
+      );
+}
+
 /// Streaming execution event emitted by [ExecHandle].
 class ExecEvent {
   final String kind;
   final Uint8List? data;
   final int? code;
+  final int? pid;
+  final String? message;
 
-  const ExecEvent({required this.kind, this.data, this.code});
+  const ExecEvent({
+    required this.kind,
+    this.data,
+    this.code,
+    this.pid,
+    this.message,
+  });
+
+  bool get isStarted => kind == 'started';
+  bool get isStdout => kind == 'stdout';
+  bool get isStderr => kind == 'stderr';
+  bool get isExited => kind == 'exited';
+  bool get isError => kind == 'error';
+
+  String? get text => data != null ? utf8.decode(data!, allowMalformed: true) : null;
+
+  factory ExecEvent.fromJson(Map<String, dynamic> json) => ExecEvent(
+        kind: (json['kind'] as String?) ?? 'error',
+        data: json['dataBase64'] is String ? base64Decode(json['dataBase64'] as String) : null,
+        code: (json['code'] as num?)?.toInt(),
+        pid: (json['pid'] as num?)?.toInt(),
+        message: json['message'] as String?,
+      );
 }
 
 /// Fluent options builder for `execWith` / `execStreamWith`.
@@ -242,7 +280,8 @@ class VolumeBuilder {
         if (_labels.isNotEmpty) 'labels': _labels,
       };
 
-  Future<Volume> create(WebViewBridgeEngine engine) => engine.createVolume(toJson());
+  Future<Volume> create([WebViewBridgeEngine? engine]) =>
+      (engine ?? Microsandbox.requireDefaultEngine()).createVolume(toJson());
 }
 
 /// Handle to a named Microsandbox volume.

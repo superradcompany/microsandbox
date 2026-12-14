@@ -5,7 +5,11 @@ description: Prepare a local runtime before creating your first sandbox.
 icon: "download"
 ---
 
-Local sandboxes need `msb` and `libkrunfw`. Call the setup helper once at application startup: it reuses an existing runtime or installs one when missing. Sandbox creation does not download it automatically. To use [our managed cloud](/cloud/overview), skip local runtime setup and connect with an API key.
+<Note>
+This page covers desktop and server runtime setup (`msb` and `libkrunfw`), used by the CLI and all desktop SDKs (TypeScript, Rust, Python, Go, Ruby, Swift on macOS/Linux, Kotlin on JVM, and Dart on desktop). Browser and mobile apps bundle the portable Wasm runtime directly; see [Browser](/getting-started/browser) or [Mobile](/getting-started/mobile).
+</Note>
+
+Local desktop and server sandboxes need `msb` and `libkrunfw`. Call the setup helper once at application startup: it reuses an existing runtime or installs one when missing. Sandbox creation does not download it automatically. To use [our managed cloud](/cloud/overview), skip local runtime setup and connect with an API key.
 
 The setup helpers below describe full SDK distributions. Lean local providers exclude the runtime downloader: provision a compatible `msb`/`libkrunfw` pair separately and use runtime discovery. Lean remote providers need neither host runtime file. See [distribution migration](/migrations/v0.8#sdk-distribution-migration) for package selection and Go’s separate FFI setup.
 
@@ -49,6 +53,24 @@ fmt.Println(runtime.MSBPath, runtime.LibkrunfwPath)
 require "microsandbox"
 
 Microsandbox.install unless Microsandbox.installed?
+```
+
+```swift Swift
+import Microsandbox
+
+let runtime = try await ensureRuntime()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.ensureRuntime
+
+val runtime = ensureRuntime()
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final runtime = await ensureRuntime();
 ```
 </CodeGroup>
 
@@ -116,6 +138,28 @@ Microsandbox.install   # Install using the default source and options.
 # Reuse or install if missing:
 Microsandbox.install unless Microsandbox.installed?
 # Ruby does not expose resolve or per-call installation options.
+```
+
+```swift Swift
+import Microsandbox
+
+try await ensureRuntime() // Reuse or install if missing (no-op on iOS).
+isRuntimeInstalled()      // Check availability; returns a Bool.
+```
+
+```kotlin Kotlin
+import dev.microsandbox.ensureRuntime
+import dev.microsandbox.isRuntimeInstalled
+
+ensureRuntime()      // Reuse or install if missing (no-op on Android).
+isRuntimeInstalled() // Check availability; returns a Boolean.
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+await ensureRuntime(); // Reuse or install if missing (no-op on mobile).
+isRuntimeInstalled();  // Check availability; returns a bool.
 ```
 </CodeGroup>
 

@@ -94,7 +94,7 @@ function findAarch64Agentd(explicitPath) {
 function findUnkernelWasm(filename = "unkernel.wasm") {
   const candidates = [
     resolve(repoRoot, `scripts/smoke/unkernel/node_modules/unkernel/dist/${filename}`),
-    resolve(repoRoot, `packages/unkernel-runtime/node_modules/unkernel/dist/${filename}`),
+    resolve(repoRoot, `packages/wasm/node_modules/unkernel/dist/${filename}`),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
@@ -109,7 +109,7 @@ function run(cmd, args, opts = {}) {
 }
 
 function ensureRuntimeBuilt() {
-  const runtimeDir = resolve(repoRoot, "packages/unkernel-runtime");
+  const runtimeDir = resolve(repoRoot, "packages/wasm");
   const runtimeDist = join(runtimeDir, "dist/node.js");
   if (!existsSync(runtimeDist)) {
     console.log("==> Building @microsandbox/unkernel...");
@@ -150,7 +150,7 @@ function main() {
   const wasmPath = findUnkernelWasm("unkernel.wasm");
   if (!wasmPath) {
     throw new Error(
-      "unkernel.wasm not found; run `npm install` in scripts/smoke/unkernel or packages/unkernel-runtime first",
+      "unkernel.wasm not found; run `npm install` in scripts/smoke/unkernel or packages/wasm first",
     );
   }
   const wasm64Path = findUnkernelWasm("unkernel-m64.wasm");

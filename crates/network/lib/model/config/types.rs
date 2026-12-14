@@ -302,8 +302,8 @@ impl ResolvedNetworkConfig {
     }
 
     /// Returns the fully resolved outbound proxy used by the network runtime.
-    #[cfg(feature = "engine")]
-    pub(crate) fn outbound_proxy(&self) -> Option<&ResolvedOutboundProxy> {
+    #[cfg(feature = "core")]
+    pub fn outbound_proxy(&self) -> Option<&ResolvedOutboundProxy> {
         self.outbound_proxy.as_ref()
     }
 

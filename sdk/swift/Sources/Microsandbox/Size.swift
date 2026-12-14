@@ -60,3 +60,11 @@ public enum Size: Sendable {
         Mebibytes(n * 1024 * 1024)
     }
 }
+
+/// Convenience `Int` size properties (`256.mib`, `2.gib`).
+public extension Int {
+    var kib: Mebibytes { Size.kib(self) }
+    var mib: Mebibytes { Size.mib(self) }
+    var gib: Mebibytes { Size.gib(self) }
+    var tib: Mebibytes { Size.tib(self) }
+}

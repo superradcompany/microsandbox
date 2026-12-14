@@ -267,15 +267,15 @@ impl LocalContext {
             tracing::info!(
                 sandbox = %config.spec.name,
                 reason = %reason,
-                "runtime=auto: falling back to unkernel"
+                "runtime=auto: falling back to wasm"
             );
         }
-        config.vm_backend =
-            if resolved_runtime.runtime == microsandbox_protocol::AGENT_BACKEND_UNKERNEL {
-                Some(resolved_runtime.runtime.to_string())
-            } else {
-                None
-            };
+        config.vm_backend = if resolved_runtime.runtime == microsandbox_protocol::AGENT_BACKEND_WASM
+        {
+            Some(resolved_runtime.runtime.to_string())
+        } else {
+            None
+        };
 
         let timing_name = config.spec.name.clone();
         tracing::debug!(
@@ -2840,8 +2840,7 @@ impl LocalContext {
 /// `unkernel` always executes `aarch64` (`linux/arm64`) Linux guests in WebAssembly,
 /// even on `x86_64` Linux and Windows hosts.
 fn target_oci_platform(vm_backend: Option<&str>) -> microsandbox_image::Platform {
-    if vm_backend
-        .is_some_and(|b| b.eq_ignore_ascii_case(microsandbox_protocol::AGENT_BACKEND_UNKERNEL))
+    if vm_backend.is_some_and(|b| b.eq_ignore_ascii_case(microsandbox_protocol::AGENT_BACKEND_WASM))
     {
         microsandbox_image::Platform::new("linux", "arm64")
     } else {
@@ -2850,8 +2849,7 @@ fn target_oci_platform(vm_backend: Option<&str>) -> microsandbox_image::Platform
 }
 
 fn expected_guest_arch(vm_backend: Option<&str>) -> &'static str {
-    if vm_backend
-        .is_some_and(|b| b.eq_ignore_ascii_case(microsandbox_protocol::AGENT_BACKEND_UNKERNEL))
+    if vm_backend.is_some_and(|b| b.eq_ignore_ascii_case(microsandbox_protocol::AGENT_BACKEND_WASM))
     {
         "aarch64"
     } else {

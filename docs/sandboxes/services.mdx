@@ -5,7 +5,9 @@ keywords: ["sandbox services", "public URL", "expose port", "microsandbox cloud"
 icon: "globe"
 ---
 
-<Tooltip tip="Available only on microsandbox cloud; on the local backend, every Service call and msb service command fails with an unsupported error (`ErrCloudOnly` in Go)."><span className="msb-badge-cloud">Cloud-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <Tooltip tip="Available only on microsandbox cloud; on local backends, Service calls fail with an unsupported error."><span className="msb-pill msb-pill-cloud"><Icon icon="cloud" size={11} /> Cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+</div>
 
 A Service gives a sandbox port a public HTTPS URL. Requests to the URL go to the Service's target: one sandbox and port. The URL is `https://<slug>.<domain>` and stays the same when you change the target.
 
@@ -16,6 +18,10 @@ Select a remote destination with `MSB_BACKEND=remote` or a remote profile.
 Start the target sandbox, then create the Service:
 
 <CodeGroup>
+```bash CLI
+msb service create my-app --target my-sandbox:8080
+```
+
 ```typescript TypeScript
 import { Service } from "microsandbox";
 
@@ -56,10 +62,6 @@ target = Microsandbox::ServiceTarget.new("my-sandbox", 8080)
 svc = Microsandbox::Service.create("my-app", target: target)
 puts svc.url
 ```
-
-```bash CLI
-msb service create my-app --target my-sandbox:8080
-```
 </CodeGroup>
 
 Slugs contain 3–63 lowercase letters, digits, and single hyphens, and cannot start or end with a hyphen. Repeating a create with the same slug and target returns the existing Service while it is enabled.
@@ -71,6 +73,12 @@ Service URLs are public, so add authentication in your application when needed.
 A Service is `enabled`, `disabled`, or `detached` (it has no target). Disabling keeps the target. Enabling the Service, or setting a target, turns it back on; the target sandbox must be running.
 
 <CodeGroup>
+```bash CLI
+msb service update my-app --target new-sandbox:8080
+msb service disable my-app
+msb service enable my-app
+```
+
 ```typescript TypeScript
 let svc = await Service.get("my-app");
 svc = await svc.update({ target: { sandbox: "new-sandbox", port: 8080 } });
@@ -114,12 +122,6 @@ svc = svc.update(target: Microsandbox::ServiceTarget.new("new-sandbox", 8080))
 svc = svc.disable
 svc = svc.enable
 ```
-
-```bash CLI
-msb service update my-app --target new-sandbox:8080
-msb service disable my-app
-msb service enable my-app
-```
 </CodeGroup>
 
 Enabling or disabling a detached Service fails with [`service_detached`](/sdk/errors#service-changes); set a target instead.
@@ -160,6 +162,11 @@ When Microsandbox answers instead of your application, the response has an `x-ms
 Get a Service by its slug to read its URL, status, target, and when it was created and last changed. A Service object holds the state from the response that returned it; `refresh` returns a current copy.
 
 <CodeGroup>
+```bash CLI
+msb service inspect my-app
+msb service inspect my-app --format json
+```
+
 ```typescript TypeScript
 let svc = await Service.get("my-app");
 console.log(svc.url, svc.status, svc.updatedAt);
@@ -194,11 +201,6 @@ svc = Microsandbox::Service.get("my-app")
 puts [svc.url, svc.status, svc.updated_at]
 svc = svc.refresh
 ```
-
-```bash CLI
-msb service inspect my-app
-msb service inspect my-app --format json
-```
 </CodeGroup>
 
 ## List Services
@@ -206,6 +208,10 @@ msb service inspect my-app --format json
 Lists are in slug order and include disabled and detached Services. Filter by sandbox to find its Services.
 
 <CodeGroup>
+```bash CLI
+msb service ls --sandbox new-sandbox
+```
+
 ```typescript TypeScript
 const page = await Service.listWith((l) => l.sandbox("new-sandbox"));
 ```
@@ -225,15 +231,15 @@ page, err := m.ListServicesWith(ctx, m.WithServiceListSandbox("new-sandbox"))
 ```ruby Ruby
 page = Microsandbox::Service.list(sandbox: "new-sandbox")
 ```
-
-```bash CLI
-msb service ls --sandbox new-sandbox
-```
 </CodeGroup>
 
 The SDKs return one page at a time: 20 Services by default, up to 100 with a limit. Pass a page's next cursor to get the following page; the last page has none. `msb service ls` lists every Service.
 
 <CodeGroup>
+```bash CLI
+msb service ls --format json
+```
+
 ```typescript TypeScript
 let cursor: string | undefined;
 do {
@@ -298,10 +304,6 @@ loop do
   break unless cursor
 end
 ```
-
-```bash CLI
-msb service ls --format json
-```
 </CodeGroup>
 
 ## Remove a Service
@@ -309,6 +311,10 @@ msb service ls --format json
 Removing a Service releases its slug.
 
 <CodeGroup>
+```bash CLI
+msb service remove my-app
+```
+
 ```typescript TypeScript
 await svc.remove();
 ```
@@ -327,10 +333,6 @@ err := svc.Remove(ctx)
 
 ```ruby Ruby
 svc.remove
-```
-
-```bash CLI
-msb service remove my-app
 ```
 </CodeGroup>
 

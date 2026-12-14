@@ -1,7 +1,7 @@
 package dev.microsandbox
 
 /**
- * Typed error codes matching `@microsandbox/unkernel` (`errors.ts`) and the
+ * Typed error codes matching `@microsandbox/wasm` (`errors.ts`) and the
  * `msb.v1` JSON-RPC bridge contract.
  */
 enum class MicrosandboxErrorCode(val wireCode: String) {

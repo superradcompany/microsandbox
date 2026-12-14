@@ -1,11 +1,13 @@
 //! HTTP CONNECT outbound proxy builders and transport.
 
 use std::fmt;
+#[cfg(feature = "core")]
+use std::io;
 use std::net::AddrParseError;
 #[cfg(feature = "engine")]
-use std::{io, net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 use base64::Engine as _;
 use microsandbox_types::SecretSource;
 use serde::{Deserialize, Serialize};
@@ -25,8 +27,8 @@ use super::types::{
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(feature = "engine")]
-const CONNECT_RESPONSE_HEADER_LIMIT: usize = 8192;
+#[cfg(feature = "core")]
+pub(super) const CONNECT_RESPONSE_HEADER_LIMIT: usize = 8192;
 #[cfg(feature = "engine")]
 const CONNECT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -57,7 +59,7 @@ pub struct HttpConnectProxyBuilder {
 }
 
 /// HTTP CONNECT wire protocol operations.
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 pub(super) struct HttpConnectProtocol;
 
 //--------------------------------------------------------------------------------------------------
@@ -201,7 +203,10 @@ impl HttpConnectProtocol {
             format!("HTTP CONNECT proxy rejected the tunnel with status {status}"),
         ))
     }
+}
 
+#[cfg(feature = "core")]
+impl HttpConnectProtocol {
     /// Builds the CONNECT request.
     ///
     /// Exactly one `Proxy-Authorization: Basic` header is added when credentials
@@ -212,7 +217,7 @@ impl HttpConnectProtocol {
     /// The request is sized exactly and written in a single pass. Growing the
     /// buffer would reallocate and free a block that already holds the token, and
     /// `Zeroizing` only wipes the final allocation.
-    fn build_connect_request(
+    pub(super) fn build_connect_request(
         authority: &str,
         credentials: Option<&ResolvedHttpConnectCredentials>,
     ) -> Zeroizing<String> {
@@ -251,45 +256,6 @@ impl HttpConnectProtocol {
         request
     }
 
-    async fn read_connect_response_status(stream: &mut TcpStream) -> io::Result<u16> {
-        let mut total_header_bytes = 0;
-
-        loop {
-            let mut header = Vec::with_capacity(256);
-            loop {
-                if total_header_bytes >= CONNECT_RESPONSE_HEADER_LIMIT {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "HTTP CONNECT proxy response headers exceeded 8192 bytes",
-                    ));
-                }
-
-                header.push(stream.read_u8().await?);
-                total_header_bytes += 1;
-                if header.ends_with(b"\r\n\r\n") {
-                    break;
-                }
-            }
-
-            let status_end = header
-                .windows(2)
-                .position(|window| window == b"\r\n")
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "HTTP CONNECT proxy returned an invalid status line",
-                    )
-                })?;
-            let status = Self::parse_status_line(&header[..status_end])?;
-
-            if (100..200).contains(&status) && status != 101 {
-                continue;
-            }
-
-            return Ok(status);
-        }
-    }
-
     /// Parses an HTTP/1.x status line and returns its status code.
     ///
     /// Fields are split on ASCII whitespace, so leading whitespace is tolerated
@@ -299,7 +265,7 @@ impl HttpConnectProtocol {
     /// phrase is ignored and may contain spaces, tabs, and valid-UTF-8 non-ASCII
     /// text, but every control byte other than HTAB is rejected anywhere in the
     /// line and the line must be valid UTF-8.
-    fn parse_status_line(status_line: &[u8]) -> io::Result<u16> {
+    pub(super) fn parse_status_line(status_line: &[u8]) -> io::Result<u16> {
         if status_line
             .iter()
             .any(|b| b.is_ascii_control() && *b != b'\t')
@@ -347,6 +313,48 @@ impl HttpConnectProtocol {
                 "HTTP CONNECT proxy returned an invalid status code",
             )
         })
+    }
+}
+
+#[cfg(feature = "engine")]
+impl HttpConnectProtocol {
+    async fn read_connect_response_status(stream: &mut TcpStream) -> io::Result<u16> {
+        let mut total_header_bytes = 0;
+
+        loop {
+            let mut header = Vec::with_capacity(256);
+            loop {
+                if total_header_bytes >= CONNECT_RESPONSE_HEADER_LIMIT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP CONNECT proxy response headers exceeded 8192 bytes",
+                    ));
+                }
+
+                header.push(stream.read_u8().await?);
+                total_header_bytes += 1;
+                if header.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+
+            let status_end = header
+                .windows(2)
+                .position(|window| window == b"\r\n")
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP CONNECT proxy returned an invalid status line",
+                    )
+                })?;
+            let status = Self::parse_status_line(&header[..status_end])?;
+
+            if (100..200).contains(&status) && status != 101 {
+                continue;
+            }
+
+            return Ok(status);
+        }
     }
 }
 

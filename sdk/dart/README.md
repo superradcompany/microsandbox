@@ -1,6 +1,6 @@
 # Microsandbox Dart / Flutter SDK (`microsandbox`)
 
-Dart and Flutter SDK backed by the portable **`sdk/rust`** core (`sdk/uniffi` -> `libmicrosandbox_uniffi` via `dart:ffi`, **0 KB extra native binary size** over the Swift/Kotlin artifacts) and the shared **`msb.v1`** WebView runtime (`@microsandbox/unkernel`).
+Dart and Flutter SDK backed by the portable **`sdk/rust`** core (`sdk/uniffi` -> `libmicrosandbox_uniffi` via `dart:ffi`, **0 KB extra native binary size** over the Swift/Kotlin artifacts) and the shared **`msb.v1`** WebView runtime (`@microsandbox/wasm`).
 
 ## Architecture
 

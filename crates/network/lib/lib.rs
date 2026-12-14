@@ -14,7 +14,7 @@
     clippy::manual_c_str_literals
 )]
 
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 mod engine;
 #[cfg(feature = "intercept-identity")]
 #[doc(hidden)]
@@ -22,10 +22,12 @@ pub mod identity;
 mod model;
 pub mod proxy;
 
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 pub(crate) use engine::addr;
+#[cfg(feature = "core")]
+pub use engine::{http_deny, netstack};
 #[cfg(feature = "engine")]
-pub use engine::{http_deny, icmp, netstack, network, ports, tcp, udp};
+pub use engine::{icmp, network, ports, tcp, udp};
 pub use model::{config, dns, policy, secrets, tls};
 
 //--------------------------------------------------------------------------------------------------
@@ -36,7 +38,7 @@ pub use model::{config, dns, policy, secrets, tls};
 ///
 /// The host-side DNS interceptor matches guest queries against this
 /// name, and agentd writes the same name into `/etc/hosts`.
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 pub(crate) const HOST_ALIAS: &str = "host.microsandbox.internal";
 
 //--------------------------------------------------------------------------------------------------
@@ -45,6 +47,21 @@ pub(crate) const HOST_ALIAS: &str = "host.microsandbox.internal";
 
 #[doc(hidden)]
 pub use config::ResolvedNetworkConfig;
+#[cfg(feature = "core")]
+pub use engine::dns::common::filter::{is_private_ip, is_private_ipv4, is_private_ipv6};
+#[cfg(feature = "core")]
+pub use engine::dns::wire_codec::{
+    DNS_TYPE_A, DNS_TYPE_AAAA, DnsWireResponse, build_dns_query, parse_dns_ip_answers,
+};
+#[cfg(feature = "core")]
+pub use engine::rate_limit::RateLimiter;
+#[cfg(feature = "core")]
+pub use engine::tls::sni::extract_sni;
+#[cfg(feature = "core")]
+pub use proxy::handshake::{
+    ProxyHandshake, ProxyHandshakeOutcome, ProxyHandshakeTarget, decode_socks5_udp_datagram,
+    encode_socks5_udp_datagram,
+};
 pub use proxy::{
     HttpConnectCredentials, HttpConnectProxyBuilder, OutboundProxy, OutboundProxyBuildError,
     OutboundProxyBuilder, OutboundProxyConfig, OutboundProxyParseError, OutboundProxyProtocol,
@@ -54,8 +71,12 @@ pub use proxy::{
 pub use config::builder;
 #[cfg(feature = "engine")]
 pub use icmp::{error as icmp_error, relay as icmp_relay};
+#[cfg(feature = "krun")]
+pub use netstack::backend;
+#[cfg(feature = "core")]
+pub use netstack::shared;
 #[cfg(feature = "engine")]
-pub use netstack::{backend, device, poll as stack, shared};
+pub use netstack::{device, frames::FrameChannel, poll as stack};
 #[cfg(feature = "engine")]
 pub use ports::publisher;
 #[cfg(feature = "engine")]

@@ -749,7 +749,7 @@ func WithNestedVirt(enabled bool) SandboxOption {
 	return func(o *SandboxConfig) { o.NestedVirt = &enabled }
 }
 
-// WithRuntime selects the local execution runtime ("libkrun", "unkernel", or "auto").
+// WithRuntime selects the local execution runtime ("vm", "wasm", or "auto").
 func WithRuntime(runtime string) SandboxOption {
 	return func(o *SandboxConfig) { o.Runtime = runtime }
 }

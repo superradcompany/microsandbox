@@ -21,6 +21,10 @@ By default, microsandbox pulls an image only if it isn't already cached. You can
 | `"never"` | Use local cache only, fail if missing |
 
 <CodeGroup>
+```bash CLI
+msb create python --name worker --pull-policy always
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -53,6 +57,20 @@ sb, err := m.CreateSandbox(ctx, "worker",
 
 ```ruby Ruby
 sb = Microsandbox::Sandbox.create("worker", image: "python", pull_policy: "always")
+```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .pullPolicy(.always)
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .pullPolicy(PullPolicy.ALWAYS)
+    .create()
 ```
 </CodeGroup>
 
@@ -111,11 +129,30 @@ sb, err := m.CreateSandbox(ctx, "worker",
     m.WithPullPolicy(m.PullPolicyAlways),
 )
 ```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("registry.corp.io/team/app:latest")
+    .registry { $0.auth(.basic(username: "deploy", password: registryToken)) }
+    .pullPolicy(.always)
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("registry.corp.io/team/app:latest")
+    .registry { basicAuth("deploy", registryToken) }
+    .pullPolicy(PullPolicy.ALWAYS)
+    .create()
+```
 </CodeGroup>
 
 ### Registry TLS
 
-<Tooltip tip="Plain-HTTP registries and custom CA certificates are not supported on managed cloud; images are pulled from HTTPS registries only."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
 
 By default, microsandbox connects to registries over HTTPS using system CA roots. You can customize this per-registry in `~/.microsandbox/config.json`.
 
@@ -208,11 +245,27 @@ sb, err := m.CreateSandbox(ctx, "worker",
     m.WithRegistryInsecure(),
 )
 ```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("localhost:5050/my-app:latest")
+    .registry { $0.insecure() }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("localhost:5050/my-app:latest")
+    .registry { insecure() }
+    .create()
+```
 </CodeGroup>
 
 ### Image storage
 
-<Tooltip tip="Image-cache commands are local-only. On managed cloud, specify an OCI image on create and it is pulled for you."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+</div>
 
 Images are cached in the global microsandbox home directory:
 
@@ -235,9 +288,11 @@ Use `msb image prune` to remove cached images that are not used by any sandbox o
 
 ## Disk images
 
-<Note>
-On our managed cloud, these paths refer to files in your organization’s host volume, rather than files on your computer.
-</Note>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <Tooltip tip="On managed cloud, disk-image paths refer to files in your organization's host volume rather than your local computer."><span className="msb-pill msb-pill-note"><Icon icon="cloud" size={11} /> Cloud · host volume <Icon icon="circle-info" size={11} /></span></Tooltip>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
 
 In addition to OCI container images, microsandbox can boot a sandbox directly from a disk image file. The guest gets raw block device access, and its kernel mounts the filesystem from the device directly.
 
@@ -258,6 +313,10 @@ Use disk images when you need a pre-built VM template, a custom kernel configura
 When you pass a file path ending in `.qcow2`, `.raw`, or `.vmdk`, microsandbox auto-detects the format. For disk-image roots, rename ambiguous files with one of those extensions and set the filesystem type when auto-detection needs a hint.
 
 <CodeGroup>
+```bash CLI
+msb create ./ubuntu-22.04.qcow2 --name custom-vm -c 2 -m 2G
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -329,6 +388,37 @@ sb = Microsandbox::Sandbox.create(
 # Ruby accepts image paths but does not expose a filesystem-type override.
 ```
 
+```swift Swift
+// Auto-detect format from the file extension
+let sb = try await Sandbox.builder("custom-vm")
+    .image(diskImagePath)
+    .cpus(2)
+    .memory(512.mib)
+    .create()
+
+// Explicit filesystem type via ImageBuilder
+let sb2 = try await Sandbox.builder("custom-vm-2")
+    .imageWith { $0.disk(rawDiskPath).fstype("ext4") }
+    .cpus(1)
+    .memory(256.mib)
+    .create()
+```
+
+```kotlin Kotlin
+// Auto-detect format from the file extension
+val sb = Sandbox.builder("custom-vm")
+    .image(diskImagePath)
+    .cpus(2)
+    .memory(512.MiB)
+    .create()
+
+// Explicit filesystem type via ImageBuilder
+val sb2 = Sandbox.builder("custom-vm-2")
+    .imageWith { disk(rawDiskPath).fstype("ext4") }
+    .cpus(1)
+    .memory(256.MiB)
+    .create()
+```
 </CodeGroup>
 
 <Note>

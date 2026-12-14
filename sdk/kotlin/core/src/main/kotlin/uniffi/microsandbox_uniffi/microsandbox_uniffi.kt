@@ -657,6 +657,9 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 internal interface UniffiCallbackInterfaceNativeBridgeTransportMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`method`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
 }
+internal interface UniffiCallbackInterfaceNativeNetworkFrameSinkMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`frames`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 @Structure.FieldOrder("call", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceNativeBridgeTransport(
     @JvmField internal var `call`: UniffiCallbackInterfaceNativeBridgeTransportMethod0? = null,
@@ -673,6 +676,131 @@ internal open class UniffiVTableCallbackInterfaceNativeBridgeTransport(
     }
 
 }
+@Structure.FieldOrder("onRxFrames", "uniffiFree")
+internal open class UniffiVTableCallbackInterfaceNativeNetworkFrameSink(
+    @JvmField internal var `onRxFrames`: UniffiCallbackInterfaceNativeNetworkFrameSinkMethod0? = null,
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+) : Structure() {
+    class UniffiByValue(
+        `onRxFrames`: UniffiCallbackInterfaceNativeNetworkFrameSinkMethod0? = null,
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    ): UniffiVTableCallbackInterfaceNativeNetworkFrameSink(`onRxFrames`,`uniffiFree`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceNativeNetworkFrameSink) {
+        `onRxFrames` = other.`onRxFrames`
+        `uniffiFree` = other.`uniffiFree`
+    }
+
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -795,6 +923,14 @@ internal interface IntegrityCheckingUniffiLib : Library {
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_func_build_volume_config_json(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_func_ensure_runtime(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_func_has_cloud_runtime(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_func_has_local_runtime(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_func_is_runtime_installed(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_func_sdk_version(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_func_validate_network_policy_json(
@@ -805,31 +941,127 @@ fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_sandbox
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_volume(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_destroy_sandbox(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_exec_default_sandbox(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_exec_sandbox(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_copy(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_copy_from_host(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_copy_to_host(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_exists(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_list(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_mkdir(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_read(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_remove(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_remove_dir(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_rename(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_stat(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_write(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_sandbox(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_snapshot(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_volume(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_inspect_job(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_job_logs(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_kill_job(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_kill_sandbox(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_jobs(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_sandboxes(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_snapshots(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_volumes(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_sandbox(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_snapshot(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_volume(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_restore_snapshot(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_config(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_fork(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_info(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_logs(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_metrics(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_modify(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_ping(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_snapshot(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_status(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_suspend(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_touch(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_shell_sandbox(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_signal_job(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_ssh_exec(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_start_job(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_start_sandbox(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_stop_sandbox(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_wait_job(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgetransport_call(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativenetworkframesink_on_rx_frames(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_guest_bootstrap_json(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_push_tx_frame(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_push_tx_frames(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_remove_secret(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_rotate_secret(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_set_secret_allowed_hosts(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_shutdown(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_cloud(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_local(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_constructor_nativenetworksession_new(
 ): Short
 fun ffi_microsandbox_uniffi_uniffi_contract_version(
 ): Int
@@ -870,6 +1102,7 @@ internal interface UniffiLib : Library {
             // No need to check the contract version and checksums, since
             // we already did that with `IntegrityCheckingUniffiLib` above.
             uniffiCallbackInterfaceNativeBridgeTransport.register(lib)
+            uniffiCallbackInterfaceNativeNetworkFrameSink.register(lib)
             // Loading of library with integrity check done.
             lib
         }
@@ -887,32 +1120,110 @@ fun uniffi_microsandbox_uniffi_fn_free_nativebridgeclient(`ptr`: Pointer,uniffi_
 ): Unit
 fun uniffi_microsandbox_uniffi_fn_constructor_nativebridgeclient_new(`transport`: Pointer,uniffi_out_err: UniffiRustCallStatus,
 ): Pointer
+fun uniffi_microsandbox_uniffi_fn_constructor_nativebridgeclient_new_cloud(`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Pointer
+fun uniffi_microsandbox_uniffi_fn_constructor_nativebridgeclient_new_local(`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Pointer
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_create_sandbox(`ptr`: Pointer,`specJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_create_volume(`ptr`: Pointer,`specJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_destroy_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_exec_default_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_exec_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,`cmd`: RustBuffer.ByValue,`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_copy(`ptr`: Pointer,`name`: RustBuffer.ByValue,`from`: RustBuffer.ByValue,`to`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_copy_from_host(`ptr`: Pointer,`name`: RustBuffer.ByValue,`hostPath`: RustBuffer.ByValue,`guestPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_copy_to_host(`ptr`: Pointer,`name`: RustBuffer.ByValue,`guestPath`: RustBuffer.ByValue,`hostPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_exists(`ptr`: Pointer,`name`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Byte
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_list(`ptr`: Pointer,`name`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_mkdir(`ptr`: Pointer,`name`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_read(`ptr`: Pointer,`name`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_remove(`ptr`: Pointer,`name`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_remove_dir(`ptr`: Pointer,`name`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_rename(`ptr`: Pointer,`name`: RustBuffer.ByValue,`from`: RustBuffer.ByValue,`to`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_stat(`ptr`: Pointer,`name`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_write(`ptr`: Pointer,`name`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`dataBase64`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_snapshot(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_volume(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_inspect_job(`ptr`: Pointer,`sandboxName`: RustBuffer.ByValue,`jobId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_job_logs(`ptr`: Pointer,`sandboxName`: RustBuffer.ByValue,`jobId`: RustBuffer.ByValue,`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_kill_job(`ptr`: Pointer,`sandboxName`: RustBuffer.ByValue,`jobId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_kill_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_jobs(`ptr`: Pointer,`sandboxName`: RustBuffer.ByValue,`includeAll`: Byte,`limit`: Int,`cursor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_sandboxes(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_snapshots(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_volumes(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_snapshot(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_volume(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_restore_snapshot(`ptr`: Pointer,`snapshot`: RustBuffer.ByValue,`overridesJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_config(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_fork(`ptr`: Pointer,`name`: RustBuffer.ByValue,`newName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_info(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_logs(`ptr`: Pointer,`name`: RustBuffer.ByValue,`tail`: RustBuffer.ByValue,`sinceMs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_metrics(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_modify(`ptr`: Pointer,`name`: RustBuffer.ByValue,`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_ping(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_snapshot(`ptr`: Pointer,`name`: RustBuffer.ByValue,`group`: RustBuffer.ByValue,`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_status(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_suspend(`ptr`: Pointer,`name`: RustBuffer.ByValue,`snapshotId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_touch(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_shell_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,`script`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_signal_job(`ptr`: Pointer,`sandboxName`: RustBuffer.ByValue,`jobId`: RustBuffer.ByValue,`signal`: Int,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_ssh_exec(`ptr`: Pointer,`name`: RustBuffer.ByValue,`command`: RustBuffer.ByValue,`inactivityTimeoutSecs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_start_job(`ptr`: Pointer,`sandboxName`: RustBuffer.ByValue,`cmd`: RustBuffer.ByValue,`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_start_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_stop_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_wait_job(`ptr`: Pointer,`sandboxName`: RustBuffer.ByValue,`jobId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_clone_nativebridgetransport(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
 ): Pointer
 fun uniffi_microsandbox_uniffi_fn_free_nativebridgetransport(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
@@ -921,10 +1232,46 @@ fun uniffi_microsandbox_uniffi_fn_init_callback_vtable_nativebridgetransport(`vt
 ): Unit
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgetransport_call(`ptr`: Pointer,`method`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_clone_nativenetworkframesink(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
+): Pointer
+fun uniffi_microsandbox_uniffi_fn_free_nativenetworkframesink(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_init_callback_vtable_nativenetworkframesink(`vtable`: UniffiVTableCallbackInterfaceNativeNetworkFrameSink,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativenetworkframesink_on_rx_frames(`ptr`: Pointer,`frames`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_clone_nativenetworksession(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
+): Pointer
+fun uniffi_microsandbox_uniffi_fn_free_nativenetworksession(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_constructor_nativenetworksession_new(`networkConfigJson`: RustBuffer.ByValue,`sink`: Pointer,uniffi_out_err: UniffiRustCallStatus,
+): Pointer
+fun uniffi_microsandbox_uniffi_fn_method_nativenetworksession_guest_bootstrap_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativenetworksession_push_tx_frame(`ptr`: Pointer,`frame`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativenetworksession_push_tx_frames(`ptr`: Pointer,`frames`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativenetworksession_remove_secret(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativenetworksession_rotate_secret(`ptr`: Pointer,`name`: RustBuffer.ByValue,`value`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativenetworksession_set_secret_allowed_hosts(`ptr`: Pointer,`name`: RustBuffer.ByValue,`hosts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativenetworksession_shutdown(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
+): Unit
 fun uniffi_microsandbox_uniffi_fn_func_build_sandbox_config_json(`specJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_func_build_volume_config_json(`specJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_func_ensure_runtime(uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_func_has_cloud_runtime(uniffi_out_err: UniffiRustCallStatus,
+): Byte
+fun uniffi_microsandbox_uniffi_fn_func_has_local_runtime(uniffi_out_err: UniffiRustCallStatus,
+): Byte
+fun uniffi_microsandbox_uniffi_fn_func_is_runtime_installed(uniffi_out_err: UniffiRustCallStatus,
+): Byte
 fun uniffi_microsandbox_uniffi_fn_func_sdk_version(uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_func_validate_network_policy_json(`policyJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
@@ -1063,6 +1410,18 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_microsandbox_uniffi_checksum_func_build_volume_config_json() != 20946.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_func_ensure_runtime() != 41036.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_func_has_cloud_runtime() != 15176.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_func_has_local_runtime() != 34911.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_func_is_runtime_installed() != 58990.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_func_sdk_version() != 13987.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1072,22 +1431,85 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_microsandbox_uniffi_checksum_func_validate_sandbox_name() != 45198.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_sandbox() != 12938.toShort()) {
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_sandbox() != 19329.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_volume() != 33281.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_destroy_sandbox() != 29802.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_exec_default_sandbox() != 28879.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_exec_sandbox() != 26526.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_copy() != 3993.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_copy_from_host() != 58590.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_copy_to_host() != 51499.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_exists() != 57910.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_list() != 7852.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_mkdir() != 46790.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_read() != 13488.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_remove() != 51419.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_remove_dir() != 42426.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_rename() != 56748.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_stat() != 55167.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_write() != 26044.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_sandbox() != 58312.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_snapshot() != 22651.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_volume() != 3290.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_inspect_job() != 8279.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_job_logs() != 7742.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_kill_job() != 53695.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_kill_sandbox() != 31397.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_sandboxes() != 1476.toShort()) {
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_jobs() != 1039.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_sandboxes() != 6894.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_snapshots() != 8911.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_volumes() != 10077.toShort()) {
@@ -1096,7 +1518,22 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_sandbox() != 3006.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_snapshot() != 56470.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_volume() != 53564.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_restore_snapshot() != 19790.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_config() != 40685.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_fork() != 32312.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_info() != 22270.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_logs() != 13276.toShort()) {
@@ -1105,16 +1542,82 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_metrics() != 40445.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_modify() != 61263.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_ping() != 47539.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_snapshot() != 59634.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_status() != 17423.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_suspend() != 12629.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_touch() != 3416.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_shell_sandbox() != 58395.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_signal_job() != 42201.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_ssh_exec() != 576.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_start_job() != 58831.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_start_sandbox() != 31050.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_stop_sandbox() != 44267.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_wait_job() != 54318.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgetransport_call() != 9889.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativenetworkframesink_on_rx_frames() != 30762.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_guest_bootstrap_json() != 26667.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_push_tx_frame() != 18285.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_push_tx_frames() != 11611.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_remove_secret() != 32682.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_rotate_secret() != 57299.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_set_secret_allowed_hosts() != 64595.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativenetworksession_shutdown() != 51107.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new() != 10124.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_cloud() != 23848.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_local() != 36230.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_constructor_nativenetworksession_new() != 13042.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1317,6 +1820,52 @@ public object FfiConverterUInt: FfiConverter<UInt, Int> {
 /**
  * @suppress
  */
+public object FfiConverterInt: FfiConverter<Int, Int> {
+    override fun lift(value: Int): Int {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Int {
+        return buf.getInt()
+    }
+
+    override fun lower(value: Int): Int {
+        return value
+    }
+
+    override fun allocationSize(value: Int) = 4UL
+
+    override fun write(value: Int, buf: ByteBuffer) {
+        buf.putInt(value)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterULong: FfiConverter<ULong, Long> {
+    override fun lift(value: Long): ULong {
+        return value.toULong()
+    }
+
+    override fun read(buf: ByteBuffer): ULong {
+        return lift(buf.getLong())
+    }
+
+    override fun lower(value: ULong): Long {
+        return value.toLong()
+    }
+
+    override fun allocationSize(value: ULong) = 8UL
+
+    override fun write(value: ULong, buf: ByteBuffer) {
+        buf.putLong(value.toLong())
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterLong: FfiConverter<Long, Long> {
     override fun lift(value: Long): Long {
         return value
@@ -1334,6 +1883,29 @@ public object FfiConverterLong: FfiConverter<Long, Long> {
 
     override fun write(value: Long, buf: ByteBuffer) {
         buf.putLong(value)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterBoolean: FfiConverter<Boolean, Byte> {
+    override fun lift(value: Byte): Boolean {
+        return value.toInt() != 0
+    }
+
+    override fun read(buf: ByteBuffer): Boolean {
+        return lift(buf.get())
+    }
+
+    override fun lower(value: Boolean): Byte {
+        return if (value) 1.toByte() else 0.toByte()
+    }
+
+    override fun allocationSize(value: Boolean) = 1UL
+
+    override fun write(value: Boolean, buf: ByteBuffer) {
+        buf.put(lower(value))
     }
 }
 
@@ -1391,6 +1963,25 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
         val byteBuf = toUtf8(value)
         buf.putInt(byteBuf.limit())
         buf.put(byteBuf)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
+    override fun read(buf: ByteBuffer): ByteArray {
+        val len = buf.getInt()
+        val byteArr = ByteArray(len)
+        buf.get(byteArr)
+        return byteArr
+    }
+    override fun allocationSize(value: ByteArray): ULong {
+        return 4UL + value.size.toULong()
+    }
+    override fun write(value: ByteArray, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        buf.put(value)
     }
 }
 
@@ -1494,12 +2085,16 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
 
 
 /**
- * Rust-backed [`BridgeContext`] client exported to Swift and Kotlin via UniFFI.
+ * Rust-backed [`Context`] client exported to Swift, Kotlin, and Dart.
+ *
+ * Backed by [`BridgeContext`] on mobile Wasm/WebView targets, [`LocalContext`](microsandbox::LocalContext)
+ * on desktop targets (`--features local`), or [`RemoteContext`](microsandbox::RemoteContext)
+ * for Managed Cloud (`--features cloud`).
  */
 public interface NativeBridgeClientInterface {
 
     /**
-     * Build, validate, and create a sandbox through `sdk/rust` [`BridgeContext`].
+     * Build, validate, and create a sandbox through `sdk/rust`.
      */
     fun `createSandbox`(`specJson`: kotlin.String): kotlin.String
 
@@ -1509,9 +2104,89 @@ public interface NativeBridgeClientInterface {
     fun `createVolume`(`specJson`: kotlin.String): kotlin.String
 
     /**
+     * Stop and remove a sandbox in one operation.
+     */
+    fun `destroySandbox`(`name`: kotlin.String)
+
+    /**
+     * Execute the sandbox's default OCI entrypoint/CMD and return JSON output.
+     */
+    fun `execDefaultSandbox`(`name`: kotlin.String, `optionsJson`: kotlin.String?): kotlin.String
+
+    /**
+     * Execute a command inside a sandbox and return JSON `{ status, stdoutBase64, stderrBase64 }`.
+     */
+    fun `execSandbox`(`name`: kotlin.String, `cmd`: kotlin.String, `optionsJson`: kotlin.String?): kotlin.String
+
+    /**
+     * Copy a file within the guest.
+     */
+    fun `fsCopy`(`name`: kotlin.String, `from`: kotlin.String, `to`: kotlin.String)
+
+    /**
+     * Copy a host file into the guest.
+     */
+    fun `fsCopyFromHost`(`name`: kotlin.String, `hostPath`: kotlin.String, `guestPath`: kotlin.String)
+
+    /**
+     * Copy a guest file to the host.
+     */
+    fun `fsCopyToHost`(`name`: kotlin.String, `guestPath`: kotlin.String, `hostPath`: kotlin.String)
+
+    /**
+     * Check whether a guest path exists.
+     */
+    fun `fsExists`(`name`: kotlin.String, `path`: kotlin.String): kotlin.Boolean
+
+    /**
+     * List a guest directory and return a JSON array of entries.
+     */
+    fun `fsList`(`name`: kotlin.String, `path`: kotlin.String): kotlin.String
+
+    /**
+     * Create a guest directory.
+     */
+    fun `fsMkdir`(`name`: kotlin.String, `path`: kotlin.String)
+
+    /**
+     * Read a guest file and return `{ "dataBase64": "..." }`.
+     */
+    fun `fsRead`(`name`: kotlin.String, `path`: kotlin.String): kotlin.String
+
+    /**
+     * Remove a guest file.
+     */
+    fun `fsRemove`(`name`: kotlin.String, `path`: kotlin.String)
+
+    /**
+     * Remove a guest directory.
+     */
+    fun `fsRemoveDir`(`name`: kotlin.String, `path`: kotlin.String)
+
+    /**
+     * Rename a file or directory within the guest.
+     */
+    fun `fsRename`(`name`: kotlin.String, `from`: kotlin.String, `to`: kotlin.String)
+
+    /**
+     * Stat a guest path and return JSON metadata.
+     */
+    fun `fsStat`(`name`: kotlin.String, `path`: kotlin.String): kotlin.String
+
+    /**
+     * Write base64-encoded bytes to a guest file.
+     */
+    fun `fsWrite`(`name`: kotlin.String, `path`: kotlin.String, `dataBase64`: kotlin.String)
+
+    /**
      * Look up a sandbox by name via `sdk/rust`.
      */
     fun `getSandbox`(`name`: kotlin.String): kotlin.String
+
+    /**
+     * Look up a named snapshot history and return JSON `SnapshotMetadata`.
+     */
+    fun `getSnapshot`(`name`: kotlin.String): kotlin.String
 
     /**
      * Look up a named volume via `sdk/rust`.
@@ -1519,14 +2194,39 @@ public interface NativeBridgeClientInterface {
     fun `getVolume`(`name`: kotlin.String): kotlin.String
 
     /**
+     * Inspect a detached job and return JSON `JobInfo`.
+     */
+    fun `inspectJob`(`sandboxName`: kotlin.String, `jobId`: kotlin.String): kotlin.String
+
+    /**
+     * Read retained logs for a detached job and return a JSON array of `JobLogEntry`.
+     */
+    fun `jobLogs`(`sandboxName`: kotlin.String, `jobId`: kotlin.String, `optionsJson`: kotlin.String?): kotlin.String
+
+    /**
+     * Send SIGKILL to a detached job.
+     */
+    fun `killJob`(`sandboxName`: kotlin.String, `jobId`: kotlin.String)
+
+    /**
      * Force-kill a sandbox by name.
      */
     fun `killSandbox`(`name`: kotlin.String)
 
     /**
-     * List sandboxes via `sdk/rust`.
+     * List detached jobs inside a sandbox and return JSON `JobPage`.
+     */
+    fun `listJobs`(`sandboxName`: kotlin.String, `includeAll`: kotlin.Boolean, `limit`: kotlin.UInt, `cursor`: kotlin.String?): kotlin.String
+
+    /**
+     * List sandboxes via `sdk/rust`, returning `{ "items": [SandboxInfo, ...], "nextCursor": ... }`.
      */
     fun `listSandboxes`(): kotlin.String
+
+    /**
+     * List snapshot histories and return `{ "items": [SnapshotMetadata, ...] }`.
+     */
+    fun `listSnapshots`(): kotlin.String
 
     /**
      * List named volumes via `sdk/rust`.
@@ -1539,9 +2239,34 @@ public interface NativeBridgeClientInterface {
     fun `removeSandbox`(`name`: kotlin.String)
 
     /**
+     * Remove a named snapshot history.
+     */
+    fun `removeSnapshot`(`name`: kotlin.String)
+
+    /**
      * Remove a named volume via `sdk/rust`.
      */
     fun `removeVolume`(`name`: kotlin.String)
+
+    /**
+     * Restore a sandbox from a snapshot name, ID, or path with optional JSON overrides.
+     */
+    fun `restoreSnapshot`(`snapshot`: kotlin.String, `overridesJson`: kotlin.String?): kotlin.String
+
+    /**
+     * Inspect a sandbox's persisted/active configuration and return portable JSON `SandboxConfig`.
+     */
+    fun `sandboxConfig`(`name`: kotlin.String): kotlin.String
+
+    /**
+     * Fork a sandbox into a new independent sibling sandbox.
+     */
+    fun `sandboxFork`(`name`: kotlin.String, `newName`: kotlin.String): kotlin.String
+
+    /**
+     * Inspect a sandbox by name and return JSON `SandboxInfo`.
+     */
+    fun `sandboxInfo`(`name`: kotlin.String): kotlin.String
 
     /**
      * Fetch sandbox log entries via `sdk/rust`.
@@ -1554,6 +2279,58 @@ public interface NativeBridgeClientInterface {
     fun `sandboxMetrics`(`name`: kotlin.String): kotlin.String
 
     /**
+     * Apply a live or next-start modification patch to a sandbox.
+     */
+    fun `sandboxModify`(`name`: kotlin.String, `optionsJson`: kotlin.String): kotlin.String
+
+    /**
+     * Ping a running sandbox and return JSON `{ latencyMs }`.
+     */
+    fun `sandboxPing`(`name`: kotlin.String): kotlin.String
+
+    /**
+     * Capture a named snapshot for a sandbox and return JSON `SnapshotMetadata`.
+     */
+    fun `sandboxSnapshot`(`name`: kotlin.String, `group`: kotlin.String, `optionsJson`: kotlin.String?): kotlin.String
+
+    /**
+     * Return the live sandbox status string (e.g. `"running"`, `"stopped"`).
+     */
+    fun `sandboxStatus`(`name`: kotlin.String): kotlin.String
+
+    /**
+     * Capture a full snapshot and stop the sandbox (suspend).
+     */
+    fun `sandboxSuspend`(`name`: kotlin.String, `snapshotId`: kotlin.String?): kotlin.String
+
+    /**
+     * Reset a running sandbox's idle timer.
+     */
+    fun `sandboxTouch`(`name`: kotlin.String)
+
+    /**
+     * Execute a shell script inside a sandbox and return JSON output.
+     */
+    fun `shellSandbox`(`name`: kotlin.String, `script`: kotlin.String): kotlin.String
+
+    /**
+     * Send a POSIX signal to a detached job.
+     */
+    fun `signalJob`(`sandboxName`: kotlin.String, `jobId`: kotlin.String, `signal`: kotlin.Int)
+
+    /**
+     * Execute a command inside a sandbox over a native in-process SSH session.
+     *
+     * Pass `inactivity_timeout_secs: Some(0)` to disable the inactivity timeout.
+     */
+    fun `sshExec`(`name`: kotlin.String, `command`: kotlin.String, `inactivityTimeoutSecs`: kotlin.ULong?): kotlin.String
+
+    /**
+     * Start a detached background job inside a sandbox and return JSON `JobInfo`.
+     */
+    fun `startJob`(`sandboxName`: kotlin.String, `cmd`: kotlin.String, `optionsJson`: kotlin.String?): kotlin.String
+
+    /**
      * Start an existing stopped sandbox by name.
      */
     fun `startSandbox`(`name`: kotlin.String): kotlin.String
@@ -1563,11 +2340,20 @@ public interface NativeBridgeClientInterface {
      */
     fun `stopSandbox`(`name`: kotlin.String)
 
+    /**
+     * Wait for a detached job to finish and return JSON `JobExit`.
+     */
+    fun `waitJob`(`sandboxName`: kotlin.String, `jobId`: kotlin.String): kotlin.String
+
     companion object
 }
 
 /**
- * Rust-backed [`BridgeContext`] client exported to Swift and Kotlin via UniFFI.
+ * Rust-backed [`Context`] client exported to Swift, Kotlin, and Dart.
+ *
+ * Backed by [`BridgeContext`] on mobile Wasm/WebView targets, [`LocalContext`](microsandbox::LocalContext)
+ * on desktop targets (`--features local`), or [`RemoteContext`](microsandbox::RemoteContext)
+ * for Managed Cloud (`--features cloud`).
  */
 open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInterface
 {
@@ -1663,7 +2449,7 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
     /**
-     * Build, validate, and create a sandbox through `sdk/rust` [`BridgeContext`].
+     * Build, validate, and create a sandbox through `sdk/rust`.
      */
     @Throws(NativeBridgeException::class)override fun `createSandbox`(`specJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
@@ -1695,6 +2481,237 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
     /**
+     * Stop and remove a sandbox in one operation.
+     */
+    @Throws(NativeBridgeException::class)override fun `destroySandbox`(`name`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_destroy_sandbox(
+        it, FfiConverterString.lower(`name`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Execute the sandbox's default OCI entrypoint/CMD and return JSON output.
+     */
+    @Throws(NativeBridgeException::class)override fun `execDefaultSandbox`(`name`: kotlin.String, `optionsJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_exec_default_sandbox(
+        it, FfiConverterString.lower(`name`),FfiConverterOptionalString.lower(`optionsJson`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Execute a command inside a sandbox and return JSON `{ status, stdoutBase64, stderrBase64 }`.
+     */
+    @Throws(NativeBridgeException::class)override fun `execSandbox`(`name`: kotlin.String, `cmd`: kotlin.String, `optionsJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_exec_sandbox(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`cmd`),FfiConverterOptionalString.lower(`optionsJson`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Copy a file within the guest.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsCopy`(`name`: kotlin.String, `from`: kotlin.String, `to`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_copy(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`from`),FfiConverterString.lower(`to`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Copy a host file into the guest.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsCopyFromHost`(`name`: kotlin.String, `hostPath`: kotlin.String, `guestPath`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_copy_from_host(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`hostPath`),FfiConverterString.lower(`guestPath`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Copy a guest file to the host.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsCopyToHost`(`name`: kotlin.String, `guestPath`: kotlin.String, `hostPath`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_copy_to_host(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`guestPath`),FfiConverterString.lower(`hostPath`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Check whether a guest path exists.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsExists`(`name`: kotlin.String, `path`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_exists(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * List a guest directory and return a JSON array of entries.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsList`(`name`: kotlin.String, `path`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_list(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Create a guest directory.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsMkdir`(`name`: kotlin.String, `path`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_mkdir(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`path`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Read a guest file and return `{ "dataBase64": "..." }`.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsRead`(`name`: kotlin.String, `path`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_read(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Remove a guest file.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsRemove`(`name`: kotlin.String, `path`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_remove(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`path`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Remove a guest directory.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsRemoveDir`(`name`: kotlin.String, `path`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_remove_dir(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`path`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Rename a file or directory within the guest.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsRename`(`name`: kotlin.String, `from`: kotlin.String, `to`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_rename(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`from`),FfiConverterString.lower(`to`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Stat a guest path and return JSON metadata.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsStat`(`name`: kotlin.String, `path`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_stat(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Write base64-encoded bytes to a guest file.
+     */
+    @Throws(NativeBridgeException::class)override fun `fsWrite`(`name`: kotlin.String, `path`: kotlin.String, `dataBase64`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_write(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`path`),FfiConverterString.lower(`dataBase64`),_status)
+}
+    }
+
+
+
+
+    /**
      * Look up a sandbox by name via `sdk/rust`.
      */
     @Throws(NativeBridgeException::class)override fun `getSandbox`(`name`: kotlin.String): kotlin.String {
@@ -1702,6 +2719,22 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
     callWithPointer {
     uniffiRustCallWithError(NativeBridgeException) { _status ->
     UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_sandbox(
+        it, FfiConverterString.lower(`name`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Look up a named snapshot history and return JSON `SnapshotMetadata`.
+     */
+    @Throws(NativeBridgeException::class)override fun `getSnapshot`(`name`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_snapshot(
         it, FfiConverterString.lower(`name`),_status)
 }
     }
@@ -1727,6 +2760,53 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
     /**
+     * Inspect a detached job and return JSON `JobInfo`.
+     */
+    @Throws(NativeBridgeException::class)override fun `inspectJob`(`sandboxName`: kotlin.String, `jobId`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_inspect_job(
+        it, FfiConverterString.lower(`sandboxName`),FfiConverterString.lower(`jobId`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Read retained logs for a detached job and return a JSON array of `JobLogEntry`.
+     */
+    @Throws(NativeBridgeException::class)override fun `jobLogs`(`sandboxName`: kotlin.String, `jobId`: kotlin.String, `optionsJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_job_logs(
+        it, FfiConverterString.lower(`sandboxName`),FfiConverterString.lower(`jobId`),FfiConverterOptionalString.lower(`optionsJson`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Send SIGKILL to a detached job.
+     */
+    @Throws(NativeBridgeException::class)override fun `killJob`(`sandboxName`: kotlin.String, `jobId`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_kill_job(
+        it, FfiConverterString.lower(`sandboxName`),FfiConverterString.lower(`jobId`),_status)
+}
+    }
+
+
+
+
+    /**
      * Force-kill a sandbox by name.
      */
     @Throws(NativeBridgeException::class)override fun `killSandbox`(`name`: kotlin.String)
@@ -1742,13 +2822,45 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
     /**
-     * List sandboxes via `sdk/rust`.
+     * List detached jobs inside a sandbox and return JSON `JobPage`.
+     */
+    @Throws(NativeBridgeException::class)override fun `listJobs`(`sandboxName`: kotlin.String, `includeAll`: kotlin.Boolean, `limit`: kotlin.UInt, `cursor`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_jobs(
+        it, FfiConverterString.lower(`sandboxName`),FfiConverterBoolean.lower(`includeAll`),FfiConverterUInt.lower(`limit`),FfiConverterOptionalString.lower(`cursor`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * List sandboxes via `sdk/rust`, returning `{ "items": [SandboxInfo, ...], "nextCursor": ... }`.
      */
     @Throws(NativeBridgeException::class)override fun `listSandboxes`(): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(NativeBridgeException) { _status ->
     UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_sandboxes(
+        it, _status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * List snapshot histories and return `{ "items": [SnapshotMetadata, ...] }`.
+     */
+    @Throws(NativeBridgeException::class)override fun `listSnapshots`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_snapshots(
         it, _status)
 }
     }
@@ -1789,6 +2901,21 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
     /**
+     * Remove a named snapshot history.
+     */
+    @Throws(NativeBridgeException::class)override fun `removeSnapshot`(`name`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_snapshot(
+        it, FfiConverterString.lower(`name`),_status)
+}
+    }
+
+
+
+
+    /**
      * Remove a named volume via `sdk/rust`.
      */
     @Throws(NativeBridgeException::class)override fun `removeVolume`(`name`: kotlin.String)
@@ -1800,6 +2927,70 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 }
     }
 
+
+
+
+    /**
+     * Restore a sandbox from a snapshot name, ID, or path with optional JSON overrides.
+     */
+    @Throws(NativeBridgeException::class)override fun `restoreSnapshot`(`snapshot`: kotlin.String, `overridesJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_restore_snapshot(
+        it, FfiConverterString.lower(`snapshot`),FfiConverterOptionalString.lower(`overridesJson`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Inspect a sandbox's persisted/active configuration and return portable JSON `SandboxConfig`.
+     */
+    @Throws(NativeBridgeException::class)override fun `sandboxConfig`(`name`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_config(
+        it, FfiConverterString.lower(`name`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Fork a sandbox into a new independent sibling sandbox.
+     */
+    @Throws(NativeBridgeException::class)override fun `sandboxFork`(`name`: kotlin.String, `newName`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_fork(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`newName`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Inspect a sandbox by name and return JSON `SandboxInfo`.
+     */
+    @Throws(NativeBridgeException::class)override fun `sandboxInfo`(`name`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_info(
+        it, FfiConverterString.lower(`name`),_status)
+}
+    }
+    )
+    }
 
 
 
@@ -1828,6 +3019,166 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
     uniffiRustCallWithError(NativeBridgeException) { _status ->
     UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_metrics(
         it, FfiConverterString.lower(`name`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Apply a live or next-start modification patch to a sandbox.
+     */
+    @Throws(NativeBridgeException::class)override fun `sandboxModify`(`name`: kotlin.String, `optionsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_modify(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`optionsJson`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Ping a running sandbox and return JSON `{ latencyMs }`.
+     */
+    @Throws(NativeBridgeException::class)override fun `sandboxPing`(`name`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_ping(
+        it, FfiConverterString.lower(`name`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Capture a named snapshot for a sandbox and return JSON `SnapshotMetadata`.
+     */
+    @Throws(NativeBridgeException::class)override fun `sandboxSnapshot`(`name`: kotlin.String, `group`: kotlin.String, `optionsJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_snapshot(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`group`),FfiConverterOptionalString.lower(`optionsJson`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Return the live sandbox status string (e.g. `"running"`, `"stopped"`).
+     */
+    @Throws(NativeBridgeException::class)override fun `sandboxStatus`(`name`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_status(
+        it, FfiConverterString.lower(`name`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Capture a full snapshot and stop the sandbox (suspend).
+     */
+    @Throws(NativeBridgeException::class)override fun `sandboxSuspend`(`name`: kotlin.String, `snapshotId`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_suspend(
+        it, FfiConverterString.lower(`name`),FfiConverterOptionalString.lower(`snapshotId`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Reset a running sandbox's idle timer.
+     */
+    @Throws(NativeBridgeException::class)override fun `sandboxTouch`(`name`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_touch(
+        it, FfiConverterString.lower(`name`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Execute a shell script inside a sandbox and return JSON output.
+     */
+    @Throws(NativeBridgeException::class)override fun `shellSandbox`(`name`: kotlin.String, `script`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_shell_sandbox(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`script`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Send a POSIX signal to a detached job.
+     */
+    @Throws(NativeBridgeException::class)override fun `signalJob`(`sandboxName`: kotlin.String, `jobId`: kotlin.String, `signal`: kotlin.Int)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_signal_job(
+        it, FfiConverterString.lower(`sandboxName`),FfiConverterString.lower(`jobId`),FfiConverterInt.lower(`signal`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Execute a command inside a sandbox over a native in-process SSH session.
+     *
+     * Pass `inactivity_timeout_secs: Some(0)` to disable the inactivity timeout.
+     */
+    @Throws(NativeBridgeException::class)override fun `sshExec`(`name`: kotlin.String, `command`: kotlin.String, `inactivityTimeoutSecs`: kotlin.ULong?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_ssh_exec(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`command`),FfiConverterOptionalULong.lower(`inactivityTimeoutSecs`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Start a detached background job inside a sandbox and return JSON `JobInfo`.
+     */
+    @Throws(NativeBridgeException::class)override fun `startJob`(`sandboxName`: kotlin.String, `cmd`: kotlin.String, `optionsJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_start_job(
+        it, FfiConverterString.lower(`sandboxName`),FfiConverterString.lower(`cmd`),FfiConverterOptionalString.lower(`optionsJson`),_status)
 }
     }
     )
@@ -1866,10 +3217,56 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
 
+    /**
+     * Wait for a detached job to finish and return JSON `JobExit`.
+     */
+    @Throws(NativeBridgeException::class)override fun `waitJob`(`sandboxName`: kotlin.String, `jobId`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_wait_job(
+        it, FfiConverterString.lower(`sandboxName`),FfiConverterString.lower(`jobId`),_status)
+}
+    }
+    )
+    }
 
 
 
-    companion object
+
+
+    companion object {
+
+    /**
+     * Construct a Managed Cloud [`RemoteContext`](microsandbox::RemoteContext) client.
+     */
+    @Throws(NativeBridgeException::class) fun `newCloud`(`optionsJson`: kotlin.String?): NativeBridgeClient {
+            return FfiConverterTypeNativeBridgeClient.lift(
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_constructor_nativebridgeclient_new_cloud(
+        FfiConverterOptionalString.lower(`optionsJson`),_status)
+}
+    )
+    }
+
+
+
+    /**
+     * Construct a desktop [`LocalContext`](microsandbox::LocalContext) client
+     * backed by `msb` (`libkrun` KVM/HVF/WHP by default, or `unkernel`).
+     */
+    @Throws(NativeBridgeException::class) fun `newLocal`(`optionsJson`: kotlin.String?): NativeBridgeClient {
+            return FfiConverterTypeNativeBridgeClient.lift(
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_constructor_nativebridgeclient_new_local(
+        FfiConverterOptionalString.lower(`optionsJson`),_status)
+}
+    )
+    }
+
+
+
+    }
 
 }
 
@@ -2204,6 +3601,672 @@ public object FfiConverterTypeNativeBridgeTransport: FfiConverter<NativeBridgeTr
 }
 
 
+// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// to the live Rust struct on the other side of the FFI.
+//
+// Each instance implements core operations for working with the Rust `Arc<T>` and the
+// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque pointer to the underlying Rust struct.
+//     Method calls need to read this pointer from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its pointer should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
+//      before it can pass the pointer over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
+ * Foreign callback implemented by Swift / Kotlin to receive L2 Ethernet frames
+ * emitted by `SmoltcpNetwork` for delivery to `unkernel`'s `kwnet` device.
+ */
+public interface NativeNetworkFrameSink {
+
+    /**
+     * Deliver one batch of raw L2 Ethernet frames to the guest NIC.
+     */
+    fun `onRxFrames`(`frames`: List<kotlin.ByteArray>)
+
+    companion object
+}
+
+/**
+ * Foreign callback implemented by Swift / Kotlin to receive L2 Ethernet frames
+ * emitted by `SmoltcpNetwork` for delivery to `unkernel`'s `kwnet` device.
+ */
+open class NativeNetworkFrameSinkImpl: Disposable, AutoCloseable, NativeNetworkFrameSink
+{
+
+    constructor(pointer: Pointer) {
+        this.pointer = pointer
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    /**
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noPointer: NoPointer) {
+        this.pointer = null
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    protected val pointer: Pointer?
+    protected val cleanable: UniffiCleaner.Cleanable
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the pointer being freed concurrently.
+        try {
+            return block(this.uniffiClonePointer())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+        override fun run() {
+            pointer?.let { ptr ->
+                uniffiRustCall { status ->
+                    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_free_nativenetworkframesink(ptr, status)
+                }
+            }
+        }
+    }
+
+    fun uniffiClonePointer(): Pointer {
+        return uniffiRustCall() { status ->
+            UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_clone_nativenetworkframesink(pointer!!, status)
+        }
+    }
+
+
+    /**
+     * Deliver one batch of raw L2 Ethernet frames to the guest NIC.
+     */override fun `onRxFrames`(`frames`: List<kotlin.ByteArray>)
+        =
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativenetworkframesink_on_rx_frames(
+        it, FfiConverterSequenceByteArray.lower(`frames`),_status)
+}
+    }
+
+
+
+
+
+
+
+    companion object
+
+}
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceNativeNetworkFrameSink {
+    internal object `onRxFrames`: UniffiCallbackInterfaceNativeNetworkFrameSinkMethod0 {
+        override fun callback(`uniffiHandle`: Long,`frames`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeNativeNetworkFrameSink.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onRxFrames`(
+                    FfiConverterSequenceByteArray.lift(`frames`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeNativeNetworkFrameSink.handleMap.remove(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceNativeNetworkFrameSink.UniffiByValue(
+        `onRxFrames`,
+        uniffiFree,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_microsandbox_uniffi_fn_init_callback_vtable_nativenetworkframesink(vtable)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeNetworkFrameSink: FfiConverter<NativeNetworkFrameSink, Pointer> {
+    internal val handleMap = UniffiHandleMap<NativeNetworkFrameSink>()
+
+    override fun lower(value: NativeNetworkFrameSink): Pointer {
+        return Pointer(handleMap.insert(value))
+    }
+
+    override fun lift(value: Pointer): NativeNetworkFrameSink {
+        return NativeNetworkFrameSinkImpl(value)
+    }
+
+    override fun read(buf: ByteBuffer): NativeNetworkFrameSink {
+        // The Rust code always writes pointers as 8 bytes, and will
+        // fail to compile if they don't fit.
+        return lift(Pointer(buf.getLong()))
+    }
+
+    override fun allocationSize(value: NativeNetworkFrameSink) = 8UL
+
+    override fun write(value: NativeNetworkFrameSink, buf: ByteBuffer) {
+        // The Rust code always expects pointers written as 8 bytes,
+        // and will fail to compile if they don't fit.
+        buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// to the live Rust struct on the other side of the FFI.
+//
+// Each instance implements core operations for working with the Rust `Arc<T>` and the
+// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque pointer to the underlying Rust struct.
+//     Method calls need to read this pointer from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its pointer should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
+//      before it can pass the pointer over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
+ * Stateful host networking session wrapping [`SmoltcpNetwork`] over raw L2 frames.
+ *
+ * Dropping or calling [`shutdown`](Self::shutdown) stops the RX pump thread and tears down
+ * the underlying smoltcp poll loop and upstream sockets cleanly.
+ */
+public interface NativeNetworkSessionInterface {
+
+    /**
+     * Return JSON guest bootstrap metadata (`mac`, `mtu`, `ipv4`, `ipv6`, `hostAlias`,
+     * `caCertPem`, `hostCasCertPem`, and `secretEnv` placeholders).
+     */
+    fun `guestBootstrapJson`(): kotlin.String
+
+    /**
+     * Submit one raw L2 Ethernet frame sent by the guest NIC.
+     */
+    fun `pushTxFrame`(`frame`: kotlin.ByteArray)
+
+    /**
+     * Submit a batch of raw L2 Ethernet frames sent by the guest NIC.
+     */
+    fun `pushTxFrames`(`frames`: List<kotlin.ByteArray>)
+
+    /**
+     * Stop substituting a configured secret for future guest connections.
+     */
+    fun `removeSecret`(`name`: kotlin.String)
+
+    /**
+     * Rotate the real value of an existing secret for future guest connections.
+     */
+    fun `rotateSecret`(`name`: kotlin.String, `value`: kotlin.String)
+
+    /**
+     * Replace the allowed host list of an existing secret for future guest connections.
+     */
+    fun `setSecretAllowedHosts`(`name`: kotlin.String, `hosts`: List<kotlin.String>)
+
+    /**
+     * Stop the RX pump and tear down `SmoltcpNetwork` and its sockets.
+     */
+    fun `shutdown`()
+
+    companion object
+}
+
+/**
+ * Stateful host networking session wrapping [`SmoltcpNetwork`] over raw L2 frames.
+ *
+ * Dropping or calling [`shutdown`](Self::shutdown) stops the RX pump thread and tears down
+ * the underlying smoltcp poll loop and upstream sockets cleanly.
+ */
+open class NativeNetworkSession: Disposable, AutoCloseable, NativeNetworkSessionInterface
+{
+
+    constructor(pointer: Pointer) {
+        this.pointer = pointer
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    /**
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noPointer: NoPointer) {
+        this.pointer = null
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+    /**
+     * Create and start an in-process `SmoltcpNetwork` from portable `network` JSON.
+     */
+    constructor(`networkConfigJson`: kotlin.String, `sink`: NativeNetworkFrameSink) :
+        this(
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_constructor_nativenetworksession_new(
+        FfiConverterString.lower(`networkConfigJson`),FfiConverterTypeNativeNetworkFrameSink.lower(`sink`),_status)
+}
+    )
+
+    protected val pointer: Pointer?
+    protected val cleanable: UniffiCleaner.Cleanable
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the pointer being freed concurrently.
+        try {
+            return block(this.uniffiClonePointer())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+        override fun run() {
+            pointer?.let { ptr ->
+                uniffiRustCall { status ->
+                    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_free_nativenetworksession(ptr, status)
+                }
+            }
+        }
+    }
+
+    fun uniffiClonePointer(): Pointer {
+        return uniffiRustCall() { status ->
+            UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_clone_nativenetworksession(pointer!!, status)
+        }
+    }
+
+
+    /**
+     * Return JSON guest bootstrap metadata (`mac`, `mtu`, `ipv4`, `ipv6`, `hostAlias`,
+     * `caCertPem`, `hostCasCertPem`, and `secretEnv` placeholders).
+     */override fun `guestBootstrapJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativenetworksession_guest_bootstrap_json(
+        it, _status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Submit one raw L2 Ethernet frame sent by the guest NIC.
+     */override fun `pushTxFrame`(`frame`: kotlin.ByteArray)
+        =
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativenetworksession_push_tx_frame(
+        it, FfiConverterByteArray.lower(`frame`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Submit a batch of raw L2 Ethernet frames sent by the guest NIC.
+     */override fun `pushTxFrames`(`frames`: List<kotlin.ByteArray>)
+        =
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativenetworksession_push_tx_frames(
+        it, FfiConverterSequenceByteArray.lower(`frames`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Stop substituting a configured secret for future guest connections.
+     */override fun `removeSecret`(`name`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativenetworksession_remove_secret(
+        it, FfiConverterString.lower(`name`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Rotate the real value of an existing secret for future guest connections.
+     */
+    @Throws(NativeBridgeException::class)override fun `rotateSecret`(`name`: kotlin.String, `value`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativenetworksession_rotate_secret(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`value`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Replace the allowed host list of an existing secret for future guest connections.
+     */
+    @Throws(NativeBridgeException::class)override fun `setSecretAllowedHosts`(`name`: kotlin.String, `hosts`: List<kotlin.String>)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativenetworksession_set_secret_allowed_hosts(
+        it, FfiConverterString.lower(`name`),FfiConverterSequenceString.lower(`hosts`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Stop the RX pump and tear down `SmoltcpNetwork` and its sockets.
+     */override fun `shutdown`()
+        =
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativenetworksession_shutdown(
+        it, _status)
+}
+    }
+
+
+
+
+
+
+
+    companion object
+
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeNetworkSession: FfiConverter<NativeNetworkSession, Pointer> {
+
+    override fun lower(value: NativeNetworkSession): Pointer {
+        return value.uniffiClonePointer()
+    }
+
+    override fun lift(value: Pointer): NativeNetworkSession {
+        return NativeNetworkSession(value)
+    }
+
+    override fun read(buf: ByteBuffer): NativeNetworkSession {
+        // The Rust code always writes pointers as 8 bytes, and will
+        // fail to compile if they don't fit.
+        return lift(Pointer(buf.getLong()))
+    }
+
+    override fun allocationSize(value: NativeNetworkSession) = 8UL
+
+    override fun write(value: NativeNetworkSession, buf: ByteBuffer) {
+        // The Rust code always expects pointers written as 8 bytes,
+        // and will fail to compile if they don't fit.
+        buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
 
 
 
@@ -2311,6 +4374,34 @@ sealed class NativeBridgeException: kotlin.Exception() {
     }
 
     /**
+     * Snapshot was not found.
+     */
+    class SnapshotNotFound(
+
+        /**
+         * Detailed error message.
+         */
+        val `detail`: kotlin.String
+        ) : NativeBridgeException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+
+    /**
+     * Snapshot already exists.
+     */
+    class SnapshotAlreadyExists(
+
+        /**
+         * Detailed error message.
+         */
+        val `detail`: kotlin.String
+        ) : NativeBridgeException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+
+    /**
      * Operation is unsupported on this backend/platform.
      */
     class Unsupported(
@@ -2375,10 +4466,16 @@ public object FfiConverterTypeNativeBridgeError : FfiConverterRustBuffer<NativeB
             7 -> NativeBridgeException.VolumeAlreadyExists(
                 FfiConverterString.read(buf),
                 )
-            8 -> NativeBridgeException.Unsupported(
+            8 -> NativeBridgeException.SnapshotNotFound(
                 FfiConverterString.read(buf),
                 )
-            9 -> NativeBridgeException.Transport(
+            9 -> NativeBridgeException.SnapshotAlreadyExists(
+                FfiConverterString.read(buf),
+                )
+            10 -> NativeBridgeException.Unsupported(
+                FfiConverterString.read(buf),
+                )
+            11 -> NativeBridgeException.Transport(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -2418,6 +4515,16 @@ public object FfiConverterTypeNativeBridgeError : FfiConverterRustBuffer<NativeB
                 + FfiConverterString.allocationSize(value.`detail`)
             )
             is NativeBridgeException.VolumeAlreadyExists -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is NativeBridgeException.SnapshotNotFound -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is NativeBridgeException.SnapshotAlreadyExists -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
                 + FfiConverterString.allocationSize(value.`detail`)
@@ -2472,13 +4579,23 @@ public object FfiConverterTypeNativeBridgeError : FfiConverterRustBuffer<NativeB
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is NativeBridgeException.Unsupported -> {
+            is NativeBridgeException.SnapshotNotFound -> {
                 buf.putInt(8)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is NativeBridgeException.Transport -> {
+            is NativeBridgeException.SnapshotAlreadyExists -> {
                 buf.putInt(9)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is NativeBridgeException.Unsupported -> {
+                buf.putInt(10)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is NativeBridgeException.Transport -> {
+                buf.putInt(11)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
@@ -2525,6 +4642,38 @@ public object FfiConverterOptionalUInt: FfiConverterRustBuffer<kotlin.UInt?> {
 /**
  * @suppress
  */
+public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
+    override fun read(buf: ByteBuffer): kotlin.ULong? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterULong.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ULong?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterULong.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ULong?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterULong.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalLong: FfiConverterRustBuffer<kotlin.Long?> {
     override fun read(buf: ByteBuffer): kotlin.Long? {
         if (buf.get().toInt() == 0) {
@@ -2550,6 +4699,94 @@ public object FfiConverterOptionalLong: FfiConverterRustBuffer<kotlin.Long?> {
         }
     }
 }
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?> {
+    override fun read(buf: ByteBuffer): kotlin.String? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterString.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.String?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterString.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.String?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
+    override fun read(buf: ByteBuffer): List<kotlin.String> {
+        val len = buf.getInt()
+        return List<kotlin.String>(len) {
+            FfiConverterString.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.String>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterString.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.String>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceByteArray: FfiConverterRustBuffer<List<kotlin.ByteArray>> {
+    override fun read(buf: ByteBuffer): List<kotlin.ByteArray> {
+        val len = buf.getInt()
+        return List<kotlin.ByteArray>(len) {
+            FfiConverterByteArray.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.ByteArray>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterByteArray.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.ByteArray>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterByteArray.write(it, buf)
+        }
+    }
+}
         /**
          * Validate and build a full `SandboxConfig` JSON through the real `sdk/rust`
          * [`SandboxBuilder`](microsandbox::sandbox::SandboxBuilder).
@@ -2572,6 +4809,59 @@ public object FfiConverterOptionalLong: FfiConverterRustBuffer<kotlin.Long?> {
     uniffiRustCallWithError(NativeBridgeException) { _status ->
     UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_func_build_volume_config_json(
         FfiConverterString.lower(`specJson`),_status)
+}
+    )
+    }
+
+
+        /**
+         * Ensure a local runtime is ready, reusing an existing installation or downloading
+         * one on desktop (`local` feature). On mobile builds, returns `{ "bundled": true }`.
+         */
+    @Throws(NativeBridgeException::class) fun `ensureRuntime`(): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_func_ensure_runtime(
+        _status)
+}
+    )
+    }
+
+
+        /**
+         * Return whether this build includes the Managed Cloud backend (`RemoteContext`).
+         */ fun `hasCloudRuntime`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_func_has_cloud_runtime(
+        _status)
+}
+    )
+    }
+
+
+        /**
+         * Return whether this build includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`).
+         */ fun `hasLocalRuntime`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_func_has_local_runtime(
+        _status)
+}
+    )
+    }
+
+
+        /**
+         * Return whether the runtime for this platform is installed and ready.
+         *
+         * On desktop builds (`local` feature), checks for a complete `msb` / `libkrunfw`
+         * installation; on mobile builds, returns `true` because the Wasm runtime is bundled.
+         */ fun `isRuntimeInstalled`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_func_is_runtime_installed(
+        _status)
 }
     )
     }

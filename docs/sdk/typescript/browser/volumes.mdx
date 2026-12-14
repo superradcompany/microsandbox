@@ -1,0 +1,62 @@
+---
+title: Volumes
+"og:title": Browser SDK Volumes reference
+description: Mount in-memory shares, OPFS directories, and named volumes in browser sandboxes.
+keywords: ["Browser SDK", "volumes", "MemoryShare", "OpfsShare"]
+---
+
+See [Volumes](/sandboxes/volumes) for cross-SDK usage examples.
+
+## Named volumes
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span>
+
+```typescript
+static builder(name: string): VolumeBuilder
+```
+
+Create, list, inspect, or remove named volumes in the active browser session (`Volume.list()`, `Volume.get(name)`, `Volume.remove(name)`).
+
+<Note>
+Named volumes created in the browser live in memory for the lifetime of the page session unless backed by OPFS or persisted via a snapshot store.
+</Note>
+
+<Accordion title="Example">
+
+```typescript
+import { Sandbox, Volume } from "@microsandbox/wasm";
+
+const vol = await Volume.builder("workspace").create();
+await vol.fs().write("hello.txt", "shared data");
+
+const sb = await Sandbox.builder("app")
+  .image("alpine")
+  .volume("/workspace", (m) => m.named("workspace"))
+  .create();
+```
+
+</Accordion>
+
+## In-memory and OPFS mounts
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">mount()</span>
+
+```typescript
+mount(mount: SandboxMount): SandboxBuilder
+```
+
+Mount a `MemoryShare` (in-memory directory), `SingleFileShare`, or `OpfsShare` (browser Origin Private File System directory) directly into the guest:
+
+```typescript
+import { MemoryShare, Sandbox } from "@microsandbox/wasm";
+
+const share = new MemoryShare({
+  "README.md": "# Hello from browser memory\n",
+});
+
+const sb = await Sandbox.builder("app")
+  .image("alpine")
+  .worker(false)
+  .mount({ tag: "work", guestPath: "/workspace", share })
+  .create();
+```

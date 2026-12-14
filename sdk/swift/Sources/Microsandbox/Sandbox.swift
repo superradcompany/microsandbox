@@ -44,12 +44,36 @@ public final class Sandbox: Sendable {
     }
 
     internal static func requireDefaultEngine() throws -> any SandboxEngine {
-        guard let engine = SandboxEngineRegistry.shared.get() else {
-            throw MicrosandboxError.invalidConfig(
-                "No default SandboxEngine configured. Call Sandbox.setDefaultEngine(WKWebViewEngine(...)) or pass .engine(...) on the builder."
-            )
+        if let engine = SandboxEngineRegistry.shared.get() {
+            return engine
         }
-        return engine
+
+        // Auto-select the platform's default runtime with zero startup boilerplate:
+        // - macOS / Linux desktop: native LocalContext (`libkrun` by default, or `.runtime(.unkernel)`)
+        // - iOS: auto-discover `WebViewBundle` from `Bundle.main` if bundled
+        #if os(macOS) || os(Linux)
+        if RustCore.hasLocalRuntime {
+            let local = try NativeRuntimeEngine.local()
+            SandboxEngineRegistry.shared.set(local)
+            return local
+        }
+        #elseif os(iOS)
+        if let assetsURL = Bundle.main.url(forResource: "WebViewBundle", withExtension: nil) {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            let engine = WKWebViewEngine(configuration: WKWebViewEngineConfiguration(
+                assetsDirectory: assetsURL,
+                shareRootDirectory: appSupport.appendingPathComponent("msb-shares"),
+                snapshotDirectory: appSupport.appendingPathComponent("msb-snapshots")
+            ))
+            SandboxEngineRegistry.shared.set(engine)
+            return engine
+        }
+        #endif
+
+        throw MicrosandboxError.invalidConfig(
+            "No default SandboxEngine configured. On desktop, link the local runtime slice; on iOS, bundle WebViewBundle or call Sandbox.setDefaultEngine(...)."
+        )
     }
 
     // MARK: - Static Factory & Lifecycle Methods
@@ -119,7 +143,7 @@ public final class Sandbox: Sendable {
 
     /// Create a ``RestoreBuilder`` to boot a new sandbox from a ``Snapshot``.
     public static func restoreFrom(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder {
-        let resolved = try engine ?? requireDefaultEngine()
+        let resolved = engine ?? snapshot.engine
         return RestoreBuilder(snapshot: snapshot, engine: resolved)
     }
 
@@ -214,6 +238,17 @@ public final class Sandbox: Sendable {
     public func shellStream(_ script: String) async throws -> ExecHandle {
         let shellPath = (try? await config().shell) ?? "/bin/sh"
         return try await execStream(shellPath, args: ["-c", script])
+    }
+
+    /// Execute a command over a native in-process SSH session (Desktop & Server or Cloud).
+    ///
+    /// Pass `inactivityTimeoutSecs: 0` to disable the inactivity timeout.
+    public func sshExec(_ command: String, inactivityTimeoutSecs: Int? = nil) async throws -> ExecOutput {
+        try await engine.sshExec(
+            sandboxId: id,
+            command: command,
+            inactivityTimeoutSecs: inactivityTimeoutSecs
+        )
     }
 
     // MARK: - Detached Jobs

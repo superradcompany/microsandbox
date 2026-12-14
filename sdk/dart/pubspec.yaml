@@ -1,5 +1,5 @@
 name: microsandbox
-description: Microsandbox SDK for Dart and Flutter backed by sdk/rust (libmicrosandbox_uniffi via dart:ffi) and the shared msb.v1 WebView unkernel runtime.
+description: Microsandbox SDK for Dart and Flutter backed by sdk/rust (libmicrosandbox_uniffi via dart:ffi) and the shared msb.v1 WebView Wasm runtime.
 version: 0.8.5
 homepage: https://microsandbox.dev
 repository: https://github.com/superradcompany/microsandbox

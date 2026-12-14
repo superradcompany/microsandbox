@@ -79,7 +79,7 @@ pub enum SelfCommand {
     /// Repair local sandboxes without starting them.
     Repair(RepairArgs),
 
-    /// Manage installed local VM runtimes (`libkrun`, `unkernel`).
+    /// Manage installed local VM runtimes (`vm`, `wasm`).
     #[command(visible_alias = "rt")]
     Runtime(SelfRuntimeArgs),
 
@@ -889,19 +889,19 @@ async fn install_update_release(
 
     if let Some(mode) = installed_unkernel {
         let rt_spinner =
-            ui::Spinner::start("Updating", &format!("unkernel runtime ({display_version})"));
+            ui::Spinner::start("Updating", &format!("wasm runtime ({display_version})"));
         match microsandbox::setup::install_unkernel_runtime(&config, target_version, mode).await {
             Ok(installed) => {
                 rt_spinner.finish_clear();
                 done(&format!(
-                    "Updated unkernel runtime ({}) in {}",
+                    "Updated wasm runtime ({}) in {}",
                     installed.asset_name,
                     installed.dir.display()
                 ));
             }
             Err(error) => {
                 rt_spinner.finish_clear();
-                anyhow::bail!("unkernel runtime update failed: {error}");
+                anyhow::bail!("wasm runtime update failed: {error}");
             }
         }
     }
@@ -936,7 +936,7 @@ async fn install_update_release(
             ..Default::default()
         };
         let rt_spinner =
-            ui::Spinner::start("Updating", &format!("unkernel runtime ({display_version})"));
+            ui::Spinner::start("Updating", &format!("wasm runtime ({display_version})"));
         match microsandbox::setup::install_unkernel_runtime(
             &config,
             &target_version.to_string(),
@@ -947,14 +947,14 @@ async fn install_update_release(
             Ok(installed) => {
                 rt_spinner.finish_clear();
                 done(&format!(
-                    "Updated unkernel runtime ({}) in {}",
+                    "Updated wasm runtime ({}) in {}",
                     installed.asset_name,
                     installed.dir.display()
                 ));
             }
             Err(error) => {
                 rt_spinner.finish_clear();
-                anyhow::bail!("unkernel runtime update failed: {error}");
+                anyhow::bail!("wasm runtime update failed: {error}");
             }
         }
     }

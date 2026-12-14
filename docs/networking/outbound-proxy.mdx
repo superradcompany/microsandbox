@@ -4,7 +4,11 @@ description: Route outbound sandbox traffic through an HTTP CONNECT or SOCKS pro
 icon: "route"
 ---
 
-<Tooltip tip="Outbound proxies are not yet available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-browser"><Icon icon="globe" size={11} /> Browser</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
 
 Configure one HTTP CONNECT, SOCKS4, or SOCKS5 proxy for outbound sandbox traffic. The guest connects to its normal destination; microsandbox routes eligible traffic through the proxy on the host.
 
@@ -25,6 +29,13 @@ You can configure only one proxy for a sandbox. A SOCKS4 user ID identifies the 
 ## Configure a proxy
 
 <CodeGroup>
+```bash CLI
+# Choose one:
+msb create python --name proxied --proxy http://127.0.0.1:3128
+msb create python --name proxied --proxy socks4://127.0.0.1:1080
+msb create python --name proxied --proxy socks5://127.0.0.1:1080
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -69,11 +80,18 @@ sb = Microsandbox::Sandbox.create(
 )
 ```
 
-```bash CLI
-# Choose one:
-msb create python --name proxied --proxy http://127.0.0.1:3128
-msb create python --name proxied --proxy socks4://127.0.0.1:1080
-msb create python --name proxied --proxy socks5://127.0.0.1:1080
+```swift Swift
+let sb = try await Sandbox.builder("proxied")
+    .image("alpine")
+    .proxy { $0.socks5("127.0.0.1:1080") }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("proxied")
+    .image("alpine")
+    .proxy { socks5("127.0.0.1:1080") }
+    .create()
 ```
 </CodeGroup>
 
@@ -86,6 +104,10 @@ HTTP CONNECT opens a TCP tunnel through an HTTP proxy. It supports optional HTTP
 The selected `msb` runtime must support HTTP CONNECT. When using an older runtime, the SDK requests an upgrade before creating or replacing a sandbox.
 
 <CodeGroup>
+```bash CLI
+msb run alpine --proxy http://127.0.0.1:3128
+```
+
 ```typescript TypeScript
 .proxy((p) => p.httpConnect("127.0.0.1:3128"))
 ```
@@ -107,8 +129,12 @@ proxy = Microsandbox::OutboundProxy.http_connect("127.0.0.1:3128")
 sandbox = Microsandbox::Sandbox.create("proxied", image: "alpine", proxy: proxy)
 ```
 
-```bash CLI
-msb run alpine --proxy http://127.0.0.1:3128
+```swift Swift
+.proxy { $0.httpConnect("127.0.0.1:3128") }
+```
+
+```kotlin Kotlin
+.proxy { httpConnect("127.0.0.1:3128") }
 ```
 </CodeGroup>
 
@@ -117,6 +143,12 @@ msb run alpine --proxy http://127.0.0.1:3128
 Add an optional user ID through an SDK or `--socks4-user-id` in the CLI.
 
 <CodeGroup>
+```bash CLI
+msb run alpine \
+  --proxy socks4://127.0.0.1:1080 \
+  --socks4-user-id sandbox
+```
+
 ```typescript TypeScript
 .proxy((p) => p.socks4("127.0.0.1:1080").userId("sandbox"))
 ```
@@ -140,10 +172,12 @@ m.WithProxy(m.SOCKS4Proxy(
 proxy = Microsandbox::OutboundProxy.socks4("127.0.0.1:1080").user_id("sandbox")
 ```
 
-```bash CLI
-msb run alpine \
-  --proxy socks4://127.0.0.1:1080 \
-  --socks4-user-id sandbox
+```swift Swift
+.proxy { $0.socks4("127.0.0.1:1080").userId("sandbox") }
+```
+
+```kotlin Kotlin
+.proxy { socks4("127.0.0.1:1080").userId("sandbox") }
 ```
 </CodeGroup>
 
@@ -154,6 +188,13 @@ The user ID must contain 1–255 bytes and cannot contain a null byte. Omit it t
 SOCKS5 supports optional username/password authentication. Load the password from a host environment variable or a reference in the OS credential store rather than placing it directly in configuration.
 
 <CodeGroup>
+```bash CLI
+msb run alpine \
+  --proxy socks5://127.0.0.1:1080 \
+  --socks5-username sandbox \
+  --socks5-password-env SOCKS5_PASSWORD
+```
+
 ```typescript TypeScript
 .proxy((proxy) =>
   proxy.socks5("127.0.0.1:1080").credentials(
@@ -194,11 +235,18 @@ proxy = Microsandbox::OutboundProxy.socks5("127.0.0.1:1080").credentials(
 )
 ```
 
-```bash CLI
-msb run alpine \
-  --proxy socks5://127.0.0.1:1080 \
-  --socks5-username sandbox \
-  --socks5-password-env SOCKS5_PASSWORD
+```swift Swift
+.proxy {
+    $0.socks5("127.0.0.1:1080")
+        .credentials("sandbox", password: .env("SOCKS5_PASSWORD"))
+}
+```
+
+```kotlin Kotlin
+.proxy {
+    socks5("127.0.0.1:1080")
+        .credentials("sandbox", "SOCKS5_PASSWORD")
+}
 ```
 </CodeGroup>
 
@@ -211,6 +259,14 @@ msb run alpine \
 Store the password once with `msb secret set proxy/production`, then reference it instead of an environment variable. See [Secret commands](/cli/secret-commands) for provisioning and platform support.
 
 <CodeGroup>
+```bash CLI
+msb secret set proxy/production
+msb run alpine \
+  --proxy socks5://127.0.0.1:1080 \
+  --socks5-username sandbox \
+  --socks5-password-store proxy/production
+```
+
 ```typescript TypeScript
 .proxy((proxy) =>
   proxy.socks5("127.0.0.1:1080").credentials(
@@ -250,14 +306,6 @@ proxy = Microsandbox::OutboundProxy.socks5("127.0.0.1:1080").credentials(
   Microsandbox::SecretSource.store("proxy/production")
 )
 ```
-
-```bash CLI
-msb secret set proxy/production
-msb run alpine \
-  --proxy socks5://127.0.0.1:1080 \
-  --socks5-username sandbox \
-  --socks5-password-store proxy/production
-```
 </CodeGroup>
 
 </Accordion>
@@ -271,6 +319,13 @@ msb run alpine \
 HTTP CONNECT supports optional HTTP Basic authentication. Passwords are loaded from a host environment variable or a reference in the OS credential store rather than placed directly in configuration.
 
 <CodeGroup>
+```bash CLI
+msb run alpine \
+  --proxy http://127.0.0.1:3128 \
+  --http-connect-username sandbox \
+  --http-connect-password-env HTTP_CONNECT_PASSWORD
+```
+
 ```typescript TypeScript
 .proxy((proxy) =>
   proxy.httpConnect("127.0.0.1:3128").credentials(
@@ -311,11 +366,18 @@ proxy = Microsandbox::OutboundProxy.http_connect("127.0.0.1:3128").credentials(
 )
 ```
 
-```bash CLI
-msb run alpine \
-  --proxy http://127.0.0.1:3128 \
-  --http-connect-username sandbox \
-  --http-connect-password-env HTTP_CONNECT_PASSWORD
+```swift Swift
+.proxy {
+    $0.httpConnect("127.0.0.1:3128")
+        .credentials("sandbox", password: .env("HTTP_CONNECT_PASSWORD"))
+}
+```
+
+```kotlin Kotlin
+.proxy {
+    httpConnect("127.0.0.1:3128")
+        .credentials("sandbox", "HTTP_CONNECT_PASSWORD")
+}
 ```
 </CodeGroup>
 
@@ -331,6 +393,14 @@ msb run alpine \
 Store the password once with `msb secret set proxy/http`, then reference it instead of an environment variable. See [Secret commands](/cli/secret-commands) for provisioning and platform support.
 
 <CodeGroup>
+```bash CLI
+msb secret set proxy/http
+msb run alpine \
+  --proxy http://127.0.0.1:3128 \
+  --http-connect-username sandbox \
+  --http-connect-password-store proxy/http
+```
+
 ```typescript TypeScript
 .proxy((proxy) =>
   proxy.httpConnect("127.0.0.1:3128").credentials(
@@ -370,14 +440,6 @@ proxy = Microsandbox::OutboundProxy.http_connect("127.0.0.1:3128").credentials(
   Microsandbox::SecretSource.store("proxy/http")
 )
 ```
-
-```bash CLI
-msb secret set proxy/http
-msb run alpine \
-  --proxy http://127.0.0.1:3128 \
-  --http-connect-username sandbox \
-  --http-connect-password-store proxy/http
-```
 </CodeGroup>
 
 </Accordion>
@@ -399,7 +461,7 @@ msb run alpine \
 
 ## Reference
 
-For exact proxy APIs, see [TypeScript](/sdk/typescript/proxies), [Rust](/sdk/rust/proxies), [Python](/sdk/python/proxies), [Go](/sdk/go/proxies), or [Ruby](/sdk/ruby/networking#outboundproxy). For CLI flags, see [Sandbox commands](/cli/sandbox-commands#outbound-proxy).
+For exact proxy APIs, see [TypeScript](/sdk/typescript/proxies), [Rust](/sdk/rust/proxies), [Python](/sdk/python/proxies), [Go](/sdk/go/proxies), [Ruby](/sdk/ruby/networking#outboundproxy), [Swift](/sdk/swift/networking), or [Kotlin](/sdk/kotlin/networking). For CLI flags, see [Sandbox commands](/cli/sandbox-commands#outbound-proxy).
 
 ## Related
 

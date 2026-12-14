@@ -30,7 +30,9 @@ android {
 }
 
 dependencies {
-    api(project(":core"))
+    api(project(":core")) {
+        exclude(group = "net.java.dev.jna", module = "jna")
+    }
     api("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("net.java.dev.jna:jna:5.15.0@aar")
     implementation("androidx.annotation:annotation:1.9.1")
@@ -42,7 +44,7 @@ afterEvaluate {
     publishing {
         publications {
             create<MavenPublication>("release") {
-                artifactId = "microsandbox"
+                artifactId = "microsandbox-android"
                 from(components["release"])
                 pom {
                     name.set("Microsandbox Android SDK")

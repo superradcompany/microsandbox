@@ -1,0 +1,115 @@
+---
+title: Browser
+description: Run Linux sandboxes directly inside a web application with microsandbox/web or @microsandbox/wasm.
+keywords: ["browser sandbox", "web", "vite", "next.js", "xterm", "opfs", "microsandbox/web"]
+icon: "globe"
+---
+
+Run isolated Linux sandboxes directly in the browser without a backend server or container daemon.
+
+## Install
+
+```bash
+npm install @microsandbox/wasm
+```
+
+If your project already depends on `microsandbox`, you can import the same browser API from `microsandbox/web` once `@microsandbox/wasm` is installed.
+
+## Run your first sandbox
+
+Create a sandbox from an image, run a command, read the output, and destroy it:
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("hello")
+  .image("alpine")
+  .create();
+
+try {
+  const output = await sb.exec("uname", ["-a"]);
+  console.log(output.stdout());
+} finally {
+  await sb.destroy();
+}
+```
+
+## Configure your bundler
+
+Multi-vCPU execution requires cross-origin isolation headers (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`). Use the built-in plugin for Vite or Next.js to add the headers and serve runtime assets automatically:
+
+<CodeGroup>
+```typescript Vite
+import { defineConfig } from "vite";
+import { microsandboxVitePlugin } from "@microsandbox/wasm/vite";
+
+export default defineConfig({
+  plugins: [microsandboxVitePlugin()],
+});
+```
+
+```javascript Next.js
+import { withMicrosandbox } from "@microsandbox/wasm/next";
+
+export default withMicrosandbox({
+  reactStrictMode: true,
+});
+```
+</CodeGroup>
+
+## Common workflows
+
+### Cache images in browser storage
+
+By default, images stream over HTTP Range requests. To cache the image locally in the browser's Origin Private File System (OPFS) for faster repeat boots:
+
+```typescript
+const sb = await Sandbox.builder("cached")
+  .image("alpine")
+  .imageCache("opfs")
+  .create();
+```
+
+### Persist sandbox state across reloads
+
+Suspend a running sandbox and resume it later without a cold boot. In browsers, snapshots persist automatically via OPFS (falling back to IndexedDB):
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+await sb.suspend();
+
+const resumed = await Sandbox.builder("hello")
+  .image("alpine")
+  .resume();
+```
+
+### Attach an interactive terminal
+
+Connect an `xterm.js` terminal to a live shell inside the sandbox:
+
+```typescript
+import { Terminal } from "@xterm/xterm";
+import { attachXterm } from "@microsandbox/wasm/xterm";
+
+const term = new Terminal();
+term.open(document.getElementById("terminal")!);
+
+const session = await attachXterm(sb, term, { cmd: "/bin/sh" });
+await session.wait();
+```
+
+<Note>
+Browser sandboxes run offline by default for guest network sockets (fetching the runtime and image assets over HTTP works normally). To enable outbound guest networking from a browser tab, configure a Wisp relay with `.net(...)`. See [Browser networking](/sdk/typescript/browser/networking).
+</Note>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Browser SDK reference" icon="code" href="/sdk/typescript/browser/sandbox">
+    Explore builders, execution, filesystem, snapshots, and terminal helpers.
+  </Card>
+  <Card title="Browser troubleshooting" icon="screwdriver-wrench" href="/troubleshooting/browser">
+    Fix cross-origin isolation headers, asset paths, and storage limits.
+  </Card>
+</CardGroup>

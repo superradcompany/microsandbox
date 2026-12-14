@@ -38,6 +38,10 @@ export MSB_BACKEND=remote
 Run the same code with either destination:
 
 <CodeGroup>
+```bash CLI
+msb create python --name task
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -74,8 +78,22 @@ require "microsandbox"
 sb = Microsandbox::Sandbox.create("task", image: "python")
 ```
 
-```bash CLI
-msb create python --name task
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await remote.sandbox("task")
+    .image("python")
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.RemoteContext
+
+val remote = RemoteContext.fromEnv()
+val sb = remote.sandbox("task")
+    .image("python")
+    .create()
 ```
 </CodeGroup>
 
@@ -165,6 +183,14 @@ if err != nil {
 ```ruby Ruby
 remote = Microsandbox::RemoteContext.from_profile("work")
 ```
+
+```swift Swift
+let remote = try RemoteContext.fromProfile("work")
+```
+
+```kotlin Kotlin
+val remote = RemoteContext.fromProfile("work")
+```
 </CodeGroup>
 
 ## More options
@@ -198,6 +224,18 @@ if err != nil {
 
 ```ruby Ruby
 remote = Microsandbox::RemoteContext.with_url("https://sandbox.example.com", api_key)
+```
+
+```swift Swift
+let remote = try RemoteContext(apiKey: apiKey, url: "https://sandbox.example.com")
+```
+
+```kotlin Kotlin
+val remote = RemoteContext(apiKey = apiKey, url = "https://sandbox.example.com")
+```
+
+```dart Dart
+final remote = RemoteContext(apiKey: apiKey, url: 'https://sandbox.example.com');
 ```
 </CodeGroup>
 </Accordion>

@@ -1,21 +1,57 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:microsandbox/microsandbox.dart';
 import 'package:test/test.dart';
 
-class _MockChannel implements WebViewRpcChannel {
+class _MockChannel extends WebViewRpcChannel {
   final List<String> methods = [];
+  final List<Map<String, dynamic>> calls = [];
+  final StreamController<WebViewRpcEvent> _events = StreamController<WebViewRpcEvent>.broadcast();
+
+  @override
+  Stream<WebViewRpcEvent> get events => _events.stream;
 
   @override
   Future<Map<String, dynamic>> call(String method, Map<String, dynamic> params) async {
     methods.add(method);
+    calls.add({'method': method, 'params': params});
     switch (method) {
       case 'msb.sandbox.create':
         final cfg = params['config'] as Map<String, dynamic>;
         return {'sandboxId': 'sbx-dart-1', 'name': cfg['name']};
+      case 'msb.sandbox.resume':
+        final cfg = params['config'] as Map<String, dynamic>;
+        return {'sandboxId': 'sbx-dart-resumed', 'name': cfg['name']};
+      case 'msb.sandbox.suspend':
+        return {'snapshotId': params['snapshotId'] ?? 'dart-demo', 'bytes': 65536};
       case 'msb.exec.run':
         return {'code': 0, 'stdoutBase64': base64Encode(utf8.encode('hello-dart\n')), 'stderrBase64': ''};
+      case 'msb.exec.streamStart':
+        Future.microtask(() {
+          _events.add(const WebViewRpcEvent(
+            event: 'msb.exec.event',
+            payload: {'streamId': 'stream-1', 'kind': 'started', 'pid': 42},
+          ));
+          _events.add(WebViewRpcEvent(
+            event: 'msb.exec.event',
+            payload: {
+              'streamId': 'stream-1',
+              'kind': 'stdout',
+              'dataBase64': base64Encode(utf8.encode('pty-ready\n')),
+            },
+          ));
+        });
+        return {'streamId': 'stream-1'};
+      case 'msb.exec.stdinClose':
+        Future.microtask(() {
+          _events.add(const WebViewRpcEvent(
+            event: 'msb.exec.event',
+            payload: {'streamId': 'stream-1', 'kind': 'exited', 'code': 0},
+          ));
+        });
+        return {};
       case 'msb.fs.read':
         return {'dataBase64': base64Encode(utf8.encode('content'))};
       case 'msb.volume.create':
@@ -24,6 +60,8 @@ class _MockChannel implements WebViewRpcChannel {
         return {};
     }
   }
+
+  Future<void> close() => _events.close();
 }
 
 void main() {
@@ -54,6 +92,64 @@ void main() {
     expect(vol.name, equals('dart-vol'));
     await sb.destroy();
     expect(channel.methods, containsAll(['msb.sandbox.create', 'msb.exec.run', 'msb.volume.create', 'msb.sandbox.destroy']));
+    await channel.close();
+  });
+
+  test('Dart SDK supports default engine, suspend/resume, streaming PTY, and live secret rotation', () async {
+    final channel = _MockChannel();
+    Microsandbox.registerDefaultEngineFactory(() => WebViewBridgeEngine(channel));
+    try {
+      final sb = await Sandbox.builder('pty-demo').image('alpine').create();
+
+      // Interactive streaming PTY session (stdout events, stdin, resize, signal, closeStdin, wait).
+      final handle = await sb.execStreamWith('/bin/sh', (e) => e.tty().ttySize(24, 80));
+      final chunks = <String>[];
+      final done = Completer<int>();
+      handle.events.listen((ev) {
+        if (ev.kind == 'stdout' && ev.text != null) chunks.add(ev.text!);
+        if (ev.kind == 'exited') done.complete(ev.code ?? -1);
+      });
+      await handle.writeStdinString('uname -a\n');
+      await handle.resize(40, 120);
+      await handle.signal(15);
+      await handle.closeStdin();
+      expect(await done.future, equals(0));
+      expect(chunks.join(), contains('pty-ready'));
+
+      // Live secret rotation.
+      await sb.rotateSecret('API_KEY', 'sk-rotated');
+      await sb.setSecretAllowedHosts('API_KEY', ['api.example.com']);
+      await sb.removeSecret('API_KEY');
+
+      // Suspend & resume via SandboxBuilder without passing engine explicitly.
+      final susp = await sb.suspend();
+      expect(susp.snapshotId, equals('pty-demo'));
+      expect(susp.bytes, equals(65536));
+
+      final resumed = await Sandbox.builder('pty-demo').image('alpine').resume();
+      expect(resumed.id, equals('sbx-dart-resumed'));
+
+      expect(
+        channel.methods,
+        containsAll([
+          'msb.sandbox.create',
+          'msb.exec.streamStart',
+          'msb.exec.stdin',
+          'msb.exec.resize',
+          'msb.exec.signal',
+          'msb.exec.stdinClose',
+          'msb.sandbox.rotateSecret',
+          'msb.sandbox.setSecretAllowedHosts',
+          'msb.sandbox.removeSecret',
+          'msb.sandbox.suspend',
+          'msb.sandbox.resume',
+        ]),
+      );
+    } finally {
+      Microsandbox.setDefaultEngine(null);
+      Microsandbox.registerDefaultEngineFactory(null);
+      await channel.close();
+    }
   });
 
   test('RustCore and RustBridgeClient drive sdk/rust BridgeContext via dart:ffi', () {
@@ -105,5 +201,34 @@ void main() {
     } finally {
       client.close();
     }
+
+    expect(rust.hasLocalRuntime(), isTrue);
+    expect(rust.hasCloudRuntime(), isTrue);
+    expect(isRuntimeInstalled(core: rust), isA<bool>());
+
+    final local = LocalContext(core: rust);
+    try {
+      expect(local.client.listSandboxes()['items'], isA<List>());
+    } finally {
+      local.close();
+    }
+
+    expect(
+      () => LocalContext(options: {'defaultCpus': 258}, core: rust),
+      throwsA(
+        isA<MicrosandboxException>().having(
+          (e) => e.code,
+          'code',
+          MicrosandboxErrorCode.invalidConfig,
+        ),
+      ),
+    );
+
+    final cloud = RemoteContext(
+      apiKey: 'msb_test_key_123',
+      url: 'https://api.microsandbox.invalid',
+      core: rust,
+    );
+    cloud.close();
   });
 }

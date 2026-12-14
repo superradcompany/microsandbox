@@ -465,9 +465,15 @@ jobs:
 
       - name: Bundle self-contained unkernel worker
         run: |
+          npm --prefix packages/microsandbox-types/typescript install --no-audit --no-fund
           npm --prefix packages/microsandbox-types/typescript run build
-          npm --prefix packages/unkernel-runtime install --no-audit --no-fund
-          npm --prefix packages/unkernel-runtime run build
+          npm --prefix packages/protocol-client/typescript install --no-audit --no-fund
+          npm --prefix packages/protocol-client/typescript run build
+          npm --prefix packages/agent-client/typescript install --no-audit --no-fund
+          npm --prefix packages/agent-client/typescript install --no-save --no-audit --no-fund "$(pwd)/packages/protocol-client/typescript"
+          npm --prefix packages/agent-client/typescript run build
+          npm --prefix packages/wasm ci --no-audit --no-fund
+          npm --prefix packages/wasm run build
           npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
           node scripts/build-unkernel-worker.mjs --bundle-dir dist/unkernel --agentd dist/agentd-aarch64/agentd
           chmod 755 dist/unkernel/agentd-aarch64
@@ -526,9 +532,15 @@ jobs:
         if: ${{ !matrix.is_windows }}
         run: |
           set -euo pipefail
+          npm --prefix packages/microsandbox-types/typescript install --no-audit --no-fund
           npm --prefix packages/microsandbox-types/typescript run build
-          npm --prefix packages/unkernel-runtime install --no-audit --no-fund
-          npm --prefix packages/unkernel-runtime run build
+          npm --prefix packages/protocol-client/typescript install --no-audit --no-fund
+          npm --prefix packages/protocol-client/typescript run build
+          npm --prefix packages/agent-client/typescript install --no-audit --no-fund
+          npm --prefix packages/agent-client/typescript install --no-save --no-audit --no-fund "$(pwd)/packages/protocol-client/typescript"
+          npm --prefix packages/agent-client/typescript run build
+          npm --prefix packages/wasm ci --no-audit --no-fund
+          npm --prefix packages/wasm run build
           npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
           mkdir -p dist/unkernel-sea release-unkernel-sea
           node scripts/build-unkernel-worker.mjs --output dist/unkernel-sea/unkernel-worker --agentd dist/agentd-aarch64/agentd
@@ -542,9 +554,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          npm --prefix packages/microsandbox-types/typescript install --no-audit --no-fund
           npm --prefix packages/microsandbox-types/typescript run build
-          npm --prefix packages/unkernel-runtime install --no-audit --no-fund
-          npm --prefix packages/unkernel-runtime run build
+          npm --prefix packages/protocol-client/typescript install --no-audit --no-fund
+          npm --prefix packages/protocol-client/typescript run build
+          npm --prefix packages/agent-client/typescript install --no-audit --no-fund
+          npm --prefix packages/agent-client/typescript install --no-save --no-audit --no-fund (Resolve-Path packages/protocol-client/typescript).Path
+          npm --prefix packages/agent-client/typescript run build
+          npm --prefix packages/wasm ci --no-audit --no-fund
+          npm --prefix packages/wasm run build
           npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
           New-Item -ItemType Directory -Force -Path dist\unkernel-sea, release-unkernel-sea | Out-Null
           node scripts/build-unkernel-worker.mjs --output dist/unkernel-sea/unkernel-worker.exe --agentd dist/agentd-aarch64/agentd

@@ -7,7 +7,7 @@ use crate::secrets::config::{HostPattern, SecretsConfig};
 //--------------------------------------------------------------------------------------------------
 
 /// Queries that decide whether the plain-HTTP proxy must inspect headers.
-pub(crate) trait SecretsConfigExt {
+pub trait SecretsConfigExt {
     /// Whether any secret can be substituted over plain HTTP.
     ///
     /// True only when at least one secret has opted out of TLS identity

@@ -194,24 +194,24 @@ mod tests {
     }
 
     #[test]
-    fn runtime_extraction_distinguishes_libkrun_unkernel_and_cloud() {
+    fn runtime_extraction_distinguishes_vm_wasm_and_cloud() {
         let default_cfg = SandboxConfig::default();
         assert_eq!(
             extract_runtime(
                 &serde_json::to_string(&default_cfg).unwrap(),
                 ContextKind::Local
             ),
-            "libkrun"
+            "vm"
         );
 
-        let mut unkernel_cfg = SandboxConfig::default();
-        unkernel_cfg.vm_backend = Some("unkernel".to_string());
+        let mut wasm_cfg = SandboxConfig::default();
+        wasm_cfg.vm_backend = Some("wasm".to_string());
         assert_eq!(
             extract_runtime(
-                &serde_json::to_string(&unkernel_cfg).unwrap(),
+                &serde_json::to_string(&wasm_cfg).unwrap(),
                 ContextKind::Local
             ),
-            "unkernel"
+            "wasm"
         );
 
         assert_eq!(extract_runtime("{}", ContextKind::Remote), "cloud");

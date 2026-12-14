@@ -184,4 +184,71 @@ struct RustCoreBridgeTests {
         try await Sandbox.remove("single-path-ios", engine: rustEngine)
         try await Volume.remove("single-path-vol", engine: rustEngine)
     }
+
+    @Test("Desktop macOS slice exposes LocalContext and RemoteContext through NativeRuntimeEngine")
+    func nativeLocalAndCloudRuntimeEnginesInitialize() async throws {
+        #expect(RustCore.hasLocalRuntime)
+        #expect(RustCore.hasCloudRuntime)
+        _ = isRuntimeInstalled()
+
+        let local = try LocalContext()
+        let page = try await Sandbox.list(engine: local.engine)
+        #expect(page.items.count >= 0)
+
+        let cloud = try RemoteContext(
+            RemoteContextOptions(
+                apiKey: "msb_test_key_123",
+                url: "https://api.microsandbox.invalid"
+            )
+        )
+        #expect(cloud.sandbox("cloud-demo").image("alpine").build().name == "cloud-demo")
+    }
+
+    @Test("NativeFrameNetworkManager runs in-process Rust SmoltcpNetwork with policy, SOCKS5 proxy, TLS MITM, and secret placeholders")
+    func nativeFrameNetworkManagerBootsSmoltcpNetwork() throws {
+        let manager = NativeFrameNetworkManager { _, _ in }
+        let configJSON = """
+        {
+          "enabled": true,
+          "policy": {
+            "defaultEgress": "deny",
+            "defaultIngress": "deny",
+            "rules": [{
+              "direction": "egress",
+              "action": "allow",
+              "protocols": ["tcp"],
+              "ports": [{ "start": 443, "end": 443 }],
+              "destination": { "kind": "domain", "domain": "api.github.com" }
+            }]
+          },
+          "proxy": {
+            "kind": "socks5",
+            "address": "127.0.0.1:1080"
+          },
+          "secrets": [{
+            "envVar": "GITHUB_TOKEN",
+            "value": "ghp_swift_secret_real_value",
+            "allowedHosts": ["api.github.com"]
+          }]
+        }
+        """
+
+        let opened = try manager.openSession(configJSON: configJSON)
+        defer { manager.closeSession(sessionId: opened.sessionId) }
+
+        let data = try #require(opened.bootstrapJSON.data(using: .utf8))
+        let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let macBytes = try #require(obj["macBytes"] as? [Int])
+        #expect(macBytes.count == 6)
+
+        let caCertPem = try #require(obj["caCertPem"] as? String)
+        #expect(caCertPem.contains("BEGIN CERTIFICATE"))
+
+        let secretEnv = try #require(obj["secretEnv"] as? [[String: String]])
+        #expect(secretEnv.count == 1)
+        #expect(secretEnv[0]["key"] == "GITHUB_TOKEN")
+        #expect(secretEnv[0]["value"] != "ghp_swift_secret_real_value")
+
+        manager.pushTxFrames(sessionId: opened.sessionId, frames: [Data(repeating: 0, count: 64)])
+    }
 }

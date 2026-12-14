@@ -86,7 +86,16 @@ pub(crate) async fn read_host_dns_servers() -> std::io::Result<Vec<SocketAddr>> 
         return Ok(servers);
     }
 
-    read_resolv_conf(Path::new(RESOLV_CONF_PATH)).await
+    match read_resolv_conf(Path::new(RESOLV_CONF_PATH)).await {
+        Ok(servers) if !servers.is_empty() => Ok(servers),
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        Ok(_) | Err(_) => Ok(vec![
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT),
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)), DNS_PORT),
+        ]),
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        other => other,
+    }
 }
 
 /// Split an optional RFC 4007 zone identifier off a textual address.

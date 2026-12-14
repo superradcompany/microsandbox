@@ -75,7 +75,7 @@ pub fn resolve_local_backend() -> anyhow::Result<Arc<dyn Context>> {
 }
 
 /// Display a notice when `--runtime auto` (or `MSB_RUNTIME=auto`) fell back
-/// from `libkrun` to `unkernel`.
+/// from `vm` to `wasm`.
 pub(crate) async fn display_auto_backend_notice(
     sandbox: &Sandbox,
     requested_runtime: Option<&str>,
@@ -105,12 +105,12 @@ pub(crate) async fn display_auto_backend_notice(
         .ok()
         .and_then(|record| record.config().ok())
         .is_some_and(|config| {
-            config.effective_vm_backend() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL
+            config.effective_vm_backend() == microsandbox_protocol::AGENT_BACKEND_WASM
         })
     {
         ui::notice(
             "runtime",
-            "runtime=auto fell back to unkernel (libkrun hardware virtualization or libkrunfw unavailable)",
+            "runtime=auto fell back to wasm (hardware virtualization or vm runtime unavailable)",
         );
     }
 }
@@ -188,26 +188,26 @@ pub struct SandboxConfigSources {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Args)]
 #[command(group(
     ArgGroup::new("runtime_selection")
-        .args(["runtime", "libkrun", "unkernel", "cloud"])
+        .args(["runtime", "vm", "wasm", "cloud"])
         .multiple(false)
 ))]
 pub struct RuntimeSelectArgs {
-    /// Execution runtime (`libkrun`, `unkernel`, `cloud`, or `auto`).
+    /// Execution runtime (`vm`, `wasm`, `cloud`, or `auto`).
     #[arg(
         long = "runtime",
         alias = "vm-backend",
         value_name = "RUNTIME",
-        value_parser = ["libkrun", "unkernel", "cloud", "auto"]
+        value_parser = ["vm", "wasm", "cloud", "auto"]
     )]
     pub runtime: Option<String>,
 
-    /// Shorthand for `--runtime libkrun` (local native VM).
-    #[arg(long = "libkrun")]
-    pub libkrun: bool,
+    /// Shorthand for `--runtime vm` (local native microVM).
+    #[arg(long = "vm")]
+    pub vm: bool,
 
-    /// Shorthand for `--runtime unkernel` (local portable WebAssembly VM).
-    #[arg(long = "unkernel")]
-    pub unkernel: bool,
+    /// Shorthand for `--runtime wasm` (local portable WebAssembly VM).
+    #[arg(long = "wasm")]
+    pub wasm: bool,
 
     /// Shorthand for `--runtime cloud` (remote cloud backend).
     #[arg(long = "cloud")]
@@ -217,10 +217,10 @@ pub struct RuntimeSelectArgs {
 impl RuntimeSelectArgs {
     /// Return the explicitly requested runtime string from CLI flags, if any.
     pub fn selected(&self) -> Option<&str> {
-        if self.libkrun {
-            Some("libkrun")
-        } else if self.unkernel {
-            Some("unkernel")
+        if self.vm {
+            Some("vm")
+        } else if self.wasm {
+            Some("wasm")
         } else if self.cloud {
             Some("cloud")
         } else {
@@ -234,7 +234,7 @@ impl RuntimeSelectArgs {
             .is_some_and(|runtime| runtime.eq_ignore_ascii_case("cloud"))
     }
 
-    /// Return the requested local VM runtime (`libkrun`, `unkernel`, or `auto`),
+    /// Return the requested local VM runtime (`vm`, `wasm`, or `auto`),
     /// returning `None` when unset or when `--cloud` / `--runtime cloud` was chosen.
     pub fn local_runtime(&self) -> Option<&str> {
         match self.selected() {
@@ -244,10 +244,10 @@ impl RuntimeSelectArgs {
     }
 
     /// Return true when the user explicitly forced a concrete local runtime
-    /// (`--libkrun`, `--unkernel`, or `--runtime libkrun|unkernel`).
+    /// (`--vm`, `--wasm`, or `--runtime vm|wasm`).
     pub fn is_explicit_local(&self) -> bool {
         self.selected().is_some_and(|runtime| {
-            runtime.eq_ignore_ascii_case("libkrun") || runtime.eq_ignore_ascii_case("unkernel")
+            runtime.eq_ignore_ascii_case("vm") || runtime.eq_ignore_ascii_case("wasm")
         })
     }
 }
@@ -278,7 +278,7 @@ pub struct SandboxOpts {
     #[arg(short, long)]
     pub name: Option<String>,
 
-    /// Execution runtime selection (`--runtime`, `--libkrun`, `--unkernel`, `--cloud`).
+    /// Execution runtime selection (`--runtime`, `--vm`, `--wasm`, `--cloud`).
     #[command(flatten)]
     pub runtime: RuntimeSelectArgs,
 
@@ -4914,7 +4914,7 @@ mod tests {
     async fn apply_sandbox_opts_sets_runtime() {
         let opts = SandboxOpts {
             runtime: RuntimeSelectArgs {
-                unkernel: true,
+                wasm: true,
                 ..Default::default()
             },
             ..Default::default()
@@ -4926,8 +4926,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(config.vm_backend.as_deref(), Some("unkernel"));
-        assert_eq!(config.effective_vm_backend(), "unkernel");
+        assert_eq!(config.vm_backend.as_deref(), Some("wasm"));
+        assert_eq!(config.effective_vm_backend(), "wasm");
 
         let cloud_opts = SandboxOpts {
             runtime: RuntimeSelectArgs {

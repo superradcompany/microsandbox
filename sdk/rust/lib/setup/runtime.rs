@@ -110,7 +110,7 @@ pub struct InstallOptions {
 /// Resolved sandbox execution runtime selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSandboxRuntime {
-    /// Concrete local VM runtime name (`"libkrun"` or `"unkernel"`).
+    /// Concrete local VM runtime name (`"vm"` or `"wasm"`).
     pub runtime: &'static str,
 
     /// Populated when `"auto"` could not use `libkrun` and fell back to `unkernel`.
@@ -161,7 +161,7 @@ impl Default for InstallOptions {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Resolve a requested sandbox execution runtime (`"libkrun"`, `"unkernel"`, or `"auto"`) to a
+/// Resolve a requested sandbox execution runtime (`"vm"`, `"wasm"`, or `"auto"`) to a
 /// concrete local VM runtime name.
 ///
 /// Priority:
@@ -174,8 +174,8 @@ impl Default for InstallOptions {
 ///    - `unkernel` when `libkrun` is unavailable and an installed `unkernel` runtime is ready.
 ///    - `libkrun` otherwise.
 ///
-/// `"auto"` explicitly selects `"libkrun"` when host hardware virtualization and the
-/// `msb` + `libkrunfw` runtime pair are available, and falls back to `"unkernel"`
+/// `"auto"` explicitly selects `"vm"` when host hardware virtualization and the
+/// `msb` + `libkrunfw` runtime pair are available, and falls back to `"wasm"`
 /// otherwise.
 pub fn resolve_sandbox_runtime(
     requested: Option<&str>,
@@ -197,63 +197,60 @@ pub fn resolve_sandbox_runtime(
         .map(str::trim);
 
     match selected {
-        Some(microsandbox_protocol::AGENT_BACKEND_LIBKRUN) => Ok(ResolvedSandboxRuntime {
-            runtime: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
+        Some(microsandbox_protocol::AGENT_BACKEND_VM) => Ok(ResolvedSandboxRuntime {
+            runtime: microsandbox_protocol::AGENT_BACKEND_VM,
             auto_fallback_reason: None,
         }),
-        Some(microsandbox_protocol::AGENT_BACKEND_UNKERNEL) => Ok(ResolvedSandboxRuntime {
-            runtime: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+        Some(microsandbox_protocol::AGENT_BACKEND_WASM) => Ok(ResolvedSandboxRuntime {
+            runtime: microsandbox_protocol::AGENT_BACKEND_WASM,
             auto_fallback_reason: None,
         }),
         Some("auto") => {
             if !super::host::is_hardware_virt_available() {
                 return Ok(ResolvedSandboxRuntime {
-                    runtime: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+                    runtime: microsandbox_protocol::AGENT_BACKEND_WASM,
                     auto_fallback_reason: Some(
                         "host hardware virtualization is unavailable".to_string(),
                     ),
                 });
             }
-            if resolve_runtime_for_backend(
-                config,
-                Some(microsandbox_protocol::AGENT_BACKEND_LIBKRUN),
-            )
-            .is_err()
+            if resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_VM))
+                .is_err()
             {
                 return Ok(ResolvedSandboxRuntime {
-                    runtime: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
-                    auto_fallback_reason: Some("libkrunfw runtime is unavailable".to_string()),
+                    runtime: microsandbox_protocol::AGENT_BACKEND_WASM,
+                    auto_fallback_reason: Some("vm runtime is unavailable".to_string()),
                 });
             }
             Ok(ResolvedSandboxRuntime {
-                runtime: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
+                runtime: microsandbox_protocol::AGENT_BACKEND_VM,
                 auto_fallback_reason: None,
             })
         }
         Some(other) => Err(MicrosandboxError::InvalidConfig(format!(
-            "unsupported runtime '{other}' (expected 'libkrun', 'unkernel', or 'auto')"
+            "unsupported runtime '{other}' (expected 'vm', 'wasm', or 'auto')"
         ))),
         None => {
             if super::host::is_hardware_virt_available()
                 && resolve_runtime_for_backend(
                     config,
-                    Some(microsandbox_protocol::AGENT_BACKEND_LIBKRUN),
+                    Some(microsandbox_protocol::AGENT_BACKEND_VM),
                 )
                 .is_ok()
             {
                 return Ok(ResolvedSandboxRuntime {
-                    runtime: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
+                    runtime: microsandbox_protocol::AGENT_BACKEND_VM,
                     auto_fallback_reason: None,
                 });
             }
             if is_unkernel_runtime_installed(config) {
                 return Ok(ResolvedSandboxRuntime {
-                    runtime: microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+                    runtime: microsandbox_protocol::AGENT_BACKEND_WASM,
                     auto_fallback_reason: None,
                 });
             }
             Ok(ResolvedSandboxRuntime {
-                runtime: microsandbox_protocol::AGENT_BACKEND_LIBKRUN,
+                runtime: microsandbox_protocol::AGENT_BACKEND_VM,
                 auto_fallback_reason: None,
             })
         }
@@ -264,7 +261,7 @@ pub fn resolve_sandbox_runtime(
 /// is ready for `config`.
 pub fn is_unkernel_runtime_installed(config: &GlobalConfig) -> bool {
     let Ok(runtime) =
-        resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_UNKERNEL))
+        resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_WASM))
     else {
         return false;
     };
@@ -286,7 +283,7 @@ pub fn resolve_runtime(config: &GlobalConfig) -> MicrosandboxResult<ResolvedRunt
 
 /// Resolve the host runtime for a specific VM backend without network access.
 ///
-/// When `vm_backend` selects `"unkernel"` (or is `None` while `MSB_VM_BACKEND=unkernel`),
+/// When `vm_backend` selects `"wasm"` (or is `None` while `MSB_RUNTIME=wasm`),
 /// `libkrunfw` is optional because `unkernel` runs its own WebAssembly Linux kernel.
 pub fn resolve_runtime_for_backend(
     config: &GlobalConfig,
@@ -539,16 +536,16 @@ fn ambient_runtime_env() -> Option<String> {
 
 fn unkernel_backend_selected(vm_backend: Option<&str>, config: &GlobalConfig) -> bool {
     match vm_backend {
-        Some(value) => value.trim() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL,
+        Some(value) => value.trim() == microsandbox_protocol::AGENT_BACKEND_WASM,
         None => {
             if let Some(env_value) = ambient_runtime_env() {
-                return env_value.trim() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL;
+                return env_value.trim() == microsandbox_protocol::AGENT_BACKEND_WASM;
             }
             config
                 .sandbox_defaults
                 .runtime
                 .as_deref()
-                .is_some_and(|value| value.trim() == microsandbox_protocol::AGENT_BACKEND_UNKERNEL)
+                .is_some_and(|value| value.trim() == microsandbox_protocol::AGENT_BACKEND_WASM)
         }
     }
 }
@@ -1958,37 +1955,37 @@ mod tests {
         }
         assert_eq!(
             resolve_sandbox_runtime(None, &config).unwrap().runtime,
-            "libkrun"
+            "vm"
         );
         assert_eq!(
-            resolve_sandbox_runtime(Some("unkernel"), &config)
+            resolve_sandbox_runtime(Some("wasm"), &config)
                 .unwrap()
                 .runtime,
-            "unkernel"
+            "wasm"
         );
         assert!(resolve_sandbox_runtime(Some("qemu"), &config).is_err());
 
         // Persisted sandbox_defaults.runtime applies when no explicit/env override is set.
-        config.sandbox_defaults.runtime = Some("unkernel".to_string());
+        config.sandbox_defaults.runtime = Some("wasm".to_string());
         assert_eq!(
             resolve_sandbox_runtime(None, &config).unwrap().runtime,
-            "unkernel"
+            "wasm"
         );
         assert_eq!(
-            resolve_sandbox_runtime(Some("libkrun"), &config)
+            resolve_sandbox_runtime(Some("vm"), &config)
                 .unwrap()
                 .runtime,
-            "libkrun"
+            "vm"
         );
 
         // Env overrides persisted config.
         // SAFETY: shared environment lock is held by `_env_guard`.
         unsafe {
-            std::env::set_var(ENV_RUNTIME, "libkrun");
+            std::env::set_var(ENV_RUNTIME, "vm");
         }
         assert_eq!(
             resolve_sandbox_runtime(None, &config).unwrap().runtime,
-            "libkrun"
+            "vm"
         );
         config.sandbox_defaults.runtime = None;
 
@@ -1996,25 +1993,25 @@ mod tests {
         // SAFETY: shared environment lock is held by `_env_guard`.
         unsafe {
             std::env::remove_var(ENV_RUNTIME);
-            std::env::set_var(ENV_VM_BACKEND, "unkernel");
+            std::env::set_var(ENV_VM_BACKEND, "wasm");
         }
         assert_eq!(
             resolve_sandbox_runtime(None, &config).unwrap().runtime,
-            "unkernel"
+            "wasm"
         );
         // SAFETY: shared environment lock is held by `_env_guard`.
         unsafe {
-            std::env::set_var(ENV_RUNTIME, "libkrun");
+            std::env::set_var(ENV_RUNTIME, "vm");
         }
         assert_eq!(
             resolve_sandbox_runtime(None, &config).unwrap().runtime,
-            "libkrun"
+            "vm"
         );
         assert_eq!(
-            resolve_sandbox_runtime(Some("unkernel"), &config)
+            resolve_sandbox_runtime(Some("wasm"), &config)
                 .unwrap()
                 .runtime,
-            "unkernel"
+            "wasm"
         );
 
         // SAFETY: shared environment lock is held by `_env_guard`.
@@ -2023,12 +2020,12 @@ mod tests {
             std::env::remove_var(ENV_VM_BACKEND);
         }
 
-        // With no libkrunfw installed in this empty temp home, `auto` falls back to unkernel.
+        // With no libkrunfw installed in this empty temp home, `auto` falls back to wasm.
         let auto = resolve_sandbox_runtime(Some("auto"), &config).unwrap();
-        assert_eq!(auto.runtime, "unkernel");
+        assert_eq!(auto.runtime, "wasm");
         assert!(auto.auto_fallback_reason.is_some());
 
-        // Exclusive unkernel install (msb + unkernel-worker, no libkrunfw) auto-selects unkernel
+        // Exclusive wasm install (msb + unkernel-worker, no libkrunfw) auto-selects wasm
         // with zero configuration.
         let msb = dir
             .path()
@@ -2047,12 +2044,12 @@ mod tests {
         fs::write(&worker, "worker").unwrap();
         assert_eq!(
             resolve_sandbox_runtime(None, &config).unwrap().runtime,
-            "unkernel"
+            "wasm"
         );
     }
 
     #[test]
-    fn resolve_runtime_for_backend_allows_unkernel_without_libkrunfw() {
+    fn resolve_runtime_for_backend_allows_wasm_without_libkrunfw() {
         let _env_guard = crate::test_support::lock_env();
         let dir = tempfile::tempdir().unwrap();
         let msb = dir
@@ -2068,8 +2065,8 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(resolve_runtime_for_backend(&config, Some("libkrun")).is_err());
-        let resolved = resolve_runtime_for_backend(&config, Some("unkernel")).unwrap();
+        assert!(resolve_runtime_for_backend(&config, Some("vm")).is_err());
+        let resolved = resolve_runtime_for_backend(&config, Some("wasm")).unwrap();
         assert_eq!(resolved.msb_path, msb);
         assert!(resolved.libkrunfw_path.as_os_str().is_empty());
     }

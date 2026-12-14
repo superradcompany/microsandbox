@@ -13,11 +13,30 @@ crate-type = ["cdylib", "rlib"]
 path = "lib/lib.rs"
 
 [dependencies]
+base64 = "0.22"
 chrono.workspace = true
 futures.workspace = true
 js-sys = "0.3"
+lru.workspace = true
 microsandbox = { workspace = true, default-features = false, features = ["net"] }
+microsandbox-network = { workspace = true, default-features = false, features = ["core"] }
+microsandbox-types.workspace = true
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "getrandom", "pkcs8", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-pki-types.workspace = true
+rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["std", "tls12", "zeroize"] }
 serde_json.workspace = true
+time.workspace = true
 tokio = { version = "1.53.3", default-features = false, features = ["sync"] }
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
+webpki-roots = "1"
+zeroize.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { workspace = true, features = ["wasmbind"] }
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+rustls-pki-types = { workspace = true, features = ["web"] }

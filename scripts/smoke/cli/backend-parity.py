@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-backend CLI parity smoke suite (`unkernel` and `libkrun`).
+"""Cross-backend CLI parity smoke suite (`wasm` and `vm`).
 
 Verifies the full local sandbox lifecycle and multi-runtime DX without ambient
 `MSB_RUNTIME` / `MSB_VM_BACKEND` env vars:
@@ -76,8 +76,8 @@ class ParitySmoke:
             if not target_cache.exists():
                 target_cache.symlink_to(default_cache)
 
-        # Ensure `unkernel` worker is discoverable in isolated MSB_HOME when testing unkernel.
-        if args.backend == "unkernel" and not (
+        # Ensure `wasm` worker is discoverable in isolated MSB_HOME when testing wasm.
+        if args.backend == "wasm" and not (
             self.env.get("MSB_UNKERNEL_BIN") or self.env.get("MSB_UNKERNEL_RUNNER")
         ):
             repo_runner = REPOSITORY / "scripts" / "smoke" / "unkernel" / "runner.mjs"
@@ -138,7 +138,7 @@ class ParitySmoke:
         # 1. Doctor reports both backends cleanly (exit 0 or 1 depending on host libkrunfw).
         doc_out, doc_err, _ = self.run("doctor", "doctor", allow_nonzero=True)
         combined_doc = f"{doc_out}\n{doc_err}"
-        if "unkernel runtime" not in combined_doc or "libkrun runtime" not in combined_doc:
+        if "wasm runtime" not in combined_doc or "vm runtime" not in combined_doc:
             raise AssertionError(
                 f"msb doctor output missing runtime diagnostics:\n{combined_doc}"
             )
@@ -381,9 +381,9 @@ def parse_args():
     )
     parser.add_argument(
         "--backend",
-        choices=("unkernel", "libkrun"),
-        default="unkernel",
-        help="VM backend to verify (default: unkernel)",
+        choices=("wasm", "vm"),
+        default="wasm",
+        help="VM backend to verify (default: wasm)",
     )
     parser.add_argument(
         "--image",

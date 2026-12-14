@@ -10,14 +10,20 @@ use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
+#[cfg(feature = "engine")]
 use crossbeam_queue::ArrayQueue;
 use ipnetwork::{Ipv4Network, Ipv6Network};
 use microsandbox_types::HttpConfig;
 use microsandbox_utils::ttl_reverse_index::TtlReverseIndex;
+#[cfg(feature = "engine")]
 pub use microsandbox_utils::wake_pipe::WakePipe;
 use parking_lot::RwLock;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 use crate::addr::normalize_ip_addr;
 use crate::engine::http_deny::{
@@ -56,24 +62,29 @@ pub(crate) const MAX_BINDINGS_PER_HOSTNAME: usize = 1_024;
 /// guest".
 pub struct SharedState {
     /// Frames from guest → smoltcp (NetWorker writes, smoltcp reads).
+    #[cfg(feature = "engine")]
     pub tx_ring: ArrayQueue<Vec<u8>>,
 
     /// Frames from smoltcp → guest (smoltcp writes, NetWorker reads).
+    #[cfg(feature = "engine")]
     pub rx_ring: ArrayQueue<Vec<u8>>,
 
     /// Wakes NetWorker: "rx_ring has frames for the guest."
     /// Written by `SmoltcpDevice::transmit()`. Read end polled by NetWorker's
     /// epoll loop.
+    #[cfg(feature = "engine")]
     pub rx_wake: WakePipe,
 
     /// Wakes smoltcp poll thread: "tx_ring has frames from the guest."
     /// Written by `SmoltcpBackend::write_frame()`. Read end polled by the
     /// poll loop.
+    #[cfg(feature = "engine")]
     pub tx_wake: WakePipe,
 
     /// Wakes smoltcp poll thread: "proxy task has data to write to a smoltcp
     /// socket." Written by proxy tasks via channels. Read end polled by the
     /// poll loop.
+    #[cfg(feature = "engine")]
     pub proxy_wake: WakePipe,
 
     /// Optional host-side termination hook used for fatal policy violations.
@@ -140,11 +151,19 @@ struct ResolvedHostnameKey {
 impl SharedState {
     /// Create shared state with the given queue capacity.
     pub fn new(queue_capacity: usize) -> Self {
+        #[cfg(not(feature = "engine"))]
+        let _ = queue_capacity;
+
         Self {
+            #[cfg(feature = "engine")]
             tx_ring: ArrayQueue::new(queue_capacity),
+            #[cfg(feature = "engine")]
             rx_ring: ArrayQueue::new(queue_capacity),
+            #[cfg(feature = "engine")]
             rx_wake: WakePipe::new(),
+            #[cfg(feature = "engine")]
             tx_wake: WakePipe::new(),
+            #[cfg(feature = "engine")]
             proxy_wake: WakePipe::new(),
             termination_hook: Mutex::new(None),
             resolved_hostnames: RwLock::new(TtlReverseIndex::default()),
@@ -359,6 +378,7 @@ impl SharedState {
     /// Snapshot live hostname bindings for a DNS range authorization decision.
     /// Holding one read lock prevents a concurrent DNS answer from introducing
     /// an unsampled hostname-policy exception halfway through that decision.
+    #[allow(dead_code)]
     pub(crate) fn resolved_hostname_snapshot(&self) -> HashMap<IpAddr, Vec<String>> {
         let mut result: HashMap<IpAddr, Vec<String>> = HashMap::new();
         let index = self.resolved_hostnames.read();
@@ -393,6 +413,7 @@ impl SharedState {
     }
 
     /// Push a runtime -> guest ethernet frame and update RX metrics on success.
+    #[cfg(feature = "engine")]
     pub(crate) fn push_rx_frame(&self, frame: Vec<u8>) -> bool {
         let frame_len = frame.len();
         if self.rx_ring.push(frame).is_err() {
@@ -404,6 +425,7 @@ impl SharedState {
     }
 
     /// Push a runtime -> guest ethernet frame, update RX metrics, and wake libkrun.
+    #[cfg(feature = "engine")]
     pub(crate) fn push_rx_frame_and_wake(&self, frame: Vec<u8>) -> bool {
         if !self.push_rx_frame(frame) {
             return false;
@@ -414,6 +436,7 @@ impl SharedState {
     }
 
     /// Count a published TCP connection rejected by the admission queue.
+    #[cfg(feature = "engine")]
     pub(crate) fn record_inbound_tcp_rejection(&self) {
         self.metrics
             .inbound_tcp_rejected
@@ -426,6 +449,7 @@ impl SharedState {
     }
 
     /// Publish the outbound tracker's cumulative active-cap rejection count.
+    #[cfg(feature = "engine")]
     pub(crate) fn set_outbound_tcp_rejected(&self, total: u64) {
         self.metrics
             .outbound_tcp_rejected
@@ -438,6 +462,7 @@ impl SharedState {
     }
 
     /// Count an outbound UDP session evicted to enforce the session cap.
+    #[cfg(feature = "engine")]
     pub(crate) fn record_outbound_udp_eviction(&self) {
         self.metrics
             .outbound_udp_evicted
@@ -524,6 +549,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "engine")]
     #[test]
     fn shared_state_queue_push_pop() {
         let state = SharedState::new(4);
@@ -538,6 +564,7 @@ mod tests {
         assert_eq!(state.tx_ring.pop(), None);
     }
 
+    #[cfg(feature = "engine")]
     #[test]
     fn shared_state_queue_full() {
         let state = SharedState::new(2);
@@ -548,6 +575,7 @@ mod tests {
         assert!(state.rx_ring.push(vec![3]).is_err());
     }
 
+    #[cfg(feature = "engine")]
     #[test]
     fn push_rx_frame_counts_only_successful_pushes() {
         let state = SharedState::new(1);

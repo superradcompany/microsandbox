@@ -564,6 +564,7 @@ impl SecretsHandler {
     ///
     /// The SNI is authoritative: the proxy already verified it against the
     /// CONNECT authority, so no DNS-cache pin is required.
+    #[cfg(any(feature = "engine", test))]
     pub(crate) fn new_tls_intercepted_via_connect(config: &SecretsConfig, sni: &str) -> Self {
         Self::new_inner(
             config,
@@ -597,7 +598,7 @@ impl SecretsHandler {
     }
 
     /// Create a plain-HTTP handler that enforces egress policy for each HTTP authority.
-    pub(crate) fn new_plain_http_policy(
+    pub fn new_plain_http_policy(
         config: &SecretsConfig,
         host: &str,
         guest_dst: SocketAddr,
@@ -641,6 +642,7 @@ impl SecretsHandler {
     /// This is used for proxy-owned CONNECT headers. Placeholders there are
     /// treated as violations according to their configured action unless a
     /// passthrough policy explicitly allows forwarding the placeholder.
+    #[cfg(any(feature = "engine", test))]
     pub(crate) fn new_plain_http_untrusted_metadata(config: &SecretsConfig) -> Self {
         Self::new_inner(config, "", false, None, None, true)
     }
@@ -762,13 +764,14 @@ impl SecretsHandler {
     }
 
     /// A hostname-only admission requires HTTP authority until a verified upgrade.
+    #[cfg(any(feature = "engine", test))]
     pub(crate) fn with_require_http(mut self, require_http: bool) -> Self {
         self.strict_upgrade = require_http.then(UpgradeTracker::default);
         self
     }
 
     /// Only the upstream peer can confirm a WebSocket protocol switch.
-    pub(crate) fn observe_upstream(&mut self, data: &[u8]) {
+    pub fn observe_upstream(&mut self, data: &[u8]) {
         if !self.opaque
             && self.http2_state.is_none()
             && let Some(tracker) = &mut self.strict_upgrade
@@ -910,7 +913,7 @@ impl SecretsHandler {
 
     /// Build a secret-policy denial only for the first recognized HTTP/1 request.
     /// The relay must also ensure no upstream response has reached the guest.
-    pub(crate) fn http1_violation_response(&self, message: &str) -> Option<Vec<u8>> {
+    pub fn http1_violation_response(&self, message: &str) -> Option<Vec<u8>> {
         (self.http1_response_allowed && self.http1_violation)
             .then(|| secret_http_forbidden_response(message, &self.sni))
     }

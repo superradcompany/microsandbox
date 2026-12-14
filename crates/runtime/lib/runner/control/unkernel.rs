@@ -26,7 +26,7 @@ use microsandbox_image::checkpoint::{
     ObjectId, ResourceDescriptor, ResourceTreatment, create_qcow2_overlay, layer_capacities,
     materialize_compact_prefix, relocate_qcow2_backing, sparse_file_integrity,
 };
-use microsandbox_protocol::AGENT_BACKEND_UNKERNEL;
+use microsandbox_protocol::AGENT_BACKEND_WASM;
 use microsandbox_protocol::control::*;
 use microsandbox_protocol::core::{
     WorkloadFreeze, WorkloadFrozen, WorkloadThaw, WorkloadThawMode, WorkloadThawed,
@@ -555,7 +555,7 @@ impl UnkernelControlHandler {
         };
 
         let uk_manifest = UnkernelCheckpointManifest {
-            backend: AGENT_BACKEND_UNKERNEL.to_owned(),
+            backend: AGENT_BACKEND_WASM.to_owned(),
             version: 1,
             checkpoint_id: checkpoint_id.clone(),
             memory_file: memory_object_id.to_string(),
@@ -1478,7 +1478,7 @@ impl UnkernelControlHandler {
         }
 
         let manifest = UnkernelCheckpointManifest {
-            backend: AGENT_BACKEND_UNKERNEL.to_owned(),
+            backend: AGENT_BACKEND_WASM.to_owned(),
             version: 1,
             checkpoint_id: request.branch_id.clone(),
             memory_file: UNKERNEL_CHECKPOINT_MEMORY.to_owned(),

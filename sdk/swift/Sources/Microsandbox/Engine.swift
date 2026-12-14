@@ -47,7 +47,7 @@ public struct ExecStreamSession: Sendable {
 
 /// Pluggable backend abstraction powering ``Sandbox``, ``Volume``, ``Snapshot``, and ``Job``.
 ///
-/// The default on-device engine is ``WKWebViewEngine`` (which runs `@microsandbox/unkernel`
+/// The default on-device engine is ``WKWebViewEngine`` (which runs `@microsandbox/wasm`
 /// inside a headless `WKWebView` over the `msb.v1` JSON-RPC bridge). A future Cloud engine
 /// or an in-process test mock can implement this protocol with zero public API changes.
 public protocol SandboxEngine: Sendable {
@@ -93,6 +93,11 @@ public protocol SandboxEngine: Sendable {
         args: [String],
         options: ExecWireOptions?
     ) async throws -> ExecStreamSession
+    func sshExec(
+        sandboxId: String,
+        command: String,
+        inactivityTimeoutSecs: Int?
+    ) async throws -> ExecOutput
 
     // MARK: Detached Jobs
     func startJob(
@@ -131,6 +136,18 @@ public protocol SandboxEngine: Sendable {
     func getSnapshot(name: String) async throws -> SnapshotMetadata
     func removeSnapshot(name: String) async throws
     func restoreSnapshot(snapshot: String, overrides: RestoreOverrides) async throws -> SandboxCreatedRecord
+}
+
+public extension SandboxEngine {
+    func sshExec(
+        sandboxId: String,
+        command: String,
+        inactivityTimeoutSecs: Int?
+    ) async throws -> ExecOutput {
+        throw MicrosandboxError.unsupportedOperation(
+            "Native SSH sessions require a desktop (macOS/Linux) or Cloud runtime."
+        )
+    }
 }
 
 /// Thread-safe global storage for the default ``SandboxEngine``.

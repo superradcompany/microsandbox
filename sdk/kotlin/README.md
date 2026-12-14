@@ -17,7 +17,7 @@ dependencies {
 }
 ```
 
-Package the `@microsandbox/unkernel` WebView bundle (`index.html`, `webview-host.js`, `unkernel.wasm`, `agentd-aarch64`) under `src/main/assets/msb-runtime/` (and add `androidResources.noCompress += listOf("erofs", "wasm")` so `.erofs` / `.wasm` assets support direct zero-copy Range seeks).
+Package the `@microsandbox/wasm` WebView bundle (`index.html`, `webview-host.js`, `unkernel.wasm`, `agentd-aarch64`) under `src/main/assets/msb-runtime/` (and add `androidResources.noCompress += listOf("erofs", "wasm")` so `.erofs` / `.wasm` assets support direct zero-copy Range seeks).
 
 ## Quick Start (Android)
 

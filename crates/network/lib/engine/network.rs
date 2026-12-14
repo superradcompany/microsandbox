@@ -19,13 +19,16 @@ use microsandbox_protocol::{ENV_HOST_ALIAS, ENV_NET, ENV_NET_IPV4, ENV_NET_IPV6}
 use microsandbox_types::{
     DeploymentProfile, NetworkRateLimitDirection, RateLimitConfigError, RateLimiterConfig,
 };
+#[cfg(feature = "krun")]
 use msb_krun::backends::net::NetBackend;
 
 use crate::config::{ConnectionLimit, MultiTenantConfig, PortProtocol, ResolvedNetworkConfig};
 use crate::dns::Nameserver;
 use crate::engine::tls::state::{TlsState, TlsStateError};
+#[cfg(feature = "krun")]
+use crate::netstack::backend::SmoltcpBackend;
 use crate::netstack::{
-    backend::SmoltcpBackend,
+    frames::FrameChannel,
     poll::{self, GatewayIps, PollLoopConfig},
     shared::{DEFAULT_QUEUE_CAPACITY, SharedState},
 };
@@ -70,6 +73,7 @@ pub struct SmoltcpNetwork {
     /// enforced in addition to the sandbox's configured network policy.
     platform_policy: Option<NetworkPolicy>,
     shared: Arc<SharedState>,
+    #[cfg(feature = "krun")]
     backend: Option<SmoltcpBackend>,
     poll_handle: Option<JoinHandle<()>>,
     activation_gate: Option<Arc<NetworkActivationGate>>,
@@ -437,10 +441,12 @@ impl SmoltcpNetwork {
                 direction: NetworkRateLimitDirection::Egress,
                 source,
             })?;
+        #[cfg(feature = "krun")]
         let backend = SmoltcpBackend::new(shared.clone());
 
         let secrets = SecretsHandle::new(config.secrets.clone());
         let tls_state = if config.tls.enabled {
+            let _ = rustls::crypto::ring::default_provider().install_default();
             Some(Arc::new(TlsState::new(
                 config.tls.clone(),
                 secrets.clone(),
@@ -453,6 +459,7 @@ impl SmoltcpNetwork {
             config: resolved_config,
             platform_policy,
             shared,
+            #[cfg(feature = "krun")]
             backend: Some(backend),
             poll_handle: None,
             activation_gate: None,
@@ -595,8 +602,17 @@ impl SmoltcpNetwork {
     }
 
     /// Take the `NetBackend` for `VmBuilder::net()`. One-shot.
+    #[cfg(feature = "krun")]
     pub fn take_backend(&mut self) -> Box<dyn NetBackend + Send> {
         Box::new(self.backend.take().expect("backend already taken"))
+    }
+
+    /// Return a direct L2 Ethernet frame channel for non-libkrun runtimes.
+    pub fn frame_channel(&self) -> FrameChannel {
+        FrameChannel::new(
+            Arc::clone(&self.shared),
+            self.config.config().rate_limiter.as_ref(),
+        )
     }
 
     /// Guest MAC address for `VmBuilder::net().mac()`.

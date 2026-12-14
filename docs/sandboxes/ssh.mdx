@@ -5,6 +5,11 @@ keywords: ["sandbox SSH", "SSH connection", "remote shell", "SFTP"]
 icon: "computer"
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-cloud"><Icon icon="cloud" size={11} /> Cloud</span>
+</div>
+
 SSH gives a sandbox a familiar interface without putting an SSH daemon inside the guest. microsandbox speaks SSH on the host side, then forwards shells, remote commands, SFTP file operations, and local TCP forwarding into the sandbox.
 
 Use it when you want existing SSH tools to work with a sandbox, or when you want SDK code to use SSH semantics while still going through microsandbox.
@@ -105,6 +110,25 @@ sb = Microsandbox::Sandbox.start("devbox")
 output = sb.ssh_exec("uname -a")
 puts output.fetch("stdout")
 ```
+
+```swift Swift
+let sb = try await Sandbox.start("devbox")
+let output = try await sb.sshExec("uname -a")
+print(output.stdout())
+```
+
+```kotlin Kotlin
+val sb = Sandbox.start("devbox")
+val output = sb.sshExec("uname -a")
+println(output.stdout())
+```
+
+```dart Dart
+final local = LocalContext();
+final output = local.client.sshExec('devbox', 'uname -a');
+print(output.stdout());
+local.close();
+```
 </CodeGroup>
 
 SDK SSH exec preserves reported exit codes. If the sandbox reports abnormal termination without identifying the signal, the SDK-hosted SSH server reports status `1`. When an SSH server sends a standard signal name, SDK clients return `128 +` the Linux signal number, such as `137` for `SIGKILL`; unknown signal names return `128`. Neither `1` nor `137` proves that the command ran out of memory. An exec channel that closes without an exit status or signal returns an error.
@@ -184,7 +208,10 @@ data, err := sftp.Read(ctx, "/tmp/hello.txt")
 
 ## External clients
 
-<Tooltip tip="msb ssh serve is not available on our managed cloud. The SDK reusable server works when you supply explicit host-key and authorized-key material; native sessions work unchanged."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <Tooltip tip="msb ssh serve is not available on managed cloud. The SDK reusable server works when you supply explicit host-key and authorized-key material; native sessions work unchanged."><span className="msb-pill msb-pill-note"><Icon icon="cloud" size={11} /> Cloud · SDK only <Icon icon="circle-info" size={11} /></span></Tooltip>
+</div>
 
 External client mode exposes a sandbox as an SSH server for tools that already speak SSH. This is the closest match for normal SSH usage: authorize a public key, serve the sandbox, then connect with `ssh` or `sftp`.
 
@@ -326,8 +353,26 @@ persistent, err := sb.SSH().OpenClient(ctx, m.WithSSHClientInactivityTimeout(0))
 output = sb.ssh_exec("uname -a", inactivity_timeout: 1800)
 output = sb.ssh_exec("uname -a", inactivity_timeout: 0)
 ```
+
+```swift Swift
+// Swift sets the timeout per SSH command (macOS, Linux, and Cloud).
+let output = try await sb.sshExec("uname -a", inactivityTimeoutSecs: 1800)
+let persistent = try await sb.sshExec("uname -a", inactivityTimeoutSecs: 0)
+```
+
+```kotlin Kotlin
+// Kotlin sets the timeout per SSH command (JVM and Cloud).
+val output = sb.sshExec("uname -a", inactivityTimeoutSecs = 1800)
+val persistent = sb.sshExec("uname -a", inactivityTimeoutSecs = 0)
+```
+
+```dart Dart
+// Dart sets the timeout per SSH command (Desktop and Cloud).
+final output = local.client.sshExec('devbox', 'uname -a', inactivityTimeoutSecs: 1800);
+final persistent = local.client.sshExec('devbox', 'uname -a', inactivityTimeoutSecs: 0);
+```
 </CodeGroup>
 
 ## Reference
 
-For exact SSH APIs, see [TypeScript](/sdk/typescript/ssh), [Rust](/sdk/rust/ssh), [Python](/sdk/python/ssh), [Go](/sdk/go/ssh), or [Ruby](/sdk/ruby/ssh). For terminal workflows and serving SSH connections, see [SSH commands](/cli/ssh-commands).
+For exact SSH APIs, see [TypeScript](/sdk/typescript/ssh), [Rust](/sdk/rust/ssh), [Python](/sdk/python/ssh), [Go](/sdk/go/ssh), [Ruby](/sdk/ruby/ssh), [Swift](/sdk/swift/execution#native-ssh), [Kotlin](/sdk/kotlin/execution#native-ssh), or [Dart](/sdk/dart/execution#native-ssh). For terminal workflows and serving SSH connections, see [SSH commands](/cli/ssh-commands).

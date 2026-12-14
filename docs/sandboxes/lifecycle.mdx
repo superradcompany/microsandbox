@@ -15,6 +15,10 @@ By default, sandboxes created through a local SDK stop when your application exi
 Creating a sandbox starts it and waits until it is ready for commands. Give it a name so you can find it later. Names must be non-empty and no longer than 128 UTF-8 bytes.
 
 <CodeGroup>
+```bash CLI
+msb create python --name worker
+```
+
 ```typescript TypeScript
 await using sb = await Sandbox.builder("worker").image("python").create();
 ```
@@ -38,12 +42,22 @@ sb, err := m.CreateSandbox(ctx, "worker", m.WithImage("python"))
 sb = Microsandbox::Sandbox.create("worker", image: "python")
 ```
 
-```bash CLI
-msb create python --name worker
+```swift Swift
+let sb = try await Sandbox.builder("worker").image("alpine").create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker").image("alpine").create()
 ```
 </CodeGroup>
 
 ## Pause and resume
+
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <Tooltip tip="Use suspend() instead of pause() to save guest memory to browser storage (OPFS) and release RAM before a tab closes."><span className="msb-pill msb-pill-note"><Icon icon="globe" size={11} /> Browser · suspend <Icon icon="circle-info" size={11} /></span></Tooltip>
+  <Tooltip tip="Use suspend() instead of pause() to save guest memory to app-private disk and release RAM when an app backgrounds."><span className="msb-pill msb-pill-note"><Icon icon="mobile" size={11} /> Mobile · suspend <Icon icon="circle-info" size={11} /></span></Tooltip>
+</div>
 
 Pause freezes a local sandbox in memory. Resume continues where it left off. New commands are rejected while paused, and network connections may time out. Pause and resume are not supported on cloud.
 
@@ -51,10 +65,23 @@ Time spent paused does not count toward the [60-second limit for waiting input](
 If new connections were already blocked, they stay blocked until input starts flowing again.
 
 <CodeGroup>
+```bash CLI
+msb pause worker
+msb resume worker
+```
+
 ```typescript TypeScript
 const worker = await Sandbox.get("worker");
 await worker.pause();
 await worker.resume();
+```
+
+```typescript Browser
+await worker.suspend();
+
+const resumed = await Sandbox.builder("worker")
+    .image("alpine")
+    .resume();
 ```
 
 ```rust Rust
@@ -78,13 +105,24 @@ if err := worker.Pause(ctx); err != nil { return err }
 if err := worker.Resume(ctx); err != nil { return err }
 ```
 
-```bash CLI
-msb pause worker
-msb resume worker
+```swift Swift
+try await worker.suspend(snapshotId: "worker")
+
+let resumed = try await Sandbox.builder("worker")
+    .image("alpine")
+    .resume(snapshotId: "worker")
+```
+
+```kotlin Kotlin
+worker.suspend("worker")
+
+val resumed = Sandbox.builder("worker")
+    .image("alpine")
+    .resume("worker")
 ```
 </CodeGroup>
 
-Use `resume` for a paused sandbox and `start` for a stopped one. Repeating `pause` or `resume` is safe. Pausing does not create a snapshot; taking a [full snapshot](/sandboxes/snapshots) while paused leaves it paused. Pause/resume requires a matching runtime and guest kernel.
+Use `resume` for a paused or suspended sandbox and `start` for a stopped one. Repeating `pause` or `resume` is safe. Pausing on desktop does not create a snapshot; taking a [full snapshot](/sandboxes/snapshots) while paused leaves it paused. Pause/resume requires a matching runtime and guest kernel.
 
 ## Stop and start again
 
@@ -92,9 +130,14 @@ Stopping shuts down the sandbox and its processes while keeping its configuratio
 
 `stop()` waits for graceful shutdown with no default timeout. Use your SDK's stop-with-timeout method to limit the wait. A timeout returns an error without force-killing; the shutdown may still finish later. Resume a paused sandbox before stopping it.
 
-See the SDK references for timeout options and cancellation rules: [TypeScript](/sdk/typescript/sandbox), [Rust](/sdk/rust/sandbox), [Python](/sdk/python/sandbox), [Go](/sdk/go/sandbox), or [Ruby](/sdk/ruby/sandbox). Cancelling a wait does not disable automatic cleanup or [lifetime limits](#automatic-lifecycle-policies).
+See the SDK references for timeout options and cancellation rules: [TypeScript](/sdk/typescript/sandbox), [Browser](/sdk/typescript/browser/sandbox), [Rust](/sdk/rust/sandbox), [Python](/sdk/python/sandbox), [Go](/sdk/go/sandbox), [Ruby](/sdk/ruby/sandbox), [Swift](/sdk/swift/sandbox), [Kotlin](/sdk/kotlin/sandbox), or [Dart](/sdk/dart/sandbox). Cancelling a wait does not disable automatic cleanup or [lifetime limits](#automatic-lifecycle-policies).
 
 <CodeGroup>
+```bash CLI
+msb stop worker
+msb start worker
+```
+
 ```typescript TypeScript
 await sb.stop();
 
@@ -125,9 +168,16 @@ sb.stop
 sb = Microsandbox::Sandbox.start("worker")
 ```
 
-```bash CLI
-msb stop worker
-msb start worker
+```swift Swift
+try await sb.stop()
+
+let restarted = try await Sandbox.start("worker")
+```
+
+```kotlin Kotlin
+sb.stop()
+
+val restarted = Sandbox.start("worker")
 ```
 </CodeGroup>
 
@@ -136,6 +186,34 @@ Use `restart` to stop and start in one operation. If the sandbox is already stop
 <CodeGroup>
 ```bash CLI
 msb restart worker
+```
+
+```typescript TypeScript
+const restarted = await sb.restart();
+```
+
+```rust Rust
+let restarted = sb.restart().await?;
+```
+
+```python Python
+restarted = await sb.restart()
+```
+
+```go Go
+restarted, err := sb.Restart(ctx)
+```
+
+```ruby Ruby
+restarted = sb.restart
+```
+
+```swift Swift
+let restarted = try await sb.restart()
+```
+
+```kotlin Kotlin
+val restarted = sb.restart()
 ```
 </CodeGroup>
 
@@ -191,6 +269,20 @@ sb = Microsandbox::Sandbox.connect_or_create(
   memory: 1024
 )
 ```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .memory(256.mib)
+    .connectOrCreate()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .memory(256.MiB)
+    .connectOrCreate()
+```
 </CodeGroup>
 
 <Warning>
@@ -233,6 +325,16 @@ output, err := sb.Shell(ctx, "echo ready")
 ```ruby Ruby
 sb = Microsandbox::Sandbox.get("worker")
 output = sb.shell("echo ready")
+```
+
+```swift Swift
+let sb = try await Sandbox.get("worker")
+let output = try await sb.shell("echo ready")
+```
+
+```kotlin Kotlin
+val sb = Sandbox.get("worker")
+val output = sb.shell("echo ready")
 ```
 </CodeGroup>
 
@@ -280,9 +382,17 @@ Use the running-sandbox lookup to combine lookup and startup without creating a 
 
 ## Keep a sandbox running
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+</div>
+
 Detach a local sandbox when it should keep running after the client process exits. You can reconnect to it later by name. On Linux, the SDK collects the VM’s exit status after it stops, including while you retain the detached object. This cleanup does not stop a running detached sandbox.
 
 <CodeGroup>
+```bash CLI
+msb run -d python --name worker
+```
+
 ```typescript TypeScript
 const sb = await Sandbox.builder("worker")
   .image("python")
@@ -312,10 +422,6 @@ sb, err := m.CreateSandbox(ctx, "worker",
 ```ruby Ruby
 sb = Microsandbox::Sandbox.create("worker", image: "python", detached: true)
 ```
-
-```bash CLI
-msb run -d python --name worker
-```
 </CodeGroup>
 
 Detach an existing sandbox to let it keep running after its handle is released:
@@ -325,6 +431,11 @@ Detach an existing sandbox to let it keep running after its handle is released:
 List sandboxes to discover what exists, or get one by name when you already know which sandbox you need.
 
 <CodeGroup>
+```bash CLI
+msb ls
+msb ps worker
+```
+
 ```typescript TypeScript
 const page = await Sandbox.list();
 for (const handle of page.sandboxes) {
@@ -376,13 +487,31 @@ handle = Microsandbox::Sandbox.get("worker")
 puts handle.status
 ```
 
-```bash CLI
-msb ls
-msb ps worker
+```swift Swift
+for info in try await Sandbox.list().items {
+    print("\(info.name): \(info.status)")
+}
+
+let handle = try await Sandbox.get("worker")
+print(try await handle.status())
+```
+
+```kotlin Kotlin
+for (info in Sandbox.list().items) {
+    println("${info.name}: ${info.status}")
+}
+
+val handle = Sandbox.get("worker")
+println(handle.status())
 ```
 </CodeGroup>
 
 ## Wait for a state
+
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-cloud"><Icon icon="cloud" size={11} /> Cloud</span>
+</div>
 
 Use `wait_until_stopped` to wait for a sandbox to stop without requesting a shutdown yourself. To request shutdown now and wait separately, use `request_stop` first; see your [SDK reference](#reference) for the method names.
 
@@ -415,6 +544,10 @@ To wait for a specific lifecycle state, use the status-wait method in your SDK: 
 Use `msb modify`, or the SDK `modify()` methods, to change an existing sandbox without recreating it. Locally, you can resize resources and update settings; env and workdir changes apply to commands started afterwards. On our managed cloud, you can change secrets; recreate the sandbox to change CPU, memory, or mounts. Some changes apply immediately and others take effect at the next start.
 
 <CodeGroup>
+```bash CLI
+msb modify api --cpus 4 --memory 4G
+```
+
 ```typescript TypeScript
 const plan = await sandbox.modify({ cpus: 4, memory: 4096 });
 ```
@@ -435,8 +568,12 @@ plan = await sb.modify(cpus=4, memory=4096)
 plan, err := sb.Modify(ctx, m.ModifyOptions{CPUs: 4, MemoryMiB: 4096})
 ```
 
-```bash CLI
-msb modify api --cpus 4 --memory 4G
+```swift Swift
+let plan = try await sb.modify(ModifyOptions(cpus: 2, memory: 512.mib))
+```
+
+```kotlin Kotlin
+val plan = sb.modify(ModifyOptions(cpus = 2, memory = 512.MiB))
 ```
 </CodeGroup>
 
@@ -444,13 +581,23 @@ See [Live Modify](/sandboxes/tuning) for the change model, CPU and memory resize
 
 ## Check health and keep a sandbox active
 
-<Note>
-Ping and touch are currently available only for local sandboxes.
-</Note>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-browser"><Icon icon="globe" size={11} /> Browser</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
 
 Use `ping` to check that a running sandbox's guest agent is reachable. A ping is only a health check and does not reset the idle timer. Use `touch` when you intentionally want to keep the sandbox active.
 
 <CodeGroup>
+```bash CLI
+msb ping worker
+msb touch worker
+
+# Check health, then keep the sandbox active if it is reachable
+msb ping worker --touch
+```
+
 ```typescript TypeScript
 const ping = await sb.ping();
 console.log(`agent reachable in ${ping.latencyMs.toFixed(1)} ms`);
@@ -491,20 +638,26 @@ puts "agent reachable in #{ping.fetch("latency_ms")} ms"
 sb.touch
 ```
 
-```bash CLI
-msb ping worker
-msb touch worker
+```swift Swift
+let latencyMs = try await sb.ping()
+print("agent reachable in \(latencyMs) ms")
 
-# Check health, then keep the sandbox active if it is reachable
-msb ping worker --touch
+try await sb.touch()
+```
+
+```kotlin Kotlin
+val ping = sb.ping()
+println("agent reachable in ${ping.latencyMs} ms")
+
+sb.touch()
 ```
 </CodeGroup>
 
 ## Drain before stopping
 
-<Note>
-Draining is currently available only for local sandboxes. Use a graceful stop on our managed cloud.
-</Note>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+</div>
 
 Use a drain when existing commands should finish but new commands should be rejected. The sandbox moves to `Draining`, waits for in-flight commands, and then stops. This is useful when rotating worker sandboxes without interrupting active jobs.
 
@@ -531,6 +684,10 @@ err := sb.RequestDrain(ctx)
 Use `destroy` to stop and remove a sandbox in one operation. If graceful shutdown times out, it leaves the saved data intact. It will not remove a different sandbox that has reused the same name.
 
 <CodeGroup>
+```bash CLI
+msb stop worker && msb rm worker
+```
+
 ```typescript TypeScript
 await sb.destroy();
 ```
@@ -550,11 +707,23 @@ err := sb.Destroy(ctx)
 ```ruby Ruby
 sb.destroy
 ```
+
+```swift Swift
+try await sb.destroy()
+```
+
+```kotlin Kotlin
+sb.destroy()
+```
 </CodeGroup>
 
 Use `remove` when the sandbox is already stopped and you want to delete it by name.
 
 <CodeGroup>
+```bash CLI
+msb rm worker
+```
+
 ```typescript TypeScript
 await Sandbox.remove("worker");
 ```
@@ -575,8 +744,12 @@ err := m.RemoveSandbox(ctx, "worker")
 Microsandbox::Sandbox.remove("worker")
 ```
 
-```bash CLI
-msb rm worker
+```swift Swift
+try await Sandbox.remove("worker")
+```
+
+```kotlin Kotlin
+Sandbox.remove("worker")
 ```
 </CodeGroup>
 
@@ -656,6 +829,22 @@ sb = Microsandbox::Sandbox.create(
   idle_timeout: 300
 )
 ```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .maxDurationSeconds(3600)   // maximum sandbox lifetime in seconds
+    .idleTimeoutSeconds(300)    // auto-stop after 5 minutes of inactivity
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .maxDurationSeconds(3600)   // maximum sandbox lifetime in seconds
+    .idleTimeoutSeconds(300)    // auto-stop after 5 minutes of inactivity
+    .create()
+```
 </CodeGroup>
 
 An attached exec session or an unexpired job attachment keeps the sandbox active.
@@ -690,13 +879,17 @@ Concurrent callers can safely use `connect_or_create` or `ensure_running` to reu
 
 ### Stop an unresponsive sandbox
 
-<Note>
-Force kill is currently available only for local sandboxes. Use a graceful stop on our managed cloud.
-</Note>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+</div>
 
 If [graceful stop](#stop-and-start-again) does not work, use `kill` to end the VM immediately. Running work is interrupted and unsaved data may be lost.
 
 <CodeGroup>
+```bash CLI
+msb stop --force worker
+```
+
 ```typescript TypeScript
 await sb.kill();
 ```
@@ -715,10 +908,6 @@ err := sb.Kill(ctx)
 
 ```ruby Ruby
 sb.kill
-```
-
-```bash CLI
-msb stop --force worker
 ```
 </CodeGroup>
 

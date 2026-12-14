@@ -301,7 +301,7 @@ impl HelpStyles {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Return any command-level runtime selector (`--runtime`, `--libkrun`, `--unkernel`, `--cloud`).
+/// Return any command-level runtime selector (`--runtime`, `--vm`, `--wasm`, `--cloud`).
 fn command_runtime_args(
     command: &Commands,
 ) -> Option<&microsandbox_cli::commands::common::RuntimeSelectArgs> {
@@ -352,7 +352,7 @@ fn selected_destination(cli: &Cli) -> Result<Option<microsandbox::ContextKind>, 
             if cli.remote {
                 return Err(Cli::command().error(
                     clap::error::ErrorKind::ArgumentConflict,
-                    "--remote cannot be used with a local VM runtime (--libkrun / --unkernel)",
+                    "--remote cannot be used with a local VM runtime (--vm / --wasm)",
                 ));
             }
             return Ok(Some(microsandbox::ContextKind::Local));
@@ -1208,28 +1208,24 @@ mod command_tests {
 
     #[test]
     fn runtime_shorthands_and_cloud_routing_work() {
-        let unkernel = Cli::try_parse_from(["msb", "run", "--unkernel", "alpine"]).unwrap();
+        let wasm = Cli::try_parse_from(["msb", "run", "--wasm", "alpine"]).unwrap();
         assert_eq!(
-            selected_destination(&unkernel).unwrap(),
+            selected_destination(&wasm).unwrap(),
             Some(microsandbox::ContextKind::Local)
         );
         assert_eq!(
-            command_runtime_args(&unkernel.command)
-                .unwrap()
-                .local_runtime(),
-            Some("unkernel")
+            command_runtime_args(&wasm.command).unwrap().local_runtime(),
+            Some("wasm")
         );
 
-        let libkrun = Cli::try_parse_from(["msb", "create", "--libkrun", "alpine"]).unwrap();
+        let vm = Cli::try_parse_from(["msb", "create", "--vm", "alpine"]).unwrap();
         assert_eq!(
-            selected_destination(&libkrun).unwrap(),
+            selected_destination(&vm).unwrap(),
             Some(microsandbox::ContextKind::Local)
         );
         assert_eq!(
-            command_runtime_args(&libkrun.command)
-                .unwrap()
-                .local_runtime(),
-            Some("libkrun")
+            command_runtime_args(&vm.command).unwrap().local_runtime(),
+            Some("vm")
         );
 
         let cloud = Cli::try_parse_from(["msb", "run", "--cloud", "alpine"]).unwrap();
@@ -1252,19 +1248,18 @@ mod command_tests {
         );
 
         let legacy_alias =
-            Cli::try_parse_from(["msb", "run", "--vm-backend", "unkernel", "alpine"]).unwrap();
+            Cli::try_parse_from(["msb", "run", "--vm-backend", "wasm", "alpine"]).unwrap();
         assert_eq!(
             command_runtime_args(&legacy_alias.command)
                 .unwrap()
                 .local_runtime(),
-            Some("unkernel")
+            Some("wasm")
         );
 
-        let restore_unkernel =
-            Cli::try_parse_from(["msb", "snap", "restore", "--unkernel", "-n", "dst", "s1"])
-                .unwrap();
+        let restore_wasm =
+            Cli::try_parse_from(["msb", "snap", "restore", "--wasm", "-n", "dst", "s1"]).unwrap();
         assert_eq!(
-            selected_destination(&restore_unkernel).unwrap(),
+            selected_destination(&restore_wasm).unwrap(),
             Some(microsandbox::ContextKind::Local)
         );
 
@@ -1272,13 +1267,13 @@ mod command_tests {
             Cli::try_parse_from(["msb", "--local", "run", "--cloud", "alpine"]).unwrap();
         assert!(selected_destination(&local_cloud).is_err());
 
-        let remote_unkernel =
-            Cli::try_parse_from(["msb", "--remote", "run", "--unkernel", "alpine"]).unwrap();
-        assert!(selected_destination(&remote_unkernel).is_err());
+        let remote_wasm =
+            Cli::try_parse_from(["msb", "--remote", "run", "--wasm", "alpine"]).unwrap();
+        assert!(selected_destination(&remote_wasm).is_err());
 
         // Mutually exclusive shorthands rejected by clap.
-        assert!(Cli::try_parse_from(["msb", "run", "--unkernel", "--libkrun", "alpine"]).is_err());
-        assert!(Cli::try_parse_from(["msb", "run", "--unkernel", "--cloud", "alpine"]).is_err());
+        assert!(Cli::try_parse_from(["msb", "run", "--wasm", "--vm", "alpine"]).is_err());
+        assert!(Cli::try_parse_from(["msb", "run", "--wasm", "--cloud", "alpine"]).is_err());
     }
 
     #[test]

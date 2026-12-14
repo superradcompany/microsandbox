@@ -122,6 +122,37 @@ rescue Microsandbox::Error => error
   warn error.message
 end
 ```
+
+```swift Swift
+import Microsandbox
+
+do {
+    let output = try await sb.exec("sh", ["-c", "echo ok"])
+    if !output.success {
+        print("Exit \(output.code): \(output.stderr)")
+    }
+} catch is ExecTimeoutError {
+    print("Timed out")
+} catch let error as MicrosandboxError {
+    print("\(error.code): \(error.message)")
+}
+```
+
+```kotlin Kotlin
+import dev.microsandbox.ExecTimeoutException
+import dev.microsandbox.MicrosandboxException
+
+try {
+    val output = sb.exec("sh", "-c", "echo ok")
+    if (!output.success) {
+        println("Exit ${output.code}: ${output.stderr()}")
+    }
+} catch (e: ExecTimeoutException) {
+    println("Timed out: ${e.message}")
+} catch (e: MicrosandboxException) {
+    println("${e.code}: ${e.message}")
+}
+```
 </CodeGroup>
 
 ## Spawn-time exec failures

@@ -1,6 +1,38 @@
 import Foundation
 import MicrosandboxUniFFI
 
+/// Resolved local runtime paths (`bundled == true` on iOS where the Wasm runtime ships in the app).
+public struct ResolvedRuntime: Sendable, Codable, Equatable {
+    public let msbPath: String?
+    public let libkrunfwPath: String?
+    public let bundled: Bool
+
+    public init(msbPath: String?, libkrunfwPath: String?, bundled: Bool) {
+        self.msbPath = msbPath
+        self.libkrunfwPath = libkrunfwPath
+        self.bundled = bundled
+    }
+}
+
+/// Check whether the local runtime is installed (always `true` on iOS where the Wasm runtime is bundled).
+public func isRuntimeInstalled() -> Bool {
+    RustCore.isRuntimeInstalled
+}
+
+/// Reuse an existing desktop runtime or install one if missing.
+/// On iOS, returns immediately with `bundled == true`.
+public func ensureRuntime() async throws -> ResolvedRuntime {
+    try await withCheckedThrowingContinuation { cont in
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                cont.resume(returning: try RustCore.ensureRuntime())
+            } catch {
+                cont.resume(throwing: error)
+            }
+        }
+    }
+}
+
 /// Swift facade over the compiled `sdk/rust` (`microsandbox-uniffi`) portable core.
 ///
 /// Delegates sandbox name validation, RFC 2181 `NetworkPolicy` validation,
@@ -11,6 +43,31 @@ public enum RustCore {
     /// Compiled `sdk/rust` (`microsandbox-uniffi`) crate version.
     public static var sdkVersion: String {
         MicrosandboxUniFFI.sdkVersion()
+    }
+
+    /// Whether this target slice includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`).
+    public static var hasLocalRuntime: Bool {
+        MicrosandboxUniFFI.hasLocalRuntime()
+    }
+
+    /// Whether this target slice includes the Managed Cloud backend (`RemoteContext`).
+    public static var hasCloudRuntime: Bool {
+        MicrosandboxUniFFI.hasCloudRuntime()
+    }
+
+    /// Whether the local runtime is installed (or bundled on iOS).
+    public static var isRuntimeInstalled: Bool {
+        MicrosandboxUniFFI.isRuntimeInstalled()
+    }
+
+    /// Reuse an existing desktop runtime or install one if missing.
+    public static func ensureRuntime() throws -> ResolvedRuntime {
+        do {
+            let raw = try MicrosandboxUniFFI.ensureRuntime()
+            return try JSONDecoder().decode(ResolvedRuntime.self, from: Data(raw.utf8))
+        } catch {
+            throw mapNativeError(error)
+        }
     }
 
     /// Validate a sandbox name using the canonical `sdk/rust` validator.
@@ -711,6 +768,10 @@ private func mapNativeError(_ error: Error) -> MicrosandboxError {
             return MicrosandboxError(code: .volumeNotFound, message: message)
         case .VolumeAlreadyExists(let message):
             return MicrosandboxError(code: .volumeAlreadyExists, message: message)
+        case .SnapshotNotFound(let message):
+            return MicrosandboxError(code: .snapshotNotFound, message: message)
+        case .SnapshotAlreadyExists(let message):
+            return MicrosandboxError(code: .snapshotAlreadyExists, message: message)
         case .Unsupported(let message):
             return MicrosandboxError(code: .unsupported, message: message)
         case .Transport(let message):
@@ -736,6 +797,10 @@ private func mapToNativeError(_ error: MicrosandboxError) -> NativeBridgeError {
         return .VolumeNotFound(detail: error.message)
     case .volumeAlreadyExists:
         return .VolumeAlreadyExists(detail: error.message)
+    case .snapshotNotFound:
+        return .SnapshotNotFound(detail: error.message)
+    case .snapshotAlreadyExists:
+        return .SnapshotAlreadyExists(detail: error.message)
     case .unsupported, .unsupportedOperation:
         return .Unsupported(detail: error.message)
     default:

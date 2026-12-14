@@ -4,7 +4,7 @@ Swift 6 / Swift Package Manager SDK for running Microsandbox Linux VMs on **iOS 
 
 ## Features
 
-- Full fluent builder API matching `@microsandbox/unkernel` (`msb.v1` JSON contract): `SandboxBuilder`, `ImageBuilder`, `RootDiskBuilder`, `InitOptionsBuilder`, `MountBuilder`, `PatchBuilder`, `RegistryConfigBuilder`, `NetworkBuilder`, `NetworkPolicy`, `DnsBuilder`, `TlsBuilder`, `HttpBuilder`, `SecretBuilder`, `RateLimiterBuilder`, `OutboundProxyBuilder`, `ExecOptionsBuilder`, `VolumeBuilder`, and `RestoreBuilder`.
+- Full fluent builder API matching `@microsandbox/wasm` (`msb.v1` JSON contract): `SandboxBuilder`, `ImageBuilder`, `RootDiskBuilder`, `InitOptionsBuilder`, `MountBuilder`, `PatchBuilder`, `RegistryConfigBuilder`, `NetworkBuilder`, `NetworkPolicy`, `DnsBuilder`, `TlsBuilder`, `HttpBuilder`, `SecretBuilder`, `RateLimiterBuilder`, `OutboundProxyBuilder`, `ExecOptionsBuilder`, `VolumeBuilder`, and `RestoreBuilder`.
 - Pluggable `SandboxEngine` protocol: defaults to on-device headless `WKWebViewEngine` today, while allowing a remote Cloud engine or mock engine to plug in without changing call sites.
 - Production `WKWebViewEngine` with `MsbAssetSchemeHandler` (`msb-app://local/*`, COOP/COEP/CORP headers, HTTP `206 Partial Content` byte-Range serving, strict path containment), native `NWConnection` TCP/DNS (`net.*`), strictly contained 9P2000.L host shares (`fs.*`), native disk snapshot persistence (`store.*`), and automatic iOS background/memory-warning suspend hooks.
 - Full Swift 6 strict concurrency (`Sendable`, `AsyncSequence`) with zero warnings.

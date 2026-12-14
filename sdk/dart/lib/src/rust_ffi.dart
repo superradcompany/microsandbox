@@ -6,9 +6,13 @@ import 'package:ffi/ffi.dart';
 
 import 'builders.dart';
 import 'errors.dart';
+import 'native_context.dart';
 
 typedef _VersionNative = Pointer<Utf8> Function();
 typedef _VersionDart = Pointer<Utf8> Function();
+
+typedef _BoolProbeNative = Int32 Function();
+typedef _BoolProbeDart = int Function();
 
 typedef _UnaryStrNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _UnaryStrDart = Pointer<Utf8> Function(Pointer<Utf8>);
@@ -66,6 +70,10 @@ typedef RustBridgeRpcHandler = String Function(String method, String paramsJson)
 class RustCore {
   final DynamicLibrary _lib;
   final _VersionDart _version;
+  final _BoolProbeDart _hasLocalRuntime;
+  final _BoolProbeDart _hasCloudRuntime;
+  final _BoolProbeDart _isRuntimeInstalled;
+  final _VersionDart _ensureRuntime;
   final _UnaryStrDart _validateSandboxName;
   final _UnaryStrDart _validateNetworkPolicy;
   final _UnaryStrDart _buildSandboxConfig;
@@ -74,6 +82,18 @@ class RustCore {
 
   RustCore._(this._lib)
       : _version = _lib.lookupFunction<_VersionNative, _VersionDart>('msb_ffi_version'),
+        _hasLocalRuntime = _lib.lookupFunction<_BoolProbeNative, _BoolProbeDart>(
+          'msb_ffi_has_local_runtime',
+        ),
+        _hasCloudRuntime = _lib.lookupFunction<_BoolProbeNative, _BoolProbeDart>(
+          'msb_ffi_has_cloud_runtime',
+        ),
+        _isRuntimeInstalled = _lib.lookupFunction<_BoolProbeNative, _BoolProbeDart>(
+          'msb_ffi_is_runtime_installed',
+        ),
+        _ensureRuntime = _lib.lookupFunction<_VersionNative, _VersionDart>(
+          'msb_ffi_ensure_runtime',
+        ),
         _validateSandboxName = _lib.lookupFunction<_UnaryStrNative, _UnaryStrDart>(
           'msb_ffi_validate_sandbox_name',
         ),
@@ -119,6 +139,37 @@ class RustCore {
     } finally {
       _freeString(ptr);
     }
+  }
+
+  /// Return `true` when this native library includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`).
+  bool hasLocalRuntime() => _hasLocalRuntime() != 0;
+
+  /// Return `true` when this native library includes the Managed Cloud backend (`RemoteContext`).
+  bool hasCloudRuntime() => _hasCloudRuntime() != 0;
+
+  /// Return `true` when the local runtime is installed (or bundled on mobile).
+  bool isRuntimeInstalled() => _isRuntimeInstalled() != 0;
+
+  /// Reuse an existing desktop runtime or install one if missing.
+  Map<String, dynamic> ensureRuntime() {
+    final raw = _decodeEnvelope(_ensureRuntime())!;
+    return jsonDecode(raw) as Map<String, dynamic>;
+  }
+
+  /// Underlying loaded `libmicrosandbox_uniffi` handle.
+  DynamicLibrary get library => _lib;
+
+  /// Decode an `msb_ffi_*` JSON envelope and free the native string.
+  String? decodeEnvelope(Pointer<Utf8> raw) => _decodeEnvelope(raw);
+
+  /// Create a native desktop `LocalContext` client (`msb` + `libkrun` / `unkernel`).
+  RustNativeClient createLocalClient({Map<String, dynamic>? options}) {
+    return RustNativeClient.open(this, 'msb_ffi_client_new_local', options);
+  }
+
+  /// Create a native Managed Cloud `RemoteContext` client.
+  RustNativeClient createCloudClient({Map<String, dynamic>? options}) {
+    return RustNativeClient.open(this, 'msb_ffi_client_new_cloud', options);
   }
 
   /// Validate a sandbox name using the canonical `sdk/rust` validator.
@@ -191,7 +242,6 @@ class RustBridgeClient {
   final RustCore _core;
   final NativeCallable<_RpcCallbackNative> _rpcCallable;
   final NativeCallable<_FreeReplyNative> _freeCallable;
-  final Pointer<Void> _handle;
   bool _closed = false;
 
   final _ClientFreeDart _clientFree;
@@ -275,8 +325,7 @@ class RustBridgeClient {
         ),
         _removeVolume = _core._lib.lookupFunction<_ClientUnaryNative, _ClientUnaryDart>(
           'msb_ffi_client_remove_volume',
-        ),
-        _handle = nullptr {
+        ) {
     final clientNew = _core._lib.lookupFunction<_ClientNewNative, _ClientNewDart>('msb_ffi_client_new');
     final ptr = clientNew(_rpcCallable.nativeFunction, _freeCallable.nativeFunction, nullptr);
     if (ptr == nullptr) {

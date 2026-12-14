@@ -19,7 +19,7 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Manage local VM runtimes (`libkrun` and `unkernel`).
+/// Manage local VM runtimes (`vm` and `wasm`).
 #[derive(Debug, Args)]
 pub struct SelfRuntimeArgs {
     /// Runtime management operation.
@@ -34,24 +34,24 @@ pub enum SelfRuntimeCommand {
     #[command(visible_alias = "ls")]
     List(RuntimeListArgs),
 
-    /// Download and install a local VM runtime (`libkrun`, `unkernel`, or `all`).
+    /// Download and install a local VM runtime (`vm`, `wasm`, or `all`).
     Install(RuntimeInstallArgs),
 
-    /// Remove an installed local VM runtime (`libkrun`, `unkernel`, or `all`).
+    /// Remove an installed local VM runtime (`vm`, `wasm`, or `all`).
     #[command(visible_alias = "rm")]
     Remove(RuntimeRemoveArgs),
 
-    /// View or set the default local sandbox runtime (`libkrun`, `unkernel`, or `auto`).
+    /// View or set the default local sandbox runtime (`vm`, `wasm`, or `auto`).
     Default(RuntimeDefaultArgs),
 }
 
 /// Persisted default runtime selector for `msb self runtime default`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RuntimeDefaultChoice {
-    /// Native hardware-virtualized runtime (`libkrun`).
-    Libkrun,
-    /// Portable WebAssembly Linux runtime (`unkernel`).
-    Unkernel,
+    /// Native hardware-virtualized runtime (`vm`).
+    Vm,
+    /// Portable WebAssembly Linux runtime (`wasm`).
+    Wasm,
     /// Clear explicit default and auto-select based on installed runtimes.
     Auto,
 }
@@ -59,7 +59,7 @@ pub enum RuntimeDefaultChoice {
 /// Arguments for `msb self runtime default`.
 #[derive(Debug, Args)]
 pub struct RuntimeDefaultArgs {
-    /// Default runtime to persist (`libkrun`, `unkernel`, or `auto`). Omit to print the current default.
+    /// Default runtime to persist (`vm`, `wasm`, or `auto`). Omit to print the current default.
     #[arg(value_enum)]
     pub runtime: Option<RuntimeDefaultChoice>,
 }
@@ -67,11 +67,11 @@ pub struct RuntimeDefaultArgs {
 /// Target runtime selector for `install` and `remove`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RuntimeTarget {
-    /// Native hardware-virtualized runtime (`libkrunfw`).
-    Libkrun,
-    /// Portable WebAssembly Linux runtime (`unkernel`).
-    Unkernel,
-    /// Both `libkrun` and `unkernel`.
+    /// Native hardware-virtualized runtime (`vm`).
+    Vm,
+    /// Portable WebAssembly Linux runtime (`wasm`).
+    Wasm,
+    /// Both `vm` and `wasm`.
     All,
 }
 
@@ -86,7 +86,7 @@ pub struct RuntimeListArgs {
 /// Arguments for `msb self runtime install`.
 #[derive(Debug, Args)]
 pub struct RuntimeInstallArgs {
-    /// Which runtime to install (`libkrun`, `unkernel`, or `all`).
+    /// Which runtime to install (`vm`, `wasm`, or `all`).
     #[arg(value_enum)]
     pub target: RuntimeTarget,
 
@@ -94,7 +94,7 @@ pub struct RuntimeInstallArgs {
     #[arg(long)]
     pub version: Option<String>,
 
-    /// For `unkernel`: force the standalone SEA worker executable (no Node.js required).
+    /// For `wasm`: force the standalone SEA worker executable (no Node.js required).
     #[arg(long, conflicts_with = "bundle")]
     pub standalone: bool,
 
@@ -180,18 +180,16 @@ pub fn is_libkrunfw_installed(base_dir: &Path) -> bool {
 fn run_list(config: &GlobalConfig, base_dir: &Path, args: RuntimeListArgs) -> anyhow::Result<()> {
     let default_backend = setup::resolve_sandbox_runtime(None, config)
         .map(|resolved| resolved.runtime)
-        .unwrap_or(microsandbox_protocol::AGENT_BACKEND_LIBKRUN);
+        .unwrap_or(microsandbox_protocol::AGENT_BACKEND_VM);
 
-    let msb_path = setup::resolve_runtime_for_backend(
-        config,
-        Some(microsandbox_protocol::AGENT_BACKEND_UNKERNEL),
-    )
-    .ok()
-    .map(|r| r.msb_path);
+    let msb_path =
+        setup::resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_WASM))
+            .ok()
+            .map(|r| r.msb_path);
 
-    let libkrun_row = inspect_libkrun_row(config, default_backend == "libkrun");
+    let libkrun_row = inspect_libkrun_row(config, default_backend == "vm");
     let unkernel_row =
-        inspect_unkernel_row(base_dir, msb_path.as_deref(), default_backend == "unkernel");
+        inspect_unkernel_row(base_dir, msb_path.as_deref(), default_backend == "wasm");
     let rows = vec![libkrun_row, unkernel_row];
 
     match args.format {
@@ -230,22 +228,19 @@ async fn run_install(config: &GlobalConfig, args: RuntimeInstallArgs) -> anyhow:
         .strip_prefix('v')
         .unwrap_or(raw_version.trim());
 
-    let install_libkrun = matches!(args.target, RuntimeTarget::Libkrun | RuntimeTarget::All);
-    let install_unkernel = matches!(args.target, RuntimeTarget::Unkernel | RuntimeTarget::All);
+    let install_libkrun = matches!(args.target, RuntimeTarget::Vm | RuntimeTarget::All);
+    let install_unkernel = matches!(args.target, RuntimeTarget::Wasm | RuntimeTarget::All);
 
     if install_libkrun {
-        let spinner = ui::Spinner::start("Installing", &format!("libkrun runtime (v{version})"));
+        let spinner = ui::Spinner::start("Installing", &format!("vm runtime (v{version})"));
         match setup::install_libkrun_runtime(config, version).await {
             Ok(path) => {
                 spinner.finish_clear();
-                ui::success(
-                    "Installed",
-                    &format!("libkrun runtime ({})", path.display()),
-                );
+                ui::success("Installed", &format!("vm runtime ({})", path.display()));
             }
             Err(error) => {
                 spinner.finish_clear();
-                anyhow::bail!("failed to install libkrun runtime: {error}");
+                anyhow::bail!("failed to install vm runtime: {error}");
             }
         }
     }
@@ -266,7 +261,7 @@ async fn run_install(config: &GlobalConfig, args: RuntimeInstallArgs) -> anyhow:
         };
         let spinner = ui::Spinner::start(
             "Installing",
-            &format!("unkernel runtime v{version} ({flavor_label})"),
+            &format!("wasm runtime v{version} ({flavor_label})"),
         );
         match setup::install_unkernel_runtime(config, version, resolved_mode).await {
             Ok(installed) => {
@@ -274,7 +269,7 @@ async fn run_install(config: &GlobalConfig, args: RuntimeInstallArgs) -> anyhow:
                 ui::success(
                     "Installed",
                     &format!(
-                        "unkernel runtime ({}, {})",
+                        "wasm runtime ({}, {})",
                         installed.asset_name,
                         installed.dir.display()
                     ),
@@ -282,7 +277,7 @@ async fn run_install(config: &GlobalConfig, args: RuntimeInstallArgs) -> anyhow:
             }
             Err(error) => {
                 spinner.finish_clear();
-                anyhow::bail!("failed to install unkernel runtime: {error}");
+                anyhow::bail!("failed to install wasm runtime: {error}");
             }
         }
     }
@@ -291,22 +286,22 @@ async fn run_install(config: &GlobalConfig, args: RuntimeInstallArgs) -> anyhow:
 }
 
 fn run_remove(config: &GlobalConfig, args: RuntimeRemoveArgs) -> anyhow::Result<()> {
-    let remove_libkrun = matches!(args.target, RuntimeTarget::Libkrun | RuntimeTarget::All);
-    let remove_unkernel = matches!(args.target, RuntimeTarget::Unkernel | RuntimeTarget::All);
+    let remove_libkrun = matches!(args.target, RuntimeTarget::Vm | RuntimeTarget::All);
+    let remove_unkernel = matches!(args.target, RuntimeTarget::Wasm | RuntimeTarget::All);
 
     if remove_libkrun {
         if setup::remove_libkrun_runtime(config)? {
-            ui::success("Removed", "libkrun runtime (libkrunfw)");
+            ui::success("Removed", "vm runtime (libkrunfw)");
         } else {
-            ui::notice("runtime", "libkrun runtime was not installed in MSB_HOME");
+            ui::notice("runtime", "vm runtime was not installed in MSB_HOME");
         }
     }
 
     if remove_unkernel {
         if setup::remove_unkernel_runtime(config)? {
-            ui::success("Removed", "unkernel runtime");
+            ui::success("Removed", "wasm runtime");
         } else {
-            ui::notice("runtime", "unkernel runtime was not installed in MSB_HOME");
+            ui::notice("runtime", "wasm runtime was not installed in MSB_HOME");
         }
     }
 
@@ -322,7 +317,7 @@ fn run_default(
         let configured = config.sandbox_defaults.runtime.as_deref().unwrap_or("auto");
         let resolved = setup::resolve_sandbox_runtime(None, config)
             .map(|r| r.runtime)
-            .unwrap_or(microsandbox_protocol::AGENT_BACKEND_LIBKRUN);
+            .unwrap_or(microsandbox_protocol::AGENT_BACKEND_VM);
         if configured == resolved {
             println!("{resolved}");
         } else {
@@ -333,40 +328,34 @@ fn run_default(
 
     let mut patch = GlobalConfigPatch::load()?;
     match choice {
-        RuntimeDefaultChoice::Libkrun => {
-            patch.sandbox_defaults.runtime = Some(Some(
-                microsandbox_protocol::AGENT_BACKEND_LIBKRUN.to_string(),
-            ));
+        RuntimeDefaultChoice::Vm => {
+            patch.sandbox_defaults.runtime =
+                Some(Some(microsandbox_protocol::AGENT_BACKEND_VM.to_string()));
             patch.save()?;
-            ui::success("Default runtime", "libkrun");
+            ui::success("Default runtime", "vm");
             if setup::resolve_runtime_for_backend(
                 config,
-                Some(microsandbox_protocol::AGENT_BACKEND_LIBKRUN),
+                Some(microsandbox_protocol::AGENT_BACKEND_VM),
             )
             .is_err()
             {
-                ui::warn(
-                    "libkrun is not currently installed; run `msb self runtime install libkrun`",
-                );
+                ui::warn("vm is not currently installed; run `msb self runtime install vm`");
             }
         }
-        RuntimeDefaultChoice::Unkernel => {
-            patch.sandbox_defaults.runtime = Some(Some(
-                microsandbox_protocol::AGENT_BACKEND_UNKERNEL.to_string(),
-            ));
+        RuntimeDefaultChoice::Wasm => {
+            patch.sandbox_defaults.runtime =
+                Some(Some(microsandbox_protocol::AGENT_BACKEND_WASM.to_string()));
             patch.save()?;
-            ui::success("Default runtime", "unkernel");
+            ui::success("Default runtime", "wasm");
             let msb_path = setup::resolve_runtime_for_backend(
                 config,
-                Some(microsandbox_protocol::AGENT_BACKEND_UNKERNEL),
+                Some(microsandbox_protocol::AGENT_BACKEND_WASM),
             )
             .ok()
             .map(|r| r.msb_path);
             if !setup::probe_unkernel_runtime(Some(base_dir), msb_path.as_deref(), true).is_ready()
             {
-                ui::warn(
-                    "unkernel is not currently ready; run `msb self runtime install unkernel`",
-                );
+                ui::warn("wasm is not currently ready; run `msb self runtime install wasm`");
             }
         }
         RuntimeDefaultChoice::Auto => {
@@ -376,7 +365,7 @@ fn run_default(
             cleared.sandbox_defaults.runtime = None;
             let resolved = setup::resolve_sandbox_runtime(None, &cleared)
                 .map(|r| r.runtime)
-                .unwrap_or(microsandbox_protocol::AGENT_BACKEND_LIBKRUN);
+                .unwrap_or(microsandbox_protocol::AGENT_BACKEND_VM);
             ui::success(
                 "Default runtime",
                 &format!("auto (currently resolves to {resolved})"),
@@ -389,15 +378,13 @@ fn run_default(
 
 fn inspect_libkrun_row(config: &GlobalConfig, is_default: bool) -> RuntimeRow {
     let hw_virt = setup::is_hardware_virt_available();
-    match setup::resolve_runtime_for_backend(
-        config,
-        Some(microsandbox_protocol::AGENT_BACKEND_LIBKRUN),
-    ) {
+    match setup::resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_VM))
+    {
         Ok(resolved) => {
             let path = resolved.libkrunfw_path.display().to_string();
             if hw_virt {
                 RuntimeRow {
-                    name: "libkrun",
+                    name: "vm",
                     installed: true,
                     ready: true,
                     default: is_default,
@@ -407,7 +394,7 @@ fn inspect_libkrun_row(config: &GlobalConfig, is_default: bool) -> RuntimeRow {
                 }
             } else {
                 RuntimeRow {
-                    name: "libkrun",
+                    name: "vm",
                     installed: true,
                     ready: false,
                     default: is_default,
@@ -418,13 +405,13 @@ fn inspect_libkrun_row(config: &GlobalConfig, is_default: bool) -> RuntimeRow {
             }
         }
         Err(_) => RuntimeRow {
-            name: "libkrun",
+            name: "vm",
             installed: false,
             ready: false,
             default: is_default,
             packaging: None,
             path: None,
-            detail: "install with `msb self runtime install libkrun`".to_string(),
+            detail: "install with `msb self runtime install vm`".to_string(),
         },
     }
 }
@@ -437,7 +424,7 @@ fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: boo
         } => {
             let path_str = path.display().to_string();
             RuntimeRow {
-                name: "unkernel",
+                name: "wasm",
                 installed: true,
                 ready: true,
                 default: is_default,
@@ -452,7 +439,7 @@ fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: boo
         } => {
             let path_str = path.display().to_string();
             RuntimeRow {
-                name: "unkernel",
+                name: "wasm",
                 installed: true,
                 ready: true,
                 default: is_default,
@@ -464,7 +451,7 @@ fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: boo
         UnkernelRuntimeStatus::Unavailable { path, reason } => {
             let path_str = path.display().to_string();
             RuntimeRow {
-                name: "unkernel",
+                name: "wasm",
                 installed: true,
                 ready: false,
                 default: is_default,
@@ -474,13 +461,13 @@ fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: boo
             }
         }
         UnkernelRuntimeStatus::NotInstalled => RuntimeRow {
-            name: "unkernel",
+            name: "wasm",
             installed: false,
             ready: false,
             default: is_default,
             packaging: None,
             path: None,
-            detail: "install with `msb self runtime install unkernel`".to_string(),
+            detail: "install with `msb self runtime install wasm`".to_string(),
         },
     }
 }

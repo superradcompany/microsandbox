@@ -66,6 +66,10 @@ For defense-in-depth *inside* the guest, opt into the **restricted security prof
 Both profiles set existing guest `/dev/fuse` and `/dev/net/tun` nodes to mode `0666`, so non-root workloads can open them. The same applies to an existing guest `/dev/kvm` node, which is present only when nested virtualization is enabled. Kernel capability checks still apply to device operations. This access does not remove the restricted profile’s capability or mount restrictions.
 
 <CodeGroup>
+```bash CLI
+msb create python --name worker --user 1000:1000 --security restricted
+```
+
 ```typescript TypeScript
 await using sb = await Sandbox.builder("worker")
     .image("python")
@@ -112,8 +116,20 @@ sb = Microsandbox::Sandbox.create(
 # the restricted security-profile option shown in the other tabs.
 ```
 
-```bash CLI
-msb create python --name worker --user 1000:1000 --security restricted
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .user("1000:1000")
+    .security(.restricted)
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .user("1000:1000")
+    .security(SecurityProfile.RESTRICTED)
+    .create()
 ```
 </CodeGroup>
 

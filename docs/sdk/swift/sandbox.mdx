@@ -1,0 +1,133 @@
+---
+title: Sandbox
+"og:title": Swift SDK Sandbox reference
+description: Create, configure, and manage sandboxes in Swift on macOS, Linux, iOS, and Managed Cloud.
+keywords: ["Swift SDK", "macOS sandbox", "iOS sandbox", "Microsandbox", "SandboxBuilder", "LocalContext", "RemoteContext"]
+---
+
+See [Mobile setup](/getting-started/mobile) for iOS bundling, [Runtime setup](/sdk/setup) for macOS/Linux desktop, and [Lifecycle](/sandboxes/lifecycle) for state management.
+
+## Contexts and engines
+
+`Sandbox.builder(...)` automatically selects the right runtime for your platform with zero boilerplate:
+- **macOS & Linux**: native `LocalContext` (`vm` by default, or `.runtime(.wasm)`).
+- **iOS**: `WKWebViewEngine` loaded from `WebViewBundle` in your app bundle.
+
+Use `LocalContext` or `RemoteContext` explicitly when customizing paths, targeting [Managed Cloud](/cloud/overview), or overriding the default engine:
+
+#### <span className="msb-hn">LocalContext</span> / <span className="msb-hn">RemoteContext</span>
+
+```swift
+public init(_ options: LocalContextOptions = LocalContextOptions()) throws
+public init(apiKey: String, url: String? = nil, requestTimeoutMs: Int? = nil) throws
+public static func fromEnv() throws -> RemoteContext
+public static func fromProfile(_ name: String) throws -> RemoteContext
+```
+
+<Accordion title="Example">
+
+```swift
+import Microsandbox
+
+// Desktop local runtime with custom options
+let local = try LocalContext(LocalContextOptions(home: "/opt/microsandbox"))
+let localSb = try await local.sandbox("worker").image("alpine").create()
+
+// Managed Cloud (works from macOS, Linux, and iOS)
+let remote = try RemoteContext.fromEnv()
+let cloudSb = try await remote.sandbox("worker").image("python").create()
+```
+
+</Accordion>
+
+#### <span className="msb-hn">WKWebViewEngine</span>
+
+```swift
+public init(configuration: WKWebViewEngineConfiguration)
+```
+
+Optional override on iOS when customizing the bundled assets directory, writable share root, or snapshot directory via `Sandbox.setDefaultEngine(engine)`.
+
+<Accordion title="Example">
+
+```swift
+import Foundation
+import Microsandbox
+
+let engine = WKWebViewEngine(configuration: WKWebViewEngineConfiguration(
+    assetsDirectory: runtimeAssetsURL,
+    shareRootDirectory: sharesURL,
+    snapshotDirectory: snapshotsURL
+))
+Sandbox.setDefaultEngine(engine)
+```
+
+</Accordion>
+
+## Sandbox
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
+
+```swift
+public static func builder(_ name: String) -> SandboxBuilder
+```
+
+Configure a new sandbox with chainable setters (`.image(_:)`, `.cpus(_:)`, `.maxCpus(_:)`, `.memory(_:)`, `.maxMemory(_:)`, `.env(_:_:)`, `.label(_:_:)`, `.workdir(_:)`, `.shell(_:)`, `.script(_:_:)`, `.patch(_:)`, `.volume(_:_:)`, `.security(_:)`, `.disableNetwork()`, `.network(_:)`), then call `.create()` or `.resume(snapshotId:)`.
+
+<Accordion title="Example">
+
+```swift
+let sb = try await Sandbox.builder("workspace")
+    .image("alpine")
+    .cpus(1)
+    .memory(256.mib)
+    .env("APP_ENV", "mobile")
+    .label("feature", "editor")
+    .create()
+```
+
+</Accordion>
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">getRunning()</span> / <span className="msb-hn">start()</span> / <span className="msb-hn">remove()</span>
+
+```swift
+public static func list() async throws -> SandboxPage
+public static func get(_ name: String) async throws -> Sandbox
+public static func getRunning(_ name: String) async throws -> Sandbox
+public static func start(_ name: String) async throws -> Sandbox
+public static func remove(_ name: String) async throws
+```
+
+Inspect and manage sandboxes registered in the active engine.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">logs()</span>
+
+```swift
+public func info() async throws -> SandboxInfo
+public func status() async throws -> SandboxStatus
+public func config() async throws -> SandboxConfig
+public func metrics() async throws -> SandboxMetrics
+public func logs(tail: Int? = nil, since: Date? = nil) async throws -> [LogEntry]
+```
+
+Inspect live metadata, lifecycle state, CPU/memory metrics, and captured logs.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">setMemory()</span> / <span className="msb-hn">ping()</span> / <span className="msb-hn">touch()</span>
+
+```swift
+public func setMemory(_ memory: Mebibytes) async throws -> Int
+public func ping() async throws -> Double
+public func touch() async throws
+```
+
+Dynamically resize guest memory within `maxMemory`, measure guest responsiveness, or refresh idle timers.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
+
+```swift
+public func stop(timeoutMs: Int? = nil) async throws
+public func restart() async throws -> Sandbox
+public func destroy() async throws
+```
+
+Gracefully stop, cleanly restart, or permanently destroy the sandbox.

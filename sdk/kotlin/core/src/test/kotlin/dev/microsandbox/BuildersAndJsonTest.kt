@@ -74,7 +74,7 @@ class BuildersAndJsonTest {
             .memory(256.MiB)
             .maxMemory(512.MiB)
             .memory64(true)
-            .runtime("unkernel")
+            .runtime("wasm")
             .hostname("custom-host")
             .workdir("/app")
             .shell("/bin/sh")
@@ -233,7 +233,7 @@ class BuildersAndJsonTest {
         val wire = JsonCodec.parseObject(cfg.toJsonString())
         assertEquals("full-spec", wire.string("name"))
         assertEquals("alpine", wire.string("image"))
-        assertEquals("unkernel", wire.string("runtime"))
+        assertEquals("wasm", wire.string("runtime"))
         assertEquals(2, wire.int("cpus"))
         assertEquals(4, wire.int("maxCpus"))
         assertEquals(256, wire.int("memoryMib"))
@@ -330,8 +330,11 @@ class BuildersAndJsonTest {
         assertEquals("socks5", wire2.obj("network")?.obj("proxy")?.string("kind"))
         assertEquals("S5_PASS", wire2.obj("network")?.obj("proxy")?.string("passwordEnvVar"))
 
-        assertFailsWith<UnsupportedException> {
-            Sandbox.builder("bad-rt").runtime("libkrun")
+        val vmCfg = Sandbox.builder("vm-rt").runtime("vm").build()
+        assertEquals(SandboxRuntimeName.VM, vmCfg.runtime)
+        assertEquals("vm", vmCfg.toJson().string("runtime"))
+        assertFailsWith<InvalidConfigException> {
+            Sandbox.builder("bad-rt").runtime("unknown-runtime")
         }
     }
 

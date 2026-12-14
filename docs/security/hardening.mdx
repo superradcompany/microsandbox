@@ -11,6 +11,10 @@ The defaults are tuned for the common case: running untrusted code that needs th
 If a workload doesn't need the network, remove it. Nothing to filter is the strongest filter.
 
 <CodeGroup>
+```bash CLI
+msb create python --name isolated --no-net
+```
+
 ```typescript TypeScript
 await using sb = await Sandbox.builder("isolated")
     .image("python")
@@ -46,8 +50,18 @@ if err != nil {
 sb = Microsandbox::Sandbox.create("isolated", image: "python", network: :none)
 ```
 
-```bash CLI
-msb create python --name isolated --no-net
+```swift Swift
+let sb = try await Sandbox.builder("isolated")
+    .image("alpine")
+    .disableNetwork()
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("isolated")
+    .image("alpine")
+    .disableNetwork()
+    .create()
 ```
 </CodeGroup>
 
@@ -56,6 +70,12 @@ msb create python --name isolated --no-net
 When a workload needs only a handful of destinations, switch from allow-public to deny-by-default and allow exactly what's required. In any allow-by-default policy, remember to `deny@meta` so the cloud metadata service stays blocked.
 
 <CodeGroup>
+```bash CLI
+msb create alpine --name restricted-worker \
+  --net-default-egress deny \
+  --net-rule "allow@public:tcp:443,allow@dns"
+```
+
 ```typescript TypeScript
 import { NetworkPolicy, Sandbox } from "microsandbox";
 
@@ -116,10 +136,30 @@ sb, err := m.CreateSandbox(ctx, "restricted-worker",
 )
 ```
 
-```bash CLI
-msb create alpine --name restricted-worker \
-  --net-default-egress deny \
-  --net-rule "allow@public:tcp:443,allow@dns"
+```swift Swift
+let policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { $0.tcp().port(443).allowPublic() }
+    .egress { $0.udp().tcp().port(53).allowHost() }
+    .build()
+
+let sb = try await Sandbox.builder("restricted-worker")
+    .image("alpine")
+    .network { $0.policy(policy) }
+    .create()
+```
+
+```kotlin Kotlin
+val policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { tcp().port(443).allowPublic() }
+    .egress { udp().tcp().port(53).allowHost() }
+    .build()
+
+val sb = Sandbox.builder("restricted-worker")
+    .image("alpine")
+    .network { policy(NetworkPolicy(policy)) }
+    .create()
 ```
 </CodeGroup>
 
@@ -133,6 +173,10 @@ Two independent steps, both worth taking for untrusted code:
 - Apply the **restricted security profile**, which sets `no_new_privs`, drops the mount-admin capability, and forces `nosuid,nodev` on user mounts.
 
 <CodeGroup>
+```bash CLI
+msb create python --name worker --user 1000:1000 --security restricted
+```
+
 ```typescript TypeScript
 await using sb = await Sandbox.builder("worker")
     .image("python")
@@ -179,8 +223,20 @@ sb = Microsandbox::Sandbox.create(
 # the restricted security-profile option shown in the other tabs.
 ```
 
-```bash CLI
-msb create python --name worker --user 1000:1000 --security restricted
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .user("1000:1000")
+    .security(.restricted)
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .user("1000:1000")
+    .security(SecurityProfile.RESTRICTED)
+    .create()
 ```
 </CodeGroup>
 

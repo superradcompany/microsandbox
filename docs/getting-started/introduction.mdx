@@ -6,7 +6,26 @@ icon: "house"
 
 microsandbox is a local-first microVM runtime for untrusted workloads: AI agents, user code, plugins, package installs, CI jobs, dev environments, scrapers, and automation.
 
-Each sandbox is a lightweight VM with its own Linux kernel, filesystem, and network boundary. Run it on your machine without a cloud account. When you need more compute, [connect to our managed cloud](/cloud/connect) and keep the same sandbox workflow. You can switch back whenever you want.
+Each sandbox is a lightweight VM with its own Linux kernel, filesystem, and network boundary. Write your sandbox code once in your language of choice and run it anywhere: locally on desktop or server, inside a browser tab, on-device on mobile, or on our managed cloud.
+
+<div className="msb-platform-strip" role="list" aria-label="Where microsandbox runs">
+  <a className="msb-platform-item msb-platform-link" role="listitem" href="/getting-started/quickstart">
+    <span className="msb-platform-icon"><Icon icon="desktop" size={18} /></span>
+    <span className="msb-platform-copy"><strong>Desktop &amp; Server</strong><span>Linux, macOS, Windows</span></span>
+  </a>
+  <a className="msb-platform-item msb-platform-link" role="listitem" href="/getting-started/browser">
+    <span className="msb-platform-icon"><Icon icon="globe" size={18} /></span>
+    <span className="msb-platform-copy"><strong>Browser</strong><span>In-tab Wasm Linux VM</span></span>
+  </a>
+  <a className="msb-platform-item msb-platform-link" role="listitem" href="/getting-started/mobile">
+    <span className="msb-platform-icon"><Icon icon="mobile" size={18} /></span>
+    <span className="msb-platform-copy"><strong>Mobile</strong><span>iOS, Android, Flutter</span></span>
+  </a>
+  <a className="msb-platform-item msb-platform-link" role="listitem" href="/cloud/overview">
+    <span className="msb-platform-icon"><Icon icon="cloud" size={18} /></span>
+    <span className="msb-platform-copy"><strong>Managed Cloud</strong><span>Hosted from any platform</span></span>
+  </a>
+</div>
 
 It keeps the familiar workflow of OCI images and command execution, while moving risky work out of the host process.
 
@@ -24,17 +43,36 @@ msb run debian
 irm https://install.microsandbox.dev/windows | iex
 msb run debian
 ```
+
+```bash Browser
+npm install @microsandbox/wasm
+```
+
+```swift Swift
+// Package.swift
+.package(url: "https://github.com/superradcompany/microsandbox", from: "0.8.5")
+```
+
+```kotlin Kotlin
+// build.gradle.kts
+implementation("dev.microsandbox:microsandbox:0.8.5")
+```
+
+```yaml Dart
+# pubspec.yaml
+dependencies:
+  microsandbox: ^0.8.5
+```
 </CodeGroup>
 
 ## Why microsandbox
 
-- **Hardware isolation.** Each sandbox is a VM, not a container namespace on the host kernel.
-- **Local runtime.** The SDK starts the sandbox process directly. No daemon, remote service, or infrastructure setup.
-- **Local to cloud and back.** Run locally by default, or switch connections to run on [our managed cloud](/cloud/overview). Keep the same SDK and sandbox code, and switch back whenever you need to.
-- **Fast startup.** Sandboxes are lightweight enough to create from application code.
+- **Hardware and Wasm isolation.** Each sandbox runs its own Linux kernel: hardware-virtualized (`vm`) on desktop and server, or portable WebAssembly (`wasm`) in browsers, mobile apps, and hosts without KVM.
+- **One package per language.** Install a single SDK for TypeScript, Rust, Python, Go, Ruby, Swift, Kotlin, or Dart. Each target automatically selects its native runtime without bundling desktop VMs into mobile or browser apps.
+- **Local to cloud and back.** Run locally by default, or switch connections to run on [our managed cloud](/cloud/overview) from desktop, server, or mobile. Keep the same sandbox code everywhere.
+- **Fast startup.** Sandboxes are lightweight enough to create directly from application code with no daemon or infrastructure setup.
 - **Docker-like inputs.** Use familiar OCI images from Docker Hub, GHCR, ECR, GCR, or another registry.
-- **Programmable controls.** Configure resources, volumes, secrets, networking, and lifecycle from the CLI or SDK.
-- **Multi-language SDKs.** TypeScript, Rust, Python, Go, and Ruby expose the same core model.
+- **Programmable controls.** Configure resources, volumes, secrets, networking, SSH, and lifecycle from the CLI or SDK.
 
 ## Example use cases
 
@@ -58,6 +96,12 @@ msb run debian
 ## Minimal example
 
 <CodeGroup>
+```bash CLI
+msb create python --name hello
+msb exec hello -- python -c "print('Hello from a microVM!')"
+msb rm hello
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -126,6 +170,34 @@ Microsandbox::Sandbox.with("hello", image: "python") do |sb|
   puts output.stdout
 end
 Microsandbox::Sandbox.remove("hello")
+```
+
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("hello")
+    .image("alpine")
+    .create()
+
+defer { Task { try? await sb.destroy() } }
+
+let output = try await sb.exec("echo", ["Hello from a microVM!"])
+print(output.stdout())
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("hello")
+    .image("alpine")
+    .create()
+
+try {
+    val output = sb.exec("echo", "Hello from a microVM!")
+    println(output.stdout())
+} finally {
+    sb.destroy()
+}
 ```
 </CodeGroup>
 

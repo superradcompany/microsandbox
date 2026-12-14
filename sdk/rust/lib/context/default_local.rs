@@ -43,16 +43,19 @@ pub fn default_local_context() -> Arc<dyn Context> {
             }
         }
         #[cfg(feature = "local")]
-        let context = super::LocalContext::lazy().map(|local| local.clone_shared());
+        let context = super::LocalContext::lazy()
+            .map(|local| local.clone_shared())
+            .unwrap_or_else(|error| {
+                Arc::new(super::misconfigured::ConfigurationErrorBackend::new(error))
+            });
         #[cfg(not(feature = "local"))]
-        let context: crate::MicrosandboxResult<Arc<dyn Context>> = Err(
-            crate::MicrosandboxError::InvalidConfig(
-                "default-local operations require the local provider; select a RemoteContext explicitly".into(),
+        let context: Arc<dyn Context> = Arc::new(
+            super::misconfigured::ConfigurationErrorBackend::new(
+                crate::MicrosandboxError::InvalidConfig(
+                    "default-local operations require the local provider; select a RemoteContext explicitly".into(),
+                ),
             ),
         );
-        let context = context.unwrap_or_else(|error| {
-            Arc::new(super::misconfigured::ConfigurationErrorBackend::new(error))
-        });
         let candidate = Box::into_raw(Box::new(ProcessContext { pid, context }));
         match DEFAULT_LOCAL.compare_exchange(
             current,

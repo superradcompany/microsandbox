@@ -1,0 +1,16 @@
+{
+  "name": "microsandbox-mobile-wasm-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@microsandbox/wasm": "file:../../../packages/wasm",
+    "unkernel": "https://github.com/superradcompany/unkernel/releases/download/v0.3.0-superrad.2/unkernel-0.3.0-superrad.2.tgz"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

@@ -12,6 +12,10 @@ Handy for pushing generated code into a sandbox, pulling back results, or inspec
 ## Write a file
 
 <CodeGroup>
+```bash CLI
+printf '{"debug": true}' | msb exec worker -- tee /app/config.json > /dev/null
+```
+
 ```typescript TypeScript
 await sb.fs().write("/app/config.json", '{"debug": true}');
 ```
@@ -31,11 +35,23 @@ err := sb.FS().WriteString(ctx, "/app/config.json", `{"debug": true}`)
 ```ruby Ruby
 sb.fs.write("/app/config.json", '{"debug": true}')
 ```
+
+```swift Swift
+try await sb.fs().write("/app/config.json", text: #"{"debug": true}"#)
+```
+
+```kotlin Kotlin
+sb.fs().write("/app/config.json", """{"debug": true}""")
+```
 </CodeGroup>
 
 ## Read a file
 
 <CodeGroup>
+```bash CLI
+msb exec worker -- cat /app/config.json
+```
+
 ```typescript TypeScript
 const content = await sb.fs().readToString("/app/config.json");
 ```
@@ -55,11 +71,23 @@ content, err := sb.FS().ReadString(ctx, "/app/config.json")
 ```ruby Ruby
 content = sb.fs.read("/app/config.json").force_encoding(Encoding::UTF_8)
 ```
+
+```swift Swift
+let content = try await sb.fs().readToString("/app/config.json")
+```
+
+```kotlin Kotlin
+val content = sb.fs().readToString("/app/config.json")
+```
 </CodeGroup>
 
 ## List a directory
 
 <CodeGroup>
+```bash CLI
+msb exec worker -- ls -la /app
+```
+
 ```typescript TypeScript
 const entries = await sb.fs().list("/app");
 for (const entry of entries) {
@@ -92,9 +120,27 @@ sb.fs.list("/app").each do |entry|
   puts "#{entry.fetch("path")}: #{entry.fetch("kind")}"
 end
 ```
+
+```swift Swift
+let entries = try await sb.fs().list("/app")
+for entry in entries {
+    print("\(entry.path): \(entry.kind)")
+}
+```
+
+```kotlin Kotlin
+for (entry in sb.fs().list("/app")) {
+    println("${entry.path}: ${entry.kind}")
+}
+```
 </CodeGroup>
 
 ## Stream large files
+
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-cloud"><Icon icon="cloud" size={11} /> Cloud</span>
+</div>
 
 For files too large to fit in memory, use streaming. Data is transferred in chunks of approximately 3 MiB each.
 
@@ -137,9 +183,19 @@ for {
 
 ## Copy from host
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <Tooltip tip="On managed cloud, host paths refer to files in your organization's host volume."><span className="msb-pill msb-pill-note"><Icon icon="cloud" size={11} /> Cloud · host volume <Icon icon="circle-info" size={11} /></span></Tooltip>
+  <Tooltip tip="iOS and Android copy from files inside the app-private container."><span className="msb-pill msb-pill-note"><Icon icon="mobile" size={11} /> Mobile · app files <Icon icon="circle-info" size={11} /></span></Tooltip>
+</div>
+
 Copy a file from the host machine into the sandbox in a single call.
 
 <CodeGroup>
+```bash CLI
+msb copy ./local-file.txt worker:/app/remote-file.txt
+```
+
 ```typescript TypeScript
 await sb.fs().copyFromHost("./local-file.txt", "/app/remote-file.txt");
 ```
@@ -159,6 +215,14 @@ err := sb.FS().CopyFromHost(ctx, "./local-file.txt", "/app/remote-file.txt")
 ```ruby Ruby
 sb.fs.copy_from_host("./local-file.txt", "/app/remote-file.txt")
 ```
+
+```swift Swift
+try await sb.fs().copyFromHost(hostPath: localFileURL.path, guestPath: "/app/remote-file.txt")
+```
+
+```kotlin Kotlin
+sb.fs().copyFromHost(localFile, "/app/remote-file.txt")
+```
 </CodeGroup>
 
 <Tip>
@@ -167,4 +231,4 @@ sb.fs.copy_from_host("./local-file.txt", "/app/remote-file.txt")
 
 ## Reference
 
-For exact filesystem APIs, see [TypeScript](/sdk/typescript/filesystem), [Rust](/sdk/rust/filesystem), [Python](/sdk/python/filesystem), [Go](/sdk/go/filesystem), or [Ruby](/sdk/ruby/filesystem). For host-to-sandbox copies, see [`msb copy`](/cli/sandbox-commands#msb-copy).
+For exact filesystem APIs, see [TypeScript](/sdk/typescript/filesystem), [Browser](/sdk/typescript/browser/filesystem), [Rust](/sdk/rust/filesystem), [Python](/sdk/python/filesystem), [Go](/sdk/go/filesystem), [Ruby](/sdk/ruby/filesystem), [Swift](/sdk/swift/filesystem), [Kotlin](/sdk/kotlin/filesystem), or [Dart](/sdk/dart/filesystem). For host-to-sandbox copies, see [`msb copy`](/cli/sandbox-commands#msb-copy).

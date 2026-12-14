@@ -295,14 +295,14 @@ pub fn diagnose() -> Diagnosis {
     // lines symmetrical below.
     let unkernel_file_check = match &unkernel_status {
         UnkernelRuntimeStatus::Ready { path, .. } => {
-            Check::pass("unkernel", &path.display().to_string())
+            Check::pass("wasm", &path.display().to_string())
         }
         UnkernelRuntimeStatus::Unavailable { path, reason } => {
-            Check::warn("unkernel", &format!("{} ({reason})", path.display()))
+            Check::warn("wasm", &format!("{} ({reason})", path.display()))
         }
         UnkernelRuntimeStatus::NotInstalled => Check::info(
-            "unkernel",
-            "not installed (optional; run `msb self runtime install unkernel`)",
+            "wasm",
+            "not installed (optional; run `msb self runtime install wasm`)",
         ),
     };
     if let Some(libkrunfw_idx) = runtime.checks.iter().position(|c| c.label == "libkrunfw") {
@@ -319,7 +319,7 @@ pub fn diagnose() -> Diagnosis {
         if let Some(check) = runtime.checks.iter_mut().find(|c| c.label == "libkrunfw") {
             *check = Check::info(
                 "libkrunfw",
-                "not installed (optional while unkernel is ready; run `msb self runtime install libkrun`)",
+                "not installed (optional while wasm is ready; run `msb self runtime install vm`)",
             );
         }
         runtime_problems.retain(|p| p.headline != "microsandbox runtime could not be resolved");
@@ -495,12 +495,10 @@ fn concise_io_error(error: &io::Error) -> &'static str {
 }
 
 fn resolve_msb_runtime_file(config: &GlobalConfig) -> Result<PathBuf, String> {
-    let path = super::resolve_runtime_for_backend(
-        config,
-        Some(microsandbox_protocol::AGENT_BACKEND_UNKERNEL),
-    )
-    .map_err(|error| error.to_string())?
-    .msb_path;
+    let path =
+        super::resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_WASM))
+            .map_err(|error| error.to_string())?
+            .msb_path;
     if path.is_file() {
         Ok(path)
     } else {
@@ -509,18 +507,18 @@ fn resolve_msb_runtime_file(config: &GlobalConfig) -> Result<PathBuf, String> {
 }
 
 fn resolve_libkrunfw_runtime_file(config: &GlobalConfig) -> Result<PathBuf, String> {
-    super::resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_LIBKRUN))
+    super::resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_VM))
         .map(|runtime| runtime.libkrunfw_path)
         .map_err(|error| error.to_string())
 }
 
 fn backends_section(libkrun_ready: bool, unkernel_status: &UnkernelRuntimeStatus) -> Section {
     let libkrun_check = if libkrun_ready {
-        Check::pass("libkrun runtime", "ready")
+        Check::pass("vm runtime", "ready")
     } else {
         Check::warn(
-            "libkrun runtime",
-            "unavailable (see host/runtime diagnostics; install with `msb self runtime install libkrun`)",
+            "vm runtime",
+            "unavailable (see host/runtime diagnostics; install with `msb self runtime install vm`)",
         )
     };
     let unkernel_check = check_from_unkernel_status(unkernel_status);
@@ -532,7 +530,7 @@ fn backends_section(libkrun_ready: bool, unkernel_status: &UnkernelRuntimeStatus
 }
 
 fn check_from_unkernel_status(status: &UnkernelRuntimeStatus) -> Check {
-    const LABEL: &str = "unkernel runtime";
+    const LABEL: &str = "wasm runtime";
     match status {
         UnkernelRuntimeStatus::Ready {
             kind: UnkernelWorkerKind::Standalone,
@@ -547,7 +545,7 @@ fn check_from_unkernel_status(status: &UnkernelRuntimeStatus) -> Check {
         }
         UnkernelRuntimeStatus::NotInstalled => Check::info(
             LABEL,
-            "not installed (optional; run `msb self runtime install unkernel`)",
+            "not installed (optional; run `msb self runtime install wasm`)",
         ),
     }
 }
@@ -940,7 +938,7 @@ mod tests {
         );
         let check = diagnose_unkernel_backend(Some(dir.path()), None);
         assert_eq!(check.state, CheckState::Pass);
-        assert_eq!(check.label, "unkernel runtime");
+        assert_eq!(check.label, "wasm runtime");
         assert_eq!(check.value, "ready (standalone)");
     }
 

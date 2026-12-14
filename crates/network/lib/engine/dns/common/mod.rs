@@ -14,7 +14,10 @@
 //!   proxies and forwarder use to identify which wire format a query
 //!   arrived on.
 
+#[cfg(feature = "engine")]
 pub(crate) mod config;
 pub(crate) mod filter;
+#[cfg(feature = "engine")]
 pub(crate) mod ports;
+#[cfg(feature = "engine")]
 pub(crate) mod transport;

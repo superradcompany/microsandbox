@@ -450,7 +450,7 @@ pub(super) async fn prepare_branch(
         ));
     }
     #[cfg(target_os = "linux")]
-    if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_UNKERNEL
+    if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_WASM
         && !capabilities.branch_memfd
     {
         return Err(MicrosandboxError::Runtime("source runtime lacks the memory-descriptor branch handoff; restart with the matching runtime".into()));
@@ -544,7 +544,7 @@ pub(crate) async fn capture_child(
     .map_err(|error| MicrosandboxError::Runtime(format!("branch reservation: {error}")))??;
 
     #[cfg(target_os = "linux")]
-    let use_memfd = config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_UNKERNEL;
+    let use_memfd = config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_WASM;
     #[cfg(not(target_os = "linux"))]
     let use_memfd = false;
 

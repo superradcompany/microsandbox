@@ -89,14 +89,19 @@ pub const AGENT_BULK_PORT_NAME: &str = "agent-bulk";
 #[doc(hidden)]
 pub const AGENT_TRANSPORT_DUAL_PORT_CMDLINE: &str = "microsandbox.agent_transport=dual-port-v1";
 
-/// Kernel command-line key selecting the guest VMM backend (`libkrun` or `unkernel`).
+/// Kernel command-line key selecting the guest VMM backend (`vm` or `wasm`).
 pub const AGENT_BACKEND_CMDLINE_PREFIX: &str = "microsandbox.backend=";
 
-/// Backend selector value for the default libkrun VMM backend.
-pub const AGENT_BACKEND_LIBKRUN: &str = "libkrun";
+/// Backend selector value for the default hardware-virtualized microVM runtime (`vm`).
+pub const AGENT_BACKEND_VM: &str = "vm";
 
-/// Backend selector value for the WebAssembly Linux kernel (`unkernel`) backend.
-pub const AGENT_BACKEND_UNKERNEL: &str = "unkernel";
+/// Backend selector value for the portable WebAssembly Linux VM runtime (`wasm`).
+pub const AGENT_BACKEND_WASM: &str = "wasm";
+
+/// Internal kernel command-line token passed to prebuilt `agentd-aarch64` images
+/// for the WebAssembly Linux kernel backend.
+#[doc(hidden)]
+pub const AGENT_BACKEND_CMDLINE_WASM: &str = "unkernel";
 
 /// Default host `AF_VSOCK` port carrying the primary agent control channel on `unkernel`.
 pub const AGENT_VSOCK_CONTROL_PORT_DEFAULT: u32 = 5000;

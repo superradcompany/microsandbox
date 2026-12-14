@@ -1,0 +1,45 @@
+name: microsandbox_flutter
+description: >-
+  Federated Flutter plugin for Microsandbox. Desktop builds (macOS, Linux,
+  Windows) run native vm / wasm runtimes via msb; iOS, Android, and Web builds
+  bundle only the portable Wasm runtime for their target.
+version: 0.8.5
+publish_to: none
+homepage: https://microsandbox.dev
+repository: https://github.com/superradcompany/microsandbox
+
+environment:
+  sdk: ">=3.5.0 <4.0.0"
+  flutter: ">=3.24.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_web_plugins:
+    sdk: flutter
+  microsandbox:
+    path: ../dart
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      ios:
+        pluginClass: MicrosandboxFlutterPlugin
+        dartPluginClass: MicrosandboxFlutter
+      android:
+        package: dev.microsandbox.flutter
+        pluginClass: MicrosandboxFlutterPlugin
+        dartPluginClass: MicrosandboxFlutter
+      macos:
+        dartPluginClass: MicrosandboxFlutterDesktop
+      linux:
+        dartPluginClass: MicrosandboxFlutterDesktop
+      windows:
+        dartPluginClass: MicrosandboxFlutterDesktop
+      web:
+        pluginClass: MicrosandboxFlutterWeb
+        fileName: microsandbox_flutter_web.dart

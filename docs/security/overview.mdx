@@ -10,7 +10,7 @@ The whole model rests on one idea. **The guest is untrusted, the host is trusted
 
 ## The trust boundary
 
-A sandbox is a microVM: a real virtual machine with its own Linux kernel, scheduled by a hardware hypervisor (KVM on Linux, Apple's Hypervisor.framework on macOS). It is **not** a container sharing your host kernel.
+A sandbox is a lightweight virtual machine with its own Linux kernel. On desktop and server hosts with `vm`, it runs on a hardware hypervisor (KVM on Linux, Apple's Hypervisor.framework on macOS, WHP on Windows). In browsers, on iOS/Android, and when using the portable `wasm` runtime, the same guest Linux kernel runs inside a WebAssembly VM sandbox. In all environments, it is **not** a container sharing your host kernel. See [Runtimes](/operations/runtimes) for exact per-platform capabilities.
 
 <Frame>
   <img className="block dark:hidden" src="/images/security/trust-boundary-light.svg" alt="An untrusted guest reaches the trusted host only through hypervisor-mediated virtio channels: console, network, files, and disks." />

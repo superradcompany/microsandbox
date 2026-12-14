@@ -876,8 +876,8 @@ export declare class RestoreBuilder {
   maxCpus(count: number): this
   /** Set the memory ceiling in MiB; full resume requires the captured ceiling. */
   maxMemory(mib: number): this
-  /** Select the local execution runtime: `"libkrun" | "unkernel" | "auto"`. */
-  runtime(runtime: 'libkrun' | 'unkernel' | 'auto'): this
+  /** Select the local execution runtime: `"vm" | "wasm" | "auto"`. */
+  runtime(runtime: 'vm' | 'wasm' | 'auto'): this
   /** Annotate the destination sandbox without changing its snapshot. */
   label(key: string, value: string): this
   /** Attach destination labels, replacing earlier values for matching keys. */
@@ -1418,8 +1418,8 @@ export declare class SandboxBuilder {
   maxMemory(mib: number): this
   /** Enable or disable nested virtualization for local sandboxes. */
   nestedVirt(enabled: boolean): this
-  /** Select the local execution runtime: `"libkrun" | "unkernel" | "auto"`. */
-  runtime(runtime: 'libkrun' | 'unkernel' | 'auto'): this
+  /** Select the local execution runtime: `"vm" | "wasm" | "auto"`. */
+  runtime(runtime: 'vm' | 'wasm' | 'auto'): this
   /** Guest transparent huge-page policy selected at boot. */
   thp(policy: 'always' | 'madvise' | 'never'): this
   /** Override log verbosity: `"trace" | "debug" | "info" | "warn" | "error"`. */

@@ -1,3 +1,5 @@
+import 'sandbox.dart';
+
 /// Memory / disk size helper converting `KiB`, `MiB`, `GiB`, `TiB` to MiB.
 class Size {
   final int mib;
@@ -7,6 +9,14 @@ class Size {
   factory Size.mib(int n) => Size._(n);
   factory Size.gib(int n) => Size._(n * 1024);
   factory Size.tib(int n) => Size._(n * 1024 * 1024);
+}
+
+/// Convenience `int` extensions (`256.mib`, `2.gib`) matching the Swift and Kotlin SDKs.
+extension IntSizeExtension on int {
+  Size get kib => Size.kib(this);
+  Size get mib => Size.mib(this);
+  Size get gib => Size.gib(this);
+  Size get tib => Size.tib(this);
 }
 
 class BuiltNetworkPolicyDestination {
@@ -308,6 +318,7 @@ class MountBuilder {
 class SandboxConfig {
   final String name;
   final String? image;
+  final String? runtime;
   final int cpus;
   final int? maxCpus;
   final int memoryMib;
@@ -330,6 +341,7 @@ class SandboxConfig {
   const SandboxConfig({
     required this.name,
     this.image,
+    this.runtime,
     required this.cpus,
     this.maxCpus,
     required this.memoryMib,
@@ -353,7 +365,7 @@ class SandboxConfig {
   Map<String, dynamic> toJson() => {
         'name': name,
         if (image != null) 'image': image,
-        'runtime': 'unkernel',
+        if (runtime != null) 'runtime': runtime,
         'cpus': cpus,
         if (maxCpus != null) 'maxCpus': maxCpus,
         'memoryMib': memoryMib,
@@ -381,6 +393,7 @@ class SandboxConfig {
 class SandboxBuilder {
   final String _name;
   String? _image;
+  String? _runtime;
   int _cpus = 1;
   int? _maxCpus;
   int _memoryMib = 256;
@@ -404,6 +417,11 @@ class SandboxBuilder {
 
   SandboxBuilder image(String ref) {
     _image = ref;
+    return this;
+  }
+
+  SandboxBuilder runtime(String rt) {
+    _runtime = rt;
     return this;
   }
 
@@ -505,6 +523,7 @@ class SandboxBuilder {
   SandboxConfig build() => SandboxConfig(
         name: _name,
         image: _image,
+        runtime: _runtime,
         cpus: _cpus,
         maxCpus: _maxCpus,
         memoryMib: _memoryMib,
@@ -524,4 +543,16 @@ class SandboxBuilder {
         ephemeral: _ephemeral,
         replace: _replace,
       );
+
+  /// Create and boot the sandbox using [engine] (or [Microsandbox.defaultEngine]).
+  Future<Sandbox> create([WebViewBridgeEngine? engine]) =>
+      (engine ?? Microsandbox.requireDefaultEngine()).create(build());
+
+  /// Resume a previously suspended sandbox snapshot using [engine] (or
+  /// [Microsandbox.defaultEngine]). Defaults [snapshotId] to the sandbox name.
+  Future<Sandbox> resume({String? snapshotId, WebViewBridgeEngine? engine}) {
+    final config = build();
+    return (engine ?? Microsandbox.requireDefaultEngine())
+        .resume(config, snapshotId: snapshotId ?? config.name);
+  }
 }

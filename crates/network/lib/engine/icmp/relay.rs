@@ -432,7 +432,7 @@ fn open_icmp_socket_v4(dst: Ipv4Addr) -> std::io::Result<tokio::net::UdpSocket> 
             s_addr: u32::from(dst).to_be(),
         },
         sin_zero: [0; 8],
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
     };
 
@@ -476,7 +476,7 @@ fn open_icmp_socket_v6(dst: Ipv6Addr) -> std::io::Result<tokio::net::UdpSocket> 
             s6_addr: dst.octets(),
         },
         sin6_scope_id: 0,
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         sin6_len: std::mem::size_of::<libc::sockaddr_in6>() as u8,
     };
 

@@ -5,7 +5,7 @@ keywords: ["microVM sandboxes", "sandbox configuration", "sandbox lifecycle"]
 icon: "circle-info"
 ---
 
-A sandbox is a microVM with its own Linux kernel, filesystem, and network stack. Run it on your machine by default, or on [our managed cloud](/cloud/overview) when you need hosted compute. The same SDKs and CLI let you run commands, move files, and manage sandboxes in either place.
+A sandbox is a lightweight VM with its own Linux kernel, filesystem, and network stack. Run it locally on desktop or server, in the [browser](/getting-started/browser), on [mobile](/getting-started/mobile) (iOS and Android), or on [our managed cloud](/cloud/overview). The same SDKs let you run commands, move files, and manage sandboxes everywhere.
 
 The security boundary is hardware virtualization, not Linux namespaces. That makes sandboxes a good fit for untrusted workloads: user-submitted code, AI agent actions, plugins, dependency installs, CI jobs, scrapers, and tools that should not inherit the host process's full privileges.
 
@@ -16,6 +16,10 @@ The SDK examples use the configured backend and run locally when unset. To run t
 At minimum, a sandbox needs a name and an image. Everything else has defaults: 1 vCPU, 512 MiB memory, public-only networking, and `/bin/sh` as the default shell.
 
 <CodeGroup>
+```bash CLI
+msb create python --name worker
+```
+
 ```typescript TypeScript
 await using sb = await Sandbox.builder("worker")
     .image("python")
@@ -41,8 +45,16 @@ sb, err := m.CreateSandbox(ctx, "worker", m.WithImage("python"))
 sb = Microsandbox::Sandbox.create("worker", image: "python")
 ```
 
-```bash CLI
-msb create python --name worker
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .create()
 ```
 </CodeGroup>
 
@@ -50,9 +62,23 @@ Sandbox names must be non-empty and no longer than 128 UTF-8 bytes.
 
 ## Common configuration
 
-<Tooltip tip="max_cpus and max_memory are not carried on managed cloud; set the CPU and memory you need at creation and recreate the sandbox to resize."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <Tooltip tip="max_cpus and max_memory are not carried on managed cloud; set the CPU and memory you need at creation and recreate the sandbox to resize."><span className="msb-pill msb-pill-note"><Icon icon="cloud" size={11} /> Cloud · fixed size <Icon icon="circle-info" size={11} /></span></Tooltip>
+  <span className="msb-pill msb-pill-browser"><Icon icon="globe" size={11} /> Browser</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
 
 <CodeGroup>
+```bash CLI
+msb create python --name worker \
+  -c 2 \
+  -m 1G \
+  -e DEBUG=true \
+  --label user.id=alice \
+  --tmpfs /tmp/scratch:100
+```
+
 ```typescript TypeScript
 await using sb = await Sandbox.builder("worker")
     .image("python")
@@ -113,13 +139,26 @@ sb = Microsandbox::Sandbox.create(
 # Ruby does not expose the tmpfs mount option shown in the other tabs.
 ```
 
-```bash CLI
-msb create python --name worker \
-  -c 2 \
-  -m 1G \
-  -e DEBUG=true \
-  --label user.id=alice \
-  --tmpfs /tmp/scratch:100
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .memory(256.mib)
+    .cpus(1)
+    .env("DEBUG", "true")
+    .label("user.id", "alice")
+    .volume("/tmp/scratch") { $0.tmpfs().size(64.mib) }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .memory(256.MiB)
+    .cpus(1)
+    .env("DEBUG", "true")
+    .label("user.id", "alice")
+    .volume("/tmp/scratch") { tmpfs().size(64.MiB) }
+    .create()
 ```
 </CodeGroup>
 
@@ -158,11 +197,21 @@ actions, metric attribution, and OCI image labels.
 
 Most sandboxes start from an OCI image. You can also use a host directory as the root filesystem, or boot from a disk image. Select one source:
 
-<Note>
-On our managed cloud, these paths refer to files in your organization’s host volume, rather than files on your computer.
-</Note>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <Tooltip tip="On managed cloud, local paths refer to files in your organization's host volume rather than your computer."><span className="msb-pill msb-pill-note"><Icon icon="cloud" size={11} /> Cloud · host volume <Icon icon="circle-info" size={11} /></span></Tooltip>
+  <span className="msb-pill msb-pill-browser"><Icon icon="globe" size={11} /> Browser</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
 
 <CodeGroup>
+```bash CLI
+# Choose one source:
+msb create python --name worker
+msb create ./my-rootfs --name worker
+msb create ./alpine.qcow2 --name worker
+```
+
 ```typescript TypeScript
 const image = "python"; // Or "./my-rootfs" or "./alpine.qcow2".
 await using sb = await Sandbox.builder("worker").image(image).create();
@@ -195,11 +244,14 @@ image = "python" # Or "./my-rootfs" or "./alpine.qcow2".
 sb = Microsandbox::Sandbox.create("worker", image: image)
 ```
 
-```bash CLI
-# Choose one source:
-msb create python --name worker
-msb create ./my-rootfs --name worker
-msb create ./alpine.qcow2 --name worker
+```swift Swift
+let image = "alpine" // Or an app-private rootfs path or disk image.
+let sb = try await Sandbox.builder("worker").image(image).create()
+```
+
+```kotlin Kotlin
+val image = "alpine" // Or an app-private rootfs path or disk image.
+val sb = Sandbox.builder("worker").image(image).create()
 ```
 </CodeGroup>
 
@@ -209,11 +261,19 @@ See [Images](/images/overview) for the full OCI and disk image model.
 
 ## Naming conflicts
 
-<Tooltip tip="Replace-on-create is not available on managed cloud; remove the existing sandbox first, then create the replacement."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-browser"><Icon icon="globe" size={11} /> Browser</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
 
 Creating a sandbox fails if another sandbox already has the same name. Use [`connect_or_create`](/sandboxes/lifecycle#reuse-or-create-a-named-sandbox) when you want to reuse the current persisted identity and its configuration. Use replace when you explicitly want a fresh sandbox with that name:
 
 <CodeGroup>
+```bash CLI
+msb create --replace python --name worker
+```
+
 ```typescript TypeScript
 await using sb = await Sandbox.builder("worker")
     .image("python")
@@ -244,8 +304,18 @@ sb, err := m.CreateSandbox(ctx, "worker",
 sb = Microsandbox::Sandbox.create("worker", image: "python", replace: true)
 ```
 
-```bash CLI
-msb create --replace python --name worker
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .replace()
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .replace()
+    .create()
 ```
 </CodeGroup>
 
@@ -253,7 +323,7 @@ When replacing a running sandbox, microsandbox attempts graceful shutdown before
 
 ## Reference
 
-For the complete sandbox API, see [TypeScript](/sdk/typescript/sandbox), [Rust](/sdk/rust/sandbox), [Python](/sdk/python/sandbox), [Go](/sdk/go/sandbox), or [Ruby](/sdk/ruby/sandbox). For terminal and REST workflows, see [Sandbox commands](/cli/sandbox-commands) and the [Cloud API](/api-reference/overview).
+For the complete sandbox API, see [TypeScript](/sdk/typescript/sandbox), [Rust](/sdk/rust/sandbox), [Python](/sdk/python/sandbox), [Go](/sdk/go/sandbox), [Ruby](/sdk/ruby/sandbox), [Swift](/sdk/swift/sandbox), or [Kotlin](/sdk/kotlin/sandbox). For terminal and REST workflows, see [Sandbox commands](/cli/sandbox-commands) and the [Cloud API](/api-reference/overview).
 
 ## Where to go next
 

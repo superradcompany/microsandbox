@@ -827,11 +827,11 @@ impl SandboxBuilder {
         self
     }
 
-    /// Select the execution runtime for this local sandbox (`"libkrun"`,
-    /// `"unkernel"`, or `"auto"`).
+    /// Select the execution runtime for this local sandbox (`"vm"`,
+    /// `"wasm"`, or `"auto"`).
     ///
-    /// `"auto"` uses `libkrun` when host hardware virtualization and `libkrunfw`
-    /// are available, and falls back to `unkernel` otherwise. The resolved
+    /// `"auto"` uses `vm` when host hardware virtualization and `libkrunfw`
+    /// are available, and falls back to `wasm` otherwise. The resolved
     /// concrete runtime is persisted on the sandbox so later starts remember it.
     pub fn runtime(mut self, runtime: impl Into<String>) -> Self {
         self.config.vm_backend = Some(Some(runtime.into()));

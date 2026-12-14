@@ -658,12 +658,9 @@ fn ensure_not_unkernel_execution_state(bytes: &[u8]) -> Result<(), String> {
     if bytes.first() == Some(&b'{')
         && let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
         && value.get("backend").and_then(serde_json::Value::as_str)
-            == Some(microsandbox_protocol::AGENT_BACKEND_UNKERNEL)
+            == Some(microsandbox_protocol::AGENT_BACKEND_WASM)
     {
-        return Err(
-            "libkrun runtime cannot restore an unkernel full checkpoint (use --runtime unkernel)"
-                .into(),
-        );
+        return Err("vm runtime cannot restore a wasm full checkpoint (use --runtime wasm)".into());
     }
     Ok(())
 }
@@ -1000,11 +997,11 @@ mod tests {
     #[test]
     fn libkrun_restore_rejects_unkernel_execution_state_with_clear_error() {
         let err = ensure_not_unkernel_execution_state(
-            br#"{"version":1,"backend":"unkernel","memory_file":"sha256:abc"}"#,
+            br#"{"version":1,"backend":"wasm","memory_file":"sha256:abc"}"#,
         )
         .unwrap_err();
-        assert!(err.contains("libkrun runtime cannot restore an unkernel full checkpoint"));
-        assert!(err.contains("--runtime unkernel"));
+        assert!(err.contains("vm runtime cannot restore a wasm full checkpoint"));
+        assert!(err.contains("--runtime wasm"));
 
         assert!(ensure_not_unkernel_execution_state(&[0x00, 0x01, 0x02]).is_ok());
     }

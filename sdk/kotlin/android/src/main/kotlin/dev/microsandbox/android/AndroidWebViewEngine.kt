@@ -56,6 +56,8 @@ import dev.microsandbox.SuspendResult
 import dev.microsandbox.VolumeCreateSpec
 import dev.microsandbox.VolumeInfo
 import dev.microsandbox.jsonObject
+import uniffi.microsandbox_uniffi.NativeNetworkFrameSink
+import uniffi.microsandbox_uniffi.NativeNetworkSession
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -124,12 +126,14 @@ class AndroidWebViewEngine(
     private val closed = AtomicBoolean(false)
     private val nextRpcId = AtomicInteger(1)
     private val nextConnId = AtomicInteger(1)
+    private val nextNetworkSessionId = AtomicInteger(1)
 
     private val readyDeferred = CompletableDeferred<HostCapabilities>()
     private val pendingRpcs = ConcurrentHashMap<Int, CompletableDeferred<JsonValue>>()
     private val activeStreams = ConcurrentHashMap<String, WebViewExecStreamSession>()
     private val activeSandboxes = ConcurrentHashMap<String, String>() // sandboxId -> name
     private val sockets = ConcurrentHashMap<Int, ManagedSocket>()
+    private val networkSessions = ConcurrentHashMap<Int, NativeNetworkSession>()
 
     val hostFsBridge: HostFsBridge = HostFsBridge(
         defaultRootDir = config.shareRootDir ?: File(appContext.filesDir, "msb-shares"),
@@ -141,6 +145,9 @@ class AndroidWebViewEngine(
 
     @Volatile
     private var webView: WebView? = null
+
+    @Volatile
+    private var rawEventListener: ((event: String, paramsJson: String) -> Unit)? = null
 
     private val lifecycleObserver = object : DefaultLifecycleObserver {
         override fun onStop(owner: LifecycleOwner) {
@@ -220,6 +227,11 @@ class AndroidWebViewEngine(
     }
 
     override suspend fun createSandbox(config: SandboxConfig): SandboxCreateResult {
+        if (config.runtime == dev.microsandbox.SandboxRuntimeName.VM) {
+            throw dev.microsandbox.UnsupportedException(
+                "runtime(\"vm\") requires desktop NativeRuntimeEngine.local(); AndroidWebViewEngine runs \"wasm\"",
+            )
+        }
         val res = callRpcObject(
             "msb.sandbox.create",
             jsonObject {
@@ -233,6 +245,11 @@ class AndroidWebViewEngine(
     }
 
     override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult {
+        if (config.runtime == dev.microsandbox.SandboxRuntimeName.VM) {
+            throw dev.microsandbox.UnsupportedException(
+                "runtime(\"vm\") requires desktop NativeRuntimeEngine.local(); AndroidWebViewEngine runs \"wasm\"",
+            )
+        }
         val res = callRpcObject(
             "msb.sandbox.resume",
             jsonObject {
@@ -609,6 +626,12 @@ class AndroidWebViewEngine(
         for ((_, sock) in sockets) sock.closeQuietly()
         sockets.clear()
 
+        for ((_, session) in networkSessions) {
+            runCatching { session.shutdown() }
+            runCatching { session.close() }
+        }
+        networkSessions.clear()
+
         hostFsBridge.close()
         scope.cancel()
         ioPool.shutdownNow()
@@ -635,13 +658,56 @@ class AndroidWebViewEngine(
     }
 
     /**
+     * Register an optional raw `msb.v1` SDK event listener (used by the
+     * Flutter Android plugin to stream `msb.exec.event` payloads to Dart).
+     */
+    fun setRawEventListener(listener: ((event: String, paramsJson: String) -> Unit)?) {
+        rawEventListener = listener
+    }
+
+    /**
      * Send a raw `msb.v1` JSON-RPC call with pre-encoded JSON params and return
      * the raw JSON result string. Used by [RustBridgeClient] when `sdk/rust`'s
      * `BridgeContext` drives this [AndroidWebViewEngine].
      */
     suspend fun callRawRpc(method: String, paramsJson: String): String {
         val params = if (paramsJson.isBlank()) JsonObject.EMPTY else JsonCodec.parseObject(paramsJson)
-        return callRpc(method, params).toJsonString()
+        val result = callRpc(method, params)
+        trackSandboxLifecycleFromRawRpc(method, params, result)
+        return result.toJsonString()
+    }
+
+    private fun trackSandboxLifecycleFromRawRpc(method: String, params: JsonObject, result: JsonValue) {
+        val obj = result as? JsonObject
+        when (method) {
+            "msb.sandbox.create", "msb.sandbox.start", "msb.sandbox.resume", "msb.sandbox.fork", "msb.snapshot.restore" -> {
+                val id = obj?.string("sandboxId") ?: obj?.string("name") ?: params.string("name")
+                val name = obj?.string("name") ?: params.string("name") ?: id
+                if (id != null && name != null) {
+                    activeSandboxes[id] = name
+                }
+            }
+            "msb.sandbox.restart" -> {
+                untrackSandboxByIdOrName(params.string("sandboxId"), params.string("name"))
+                val id = obj?.string("sandboxId") ?: obj?.string("name") ?: params.string("name")
+                val name = obj?.string("name") ?: params.string("name") ?: id
+                if (id != null && name != null) {
+                    activeSandboxes[id] = name
+                }
+            }
+            "msb.sandbox.suspend", "msb.sandbox.stop", "msb.sandbox.destroy", "msb.sandbox.remove" -> {
+                untrackSandboxByIdOrName(params.string("sandboxId"), params.string("name"))
+            }
+        }
+    }
+
+    private fun untrackSandboxByIdOrName(sandboxId: String?, name: String?) {
+        if (sandboxId != null) {
+            activeSandboxes.remove(sandboxId)
+        }
+        if (name != null) {
+            activeSandboxes.entries.removeIf { it.key == name || it.value == name }
+        }
     }
 
     /**
@@ -756,6 +822,7 @@ class AndroidWebViewEngine(
     private fun handleSdkEvent(msg: JsonObject) {
         val event = msg.string("event") ?: return
         val params = msg.obj("params") ?: JsonObject.EMPTY
+        rawEventListener?.invoke(event, params.toJsonString())
         when (event) {
             "msb.host.ready" -> {
                 readyDeferred.complete(HostCapabilities.fromJson(params))
@@ -828,6 +895,82 @@ class AndroidWebViewEngine(
 
     private fun handleNetCall(id: Int, method: String, params: JsonObject) {
         when (method) {
+            "net.openSession" -> {
+                val configJson = (params.obj("config") ?: JsonObject.EMPTY).toJsonString()
+                val sessionId = nextNetworkSessionId.getAndIncrement()
+                val sink = object : NativeNetworkFrameSink {
+                    override fun onRxFrames(frames: List<ByteArray>) {
+                        if (closed.get() || frames.isEmpty()) return
+                        sendHostEvent(
+                            "net.rxFrames",
+                            jsonObject {
+                                put("sessionId", sessionId)
+                                putStringList("frames", frames.map { Base64Codec.encode(it) })
+                            },
+                        )
+                    }
+                }
+                val session = NativeNetworkSession(configJson, sink)
+                networkSessions[sessionId] = session
+                val bootstrapObj = JsonCodec.parseObject(session.guestBootstrapJson())
+                sendHostReply(
+                    id,
+                    jsonObject {
+                        put("sessionId", sessionId)
+                        put("bootstrap", bootstrapObj)
+                    },
+                )
+            }
+
+            "net.txFrames" -> {
+                val sessionId = params.int("sessionId") ?: throw ProtocolException("net.txFrames missing sessionId")
+                val rawFrames = params.array("frames")?.elements.orEmpty()
+                val decoded = rawFrames.mapNotNull { (it as? JsonString)?.value?.let(Base64Codec::decode) }
+                if (decoded.isNotEmpty()) {
+                    networkSessions[sessionId]?.pushTxFrames(decoded)
+                }
+                sendHostReply(id, JsonObject.EMPTY)
+            }
+
+            "net.closeSession" -> {
+                val sessionId = params.int("sessionId")
+                if (sessionId != null) {
+                    networkSessions.remove(sessionId)?.let { session ->
+                        runCatching { session.shutdown() }
+                        runCatching { session.close() }
+                    }
+                }
+                sendHostReply(id, JsonObject.EMPTY)
+            }
+
+            "net.rotateSecret" -> {
+                val sessionId = params.int("sessionId") ?: throw ProtocolException("net.rotateSecret missing sessionId")
+                val name = params.requireString("name")
+                val value = params.requireString("value")
+                val session = networkSessions[sessionId]
+                    ?: throw SandboxRuntimeException("unknown network session $sessionId")
+                session.rotateSecret(name, value)
+                sendHostReply(id, JsonObject.EMPTY)
+            }
+
+            "net.removeSecret" -> {
+                val sessionId = params.int("sessionId") ?: throw ProtocolException("net.removeSecret missing sessionId")
+                val name = params.requireString("name")
+                networkSessions[sessionId]?.removeSecret(name)
+                sendHostReply(id, JsonObject.EMPTY)
+            }
+
+            "net.setSecretAllowedHosts" -> {
+                val sessionId = params.int("sessionId") ?: throw ProtocolException("net.setSecretAllowedHosts missing sessionId")
+                val name = params.requireString("name")
+                val hosts = params.array("hosts")?.elements.orEmpty()
+                    .mapNotNull { (it as? JsonString)?.value }
+                val session = networkSessions[sessionId]
+                    ?: throw SandboxRuntimeException("unknown network session $sessionId")
+                session.setSecretAllowedHosts(name, hosts)
+                sendHostReply(id, JsonObject.EMPTY)
+            }
+
             "net.lookup" -> {
                 val host = params.string("name") ?: params.requireString("host")
                 val addresses = InetAddress.getAllByName(host)

@@ -12,34 +12,39 @@ path = "lib/lib.rs"
 doctest = false
 
 [features]
-default = ["engine"]
+default = ["engine", "krun"]
 intercept-identity = ["dep:rcgen", "dep:rustls", "dep:sha2", "dep:hex", "dep:x509-parser"]
-engine = [
-    "intercept-identity",
+# Pure-Rust policy evaluation, DNS rebind filtering, HTTP 403 deny responses,
+# TLS SNI inspection, HTTP/1.1+HTTP/2+WebSocket secret substitution, and
+# HTTP CONNECT / SOCKS4 / SOCKS5 proxy handshakes (compiles on wasm32).
+core = [
     "dep:base64",
+    "dep:httlib-hpack",
+    "dep:httparse",
+    "dep:parking_lot",
+    "dep:percent-encoding",
+    "dep:serde_json",
+    "dep:sha1",
+]
+# Full smoltcp + DNS forwarder + TLS MITM + host-socket engine.
+engine = [
+    "core",
+    "intercept-identity",
     "dep:bytes",
     "dep:core-foundation",
     "dep:crossbeam-queue",
     "dep:futures",
     "dep:hickory-net",
     "dep:hickory-proto",
-    "dep:httlib-hpack",
-    "dep:httparse",
     "dep:if-addrs",
     "dep:libc",
     "dep:lru",
-    "dep:msb_krun",
-    "dep:msb_krun_utils",
-    "dep:parking_lot",
     "dep:pem",
-    "dep:percent-encoding",
     "dep:resolv-conf",
     "dep:rustls",
     "dep:rustls-native-certs",
     "dep:rustls-pki-types",
     "dep:rustls-platform-verifier",
-    "dep:serde_json",
-    "dep:sha1",
     "dep:socket2",
     "dep:smoltcp",
     "dep:system-configuration",
@@ -49,6 +54,8 @@ engine = [
     "dep:tokio-socks",
     "dep:windows-sys",
 ]
+# libkrun virtio-net backend adapter (`SmoltcpBackend` / `SmoltcpNetwork::take_backend`).
+krun = ["engine", "dep:msb_krun", "dep:msb_krun_utils"]
 
 [dependencies]
 hex = { workspace = true, optional = true }
@@ -125,3 +132,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Netwo
 [dev-dependencies]
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-time = "1"

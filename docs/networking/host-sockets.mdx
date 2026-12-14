@@ -5,7 +5,9 @@ description: Connect a sandbox to a Unix socket or Windows named pipe
 icon: "arrows-left-right"
 ---
 
-<Tooltip tip="Host sockets connect to IPC on the machine running the local backend and are rejected by our managed cloud and multi-tenant deployments."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <Tooltip tip="Host sockets connect to IPC on the local machine and are not supported on cloud, browser, mobile, or multi-tenant deployments."><span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server <Icon icon="circle-info" size={11} /></span></Tooltip>
+</div>
 
 Host sockets let a process inside a sandbox talk to a service on the host. The host service can listen on a Unix socket or a Windows named pipe. microsandbox connects it to the guest over virtio-vsock, so you do not need to open a TCP port.
 
@@ -14,34 +16,10 @@ Host sockets let a process inside a sandbox talk to a service on the host. The h
 Pass the host path and the port that the guest will use:
 
 <CodeGroup>
-```bash Shell
+```bash CLI
 msb run --vsock /run/host-api.sock:5000 alpine
 ```
-</CodeGroup>
 
-Inside the sandbox, connect to host CID `2` on port `5000` with an `AF_VSOCK` socket.
-
-On Windows, pass a local named pipe instead:
-
-<CodeGroup>
-```powershell PowerShell
-msb run --vsock '\\.\pipe\host-api:5000' alpine
-```
-</CodeGroup>
-
-Stream sockets are the default. On macOS and Linux, add `/dgram` when you need datagram semantics:
-
-<CodeGroup>
-```bash Shell
-msb run --vsock /run/events.sock:5001/dgram alpine
-```
-</CodeGroup>
-
-Datagrams are best effort and limited to 64 KiB. They require the kernel bundled with microsandbox and are not available on Windows.
-
-## SDKs
-
-<CodeGroup>
 ```typescript TypeScript
 const sandbox = await Sandbox.builder("worker")
   .image("alpine")
@@ -84,7 +62,62 @@ sandbox = Microsandbox::Sandbox.builder("worker")
 ```
 </CodeGroup>
 
-Use `vsock_dgram`, `vsockDgram`, or a datagram `VsockRoute` when you need datagrams.
+Inside the sandbox, connect to host CID `2` on port `5000` with an `AF_VSOCK` socket. On Windows, pass a local named pipe path such as `\\.\pipe\host-api`.
+
+## Datagram sockets
+
+Stream sockets are the default. On macOS and Linux, use datagram mode when you need message boundaries (best effort, up to 64 KiB; requires the bundled kernel):
+
+<CodeGroup>
+```bash CLI
+msb run --vsock /run/events.sock:5001/dgram alpine
+```
+
+```typescript TypeScript
+const sandbox = await Sandbox.builder("worker")
+  .image("alpine")
+  .vsockDgram("/run/events.sock", 5001)
+  .create();
+```
+
+```rust Rust
+let sandbox = Sandbox::builder("worker")
+    .image("alpine")
+    .vsock_dgram("/run/events.sock", 5001)
+    .create()
+    .await?;
+```
+
+```python Python
+from microsandbox import Sandbox, VsockRoute
+
+sandbox = await Sandbox.create(
+    "worker",
+    image="alpine",
+    vsock=[VsockRoute.dgram("/run/events.sock", 5001)],
+)
+```
+
+```go Go
+sandbox, err := microsandbox.CreateSandbox(ctx, "worker",
+    microsandbox.WithImage("alpine"),
+    microsandbox.WithVsock(
+        microsandbox.VsockRoute{
+            HostSocket: "/run/events.sock",
+            Port: 5001,
+            SocketType: microsandbox.VsockSocketTypeDgram,
+        },
+    ),
+)
+```
+
+```ruby Ruby
+sandbox = Microsandbox::Sandbox.builder("worker")
+  .image("alpine")
+  .vsock_dgram("/run/events.sock", 5001)
+  .create
+```
+</CodeGroup>
 
 ## Limits and security
 

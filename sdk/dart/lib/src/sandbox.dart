@@ -3,8 +3,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'builders.dart';
+import 'errors.dart';
 import 'resources.dart';
-import 'rust_ffi.dart';
+import 'rust_ffi_stub.dart' if (dart.library.ffi) 'rust_ffi.dart';
 
 /// Result of a completed command execution inside a sandbox.
 class ExecOutput {
@@ -23,10 +24,91 @@ class ExecOutput {
   String stderr() => utf8.decode(stderrBytes);
 }
 
-/// Low-level `msb.v1` JSON-RPC bridge transport implemented by Flutter WebView
-/// plugins (`webview_flutter`, `flutter_inappwebview`) or in-memory test doubles.
-abstract interface class WebViewRpcChannel {
+/// Unsolicited server-to-client notification pushed over `msb.v1`
+/// (e.g. `msb.exec.event` for streaming PTY stdout/stderr/exit events).
+class WebViewRpcEvent {
+  final String event;
+  final Map<String, dynamic> payload;
+
+  const WebViewRpcEvent({required this.event, required this.payload});
+}
+
+/// Low-level `msb.v1` JSON-RPC bridge transport implemented by `microsandbox_flutter`
+/// native platform plugins (iOS `WKWebViewEngine`, Android `AndroidWebViewEngine`,
+/// Flutter Web `@microsandbox/wasm`) or in-memory test doubles.
+abstract class WebViewRpcChannel {
   Future<Map<String, dynamic>> call(String method, Map<String, dynamic> params);
+
+  /// Optional push-event stream for streaming PTY execution (`msb.exec.event`).
+  Stream<WebViewRpcEvent> get events => const Stream.empty();
+}
+
+/// Handle to an interactive streaming execution or PTY session.
+class ExecHandle {
+  final String streamId;
+  final Stream<ExecEvent> events;
+  final Future<int> _exitFuture;
+  final WebViewBridgeEngine _engine;
+
+  ExecHandle({
+    required this.streamId,
+    required this.events,
+    required Future<int> exitFuture,
+    required WebViewBridgeEngine engine,
+  })  : _exitFuture = exitFuture,
+        _engine = engine;
+
+  Future<void> writeStdin(Uint8List data) => _engine.execStdin(streamId, data);
+
+  Future<void> writeStdinString(String text) =>
+      writeStdin(Uint8List.fromList(utf8.encode(text)));
+
+  Future<void> closeStdin() => _engine.execStdinClose(streamId);
+
+  Future<void> resize(int rows, int cols) => _engine.execResize(streamId, rows, cols);
+
+  Future<void> signal(int sig) => _engine.execSignal(streamId, sig);
+
+  Future<void> kill() => _engine.execKill(streamId);
+
+  /// Wait for the command to finish and return its exit code.
+  /// Safe to call alongside listening to [events].
+  Future<int> wait() => _exitFuture;
+}
+
+/// Global default engine holder so callers can use `Sandbox.builder(...).create()`,
+/// `Sandbox.builder(...).resume()`, and `Volume.builder(...).create()` without
+/// manually threading a [WebViewBridgeEngine] everywhere.
+abstract final class Microsandbox {
+  static WebViewBridgeEngine? _defaultEngine;
+  static WebViewBridgeEngine Function()? _defaultEngineFactory;
+
+  static WebViewBridgeEngine? get defaultEngine => _defaultEngine;
+
+  static void setDefaultEngine(WebViewBridgeEngine? engine) {
+    _defaultEngine = engine;
+  }
+
+  /// Register a lazy factory used when no explicit engine has been configured
+  /// (used by `microsandbox_flutter` auto-initialization on iOS, Android, and Web).
+  static void registerDefaultEngineFactory(WebViewBridgeEngine Function()? factory) {
+    _defaultEngineFactory = factory;
+  }
+
+  static WebViewBridgeEngine requireDefaultEngine() {
+    final existing = _defaultEngine;
+    if (existing != null) return existing;
+    final factory = _defaultEngineFactory;
+    if (factory != null) {
+      final created = factory();
+      _defaultEngine = created;
+      return created;
+    }
+    throw const MicrosandboxException(
+      MicrosandboxErrorCode.invalidConfig,
+      'No default WebViewBridgeEngine configured. In Flutter apps, import package:microsandbox_flutter/microsandbox_flutter.dart (auto-registered on iOS, Android, and Web), or call Microsandbox.setDefaultEngine(...).',
+    );
+  }
 }
 
 /// Pluggable engine backing [Sandbox], [Volume], [SnapshotMetadata], and [Job]
@@ -48,6 +130,54 @@ class WebViewBridgeEngine {
       name: (reply['name'] as String?) ?? config.name,
       engine: this,
     );
+  }
+
+  Future<Sandbox> resume(SandboxConfig config, {String? snapshotId}) async {
+    rustCore?.buildSandboxConfig(config);
+    final reply = await channel.call('msb.sandbox.resume', {
+      'config': config.toJson(),
+      'snapshotId': snapshotId ?? config.name,
+    });
+    return Sandbox(
+      id: (reply['sandboxId'] as String?) ?? config.name,
+      name: (reply['name'] as String?) ?? config.name,
+      engine: this,
+    );
+  }
+
+  Future<SuspendResult> suspend(String sandboxId, {String? snapshotId}) async {
+    final reply = await channel.call('msb.sandbox.suspend', {
+      'sandboxId': sandboxId,
+      if (snapshotId != null) 'snapshotId': snapshotId,
+    });
+    return SuspendResult.fromJson(reply, snapshotId ?? sandboxId);
+  }
+
+  Future<void> rotateSecret(String sandboxId, String secretName, String value) async {
+    await channel.call('msb.sandbox.rotateSecret', {
+      'sandboxId': sandboxId,
+      'secretName': secretName,
+      'value': value,
+    });
+  }
+
+  Future<void> removeSecret(String sandboxId, String secretName) async {
+    await channel.call('msb.sandbox.removeSecret', {
+      'sandboxId': sandboxId,
+      'secretName': secretName,
+    });
+  }
+
+  Future<void> setSecretAllowedHosts(
+    String sandboxId,
+    String secretName,
+    List<String> hosts,
+  ) async {
+    await channel.call('msb.sandbox.setSecretAllowedHosts', {
+      'sandboxId': sandboxId,
+      'secretName': secretName,
+      'hosts': hosts,
+    });
   }
 
   Future<List<SandboxInfo>> listSandboxes() async {
@@ -120,6 +250,142 @@ class WebViewBridgeEngine {
       stdoutBytes: base64Decode((reply['stdoutBase64'] as String?) ?? ''),
       stderrBytes: base64Decode((reply['stderrBase64'] as String?) ?? ''),
     );
+  }
+
+  Future<ExecHandle> execStream(
+    String sandboxId,
+    String cmd, [
+    List<String> args = const [],
+    Map<String, dynamic>? options,
+  ]) async {
+    final controller = StreamController<ExecEvent>();
+    final exitCompleter = Completer<int>();
+    String? activeStreamId;
+    var eventsCancelled = false;
+    final buffered = <Map<String, dynamic>>[];
+    StreamSubscription<WebViewRpcEvent>? sub;
+
+    void handlePayload(Map<String, dynamic> payload) {
+      final ev = ExecEvent.fromJson(payload);
+      if (!eventsCancelled && !controller.isClosed) {
+        controller.add(ev);
+      }
+      if (ev.kind == 'exited') {
+        if (!exitCompleter.isCompleted) {
+          exitCompleter.complete(ev.code ?? 0);
+        }
+        sub?.cancel();
+        if (!controller.isClosed) {
+          controller.close();
+        }
+      } else if (ev.kind == 'error') {
+        if (!exitCompleter.isCompleted) {
+          exitCompleter.completeError(
+            MicrosandboxException(
+              MicrosandboxErrorCode.execFailed,
+              ev.message ?? 'exec stream failed',
+            ),
+          );
+        }
+        sub?.cancel();
+        if (!controller.isClosed) {
+          controller.close();
+        }
+      }
+    }
+
+    // Subscribe BEFORE invoking `msb.exec.streamStart` so fast commands cannot
+    // lose early events between reply and listener registration.
+    sub = channel.events.listen(
+      (msg) {
+        if (msg.event != 'msb.exec.event') return;
+        if (activeStreamId == null) {
+          buffered.add(msg.payload);
+          return;
+        }
+        if (msg.payload['streamId'] == activeStreamId) {
+          handlePayload(msg.payload);
+        }
+      },
+      onDone: () {
+        if (!exitCompleter.isCompleted) {
+          exitCompleter.completeError(
+            const MicrosandboxException(
+              MicrosandboxErrorCode.runtime,
+              'exec event stream closed before process exited',
+            ),
+          );
+        }
+        if (!controller.isClosed) {
+          controller.close();
+        }
+      },
+    );
+
+    try {
+      final reply = await channel.call('msb.exec.streamStart', {
+        'sandboxId': sandboxId,
+        'cmd': cmd,
+        'args': args,
+        if (options != null) 'options': options,
+      });
+      final streamId = (reply['streamId'] as String?) ?? '';
+      if (streamId.isEmpty) {
+        throw const MicrosandboxException(
+          MicrosandboxErrorCode.protocol,
+          'msb.exec.streamStart reply missing streamId',
+        );
+      }
+      activeStreamId = streamId;
+      for (final payload in buffered) {
+        if (payload['streamId'] == streamId) {
+          handlePayload(payload);
+        }
+      }
+      buffered.clear();
+      // Keep `sub` alive even if the caller stops listening to `events` so
+      // `wait()` still observes the terminal `exited` / `error` event.
+      controller.onCancel = () {
+        eventsCancelled = true;
+      };
+      return ExecHandle(
+        streamId: streamId,
+        events: controller.stream,
+        exitFuture: exitCompleter.future,
+        engine: this,
+      );
+    } catch (_) {
+      await sub.cancel();
+      await controller.close();
+      rethrow;
+    }
+  }
+
+  Future<void> execStdin(String streamId, Uint8List data) async {
+    await channel.call('msb.exec.stdin', {
+      'streamId': streamId,
+      'dataBase64': base64Encode(data),
+    });
+  }
+
+  Future<void> execStdinClose(String streamId) async {
+    await channel.call('msb.exec.stdinClose', {'streamId': streamId});
+  }
+
+  Future<void> execResize(String streamId, int rows, int cols) async {
+    await channel.call('msb.exec.resize', {
+      'streamId': streamId,
+      'rows': rows,
+      'cols': cols,
+    });
+  }
+
+  Future<void> execSignal(String streamId, int sig) async {
+    await channel.call('msb.exec.signal', {'streamId': streamId, 'signal': sig});
+  }
+
+  Future<void> execKill(String streamId) async {
+    await channel.call('msb.exec.kill', {'streamId': streamId});
   }
 
   Future<Job> startJob(
@@ -266,8 +532,10 @@ class Sandbox {
   });
 
   static SandboxBuilder builder([String name = 'sandbox']) => SandboxBuilder(name);
-  static Future<List<SandboxInfo>> list(WebViewBridgeEngine engine) => engine.listSandboxes();
-  static Future<void> remove(String name, WebViewBridgeEngine engine) => engine.removeSandbox(name);
+  static Future<List<SandboxInfo>> list([WebViewBridgeEngine? engine]) =>
+      (engine ?? Microsandbox.requireDefaultEngine()).listSandboxes();
+  static Future<void> remove(String name, [WebViewBridgeEngine? engine]) =>
+      (engine ?? Microsandbox.requireDefaultEngine()).removeSandbox(name);
 
   Future<ExecOutput> exec(String cmd, [List<String> args = const []]) =>
       engine.exec(id, cmd, args);
@@ -283,6 +551,18 @@ class Sandbox {
 
   Future<ExecOutput> execDefault() => engine.execDefault(id);
 
+  Future<ExecHandle> execStream(String cmd, [List<String> args = const []]) =>
+      engine.execStream(id, cmd, args);
+
+  Future<ExecHandle> execStreamWith(
+    String cmd,
+    ExecOptionsBuilder Function(ExecOptionsBuilder) configure,
+  ) {
+    final opts = configure(ExecOptionsBuilder()).toJson();
+    final args = (opts['args'] as List<dynamic>?)?.cast<String>() ?? const <String>[];
+    return engine.execStream(id, cmd, args, opts);
+  }
+
   Future<ExecOutput> shell(String script) => engine.exec(id, '/bin/sh', ['-c', script]);
 
   Future<Job> execDetached(String cmd, [List<String> args = const []]) =>
@@ -294,6 +574,13 @@ class Sandbox {
   Future<SandboxMetrics> metrics() => engine.sandboxMetrics(id);
   Future<SnapshotMetadata> snapshot(String group) => engine.snapshot(id, group);
   Future<Sandbox> fork(String newName) => engine.fork(id, newName);
+  Future<SuspendResult> suspend({String? snapshotId}) =>
+      engine.suspend(id, snapshotId: snapshotId ?? name);
+  Future<void> rotateSecret(String secretName, String value) =>
+      engine.rotateSecret(id, secretName, value);
+  Future<void> removeSecret(String secretName) => engine.removeSecret(id, secretName);
+  Future<void> setSecretAllowedHosts(String secretName, List<String> hosts) =>
+      engine.setSecretAllowedHosts(id, secretName, hosts);
 
   Future<void> stop() => engine.stop(id);
   Future<void> destroy() => engine.destroy(id);

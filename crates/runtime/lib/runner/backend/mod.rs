@@ -16,7 +16,7 @@ mod unkernel;
 
 use std::env;
 
-use microsandbox_protocol::{AGENT_BACKEND_LIBKRUN, AGENT_BACKEND_UNKERNEL};
+use microsandbox_protocol::{AGENT_BACKEND_VM, AGENT_BACKEND_WASM};
 
 use crate::vm::Config;
 use crate::{RuntimeError, RuntimeResult};
@@ -25,10 +25,10 @@ use crate::{RuntimeError, RuntimeResult};
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-/// Preferred environment variable selecting the execution runtime (`libkrun` or `unkernel`).
+/// Preferred environment variable selecting the execution runtime (`vm` or `wasm`).
 pub const ENV_RUNTIME: &str = "MSB_RUNTIME";
 
-/// Legacy alias environment variable selecting the host VMM backend (`libkrun` or `unkernel`).
+/// Legacy alias environment variable selecting the host VMM backend (`vm` or `wasm`).
 pub const ENV_VM_BACKEND: &str = "MSB_VM_BACKEND";
 
 //--------------------------------------------------------------------------------------------------
@@ -48,7 +48,7 @@ pub enum VmBackendKind {
 
 /// Host-side VMM capability validation and metadata boundary.
 pub trait VmBackend: Send + Sync {
-    /// Stable backend identifier (`"libkrun"` or `"unkernel"`).
+    /// Stable backend identifier (`"vm"` or `"wasm"`).
     fn name(&self) -> &'static str;
 
     /// Backend kind discriminant.
@@ -64,13 +64,13 @@ pub trait VmBackend: Send + Sync {
 //--------------------------------------------------------------------------------------------------
 
 impl VmBackendKind {
-    /// Parse a backend name (`"libkrun"` or `"unkernel"`).
+    /// Parse a backend name (`"vm"` or `"wasm"`).
     pub fn parse(raw: &str) -> RuntimeResult<Self> {
         match raw.trim() {
-            AGENT_BACKEND_LIBKRUN => Ok(Self::Libkrun),
-            AGENT_BACKEND_UNKERNEL => Ok(Self::Unkernel),
+            AGENT_BACKEND_VM => Ok(Self::Libkrun),
+            AGENT_BACKEND_WASM => Ok(Self::Unkernel),
             other => Err(RuntimeError::Custom(format!(
-                "unsupported VM backend '{other}' (expected '{AGENT_BACKEND_LIBKRUN}' or '{AGENT_BACKEND_UNKERNEL}')"
+                "unsupported VM backend '{other}' (expected '{AGENT_BACKEND_VM}' or '{AGENT_BACKEND_WASM}')"
             ))),
         }
     }
@@ -93,8 +93,8 @@ impl VmBackendKind {
     /// Return the stable string name for this backend.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Libkrun => AGENT_BACKEND_LIBKRUN,
-            Self::Unkernel => AGENT_BACKEND_UNKERNEL,
+            Self::Libkrun => AGENT_BACKEND_VM,
+            Self::Unkernel => AGENT_BACKEND_WASM,
         }
     }
 }
@@ -138,12 +138,9 @@ mod tests {
 
     #[test]
     fn parse_recognizes_libkrun_and_unkernel() {
+        assert_eq!(VmBackendKind::parse("vm").unwrap(), VmBackendKind::Libkrun);
         assert_eq!(
-            VmBackendKind::parse("libkrun").unwrap(),
-            VmBackendKind::Libkrun
-        );
-        assert_eq!(
-            VmBackendKind::parse("unkernel").unwrap(),
+            VmBackendKind::parse("wasm").unwrap(),
             VmBackendKind::Unkernel
         );
         assert!(VmBackendKind::parse("qemu").is_err());

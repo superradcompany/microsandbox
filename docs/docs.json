@@ -34,6 +34,8 @@
             "pages": [
               "getting-started/introduction",
               "getting-started/quickstart",
+              "getting-started/browser",
+              "getting-started/mobile",
               "getting-started/managed-cloud",
               "getting-started/agents"
             ]
@@ -53,7 +55,6 @@
               "sandboxes/ssh",
               "sandboxes/snapshots",
               "sandboxes/tuning",
-              "sandboxes/vm-backends",
               "sandboxes/labels",
               "sandboxes/logs",
               "sandboxes/metrics",
@@ -75,6 +76,7 @@
             "group": "Deep dive",
             "icon": "gauge",
             "pages": [
+              "operations/runtimes",
               "operations/configuration",
               "observability/msb-metrics",
               "sandboxes/optimization"
@@ -86,7 +88,9 @@
             "pages": [
               "troubleshooting/linux",
               "troubleshooting/macos",
-              "troubleshooting/windows"
+              "troubleshooting/windows",
+              "troubleshooting/browser",
+              "troubleshooting/mobile"
             ]
           }
         ]
@@ -126,7 +130,22 @@
                   "sdk/typescript/secrets",
                   "sdk/typescript/snapshots",
                   "sdk/typescript/images",
-                  "sdk/typescript/agent-client"
+                  "sdk/typescript/agent-client",
+                  {
+                    "group": "Browser",
+                    "icon": "globe",
+                    "expanded": false,
+                    "pages": [
+                      "sdk/typescript/browser/sandbox",
+                      "sdk/typescript/browser/execution",
+                      "sdk/typescript/browser/filesystem",
+                      "sdk/typescript/browser/networking",
+                      "sdk/typescript/browser/snapshots",
+                      "sdk/typescript/browser/volumes",
+                      "sdk/typescript/browser/terminal",
+                      "sdk/typescript/browser/frameworks"
+                    ]
+                  }
                 ]
               },
               {
@@ -206,6 +225,46 @@
                   "sdk/ruby/vsock",
                   "sdk/ruby/snapshots",
                   "sdk/ruby/images"
+                ]
+              },
+              {
+                "group": "Swift",
+                "icon": "apple",
+                "expanded": false,
+                "pages": [
+                  "sdk/swift/sandbox",
+                  "sdk/swift/execution",
+                  "sdk/swift/filesystem",
+                  "sdk/swift/networking",
+                  "sdk/swift/snapshots",
+                  "sdk/swift/volumes"
+                ]
+              },
+              {
+                "group": "Kotlin",
+                "icon": "android",
+                "expanded": false,
+                "pages": [
+                  "sdk/kotlin/sandbox",
+                  "sdk/kotlin/execution",
+                  "sdk/kotlin/filesystem",
+                  "sdk/kotlin/networking",
+                  "sdk/kotlin/snapshots",
+                  "sdk/kotlin/volumes"
+                ]
+              },
+              {
+                "group": "Dart",
+                "icon": "mobile-screen",
+                "expanded": false,
+                "pages": [
+                  "sdk/dart/sandbox",
+                  "sdk/dart/execution",
+                  "sdk/dart/filesystem",
+                  "sdk/dart/networking",
+                  "sdk/dart/snapshots",
+                  "sdk/dart/volumes",
+                  "sdk/dart/errors"
                 ]
               }
             ]
@@ -534,6 +593,10 @@
     ]
   },
   "redirects": [
+    {
+      "source": "/sandboxes/vm-backends",
+      "destination": "/operations/runtimes"
+    },
     {
       "source": "/getting-started/managed-cloud",
       "destination": "/cloud/overview"

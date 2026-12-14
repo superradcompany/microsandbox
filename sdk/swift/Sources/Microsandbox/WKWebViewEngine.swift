@@ -1,4 +1,5 @@
 import Foundation
+import MicrosandboxUniFFI
 import Network
 import WebKit
 #if canImport(UIKit)
@@ -1113,7 +1114,7 @@ final class HostNetworkBridge: @unchecked Sendable {
 
 /// Configuration for ``WKWebViewEngine``.
 public struct WKWebViewEngineConfiguration: Sendable {
-    /// Directory containing bundled `index.html`, `@microsandbox/unkernel` JS/Wasm, `agentd-aarch64`, and optional images.
+    /// Directory containing bundled `index.html`, `@microsandbox/wasm` JS/Wasm, `agentd-aarch64`, and optional images.
     public let assetsDirectory: URL
 
     /// Root directory exposed for 9P2000.L host shares (`fs.*`).
@@ -1371,6 +1372,10 @@ private actor WKBridgeState {
         activeSandboxIds.removeValue(forKey: id)
     }
 
+    func untrackSandbox(name: String) {
+        activeSandboxIds = activeSandboxIds.filter { $0.key != name && $0.value != name }
+    }
+
     func trackedSandboxes() -> [(id: String, name: String)] {
         activeSandboxIds.map { ($0.key, $0.value) }
     }
@@ -1388,9 +1393,124 @@ private actor WKBridgeState {
     }
 }
 
+// MARK: - In-Process Rust `SmoltcpNetwork` L2 Frame Manager (`net.openSession` / `net.txFrames`)
+
+/// Manages in-process Rust `SmoltcpNetwork` sessions backing `unkernel`'s `kwnet` L2 device.
+///
+/// Reuses the full `crates/network` engine (smoltcp, NetworkPolicy, DNS interception,
+/// HTTP CONNECT / SOCKS4 / SOCKS5 proxies, TLS MITM, and secret placeholder substitution)
+/// directly inside iOS and macOS apps.
+final class NativeFrameNetworkManager: @unchecked Sendable {
+    typealias FrameEventEmitter = @Sendable (_ event: String, _ payloadData: Data) -> Void
+
+    private final class SessionFrameSink: NativeNetworkFrameSink, @unchecked Sendable {
+        let sessionId: Int
+        let emit: FrameEventEmitter
+
+        init(sessionId: Int, emit: @escaping FrameEventEmitter) {
+            self.sessionId = sessionId
+            self.emit = emit
+        }
+
+        func onRxFrames(frames: [Data]) {
+            guard !frames.isEmpty else { return }
+            let payload: [String: Any] = [
+                "sessionId": sessionId,
+                "frames": frames.map { $0.base64EncodedString() },
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+            emit("net.rxFrames", data)
+        }
+    }
+
+    private let lock = NSLock()
+    private var nextSessionId = 1
+    private var sessions: [Int: NativeNetworkSession] = [:]
+    private let emit: FrameEventEmitter
+
+    init(emit: @escaping FrameEventEmitter) {
+        self.emit = emit
+    }
+
+    deinit {
+        closeAll()
+    }
+
+    func openSession(configJSON: String) throws -> (sessionId: Int, bootstrapJSON: String) {
+        let sessionId: Int = lock.withLock {
+            let id = nextSessionId
+            nextSessionId += 1
+            return id
+        }
+
+        let sink = SessionFrameSink(sessionId: sessionId, emit: emit)
+        let session: NativeNetworkSession
+        do {
+            session = try NativeNetworkSession(networkConfigJson: configJSON, sink: sink)
+        } catch {
+            throw MicrosandboxError.invalidConfig(error.localizedDescription)
+        }
+
+        let bootstrapJSON = session.guestBootstrapJson()
+        lock.withLock {
+            sessions[sessionId] = session
+        }
+        return (sessionId, bootstrapJSON)
+    }
+
+    func pushTxFrames(sessionId: Int, frames: [Data]) {
+        guard !frames.isEmpty else { return }
+        let session: NativeNetworkSession? = lock.withLock { sessions[sessionId] }
+        session?.pushTxFrames(frames: frames)
+    }
+
+    func closeSession(sessionId: Int) {
+        let session: NativeNetworkSession? = lock.withLock { sessions.removeValue(forKey: sessionId) }
+        session?.shutdown()
+    }
+
+    func rotateSecret(sessionId: Int, name: String, value: String) throws {
+        guard let session: NativeNetworkSession = lock.withLock({ sessions[sessionId] }) else {
+            throw MicrosandboxError.invalidConfig("unknown network session \(sessionId)")
+        }
+        do {
+            try session.rotateSecret(name: name, value: value)
+        } catch {
+            throw MicrosandboxError.invalidConfig(error.localizedDescription)
+        }
+    }
+
+    func removeSecret(sessionId: Int, name: String) {
+        let session: NativeNetworkSession? = lock.withLock { sessions[sessionId] }
+        session?.removeSecret(name: name)
+    }
+
+    func setSecretAllowedHosts(sessionId: Int, name: String, hosts: [String]) throws {
+        guard let session: NativeNetworkSession = lock.withLock({ sessions[sessionId] }) else {
+            throw MicrosandboxError.invalidConfig("unknown network session \(sessionId)")
+        }
+        do {
+            try session.setSecretAllowedHosts(name: name, hosts: hosts)
+        } catch {
+            throw MicrosandboxError.invalidConfig(error.localizedDescription)
+        }
+    }
+
+    func closeAll() {
+        let active: [NativeNetworkSession] = lock.withLock {
+            let values = Array(sessions.values)
+            sessions.removeAll()
+            return values
+        }
+        for session in active {
+            session.shutdown()
+        }
+    }
+}
+
 // MARK: - Production Headless WKWebViewEngine
 
-/// Production on-device ``SandboxEngine`` hosting `@microsandbox/unkernel` inside
+/// Production on-device ``SandboxEngine`` hosting `@microsandbox/wasm` inside
 /// a headless `WKWebView` over the `msb.v1` bidirectional JSON-RPC bridge.
 public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
     public static let bridgeMessageHandlerName = "msbBridge"
@@ -1402,9 +1522,12 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
 
     private let state = WKBridgeState()
     private let streamRegistry = ExecStreamRegistry()
+    private let rawEventLock = NSLock()
+    private var rawEventListener: (@Sendable (_ event: String, _ paramsJSON: String) -> Void)?
     private let hostWorkQueue = DispatchQueue(label: "dev.microsandbox.host.dispatch", qos: .userInitiated)
     private let dnsQueue = DispatchQueue(label: "dev.microsandbox.net.dns", qos: .userInitiated, attributes: .concurrent)
     private var networkBridge: HostNetworkBridge!
+    private var frameNetworkManager: NativeFrameNetworkManager!
 
     @MainActor
     private var webView: WKWebView?
@@ -1447,14 +1570,18 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
             }
             self.sendHostEvent(event: event, paramsData: payloadData, completion: completion)
         }
+        self.frameNetworkManager = NativeFrameNetworkManager { [weak self] event, payloadData in
+            self?.sendHostEvent(event: event, paramsData: payloadData)
+        }
     }
 
     deinit {
+        frameNetworkManager?.closeAll()
         networkBridge.closeAll()
         filesystemBridge.closeAll()
     }
 
-    /// Boot the hidden `WKWebView` and load the bundled `@microsandbox/unkernel` runtime page.
+    /// Boot the hidden `WKWebView` and load the bundled `@microsandbox/wasm` runtime page.
     public func start() async throws {
         await ensureWebViewLoaded()
         try await state.waitUntilReady()
@@ -1462,6 +1589,7 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
 
     /// Tear down the hidden `WKWebView`, cancel all sockets/file handles, and reject pending RPCs.
     public func shutdown() async {
+        frameNetworkManager.closeAll()
         networkBridge.closeAll()
         filesystemBridge.closeAll()
         let err = MicrosandboxError.runtime("WKWebViewEngine shut down")
@@ -1624,6 +1752,16 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         case "sdk-event":
             guard let event = envelope["event"] as? String else { return }
             let params = envelope["params"] as? [String: Any] ?? [:]
+            if let listener = rawEventLock.withLock({ rawEventListener }) {
+                let paramsJSON: String
+                if JSONSerialization.isValidJSONObject(params),
+                   let serialized = try? JSONSerialization.data(withJSONObject: params) {
+                    paramsJSON = String(decoding: serialized, as: UTF8.self)
+                } else {
+                    paramsJSON = "{}"
+                }
+                listener(event, paramsJSON)
+            }
             switch event {
             case "msb.host.ready":
                 Task { await state.markReady() }
@@ -1665,6 +1803,57 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         do {
             switch method {
             // -- Native Network (`net.*`) --
+            case "net.openSession":
+                let configObj = params["config"] ?? [String: Any]()
+                let configData = try JSONSerialization.data(withJSONObject: configObj)
+                let configJSON = String(decoding: configData, as: UTF8.self)
+                let opened = try frameNetworkManager.openSession(configJSON: configJSON)
+                sendHostReplyRaw(
+                    id: id,
+                    resultJSON: "{\"sessionId\":\(opened.sessionId),\"bootstrap\":\(opened.bootstrapJSON)}"
+                )
+
+            case "net.txFrames":
+                guard let sessionId = params["sessionId"] as? Int else {
+                    throw MicrosandboxError.invalidConfig("net.txFrames requires sessionId")
+                }
+                let encodedFrames = params["frames"] as? [String] ?? []
+                let frames = encodedFrames.compactMap { Data(base64Encoded: $0) }
+                frameNetworkManager.pushTxFrames(sessionId: sessionId, frames: frames)
+                sendHostReply(id: id, resultObject: [:])
+
+            case "net.closeSession":
+                if let sessionId = params["sessionId"] as? Int {
+                    frameNetworkManager.closeSession(sessionId: sessionId)
+                }
+                sendHostReply(id: id, resultObject: [:])
+
+            case "net.rotateSecret":
+                guard let sessionId = params["sessionId"] as? Int,
+                      let name = params["name"] as? String,
+                      let value = params["value"] as? String else {
+                    throw MicrosandboxError.invalidConfig("net.rotateSecret requires sessionId, name, and value")
+                }
+                try frameNetworkManager.rotateSecret(sessionId: sessionId, name: name, value: value)
+                sendHostReply(id: id, resultObject: [:])
+
+            case "net.removeSecret":
+                guard let sessionId = params["sessionId"] as? Int,
+                      let name = params["name"] as? String else {
+                    throw MicrosandboxError.invalidConfig("net.removeSecret requires sessionId and name")
+                }
+                frameNetworkManager.removeSecret(sessionId: sessionId, name: name)
+                sendHostReply(id: id, resultObject: [:])
+
+            case "net.setSecretAllowedHosts":
+                guard let sessionId = params["sessionId"] as? Int,
+                      let name = params["name"] as? String,
+                      let hosts = params["hosts"] as? [String] else {
+                    throw MicrosandboxError.invalidConfig("net.setSecretAllowedHosts requires sessionId, name, and hosts")
+                }
+                try frameNetworkManager.setSecretAllowedHosts(sessionId: sessionId, name: name, hosts: hosts)
+                sendHostReply(id: id, resultObject: [:])
+
             case "net.lookup":
                 let host = (params["name"] as? String) ?? (params["host"] as? String) ?? ""
                 dnsQueue.async { [weak self] in
@@ -1961,6 +2150,14 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         return try decoder.decode(Result.self, from: data)
     }
 
+    /// Register an optional raw `msb.v1` SDK event listener (used by the
+    /// Flutter iOS plugin to stream `msb.exec.event` payloads to Dart).
+    public func setRawEventListener(_ listener: (@Sendable (_ event: String, _ paramsJSON: String) -> Void)?) {
+        rawEventLock.withLock {
+            rawEventListener = listener
+        }
+    }
+
     /// Send a raw `msb.v1` JSON-RPC request with pre-encoded JSON params and
     /// return the raw JSON result string. Used by ``RustBridgeClient`` when
     /// `sdk/rust`'s `BridgeContext` drives this ``WKWebViewEngine``.
@@ -1992,7 +2189,50 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
                 }
             }
         }
+        await trackSandboxLifecycleFromRawRPC(method: method, paramsJSON: paramsLit, replyData: data)
         return String(decoding: data, as: UTF8.self)
+    }
+
+    private func trackSandboxLifecycleFromRawRPC(method: String, paramsJSON: String, replyData: Data) async {
+        let replyObj = (try? JSONSerialization.jsonObject(with: replyData)) as? [String: Any]
+        let paramsObj = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8))) as? [String: Any]
+        switch method {
+        case "msb.sandbox.create", "msb.sandbox.start", "msb.sandbox.resume", "msb.sandbox.fork", "msb.snapshot.restore":
+            let id = (replyObj?["sandboxId"] as? String)
+                ?? (replyObj?["name"] as? String)
+                ?? (paramsObj?["name"] as? String)
+            let name = (replyObj?["name"] as? String)
+                ?? (paramsObj?["name"] as? String)
+                ?? id
+            if let id, let name {
+                await state.trackSandbox(id: id, name: name)
+            }
+        case "msb.sandbox.restart":
+            if let oldId = paramsObj?["sandboxId"] as? String {
+                await state.untrackSandbox(id: oldId)
+            }
+            if let oldName = paramsObj?["name"] as? String {
+                await state.untrackSandbox(name: oldName)
+            }
+            let id = (replyObj?["sandboxId"] as? String)
+                ?? (replyObj?["name"] as? String)
+                ?? (paramsObj?["name"] as? String)
+            let name = (replyObj?["name"] as? String)
+                ?? (paramsObj?["name"] as? String)
+                ?? id
+            if let id, let name {
+                await state.trackSandbox(id: id, name: name)
+            }
+        case "msb.sandbox.suspend", "msb.sandbox.stop", "msb.sandbox.destroy", "msb.sandbox.remove":
+            if let oldId = paramsObj?["sandboxId"] as? String {
+                await state.untrackSandbox(id: oldId)
+            }
+            if let oldName = paramsObj?["name"] as? String {
+                await state.untrackSandbox(name: oldName)
+            }
+        default:
+            break
+        }
     }
 
     /// Create a ``RustBridgeClient`` whose `sdk/rust` `BridgeContext` calls
@@ -2014,6 +2254,11 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
     // MARK: - SandboxEngine Conformance
 
     public func createSandbox(config: SandboxConfig) async throws -> SandboxCreatedRecord {
+        if config.runtime == .vm {
+            throw MicrosandboxError.unsupportedOperation(
+                "runtime(.vm) requires desktop NativeRuntimeEngine.local(); WKWebViewEngine runs .wasm"
+            )
+        }
         struct Params: Encodable {
             let config: SandboxConfig
             let useNativeNet: Bool
@@ -2028,6 +2273,11 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
     }
 
     public func resumeSandbox(config: SandboxConfig, snapshotId: String) async throws -> SandboxCreatedRecord {
+        if config.runtime == .vm {
+            throw MicrosandboxError.unsupportedOperation(
+                "runtime(.vm) requires desktop NativeRuntimeEngine.local(); WKWebViewEngine runs .wasm"
+            )
+        }
         struct Params: Encodable {
             let config: SandboxConfig
             let snapshotId: String

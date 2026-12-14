@@ -9,11 +9,22 @@ Microsandbox checks sandbox traffic against a host-controlled network policy. St
 
 ## Defaults
 
-Sandboxes can reach the public internet by default. Private networks, the host, loopback, link-local addresses, and cloud metadata endpoints are blocked. Inbound traffic needs a published port.
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-cloud"><Icon icon="cloud" size={11} /> Cloud</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+  <Tooltip tip="Browser sandboxes start offline by default for guest sockets; attach a WebSocket relay to enable guest networking."><span className="msb-pill msb-pill-note"><Icon icon="globe" size={11} /> Browser · offline default <Icon icon="circle-info" size={11} /></span></Tooltip>
+</div>
+
+Sandboxes on desktop, server, iOS, and Android can reach the public internet by default. Private networks, the host, loopback, link-local addresses, and cloud metadata endpoints are blocked. Inbound traffic needs a published port. Browser sandboxes start offline by default for guest sockets (downloading runtime and image assets still works over HTTP); see [Browser networking](/sdk/typescript/browser/networking).
 
 To isolate a sandbox from the network:
 
 <CodeGroup>
+```bash CLI
+msb create python --name isolated --no-net
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -50,8 +61,18 @@ sb, err := m.CreateSandbox(ctx, "isolated",
 sb = Microsandbox::Sandbox.create("isolated", image: "python", network: :none)
 ```
 
-```bash CLI
-msb create python --name isolated --no-net
+```swift Swift
+let sb = try await Sandbox.builder("isolated")
+    .image("alpine")
+    .disableNetwork()
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("isolated")
+    .image("alpine")
+    .disableNetwork()
+    .create()
 ```
 </CodeGroup>
 
@@ -61,9 +82,17 @@ Ruby exposes network disablement, host/port allowlists, proxies, and basic TLS i
 
 ## Deployment profiles
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+</div>
+
 Local sandboxes use `single-tenant` by default. Use `multi-tenant` for shared hosts: it enforces public-network access, DNS rebinding protection, and stricter limits. Sandbox policies can restrict access further. Cloud chooses its own profile.
 
 <CodeGroup>
+```bash CLI
+msb create python --name shared-worker --deployment-profile multi-tenant
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -99,10 +128,6 @@ sb, err := m.CreateSandbox(ctx, "shared-worker",
     m.WithImage("python"),
     m.WithDeploymentProfile(m.DeploymentProfileMultiTenant),
 )
-```
-
-```bash CLI
-msb create python --name shared-worker --deployment-profile multi-tenant
 ```
 </CodeGroup>
 
@@ -141,6 +166,10 @@ Each TCP socket allocates 128 KiB of buffers. An outbound cap of 1,024 allows up
 Combine `public`, `private`, and `host` to allow those destination groups. Use `none` to deny all traffic or `all` to allow all traffic. This example allows public and private networks:
 
 <CodeGroup>
+```bash CLI
+msb create python --name worker --net "public,private"
+```
+
 ```typescript TypeScript
 import { NetworkPolicy, Sandbox } from "microsandbox";
 
@@ -177,10 +206,6 @@ sb, err := m.CreateSandbox(ctx, "worker",
     m.WithNetwork(m.NetworkPolicy.FromProfiles(m.NetworkProfilePublic, m.NetworkProfilePrivate)),
 )
 ```
-
-```bash CLI
-msb create python --name worker --net "public,private"
-```
 </CodeGroup>
 
 Add `host` for services on your machine; see [Reaching the host](#reaching-the-host). Duplicate profiles are ignored. Explicit rules placed before profile rules take precedence.
@@ -190,6 +215,12 @@ Add `host` for services on your machine; see [Reaching the host](#reaching-the-h
 For finer control, set default actions and add rules. The first matching rule wins. This example allows public HTTPS and gateway DNS while denying other outbound traffic:
 
 <CodeGroup>
+```bash CLI
+msb create alpine --name restricted-worker \
+  --net-default-egress deny \
+  --net-rule "allow@public:tcp:443,allow@dns"
+```
+
 ```typescript TypeScript
 import { NetworkPolicy, Sandbox } from "microsandbox";
 
@@ -250,10 +281,28 @@ sb, err := m.CreateSandbox(ctx, "restricted-worker",
 )
 ```
 
-```bash CLI
-msb create alpine --name restricted-worker \
-  --net-default-egress deny \
-  --net-rule "allow@public:tcp:443,allow@dns"
+```swift Swift
+let policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { $0.tcp().port(443).allowPublic() }
+    .build()
+
+let sb = try await Sandbox.builder("restricted-worker")
+    .image("alpine")
+    .network { $0.policy(policy) }
+    .create()
+```
+
+```kotlin Kotlin
+val policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { tcp().port(443).allowPublic() }
+    .build()
+
+val sb = Sandbox.builder("restricted-worker")
+    .image("alpine")
+    .network { policy(NetworkPolicy(policy)) }
+    .create()
 ```
 </CodeGroup>
 
@@ -261,11 +310,19 @@ Rules can match destination groups, IPs, CIDRs, domains, and ports. See the [CLI
 
 ## NAT64 prefixes
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+</div>
+
 NAT64 lets IPv6 networks reach IPv4 destinations. Microsandbox checks both addresses against policy, so translated private and metadata addresses stay blocked. The standard `64:ff9b::/96` prefix is included by default.
 
 If your local network routes another `/96` prefix, add it like this:
 
 <CodeGroup>
+```bash CLI
+msb create python --name translated --net-nat64-prefix 64:ff9b:1::/96
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -304,10 +361,6 @@ sb, err := m.CreateSandbox(ctx, "translated",
     }),
 )
 ```
-
-```bash CLI
-msb create python --name translated --net-nat64-prefix 64:ff9b:1::/96
-```
 </CodeGroup>
 
 This setting classifies traffic; it does not set up NAT64 routing. Cloud rejects custom or empty prefix lists. See [CLI options](/cli/sandbox-commands#network-profiles) for details.
@@ -317,6 +370,13 @@ This setting classifies traffic; it does not set up NAT64 routing. Cloud rejects
 Allow specific domains with hostname rules. By default, HTTPS allowed only by a hostname rule requires [TLS inspection](/networking/tls), so microsandbox can check the hostname inside the request:
 
 <CodeGroup>
+```bash CLI
+msb create python --name github-only \
+  --net-default-egress deny \
+  --net-rule "allow@github.com:tcp:443,allow@dns" \
+  --tls-intercept
+```
+
 ```typescript TypeScript
 import { NetworkPolicy, Sandbox } from "microsandbox";
 
@@ -390,11 +450,32 @@ sb = Microsandbox::Sandbox.create(
 )
 ```
 
-```bash CLI
-msb create python --name github-only \
-  --net-default-egress deny \
-  --net-rule "allow@github.com:tcp:443,allow@dns" \
-  --tls-intercept
+```swift Swift
+let policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { $0.tcp().port(443).allowDomain("github.com") }
+    .egress { $0.udp().tcp().port(53).allowHost() }
+    .build()
+
+let sb = try await Sandbox.builder("github-only")
+    .image("alpine")
+    .network { $0.policy(policy) }
+    .interceptTls()
+    .create()
+```
+
+```kotlin Kotlin
+val policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { tcp().port(443).allowDomain("github.com") }
+    .egress { udp().tcp().port(53).allowHost() }
+    .build()
+
+val sb = Sandbox.builder("github-only")
+    .image("alpine")
+    .network { policy(NetworkPolicy(policy)) }
+    .interceptTls()
+    .create()
 ```
 </CodeGroup>
 
@@ -416,9 +497,18 @@ The `msb` runtime enforces strict UDP policy. If you upgrade only the SDK, an ol
 
 ## Port mapping
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
+
 Publish a guest port to your host machine. This example forwards host port `8080` to guest port `80`, listening on `127.0.0.1` by default. Startup fails if a host port is already in use. Port publishing is local-only.
 
 <CodeGroup>
+```bash CLI
+msb create python --name api -p 8080:80
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -451,8 +541,18 @@ sb, err := m.CreateSandbox(ctx, "api",
 )
 ```
 
-```bash CLI
-msb create python --name api -p 8080:80
+```swift Swift
+let sb = try await Sandbox.builder("api")
+    .image("alpine")
+    .port(8080, 80)
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("api")
+    .image("alpine")
+    .port(8080, 80)
+    .create()
 ```
 </CodeGroup>
 
@@ -472,11 +572,23 @@ On Windows, the first published port may trigger a Windows Defender Firewall pro
 
 ## Rate limits
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
+
 Limit inbound or outbound bandwidth and packet rate on local sandboxes. Omitted limits leave traffic unthrottled; changes take effect on the next start. Cloud does not support this setting.
 
 This example allows 1 MiB/s outbound, a one-time 512 KiB burst, and 1,000 packets per second:
 
 <CodeGroup>
+```bash CLI
+msb create python --name throttled \
+  --net-egress-bandwidth 1M/1s \
+  --net-egress-bandwidth-burst 512K \
+  --net-egress-ops 1000/1s
+```
+
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -536,11 +648,34 @@ sb, err := m.CreateSandbox(ctx, "throttled",
 )
 ```
 
-```bash CLI
-msb create python --name throttled \
-  --net-egress-bandwidth 1M/1s \
-  --net-egress-bandwidth-burst 512K \
-  --net-egress-ops 1000/1s
+```swift Swift
+let sb = try await Sandbox.builder("throttled")
+    .image("alpine")
+    .network {
+        $0.rateLimiter {
+            $0.egress {
+                $0.bandwidth(1_048_576, 1_000)
+                    .bandwidthBurst(524_288)
+                    .ops(1_000, 1_000)
+            }
+        }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("throttled")
+    .image("alpine")
+    .network {
+        rateLimiter {
+            egress {
+                bandwidth(1_048_576, 1_000)
+                bandwidthBurst(524_288)
+                ops(1_000, 1_000)
+            }
+        }
+    }
+    .create()
 ```
 </CodeGroup>
 
@@ -557,6 +692,11 @@ The `--net-ingress-*` flags mirror the egress flags for inbound traffic (`--net-
 <span id="what-a-denied-http-request-sees" />
 
 ## HTTP denial responses
+
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
 
 New local sandboxes return JSON `403 Forbidden` responses for supported denied requests by default, with `code`, `message`, and `domain` fields. Set `deny_response: false` to close denied connections without a response. When HTTP settings are omitted, the SDK selects the installed runtime's supported behavior before launch: JSON on current runtimes, text on runtimes that support only text responses, or closing denied connections on runtimes without response support. Cloud behavior is unchanged.
 
@@ -656,6 +796,38 @@ network:
     network_deny_message: "Ask the user for network access."
     secret_deny_message: "Ask the user to review secret access."
 ```
+
+```swift Swift
+let sb = try await Sandbox.builder("agent")
+    .image("alpine")
+    .network {
+        $0.policy(policy)
+            .tls { $0 }
+            .http {
+                $0.denyResponse(true)
+                    .denyResponseFormat(.json)
+                    .networkDenyMessage("Ask the user for network access.")
+                    .secretDenyMessage("Ask the user to review secret access.")
+            }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("agent")
+    .image("alpine")
+    .network {
+        policy(NetworkPolicy(policy))
+        tls { }
+        http {
+            denyResponse(true)
+            denyResponseFormat("json")
+            networkDenyMessage("Ask the user for network access.")
+            secretDenyMessage("Ask the user to review secret access.")
+        }
+    }
+    .create()
+```
 </CodeGroup>
 
 Check the response status, or use `curl --fail` to make a `403` return a nonzero exit code.
@@ -702,9 +874,19 @@ Both custom messages are JSON-escaped. An omitted message uses the default; an e
 
 ## Reaching the host
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <Tooltip tip="On cloud, the host group refers to the cloud worker rather than the machine running your SDK."><span className="msb-pill msb-pill-note"><Icon icon="cloud" size={11} /> Cloud · worker host <Icon icon="circle-info" size={11} /></span></Tooltip>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
+
 `host.microsandbox.internal` points to the host machine from inside a local sandbox. The default policy blocks it, so allow the `host` group when the guest needs a local service:
 
 <CodeGroup>
+```bash CLI
+msb create python --name devbox --net "public,host"
+```
+
 ```typescript TypeScript
 import { NetworkPolicy, Sandbox } from "microsandbox";
 
@@ -742,8 +924,28 @@ sb, err := m.CreateSandbox(ctx, "devbox",
 )
 ```
 
-```bash CLI
-msb create python --name devbox --net "public,host"
+```swift Swift
+let policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { $0.allowPublic().allowHost() }
+    .build()
+
+let sb = try await Sandbox.builder("devbox")
+    .image("alpine")
+    .network { $0.policy(policy) }
+    .create()
+```
+
+```kotlin Kotlin
+val policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { allowPublic().allowHost() }
+    .build()
+
+val sb = Sandbox.builder("devbox")
+    .image("alpine")
+    .network { policy(NetworkPolicy(policy)) }
+    .create()
 ```
 </CodeGroup>
 
@@ -751,7 +953,7 @@ Guest `127.0.0.1` is inside the sandbox, not the host. On cloud, the `host` grou
 
 ## Reference
 
-For exact APIs, see [TypeScript](/sdk/typescript/networking), [Rust](/sdk/rust/networking), [Python](/sdk/python/networking), [Go](/sdk/go/networking), or [Ruby](/sdk/ruby/networking). For flags and configuration, see [Sandbox commands](/cli/sandbox-commands#network-profiles) and [Sandbox configuration](/cli/configuration#network).
+For exact APIs, see [TypeScript](/sdk/typescript/networking), [Rust](/sdk/rust/networking), [Python](/sdk/python/networking), [Go](/sdk/go/networking), [Ruby](/sdk/ruby/networking), [Swift](/sdk/swift/networking), or [Kotlin](/sdk/kotlin/networking). For flags and configuration, see [Sandbox commands](/cli/sandbox-commands#network-profiles) and [Sandbox configuration](/cli/configuration#network).
 
 ## Next
 

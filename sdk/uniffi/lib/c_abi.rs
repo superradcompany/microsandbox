@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use crate::{
     NativeBridgeClient, NativeBridgeError, NativeBridgeTransport, build_sandbox_config_json,
-    build_volume_config_json, sdk_version, validate_network_policy_json, validate_sandbox_name,
+    build_volume_config_json, ensure_runtime, has_cloud_runtime, has_local_runtime,
+    is_runtime_installed, sdk_version, validate_network_policy_json, validate_sandbox_name,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -109,6 +110,12 @@ impl NativeBridgeTransport for CallbackTransport {
                 "VOLUME_ALREADY_EXISTS" | "volumeAlreadyExists" => {
                     NativeBridgeError::VolumeAlreadyExists { detail }
                 }
+                "SNAPSHOT_NOT_FOUND" | "snapshotNotFound" => {
+                    NativeBridgeError::SnapshotNotFound { detail }
+                }
+                "SNAPSHOT_ALREADY_EXISTS" | "snapshotAlreadyExists" => {
+                    NativeBridgeError::SnapshotAlreadyExists { detail }
+                }
                 "UNSUPPORTED" | "unsupported" => NativeBridgeError::Unsupported { detail },
                 _ => NativeBridgeError::Transport { detail },
             });
@@ -126,6 +133,106 @@ impl NativeBridgeTransport for CallbackTransport {
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_ffi_version() -> *mut c_char {
     into_c_string(sdk_version())
+}
+
+/// Return 1 if this build includes the desktop local VM runtime (`local` feature), else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_ffi_has_local_runtime() -> i32 {
+    i32::from(has_local_runtime())
+}
+
+/// Return 1 if this build includes the Managed Cloud runtime (`cloud` feature), else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_ffi_has_cloud_runtime() -> i32 {
+    i32::from(has_cloud_runtime())
+}
+
+/// Return 1 if the local runtime is installed (or bundled on mobile), else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_ffi_is_runtime_installed() -> i32 {
+    i32::from(is_runtime_installed())
+}
+
+/// Ensure the local runtime is ready (reusing or installing `msb` on desktop; bundled on mobile).
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_ffi_ensure_runtime() -> *mut c_char {
+    result_envelope(ensure_runtime())
+}
+
+/// Create a desktop `LocalContext` client (`msb` + `vm` / `wasm`).
+/// Returns null if the `local` feature is disabled or initialization fails.
+///
+/// # Safety
+/// `options_json` may be null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_new_local(
+    options_json: *const c_char,
+) -> *mut MsbFfiClient {
+    unsafe { msb_ffi_client_new_local_with_error(options_json, ptr::null_mut()) }
+}
+
+/// Create a desktop `LocalContext` client, writing a JSON error envelope into
+/// `*out_error` (caller frees via [`msb_ffi_free_string`]) when initialization fails.
+///
+/// # Safety
+/// `options_json` may be null or a valid NUL-terminated UTF-8 string.
+/// `out_error` may be null or a valid writable pointer to a `*mut c_char`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_new_local_with_error(
+    options_json: *const c_char,
+    out_error: *mut *mut c_char,
+) -> *mut MsbFfiClient {
+    if !out_error.is_null() {
+        unsafe { *out_error = ptr::null_mut() };
+    }
+    let opts = unsafe { read_c_str(options_json) };
+    match NativeBridgeClient::new_local(opts) {
+        Ok(inner) => Box::into_raw(Box::new(MsbFfiClient { inner })),
+        Err(err) => {
+            if !out_error.is_null() {
+                unsafe { *out_error = err_envelope(err.code(), &err.to_string()) };
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Create a Managed Cloud `RemoteContext` client.
+/// Returns null if the `cloud` feature is disabled or initialization fails.
+///
+/// # Safety
+/// `options_json` may be null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_new_cloud(
+    options_json: *const c_char,
+) -> *mut MsbFfiClient {
+    unsafe { msb_ffi_client_new_cloud_with_error(options_json, ptr::null_mut()) }
+}
+
+/// Create a Managed Cloud `RemoteContext` client, writing a JSON error envelope
+/// into `*out_error` (caller frees via [`msb_ffi_free_string`]) when initialization fails.
+///
+/// # Safety
+/// `options_json` may be null or a valid NUL-terminated UTF-8 string.
+/// `out_error` may be null or a valid writable pointer to a `*mut c_char`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_new_cloud_with_error(
+    options_json: *const c_char,
+    out_error: *mut *mut c_char,
+) -> *mut MsbFfiClient {
+    if !out_error.is_null() {
+        unsafe { *out_error = ptr::null_mut() };
+    }
+    let opts = unsafe { read_c_str(options_json) };
+    match NativeBridgeClient::new_cloud(opts) {
+        Ok(inner) => Box::into_raw(Box::new(MsbFfiClient { inner })),
+        Err(err) => {
+            if !out_error.is_null() {
+                unsafe { *out_error = err_envelope(err.code(), &err.to_string()) };
+            }
+            ptr::null_mut()
+        }
+    }
 }
 
 /// Validate a sandbox name. Returns JSON `{"ok":true}` or `{"ok":false,"code":...,"message":...}`.
@@ -452,7 +559,7 @@ pub unsafe extern "C" fn msb_ffi_client_list_volumes(client: *const MsbFfiClient
     result_envelope(client.inner.list_volumes())
 }
 
-/// Remove a named volume through `sdk/rust` `BridgeContext`.
+/// Remove a named volume through `sdk/rust`.
 ///
 /// # Safety
 /// `client` and `name` must be valid non-null pointers.
@@ -468,6 +575,192 @@ pub unsafe extern "C" fn msb_ffi_client_remove_volume(
         return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
     };
     unit_envelope(client.inner.remove_volume(name))
+}
+
+/// Stop and remove a sandbox through `sdk/rust`.
+///
+/// # Safety
+/// `client` and `name` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_destroy_sandbox(
+    client: *const MsbFfiClient,
+    name: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(name) = (unsafe { read_c_str(name) }) else {
+        return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
+    };
+    unit_envelope(client.inner.destroy_sandbox(name))
+}
+
+/// Execute a command inside a sandbox through `sdk/rust`.
+///
+/// # Safety
+/// `client`, `name`, and `cmd` must be valid non-null pointers; `options_json` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_exec_sandbox(
+    client: *const MsbFfiClient,
+    name: *const c_char,
+    cmd: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(name) = (unsafe { read_c_str(name) }) else {
+        return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
+    };
+    let Some(cmd) = (unsafe { read_c_str(cmd) }) else {
+        return err_envelope("INVALID_CONFIG", "cmd pointer was null or invalid UTF-8");
+    };
+    let opts = unsafe { read_c_str(options_json) };
+    result_envelope(client.inner.exec_sandbox(name, cmd, opts))
+}
+
+/// Execute a shell script inside a sandbox through `sdk/rust`.
+///
+/// # Safety
+/// `client`, `name`, and `script` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_shell_sandbox(
+    client: *const MsbFfiClient,
+    name: *const c_char,
+    script: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(name) = (unsafe { read_c_str(name) }) else {
+        return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
+    };
+    let Some(script) = (unsafe { read_c_str(script) }) else {
+        return err_envelope("INVALID_CONFIG", "script pointer was null or invalid UTF-8");
+    };
+    result_envelope(client.inner.shell_sandbox(name, script))
+}
+
+/// Read a guest file and return `{ "dataBase64": "..." }`.
+///
+/// # Safety
+/// `client`, `name`, and `path` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_fs_read(
+    client: *const MsbFfiClient,
+    name: *const c_char,
+    path: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(name) = (unsafe { read_c_str(name) }) else {
+        return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
+    };
+    let Some(path) = (unsafe { read_c_str(path) }) else {
+        return err_envelope("INVALID_CONFIG", "path pointer was null or invalid UTF-8");
+    };
+    result_envelope(client.inner.fs_read(name, path))
+}
+
+/// Write base64-encoded bytes to a guest file.
+///
+/// # Safety
+/// `client`, `name`, `path`, and `data_base64` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_fs_write(
+    client: *const MsbFfiClient,
+    name: *const c_char,
+    path: *const c_char,
+    data_base64: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(name) = (unsafe { read_c_str(name) }) else {
+        return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
+    };
+    let Some(path) = (unsafe { read_c_str(path) }) else {
+        return err_envelope("INVALID_CONFIG", "path pointer was null or invalid UTF-8");
+    };
+    let Some(data_b64) = (unsafe { read_c_str(data_base64) }) else {
+        return err_envelope(
+            "INVALID_CONFIG",
+            "data_base64 pointer was null or invalid UTF-8",
+        );
+    };
+    unit_envelope(client.inner.fs_write(name, path, data_b64))
+}
+
+/// List a guest directory and return JSON entries.
+///
+/// # Safety
+/// `client`, `name`, and `path` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_fs_list(
+    client: *const MsbFfiClient,
+    name: *const c_char,
+    path: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(name) = (unsafe { read_c_str(name) }) else {
+        return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
+    };
+    let Some(path) = (unsafe { read_c_str(path) }) else {
+        return err_envelope("INVALID_CONFIG", "path pointer was null or invalid UTF-8");
+    };
+    result_envelope(client.inner.fs_list(name, path))
+}
+
+/// Return the live sandbox status string.
+///
+/// # Safety
+/// `client` and `name` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_sandbox_status(
+    client: *const MsbFfiClient,
+    name: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(name) = (unsafe { read_c_str(name) }) else {
+        return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
+    };
+    result_envelope(client.inner.sandbox_status(name))
+}
+
+/// Execute a command over a native in-process SSH session (`inactivity_timeout_secs < 0` uses default; `0` disables).
+///
+/// # Safety
+/// `client`, `name`, and `command` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_ssh_exec(
+    client: *const MsbFfiClient,
+    name: *const c_char,
+    command: *const c_char,
+    inactivity_timeout_secs: i64,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(name) = (unsafe { read_c_str(name) }) else {
+        return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
+    };
+    let Some(command) = (unsafe { read_c_str(command) }) else {
+        return err_envelope(
+            "INVALID_CONFIG",
+            "command pointer was null or invalid UTF-8",
+        );
+    };
+    let timeout = if inactivity_timeout_secs < 0 {
+        None
+    } else {
+        Some(inactivity_timeout_secs as u64)
+    };
+    result_envelope(client.inner.ssh_exec(name, command, timeout))
 }
 
 /// Free a string previously returned by an `msb_ffi_*` function.

@@ -1,5 +1,7 @@
 //! Outbound proxy configuration and transport implementations.
 
+#[cfg(feature = "core")]
+pub(crate) mod handshake;
 mod http_connect;
 mod socks;
 mod types;

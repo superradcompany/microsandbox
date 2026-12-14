@@ -12,7 +12,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use microsandbox_protocol::AGENT_BACKEND_UNKERNEL;
+use microsandbox_protocol::AGENT_BACKEND_WASM;
 use nix::mount::{self, MsFlags};
 
 use super::{GuestBackend, RuntimeFsMode, UnkernelConfig};
@@ -70,7 +70,7 @@ impl UnkernelBackend {
 
 impl GuestBackend for UnkernelBackend {
     fn name(&self) -> &'static str {
-        AGENT_BACKEND_UNKERNEL
+        AGENT_BACKEND_WASM
     }
 
     fn open_control_port(&self) -> AgentdResult<File> {

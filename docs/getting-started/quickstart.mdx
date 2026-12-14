@@ -20,6 +20,26 @@ msb run debian
 irm https://install.microsandbox.dev/windows | iex
 msb run debian
 ```
+
+```bash Browser
+npm install @microsandbox/wasm
+```
+
+```swift Swift
+// Package.swift
+.package(url: "https://github.com/superradcompany/microsandbox", from: "0.8.5")
+```
+
+```kotlin Kotlin
+// build.gradle.kts
+implementation("dev.microsandbox:microsandbox:0.8.5")
+```
+
+```yaml Dart
+# pubspec.yaml
+dependencies:
+  microsandbox: ^0.8.5
+```
 </CodeGroup>
 
 <Tip>
@@ -41,6 +61,18 @@ Having trouble with a local installation? Choose your platform for setup checks 
     <span className="msb-platform-icon"><Icon icon="windows" size={18} /></span>
     <span className="msb-platform-copy"><strong>Windows</strong><span>10+ · WHP</span></span>
   </a>
+  <a className="msb-platform-item msb-platform-link" role="listitem" href="/troubleshooting/browser">
+    <span className="msb-platform-icon"><Icon icon="globe" size={18} /></span>
+    <span className="msb-platform-copy"><strong>Browser</strong><span>WebAssembly · OPFS</span></span>
+  </a>
+  <a className="msb-platform-item msb-platform-link" role="listitem" href="/troubleshooting/mobile">
+    <span className="msb-platform-icon"><Icon icon="mobile" size={18} /></span>
+    <span className="msb-platform-copy"><strong>iOS</strong><span>iOS 16+ · Swift</span></span>
+  </a>
+  <a className="msb-platform-item msb-platform-link" role="listitem" href="/troubleshooting/mobile">
+    <span className="msb-platform-icon"><Icon icon="android" size={18} /></span>
+    <span className="msb-platform-copy"><strong>Android</strong><span>API 26+ · Kotlin</span></span>
+  </a>
 </div>
 
 For release candidates or an exact version, see [Versions](/getting-started/versions).
@@ -52,6 +84,10 @@ For release candidates or an exact version, see [Versions](/getting-started/vers
     <CodeGroup>
     ```bash TypeScript
     npm install microsandbox
+    ```
+
+    ```bash Browser
+    npm install @microsandbox/wasm
     ```
 
     ```bash Rust
@@ -70,15 +106,74 @@ For release candidates or an exact version, see [Versions](/getting-started/vers
     gem install microsandbox
     ```
 
+    ```swift Swift
+    // Package.swift
+    .package(url: "https://github.com/superradcompany/microsandbox", from: "0.8.5")
+    ```
+
+    ```kotlin Kotlin
+    // build.gradle.kts
+    implementation("dev.microsandbox:microsandbox:0.8.5")
+    ```
+
+    ```yaml Dart
+    # pubspec.yaml
+    dependencies:
+      microsandbox: ^0.8.5
+    ```
     </CodeGroup>
 
     You can also provision the runtime with the CLI installer above or explicit SDK setup helpers. See [Runtime setup](/sdk/setup#bring-your-own-runtime) for Node's bundled binaries and Rust's opt-out options.
 
-    Check local virtualization support with:
+    Verify your local runtime setup before creating a sandbox:
 
     <CodeGroup>
-    ```bash Shell
+    ```bash CLI
     msb doctor
+    ```
+
+    ```typescript TypeScript
+    import { ensureRuntime } from "microsandbox";
+
+    await ensureRuntime();
+    ```
+
+    ```rust Rust
+    use microsandbox::{config::GlobalConfig, setup::{InstallOptions, ensure_runtime}};
+
+    ensure_runtime(&GlobalConfig::default(), InstallOptions::default()).await?;
+    ```
+
+    ```python Python
+    from microsandbox import ensure_runtime
+
+    await ensure_runtime()
+    ```
+
+    ```go Go
+    _, err := m.EnsureRuntime(ctx, m.RuntimeConfig{}, m.InstallOptions{})
+    ```
+
+    ```ruby Ruby
+    Microsandbox.install unless Microsandbox.installed?
+    ```
+
+    ```swift Swift
+    import Microsandbox
+
+    try await ensureRuntime()
+    ```
+
+    ```kotlin Kotlin
+    import dev.microsandbox.ensureRuntime
+
+    ensureRuntime()
+    ```
+
+    ```dart Dart
+    import 'package:microsandbox/microsandbox.dart';
+
+    await ensureRuntime();
     ```
     </CodeGroup>
 
@@ -184,6 +279,36 @@ For release candidates or an exact version, see [Versions](/getting-started/vers
     end
     ```
 
+    ```swift Swift
+    import Microsandbox
+
+    let sb = try await Sandbox.builder("hello")
+        .image("alpine")
+        .memory(256.mib)
+        .create()
+
+    defer { Task { try? await sb.destroy() } }
+
+    let output = try await sb.exec("echo", ["Hello from a microVM!"])
+    print(output.stdout())
+    ```
+
+    ```kotlin Kotlin
+    import dev.microsandbox.MiB
+    import dev.microsandbox.Sandbox
+
+    val sb = Sandbox.builder("hello")
+        .image("alpine")
+        .memory(256.MiB)
+        .create()
+
+    try {
+        val output = sb.exec("echo", "Hello from a microVM!")
+        println(output.stdout())
+    } finally {
+        sb.destroy()
+    }
+    ```
     </CodeGroup>
   </Step>
 </Steps>
@@ -207,7 +332,8 @@ The `exec` call uses the host-guest command channel, not SSH and not the sandbox
 
 ## Next steps
 
-- [SDK references](/sdk/overview#reference): choose TypeScript, Rust, Python, Go, or Ruby for sandbox lifecycle and API details
+- [SDK references](/sdk/overview#reference): choose TypeScript (Node & Browser), Rust, Python, Go, Ruby, Swift, Kotlin, or Dart
+- [Browser, iOS, Android, and Flutter guides](/getting-started/browser): run sandboxes directly in web and mobile apps
 - [Protect API credentials](/sandboxes/secrets): let sandboxed code use an API without receiving the credential value
 - [Browse guides](/how-to/overview): set up agents, CI/CD, Docker, and more
 - [Run on our managed cloud](/cloud/overview): choose a connection and keep your sandbox workflow

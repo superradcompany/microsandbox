@@ -317,8 +317,8 @@ impl RestoreBuilder {
         self
     }
 
-    /// Select the local execution runtime for the restored sandbox (`"libkrun"`,
-    /// `"unkernel"`, or `"auto"`).
+    /// Select the local execution runtime for the restored sandbox (`"vm"`,
+    /// `"wasm"`, or `"auto"`).
     pub fn runtime(mut self, runtime: impl Into<String>) -> Self {
         self.inner = self.inner.runtime(runtime);
         self

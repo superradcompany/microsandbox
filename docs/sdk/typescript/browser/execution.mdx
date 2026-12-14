@@ -1,0 +1,115 @@
+---
+title: Execution
+"og:title": Browser SDK Execution reference
+description: Run commands, stream PTY output, and manage background jobs in browser sandboxes.
+keywords: ["Browser SDK", "exec", "execStream", "jobs"]
+---
+
+See [Commands](/sandboxes/commands) for cross-SDK usage examples.
+
+## Buffered execution
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">exec()</span>
+
+```typescript
+exec(cmd: string, args?: CommandArgs): Promise<ExecOutput>
+```
+
+Run a command and collect its exit code, stdout, and stderr.
+
+<Accordion title="Example">
+
+```typescript
+const out = await sb.exec("uname", ["-sm"]);
+console.log(out.stdout(), out.code, out.success);
+```
+
+</Accordion>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execWith()</span>
+
+```typescript
+execWith(
+  cmd: string,
+  configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
+): Promise<ExecOutput>
+```
+
+Run a command with per-call overrides: `.args(...)`, `.cwd(...)`, `.env(...)`, `.stdinBytes(...)`, `.stdinNull()`, `.timeoutMilliseconds(...)`, and `.rlimit(...)`.
+
+<Accordion title="Example">
+
+```typescript
+const out = await sb.execWith("sh", (e) =>
+  e.args(["-c", "echo $GREETING"])
+    .cwd("/tmp")
+    .env("GREETING", "hello")
+    .timeoutMilliseconds(5_000),
+);
+```
+
+</Accordion>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">shell()</span>
+
+```typescript
+shell(script: string): Promise<ExecOutput>
+```
+
+Run a command string through the sandbox's configured shell (defaults to `/bin/sh`).
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDefault()</span> / <span className="msb-hn">execDefaultWith()</span> / <span className="msb-hn">execDefaultStream()</span>
+
+```typescript
+execDefault(): Promise<ExecOutput>
+execDefaultWith(configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder): Promise<ExecOutput>
+execDefaultStream(): Promise<ExecHandle>
+```
+
+Run the configured `entrypoint` and `cmd`. Throws `NoDefaultCommandError` when neither is configured.
+
+## Streaming and PTY
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span>
+
+```typescript
+execStream(cmd: string, args?: CommandArgs): Promise<ExecHandle>
+execStreamWith(
+  cmd: string,
+  configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
+): Promise<ExecHandle>
+```
+
+Stream `started`, `stdout`, `stderr`, and `exited` events asynchronously. Call `await handle.takeStdin()` to write to stdin (requires `.stdinPipe()` or `.tty(true)`), `handle.resize(rows, cols)` for PTY sizing, `handle.signal(sig)` or `handle.kill()`, and `handle.wait()` or `handle.collect()`.
+
+<Accordion title="Example">
+
+```typescript
+const stream = await sb.execStreamWith("cat", (e) => e.stdinPipe());
+const stdin = await stream.takeStdin();
+await stdin?.write(new TextEncoder().encode("hello\n"));
+await stdin?.close();
+
+for await (const ev of stream) {
+  if (ev.kind === "stdout") {
+    console.log(new TextDecoder().decode(ev.data));
+  }
+}
+const status = await stream.wait();
+```
+
+</Accordion>
+
+## Background jobs
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDetached()</span> / <span className="msb-hn">execDetachedWith()</span>
+
+```typescript
+execDetached(cmd: string, args?: CommandArgs): Promise<Job>
+execDetachedWith(
+  cmd: string,
+  configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
+): Promise<Job>
+```
+
+Start a detached command inside the sandbox and manage it via `job.inspect()`, `job.wait()`, `job.logs()`, `job.signal(sig)`, and `job.kill()`. Look up or list jobs with `sb.getJob(id)` and `sb.listJobsWith(...)`.

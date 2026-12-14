@@ -4,7 +4,7 @@ import kotlinx.coroutines.runBlocking
 import java.io.Closeable
 
 /**
- * Running Microsandbox handle matching the full `@microsandbox/unkernel` and
+ * Running Microsandbox handle matching the full `@microsandbox/wasm` and
  * `sdk/MOBILE_PARITY.md` API surface with Kotlin coroutines, [ExecHandle]
  * (`Flow<ExecEvent>`), and [Closeable].
  */
@@ -200,6 +200,13 @@ class Sandbox internal constructor(
         engine.sandboxDestroy(id)
     }
 
+    /**
+     * Execute a command over a native in-process SSH session (JVM desktop or Cloud).
+     * Pass `inactivityTimeoutSecs = 0L` to disable the inactivity timeout.
+     */
+    suspend fun sshExec(command: String, inactivityTimeoutSecs: Long? = null): ExecOutput =
+        engine.sshExec(id, command, inactivityTimeoutSecs)
+
     override fun close() {
         runBlocking { runCatching { stop() } }
     }
@@ -236,6 +243,19 @@ class Sandbox internal constructor(
             return fromInfo(found, resolved)
         }
 
+        suspend fun start(name: String, engine: SandboxEngine? = null): Sandbox {
+            val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            val started = resolved.startSandbox(name)
+            return Sandbox(
+                id = started.sandboxId,
+                name = started.name,
+                initialConfig = SandboxConfig(name = started.name),
+                engine = resolved,
+                agentVersion = started.agentVersion,
+                inWorker = started.inWorker,
+            )
+        }
+
         internal suspend fun getRunningOrNull(name: String, engine: SandboxEngine): Sandbox? {
             val found = engine.listSandboxes().items.firstOrNull {
                 it.name == name && it.status == SandboxStatus.RUNNING
@@ -254,7 +274,7 @@ class Sandbox internal constructor(
         }
 
         fun restoreFrom(snapshot: Snapshot, engine: SandboxEngine? = null): RestoreBuilder {
-            val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            val resolved = engine ?: snapshot.engine
             return RestoreBuilder(snapshot.id, resolved)
         }
 

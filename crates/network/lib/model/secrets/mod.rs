@@ -5,7 +5,9 @@
 //! substitutes the real value only when the request goes to an allowed host.
 
 pub mod config;
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
+pub use crate::engine::secrets::config::SecretsConfigExt;
+#[cfg(feature = "core")]
 pub use crate::engine::secrets::handle;
-#[cfg(feature = "engine")]
+#[cfg(feature = "core")]
 pub use crate::engine::secrets::handler;

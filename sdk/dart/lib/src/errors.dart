@@ -1,4 +1,4 @@
-/// Typed error codes matching `@microsandbox/unkernel`, Swift, Kotlin, and `sdk/rust`.
+/// Typed error codes matching `@microsandbox/wasm`, Swift, Kotlin, and `sdk/rust`.
 enum MicrosandboxErrorCode {
   agentClient('agentClient'),
   bootStart('bootStart'),
@@ -29,36 +29,29 @@ enum MicrosandboxErrorCode {
   const MicrosandboxErrorCode(this.wireCode);
 
   static MicrosandboxErrorCode fromWire(String? raw) {
-    if (raw == null) return MicrosandboxErrorCode.runtime;
-    switch (raw) {
-      case 'INVALID_CONFIG':
-      case 'invalidConfig':
-        return MicrosandboxErrorCode.invalidConfig;
-      case 'NETWORK_BUILDER':
-      case 'networkBuilder':
-        return MicrosandboxErrorCode.networkBuilder;
-      case 'SANDBOX_NOT_FOUND':
-      case 'sandboxNotFound':
+    if (raw == null || raw.isEmpty) return MicrosandboxErrorCode.runtime;
+    // Exact camelCase match first.
+    for (final value in MicrosandboxErrorCode.values) {
+      if (value.wireCode == raw) return value;
+    }
+    // Normalize SCREAMING_SNAKE_CASE / snake_case / lowercase variants
+    // (e.g. EXEC_FAILED, SNAPSHOT_NOT_FOUND, INVALID_CONFIG).
+    final normalized = raw.replaceAll('_', '').toLowerCase();
+    for (final value in MicrosandboxErrorCode.values) {
+      if (value.wireCode.toLowerCase() == normalized) return value;
+    }
+    switch (normalized) {
+      case 'timeout':
+        return MicrosandboxErrorCode.execTimeout;
+      case 'notfound':
         return MicrosandboxErrorCode.sandboxNotFound;
-      case 'SANDBOX_ALREADY_EXISTS':
-      case 'sandboxAlreadyExists':
+      case 'alreadyexists':
         return MicrosandboxErrorCode.sandboxAlreadyExists;
-      case 'SANDBOX_NOT_RUNNING':
-      case 'sandboxNotRunning':
+      case 'notrunning':
         return MicrosandboxErrorCode.sandboxNotRunning;
-      case 'VOLUME_NOT_FOUND':
-      case 'volumeNotFound':
-        return MicrosandboxErrorCode.volumeNotFound;
-      case 'VOLUME_ALREADY_EXISTS':
-      case 'volumeAlreadyExists':
-        return MicrosandboxErrorCode.volumeAlreadyExists;
-      case 'UNSUPPORTED':
-      case 'unsupported':
-        return MicrosandboxErrorCode.unsupported;
+      case 'protocolerror':
+        return MicrosandboxErrorCode.protocol;
       default:
-        for (final value in MicrosandboxErrorCode.values) {
-          if (value.wireCode == raw) return value;
-        }
         return MicrosandboxErrorCode.custom;
     }
   }

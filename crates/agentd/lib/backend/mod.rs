@@ -16,11 +16,12 @@ use std::fs::{self, File};
 use std::time::Duration;
 
 use microsandbox_protocol::{
-    AGENT_ASLR_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_PREFIX, AGENT_BACKEND_LIBKRUN,
-    AGENT_BACKEND_UNKERNEL, AGENT_ROOTFS_SHARE_CMDLINE_PREFIX, AGENT_RUNTIME_FS_CMDLINE_PREFIX,
-    AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX, AGENT_VSOCK_9P_PORT_DEFAULT,
-    AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX, AGENT_VSOCK_BULK_PORT_DEFAULT,
-    AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX, AGENT_VSOCK_CONTROL_PORT_DEFAULT,
+    AGENT_ASLR_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_WASM,
+    AGENT_BACKEND_VM, AGENT_BACKEND_WASM, AGENT_ROOTFS_SHARE_CMDLINE_PREFIX,
+    AGENT_RUNTIME_FS_CMDLINE_PREFIX, AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX,
+    AGENT_VSOCK_9P_PORT_DEFAULT, AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX,
+    AGENT_VSOCK_BULK_PORT_DEFAULT, AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX,
+    AGENT_VSOCK_CONTROL_PORT_DEFAULT,
 };
 use nix::mount::MsFlags;
 
@@ -72,7 +73,7 @@ pub struct UnkernelConfig {
 
 /// VMM-specific operations required by `agentd` during boot and runtime.
 pub trait GuestBackend: Send + Sync {
-    /// Short identifier used in diagnostics (`"libkrun"` or `"unkernel"`).
+    /// Short identifier used in diagnostics (`"vm"` or `"wasm"`).
     fn name(&self) -> &'static str;
 
     /// Open the primary host↔guest control channel for bootstrap and agent frames.
@@ -168,13 +169,13 @@ pub fn from_cmdline(cmdline: &str) -> AgentdResult<Box<dyn GuestBackend>> {
     }
 
     match selected {
-        None | Some(AGENT_BACKEND_LIBKRUN) => Ok(Box::new(LibkrunBackend::new())),
-        Some(AGENT_BACKEND_UNKERNEL) => {
+        None | Some(AGENT_BACKEND_VM) | Some("libkrun") => Ok(Box::new(LibkrunBackend::new())),
+        Some(AGENT_BACKEND_WASM) | Some(AGENT_BACKEND_CMDLINE_WASM) => {
             let config = parse_unkernel_config(cmdline)?;
             Ok(Box::new(UnkernelBackend::new(config)))
         }
         Some(other) => Err(AgentdError::Config(format!(
-            "unsupported guest backend '{other}' (expected '{AGENT_BACKEND_LIBKRUN}' or '{AGENT_BACKEND_UNKERNEL}')"
+            "unsupported guest backend '{other}' (expected '{AGENT_BACKEND_VM}' or '{AGENT_BACKEND_WASM}')"
         ))),
     }
 }
@@ -253,7 +254,7 @@ mod tests {
     #[test]
     fn from_cmdline_defaults_to_libkrun() {
         let backend = from_cmdline("console=hvc0 quiet").unwrap();
-        assert_eq!(backend.name(), "libkrun");
+        assert_eq!(backend.name(), "vm");
         assert!(backend.supports_ipv6());
         assert!(backend.require_mac_config());
     }
@@ -261,7 +262,7 @@ mod tests {
     #[test]
     fn from_cmdline_selects_unkernel_with_defaults() {
         let backend = from_cmdline("console=hvc0 microsandbox.backend=unkernel").unwrap();
-        assert_eq!(backend.name(), "unkernel");
+        assert_eq!(backend.name(), "wasm");
         assert_eq!(
             backend.supports_ipv6(),
             std::path::Path::new("/proc/net/if_inet6").exists()

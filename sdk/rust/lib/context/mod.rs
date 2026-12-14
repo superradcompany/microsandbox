@@ -4,12 +4,16 @@
 //! retain that state without requiring callers to own an `Arc`.
 
 mod bridge;
+#[cfg(feature = "net")]
+mod bridge_network;
 mod bridge_spec;
 #[cfg(feature = "cloud")]
 mod cloud;
 mod collections;
 mod dispatch;
 pub use bridge::{BridgeByteStream, BridgeContext, BridgeTransport};
+#[cfg(feature = "net")]
+pub use bridge_network::{parse_portable_network_config, parse_portable_outbound_proxy};
 #[cfg(feature = "net")]
 pub use bridge_spec::parse_portable_network_policy;
 pub use bridge_spec::{

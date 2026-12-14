@@ -82,7 +82,7 @@ download-binaries = [
 embed-binaries = [
     "local",
 ]
-net = ["dep:microsandbox-network", "microsandbox-runtime?/encrypted-snapshot-identity"]
+net = ["dep:ipnetwork", "dep:microsandbox-network", "microsandbox-runtime?/encrypted-snapshot-identity"]
 
 [dependencies]
 age = { workspace = true, optional = true }
@@ -102,6 +102,7 @@ flate2 = { workspace = true, optional = true }
 futures.workspace = true
 hex = { workspace = true, optional = true }
 httpdate = { workspace = true, optional = true }
+ipnetwork = { workspace = true, optional = true }
 microsandbox-db = { workspace = true, optional = true }
 microsandbox-agent-client = { workspace = true, features = ["stream"] }
 microsandbox-control-client.workspace = true

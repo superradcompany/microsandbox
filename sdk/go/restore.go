@@ -37,7 +37,7 @@ type RestoreConfig struct {
 	// Explicit ceilings apply to disk boot; full resume requires captured maxima.
 	MaxCPUs      *uint8
 	MaxMemoryMiB *uint32
-	// Runtime selects the local execution runtime ("libkrun", "unkernel", or "auto").
+	// Runtime selects the local execution runtime ("vm", "wasm", or "auto").
 	Runtime string
 	// Labels annotate the new sandbox, never its source snapshot.
 	Labels map[string]string
@@ -203,7 +203,7 @@ func WithRestoreMaxMemory(mebibytes uint32) RestoreOption {
 	return func(o *RestoreConfig) { o.MaxMemoryMiB = &mebibytes }
 }
 
-// WithRestoreRuntime selects the local execution runtime ("libkrun", "unkernel", or "auto").
+// WithRestoreRuntime selects the local execution runtime ("vm", "wasm", or "auto").
 func WithRestoreRuntime(runtime string) RestoreOption {
 	return func(o *RestoreConfig) { o.Runtime = runtime }
 }

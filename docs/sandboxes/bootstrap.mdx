@@ -8,7 +8,9 @@ Before a sandbox starts doing real work, you can choose its root storage and pre
 
 ## Flat OCI rootfs
 
-<Tooltip tip="Flat OCI root disks are not available on our managed cloud; use the managed layered root."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+</div>
 
 OCI sandboxes use stitched EROFS lower layers with a writable ext4 upper and guest OverlayFS by default. A flat root disk is an explicit alternative: microsandbox merges the OCI layers into one deterministic ext4 base, caches it by content, creates a private clone for each sandbox, grows that clone to the requested capacity, and mounts it directly as the guest root. The immutable cached base is never attached writable.
 
@@ -145,6 +147,24 @@ sb = Microsandbox::Sandbox.create(
 sb.shell("setup")
 output = sb.shell("start")
 ```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .script("hello", "#!/bin/sh\necho ready")
+    .create()
+
+let output = try await sb.shell("hello")
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .script("hello", "#!/bin/sh\necho ready")
+    .create()
+
+val output = sb.shell("hello")
+```
 </CodeGroup>
 
 ## Patches
@@ -224,6 +244,32 @@ sb, err := m.CreateSandbox(ctx, "worker",
 )
 ```
 
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .patch {
+        $0.text("/etc/greeting.txt", "Hello from a patched rootfs!\n")
+            .text("/etc/motd", "Custom message of the day.\n", replace: true)
+            .mkdir("/app", mode: 0o755)
+            .text("/app/config.json", #"{"debug": true}"#, mode: 0o644)
+            .append("/etc/hosts", "127.0.0.1 myapp.local\n")
+    }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .patch {
+        text("/etc/greeting.txt", "Hello from a patched rootfs!\n")
+        text("/etc/motd", "Custom message of the day.\n", replace = true)
+        mkdir("/app", mode = 0x1ED)
+        text("/app/config.json", """{"debug": true}""", mode = 0x1A4)
+        append("/etc/hosts", "127.0.0.1 myapp.local\n")
+    }
+    .create()
+```
+
 </CodeGroup>
 
 ### Available operations
@@ -244,6 +290,10 @@ Transparent huge pages (THP) let the guest kernel back eligible anonymous memory
 The selected value is applied as the Linux `transparent_hugepage=` kernel boot parameter before agentd or the user workload starts. It is persisted with the sandbox and takes effect again on every start. It cannot be changed with `msb modify`; create or replace the sandbox to select another policy.
 
 <CodeGroup>
+```bash CLI
+msb create python:3.12 --name memory-worker --thp always
+```
+
 ```typescript TypeScript
 const sb = await Sandbox.builder("memory-worker")
   .image("python:3.12")
@@ -275,10 +325,6 @@ sb, err := m.CreateSandbox(ctx, "memory-worker",
     m.WithTHP(m.THPAlways),
 )
 ```
-
-```bash CLI
-msb create python:3.12 --name memory-worker --thp always
-```
 </CodeGroup>
 
 Use `always` when the workload has large, densely touched anonymous allocations and memory bandwidth or TLB pressure matters. Keep `madvise` for general-purpose and high-density sandboxes. Use `never` for diagnostics or workloads that must avoid transparent huge pages entirely.
@@ -292,6 +338,13 @@ Common reasons to opt in: long-lived daemons, system service tests, anything tha
 Use `auto` to pick a known init binary from the image, or pass an absolute path when you need to pin the entry point for reproducible CI. When an OCI image declares a known init path as the first ENTRYPOINT token, such as `/init` in s6-overlay images, `auto` hands PID 1 to that path. For attached `msb run`, microsandbox preserves the OCI launch contract by passing the remaining ENTRYPOINT plus CMD or trailing command to that init instead of direct-executing the wrapper through agentd. Otherwise, `auto` falls back to probing common distro paths: `/sbin/init`, `/lib/systemd/systemd`, and `/usr/lib/systemd/systemd`.
 
 <CodeGroup>
+```bash CLI
+msb run ghcr.io/superradcompany/debian-systemd:12 \
+  -m 1G -c 2 \
+  --init auto \
+  -- bash
+```
+
 ```typescript TypeScript
 import { MiB, Sandbox } from "microsandbox";
 
@@ -346,11 +399,22 @@ sb = Microsandbox::Sandbox.create(
 )
 ```
 
-```bash CLI
-msb run ghcr.io/superradcompany/debian-systemd:12 \
-  -m 1G -c 2 \
-  --init auto \
-  -- bash
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("ghcr.io/superradcompany/debian-systemd:12")
+    .memory(512.mib)
+    .cpus(2)
+    .init("auto")
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("ghcr.io/superradcompany/debian-systemd:12")
+    .memory(512.MiB)
+    .cpus(2)
+    .init("auto")
+    .create()
 ```
 </CodeGroup>
 
@@ -372,6 +436,14 @@ Pass extra arguments and environment variables to the init using the SDK options
 `argv[0]` is the init command; extra argv entries are appended after it. Env is merged on top of the inherited environment.
 
 <CodeGroup>
+```bash CLI
+msb run ghcr.io/superradcompany/debian-systemd:12 \
+  --init /lib/systemd/systemd \
+  --init-arg --unit=multi-user.target \
+  --init-env container=microsandbox \
+  -- bash
+```
+
 ```typescript TypeScript
 await using sb = await Sandbox.builder("worker")
     .image("ghcr.io/superradcompany/debian-systemd:12")
@@ -417,12 +489,24 @@ sb, err := m.CreateSandbox(ctx, "worker",
 )
 ```
 
-```bash CLI
-msb run ghcr.io/superradcompany/debian-systemd:12 \
-  --init /lib/systemd/systemd \
-  --init-arg --unit=multi-user.target \
-  --init-env container=microsandbox \
-  -- bash
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("ghcr.io/superradcompany/debian-systemd:12")
+    .initWith("/lib/systemd/systemd") {
+        $0.args(["--unit=multi-user.target"])
+            .env("container", "microsandbox")
+    }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("ghcr.io/superradcompany/debian-systemd:12")
+    .initWith("/lib/systemd/systemd") {
+        args(listOf("--unit=multi-user.target"))
+        env("container", "microsandbox")
+    }
+    .create()
 ```
 </CodeGroup>
 

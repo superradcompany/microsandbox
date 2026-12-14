@@ -1,0 +1,44 @@
+---
+title: Networking
+"og:title": Kotlin SDK Networking reference
+description: Control outbound network access and policies for Android sandboxes.
+keywords: ["Kotlin SDK", "NetworkPolicy", "disableNetwork"]
+---
+
+See [Networking overview](/networking/overview) for the policy model.
+
+## Defaults
+
+By default, Android sandboxes can make outbound connections when your app declares `android.permission.INTERNET`, while blocking private, loopback, link-local, and metadata destinations.
+
+## Disable networking
+
+```kotlin
+val sb = Sandbox.builder("offline")
+    .image("alpine")
+    .disableNetwork()
+    .create()
+```
+
+## Custom network policies
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span>
+
+```kotlin
+fun builder(): NetworkPolicyBuilder
+```
+
+Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp()`, `udp()`), and port range, then attach via `.network { policy(...) }`:
+
+```kotlin
+val policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { tcp().port(443).allowDomain("api.example.com") }
+    .egress { tcp().port(443).allowDomainSuffix("alpinelinux.org") }
+    .build()
+
+val sb = Sandbox.builder("restricted")
+    .image("alpine")
+    .network { policy(NetworkPolicy(policy)) }
+    .create()
+```

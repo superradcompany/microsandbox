@@ -22,9 +22,16 @@ if [[ "$IOS_ONLY" -eq 0 ]]; then
 fi
 
 for target in "${TARGETS[@]}"; do
-  echo "==> Building microsandbox-uniffi ($target, release-small)"
   rustup target add "$target" >/dev/null
-  cargo build -p microsandbox-uniffi --target "$target" --profile release-small
+  if [[ "$target" == *"-apple-darwin" ]]; then
+    # macOS slice ships desktop local VM (`msb` + `libkrun`/`unkernel`) + Cloud.
+    echo "==> Building microsandbox-uniffi ($target, release-small, features=local,cloud)"
+    cargo build -p microsandbox-uniffi --target "$target" --profile release-small --features local,cloud
+  else
+    # iOS device & simulator slices include `net` (SmoltcpNetwork) and omit desktop `local` (`libkrun`/`msb` = 0 bytes).
+    echo "==> Building microsandbox-uniffi ($target, release-small, features=net)"
+    cargo build -p microsandbox-uniffi --target "$target" --profile release-small --no-default-features --features net
+  fi
 done
 
 TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"

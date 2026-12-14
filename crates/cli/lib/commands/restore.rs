@@ -96,7 +96,7 @@ pub struct RestoreControlArgs {
     /// Guest CPU count for disk boot; full restore requires the captured count.
     #[arg(short = 'c', long)]
     pub cpus: Option<u8>,
-    /// Execution runtime selection (`--runtime`, `--libkrun`, `--unkernel`, `--cloud`).
+    /// Execution runtime selection (`--runtime`, `--vm`, `--wasm`, `--cloud`).
     #[command(flatten)]
     pub runtime: RuntimeSelectArgs,
     /// Guest memory for disk boot; full restore requires the captured size.

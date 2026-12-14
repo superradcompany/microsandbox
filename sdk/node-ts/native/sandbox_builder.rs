@@ -209,11 +209,8 @@ impl JsSandboxBuilder {
         self
     }
 
-    /// Select the local execution runtime: `"libkrun" | "unkernel" | "auto"`.
-    #[napi(
-        js_name = "runtime",
-        ts_args_type = "runtime: 'libkrun' | 'unkernel' | 'auto'"
-    )]
+    /// Select the local execution runtime: `"vm" | "wasm" | "auto"`.
+    #[napi(js_name = "runtime", ts_args_type = "runtime: 'vm' | 'wasm' | 'auto'")]
     pub fn runtime(&mut self, runtime: String) -> &Self {
         let prev = self.take_inner();
         self.inner = Some(prev.runtime(runtime));

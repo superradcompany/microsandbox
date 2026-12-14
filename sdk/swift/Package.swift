@@ -19,8 +19,17 @@ let ffiTarget: Target = useXCFramework
     )
 
 let localLinkerSettings: [LinkerSetting] = useXCFramework
-    ? []
-    : [.unsafeFlags([rustStaticLib])]
+    ? [
+        .linkedFramework("Security", .when(platforms: [.macOS])),
+        .linkedFramework("SystemConfiguration", .when(platforms: [.macOS])),
+        .linkedFramework("Hypervisor", .when(platforms: [.macOS])),
+    ]
+    : [
+        .unsafeFlags([rustStaticLib]),
+        .linkedFramework("Security", .when(platforms: [.macOS])),
+        .linkedFramework("SystemConfiguration", .when(platforms: [.macOS])),
+        .linkedFramework("Hypervisor", .when(platforms: [.macOS])),
+    ]
 
 let package = Package(
     name: "Microsandbox",

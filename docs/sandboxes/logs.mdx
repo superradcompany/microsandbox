@@ -4,34 +4,25 @@ description: Capture, read, and diagnose sandbox output
 icon: "scroll"
 ---
 
-<Tooltip tip="Live SDK log following and msb logs -f work on our managed cloud; historical and bounded reads are not yet available. Persist followed output externally when you need retention."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop"><Icon icon="desktop" size={11} /> Desktop &amp; Server</span>
+  <Tooltip tip="Live SDK log following and msb logs -f work on managed cloud; historical and bounded reads are not yet available."><span className="msb-pill msb-pill-note"><Icon icon="cloud" size={11} /> Cloud · live follow <Icon icon="circle-info" size={11} /></span></Tooltip>
+  <span className="msb-pill msb-pill-browser"><Icon icon="globe" size={11} /> Browser</span>
+  <span className="msb-pill msb-pill-mobile"><Icon icon="mobile" size={11} /> Mobile</span>
+</div>
 
 Local sandboxes record captured output to disk so you can read it later, even after the sandbox stops or crashes. Use `msb logs <name>` from the CLI or `logs()` from the SDK. For a running cloud sandbox, use `msb logs -f <name>` or the SDK's live log stream; bounded cloud history is not yet available.
 
 ## Read logs
 
 <CodeGroup>
-```bash Shell
-msb logs devbox
-msb logs devbox --tail 100
-msb logs devbox -f
-msb logs devbox --grep ERROR
-msb logs devbox --json | jq 'select(.s == "stderr")'
+```bash CLI
+msb logs web
+msb logs web --tail 100
+msb logs web -f
+msb logs web --grep ERROR
 ```
-</CodeGroup>
 
-The default output includes user-program `stdout`, `stderr`, and PTY output. Add system diagnostics when you need runtime or kernel logs:
-
-<CodeGroup>
-```bash Shell
-msb logs devbox --source system
-msb logs devbox --source all
-```
-</CodeGroup>
-
-## Read from the SDK
-
-<CodeGroup>
 ```typescript TypeScript
 const handle = await Sandbox.get("web");
 const entries = await handle.logs();
@@ -53,15 +44,28 @@ entries, err := handle.Logs(ctx, m.LogOptions{})
 ```
 
 ```ruby Ruby
-# Ruby reads logs through a connection to a running local sandbox.
 sb = Microsandbox::Sandbox.get("web")
 entries = sb.logs
 ```
+
+```swift Swift
+let handle = try await Sandbox.get("web")
+let entries = try await handle.logs()
+```
+
+```kotlin Kotlin
+val handle = Sandbox.get("web")
+val entries = handle.logs()
+```
 </CodeGroup>
 
-Use log options to filter at read time:
+The default output includes user-program `stdout`, `stderr`, and PTY output. Filter by tail count or log source (including `system` runtime and kernel logs):
 
 <CodeGroup>
+```bash CLI
+msb logs web --tail 50 --source stdout --source stderr
+```
+
 ```typescript TypeScript
 const recent = await handle.logs({
     tail: 50,
@@ -95,6 +99,18 @@ recent, err := handle.Logs(ctx, m.LogOptions{
 
 ```ruby Ruby
 recent = sb.logs(tail: 50, sources: [:stdout, :stderr])
+```
+
+```swift Swift
+let recent = try await handle.logs(
+    LogReadOptions(tail: 50, sources: [.stdout, .stderr])
+)
+```
+
+```kotlin Kotlin
+val recent = handle.logs(
+    LogReadOptions(tail = 50, sources = listOf(LogSource.STDOUT, LogSource.STDERR))
+)
 ```
 </CodeGroup>
 
@@ -149,4 +165,4 @@ Sandbox logs live under `<sandbox-dir>/logs/`:
 
 ## Reference
 
-For exact log APIs, see [TypeScript](/sdk/typescript/sandbox), [Rust](/sdk/rust/sandbox), [Python](/sdk/python/sandbox), [Go](/sdk/go/sandbox), or [Ruby](/sdk/ruby/sandbox). For local log retrieval and follow mode, see [`msb logs`](/cli/sandbox-commands#msb-logs).
+For exact log APIs, see [TypeScript](/sdk/typescript/sandbox), [Rust](/sdk/rust/sandbox), [Python](/sdk/python/sandbox), [Go](/sdk/go/sandbox), [Ruby](/sdk/ruby/sandbox), [Swift](/sdk/swift/sandbox), or [Kotlin](/sdk/kotlin/sandbox). For local log retrieval and follow mode, see [`msb logs`](/cli/sandbox-commands#msb-logs).

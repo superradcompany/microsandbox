@@ -18,6 +18,11 @@
     "./native": {
       "types": "./native/index.d.ts",
       "default": "./native/index.cjs"
+    },
+    "./web": {
+      "types": "./web/index.d.ts",
+      "import": "./web/index.js",
+      "default": "./web/index.js"
     }
   },
   "bin": {
@@ -73,9 +78,19 @@
     "dist",
     "native/index.cjs",
     "native/index.d.ts",
+    "web/index.js",
+    "web/index.d.ts",
     "bin/microsandbox.cjs",
     "README.md"
   ],
+  "peerDependencies": {
+    "@microsandbox/wasm": "0.8.5"
+  },
+  "peerDependenciesMeta": {
+    "@microsandbox/wasm": {
+      "optional": true
+    }
+  },
   "dependencies": {
     "@microsandbox/types": "0.8.5"
   },

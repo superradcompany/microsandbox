@@ -1,20 +1,37 @@
 ---
 title: Overview
-"og:title": Microsandbox SDKs for TypeScript, Rust, Python, Go, and Ruby
-description: Install a microsandbox SDK, create your first microVM sandbox, and find API references for TypeScript, Rust, Python, Go, and Ruby.
-keywords: ["microsandbox SDK", "Python SDK", "TypeScript SDK", "Rust SDK", "Go SDK"]
+"og:title": Microsandbox SDKs for TypeScript, Rust, Python, Go, Ruby, Swift, Kotlin, and Dart
+description: Install a microsandbox SDK for desktop, server, browser, iOS, Android, or Flutter, run your first sandbox, and browse API references.
+keywords: ["microsandbox SDK", "Python SDK", "TypeScript SDK", "Rust SDK", "Go SDK", "Ruby SDK", "Swift SDK", "Kotlin SDK", "Dart SDK", "Browser SDK"]
 icon: "play"
 ---
 
-Run microsandbox from your application. Locally, each sandbox runs as a child VM process; there is no daemon to install.
+Run microsandbox from your application: locally on desktop or server, in the browser, on-device on iOS and Android, or remotely on [our managed cloud](/cloud/overview).
 
-The SDK uses your configured backend and defaults to local. Set `MSB_BACKEND=remote` and supply your API key to run the same code on [our managed cloud](/cloud/overview). Existing sandboxes keep their original destination. See [remote connections](/cloud/connect).
+## Choose your SDK
+
+Each language ships one primary package with per-target runtime bundling: desktop targets bundle the hardware microVM runtime (`vm`), mobile and browser targets bundle only the portable WebAssembly runtime (`wasm`), and Managed Cloud works from any platform with zero local VM binaries.
+
+| Language | Package | Runtimes & targets | Setup |
+|---|---|---|---|
+| TypeScript / JS | `microsandbox` (`microsandbox/web` / `@microsandbox/wasm` for browser) | Desktop & Server (`vm` / `wasm`), Browser (`wasm`), Cloud | [Runtime setup](/sdk/setup) · [Browser](/getting-started/browser) |
+| Rust | `microsandbox` | Desktop & Server (`vm` / `wasm`), Cloud | [Runtime setup](/sdk/setup) |
+| Python | `microsandbox` | Desktop & Server (`vm` / `wasm`), Cloud | [Runtime setup](/sdk/setup) |
+| Go | `github.com/superradcompany/microsandbox/sdk/go` | Desktop & Server (`vm` / `wasm`), Cloud | [Runtime setup](/sdk/setup) |
+| Ruby | `microsandbox` | Desktop & Server (`vm` / `wasm`), Cloud | [Runtime setup](/sdk/setup) |
+| Swift | `Microsandbox` (SwiftPM) | macOS & Linux (`vm` / `wasm`), iOS (`wasm`), Cloud | [Mobile guide](/getting-started/mobile) |
+| Kotlin | `dev.microsandbox:microsandbox` (variant-aware JVM + Android) | JVM Desktop & Server (`vm` / `wasm`), Android (`wasm`), Cloud | [Mobile guide](/getting-started/mobile) |
+| Dart / Flutter | `microsandbox` · `microsandbox_flutter` (preview) | Desktop (`vm` / `wasm`), iOS / Android / Web (`wasm`), Cloud | [Mobile guide](/getting-started/mobile) |
 
 ## Installation
 
 <CodeGroup>
 ```bash TypeScript
 npm install microsandbox
+```
+
+```bash Browser
+npm install @microsandbox/wasm
 ```
 
 ```bash Rust
@@ -31,6 +48,22 @@ go get github.com/superradcompany/microsandbox/sdk/go
 
 ```bash Ruby
 gem install microsandbox
+```
+
+```swift Swift
+// Package.swift
+.package(url: "https://github.com/superradcompany/microsandbox", from: "0.8.5")
+```
+
+```kotlin Kotlin
+// build.gradle.kts
+implementation("dev.microsandbox:microsandbox:0.8.5")
+```
+
+```yaml Dart
+# pubspec.yaml
+dependencies:
+  microsandbox: ^0.8.5
 ```
 </CodeGroup>
 
@@ -147,11 +180,38 @@ end
 Microsandbox::Sandbox.remove("hello")
 ```
 
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("hello")
+    .image("alpine")
+    .create()
+
+defer { Task { try? await sb.destroy() } }
+
+let output = try await sb.exec("echo", ["Hello, World!"])
+print("Output:", output.stdout())
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("hello")
+    .image("alpine")
+    .create()
+
+try {
+    val output = sb.exec("echo", "Hello, World!")
+    println("Output: ${output.stdout()}")
+} finally {
+    sb.destroy()
+}
+```
 </CodeGroup>
 
 ## Connect remotely
 
-Set `MSB_API_KEY`, then use a `RemoteContext`. These examples inspect an existing sandbox named `worker`.
+Set `MSB_API_KEY`, then use a `RemoteContext`. These examples work from desktop, server, and mobile apps with zero local VM binaries:
 
 <CodeGroup>
 ```typescript TypeScript
@@ -202,6 +262,31 @@ require "microsandbox"
 remote = Microsandbox::RemoteContext.from_env
 sb = remote.sandboxes.get("worker")
 puts sb.status
+```
+
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await Sandbox.get("worker", engine: remote.engine)
+print(try await sb.status())
+```
+
+```kotlin Kotlin
+import dev.microsandbox.RemoteContext
+import dev.microsandbox.Sandbox
+
+val remote = RemoteContext.fromEnv()
+val sb = Sandbox.get("worker", engine = remote.engine)
+println(sb.status())
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final remote = RemoteContext.fromEnv();
+print(remote.client.sandboxStatus('worker'));
+remote.close();
 ```
 </CodeGroup>
 
@@ -298,10 +383,13 @@ Smaller local packages need a [separately installed runtime](/sdk/setup#bring-yo
 
 Choose the SDK for your language:
 
-- [TypeScript SDK](/sdk/typescript/sandbox)
+- [TypeScript SDK (Node & Server)](/sdk/typescript/sandbox) · [Browser SDK (`microsandbox/web`)](/sdk/typescript/browser/sandbox)
 - [Rust SDK](/sdk/rust/sandbox)
 - [Python SDK](/sdk/python/sandbox)
 - [Go SDK](/sdk/go/sandbox)
 - [Ruby SDK](/sdk/ruby/sandbox)
+- [Swift SDK (macOS, Linux & iOS)](/sdk/swift/sandbox)
+- [Kotlin SDK (JVM & Android)](/sdk/kotlin/sandbox)
+- [Dart & Flutter SDK](/sdk/dart/sandbox)
 
 For low-level protocol integrations, see the Agent Client references for [TypeScript](/sdk/typescript/agent-client), [Rust](/sdk/rust/agent-client), [Python](/sdk/python/agent-client), and [Go](/sdk/go/agent-client). See also [error handling](/sdk/errors).

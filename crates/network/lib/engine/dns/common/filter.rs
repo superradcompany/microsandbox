@@ -3,14 +3,22 @@
 //! Pure, synchronous helpers used by the forwarder to decide whether a
 //! response contains addresses that trip rebind protection.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Check if an IP address is in a private or reserved range (for DNS rebind protection).
+pub fn is_private_ip(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => is_private_ipv4(v4),
+        IpAddr::V6(v6) => is_private_ipv6(v6),
+    }
+}
+
 /// Check if an IPv4 address is in a private/reserved range (for rebind protection).
-pub(in crate::engine::dns) fn is_private_ipv4(addr: Ipv4Addr) -> bool {
+pub fn is_private_ipv4(addr: Ipv4Addr) -> bool {
     let octets = addr.octets();
     octets[0] == 0 // 0.0.0.0/8, including the unspecified address
         || addr.is_loopback() // 127.0.0.0/8
@@ -31,7 +39,7 @@ pub(in crate::engine::dns) fn is_private_ipv4(addr: Ipv4Addr) -> bool {
 }
 
 /// Check if an IPv6 address is in a private/reserved range (for rebind protection).
-pub(in crate::engine::dns) fn is_private_ipv6(addr: Ipv6Addr) -> bool {
+pub fn is_private_ipv6(addr: Ipv6Addr) -> bool {
     if let Some(addr) = addr.to_ipv4_mapped() {
         return is_private_ipv4(addr);
     }

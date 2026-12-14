@@ -722,6 +722,103 @@ span:has(> .msb-badge-cloud) {
   text-decoration: none !important;
 }
 
+/* ----------------------------------------------------------------------------
+ * Platform availability pill strip (Option A): positive platform pills under
+ * page titles and section headings, with amber tooltip pills for caveats.
+ * Features supported identically everywhere omit pills.
+ * -------------------------------------------------------------------------- */
+.msb-platforms {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+  margin: -0.25rem 0 0.9rem;
+}
+
+.msb-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.14rem 0.55rem;
+  border-radius: 9999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.015em;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.msb-pill svg,
+.msb-pill [class*="mask"] {
+  display: inline-block;
+  flex-shrink: 0;
+  background-color: currentColor !important;
+}
+
+span:has(> .msb-pill) {
+  text-decoration: none !important;
+}
+
+.msb-pill-desktop {
+  color: #5f3caf;
+  background: #f6efff;
+  border: 1px solid rgba(109, 75, 196, 0.25);
+}
+
+.dark .msb-pill-desktop {
+  color: #c9b1ff;
+  background: rgba(191, 132, 254, 0.12);
+  border-color: rgba(191, 132, 254, 0.3);
+}
+
+.msb-pill-cloud {
+  color: #0b6bcb;
+  background: #eef6ff;
+  border: 1px solid rgba(11, 107, 203, 0.25);
+}
+
+.dark .msb-pill-cloud {
+  color: #8ec2f2;
+  background: rgba(142, 194, 242, 0.1);
+  border-color: rgba(142, 194, 242, 0.28);
+}
+
+.msb-pill-browser {
+  color: #0f766e;
+  background: #ecfdf8;
+  border: 1px solid rgba(15, 118, 110, 0.24);
+}
+
+.dark .msb-pill-browser {
+  color: #5eead4;
+  background: rgba(94, 234, 212, 0.1);
+  border-color: rgba(94, 234, 212, 0.28);
+}
+
+.msb-pill-mobile {
+  color: #4338ca;
+  background: #eef2ff;
+  border: 1px solid rgba(67, 56, 202, 0.24);
+}
+
+.dark .msb-pill-mobile {
+  color: #a5b4fc;
+  background: rgba(165, 180, 252, 0.11);
+  border-color: rgba(165, 180, 252, 0.28);
+}
+
+.msb-pill-note {
+  color: #8a5a00;
+  background: #fdf6e7;
+  border: 1px solid rgba(180, 120, 0, 0.28);
+}
+
+.dark .msb-pill-note {
+  color: #e8c37a;
+  background: rgba(232, 195, 122, 0.1);
+  border-color: rgba(232, 195, 122, 0.28);
+}
+
 /* Tally's embedded form has its own light theme. Keep this text-only form
    readable in both documentation themes without reloading entered answers. */
 .enterprise-contact-form {
