@@ -48,7 +48,6 @@ use std::{
     time::Duration,
 };
 
-use microsandbox_db::DbWriteConnection;
 use microsandbox_db::pool::DbPools;
 use microsandbox_migration::schema_metadata;
 use microsandbox_migration::{Migrator, MigratorTrait};
@@ -113,17 +112,6 @@ pub struct LocalContextBuilder {
 
 struct MigrationLock {
     file: File,
-}
-
-/// Install-exclusive lease held by a catalog open.
-///
-/// A caller can drop the open at any await point. The guard then clears the
-/// lease in the background and keeps the migration lock until that is done, so
-/// the next opener never sees a lease left behind by this live process.
-struct InstallLeaseGuard {
-    db: DbWriteConnection,
-    lease: Option<microsandbox_runtime::maintenance::InstallExclusiveLease>,
-    migration_lock: Arc<MigrationLock>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -604,42 +592,6 @@ impl LocalContextBuilder {
     }
 }
 
-impl InstallLeaseGuard {
-    async fn acquire(
-        db: &DbWriteConnection,
-        migration_lock: &Arc<MigrationLock>,
-    ) -> MicrosandboxResult<Self> {
-        let db = db.clone();
-        let migration_lock = Arc::clone(migration_lock);
-        // The lease row is written before the acquiring future resolves. Run it
-        // as a task so a caller dropped in between still ends up with a guard.
-        tokio::spawn(async move {
-            let lease = microsandbox_runtime::maintenance::acquire_install_exclusive_lease(&db)
-                .await
-                .map_err(|err| MicrosandboxError::Runtime(err.to_string()))?;
-            Ok(Self {
-                db,
-                lease: Some(lease),
-                migration_lock,
-            })
-        })
-        .await
-        .map_err(|err| MicrosandboxError::Runtime(format!("install lease task failed: {err}")))?
-    }
-
-    async fn clear(mut self) -> MicrosandboxResult<()> {
-        let Some(lease) = self.lease else {
-            return Ok(());
-        };
-        let result =
-            microsandbox_runtime::maintenance::clear_install_exclusive_lease(&self.db, &lease)
-                .await
-                .map_err(|err| MicrosandboxError::Runtime(err.to_string()));
-        self.lease = None;
-        result
-    }
-}
-
 impl MigrationLock {
     fn acquire(path: PathBuf) -> MicrosandboxResult<Self> {
         let file = open_lock_file(&path).map_err(|err| {
@@ -678,27 +630,6 @@ impl From<LocalContext> for Arc<dyn Context> {
 impl Drop for MigrationLock {
     fn drop(&mut self) {
         let _ = unlock(&self.file);
-    }
-}
-
-impl Drop for InstallLeaseGuard {
-    fn drop(&mut self) {
-        let Some(lease) = self.lease.take() else {
-            return;
-        };
-        // Without a runtime the lease is left to expire on its own.
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let db = self.db.clone();
-        let migration_lock = Arc::clone(&self.migration_lock);
-        runtime.spawn(async move {
-            let _ = microsandbox_runtime::maintenance::clear_install_exclusive_lease_idempotent(
-                &db, &lease,
-            )
-            .await;
-            drop(migration_lock);
-        });
     }
 }
 
@@ -747,7 +678,7 @@ async fn connect_catalog(
     let initialize = database::requires_initialization(pools.write()).await?;
     if !initialize {
         if !database::is_current(pools.write()).await? {
-            database::upgrade(&pools).await?;
+            database::upgrade(&pools, &migration_lock).await?;
         }
     } else {
         // The SDK/CLI owns the catalog format, independently of the selected
@@ -759,7 +690,8 @@ async fn connect_catalog(
     // Descriptor translation mutates the same installation state as schema
     // migration. Keep both gates held until every discovered artifact is
     // either canonical or durably journaled as blocked.
-    let install_lease = InstallLeaseGuard::acquire(pools.write(), &migration_lock).await?;
+    let install_lease =
+        database::InstallLeaseGuard::acquire(pools.write(), &migration_lock).await?;
     let reconcile_result = snapshot::migration::reconcile_managed(&pools, snapshots_dir).await;
     let clear_result = install_lease.clear().await;
     reconcile_result?;
