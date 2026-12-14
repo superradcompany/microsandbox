@@ -167,6 +167,8 @@ func (group *SnapshotGroup) SpawnSandbox(ctx context.Context, name string, opts 
 
 Select the group head once and retain it throughout destination preparation. A headless group refuses spawning. The same methods on an exact checkpoint retain that checkpoint instead. Full checkpoints resume execution by default; disk checkpoints boot fresh. Destination options cannot change the source selector or backend. Empty `name` requests a generated destination name. See [Restore](#restore) for destination options.
 
+Spawning from an exact remote checkpoint requires a managed ID or a `group:member` selector.
+
 <span id="group-spawn-progress" />
 
 #### <span className="msb-recv">group.</span><span className="msb-hn">SpawnSandboxWithProgress()</span>
@@ -1256,6 +1258,8 @@ The `Branch` names remain deprecated aliases; use fork option functions in place
 ## Restore
 
 Restore into a new detached sandbox. Disk boots fresh; full resumes execution. See [restore examples](/sandboxes/snapshots#disk-snapshots) and [progress](/sandboxes/snapshots#restore-progress).
+
+An explicit host-volume path restore selects the contents currently at that path.
 
 <Accordion title="Example">
 

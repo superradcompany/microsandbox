@@ -805,7 +805,7 @@ Detailed file metadata.
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>Kind</code><a className="msb-type" href="#fsentrykind">FsEntryKind</a></div>
-    <div className="msb-param-desc">Resolved entry type (<code>Stat</code> follows a final symlink)</div>
+    <div className="msb-param-desc">Resolved entry type (<code>Stat</code> follows a final symlink); use <code>List</code> to identify a symlink entry</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>Size</code><span className="msb-type">int64</span></div>
@@ -837,7 +837,7 @@ Detailed file metadata.
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>CreateTime</code><span className="msb-type">time.Time</span></div>
-    <div className="msb-param-desc">Creation time with whole-second precision; currently zero for sandbox guest filesystem calls because the guest does not report it, and backends that do may populate the field</div>
+    <div className="msb-param-desc">Creation time with whole-second precision; currently zero for sandbox guest filesystem calls because the guest does not report it, and backends that do report it may populate the field</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>IsDir</code><span className="msb-type">bool</span></div>

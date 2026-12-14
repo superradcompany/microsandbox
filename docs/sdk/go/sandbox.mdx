@@ -2972,7 +2972,7 @@ Functional options accepted by [`ListSandboxesWith`](#m-listsandboxeswith).
 
 ### SandboxConfig
 
-The full configuration of a sandbox. Set fields through the `With*` options in [Options](#options); `SandboxConfig` is exported for parity with the other SDKs and most callers do not construct it directly.
+The full configuration of a sandbox. Set fields through the `With*` options in [Options](#options); the name comes from `CreateSandbox`, and disk-image roots set `ImageFstype` through `WithImageDisk`. `SandboxConfig` is exported for parity with the other SDKs and most callers do not construct it directly.
 
 ### RootDisk
 
