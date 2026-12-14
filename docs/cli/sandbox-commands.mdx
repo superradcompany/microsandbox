@@ -940,7 +940,7 @@ msb ps --format json      # JSON output
 | `--format` | Output format (`json`) |
 | `-q`, `--quiet` | Show only sandbox names |
 
-The command column and the JSON `command` field show the command a running sandbox was launched with, including arguments passed after `--`. `CPUS` and `MEM` show current allocation / maximum resize capacity. For measured usage, use [`msb metrics`](#msb-metrics).
+For local sandboxes, the `COMMAND` column and the JSON `command` field show the command a running sandbox was launched with, including arguments passed after `--`. Both outputs show `-` when command details are unavailable (such as for cloud sandboxes or sandboxes without a configured command). `CPUS` and `MEM` show current allocation / maximum resize capacity. For measured usage, use [`msb metrics`](#msb-metrics).
 
 <span id="msb-sandbox-metrics" />
 
