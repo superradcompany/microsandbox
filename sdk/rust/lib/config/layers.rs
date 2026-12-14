@@ -7,11 +7,14 @@ use std::{
 
 use microsandbox_types::DeploymentProfile;
 use microsandbox_utils::SECRETS_SUBDIR;
+#[cfg(any(all(feature = "local", unix), test))]
+use microsandbox_utils::event_retention::EventRetention;
 use tokio::sync::Semaphore;
 
 use super::{
     GlobalConfig, GlobalConfigPatch, OciSandboxDefaultsPatch, PatchesConfig, PathsConfigPatch,
-    persistence::ManagedConfig, registry::RegistrySettingsPatch,
+    persistence::{FileEventSettings, ManagedConfig},
+    registry::RegistrySettingsPatch,
 };
 use crate::context::{ContextKind, ContextSelectionSource};
 use crate::host_file::HostFilePolicy;
@@ -32,6 +35,8 @@ pub(crate) struct BackendConfig {
     managed: GlobalConfigPatch,
     default_network_event_recording: Option<bool>,
     managed_network_event_recording: Option<bool>,
+    #[cfg(any(all(feature = "local", unix), test))]
+    event_retention: EventRetention,
     resolved: OnceLock<Arc<GlobalConfig>>,
     defaults_file: Option<PathBuf>,
     managed_file: Option<PathBuf>,
@@ -152,6 +157,8 @@ impl BackendConfig {
             managed,
             default_network_event_recording: None,
             managed_network_event_recording: None,
+            #[cfg(any(all(feature = "local", unix), test))]
+            event_retention: EventRetention::default(),
             resolved: OnceLock::new(),
             defaults_file: None,
             managed_file: None,
@@ -167,18 +174,31 @@ impl BackendConfig {
 
     /// Tests can supply a managed path instead of reading the machine's policy.
     pub(crate) fn load_from(path: &Path, managed_path: Option<&Path>) -> MicrosandboxResult<Self> {
-        let (defaults, recording) = GlobalConfigPatch::load_with_recording(path)?;
+        let (defaults, events) = GlobalConfigPatch::load_with_events(path)?;
         let managed = ManagedConfig::load(managed_path)?;
         Self::new(defaults, managed.overrides)
-            .with_recording(recording, managed.network_event_recording)
+            .with_event_settings(&events, &managed.event_settings)
             .with_source_files(path, managed_path)
     }
 
-    /// Capture file-only recording settings alongside the regular sparse patches.
-    pub(super) fn with_recording(mut self, defaults: Option<bool>, managed: Option<bool>) -> Self {
-        self.default_network_event_recording = defaults;
-        self.managed_network_event_recording = managed;
+    /// Capture file-only event settings alongside the regular sparse patches.
+    pub(super) fn with_event_settings(
+        mut self,
+        defaults: &FileEventSettings,
+        managed: &FileEventSettings,
+    ) -> Self {
+        self.default_network_event_recording = defaults.network_event_recording();
+        self.managed_network_event_recording = managed.network_event_recording();
+        #[cfg(any(all(feature = "local", unix), test))]
+        {
+            self.event_retention = defaults.retention(managed);
+        }
         self
+    }
+
+    #[cfg(any(all(feature = "local", unix), test))]
+    pub(crate) fn event_retention(&self) -> EventRetention {
+        self.event_retention
     }
 
     /// Retain provenance until local construction; cloud settings need no local path capture.
@@ -859,6 +879,28 @@ mod tests {
 
             assert_eq!(resolved.resolved_config().network.tcp.nagle, expected);
         }
+    }
+
+    #[test]
+    fn user_and_managed_event_retention_are_layered_per_field() {
+        let home = tempfile::tempdir().unwrap();
+        let user = home.path().join("config.json");
+        let managed = home.path().join("managed.json");
+        std::fs::write(&user, r#"{"events":{"max_age":"12h","max_bytes":2097152}}"#).unwrap();
+        std::fs::write(
+            &managed,
+            r#"{"overrides":{"events":{"max_bytes":1048576}}}"#,
+        )
+        .unwrap();
+
+        let backend = BackendConfig::load_from(&user, Some(&managed))
+            .unwrap()
+            .prepare_for_local_backend(GlobalConfigPatch::new().home(home.path().to_path_buf()))
+            .unwrap();
+        let retention = backend.event_retention();
+
+        assert_eq!(retention.max_age.as_secs(), 12 * 60 * 60);
+        assert_eq!(retention.max_bytes.get(), 1048576);
     }
 
     #[test]

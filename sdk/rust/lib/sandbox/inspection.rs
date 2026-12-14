@@ -47,7 +47,11 @@ impl Sandbox {
     /// Enable recording when creating the sandbox. A stopped sandbox can replay
     /// retained events, and a following stream receives events as they are logged.
     pub async fn event_stream(&self, opts: &EventStreamOptions) -> MicrosandboxResult<EventStream> {
-        event_stream(self.backend.as_ref(), &self.name, opts, None).await
+        let id = match self.identity {
+            crate::context::sandbox::SandboxIdentity::Local(id) => Some(id),
+            _ => None,
+        };
+        event_stream(self.backend.as_ref(), &self.name, id, opts, None).await
     }
 
     /// Return captured launch outcomes without I/O or runtime preparation.

@@ -174,6 +174,24 @@ msb sandbox events --all --category network --follow
 Pass a sandbox name in place of `--all` to watch one sandbox. See
 [`msb sandbox events`](/cli/sandbox-commands#msb-sandbox-events) for time filters and JSON output.
 
+Recorded events remain available after a sandbox stops or is deleted, including
+when a secret violation terminates an ephemeral sandbox. The runtime stores
+events and launch labels in private per-run journals under `$MSB_HOME/events`.
+Each run keeps up to four files, each at most 10 MiB. The runtime clears expired
+closed files when recording starts or rotates to a new file. It removes the
+oldest closed files first when the journal needs space, and keeps each run's
+metadata until its last file is gone.
+
+Set the age and shared byte budget in [`events`](/configuration#events). If the
+open files leave too little room, the runtime reports a recording error and writes
+the event to the regular runtime log. Network policy enforcement continues. The
+runtime log can disappear when the sandbox is deleted.
+
+The home budget and `--all` stream cover all journals in that local home. Treat
+the stream as a host operator interface on a shared worker. Tenant-facing
+collectors need to authorize access using trusted sandbox ownership metadata.
+Saved event labels provide context for ingestion.
+
 Pass a list of categories to filter an SDK event stream. Omit the list or pass
 an empty list to read every recorded category.
 
@@ -254,9 +272,9 @@ end
 ```
 </CodeGroup>
 
-Following delivers events as the runtime logs them. Use the event's cursor to
-resume, or turn following off to replay the retained events and end at the
-current end of the log. A secret substitution identifies the environment
+Following delivers events as the runtime logs them. A follower continues when
+retention removes older files. A saved cursor into an evicted file expires.
+Turn following off to replay the retained events and exit. A secret substitution identifies the environment
 variable and the field that received it. Records omit credential values, query
 values, and request bodies. Policy outcomes describe runtime decisions, and a
 successful substitution means the handler accepted the rewritten bytes for

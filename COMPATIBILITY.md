@@ -581,12 +581,46 @@ a running sandbox for restart when recording is required.
 
 Network policy records use one dedicated tracing target and versioned JSON
 messages in the existing host runtime log. The generic log line and its
-rotation remain compatible with older readers. The network event stream reads
-only the host runtime log, and its opaque cursor resumes the same stream.
+rotation remain compatible with older readers. New runtimes also write a
+host-private, versioned per-run journal under the local home before emitting
+the targeted log. Successfully journaled copies carry an optional
+`journaled` marker in the runtime log so new readers can suppress duplicates.
+Local reads still accept earlier runtime log records and their cursors. New
+journal cursors have an `event-v1:` prefix and identify a boot, segment, and
+offset. Named streams combining the journal and runtime log can emit
+`event-v2:` cursors with both positions and the original replay cutoff.
+Resuming from a single-source cursor carries its boundary into the other
+source, including events in the same millisecond when no offset is available.
+Followers merge retained entries before switching to live delivery
+with the same readers. The reader still accepts the single-source formats.
+Previous readers reject the event prefixes. The launch
+flag, capability, and public event JSON schema stay the same.
 Network policy records can include an optional `run_id` assigned by the
 producer. Readers can replay earlier records without a run ID. The CLI omits
 the JSON field for those records rather than inferring a run from the current
 sandbox state.
+
+Journal metadata captures the launch identity and labels independently of
+the sandbox catalog. The journal stays outside the guest export and survives
+sandbox deletion. The runtime synchronizes a terminating violation before
+requesting teardown. Persistence failures are reported without bypassing
+network enforcement.
+
+The host journal applies `events.max_age` and `events.max_bytes` after layering
+local and managed configuration. The launcher passes the resolved values in
+host process environment variables. The next recording launch publishes those
+limits in the private home retention file under the allocation lock. A writer
+lease preserves the open file reservation across changes to the home budget.
+Expiry and quota eviction remove closed segments from the start of each run.
+A saved cursor into an evicted file expires while an existing follower can
+continue at the next retained segment. Sandbox labels are retained as context
+for collectors and do not establish organization ownership.
+Unrecognized run layouts are accounted for by current file sizes and are
+preserved without using their lease or segment formats.
+Older launchers omit the environment values. Current runtimes use the home's
+last applied limits, or the defaults for an unconfigured home. Older SDKs
+ignore the file settings and can drop them when saving user preferences.
+Current SDKs preserve the user's event settings.
 
 `msb sandbox events --json` has its own output version. Its `category` and
 `kind` identify the event, and `details` contains their specific fields. CLI

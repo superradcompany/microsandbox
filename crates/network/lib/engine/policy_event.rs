@@ -1,5 +1,6 @@
 //! Shared publisher for final network policy decisions.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 
@@ -7,6 +8,7 @@ use microsandbox_types::Direction;
 use microsandbox_types::network_event::{
     NetworkEventKind, NetworkEventOutcome, NetworkEventRecord, TARGET,
 };
+use serde::Serialize;
 
 use crate::policy::Protocol;
 
@@ -15,6 +17,21 @@ use crate::policy::Protocol;
 //--------------------------------------------------------------------------------------------------
 
 static VM_PROCESS_RUN_ID: OnceLock<i32> = OnceLock::new();
+static VM_PROCESS_SINK: OnceLock<Box<PolicyEventSink>> = OnceLock::new();
+
+//--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+type PolicyEventSink = dyn Fn(&NetworkEventRecord) -> io::Result<()> + Send + Sync;
+
+#[derive(Serialize)]
+struct TracedRecord<'a> {
+    #[serde(flatten)]
+    record: &'a NetworkEventRecord,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    journaled: bool,
+}
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -26,6 +43,20 @@ pub fn set_vm_process_run_id(run_id: i32) {
     let _ = VM_PROCESS_RUN_ID.set(run_id);
 }
 
+/// Install the host sink before the VM starts producing policy events.
+#[doc(hidden)]
+pub fn set_vm_process_policy_event_sink(
+    sink: impl Fn(&NetworkEventRecord) -> io::Result<()> + Send + Sync + 'static,
+) {
+    let _ = VM_PROCESS_SINK.set(Box::new(sink));
+}
+
+/// Whether the runtime enabled the dedicated tracing target.
+#[doc(hidden)]
+pub fn policy_event_capture_enabled() -> bool {
+    enabled()
+}
+
 pub(crate) fn enabled() -> bool {
     tracing::enabled!(target: TARGET, tracing::Level::DEBUG)
 }
@@ -34,7 +65,19 @@ pub(crate) fn emit(build: impl FnOnce() -> NetworkEventRecord) {
     if enabled() {
         let mut record = build();
         record.run_id = VM_PROCESS_RUN_ID.get().copied();
-        let Ok(record) = serde_json::to_string(&record) else {
+        let journaled = VM_PROCESS_SINK
+            .get()
+            .is_some_and(|sink| match sink(&record) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::error!(%error, "failed to persist sandbox policy event");
+                    false
+                }
+            });
+        let Ok(record) = serde_json::to_string(&TracedRecord {
+            record: &record,
+            journaled,
+        }) else {
             return;
         };
         tracing::debug!(target: TARGET, "{record}");

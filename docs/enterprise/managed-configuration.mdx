@@ -100,6 +100,26 @@ stopping it for restart.
 Use `msb sandbox events --all --category network --follow --json` to collect
 recorded events from the selected local home. See [Network policy events](/sandboxes/logs#network-policy-events).
 
+### Limit event journal retention
+
+```json
+{
+  "version": 1,
+  "overrides": {
+    "events": {
+      "max_age": "7d",
+      "max_bytes": 1073741824
+    }
+  }
+}
+```
+
+Each supplied field overrides the corresponding user setting. The next recording
+launch applies the resolved limits to the home. Running recorders keep their
+existing file reservations. After a decrease, new recorders can join when
+their reservations fit within the new budget.
+See the [event journal configuration reference](/configuration#events).
+
 ### Keep credentials separate
 
 Employees can read `managed.json`. Distribute credential references rather than passwords or tokens, and provision the credentials separately. For registries, omit `auth` to preserve employee credentials, supply it to enforce an authentication configuration, or set it to `null` to require anonymous access. See the [registry example](/enterprise/corporate-networking#connect-to-private-registries).

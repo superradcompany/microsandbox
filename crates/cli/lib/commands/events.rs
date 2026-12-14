@@ -9,9 +9,10 @@ use anyhow::Context;
 use clap::Args;
 use futures::StreamExt;
 use futures::stream::{AbortHandle, Abortable, BoxStream, SelectAll};
+use microsandbox::Context as SandboxContext;
 use microsandbox::logs::{
     EventCategory, EventStreamOptions, LogRegistry, LogStreamStart, NetworkEventDetails,
-    SandboxEvent, SandboxEventData,
+    SandboxEvent, SandboxEventData, replay_all_events, retained_event_stream, runtime_event_stream,
 };
 use microsandbox::sandbox::{SandboxId, SandboxRecord};
 use microsandbox::{MicrosandboxError, MicrosandboxResult};
@@ -47,6 +48,10 @@ pub struct EventsArgs {
     #[arg(long)]
     since: Option<String>,
 
+    /// Resume a named sandbox's event stream from an earlier event cursor.
+    #[arg(long, conflicts_with_all = ["all", "since"])]
+    from_cursor: Option<String>,
+
     /// Show events from these categories. Repeat or comma-separate them.
     #[arg(long = "category", value_name = "CATEGORY", value_delimiter = ',')]
     categories: Vec<EventCategory>,
@@ -73,20 +78,23 @@ pub async fn run(args: EventsArgs) -> anyhow::Result<()> {
     if !cfg!(unix) {
         anyhow::bail!("network event logs require a local Linux or macOS host");
     }
-    common::resolve_local_backend()?;
-    let start = logs::parse_time_arg(args.since.as_deref())?
-        .map(LogStreamStart::Since)
-        .unwrap_or_default();
+    let backend = common::resolve_local_backend()?;
+    let start = match &args.from_cursor {
+        Some(cursor) => LogStreamStart::From(cursor.parse()?),
+        None => logs::parse_time_arg(args.since.as_deref())?
+            .map(LogStreamStart::Since)
+            .unwrap_or_default(),
+    };
     let options = EventStreamOptions::new(start, None, args.follow)
         .categories(args.categories.iter().copied());
     let mut output = io::stdout();
     let result = if args.follow {
         tokio::select! {
-            result = follow_events(&args, &options, &mut output) => result,
+            result = follow_events(backend.as_ref(), &args, &options, &mut output) => result,
             signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
         }
     } else {
-        replay_events(&args, &options, &mut output).await
+        replay_events(backend.as_ref(), &args, &options, &mut output).await
     };
     match result {
         Err(error)
@@ -101,35 +109,35 @@ pub async fn run(args: EventsArgs) -> anyhow::Result<()> {
 }
 
 async fn replay_events(
+    backend: &dyn SandboxContext,
     args: &EventsArgs,
     options: &EventStreamOptions,
     output: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let sandboxes = match &args.name {
-        Some(name) => vec![common::sandbox_record(name).await?],
-        None => common::list_sandboxes(&[]).await?,
+    let mut events = if let Some(name) = &args.name {
+        retained_event_stream(backend, Some(name), options).await?
+    } else {
+        let names = common::list_sandboxes(&[])
+            .await?
+            .into_iter()
+            .map(|sandbox| sandbox.name().to_owned())
+            .collect();
+        replay_all_events(backend, names, options).await?
     };
-    for sandbox in sandboxes {
-        let mut stream = match sandbox.event_stream(options).await {
-            Ok(stream) => stream,
-            Err(MicrosandboxError::SandboxNotFound(_)) if args.all => continue,
-            Err(error) => return Err(error.into()),
-        };
-        while let Some(event) = stream.next().await {
-            write_event(output, &event?, args.json)?;
-        }
+    while let Some(event) = events.next().await {
+        write_event(output, &event?, args.json)?;
     }
     Ok(())
 }
 
 async fn follow_events(
+    backend: &dyn SandboxContext,
     args: &EventsArgs,
     options: &EventStreamOptions,
     output: &mut impl Write,
 ) -> anyhow::Result<()> {
     if let Some(name) = &args.name {
-        let sandbox = common::sandbox_record(name).await?;
-        let mut stream = sandbox.event_stream(options).await?;
+        let mut stream = retained_event_stream(backend, Some(name), options).await?;
         while let Some(event) = stream.next().await {
             write_event(output, &event?, args.json)?;
         }
@@ -137,6 +145,7 @@ async fn follow_events(
     }
 
     let registry = LogRegistry::new()?;
+    let mut journals = retained_event_stream(backend, None, options).await?;
     let mut attached = HashMap::new();
     let mut streams = SelectAll::new();
     let mut discovery = tokio::time::interval(DISCOVERY_INTERVAL);
@@ -144,7 +153,10 @@ async fn follow_events(
     loop {
         tokio::select! {
             _ = discovery.tick() => {
-                refresh_streams(&registry, options, &mut attached, &mut streams).await?;
+                refresh_streams(backend, &registry, options, &mut attached, &mut streams).await?;
+            }
+            Some(event) = journals.next() => {
+                write_event(output, &event?, args.json)?;
             }
             Some((sandbox, event)) = streams.next(), if !streams.is_empty() => {
                 let event = match event {
@@ -166,6 +178,7 @@ async fn follow_events(
 }
 
 async fn refresh_streams(
+    backend: &dyn SandboxContext,
     registry: &LogRegistry,
     options: &EventStreamOptions,
     attached: &mut HashMap<SandboxId, AbortHandle>,
@@ -189,15 +202,16 @@ async fn refresh_streams(
             continue;
         }
         // A sandbox can retain events from a prior run that used managed recording.
-        let events = match sandbox.event_stream_with_registry(options, registry).await {
-            Ok(events) => events,
-            // A starting sandbox may not have its log directory yet.
-            Err(MicrosandboxError::SandboxNotFound(_)) => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("open network events for {}", sandbox.name()));
-            }
-        };
+        let events =
+            match runtime_event_stream(backend, sandbox.name(), options, Some(registry)).await {
+                Ok(events) => events,
+                // A starting sandbox may not have its log directory yet.
+                Err(MicrosandboxError::SandboxNotFound(_)) => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("open network events for {}", sandbox.name()));
+                }
+            };
         let followed = Arc::new(FollowedSandbox {
             id: id.clone(),
             name: sandbox.name().to_owned(),

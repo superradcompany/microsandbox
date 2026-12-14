@@ -32,6 +32,7 @@ from microsandbox import (
     Protocol,
     Rule,
     Sandbox,
+    SandboxNotFoundError,
     SandboxStatus,
     Secret,
     ViolationAction,
@@ -102,7 +103,11 @@ async def sandbox(name, *, record_events=True, **options):
     try:
         yield instance
     finally:
-        await instance.destroy(force=True, timeout=15)
+        try:
+            await instance.destroy(force=True, timeout=15)
+        except SandboxNotFoundError:
+            if not options.get("ephemeral"):
+                raise
 
 
 async def fetch(instance, url, *, token=None):
@@ -352,6 +357,89 @@ async def replay_network_events(*args):
     return [json.loads(line) for line in stdout.splitlines()]
 
 
+async def check_ephemeral_policy_replay():
+    name = "ephemeral-policy-violation"
+    labels = {"team": "payments", "environment": "test"}
+    secret = Secret.env(
+        TOKEN_NAME,
+        value=DUMMY_TOKEN,
+        placeholder=PLACEHOLDER,
+        allow=["other.invalid"],
+        require_tls_identity=False,
+    )
+    network = Network(policy=NetworkPolicy(
+        default_egress=Action.ALLOW,
+        rules=(Rule.deny(destination=Destination.domain(DNS_MARKER)),),
+    ))
+    async with sandbox(
+        name,
+        ephemeral=True,
+        labels=labels,
+        network=network,
+        secrets=[secret],
+        secret_violation_action=ViolationAction.BLOCK_AND_TERMINATE,
+    ) as instance:
+        assert not (await lookup(instance, DNS_MARKER)).success
+        with origin() as (port, requests):
+            try:
+                result = await fetch(instance, f"http://{HOST}:{port}/credential", token=PLACEHOLDER)
+                assert not result.success
+            except MicrosandboxError:
+                pass  # The VM may exit before the exec response arrives.
+            assert requests == []
+
+        async def wait_for_cleanup():
+            while True:
+                try:
+                    await Sandbox.get(name)
+                except SandboxNotFoundError:
+                    return
+                await asyncio.sleep(0.1)
+
+        await asyncio.wait_for(wait_for_cleanup(), timeout=15)
+        home = Path(os.environ["MSB_HOME"])
+        assert not (home / "sandboxes" / name).exists()
+
+        # Each replay starts only after runtime cleanup removed the sandbox.
+        named = await replay_network_events(name)
+        violation, = [event for event in named if event["kind"] == "secret"]
+        assert violation["outcome"] == "denied"
+        assert violation["details"]["reason"] == "block-and-terminate"
+        assert DUMMY_TOKEN not in json.dumps(violation)
+        assert [event for event in await replay_network_events("--all") if event["sandbox"] == name] == named
+
+        dns = next(event for event in named if event["details"]["destination"] == DNS_MARKER)
+        resumed = await replay_network_events(name, "--from-cursor", dns["cursor"])
+        assert resumed == named[named.index(dns) + 1:]
+        assert violation in resumed
+        sdk_resumed = [
+            event async for event in await instance.event_stream(from_cursor=dns["cursor"])
+        ]
+        assert [event.cursor for event in sdk_resumed] == [event["cursor"] for event in resumed]
+
+        follower = await network_events_cli("--all", follow=True)
+        try:
+            async def find_violation():
+                async for line in follower.stdout:
+                    event = json.loads(line)
+                    if event["cursor"] == violation["cursor"]:
+                        return event
+                raise AssertionError("the node-wide listener exited before replaying the violation")
+
+            assert await asyncio.wait_for(find_violation(), timeout=10) == violation
+        finally:
+            if follower.returncode is None:
+                follower.send_signal(signal.SIGINT)
+            _, stderr = await asyncio.wait_for(follower.communicate(), timeout=5)
+            assert follower.returncode == 0, stderr.decode()
+
+        journal_metadata = [json.loads(path.read_text()) for path in (home / "events").glob("*/*/metadata.json")]
+        owner, = [item for item in journal_metadata if item["sandbox"] == name]
+        assert owner["run_id"] == violation["run_id"]
+        assert owner["labels"] == labels
+    print("PASS ephemeral policy replay and cursor resume after deletion")
+
+
 async def check_cli_aggregation():
     network = Network(policy=NetworkPolicy(default_egress=Action.DENY))
     before = "first-run.invalid"
@@ -460,6 +548,7 @@ async def main():
     for action in ViolationAction:
         await check_secret(action.value, violation=action)
     await check_cli_aggregation()
+    await check_ephemeral_policy_replay()
 
 
 if __name__ == "__main__":

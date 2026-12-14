@@ -60,6 +60,8 @@
 
 mod cursor;
 mod event;
+#[cfg(all(unix, feature = "local"))]
+mod event_journal;
 #[cfg(feature = "local")]
 mod logger;
 mod parser;
@@ -74,6 +76,8 @@ pub use event::{
     NetworkEventKind, NetworkEventOutcome, NetworkEventRecord, NetworkEventSecret, SandboxEvent,
     SandboxEventData,
 };
+#[doc(hidden)]
+pub use event::{replay_all_events, retained_event_stream, runtime_event_stream};
 #[cfg(feature = "local")]
 pub use logger::{RegisteredSandboxLogger, SandboxLogger};
 pub use microsandbox_protocol::core::InitFailureReason;

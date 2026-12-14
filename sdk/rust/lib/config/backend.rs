@@ -91,7 +91,7 @@ impl BackendSelection {
         managed_path: Option<&Path>,
     ) -> MicrosandboxResult<(BackendSelection, ContextSelectionSource, BackendConfig)> {
         let managed = ManagedConfig::load(managed_path)?;
-        let (user, recording) = GlobalConfigPatch::load_with_recording(user_path)?;
+        let (user, events) = GlobalConfigPatch::load_with_events(user_path)?;
         let backend = std::env::var("MSB_BACKEND").ok();
         let profile = std::env::var("MSB_PROFILE").ok();
         let api_key = std::env::var("MSB_API_KEY").ok();
@@ -107,7 +107,7 @@ impl BackendSelection {
         Ok((
             selection,
             source,
-            config.with_recording(recording, managed.network_event_recording),
+            config.with_event_settings(&events, &managed.event_settings),
         ))
     }
 

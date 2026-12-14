@@ -830,6 +830,14 @@ fn run(
     })?;
     #[cfg(feature = "net")]
     microsandbox_network::set_vm_process_run_id(run_db_id);
+    #[cfg(all(unix, feature = "net"))]
+    if microsandbox_network::policy_event_capture_enabled()
+        && let Err(error) = tokio_rt.block_on(super::policy_recording::install(
+            &config, &db, run_db_id, &boot_id,
+        ))
+    {
+        tracing::error!(%error, "could not initialize the sandbox policy journal");
+    }
 
     #[cfg(target_os = "linux")]
     let _run_owner = {

@@ -496,7 +496,7 @@ impl SandboxRecord {
         &self,
         opts: &crate::logs::EventStreamOptions,
     ) -> MicrosandboxResult<crate::logs::EventStream> {
-        crate::logs::event_stream(self.backend.as_ref(), &self.name, opts, None).await
+        self.open_event_stream(opts, None).await
     }
 
     /// Open a network event stream that shares the registry's filesystem watcher.
@@ -506,7 +506,20 @@ impl SandboxRecord {
         opts: &crate::logs::EventStreamOptions,
         registry: &crate::logs::LogRegistry,
     ) -> MicrosandboxResult<crate::logs::EventStream> {
-        crate::logs::event_stream(self.backend.as_ref(), &self.name, opts, Some(registry)).await
+        self.open_event_stream(opts, Some(registry)).await
+    }
+
+    async fn open_event_stream(
+        &self,
+        opts: &crate::logs::EventStreamOptions,
+        registry: Option<&crate::logs::LogRegistry>,
+    ) -> MicrosandboxResult<crate::logs::EventStream> {
+        let id = match &self.inner {
+            #[cfg(feature = "local")]
+            SandboxRecordInner::Local(state) => Some(state.db_id),
+            _ => None,
+        };
+        crate::logs::event_stream(self.backend.as_ref(), &self.name, id, opts, registry).await
     }
 
     /// Replay a filtered log snapshot, then follow new entries.

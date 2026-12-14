@@ -58,6 +58,7 @@ fn logger_for_default_backend(
 /// to the same engine as the backend log methods; followed streams use
 /// a private watcher until the logger is registered with a
 /// [`LogRegistry`](super::watch::LogRegistry).
+#[derive(Clone)]
 pub struct SandboxLogger {
     name: String,
     pub(super) log_dir: PathBuf,

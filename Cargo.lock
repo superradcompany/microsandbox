@@ -4570,6 +4570,7 @@ name = "microsandbox-utils"
 version = "0.8.5"
 dependencies = [
  "dirs",
+ "humantime",
  "libc",
  "reflink-copy",
  "tempfile",

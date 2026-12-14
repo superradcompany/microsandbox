@@ -66,6 +66,8 @@ use microsandbox_runtime::vm::{MetricsSlotHandoff, StartupCommand};
 #[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
 use microsandbox_types::{CommandResolutionError, SandboxLogLevel, resolve_default_command};
+#[cfg(unix)]
+use microsandbox_utils::event_retention::{EventRetention, MAX_AGE_ENV, MAX_BYTES_ENV};
 use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
 
 use super::lifecycle::acquire_sandbox_lifecycle_guard;
@@ -745,6 +747,12 @@ impl LocalContext {
         // A detached runtime's Windows creation flags are set by `spawn_runtime_command`.
         let mut cmd = Command::new(&msb_path);
         cmd.args(visible);
+        #[cfg(unix)]
+        if config.network_policy_events {
+            let retention = self.config_sources().event_retention();
+            cmd.env(MAX_AGE_ENV, EventRetention::format_age(retention.max_age));
+            cmd.env(MAX_BYTES_ENV, retention.max_bytes.to_string());
+        }
         if config.storage_reader.is_some() {
             // An old executable rejects this argument during CLI parsing, before opening a disk,
             // even if an installation changes after the SDK's earlier capability probe.
