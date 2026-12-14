@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 #[cfg(unix)]
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{
@@ -40,6 +40,8 @@ use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Sig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Mutex, Notify, mpsc};
 
+#[cfg(unix)]
+use super::terminal::TerminalResize;
 #[cfg(windows)]
 use super::terminal::{
     WindowsTerminalEvent, WindowsTerminalEventPump, WindowsTerminalGuard, current_terminal_size,
@@ -52,8 +54,6 @@ use crate::config::{
     DEFAULT_SSH_INACTIVITY_TIMEOUT_SECS, GlobalConfigPatch,
     layers::{BackendConfig, ConfigLayers, Overlay},
 };
-#[cfg(unix)]
-use crate::host_signal;
 use crate::sandbox::exec::{ExecControl, ExecEvent, ExecOptions, ExecSink, StdinMode};
 use crate::{MicrosandboxError, MicrosandboxResult, Sandbox, agent::AgentClient, error::Operation};
 
@@ -859,9 +859,7 @@ impl SshClient {
             let stdin_async = unsafe { tokio::io::unix::AsyncFd::register(tty_input) }
                 .map_err(|e| MicrosandboxError::Terminal(format!("async tty input: {e}")))?;
             let mut stdout = tokio::io::stdout();
-            let mut sigwinch =
-                host_signal::register(tokio::signal::unix::SignalKind::window_change())
-                    .map_err(|e| MicrosandboxError::Runtime(format!("sigwinch: {e}")))?;
+            let mut resize = TerminalResize::new(stdin_async.get_ref().as_fd(), (cols, rows));
             let detach_seq = detach_keys.sequence();
             let mut match_pos = 0usize;
             let mut exit_code = 0i32;
@@ -931,12 +929,10 @@ impl SshClient {
                             _ => {}
                         }
                     }
-                    _ = sigwinch.recv() => {
-                        if let Ok((new_cols, new_rows)) = crossterm::terminal::size() {
-                            let _ = channel_tx
-                                .window_change(u32::from(new_cols), u32::from(new_rows), 0, 0)
-                                .await;
-                        }
+                    (cols, rows) = resize.changed() => {
+                        let _ = channel_tx
+                            .window_change(u32::from(cols), u32::from(rows), 0, 0)
+                            .await;
                     }
                 }
             }

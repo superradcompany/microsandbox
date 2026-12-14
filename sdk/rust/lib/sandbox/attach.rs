@@ -530,7 +530,7 @@ pub(crate) mod agent {
     //! Local attach impl: bridges the host TTY to a PTY exec session in the
     //! named sandbox. Owns the host terminal's raw mode for the duration.
 
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd, AsRawFd};
     use std::sync::Arc;
 
     use microsandbox_protocol::{
@@ -540,10 +540,11 @@ pub(crate) mod agent {
     use tokio::io::{AsyncWriteExt, unix::AsyncFd};
 
     use crate::{
-        MicrosandboxError, MicrosandboxResult, host_signal,
+        MicrosandboxError, MicrosandboxResult,
         sandbox::{
             AttachOptionsBuilder, SandboxConfig, build_exec_request,
-            open_nonblocking_terminal_input, read_from_fd, terminal_path_for_fd,
+            open_nonblocking_terminal_input, read_from_fd, terminal::TerminalResize,
+            terminal_path_for_fd,
         },
     };
 
@@ -611,8 +612,7 @@ pub(crate) mod agent {
 
         let mut input_buf = vec![0u8; protocol.terminal_read_size()];
         let mut stdout = tokio::io::stdout();
-        let mut sigwinch = host_signal::register(tokio::signal::unix::SignalKind::window_change())
-            .map_err(|e| crate::MicrosandboxError::Runtime(format!("sigwinch: {e}")))?;
+        let mut resize = TerminalResize::new(stdin_async.get_ref().as_fd(), (cols, rows));
 
         let mut exit_code: i32 = -1;
         let mut match_pos = 0usize;
@@ -707,11 +707,9 @@ pub(crate) mod agent {
                     }
                 }
 
-                _ = sigwinch.recv() => {
-                    if let Ok((new_cols, new_rows)) = crossterm::terminal::size() {
-                        let payload = ExecResize { rows: new_rows, cols: new_cols };
-                        let _ = client.send(id, MessageType::ExecResize, &payload).await;
-                    }
+                (cols, rows) = resize.changed() => {
+                    let payload = ExecResize { rows, cols };
+                    let _ = client.send(id, MessageType::ExecResize, &payload).await;
                 }
             }
         }

@@ -7,8 +7,6 @@
 mod api_boundary;
 mod error;
 mod host_file;
-#[cfg(unix)]
-mod host_signal;
 mod secret_store;
 #[cfg(test)]
 mod test_support;
