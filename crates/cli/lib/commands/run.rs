@@ -297,7 +297,7 @@ async fn run_new(
             }
             super::finish_stopped_memory_cleanup().await;
             anyhow::bail!(
-                "`--stream` is not supported for init-owned workloads; pass `--init none` or run the command with `msb exec --stream`"
+                "`--stream` is not supported for init-owned workloads; start the sandbox and run the command with `msb exec --stream`"
             );
         }
         let observe = observe_init_owned_workload(&sandbox, launch_started_at);
