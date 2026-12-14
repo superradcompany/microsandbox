@@ -915,6 +915,8 @@ With divergent tips, the existing head stays selected; a new group has no head. 
 
 Snapshots are taken from a resource returned by [`GetSandbox`](/sdk/go/sandbox#m-getsandbox). Local disk capture supports running, paused, stopped, or crashed sandboxes. Cloud supports disk capture from running or stopped persistent sandboxes.
 
+<Accordion title="Example">
+
 ```go
 _ = sb.Stop(ctx)
 _ = sb.Close()
@@ -925,6 +927,8 @@ if err != nil {
 }
 snap, err := h.Checkpoint(ctx, "deps")
 ```
+
+</Accordion>
 
 #### <span className="msb-recv">h.</span><span className="msb-hn">Checkpoint()</span>
 
@@ -1020,11 +1024,15 @@ func (s *Checkpoint) SaveTo(
 
 Bundle this snapshot through its retained context and typed identifier-or-path reference. Cloud returns `ErrUnsupportedOperation`.
 
+<Accordion title="Example">
+
 ```go
 err := snap.SaveTo(ctx, "/tmp/snap.tar.zst", m.SnapshotSaveOptions{
     WithImage: true,
 })
 ```
+
+</Accordion>
 
 #### <span className="msb-recv">s.</span><span className="msb-hn">CopyTo()</span>
 
@@ -1036,12 +1044,16 @@ Create a new archive from this snapshot's disk data while replacing its labels
 and integrity metadata. The source snapshot is unchanged. Cloud returns
 `ErrUnsupportedOperation` when `Save` is called.
 
+<Accordion title="Example">
+
 ```go
 err := snap.CopyTo("/tmp/snap-copy.tar.zst").
     Labels(map[string]string{"environment": "test"}).
     RecordIntegrity(true).
     Save(ctx)
 ```
+
+</Accordion>
 
 #### <span className="msb-recv">s.</span><span className="msb-hn">ID()</span>
 

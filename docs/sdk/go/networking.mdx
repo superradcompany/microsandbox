@@ -304,10 +304,14 @@ Deny gateway DNS over UDP and TCP port 53.
 
 [`PolicyRule`](#policyrule)
 
+<Accordion title="Example">
+
 ```go
 network := m.NetworkPolicy.FromProfiles(m.NetworkProfilePublic)
 network.Rules = append([]m.PolicyRule{m.Rule.DenyDNS()}, network.Rules...)
 ```
+
+</Accordion>
 
 <p className="msb-member-group">Custom rules</p>
 
@@ -373,6 +377,7 @@ type NetworkConfig struct {
     MaxInboundTCPConnections  *uint
     IPv4Pool                string
     IPv6Pool                string
+    NAT64Prefixes           []string
     MaxConnections          *uint
     MaxTCPConnections       *uint
     MaxUDPConnections       *uint
@@ -437,6 +442,10 @@ The full network stack configuration passed via [`WithNetwork`](#m-withnetwork).
     <div className="msb-param-desc">Accept-queue depth for published TCP port listeners, 1 to 2147483647. <code>nil</code> keeps the default, 1,024; the host kernel caps it at its own <code>somaxconn</code> (4,096 by default on Linux, 128 on macOS)</div>
   </div>
   <div className="msb-param">
+    <div className="msb-param-key"><code>MaxInboundTCPConnections</code><span className="msb-type">*uint</span></div>
+    <div className="msb-param-desc">Active inbound TCP connection cap across published ports; <code>nil</code> uses the runtime default. See <a href="#maxinboundtcpconnections">MaxInboundTCPConnections</a>.</div>
+  </div>
+  <div className="msb-param">
     <div className="msb-param-key"><code>IPv4Pool</code><span className="msb-type">string</span></div>
     <div className="msb-param-desc">Pool used to derive per-sandbox <code>/30</code> guest subnets. Defaults to <code>172.16.0.0/12</code></div>
   </div>
@@ -471,6 +480,10 @@ The full network stack configuration passed via [`WithNetwork`](#m-withnetwork).
   <div className="msb-param">
     <div className="msb-param-key"><code>TrustHostCAs</code><span className="msb-type">*bool</span></div>
     <div className="msb-param-desc">Ship the host's extra CA bundles into the guest. Opt-in for corporate MITM proxies whose gateway CA is unknown to the guest's stock bundle</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>HTTP</code><span className="msb-type">*HTTPConfig</span></div>
+    <div className="msb-param-desc">HTTP denial responses. See <a href="#http">HTTP</a>.</div>
   </div>
 </div>
 

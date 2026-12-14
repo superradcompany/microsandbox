@@ -989,9 +989,13 @@ func (s *Sandbox) StopWithTimeout(ctx context.Context, timeout time.Duration) er
 
 Bound graceful shutdown with an explicit deadline. The deadline includes local transition ownership, request dispatch, and termination observation. Expiry returns `ErrStopTimeout` without force-killing; zero or a negative duration expires before sending a request. Use [`Kill`](#sb-kill) separately when forced termination is intended.
 
+<Accordion title="Example">
+
 ```go
 err := sb.StopWithTimeout(ctx, 30*time.Second)
 ```
+
+</Accordion>
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">RequestStop()</span>
 
@@ -1667,12 +1671,16 @@ func WithCmd(cmd ...string) SandboxOption
 
 Override the image CMD used by default-workload execution. Calling `WithCmd()` with no arguments explicitly clears the image CMD. This describes durable configuration and does not execute anything during `CreateSandbox`.
 
+<Accordion title="Example">
+
 ```go
 sb, err := m.CreateSandbox(ctx, "worker",
     m.WithImage("example/worker:latest"),
     m.WithCmd("worker.py", "--once"),
 )
 ```
+
+</Accordion>
 
 #### <span className="msb-recv"></span><span className="msb-hn">WithInit()</span>
 
@@ -2978,12 +2986,16 @@ The full configuration of a sandbox. Set fields through the `With*` options in [
 
 Factory namespace for [`RootDiskConfig`](#rootdiskconfig) values. Pass the result to [`WithRootDisk`](#withrootdisk).
 
+<Accordion title="Example">
+
 ```go
 m.RootDisk.Managed(8192)
 m.RootDisk.Tmpfs(m.RootDiskTmpfsOptions{SizeMiB: 512})
 m.RootDisk.Disk("./scratch.qcow2", m.RootDiskImageOptions{Format: "qcow2", Fstype: "ext4"})
 m.RootDisk.Flat(m.RootDiskFlatOptions{SizeMiB: 8192, Clone: m.FlatCloneAuto})
 ```
+
+</Accordion>
 
 ### RootDiskConfig
 

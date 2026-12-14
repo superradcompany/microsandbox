@@ -796,11 +796,15 @@ var ErrPathEscape = errors.New("microsandbox: path escapes volume root")
 
 Returned by every [`VolumeFs`](#volumefs) method when `relPath` is absolute, contains a `..` sequence that resolves outside the volume root, or traverses a symlink outside the volume's directory.
 
+<Accordion title="Example">
+
 ```go
 if _, err := vfs.Read(ctx, "../etc/passwd"); errors.Is(err, m.ErrPathEscape) {
     log.Println("nice try")
 }
 ```
+
+</Accordion>
 
 ### VolumeConfig
 
