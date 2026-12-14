@@ -773,6 +773,21 @@ impl LocalContext {
                         dup_inherited_fd(mapping.src, mapping.dst)?;
                     }
 
+                    // Unblock SIGPIPE before exec so spawned runtimes and child
+                    // processes do not inherit a blocked mask from FFI worker
+                    // threads (e.g. the Go SDK's Tokio runtime).
+                    let mut sigpipe: libc::sigset_t = std::mem::zeroed();
+                    if libc::sigemptyset(&mut sigpipe) != 0
+                        || libc::sigaddset(&mut sigpipe, libc::SIGPIPE) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let rc =
+                        libc::pthread_sigmask(libc::SIG_UNBLOCK, &sigpipe, std::ptr::null_mut());
+                    if rc != 0 {
+                        return Err(std::io::Error::from_raw_os_error(rc));
+                    }
+
                     Ok(())
                 });
             }

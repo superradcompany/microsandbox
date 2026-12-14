@@ -99,16 +99,19 @@ fn rt() -> &'static Runtime {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.enable_all();
         // A cdylib loaded into a Go program inherits Go's SIGPIPE
-        // disposition; a writev to a closed agent socket on a Rust
-        // worker would then kill the host process. Block SIGPIPE on
-        // the runtime's threads so the failure surfaces as EPIPE.
+        // disposition; a vectored write on a Rust worker (e.g. from
+        // third-party TCP/TLS clients) would otherwise kill the host
+        // process. Block SIGPIPE on the runtime's threads so closed-peer
+        // writes surface as EPIPE. Child spawns unblock SIGPIPE in pre_exec.
         #[cfg(unix)]
         {
             builder.on_thread_start(|| unsafe {
                 let mut set: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut set);
-                libc::sigaddset(&mut set, libc::SIGPIPE);
-                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                if libc::sigemptyset(&mut set) == 0 && libc::sigaddset(&mut set, libc::SIGPIPE) == 0
+                {
+                    let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    debug_assert_eq!(rc, 0);
+                }
             });
         }
         builder.build().expect("failed to build tokio runtime")
