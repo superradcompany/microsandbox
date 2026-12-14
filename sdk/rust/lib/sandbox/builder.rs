@@ -2676,6 +2676,13 @@ impl SandboxBuilder {
             network.dns.validate().map_err(|err| {
                 crate::MicrosandboxError::InvalidConfig(format!("invalid network dns: {err}"))
             })?;
+            if let Some(limiter) = &sandbox.spec.network.rate_limiter {
+                limiter.validate().map_err(|err| {
+                    crate::MicrosandboxError::InvalidConfig(format!(
+                        "invalid network rate_limiter: {err}"
+                    ))
+                })?;
+            }
         }
 
         Ok(())
@@ -3006,6 +3013,7 @@ pub(crate) fn prepare_local_snapshot_restore(
                     unavailable_disks: Default::default(),
                     local_branch: false,
                     forked: false,
+                    hostname: None,
                     closure,
                     checkpoint_root: state.checkpoint_root.clone(),
                     checkpoint_id: state.checkpoint_id.clone(),
@@ -4462,7 +4470,6 @@ mod tests {
         config.spec.image = RootfsSource::oci("alpine");
         config.resumed_from_full_snapshot = true;
         let builders = [
-            SandboxBuilder::from(config.clone()).hostname("replacement"),
             SandboxBuilder::from(config.clone()).init("auto"),
             SandboxBuilder::from(config.clone()).init_with("auto", |init| init),
             SandboxBuilder::from(config.clone()).security(SecurityProfile::Default),
@@ -4470,6 +4477,13 @@ mod tests {
                 .thp(super::super::TransparentHugePagePolicy::Never),
             SandboxBuilder::from(config.clone()).foreground_command(["echo", "new"]),
             SandboxBuilder::from(config.clone()).background_command(["echo", "new"]),
+        ];
+        for builder in builders {
+            let error = builder.finish(None, None).unwrap_err();
+            assert!(error.to_string().contains("disk-only"), "{error}");
+        }
+        for builder in [
+            SandboxBuilder::from(config.clone()).hostname("replacement"),
             SandboxBuilder::from(config.clone()).overlay(
                 SandboxConfigPatch::new().spec(
                     microsandbox_types::SandboxSpecPatch::new().runtime(
@@ -4478,10 +4492,13 @@ mod tests {
                     ),
                 ),
             ),
-        ];
-        for builder in builders {
-            let error = builder.finish(None, None).unwrap_err();
-            assert!(error.to_string().contains("disk-only"), "{error}");
+        ] {
+            let finished = builder.finish(None, None).unwrap();
+            assert!(finished.restore_boot_overrides.hostname);
+            assert_eq!(
+                finished.spec.runtime.hostname.as_deref(),
+                Some("replacement")
+            );
         }
         // Existing/new-exec defaults remain applicable without replaying captured processes.
         SandboxBuilder::from(config)
@@ -7296,6 +7313,7 @@ mod tests {
                 unavailable_disks: Default::default(),
                 local_branch: false,
                 forked: false,
+                hostname: None,
                 closure: "/owned/checkpoint".into(),
                 checkpoint_root: "blake3:captured-root".into(),
                 checkpoint_id: "captured".into(),

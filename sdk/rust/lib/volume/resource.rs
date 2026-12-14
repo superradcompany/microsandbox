@@ -1221,6 +1221,7 @@ mod tests {
                     unavailable_disks: Default::default(),
                     local_branch: false,
                     forked: true,
+                    hostname: None,
                     closure: temp.path().join("pending-checkpoint"),
                     checkpoint_root: "blake3:pending".into(),
                     checkpoint_id: "pending".into(),

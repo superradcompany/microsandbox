@@ -737,13 +737,16 @@ pub(crate) async fn validate_runtime_config(
         MicrosandboxError::InvalidConfig(format!("invalid secret configuration: {error}"))
     })?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
+    let needs_restore_hostname = config.snapshot_restore_mode
+        == crate::sandbox::config::SnapshotRestoreMode::Full
+        && config.restore_boot_overrides.hostname;
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
+    let needs_preinstall =
+        config.spec.resources.nested_virt == Some(true) || needs_guard || needs_restore_hostname;
     let runtime = match crate::setup::resolve_runtime(global) {
         Ok(runtime) => runtime,
         #[cfg(feature = "embed-binaries")]
-        Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt == Some(true) || needs_guard =>
-        {
+        Err(MicrosandboxError::RuntimeNotInstalled(_)) if needs_preinstall => {
             // Keep first-use installation working, but discover host support
             // before replacement can remove the existing sandbox.
             crate::setup::ensure_runtime(
@@ -755,14 +758,15 @@ pub(crate) async fn validate_runtime_config(
             )
             .await?
         }
-        Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt != Some(true) && !needs_guard =>
-        {
+        Err(MicrosandboxError::RuntimeNotInstalled(_)) if !needs_preinstall => {
             return Ok(());
         }
         Err(error) => return Err(error),
     };
     require_protected_guest_state(&runtime.msb_path).await?;
+    if needs_restore_hostname {
+        require_restore_hostname(&runtime.msb_path).await?;
+    }
     if needs_guard {
         let advertisement = capabilities(&runtime.msb_path).await?;
         require_restore_guard(
@@ -1088,6 +1092,15 @@ pub(crate) async fn require_restore_backing(path: &Path) -> MicrosandboxResult<(
         path,
         |capabilities| capabilities.required_restore_backing,
         "relaxed external-object validation with required resource backing",
+    )
+    .await
+}
+
+pub(crate) async fn require_restore_hostname(path: &Path) -> MicrosandboxResult<()> {
+    require_capability(
+        path,
+        |capabilities| capabilities.restore_hostname,
+        "hostname replacement during full restore",
     )
     .await
 }
@@ -1460,6 +1473,29 @@ mod tests {
             "printf '%s' '{\"protocols\":[2],\"required_restore_backing\":\"true\"}'",
         );
         assert!(require_restore_backing(&malformed).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_hostname_probe_refuses_runtimes_without_the_feature() {
+        let _fixture_guard = PROBE_FIXTURES.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let old = script(
+            dir.path(),
+            "old-capabilities",
+            "printf '%s' '{\"protocols\":[2,1],\"required_restore_backing\":true}'",
+        );
+        let error = require_restore_hostname(&old)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("hostname replacement"), "{error}");
+        let new = script(
+            dir.path(),
+            "new-capabilities",
+            "printf '%s' '{\"protocols\":[2,1],\"restore_hostname\":true}'",
+        );
+        require_restore_hostname(&new).await.unwrap();
     }
 
     #[cfg(all(unix, feature = "net"))]

@@ -64,6 +64,15 @@ pub fn validate_hostname(hostname: Option<&str>) -> TypesResult<()> {
         )));
     }
 
+    if !hostname
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+    {
+        return Err(TypesError::invalid_config(
+            "hostname must contain only ASCII letters, digits, dots, hyphens, and underscores",
+        ));
+    }
+
     Ok(())
 }
 
@@ -242,5 +251,18 @@ mod tests {
                 .to_string(),
             "invalid config: hostname is too long: 65 bytes (max 64)"
         );
+    }
+
+    #[test]
+    fn validate_hostname_rejects_injection_and_control_characters() {
+        for bad in [
+            "a\n10.0.0.1 evil.internal",
+            "a evil.internal",
+            "a\tb",
+            "a\0b",
+            "a#comment",
+        ] {
+            assert!(validate_hostname(Some(bad)).is_err(), "{bad:?}");
+        }
     }
 }

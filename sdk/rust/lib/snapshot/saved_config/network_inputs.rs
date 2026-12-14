@@ -101,7 +101,12 @@ pub(super) fn assemble(
     }
     // The native limiter requires at least one direction. The builtin value is
     // an absent limiter, even though its individual direction defaults are empty.
-    if !shape.rate_limiter {
+    if !shape.rate_limiter
+        || network
+            .rate_limiter
+            .as_ref()
+            .is_some_and(|limiter| limiter.egress.is_none() && limiter.ingress.is_none())
+    {
         network.rate_limiter = None;
     }
     network.secrets = shape.secrets.then_some(secrets);
