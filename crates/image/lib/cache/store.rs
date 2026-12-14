@@ -804,8 +804,22 @@ impl GlobalCache {
         &self,
         reference: &Reference,
     ) -> ImageResult<Option<CachedImageEntry>> {
-        let path = self.image_metadata_path(reference);
-        let path = path.as_path();
+        self.read_image_metadata_matching_inner(&self.image_metadata_path(reference), None)
+    }
+
+    pub(crate) fn read_image_metadata_matching(
+        &self,
+        path: &Path,
+        manifest_digest: &str,
+    ) -> ImageResult<Option<CachedImageEntry>> {
+        self.read_image_metadata_matching_inner(path, Some(manifest_digest))
+    }
+
+    fn read_image_metadata_matching_inner(
+        &self,
+        path: &Path,
+        manifest_digest: Option<&str>,
+    ) -> ImageResult<Option<CachedImageEntry>> {
         let key = StorageLease::key(path)?;
         let entry = match self.retained_lease(&key)? {
             Some(lease) => lease,
@@ -824,6 +838,9 @@ impl GlobalCache {
         };
         let metadata = parse_cached_image_metadata(path, &data)?;
         if let Some(metadata) = &metadata {
+            if manifest_digest.is_some_and(|digest| digest != metadata.metadata.manifest_digest) {
+                return Ok(None);
+            }
             let Ok(paths) = self.metadata_paths(&metadata.metadata) else {
                 return Ok(None);
             };
@@ -921,12 +938,27 @@ impl GlobalCache {
         reference: &Reference,
         metadata: &CachedImageMetadata,
     ) -> ImageResult<()> {
+        self.write_image_metadata_with_provenance(
+            reference,
+            metadata,
+            CacheAuthProvenance::Anonymous,
+        )
+    }
+
+    /// Publish image metadata with established provenance synchronously under the
+    /// reference publication gate.
+    pub(crate) fn write_image_metadata_with_provenance(
+        &self,
+        reference: &Reference,
+        metadata: &CachedImageMetadata,
+        pull_auth: CacheAuthProvenance,
+    ) -> ImageResult<()> {
         let path = self.image_metadata_path(reference);
         let mut paths = self.metadata_paths(metadata)?;
         paths.push(path.clone());
         let _leases = self.lease_paths(paths)?;
         let _gate = StorageLease::exclusive(&path.with_extension("publication"))?;
-        self.write_image_metadata_file(&path, metadata.clone(), CacheAuthProvenance::Anonymous)
+        self.write_image_metadata_file(&path, metadata.clone(), pull_auth)
     }
 
     /// Publish metadata from an owned worker so cancellation cannot release its gate
