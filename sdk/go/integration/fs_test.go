@@ -481,6 +481,25 @@ func TestFsStatReadonly(t *testing.T) {
 	}
 }
 
+func TestFsListAlreadyCanceled(t *testing.T) {
+	ctx := integrationCtx(t)
+	sb := newTestSandbox(t)
+	t.Cleanup(func() { _ = microsandbox.RemoveSandbox(ctx, sb.Name()) })
+	if err := sb.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := sb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	if _, err := sb.FS().List(canceled, "/tmp"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("List: got %v, want context.Canceled", err)
+	}
+}
+
 // TestFsListMetadataFields verifies list entries carry metadata and that a
 // symlink is reported as a symlink by List, not by the follow-on Stat.
 func TestFsListMetadataFields(t *testing.T) {

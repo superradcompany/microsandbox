@@ -4641,6 +4641,9 @@ func (s *Sandbox) FsList(ctx context.Context, path string) ([]FsEntry, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 
@@ -4674,35 +4677,20 @@ func (library *Library) hasFsListOwned() bool {
 	return bool(C.provider_has_msb_fs_list_owned(library.table))
 }
 
-// Successful completion wins a cancellation race: the exact-size response is
-// already allocated, so always join before releasing the input/slots.
-//
-// fsListOwned uses the optional exact-size response entry point. When the
-// loaded provider predates it, FsList keeps using the compact fixed-buffer
-// msb_fs_list payload so older native bundles remain usable.
+// fsListOwned retrieves an exact-size response. callRaw waits for the native
+// call to finish on cancellation before the input and output slots are freed.
 func (library *Library) fsListOwned(ctx context.Context, handle uint64, path *C.char) ([]byte, error) {
 	out, length, cleanup := library.allocRustBytesOut()
 	defer cleanup()
 	defer library.freeRustBytes(out, length)
-	cancelID := C.provider_call_msb_cancel_alloc(library.table)
-	done := make(chan *C.char, 1)
-	go func() {
-		done <- C.provider_call_msb_fs_list_owned(library.table, cancelID, C.uint64_t(handle), path, out, length)
-	}()
-	var failure *C.char
-	select {
-	case failure = <-done:
-	case <-ctx.Done():
-		C.provider_call_msb_cancel_trigger(library.table, cancelID)
-		failure = <-done
-	}
-	if failure != nil {
-		err := library.errorFromPtr(failure)
-		if native, ok := err.(*Error); ok && native.Kind == KindCancelled && ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
+
+	err := library.callRaw(ctx, func(cancelID C.uint64_t) *C.char {
+		return C.provider_call_msb_fs_list_owned(library.table, cancelID, C.uint64_t(handle), path, out, length)
+	})
+	if err != nil {
 		return nil, err
 	}
+
 	// Move ownership before copying, so a panicking copy cannot free the allocation twice.
 	ptr, size := *out, *length
 	*out, *length = nil, 0
