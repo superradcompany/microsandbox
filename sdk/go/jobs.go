@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"strings"
 	"sync/atomic"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
@@ -115,7 +116,7 @@ type JobExecOption interface{ applyJob(*jobExecConfig) }
 type jobExecConfig struct {
 	ExecConfig
 	input  *[]byte
-	limits []JobRlimit
+	limits []Rlimit
 }
 
 func (o ExecOption) applyJob(c *jobExecConfig) { o(&c.ExecConfig) }
@@ -124,11 +125,52 @@ type jobExecOption func(*jobExecConfig)
 
 func (o jobExecOption) applyJob(c *jobExecConfig) { o(c) }
 
+// jobRlimitJSON is the historical core job wire spelling, whose resource names
+// are PascalCase. Older native libraries deserialize this shape directly.
+type jobRlimitJSON struct {
+	Resource string `json:"resource"`
+	Soft     uint64 `json:"soft"`
+	Hard     uint64 `json:"hard"`
+}
+
+// jobRlimitsJSON encodes limits with the core-compatible PascalCase resource
+// spelling while keeping the public Go API lowercase.
+func jobRlimitsJSON(limits []Rlimit) []jobRlimitJSON {
+	if limits == nil {
+		return nil
+	}
+	wire := make([]jobRlimitJSON, 0, len(limits))
+	for _, limit := range limits {
+		lower := strings.ToLower(string(limit.Resource))
+		resource := lower
+		if lower != "" {
+			resource = strings.ToUpper(lower[:1]) + lower[1:]
+		}
+		wire = append(wire, jobRlimitJSON{
+			Resource: resource,
+			Soft:     limit.Soft,
+			Hard:     limit.Hard,
+		})
+	}
+	return wire
+}
+
 // JobRlimit is a Linux resource limit, for example resource "nofile".
+//
+// Deprecated: use Rlimit.
 type JobRlimit struct {
 	Resource string `json:"resource"`
 	Soft     uint64 `json:"soft"`
 	Hard     uint64 `json:"hard"`
+}
+
+// ToRlimit converts a legacy JobRlimit into the canonical typed limit.
+func (r JobRlimit) ToRlimit() Rlimit {
+	resource, ok := normalizeRlimitResource(r.Resource)
+	if !ok {
+		resource = RlimitResource(strings.ToLower(r.Resource))
+	}
+	return Rlimit{Resource: resource, Soft: r.Soft, Hard: r.Hard}
 }
 
 // WithJobInput provides at most 64 KiB of finite input, then EOF. Larger input uses attachment writes.
@@ -137,14 +179,51 @@ func WithJobInput(data []byte) JobExecOption {
 	return jobExecOption(func(c *jobExecConfig) { c.input = &bytes; c.StdinPipe = true })
 }
 
-// WithJobRlimits sets per-command resource limits.
-func WithJobRlimits(limits ...JobRlimit) JobExecOption {
-	copy := append([]JobRlimit(nil), limits...)
+// WithJobResourceLimits sets per-command resource limits.
+func WithJobResourceLimits(limits ...Rlimit) JobExecOption {
+	copy := append([]Rlimit(nil), limits...)
 	return jobExecOption(func(c *jobExecConfig) { c.limits = copy })
 }
 
+// WithJobRlimits sets per-command resource limits.
+//
+// Deprecated: use WithJobResourceLimits.
+func WithJobRlimits(limits ...JobRlimit) JobExecOption {
+	converted := make([]Rlimit, 0, len(limits))
+	for _, limit := range limits {
+		converted = append(converted, limit.ToRlimit())
+	}
+	return WithJobResourceLimits(converted...)
+}
+
 // WithExecStdinNull closes detached pipe input after startup.
-func WithExecStdinNull() ExecOption { return func(c *ExecConfig) { c.StdinPipe = false } }
+func WithExecStdinNull() ExecOption {
+	return func(c *ExecConfig) {
+		c.StdinPipe = false
+		c.StdinBytes = nil
+	}
+}
+
+// applyJobStdinBytes maps fixed stdin bytes onto the detached job input path.
+// The core job contract accepts at most 64 KiB and no TTY.
+func applyJobStdinBytes(cfg *jobExecConfig) error {
+	if cfg.StdinBytes == nil {
+		return nil
+	}
+	if cfg.input != nil {
+		return &Error{Kind: ErrInvalidConfig, Message: "job input and fixed stdin bytes are mutually exclusive"}
+	}
+	if cfg.TTY || len(cfg.StdinBytes) > 64*1024 {
+		return &Error{
+			Kind:    ErrInvalidConfig,
+			Message: "finite detached input requires pipes and is limited to 64 KiB; use an attachment for larger input",
+		}
+	}
+	bytes := append([]byte{}, cfg.StdinBytes...)
+	cfg.input = &bytes
+	cfg.StdinPipe = false
+	return nil
+}
 
 type jobListConfig struct {
 	all    bool
@@ -236,21 +315,34 @@ func newJob(ctx context.Context, library *ffi.Library, sandbox uint64, request m
 	return j, nil
 }
 
-// ExecDetached confirms guest startup, then returns a durable job ID. The sandbox must be running.
-// SDK input defaults to retained pipes; timeout remains enforced after this call returns.
-func (s *Sandbox) ExecDetached(ctx context.Context, cmd string, args []string, opts ...JobExecOption) (*Job, error) {
-	cfg := jobExecConfig{ExecConfig: ExecConfig{StdinPipe: true}}
-	for _, opt := range opts {
-		opt.applyJob(&cfg)
-	}
+// buildJobStartOptions validates the detached configuration and builds the
+// start-request options. The caller applies all JobExecOptions first so the
+// two rlimit sources can be compared independently of option order.
+func buildJobStartOptions(cmd string, args []string, cfg *jobExecConfig) (map[string]any, error) {
 	if cfg.Timeout < 0 {
 		return nil, fmt.Errorf("job timeout must be positive")
 	}
-	options := map[string]any{"cmd": cmd, "args": args, "tty": cfg.TTY, "no_stdin": !cfg.StdinPipe, "rlimits": cfg.limits}
+	if err := applyJobStdinBytes(cfg); err != nil {
+		return nil, err
+	}
+	if cfg.ExecConfig.Rlimits != nil && cfg.limits != nil {
+		return nil, &Error{
+			Kind:    ErrInvalidConfig,
+			Message: "exec rlimits and job resource limits are mutually exclusive",
+		}
+	}
+	limits := cfg.limits
+	if limits == nil {
+		limits = cfg.ExecConfig.Rlimits
+	}
+	if err := validateRlimits(limits); err != nil {
+		return nil, err
+	}
+	options := map[string]any{"cmd": cmd, "args": args, "tty": cfg.TTY, "no_stdin": !cfg.StdinPipe, "rlimits": jobRlimitsJSON(limits)}
 	if args == nil {
 		options["args"] = []string{}
 	}
-	if cfg.limits == nil {
+	if limits == nil {
 		delete(options, "rlimits")
 	}
 	if cfg.Cwd != "" {
@@ -267,6 +359,20 @@ func (s *Sandbox) ExecDetached(ctx context.Context, cmd string, args []string, o
 	}
 	if cfg.input != nil {
 		options["input_base64"] = base64.StdEncoding.EncodeToString(*cfg.input)
+	}
+	return options, nil
+}
+
+// ExecDetached confirms guest startup, then returns a durable job ID. The sandbox must be running.
+// SDK input defaults to retained pipes; timeout remains enforced after this call returns.
+func (s *Sandbox) ExecDetached(ctx context.Context, cmd string, args []string, opts ...JobExecOption) (*Job, error) {
+	cfg := jobExecConfig{ExecConfig: ExecConfig{StdinPipe: true}}
+	for _, opt := range opts {
+		opt.applyJob(&cfg)
+	}
+	options, err := buildJobStartOptions(cmd, args, &cfg)
+	if err != nil {
+		return nil, err
 	}
 	return newJob(ctx, s.inner.Library(), s.inner.Handle(), map[string]any{"op": "start", "options": options})
 }

@@ -2,16 +2,23 @@
 title: "v0.8.5"
 sidebarTitle: "v0.8.5"
 description: "Host secret store with automatic literal storage and migration, live env/workdir and mount modifications, offline Sandboxfile checks, and faster boot and file RPCs."
-icon: "bolt"
 ---
 
-December 10, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.8.5) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.8.4...v0.8.5)
+December 11, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.8.5) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.8.4...v0.8.5)
 
 ## Highlights
 
-### Host secret store, auto-storage, and migration
+### Host secret store
 
-New local sandboxes and secret updates now store literal secret values in the host secret store instead of inline in `msb.db`. The OS credential store (`keyring`) is used by default; headless and CI hosts can opt into the owner-private file store with `"secrets": { "store": "file" }` in `config.json`, `MSB_SECRET_STORE=file`, or `managed.json`.
+New local sandboxes and secret updates now store literal secret values in the host secret store instead of inline in `msb.db`. The OS credential store (`keyring`) is used by default; headless and CI hosts can opt into the owner-private file store by setting `secrets.store` to `"file"` in `config.json`, setting `MSB_SECRET_STORE=file`, or enforcing it via `managed.json`.
+
+```json config.json
+{
+  "secrets": {
+    "store": "file"
+  }
+}
+```
 
 Manage credentials with `msb secret set` and `msb secret remove`, inspect the active store with `msb secret status` or `msb doctor`, and move existing inline secrets (or transfer secrets between stores) with `msb secret migrate`.
 
@@ -22,9 +29,9 @@ msb secret migrate --dry-run
 msb secret migrate
 ```
 
-See [Secrets](/security/secrets) and [Secret commands](/cli/secret-commands).
+See [Secrets](/security/secrets), [Secret commands](/cli/secret-commands), and [Host configuration](/configuration#secrets).
 
-### Live env/workdir and mount modifications
+### Live updates and mounts
 
 Environment variable and working-directory updates now apply live to future commands in running local sandboxes without a restart. `msb modify` and the SDKs can also add, replace, and remove mounts with `--next-start` or `--restart`.
 
@@ -41,7 +48,7 @@ Validate a Sandboxfile in CI or before creation without touching a backend or st
 msb check sandboxfile Sandboxfile
 ```
 
-### Cloud `performance` compute tier
+### Cloud `performance` tier
 
 The dedicated Cloud compute tier is renamed from `standard` to `performance` across all five SDKs (`standard` remains accepted as a compatibility alias).
 
@@ -64,3 +71,178 @@ The dedicated Cloud compute tier is renamed from `standard` to `performance` acr
 - Existing local sandboxes continue to work unchanged. Run `msb secret migrate` to move existing inline secrets into the host secret store and rebuild `msb.db`, or run `msb doctor` first to check if any remain.
 - Registry `auth.secret_name` files now require a single filename component (no path separators or traversal), no symlinks or hardlinks, and owner-only permissions (`chmod 600` on Unix).
 - If you loaded images from local archives before v0.8.2, see [Images loaded from local archives](/migrations/v0.8#images-loaded-from-local-archives).
+
+## Contributors
+
+Thank you to everyone who contributed to this release.
+
+<ul className="msb-release-contributors not-prose">
+  <li>
+    <a href="https://github.com/0xpolarzero">
+      <img src="https://avatars.githubusercontent.com/u/99199454?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@0xpolarzero</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/appcypher">
+      <img src="https://avatars.githubusercontent.com/u/20358651?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@appcypher</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/archit15singh">
+      <img src="https://avatars.githubusercontent.com/u/131599737?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@archit15singh</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/brixtonpham">
+      <img src="https://avatars.githubusercontent.com/u/117471232?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@brixtonpham</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/carlosneves0">
+      <img src="https://avatars.githubusercontent.com/u/9116538?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@carlosneves0</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/cwj2001">
+      <img src="https://avatars.githubusercontent.com/u/74065082?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@cwj2001</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/davidliudev">
+      <img src="https://avatars.githubusercontent.com/u/31893484?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@davidliudev</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/finngi">
+      <img src="https://avatars.githubusercontent.com/u/161686287?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@finngi</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/flipcyde101">
+      <img src="https://avatars.githubusercontent.com/u/169501444?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@flipcyde101</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/GoldArowana">
+      <img src="https://avatars.githubusercontent.com/u/27399349?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@GoldArowana</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/gregwebs">
+      <img src="https://avatars.githubusercontent.com/u/1183?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@gregwebs</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/jakub-bochenski">
+      <img src="https://avatars.githubusercontent.com/u/2794994?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@jakub-bochenski</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/kevinWangSheng">
+      <img src="https://avatars.githubusercontent.com/u/118158941?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@kevinWangSheng</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/lanre-ade">
+      <img src="https://avatars.githubusercontent.com/u/3422269?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@lanre-ade</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/lw-xiong">
+      <img src="https://avatars.githubusercontent.com/u/131765086?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@lw-xiong</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/magro">
+      <img src="https://avatars.githubusercontent.com/u/64285?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@magro</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/MaxonT">
+      <img src="https://avatars.githubusercontent.com/u/173550318?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@MaxonT</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/mozharovsky">
+      <img src="https://avatars.githubusercontent.com/u/6762769?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@mozharovsky</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/neurolabs">
+      <img src="https://avatars.githubusercontent.com/u/166928?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@neurolabs</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/nuri-yoo">
+      <img src="https://avatars.githubusercontent.com/u/24609760?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@nuri-yoo</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/OliBomby">
+      <img src="https://avatars.githubusercontent.com/u/17460441?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@OliBomby</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/SaladDay">
+      <img src="https://avatars.githubusercontent.com/u/92240037?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@SaladDay</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/shobhitagnihotri69">
+      <img src="https://avatars.githubusercontent.com/u/134706149?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@shobhitagnihotri69</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/TheRealSibasishBehera">
+      <img src="https://avatars.githubusercontent.com/u/95071627?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@TheRealSibasishBehera</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/toksdotdev">
+      <img src="https://avatars.githubusercontent.com/u/11903253?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@toksdotdev</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/Vishv07">
+      <img src="https://avatars.githubusercontent.com/u/37216460?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@Vishv07</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/Wh1isper">
+      <img src="https://avatars.githubusercontent.com/u/43375501?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@Wh1isper</span>
+    </a>
+  </li>
+  <li>
+    <a href="https://github.com/yashau">
+      <img src="https://avatars.githubusercontent.com/u/2152657?s=80" alt="" width="32" height="32" loading="lazy" />
+      <span>@yashau</span>
+    </a>
+  </li>
+</ul>

@@ -910,9 +910,11 @@ export class Sandbox implements AsyncDisposable {
    * Stop and start this exact persisted sandbox.
    *
    * Graceful shutdown and a ten-second convergence timeout are the defaults.
-   * A created, stopped, or crashed sandbox starts directly.
+   * A created, stopped, or crashed sandbox starts directly. `timeoutMs` must
+   * be an integer from 0 to 4294967295; other values reject with `RangeError`.
    */
   async restart(options?: RestartOptions): Promise<Sandbox> {
+    if (options?.timeoutMs !== undefined) validateTimeoutMs(options.timeoutMs, "restart");
     const raw = await withMappedErrors(() => this.inner.restart(options));
     return new Sandbox(raw, this.name);
   }
@@ -921,9 +923,12 @@ export class Sandbox implements AsyncDisposable {
    * Stop and remove this exact persisted sandbox.
    *
    * Graceful shutdown and a ten-second convergence timeout are the defaults.
-   * The identity check refuses to remove a same-name replacement.
+   * The identity check refuses to remove a same-name replacement. `timeoutMs`
+   * must be an integer from 0 to 4294967295; other values reject with
+   * `RangeError`.
    */
   async destroy(options?: DestroyOptions): Promise<void> {
+    if (options?.timeoutMs !== undefined) validateTimeoutMs(options.timeoutMs, "destroy");
     await withMappedErrors(() => this.inner.destroy(options));
   }
 

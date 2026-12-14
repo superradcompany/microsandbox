@@ -66,16 +66,6 @@ char *msb_sandbox_create(uint64_t cancel_id,
  */
 bool msb_sandbox_modify_mounts_supported(void);
 
-/**
- * Capability marker for published-port modification in the Go bindings.
- */
-bool msb_supports_port_modification(void);
-
-/**
- * Capability marker for secret policy modification in the Go bindings.
- */
-bool msb_supports_secret_policy_modification(void);
-
 char *msb_sandbox_lookup(uint64_t cancel_id,
                          const char *name,
                          unsigned char *buf,
@@ -917,11 +907,6 @@ char *msb_snapshot_import_with_base(uint64_t cancel_id,
                                     uintptr_t buf_len);
 
 /**
- * Advertise enforcement of the snapshot import byte limit.
- */
-void msb_supports_snapshot_import_budget(void);
-
-/**
  * Import an archive with group selection without changing the existing import ABI.
  */
 char *msb_snapshot_import_with_options(uint64_t cancel_id,
@@ -1084,6 +1069,46 @@ char *msb_sandbox_attach_shell(uint64_t cancel_id,
                                uintptr_t buf_len);
 
 /**
+ * Capability marker for published-port modification in the Go bindings.
+ */
+bool msb_supports_port_modification(void);
+
+/**
+ * Capability marker for secret policy modification in the Go bindings.
+ */
+bool msb_supports_secret_policy_modification(void);
+
+/**
+ * Capability marker for fixed stdin bytes in the Go bindings.
+ */
+bool msb_supports_exec_stdin_bytes(void);
+
+/**
+ * Capability marker for metrics sampling create options in the Go bindings.
+ */
+bool msb_supports_metrics_sample_options(void);
+
+/**
+ * Capability marker for attach resource limits in the Go bindings.
+ */
+bool msb_supports_attach_rlimits(void);
+
+/**
+ * Capability marker for per-exec resource limits in the Go bindings.
+ */
+bool msb_supports_exec_rlimits(void);
+
+/**
+ * Capability marker for sandbox-wide resource limits in the Go bindings.
+ */
+bool msb_supports_sandbox_rlimits(void);
+
+/**
+ * Advertise enforcement of the snapshot import byte limit.
+ */
+void msb_supports_snapshot_import_budget(void);
+
+/**
  * Creation is local configuration capture, not a remote lookup or runtime launch.
  */
 char *msb_context_create(uint64_t cancel_id,
@@ -1134,6 +1159,24 @@ char *msb_execution_result(uint64_t cancel_id,
                            const char *options,
                            unsigned char **out_ptr,
                            uintptr_t *out_len);
+
+/**
+ * List a guest directory and transfer an exact-size JSON response.
+ *
+ * Older native bundles do not export this symbol. Go selects the compact
+ * fixed-buffer `msb_fs_list` path instead, so this owned response can include
+ * metadata without shrinking the legacy entry's 1 MiB reach.
+ *
+ * # Safety
+ * `path` must point to a readable NUL-terminated string. `out_ptr` and
+ * `out_len` must point to writable slots that do not alias each other or any
+ * input. Free successful output with `msb_agent_free_bytes`.
+ */
+char *msb_fs_list_owned(uint64_t cancel_id,
+                        uint64_t handle,
+                        const char *path,
+                        unsigned char **out_ptr,
+                        uintptr_t *out_len);
 
 /**
  * Run a cancellable managed-job operation. Cancellation never terminates a job.

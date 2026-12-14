@@ -796,6 +796,33 @@ The optional `msb_snapshot_object_owned` native entry point returns an allocated
 
 The optional `msb_supports_snapshot_artifact_receivers` symbol advertises `create_artifact` and `list_dir` operations that return retained checkpoint receivers. General snapshot-object dispatch predates those operations and is not sufficient evidence of support. New Go clients select the retained producer only when the marker and receiver entry points exist; older libraries continue through the existing capture/list ABI. This routing is selected before dispatch and never retries capture after a native error or uncertain outcome. Results from legacy producers retain their existing operations; new exact-receiver spawn/removal methods report unsupported when no receiver was returned. Existing symbols, older Go callers, snapshot bytes and runtime protocols remain unchanged.
 
+## Go SDK option capability markers
+
+Go SDK option support is selected by symbol presence, not by version comparison. The bundled native library exports one `msb_supports_*` symbol per caller-supplied option group, and the Go provider trampolines probe them with `dlsym` on the selected provider table. A marker that is absent means the loaded provider predates that option, not that the provider is generally incompatible.
+
+Every option that requires a marker is checked against it:
+
+- Fixed exec stdin bytes (`ExecOptions.StdinB64` across exec, exec-default, exec-stream, and exec-default-stream) require `msb_supports_exec_stdin_bytes`. The check runs before other native work such as configured-shell lookup.
+- Metrics sampling create options (`MetricsSampleIntervalMs` or `DisableMetricsSample`) require `msb_supports_metrics_sample_options`.
+- Attach rlimits (`AttachOptions.Rlimits` across attach and attach-default) require `msb_supports_attach_rlimits`.
+- Per-exec rlimits (`ExecOptions.Rlimits` across exec, exec-default, exec-stream, and exec-default-stream) require `msb_supports_exec_rlimits`.
+- Sandbox-wide rlimits (`CreateOptions.Rlimits`) require `msb_supports_sandbox_rlimits` on create. Connect-or-create refuses them earlier as an invalid configuration, before the marker is consulted, because an existing sandbox cannot adopt new limits. Creation-progress helpers probe the same marker before opening a progress handle.
+- Published-port modification (port and port-removal entries in a modify patch, including tracked resize operations) requires `msb_supports_port_modification`.
+- Secret policy modification requires `msb_supports_secret_policy_modification`.
+- Snapshot import budget admission (a maximum import size on load, including group and retained-receiver load paths) requires `msb_supports_snapshot_import_budget`.
+
+When a marker is missing, the call is refused before dispatch or any side effect rather than silently dropping the option: a provider that cannot honor a requested limit or mode must not accept the call and apply the default instead. The reportable result differs by probe. The exec-stdin, metrics-sampling, attach-rlimit, exec-rlimit, sandbox-rlimit, and snapshot-import-budget checks return the typed unsupported-operation kind. The published-port and secret-policy probes instead return an update-required error through their existing path, which modify returns directly and tracked resize operations wrap.
+
+Calls that do not use these options remain supported against older providers through their existing entry points. Older Go callers against a newer provider are likewise unaffected; the extra marker symbols are unused by them, and every existing symbol keeps its signature and behavior.
+
+## Go SDK filesystem metadata
+
+`FsEntry` gained `UID`, `GID`, `AccessTime` and `ModTime`. `FsStat` gained `Kind`, `UID`, `GID`, `Readonly`, `AccessTime` and `CreateTime`; `IsDir` already existed. Adding fields to these Go structs breaks unkeyed (positional) composite literals: existing callers that spelled every field positionally no longer compile and must switch to keyed fields such as `FsEntry{Path: ..., Kind: ...}`. Existing field names and types are unchanged, and keyed literals that set only the old fields remain valid.
+
+`msb_fs_list` keeps its compact payload and its reach for older Go SDKs: each entry carries only path, kind, size and mode, so directories that fit an older caller's 1 MiB buffer still list successfully. The optional `msb_fs_list_owned` native entry point returns exact-size Rust-owned JSON containing the full metadata. It is selected by symbol presence, released through the existing `msb_agent_free_bytes` function, and adds no runtime protocol, catalog or archive format requirement.
+
+A new Go SDK loaded against an older native bundle that lacks `msb_fs_list_owned` falls back to the compact `msb_fs_list` response for `List` and reports zero values for the `FsEntry` fields that response omits. `Stat` is unaffected by the list fallback: `msb_fs_stat` stays a fixed-buffer entry point, older decoders ignore its additional keys, and only fields absent from an older `msb_fs_stat` payload read as zero.
+
 ## CLI configuration proxy input
 
 The additive `network.proxy` file field (or unwrapped `proxy` in `--net-conf`) accepts the existing CLI proxy URL protocols and optional protocol-specific authentication. Endpoint and authentication replace as one value across file layers; explicit proxy flags replace that complete value too. SOCKS5 passwords remain destination environment references and use the existing resolver. Parsing files does not read them, and literal password fields are rejected.
@@ -1108,3 +1135,9 @@ Cross-version behavior: no SQLite migration, launch JSON change, or agent protoc
 Remote snapshot requests add optional `group` on `CloudSnapshotSpec`, optional `sandbox_id` for group appends, optional `disk_size_mib` on `CloudSandboxResources`, and `/snapshot-groups` endpoints. Flat captures still send `sandbox_id` and omit `group`. Default restores omit `disk_size_mib`. Older servers keep handling both unchanged.
 
 Group operations and explicit restore `disk_size_mib` require a supporting server. Older servers reject unknown routes, `group`, `disk_size_mib`, or a missing `sandbox_id` with HTTP `4xx` errors. Clients do not fall back to flat captures or drop `disk_size_mib`. New response fields (`group`, `storage_bytes`, `head_update`) default to absent against older servers. Go and Node native group-inspection responses keep numeric local source sandbox IDs for older SDKs while newer SDK readers accept both numeric and string IDs. Local snapshot catalogs, archives, launch contracts, and guest protocols do not change.
+
+## Active foreground command in `active_config`
+
+`SandboxConfig::active_foreground_command` is an optional, additive field (`#[serde(default, skip_serializing_if = "Option::is_none")]`) written only to a running sandbox's `active_config` via `clone_for_active_persistence()` so `msb status` / `msb ps` displays the one-shot foreground command launched by `msb run`.
+
+`clone_for_persistence()` strips `active_foreground_command`, so durable `config` rows, snapshot saved configs, forks/branches, and default `msb exec` command resolution remain unchanged. Older readers deserialize `SandboxConfig` without `deny_unknown_fields`, so they ignore `active_foreground_command` and fall back to `spec.runtime.cmd` (or omit it if they rewrite `active_config` during a live modify). No SQLite schema migration, wire protocol, or launch contract changes.

@@ -55,6 +55,10 @@ msb exec devbox -- python -c "print('hello')"
 
 # Publish on all IPv4 host interfaces instead of the default 127.0.0.1
 msb run --name public-api -p 0.0.0.0:8000:8000 python
+
+# Stream a stdio protocol over piped stdin/stdout (such as an ACP agent launched by an IDE)
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
+  | msb run --from-snapshot agent-ready --stream -- acp
 ```
 </CodeGroup>
 
@@ -95,6 +99,7 @@ Common flags:
 | `-d`, `--detach` | Run the resolved image command in the background and print the sandbox name |
 | `--no-tty` | Disable PTY allocation and run non-interactively |
 | `--no-stdin` | Leave host input untouched and give the command EOF; disables automatic terminal mode and conflicts with `--tty` |
+| `--stream` | Forward stdin and flush output incrementally without a PTY; requires piped stdin or `--no-stdin`, conflicts with `--tty` and `--detach`, and is unsupported for init-owned workloads (use `msb exec --stream` instead) |
 | `--replace` | Replace an existing sandbox with the same name |
 | `--no-net` | Disable network access |
 | `--deployment-profile` | Select `single-tenant` or `multi-tenant` host-runtime isolation; managed backends may override it |
@@ -349,13 +354,17 @@ msb create --replace-with-timeout 0 python --name worker    # SIGKILL immediatel
 
 ## msb snap restore
 
-This deprecated interface restores into a new sandbox using its existing 0.7.x grammar and flags. Use [create/run with `--from-snapshot`](#start-from-a-snapshot) for the canonical local launch workflow. Disk snapshots boot fresh; full snapshots resume execution. Cloud supports the existing disk restore path. Use `msb exec` to run new commands. The existing `msb restore`, `msb sandbox restore`, and `msb sbx restore` forms accept the same legacy flags.
+This deprecated interface restores into a new sandbox using its existing 0.7.x grammar and flags. Use [create/run with `--from-snapshot`](#start-from-a-snapshot) for the canonical local launch workflow. Disk snapshots boot fresh; full snapshots resume execution. Cloud supports the existing disk restore path. Use `msb exec` to run new commands, or pass `--stream -- COMMAND` to stream one command right after restore. The existing `msb restore`, `msb sandbox restore`, and `msb sbx restore` forms accept the same legacy flags.
 
 <CodeGroup>
 ```bash Shell
 msb snap restore devbox:ready --name worker --cow-mem
 msb exec worker -- echo hello
 msb snap restore ./saved.msb --name disk-copy --disk-only
+
+# Stream a stdio protocol after restore over piped stdin/stdout (e.g., launched by an IDE)
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
+  | msb snap restore agent:ready --name agent --stream -- acp
 ```
 </CodeGroup>
 
@@ -389,12 +398,14 @@ msb snap restore ./saved.msb --name disk-copy --disk-only
 | `--max-duration` | Destination sandbox lifetime bound, e.g. `10m` |
 | `--idle-timeout` | Destination inactivity bound, e.g. `2m` |
 | `-q`, `--quiet` | Hide progress, but not unavailable-resource warnings |
+| `--stream` | Run the command after `--` in the restored sandbox, forwarding stdin and flushing output incrementally without a PTY; requires a command and piped stdin or `--no-stdin` |
+| `--no-stdin` | Give the streamed command EOF and leave host input untouched; requires `--stream` |
 
 Progress is shown by default. Memory preparation has no fixed timeout and does not consume the activation timeout.
 
 Full restore must keep captured CPU and memory settings and cannot apply a guest security profile. Use `--disk-only` to change them.
 
-Network flags replace the destination policy. `--net-rule` requires `--net-default` or `--no-net`; omitting all policy flags keeps configured defaults. Restore requires a new name and does not accept a startup command.
+Network flags replace the destination policy. `--net-rule` requires `--net-default` or `--no-net`; omitting all policy flags keeps configured defaults. Restore requires a new name. It runs a command only with `--stream`. The restored sandbox keeps running after the streamed command exits, and `msb` exits with the command's exit code.
 
 Supply host resources explicitly when restoring or forking. `-v /host/path:/guest/path` maps a host directory; `-v /guest/path` selects a private captured disk.
 
@@ -979,7 +990,7 @@ msb ps --format json      # JSON output
 | `--format` | Output format (`json`) |
 | `-q`, `--quiet` | Show only sandbox names |
 
-`CPUS` and `MEM` show current allocation / maximum resize capacity. For measured usage, use [`msb metrics`](#msb-metrics).
+For local sandboxes, the `COMMAND` column and the JSON `command` field show the command a running sandbox was launched with, including arguments passed after `--`. Both outputs show `-` when command details are unavailable (such as for cloud sandboxes or sandboxes without a configured command). `CPUS` and `MEM` show current allocation / maximum resize capacity. For measured usage, use [`msb metrics`](#msb-metrics).
 
 <span id="msb-sandbox-metrics" />
 

@@ -210,7 +210,9 @@ async fn run_new(
     let exec_opts = ExecOpts::parse(&args)?;
     let launch_started_at = chrono::Utc::now();
     let resolved = sandbox_config::resolve(&args.sandbox.config)?;
-    let builder = resolved.apply(common::selected_context()?.sandboxes().builder(&name))?;
+    let context = common::selected_context()?;
+    let is_local = context.as_local().is_some();
+    let builder = resolved.apply(context.sandboxes().builder(&name))?;
     let (builder, display_label) = args
         .snapshot
         .apply(&resolved, args.image.as_deref(), builder)
@@ -257,9 +259,19 @@ async fn run_new(
     }
 
     display.finish();
-    let sandbox = task
-        .await
-        .map_err(|e| anyhow::anyhow!("create task panicked: {e}"))??;
+    let sandbox = match task.await {
+        Ok(Ok(sandbox)) => sandbox,
+        Ok(Err(e)) => {
+            return Err(common::render_create_sandbox_error(
+                is_local,
+                e,
+                &name,
+                is_named,
+                &args.sandbox,
+            ));
+        }
+        Err(e) => return Err(anyhow::anyhow!("create task panicked: {e}")),
+    };
 
     common::display_restore_warnings(&sandbox).await;
 
@@ -285,7 +297,7 @@ async fn run_new(
             }
             super::finish_stopped_memory_cleanup().await;
             anyhow::bail!(
-                "`--stream` is not supported for init-owned workloads; pass `--init none` or run the command with `msb exec --stream`"
+                "`--stream` is not supported for init-owned workloads; start the sandbox and run the command with `msb exec --stream`"
             );
         }
         let observe = observe_init_owned_workload(&sandbox, launch_started_at);

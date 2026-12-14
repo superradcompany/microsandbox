@@ -405,7 +405,7 @@ Fetch the latest failure message, or `nil` when none is available.
 func (s *Sandbox) Config(ctx context.Context) (*SandboxConfigInspection, error)
 ```
 
-Fetch a fresh `SandboxConfigInspection` without starting the sandbox. Read `Kind`, `Name`, `Spec.Runtime`, `Unavailable` and `Redacted`; `Spec.Image` retains the backend-specific JSON source shape. This is not a creation `SandboxConfig`. Some persisted settings require restart to apply. See [inspection result shapes](/migrations/v0.8#configuration-result-shape).
+Fetch a fresh `SandboxConfigInspection` without starting the sandbox. Read `Kind`, `Name`, `Spec.Runtime`, `Unavailable` and `Redacted`; `Spec.Image` retains the backend-specific JSON source shape. Use `Spec.RlimitValues()` for typed resource limits; the raw `Spec.Rlimits` maps are deprecated. This is not a creation `SandboxConfig`. Some persisted settings require restart to apply. See [inspection result shapes](/migrations/v0.8#configuration-result-shape).
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">Name()</span>
 
@@ -1816,6 +1816,65 @@ Stop the sandbox after this much wall-clock time without exec activity. Zero mea
   </div>
 </div>
 
+#### <span className="msb-recv"></span><span className="msb-hn">WithMetricsSampleInterval()</span>
+
+```go
+func WithMetricsSampleInterval(interval time.Duration) SandboxOption
+```
+
+Override per-sandbox metrics sampling. Zero disables sampling, matching the core `NonZero` mapping. A positive interval must be a whole number of milliseconds; fractional milliseconds and negative values return `ErrInvalidConfig`. A positive interval combined with `WithDisableMetricsSample` is also invalid.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>interval</code><span className="msb-type">time.Duration</span></div>
+    <div className="msb-param-desc">Sampling interval; zero disables sampling.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithDisableMetricsSample()</span>
+
+```go
+func WithDisableMetricsSample() SandboxOption
+```
+
+Force-disable per-sandbox metrics sampling. Applying this option clears any earlier sampling interval, so the last metrics-sampling option wins. A direct `SandboxConfig` literal with both a positive `MetricsSampleInterval` and `DisableMetricsSample` is rejected with `ErrInvalidConfig`.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithSandboxRlimits()</span>
+
+```go
+func WithSandboxRlimits(limits ...Rlimit) SandboxOption
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "limited",
+    m.WithImage("alpine"),
+    m.WithSandboxRlimits(m.Rlimit{Resource: m.RlimitCore, Soft: 0, Hard: 0}),
+)
+```
+
+</Accordion>
+
+Set sandbox-wide resource limits. The slice is copied, each call replaces the previous limits, and calling it with no arguments clears them. Limits apply to every process in the sandbox, including agentd PID 1, before filesystem mounts and networking start. They are persisted with the sandbox and readable through [`RlimitValues`](#sandboxinspectionspec-rlimitvalues).
+
+These limits constrain the control plane, not only user workloads. Resource values that are too small can make the sandbox untrivable or kill agentd; take particular care with `cpu`, `nofile`, `nproc`, `as`, `data`, `stack`, and `fsize`. Go does not clamp or reject these resources.
+
+`ConnectOrCreateSandbox` and `Sandboxes.ConnectOrCreate` reject non-empty limits with `ErrInvalidConfig` before dispatch, because the existing-sandbox and concurrent-creator branches would ignore them. Use `CreateSandbox`, or inspect and re-create explicitly.
+
+Duplicate resources are not rejected by Go or the core builder. They fail later during agentd boot rather than running with ambiguous limits. With `WithReplace`, the old sandbox may already be removed before that failure, so do not rely on duplicate validation when replacing.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>limits</code><span className="msb-type">...Rlimit</span></div>
+    <div className="msb-param-desc">Sandbox-wide resource limits.</div>
+  </div>
+</div>
+
 #### <span className="msb-recv"></span><span className="msb-hn">WithRegistryAuth()</span>
 
 ```go
@@ -2221,6 +2280,23 @@ Set the key sequence that detaches from the session without stopping it. Uses Do
   <div className="msb-param">
     <div className="msb-param-key"><code>keys</code><span className="msb-type">string</span></div>
     <div className="msb-param-desc">Detach key sequence.</div>
+  </div>
+</div>
+
+#### <span className="msb-hn">WithAttachRlimits()</span>
+
+```go
+func WithAttachRlimits(limits ...Rlimit) AttachOption
+```
+
+Set resource limits for the attached session. The slice is copied. Every limit must name a known [`RlimitResource`](/sdk/go/execution#rlimitresource), and `Soft` must not exceed `Hard`; otherwise the call returns `ErrInvalidConfig` before dispatch. `Attach` and `AttachShell` keep their existing signatures; use `AttachWith` or `AttachDefault` to supply limits.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>limits</code><span className="msb-type">...Rlimit</span></div>
+    <div className="msb-param-desc">Resource limits applied to the session.</div>
   </div>
 </div>
 
@@ -2852,6 +2928,7 @@ The full configuration of a sandbox. Most callers build a sandbox via `CreateSan
 | PullPolicy | [`PullPolicy`](#pullpolicy) | Image pull behavior |
 | MaxDuration | `time.Duration` | Maximum sandbox lifetime |
 | IdleTimeout | `time.Duration` | Idle timeout |
+| Rlimits | [`[]Rlimit`](/sdk/go/execution#rlimit) | Sandbox-wide resource limits, including agentd PID 1 |
 | RegistryAuth | [`*RegistryAuth`](#registryauth) | Private registry credentials |
 | Ports | `map[uint16]uint16` | Host to guest TCP port mappings |
 | PortsUDP | `map[uint16]uint16` | Host to guest UDP port mappings |
@@ -2952,6 +3029,7 @@ Configures a single [`AttachWith`](#sb-attachwith) call. Most callers set fields
 | `User` | `string` | Guest user (UID or name, optionally `user:group`); defaults to the sandbox user |
 | `Env` | `map[string]string` | Environment variables merged on top of the sandbox env |
 | `DetachKeys` | `string` | Detach key sequence; defaults to `ctrl-]` |
+| `Rlimits` | `[]Rlimit` | Resource limits for the session |
 
 ### AttachOption
 
@@ -2985,6 +3063,7 @@ Point-in-time resource usage snapshot.
 | UpperFreeBytes | `*uint64` | Guest-visible OCI upper filesystem free bytes when the protected reporter is available and fresh |
 | UpperHostAllocatedBytes | `*uint64` | Host-allocated bytes for the writable OCI upper image when available |
 | Uptime | `time.Duration` | Time since the sandbox was created |
+| Timestamp | `time.Time` | Sample time. Zero when an older native library does not report a timestamp |
 
 ### SandboxStopResult
 
