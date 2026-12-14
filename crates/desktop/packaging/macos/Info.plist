@@ -3,7 +3,7 @@
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>microsandbox-desktop</string>
 <key>CFBundleIdentifier</key><string>dev.microsandbox.desktop</string>
-<key>CFBundleName</key><string>Microsandbox Preview</string>
+<key>CFBundleName</key><string>Microsandbox</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>NSHighResolutionCapable</key><true/>

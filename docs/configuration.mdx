@@ -181,7 +181,7 @@ On Windows, the default `home` is `%USERPROFILE%\.microsandbox`. JSON strings ca
 | `logs` | `{home}/logs` | Sandbox logs |
 | `secrets` | `{home}/secrets` | Secrets. Registry secrets live under `secrets/registries/` |
 
-Runtime path settings are captured during local backend construction, with managed paths taking precedence. Existing backend handles keep their settings until replaced.
+Runtime path settings are captured during local backend construction, with managed paths taking precedence. Existing backend handles keep their settings until replaced. Rust configuration editors can inspect `LocalBackend::managed_config()` for the captured sparse managed patch. Key presence, including explicit `null` and values equal to user defaults, identifies administrator-owned settings that should be read-only. Use `LocalBackend::config()` for their effective values. Do not display or log the entire managed patch because it can contain credential configuration.
 
 ### Rust SDK path helpers
 

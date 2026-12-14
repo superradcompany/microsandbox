@@ -70,7 +70,7 @@ jobs:
       - name: Refresh Cargo.lock
         env:
           MSB_HOME: ${{ runner.temp }}/msb-release-bump
-        run: cargo check --workspace
+        run: cargo check --workspace --exclude microsandbox-desktop
 
       - name: Refresh npm lockfile
         working-directory: sdk/node-ts

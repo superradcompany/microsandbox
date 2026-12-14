@@ -4,8 +4,24 @@ use std::sync::OnceLock;
 
 use iced::{Color, Font, Theme};
 
-/// Bundled Geist family used for interface text.
-pub(crate) const FONT: Font = Font::with_name("Geist");
+/// macOS system UI family at medium weight for legible labels and controls.
+#[cfg(target_os = "macos")]
+pub(crate) const FONT: Font = Font {
+    weight: iced::font::Weight::Medium,
+    ..Font::with_name(".SF NS")
+};
+/// Windows system UI family at medium weight, resolved from installed fonts.
+#[cfg(target_os = "windows")]
+pub(crate) const FONT: Font = Font {
+    weight: iced::font::Weight::Medium,
+    ..Font::with_name("Segoe UI")
+};
+/// Bundled interface family, requesting medium weight on other platforms.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) const FONT: Font = Font {
+    weight: iced::font::Weight::Medium,
+    ..Font::with_name("Geist")
+};
 /// Bundled Geist Mono family used for commands and file content.
 pub(crate) const MONO_FONT: Font = Font::with_name("Geist Mono");
 
@@ -47,8 +63,8 @@ pub(crate) fn colors(dark: bool) -> Colors {
             bg: rgb(0x000000),
             soft: rgb(0x111114),
             line: rgb(0x24242a),
-            ink: rgb(0xf2f0f7),
-            muted: rgb(0x9c96a8),
+            ink: rgb(0xffffff),
+            muted: rgb(0xb3b3b3),
             sel: rgb(0x1c1c22),
             accent: rgb(0xc49dff),
             tint: rgb(0x2a1f3a),
@@ -93,4 +109,12 @@ pub(crate) fn theme(dark: bool) -> Theme {
             )
         })
         .clone()
+}
+
+/// Scale interface typography independently of window geometry and control spacing.
+///
+/// Existing 11–13 pixel text roles resolve to 13–15 pixels. Inputs, dropdowns,
+/// console text, and labels share this scale so their baselines remain consistent.
+pub(crate) fn text_size(base: u32) -> f32 {
+    (base as f32 * 1.15).round()
 }

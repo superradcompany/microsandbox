@@ -5,7 +5,6 @@ use iced::{Fill, alignment};
 
 use crate::app::{App, Message, Page};
 use crate::components::{ButtonKind, View, btn, icon_button, line, muted, section, strong, txt};
-use crate::domain::Status;
 use crate::theme::Colors;
 
 //--------------------------------------------------------------------------------------------------
@@ -27,23 +26,8 @@ impl App {
         };
         let resources = row![
             stat("Image", &b.image),
-            stat(
-                "CPU",
-                if b.status == Status::Running {
-                    "2.4%"
-                } else {
-                    "—"
-                }
-            ),
-            stat(
-                "Memory",
-                match b.status {
-                    Status::Running => "384 MB",
-                    Status::Paused => "Unavailable",
-                    Status::Stopped => "—",
-                }
-            ),
-            stat("Disk", "128 MB")
+            stat("CPU limit", &b.cpus.to_string()),
+            stat("Memory limit", &format!("{} MiB", b.memory)),
         ]
         .spacing(20);
         let access_row = |label: &str, value: String| -> View<'_> {
@@ -56,11 +40,11 @@ impl App {
             access_row("Internet", b.network.to_string()),
             access_row(
                 "Host folders",
-                if b.shared { "1 shared" } else { "None" }.into()
+                if b.shared { "Configured" } else { "None" }.into()
             ),
             access_row(
                 "Credentials",
-                if b.secret { "1 connected" } else { "None" }.into()
+                if b.secret { "Configured" } else { "None" }.into()
             )
         ]
         .spacing(12);
@@ -68,18 +52,18 @@ impl App {
         for (i, event) in b.events.iter().take(3).enumerate() {
             events = events.push(
                 container(
-                    row![
-                        txt(event, 12).width(Fill),
-                        muted(["Just now", "12m ago", "35m ago"][i], 11, c)
-                    ]
-                    .spacing(12)
-                    .align_y(alignment::Vertical::Center),
+                    row![txt(event, 12).width(Fill), muted("", 11, c)]
+                        .spacing(12)
+                        .align_y(alignment::Vertical::Center),
                 )
                 .padding([6, 0]),
             );
             if i + 1 < b.events.len().min(3) {
                 events = events.push(line(c));
             }
+        }
+        if b.events.is_empty() {
+            events = events.push(muted("No activity in this session.", 12, c));
         }
         column![
             section("Resources", None, resources, c),

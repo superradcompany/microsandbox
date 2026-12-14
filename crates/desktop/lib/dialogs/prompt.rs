@@ -15,7 +15,7 @@ use crate::theme::{Colors, MONO_FONT};
 impl App {
     /// Build the shared single-value form and submission footer.
     ///
-    /// The frame routes Save, Fork, Restore, NewFile, Port, and Image here; `NewFile`
+    /// The frame routes Save, Fork, Restore, NewFile, NewVolume, Port, and Image here; `NewFile`
     /// uses the compact workspace layout.
     pub(crate) fn prompt_dialog(&self, dialog: Dialog, c: Colors) -> (View<'_>, View<'_>) {
         let (note, label, action) = match dialog {
@@ -34,18 +34,25 @@ impl App {
                 "New sandbox name",
                 "Restore sandbox",
             ),
+            Dialog::NewVolume => (
+                "Reusable storage for sandbox files.",
+                "Name",
+                "Create volume",
+            ),
             Dialog::NewFile => ("Create a file in /workspace.", "Filename", "Create file"),
             Dialog::Port => ("Only this device can connect.", "Sandbox port", "Add port"),
             _ => (
-                "Docker Hub, GHCR, or a private registry.",
+                "Enter a registry image, such as alpine:3.22.",
                 "Image reference",
-                "Add image",
+                "Pull image",
             ),
         };
         let input = field(
             c,
             if dialog == Dialog::NewFile {
                 "notes.md"
+            } else if dialog == Dialog::NewVolume {
+                "package-cache"
             } else {
                 ""
             },
@@ -55,7 +62,7 @@ impl App {
         .on_input(Message::Name)
         .on_submit(Message::Apply)
         .padding([10, 12])
-        .size(13)
+        .size(crate::theme::text_size(13))
         .style(move |_, state| input_style(c, state));
         let mut body = if dialog == Dialog::NewFile {
             column![
@@ -103,7 +110,47 @@ impl App {
             row![
                 push(),
                 btn("Cancel", "", Some(Message::Close), ButtonKind::Quiet, c),
-                btn(action, "", Some(Message::Apply), ButtonKind::Primary, c)
+                btn(
+                    action,
+                    "",
+                    (!self.busy
+                        && (!matches!(dialog, Dialog::NewFile | Dialog::Save | Dialog::Fork)
+                            || self.guest_available()))
+                    .then_some(Message::Apply),
+                    ButtonKind::Primary,
+                    c
+                )
+            ]
+            .spacing(8)
+            .into(),
+        )
+    }
+}
+
+impl App {
+    /// Confirm the immutable image reference before removing its local cache entry.
+    pub(crate) fn remove_image_dialog(&self, c: Colors) -> (View<'_>, View<'_>) {
+        (
+            column![
+                strong(&self.name, 13),
+                muted(
+                    "Remove this cached image from this device. Images in use cannot be deleted.",
+                    12,
+                    c
+                )
+            ]
+            .spacing(8)
+            .into(),
+            row![
+                push(),
+                btn("Cancel", "", Some(Message::Close), ButtonKind::Quiet, c),
+                btn(
+                    "Delete image",
+                    "",
+                    (!self.busy).then_some(Message::Apply),
+                    ButtonKind::Secondary,
+                    c
+                )
             ]
             .spacing(8)
             .into(),

@@ -1,6 +1,9 @@
 //! Consistent form field styling.
 
-use iced::Border;
+use iced::widget::{container, row};
+use iced::{Border, Fill, alignment};
+
+use super::{View, hint, icon, muted};
 
 use crate::app::Message;
 use crate::theme::{Colors, rgb};
@@ -47,6 +50,31 @@ pub(crate) fn field<'a>(
 ) -> iced::widget::TextInput<'a, Message> {
     iced::widget::text_input(placeholder, value)
         .padding(8)
-        .size(13)
+        .size(crate::theme::text_size(13))
         .style(move |_, state| input_style(c, state))
+}
+
+/// Present a restricted value as text, with no input border, caret, or focus target.
+///
+/// A neutral lock identifies administrator ownership. Unavailable settings use a help
+/// icon instead, so a policy-read failure is never presented as an administrator choice.
+pub(crate) fn locked_value<'a>(value: &str, managed: bool, c: Colors) -> View<'a> {
+    hint(
+        container(
+            row![
+                icon(if managed { "lock" } else { "circle-help" }, c.muted, 14),
+                muted(value, 13, c),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+        )
+        .width(Fill)
+        .padding(8),
+        if managed {
+            "Set by administrator. This value cannot be changed here."
+        } else {
+            "Unavailable until administrator settings can be verified."
+        },
+        c,
+    )
 }

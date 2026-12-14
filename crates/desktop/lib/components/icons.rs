@@ -31,7 +31,10 @@ pub(crate) fn brand_mark<'a>(c: Colors) -> View<'a> {
 /// Unknown names fall back to the box icon.
 pub(crate) fn icon<'a>(name: &str, color: Color, size: u32) -> View<'a> {
     let bytes: &'static [u8] = match name {
+        "download" => asset!("download.svg"),
+        "trash-2" => asset!("trash-2.svg"),
         "arrow-left" => asset!("arrow-left.svg"),
+        "arrow-up" => asset!("arrow-up.svg"),
         "arrow-right" => asset!("arrow-right.svg"),
         "box" => asset!("box.svg"),
         "camera" => asset!("camera.svg"),
@@ -51,6 +54,7 @@ pub(crate) fn icon<'a>(name: &str, color: Color, size: u32) -> View<'a> {
         "globe" => asset!("globe.svg"),
         "hard-drive" => asset!("hard-drive.svg"),
         "key-round" => asset!("key-round.svg"),
+        "lock" => asset!("lock.svg"),
         "laptop" => asset!("laptop.svg"),
         "layers" => asset!("layers.svg"),
         "monitor" => asset!("monitor.svg"),

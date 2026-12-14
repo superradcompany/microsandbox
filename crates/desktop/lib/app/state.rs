@@ -2,16 +2,42 @@
 
 use iced::{Task, Theme, widget::text_editor};
 
-use super::{Appearance, ClosePref, Dialog, Message, Page};
-use crate::domain::{Network, Sandbox, Status, StatusFilter};
+use super::{Appearance, Dialog, Message, Page};
+use crate::domain::{Network, Sandbox, Status, StatusFilter, VolumeStorage, VolumeSummary};
+use crate::runtime::Runtime;
 use crate::{preview, theme};
 
 /// Session state shared by the update loop and read-only views.
 pub(crate) struct App {
+    /// Shared process ownership, absent in model-only test sessions.
+    pub(crate) instance: Option<std::sync::Arc<crate::instance::Instance>>,
+    /// Explicit design-only mode, never an automatic runtime fallback.
+    pub(crate) preview: bool,
+    /// Example administrator-owned controls, available only in the design preview.
+    pub(crate) preview_managed: bool,
+    /// Connected local service, unavailable until discovery completes.
+    pub(crate) runtime: Option<Runtime>,
+    /// Whether an operation owns the current UI action slot.
+    pub(crate) busy: bool,
+    /// Completed and total files in an independent download batch.
+    pub(crate) downloading: Option<(usize, usize)>,
+    /// Latest operation stage reported by the runtime.
+    pub(crate) progress: Option<crate::runtime::OperationProgress>,
+    /// Animation position for operations without measurable totals.
+    pub(crate) progress_tick: u16,
+    /// Whether a background catalog read is in flight.
+    pub(crate) polling: bool,
+    /// Generation used to discard reads started before a foreground operation.
+    pub(crate) catalog_generation: u64,
+    /// Latest catalog read failure; stale state must not enable guest controls.
+    pub(crate) catalog_error: Option<String>,
+    /// Current connection status or discovery error.
+    pub(crate) connection: String,
+
     // Preview data and selection.
-    /// Non-empty collection of session sandboxes.
+    /// Sandbox catalog; empty before connection or when no sandboxes exist.
     pub(crate) boxes: Vec<Sandbox>,
-    /// Index of the sandbox shown by detail pages; must index `boxes`.
+    /// Selected catalog index; detail views require a nonempty catalog.
     pub(crate) selected: usize,
 
     // Navigation and session preferences.
@@ -65,18 +91,67 @@ pub(crate) struct App {
     pub(crate) command: String,
     /// Editable draft of the file opened in the current file dialog.
     pub(crate) editor: text_editor::Content,
-    /// Session library entries as image reference, description, and display-size tuples.
+    /// Persistent volume metadata.
+    pub(crate) volumes: Vec<VolumeSummary>,
+    /// Independently loaded volume browser, absent on the catalog page.
+    pub(crate) volume_browser: Option<super::volumes::VolumeBrowser>,
+    /// Monotonic request token used to discard late filesystem responses.
+    pub(crate) volume_generation: u64,
+    /// Cached image references, platform descriptions, and sizes.
     pub(crate) images: Vec<(String, String, String)>,
-    /// Illustrative close preference; the preview does not enforce it.
-    pub(crate) close_pref: ClosePref,
+    /// Global configuration draft, independent of the active sandbox.
+    pub(crate) settings: super::SettingsDraft,
+    /// Whether advanced configuration controls are expanded.
+    pub(crate) settings_advanced: bool,
+    /// Whether storage paths are expanded in Settings.
+    pub(crate) settings_folders: bool,
+    /// Whether a configuration/policy observation is pending.
+    pub(crate) settings_observing: bool,
+    /// Fail-closed settings state when current policy cannot be verified.
+    pub(crate) settings_policy_error: Option<String>,
 }
 
 impl App {
-    /// Create a fresh sample session and request the operating system's current theme.
+    /// Start a live session, or an explicitly requested design preview.
     pub(crate) fn new() -> (Self, Task<Message>) {
-        let boxes = preview::sandboxes();
+        let managed = std::env::args().any(|arg| arg == "--preview-managed");
+        let preview = managed || std::env::args().any(|arg| arg == "--preview");
+        let (mut app, task) = Self::session(preview);
+        if managed {
+            app.preview_managed = true;
+            app.page = Page::Settings;
+            app.settings = super::SettingsDraft::new(preview::managed_settings());
+            app.connection = "Design preview · Example administrator settings".into();
+        }
+        (app, task)
+    }
+
+    /// Initialize either an explicit design preview or a real local session.
+    pub(crate) fn session(preview: bool) -> (Self, Task<Message>) {
+        let boxes = if preview {
+            preview::sandboxes()
+        } else {
+            vec![]
+        };
         (
             Self {
+                instance: None,
+                preview,
+                preview_managed: false,
+                runtime: None,
+                busy: !preview,
+                downloading: None,
+                polling: false,
+                progress: None,
+                progress_tick: 0,
+                catalog_generation: 0,
+                catalog_error: None,
+                connection: if preview {
+                    "Design preview · Sample data"
+                } else {
+                    "Connecting to local runtime…"
+                }
+                .into(),
                 boxes,
                 selected: 0,
                 page: Page::Sandboxes,
@@ -102,10 +177,36 @@ impl App {
                 status_filter: StatusFilter::All,
                 command: String::new(),
                 editor: text_editor::Content::new(),
-                images: preview::images(),
-                close_pref: ClosePref::Keep,
+                volumes: if preview {
+                    vec![VolumeSummary {
+                        name: "package-cache".into(),
+                        used_bytes: 248 * 1024 * 1024,
+                        storage: VolumeStorage::Directory,
+                        capacity_bytes: None,
+                    }]
+                } else {
+                    vec![]
+                },
+                volume_browser: None,
+                volume_generation: 0,
+                images: if preview { preview::images() } else { vec![] },
+                settings: super::SettingsDraft::new(Default::default()),
+                settings_advanced: false,
+                settings_folders: false,
+                settings_observing: false,
+                settings_policy_error: None,
             },
-            iced::system::theme().map(Message::SystemTheme),
+            Task::batch([
+                iced::system::theme().map(Message::SystemTheme),
+                if preview {
+                    Task::none()
+                } else {
+                    Task::perform(
+                        async { Runtime::connect().await.map_err(|e| format!("{e:#}")) },
+                        Message::Connected,
+                    )
+                },
+            ]),
         )
     }
 
@@ -130,11 +231,25 @@ impl App {
         &self.boxes[self.selected]
     }
 
+    /// Whether the selected guest can currently accept commands and file operations.
+    pub(crate) fn guest_available(&self) -> bool {
+        self.catalog_error.is_none()
+            && self
+                .boxes
+                .get(self.selected)
+                .is_some_and(|b| b.status == Status::Running)
+    }
+
     /// Sum reserved memory in MiB; paused sandboxes still count, stopped ones do not.
     pub(crate) fn allocated(&self) -> u32 {
         self.boxes
             .iter()
-            .filter(|b| b.status != Status::Stopped)
+            .filter(|b| {
+                matches!(
+                    b.status,
+                    Status::Running | Status::Paused | Status::Starting | Status::Stopping
+                )
+            })
             .map(|b| b.memory)
             .sum()
     }

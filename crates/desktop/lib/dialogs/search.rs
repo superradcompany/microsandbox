@@ -28,7 +28,7 @@ impl App {
             .id("search")
             .on_input(Message::Search)
             .on_submit(Message::SearchResult)
-            .size(13)
+            .size(crate::theme::text_size(13))
             .padding(8),
             gap(10.0)
         ]

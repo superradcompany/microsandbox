@@ -4,7 +4,7 @@
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Start the desktop preview and propagate initialization or event-loop errors.
-fn main() -> iced::Result {
+/// Start the single-instance desktop and propagate initialization or event-loop errors.
+fn main() -> anyhow::Result<()> {
     microsandbox_desktop::run()
 }

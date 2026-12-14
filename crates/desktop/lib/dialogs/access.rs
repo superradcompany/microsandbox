@@ -25,7 +25,7 @@ impl App {
                 )
                 .width(Fill)
                 .padding(8)
-                .text_size(13)
+                .text_size(crate::theme::text_size(13))
                 .style(move |theme, status| {
                     let mut style = pick_list::default(theme, status);
                     style.background = c.bg.into();
@@ -38,6 +38,7 @@ impl App {
                         Network::Public => "Private networks and metadata endpoints are blocked.",
                         Network::Selected => "Only the listed websites are allowed.",
                         Network::None => "Internet access is blocked.",
+                        Network::Custom => "Configured outside this app.",
                     },
                     11,
                     c
@@ -46,13 +47,13 @@ impl App {
                 field(c, "api.github.com, pypi.org", &self.domains)
                     .on_input(Message::Domains)
                     .padding(8)
-                    .size(13),
+                    .size(crate::theme::text_size(13)),
                 muted("Separate hostnames with commas.", 11, c),
                 checkbox(self.shared)
                     .label("Share project folder")
                     .on_toggle(Message::Share)
                     .size(16)
-                    .text_size(13),
+                    .text_size(crate::theme::text_size(13)),
                 container(muted("~/Projects/demo → /shared · Read-only", 11, c)).padding(
                     iced::Padding {
                         left: 26.0,
@@ -63,7 +64,7 @@ impl App {
                     .label("Connect GitHub credential")
                     .on_toggle(Message::Secret)
                     .size(16)
-                    .text_size(13),
+                    .text_size(crate::theme::text_size(13)),
                 container(muted(
                     "api.github.com only · Values stay outside the VM",
                     11,

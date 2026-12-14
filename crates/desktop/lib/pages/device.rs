@@ -4,7 +4,7 @@ use iced::widget::{column, progress_bar, row};
 use iced::{Border, Fill, alignment};
 
 use crate::app::{App, Dialog, Message};
-use crate::components::{ButtonKind, View, gap, icon_button, muted, section, strong, txt};
+use crate::components::{ButtonKind, View, gap, icon_button, line, muted, section, strong, txt};
 use crate::domain::Status;
 use crate::theme::Colors;
 
@@ -13,8 +13,52 @@ use crate::theme::Colors;
 //--------------------------------------------------------------------------------------------------
 
 impl App {
-    /// Render sample memory reservation, CPU allocation, and active sandbox counts.
+    /// Render live runtime information, or illustrative capacity in preview mode.
     pub(crate) fn device_view(&self, c: Colors) -> View<'_> {
+        if !self.preview {
+            let mut body = column![strong("This device", 22)];
+            if self.runtime.is_none() {
+                body = body.push(muted(&self.connection, 12, c));
+            }
+            return body
+                .push(
+                    column![
+                        section(
+                            "Memory allocated",
+                            None,
+                            txt(format!("{} MiB", self.allocated()), 13),
+                            c
+                        ),
+                        section(
+                            "Runtime",
+                            None,
+                            column![
+                                row![
+                                    muted("Version", 12, c).width(Fill),
+                                    txt(
+                                        if self.runtime.is_some() {
+                                            env!("CARGO_PKG_VERSION")
+                                        } else {
+                                            "Not connected"
+                                        },
+                                        12,
+                                    ),
+                                ],
+                                line(c),
+                                row![
+                                    muted("Installation", 12, c).width(Fill),
+                                    txt("Included with the app", 12),
+                                ],
+                            ]
+                            .spacing(8),
+                            c,
+                        )
+                    ]
+                    .spacing(16),
+                )
+                .spacing(16)
+                .into();
+        }
         let active = self
             .boxes
             .iter()

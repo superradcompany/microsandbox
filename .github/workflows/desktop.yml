@@ -4,14 +4,18 @@ on:
   push:
     branches: [main]
     paths:
-      - 'crates/desktop/**'
+      - 'crates/**'
+      - 'sdk/rust/**'
+      - 'packages/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/desktop.yml'
   pull_request:
     branches: [main]
     paths:
-      - 'crates/desktop/**'
+      - 'crates/**'
+      - 'sdk/rust/**'
+      - 'packages/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/desktop.yml'
@@ -54,6 +58,3 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc -p microsandbox-desktop --profile ci --locked --no-deps --document-private-items
-      - name: Build macOS bundle
-        if: runner.os == 'macOS'
-        run: ./crates/desktop/scripts/bundle-macos.sh

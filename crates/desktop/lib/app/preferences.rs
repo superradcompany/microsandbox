@@ -1,4 +1,4 @@
-//! Session-local appearance and close preferences.
+//! Session-local appearance preferences.
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -13,15 +13,4 @@ pub(crate) enum Appearance {
     Dark,
     /// Follow the most recently reported system appearance.
     System,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Illustrative close behavior selected in Settings.
-///
-/// The preview records this choice but does not implement background sandbox retention.
-pub(crate) enum ClosePref {
-    /// Illustrate keeping sandboxes running when the window closes.
-    Keep,
-    /// Illustrate asking for confirmation before closing.
-    Ask,
 }

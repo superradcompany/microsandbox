@@ -1,6 +1,6 @@
 [package]
 name = "microsandbox-desktop"
-description = "Desktop interface for Microsandbox (in-memory preview)."
+description = "Local desktop interface for Microsandbox."
 version.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -16,4 +16,12 @@ name = "microsandbox-desktop"
 path = "bin/main.rs"
 
 [dependencies]
-iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "svg", "thread-pool", "x11", "wayland"] }
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "advanced", "svg", "markdown", "highlighter", "tokio", "x11", "wayland"] }
+
+microsandbox-image.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
+microsandbox = { workspace = true, features = ["local", "net"] }
+tokio.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

@@ -13,8 +13,31 @@ use crate::theme::{Colors, MONO_FONT};
 //--------------------------------------------------------------------------------------------------
 
 impl App {
-    /// Render a full-height sample console with an inline prompt while the sandbox is running.
+    /// Replace live guest controls with a concise lifecycle-aware empty state.
+    pub(crate) fn guest_unavailable(&self, c: Colors, purpose: &str) -> View<'_> {
+        let status = self.sandbox().status;
+        let detail = if self.catalog_error.is_some() {
+            "Waiting for the local runtime.".to_owned()
+        } else {
+            match status {
+                Status::Paused => format!("Resume to {purpose}."),
+                Status::Stopped | Status::Crashed => format!("Start to {purpose}."),
+                Status::Starting => "Starting…".into(),
+                Status::Stopping => "Stopping…".into(),
+                Status::Running => unreachable!(),
+            }
+        };
+        container(muted(detail, 12, c))
+            .center_x(Fill)
+            .center_y(Fill)
+            .into()
+    }
+
+    /// Render a full-height guest console with an inline prompt while the sandbox is running.
     pub(crate) fn terminal(&self, c: Colors) -> View<'_> {
+        if !self.guest_available() {
+            return self.guest_unavailable(c, "run commands");
+        }
         let b = self.sandbox();
         let lines = b.output.iter().fold(column![].spacing(5), |col, s| {
             col.push(txt(s, 12).font(MONO_FONT))
@@ -27,7 +50,7 @@ impl App {
                     .on_input(Message::Command)
                     .on_submit(Message::Run)
                     .font(MONO_FONT)
-                    .size(12)
+                    .size(crate::theme::text_size(12))
                     .line_height(1.5)
                     .padding(0)
                     .width(Fill)
@@ -62,12 +85,17 @@ impl App {
         let transcript = column![lines, prompt].spacing(if b.output.is_empty() { 0 } else { 5 });
         let terminal = mouse_area(
             container(
-                scrollable(transcript)
+                scrollable(container(transcript).padding(16).width(Fill))
                     .id("terminal-output")
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(6)
+                            .scroller_width(6)
+                            .margin(3),
+                    ))
                     .width(Fill)
                     .height(Fill),
             )
-            .padding(16)
             .width(Fill)
             .height(Fill)
             .style(move |_| container::Style {

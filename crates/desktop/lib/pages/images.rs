@@ -1,10 +1,13 @@
-//! Images page.
+//! Cached image catalog.
 
-use iced::widget::{column, container, row};
+use iced::widget::{Space, column, row, text};
 use iced::{Fill, alignment};
 
 use crate::app::{App, Dialog, Message};
-use crate::components::{ButtonKind, View, gap, icon_button, line, muted, strong};
+use crate::components::{
+    ButtonKind, View, icon_button, muted, push, strong, table_body, table_frame, table_header,
+    table_row, txt,
+};
 use crate::theme::Colors;
 
 //--------------------------------------------------------------------------------------------------
@@ -12,54 +15,66 @@ use crate::theme::Colors;
 //--------------------------------------------------------------------------------------------------
 
 impl App {
-    /// List session image entries with actions to add an image or create a sandbox from one.
+    /// List cached images with explicit pull and deletion actions.
     pub(crate) fn images_view(&self, c: Colors) -> View<'_> {
-        let mut list = column![
-            row![
-                column![
-                    strong("Images", 22),
-                    muted("Images stored on this device.", 12, c)
-                ]
-                .spacing(6)
-                .width(Fill),
-                icon_button(
-                    "Add image",
-                    "plus",
-                    Some(Message::Show(Dialog::Image)),
-                    ButtonKind::Primary,
-                    c
-                )
-            ]
-            .align_y(alignment::Vertical::Top),
-            gap(12.0)
-        ];
-        for (i, (name, description, size)) in self.images.iter().enumerate() {
-            if i > 0 {
-                list = list.push(line(c));
-            }
-            list = list.push(
-                container(
-                    row![
-                        column![
-                            strong(name, 13),
-                            muted(format!("{description} · {size}"), 11, c)
-                        ]
-                        .spacing(4)
-                        .width(Fill),
+        let heading = row![
+            strong("Images", 22),
+            muted(format!("({})", self.images.len()), 12, c),
+            push(),
+            icon_button(
+                "Pull image",
+                "download",
+                (!self.busy && (self.preview || self.runtime.is_some()))
+                    .then_some(Message::Show(Dialog::Image)),
+                ButtonKind::Primary,
+                c
+            )
+        ]
+        .spacing(10)
+        .align_y(alignment::Vertical::Center);
+        let header = table_header([
+            muted("Image", 11, c).width(Fill).into(),
+            muted("Details", 11, c).width(Fill).into(),
+            muted("Size", 11, c).width(100).into(),
+            Space::new().width(32).into(),
+        ]);
+        let rows = self
+            .images
+            .iter()
+            .map(|(name, description, size)| {
+                table_row(
+                    [
+                        txt(name, 13)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Fill)
+                            .into(),
+                        muted(description, 12, c)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Fill)
+                            .into(),
+                        txt(size, 12).width(100).into(),
                         icon_button(
-                            &format!("Create sandbox from {name}"),
-                            "plus",
-                            Some(Message::UseImage(i)),
+                            &format!("Delete {name}"),
+                            "trash-2",
+                            (!self.busy).then(|| Message::DeleteImage(name.clone())),
                             ButtonKind::Normal,
-                            c
-                        )
-                    ]
-                    .spacing(14)
-                    .align_y(alignment::Vertical::Center),
+                            c,
+                        ),
+                    ],
+                    None,
+                    c,
                 )
-                .padding([12, 0]),
-            );
-        }
-        list.into()
+            })
+            .collect();
+        column![
+            heading,
+            table_frame(
+                header,
+                table_body(rows, "No cached images. Pull an image to get started.", c),
+                c
+            )
+        ]
+        .spacing(20)
+        .into()
     }
 }

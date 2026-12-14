@@ -5,9 +5,11 @@ use iced::widget::{button, column, pick_list, row};
 
 use crate::app::{App, Dialog, Message};
 use crate::components::{
-    ButtonKind, View, btn, button_style, card, field, gap, icon, muted, push, strong, txt,
+    ButtonKind, View, btn, button_style, card, field, gap, icon, locked_value, muted, push, strong,
+    txt,
 };
 use crate::domain::Network;
+use crate::runtime::Setting;
 use crate::theme::Colors;
 
 //--------------------------------------------------------------------------------------------------
@@ -85,7 +87,7 @@ impl App {
                     strong("Sandbox name", 12),
                     field(c, "my-sandbox", &self.name)
                         .on_input(Message::Name)
-                        .size(13)
+                        .size(crate::theme::text_size(13))
                         .padding(8)
                 ]
                 .spacing(7),
@@ -93,7 +95,7 @@ impl App {
                     strong("Image", 12),
                     field(c, "ghcr.io/team/image:tag", &self.image)
                         .on_input(Message::Image)
-                        .size(13)
+                        .size(crate::theme::text_size(13))
                         .padding(8)
                 ]
                 .spacing(7)
@@ -109,7 +111,7 @@ impl App {
             )
             .width(Fill)
             .padding(8)
-            .text_size(13)
+            .text_size(crate::theme::text_size(13))
             .style(move |theme, status| {
                 let mut style = pick_list::default(theme, status);
                 style.background = c.bg.into();
@@ -129,7 +131,7 @@ impl App {
                     field(c, "pypi.org, files.pythonhosted.org", &self.domains)
                         .on_input(Message::Domains)
                         .padding(8)
-                        .size(13),
+                        .size(crate::theme::text_size(13)),
                 );
         }
         body = body
@@ -146,9 +148,17 @@ impl App {
             .push(gap(14.0))
             .push(btn(
                 if self.advanced {
-                    "Resources & startup  ▾"
+                    if self.preview {
+                        "Resources & startup  ▾"
+                    } else {
+                        "Resources  ▾"
+                    }
                 } else {
-                    "Resources & startup  ›"
+                    if self.preview {
+                        "Resources & startup  ›"
+                    } else {
+                        "Resources  ›"
+                    }
                 },
                 "",
                 Some(Message::Advanced),
@@ -156,38 +166,49 @@ impl App {
                 c,
             ));
         if self.advanced {
-            body = body
-                .push(gap(10.0))
-                .push(
-                    row![
-                        column![
-                            strong("CPUs", 12),
-                            pick_list([1, 2, 4], Some(self.cpus), Message::Cpus)
-                                .width(Fill)
-                                .padding(9)
-                                .text_size(13)
-                        ]
-                        .spacing(7),
-                        column![
-                            strong("Memory (MB)", 12),
-                            pick_list([1024, 2048, 4096], Some(self.memory), Message::Memory)
-                                .width(Fill)
-                                .padding(9)
-                                .text_size(13)
-                        ]
-                        .spacing(7)
+            body = body.push(gap(10.0)).push(
+                row![
+                    column![
+                        strong("CPUs", 12),
+                        resource_picker(
+                            self.setting_locked(Setting::Cpus),
+                            self.setting_origin(Setting::Cpus)
+                                == crate::runtime::SettingOrigin::Managed,
+                            &[1, 2, 4, 8],
+                            self.cpus,
+                            Message::Cpus,
+                            c
+                        )
                     ]
-                    .spacing(10),
-                )
-                .push(gap(12.0))
-                .push(strong("Startup command", 12))
-                .push(gap(7.0))
-                .push(
-                    field(c, "Optional", &self.startup)
-                        .on_input(Message::Startup)
-                        .padding(8)
-                        .size(13),
-                );
+                    .spacing(7),
+                    column![
+                        strong("Memory (MiB)", 12),
+                        resource_picker(
+                            self.setting_locked(Setting::Memory),
+                            self.setting_origin(Setting::Memory)
+                                == crate::runtime::SettingOrigin::Managed,
+                            &[256, 512, 1024, 2048, 4096, 8192],
+                            self.memory,
+                            Message::Memory,
+                            c
+                        )
+                    ]
+                    .spacing(7)
+                ]
+                .spacing(10),
+            );
+            if self.preview {
+                body = body
+                    .push(gap(12.0))
+                    .push(strong("Startup command", 12))
+                    .push(gap(7.0))
+                    .push(
+                        field(c, "Optional", &self.startup)
+                            .on_input(Message::Startup)
+                            .padding(8)
+                            .size(crate::theme::text_size(13)),
+                    );
+            }
         }
         (
             body.into(),
@@ -210,5 +231,38 @@ impl App {
             ]
             .into(),
         )
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Keep custom global defaults selectable alongside common resource allocations.
+fn resource_options(common: &[u32], selected: u32) -> Vec<u32> {
+    let mut values = common.to_vec();
+    values.push(selected);
+    values.sort_unstable();
+    values.dedup();
+    values
+}
+
+/// Managed resource values are visible without an editable selection control.
+fn resource_picker<'a>(
+    locked: bool,
+    managed: bool,
+    common: &[u32],
+    selected: u32,
+    message: fn(u32) -> Message,
+    c: Colors,
+) -> View<'a> {
+    if locked {
+        locked_value(&selected.to_string(), managed, c)
+    } else {
+        pick_list(resource_options(common, selected), Some(selected), message)
+            .width(Fill)
+            .padding(9)
+            .text_size(crate::theme::text_size(13))
+            .into()
     }
 }

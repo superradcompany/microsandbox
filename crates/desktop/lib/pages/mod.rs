@@ -10,4 +10,5 @@ mod overview;
 mod sandboxes;
 mod settings;
 mod terminal;
+mod volume_files;
 mod volumes;

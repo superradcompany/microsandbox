@@ -21,7 +21,7 @@ pub(crate) enum Page {
     Logs,
     /// Session image library.
     Images,
-    /// Illustrative reusable storage.
+    /// Reusable local storage.
     Volumes,
     /// Appearance, close preference, and connection details.
     Settings,
@@ -90,8 +90,10 @@ pub(crate) enum Dialog {
     Port,
     /// Enter a new session image reference.
     Image,
-    /// Inspect the illustrative reusable volume.
-    Volume,
+    /// Confirm removal of the image reference captured in the name draft.
+    RemoveImage,
+    /// Name a new reusable directory volume.
+    NewVolume,
     /// Inspect the sample device/runtime setup.
     Setup,
     /// Show usage guidance and keyboard shortcuts.

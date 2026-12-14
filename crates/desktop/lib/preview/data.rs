@@ -73,11 +73,13 @@ pub(crate) fn sandboxes() -> Vec<Sandbox> {
             checkpoints: if i == 0 {
                 vec![
                     Checkpoint {
+                        reference: String::new(),
                         name: "Ready to explore".into(),
                         time: "12 minutes ago".into(),
                         files: files.clone(),
                     },
                     Checkpoint {
+                        reference: String::new(),
                         name: "Fresh environment".into(),
                         time: "35 minutes ago".into(),
                         files: files.clone(),

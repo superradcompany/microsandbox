@@ -25,6 +25,7 @@ impl App {
             ("Switch sandbox", Message::Show(Dialog::Switcher), "box"),
             ("Images", Message::Page(Page::Images), "layers"),
             ("Volumes", Message::Page(Page::Volumes), "hard-drive"),
+            ("Create volume", Message::Show(Dialog::NewVolume), "plus"),
             ("This device", Message::Page(Page::Device), "laptop"),
             ("Settings", Message::Page(Page::Settings), "settings"),
             ("Help", Message::Show(Dialog::Help), "circle-help"),

@@ -1,4 +1,4 @@
-//! Microsandbox desktop application and in-memory preview workflows.
+//! Microsandbox desktop application with a local runtime and explicit design preview.
 
 #![warn(missing_docs, clippy::missing_docs_in_private_items)]
 
@@ -7,8 +7,10 @@ mod bootstrap;
 mod components;
 mod dialogs;
 mod domain;
+mod instance;
 mod pages;
 mod preview;
+mod runtime;
 mod shell;
 mod theme;
 

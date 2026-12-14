@@ -20,8 +20,9 @@ impl App {
                 self.recipe = 0;
                 self.image = "python:3.12".into();
                 self.name = "python-experiment".into();
-                self.memory = 2048;
-                self.cpus = 2;
+                let defaults = self.settings.saved_values();
+                self.memory = defaults.memory;
+                self.cpus = u32::from(defaults.cpus);
                 self.network = Network::Public;
                 self.domains.clear();
                 self.startup.clear();
@@ -31,7 +32,14 @@ impl App {
                 self.search.clear();
                 return iced::widget::operation::focus("search");
             }
-            Dialog::Save => self.name = "New checkpoint".into(),
+            Dialog::Save => {
+                self.name = if self.preview {
+                    "New checkpoint"
+                } else {
+                    "checkpoint"
+                }
+                .into()
+            }
             Dialog::Fork => self.name = format!("{}-experiment", self.sandbox().name),
             Dialog::Restore(_) => self.name = format!("{}-restored", self.sandbox().name),
             Dialog::EditAccess => {
@@ -51,10 +59,36 @@ impl App {
                 return iced::widget::operation::focus("dialog-name");
             }
             Dialog::Port => self.name = "3000".into(),
-            Dialog::Image => self.name.clear(),
+            Dialog::Image | Dialog::NewVolume => {
+                if dialog == Dialog::NewVolume {
+                    self.page = super::Page::Volumes;
+                    self.volume_generation += 1;
+                    self.volume_browser = None;
+                }
+                self.name.clear();
+                return iced::widget::operation::focus("dialog-name");
+            }
             _ => {}
         }
         Task::none()
+    }
+
+    /// Validate a volume name before preview or runtime creation; the SDK also checks it.
+    pub(crate) fn validate_volume_name(&self, name: &str) -> Result<(), String> {
+        if !name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err("Start with a letter or number. Use letters, numbers, dots, hyphens, or underscores.".into());
+        }
+        if self.volumes.iter().any(|v| v.name == name) {
+            return Err("A volume with this name already exists.".into());
+        }
+        Ok(())
     }
 
     /// Check that a sandbox name is unique, 1–80 ASCII bytes, and starts alphanumerically.

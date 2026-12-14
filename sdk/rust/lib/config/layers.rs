@@ -48,6 +48,11 @@ pub(crate) struct ConfigLayers<P> {
 //--------------------------------------------------------------------------------------------------
 
 impl BackendConfig {
+    /// Return the captured highest-priority patch, retaining explicit clears and equal values.
+    pub(crate) fn managed_overrides(&self) -> &GlobalConfigPatch {
+        &self.managed
+    }
+
     /// Borrow the settings captured by the sandbox's backend, independent of ambient routing.
     pub(crate) fn for_backend(backend: &dyn crate::backend::Backend) -> Option<&Self> {
         #[cfg(feature = "local")]
@@ -266,6 +271,46 @@ mod tests {
     use super::*;
     use crate::config::SandboxDefaultsPatch;
     use microsandbox_types::{RootDisk, SandboxResourcesPatch, SandboxSpecPatch};
+
+    #[cfg(feature = "local")]
+    #[test]
+    fn managed_editor_metadata_retains_equal_values_and_explicit_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.json");
+        let managed = dir.path().join("managed.json");
+        std::fs::write(
+            &user,
+            r#"{"sandbox_defaults":{"cpus":2},"log_level":"debug"}"#,
+        )
+        .unwrap();
+        std::fs::write(&managed, r#"{"version":1,"overrides":{"sandbox_defaults":{"cpus":2,"disable_metrics_sample":true,"oci":{"root_disk":null}},"log_level":null}}"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let backend = crate::LocalBackend::builder()
+            .home(dir.path())
+            .config_path(&user)
+            .managed_config_path(&managed)
+            .build_lazy()
+            .unwrap();
+        assert_eq!(backend.config().sandbox_defaults.cpus, 2);
+        assert!(backend.config().log_level.is_none());
+        let policy = serde_json::to_value(backend.managed_config()).unwrap();
+        assert_eq!(
+            policy.pointer("/sandbox_defaults/cpus"),
+            Some(&serde_json::json!(2))
+        );
+        assert_eq!(policy.pointer("/log_level"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            policy.pointer("/sandbox_defaults/oci/root_disk"),
+            Some(&serde_json::Value::Null)
+        );
+        assert!(policy.pointer("/sandbox_defaults/memory_mib").is_none());
+    }
 
     #[test]
     fn file_path_layers_keep_their_bases_and_managed_precedence() {

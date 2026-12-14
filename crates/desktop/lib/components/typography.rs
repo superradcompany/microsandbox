@@ -3,14 +3,17 @@
 use iced::Font;
 use iced::widget::text;
 
-use crate::theme::{Colors, FONT};
+use crate::theme::{Colors, FONT, text_size};
 
-/// Render regular Geist text at the supplied logical-pixel size.
+/// Render medium-weight interface text using the shared typography scale.
 pub(crate) fn txt<'a>(value: impl Into<String>, size: u32) -> iced::widget::Text<'a> {
-    text(value.into()).size(size).line_height(1.5).font(FONT)
+    text(value.into())
+        .size(text_size(size))
+        .line_height(1.5)
+        .font(FONT)
 }
 
-/// Render semibold Geist text using the shared line height.
+/// Render semibold interface text using the shared line height.
 pub(crate) fn strong<'a>(value: impl Into<String>, size: u32) -> iced::widget::Text<'a> {
     txt(value, size).font(Font {
         weight: iced::font::Weight::Semibold,

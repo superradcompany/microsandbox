@@ -3,7 +3,7 @@
 use iced::widget::{row, text_editor};
 
 use crate::app::{App, Message};
-use crate::components::{ButtonKind, View, btn, push};
+use crate::components::{ButtonKind, View, btn, icon_button, push};
 use crate::theme::{Colors, MONO_FONT};
 
 //--------------------------------------------------------------------------------------------------
@@ -17,17 +17,33 @@ impl App {
             text_editor(&self.editor)
                 .on_action(Message::Edit)
                 .font(MONO_FONT)
-                .size(12)
+                .size(crate::theme::text_size(12))
                 .height(280)
                 .padding(12)
                 .into(),
             row![
                 btn("Cancel", "", Some(Message::Close), ButtonKind::Secondary, c),
+                icon_button(
+                    "Download saved file",
+                    "download",
+                    (self.guest_available() && self.downloading.is_none()).then(|| {
+                        let crate::app::Dialog::File(index) = self.dialog.expect("file dialog")
+                        else {
+                            unreachable!()
+                        };
+                        Message::Download(
+                            crate::domain::DownloadSource::Sandbox(self.sandbox().name.clone()),
+                            vec![format!("/workspace/{}", self.sandbox().files[index].0)],
+                        )
+                    }),
+                    ButtonKind::Quiet,
+                    c
+                ),
                 push(),
                 btn(
                     "Save file",
                     "",
-                    Some(Message::Apply),
+                    (self.guest_available() && !self.busy).then_some(Message::Apply),
                     ButtonKind::Primary,
                     c
                 )

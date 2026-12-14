@@ -30,8 +30,9 @@ impl App {
             Dialog::File(i) => &self.sandbox().files[i].0,
             Dialog::NewFile => "New file",
             Dialog::Port => "Publish a port",
-            Dialog::Image => "Add image",
-            Dialog::Volume => "package-cache",
+            Dialog::Image => "Pull image",
+            Dialog::RemoveImage => "Delete image?",
+            Dialog::NewVolume => "New volume",
             Dialog::Setup => "Device setup",
             Dialog::Help => "Help",
             Dialog::Connect => "Connect",
@@ -46,10 +47,11 @@ impl App {
             | Dialog::Restore(_)
             | Dialog::NewFile
             | Dialog::Port
+            | Dialog::NewVolume
             | Dialog::Image => self.prompt_dialog(dialog, c),
             Dialog::EditAccess => self.edit_access_dialog(c),
             Dialog::File(_) => self.file_dialog(c),
-            Dialog::Volume => self.volume_dialog(c),
+            Dialog::RemoveImage => self.remove_image_dialog(c),
             Dialog::Help => self.help_dialog(c),
             Dialog::Setup => self.setup_dialog(c),
             Dialog::Connect => self.connect_dialog(c),
@@ -65,6 +67,22 @@ impl App {
             content
         ]
         .width(Fill);
+        if matches!(
+            dialog,
+            Dialog::File(_) | Dialog::NewFile | Dialog::Save | Dialog::Fork
+        ) && !self.guest_available()
+        {
+            body = body.push(gap(12.0)).push(
+                txt(
+                    "Sandbox unavailable. Your draft is kept; resume or start it to save.",
+                    12,
+                )
+                .color(c.muted),
+            );
+        }
+        if self.busy {
+            body = body.push(gap(12.0)).push(self.operation_progress(c));
+        }
         if !self.error.is_empty() {
             body = body
                 .push(gap(12.0))
@@ -79,16 +97,15 @@ impl App {
                 .push(footer)
         };
         container(
-            scrollable(body)
+            scrollable(container(body).padding(18).width(Fill))
                 .width(Fill)
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::new()
                         .width(5)
                         .scroller_width(5)
-                        .spacing(8),
+                        .margin(3),
                 )),
         )
-        .padding(18)
         .width(if dialog == Dialog::NewFile { 400 } else { 560 })
         .max_height(720)
         .style(move |_| container::Style {

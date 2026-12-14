@@ -12,6 +12,12 @@ impl App {
     /// Subscribe to application shortcuts, focus-navigation keys, and system theme changes.
     pub(crate) fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
+            if self.instance.is_some() {
+                iced::time::every(std::time::Duration::from_millis(250))
+                    .map(|_| Message::ActivateIfRequested)
+            } else {
+                Subscription::none()
+            },
             iced::event::listen_raw(|event, _, _| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     match &key {
@@ -20,28 +26,7 @@ impl App {
                             | keyboard::key::Named::Escape
                             | keyboard::key::Named::Enter,
                         ) => Some(Message::Key(key, modifiers)),
-                        keyboard::Key::Character(v)
-                            if modifiers.command()
-                                && (matches!(
-                                    v.as_str(),
-                                    "n" | "k"
-                                        | "\\"
-                                        | "0"
-                                        | "1"
-                                        | "2"
-                                        | "3"
-                                        | "4"
-                                        | "5"
-                                        | "6"
-                                        | "7"
-                                        | "8"
-                                        | "9"
-                                ) || (modifiers.shift()
-                                    && matches!(
-                                        v.to_lowercase().as_str(),
-                                        "l" | "d" | "s" | "b"
-                                    ))) =>
-                        {
+                        _ if reserved_shortcut(&key, modifiers) => {
                             Some(Message::Key(key, modifiers))
                         }
                         _ => None,
@@ -50,6 +35,32 @@ impl App {
                 _ => None,
             }),
             iced::system::theme_changes().map(Message::SystemTheme),
+            if self.busy
+                && self
+                    .progress
+                    .as_ref()
+                    .is_none_or(|progress| progress.fraction.is_none())
+            {
+                iced::time::every(std::time::Duration::from_millis(50))
+                    .map(|_| Message::ProgressTick)
+            } else {
+                Subscription::none()
+            },
+            if !self.preview
+                && self.runtime.is_some()
+                && (self.page == Page::Settings
+                    || matches!(self.dialog, Some(Dialog::Recipe | Dialog::Configure)))
+            {
+                iced::time::every(std::time::Duration::from_secs(2))
+                    .map(|_| Message::ObserveSettings)
+            } else {
+                Subscription::none()
+            },
+            if !self.preview && self.runtime.is_some() {
+                iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Poll)
+            } else {
+                Subscription::none()
+            },
         ])
     }
 
@@ -123,4 +134,21 @@ impl App {
         }
         Task::none()
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Identify app commands without reserving copy, paste, text selection, or ordinary typing.
+pub(crate) fn reserved_shortcut(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
+    let keyboard::Key::Character(value) = key else {
+        return false;
+    };
+    modifiers.command()
+        && (matches!(
+            value.to_lowercase().as_str(),
+            "n" | "k" | "\\" | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        ) || modifiers.shift()
+            && matches!(value.to_lowercase().as_str(), "l" | "d" | "s" | "b"))
 }

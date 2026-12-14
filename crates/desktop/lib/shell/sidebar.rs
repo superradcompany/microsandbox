@@ -34,7 +34,7 @@ impl App {
             .spacing(6)
             .align_y(alignment::Vertical::Center);
         if !collapsed {
-            brand = brand.push(strong("microsandbox", 15));
+            brand = brand.push(strong("microsandbox", 15).size(15));
         }
         let brand = button(brand)
             .padding(0)

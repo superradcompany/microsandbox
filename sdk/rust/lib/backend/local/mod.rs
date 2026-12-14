@@ -185,6 +185,16 @@ impl LocalBackend {
         self.config.resolved_config()
     }
 
+    /// Return the managed overrides captured when this backend was constructed.
+    ///
+    /// Unlike [`Self::config`], this sparse patch identifies administrator-owned fields,
+    /// including explicit clears and overrides equal to user or built-in values. Configuration
+    /// editors should display these fields as read-only. Construct a new backend to reload policy.
+    /// The patch can contain credential configuration; do not display or log it wholesale.
+    pub fn managed_config(&self) -> &GlobalConfigPatch {
+        self.config.managed_overrides()
+    }
+
     /// Borrow the captured settings to obtain operation layers with managed policy included.
     pub(crate) fn config_sources(&self) -> &BackendConfig {
         &self.config

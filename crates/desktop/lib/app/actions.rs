@@ -1,7 +1,7 @@
 //! Apply validated dialog actions to the in-memory preview.
 
 use super::{App, Dialog, Page};
-use crate::domain::{Checkpoint, Sandbox, Status};
+use crate::domain::{Checkpoint, Sandbox, Status, VolumeStorage, VolumeSummary};
 use crate::preview::sample_files;
 
 //--------------------------------------------------------------------------------------------------
@@ -62,6 +62,7 @@ impl App {
                 b.checkpoints.insert(
                     0,
                     Checkpoint {
+                        reference: String::new(),
                         name: name.clone(),
                         time: "Just now".into(),
                         files: b.files.clone(),
@@ -109,6 +110,7 @@ impl App {
             Some(Dialog::File(i)) => self.boxes[self.selected].files[i].1 = self.editor.text(),
             Some(Dialog::NewFile) => {
                 if name.is_empty()
+                    || matches!(name.as_str(), "." | "..")
                     || !name
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
@@ -130,6 +132,21 @@ impl App {
                     return;
                 }
                 self.boxes[self.selected].ports.push(port);
+            }
+            Some(Dialog::NewVolume) => {
+                if let Err(error) = self.validate_volume_name(&name) {
+                    self.error = error;
+                    return;
+                }
+                self.volumes.push(VolumeSummary {
+                    name,
+                    used_bytes: 0,
+                    storage: VolumeStorage::Directory,
+                    capacity_bytes: None,
+                });
+            }
+            Some(Dialog::RemoveImage) => {
+                self.images.retain(|(reference, _, _)| reference != &name);
             }
             Some(Dialog::Image) => {
                 if name.is_empty() {

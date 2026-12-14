@@ -45,35 +45,13 @@ impl App {
         )
     }
 
-    /// Build illustrative storage details and a dismissal footer.
-    pub(crate) fn volume_dialog(&self, c: Colors) -> (View<'_>, View<'_>) {
-        (
-            column![
-                muted("Reusable storage.", 13, c),
-                card(
-                    column![
-                        row![txt("Size", 13), push(), strong("248 MB", 13)],
-                        row![txt("Attached sandboxes", 13), push(), strong("None", 13)]
-                    ]
-                    .spacing(10),
-                    c,
-                    false
-                ),
-                muted("This volume remains when a sandbox is removed.", 12, c)
-            ]
-            .spacing(10)
-            .into(),
-            btn("Done", "", Some(Message::Close), ButtonKind::Secondary, c),
-        )
-    }
-
     /// Build the preview device/runtime summary and a shortcut to sandbox creation.
     pub(crate) fn setup_dialog(&self, c: Colors) -> (View<'_>, View<'_>) {
         (
             column![
-                info("laptop", "This device", "Apple Silicon", c),
-                info("box", "Runtime", "Preview · No runtime connected", c),
-                muted("Sandbox actions use sample data in this spike.", 12, c)
+                info("laptop", "This device", std::env::consts::ARCH, c),
+                info("box", "Runtime", &self.connection, c),
+                muted("Sandboxes keep running when you close the app.", 12, c)
             ]
             .spacing(10)
             .into(),
@@ -94,6 +72,9 @@ impl App {
 
     /// Build the sample CLI command and editor/agent connection status with a dismissal footer.
     pub(crate) fn connect_dialog(&self, c: Colors) -> (View<'_>, View<'_>) {
+        if !self.preview {
+            return (muted("Use the Terminal tab for commands. SSH and editor integration are not connected yet.", 12, c).into(), btn("Done", "", Some(Message::Close), ButtonKind::Secondary, c));
+        }
         (
             column![
                 card(

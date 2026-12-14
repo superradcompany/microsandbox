@@ -1,10 +1,13 @@
 //! Sandbox list, search, and status filters.
 
-use iced::widget::{button, column, container, pick_list, row, text_input};
+use iced::widget::{Space, column, container, pick_list, row, text, text_input};
 use iced::{Fill, alignment};
 
 use crate::app::{App, Dialog, Message};
-use crate::components::{ButtonKind, View, btn, button_style, gap, icon, line, muted, strong, txt};
+use crate::components::{
+    ButtonKind, View, gap, icon, icon_button, muted, strong, table_body, table_frame, table_header,
+    table_row, txt,
+};
 use crate::domain::{Status, StatusFilter};
 use crate::theme::Colors;
 
@@ -21,24 +24,33 @@ impl App {
             .filter(|b| b.status == Status::Running)
             .count();
         let visible = self.boxes.iter().filter(|b| self.matches_list(b)).count();
-        let summary =
-            if self.list_search.trim().is_empty() && self.status_filter == StatusFilter::All {
-                format!("{} total · {running} running", self.boxes.len())
-            } else {
-                format!(
-                    "{visible} {} · {} total",
-                    if visible == 1 { "result" } else { "results" },
-                    self.boxes.len()
-                )
-            };
+        let summary = if self.catalog_error.is_some() {
+            format!("{} total · status unavailable", self.boxes.len())
+        } else if self.list_search.trim().is_empty() && self.status_filter == StatusFilter::All {
+            format!("{} total · {running} running", self.boxes.len())
+        } else {
+            format!(
+                "{visible} {} · {} total",
+                if visible == 1 { "result" } else { "results" },
+                self.boxes.len()
+            )
+        };
         let header = row![
             column![strong("Sandboxes", 22), muted(summary, 11, c)]
                 .spacing(6)
                 .width(Fill),
-            btn(
+            icon_button(
+                "Refresh sandboxes",
+                "rotate-ccw",
+                (!self.busy && !self.preview).then_some(Message::Refresh),
+                ButtonKind::Quiet,
+                c
+            ),
+            icon_button(
                 "New sandbox",
-                "",
-                Some(Message::Show(Dialog::Recipe)),
+                "plus",
+                (!self.busy && (self.preview || self.runtime.is_some()))
+                    .then_some(Message::Show(Dialog::Recipe)),
                 ButtonKind::Primary,
                 c
             )
@@ -50,7 +62,7 @@ impl App {
                 .id("sandbox-list-search")
                 .on_input(Message::ListSearch)
                 .on_submit(Message::OpenFirst)
-                .size(13)
+                .size(crate::theme::text_size(13))
                 .padding(8)
                 .width(Fill)
                 .style(move |theme, status| {
@@ -74,7 +86,7 @@ impl App {
                 Some(self.status_filter),
                 Message::Filter
             )
-            .text_size(13)
+            .text_size(crate::theme::text_size(13))
             .padding(8)
             .width(145)
             .style(move |theme, status| {
@@ -86,92 +98,87 @@ impl App {
             })
         ]
         .spacing(12);
-        let mut list = column![
-            container(
-                row![
-                    muted("Sandbox", 11, c).width(Fill),
-                    muted("Status", 11, c).width(110),
-                    muted("Resources", 11, c).width(140),
-                    gap(1.0).width(18)
-                ]
-                .spacing(12)
-            )
-            .padding([8, 0]),
-            line(c)
-        ];
-        let mut count = 0;
-        for (i, b) in self
+        let table_heading = table_header([
+            muted("Sandbox", 11, c).width(Fill).into(),
+            muted("Status", 11, c).width(110).into(),
+            muted("Resources", 11, c).width(140).into(),
+            Space::new().width(32).into(),
+        ]);
+        let rows = self
             .boxes
             .iter()
             .enumerate()
-            .filter(|(_, b)| self.matches_list(b))
-        {
-            if count > 0 {
-                list = list.push(line(c));
-            }
-            count += 1;
-            let status_color = match b.status {
-                Status::Running => c.green,
-                Status::Paused => c.warning,
-                Status::Stopped => c.muted,
-            };
-            let entry = row![
-                row![
-                    column![strong(&b.name, 13), muted(&b.image, 11, c)]
+            .filter(|(_, sandbox)| self.matches_list(sandbox))
+            .map(|(i, sandbox)| {
+                let status_color = if self.catalog_error.is_some() {
+                    c.muted
+                } else {
+                    match sandbox.status {
+                        Status::Running => c.green,
+                        Status::Paused => c.warning,
+                        Status::Stopped | Status::Starting | Status::Stopping | Status::Crashed => {
+                            c.muted
+                        }
+                    }
+                };
+                table_row(
+                    [
+                        column![
+                            txt(&sandbox.name, 13).wrapping(text::Wrapping::WordOrGlyph),
+                            muted(&sandbox.image, 11, c).wrapping(text::Wrapping::WordOrGlyph)
+                        ]
                         .spacing(4)
                         .width(Fill)
-                ]
-                .spacing(12)
-                .width(Fill)
-                .align_y(alignment::Vertical::Center),
-                row![
-                    txt("●", 7).color(status_color),
-                    txt(b.status.title(), 12).color(status_color)
-                ]
-                .spacing(7)
-                .width(110)
-                .align_y(alignment::Vertical::Center),
-                txt(
-                    format!(
-                        "{} {} · {} GB",
-                        b.cpus,
-                        if b.cpus == 1 { "CPU" } else { "CPUs" },
-                        b.memory / 1024
-                    ),
-                    12
+                        .into(),
+                        row![
+                            txt("●", 7).color(status_color),
+                            txt(
+                                if self.catalog_error.is_some() {
+                                    "Unknown"
+                                } else {
+                                    sandbox.status.title()
+                                },
+                                12
+                            )
+                            .color(status_color)
+                        ]
+                        .spacing(7)
+                        .width(110)
+                        .align_y(alignment::Vertical::Center)
+                        .into(),
+                        txt(
+                            format!(
+                                "{} {} · {} GB",
+                                sandbox.cpus,
+                                if sandbox.cpus == 1 { "CPU" } else { "CPUs" },
+                                sandbox.memory / 1024
+                            ),
+                            12,
+                        )
+                        .width(140)
+                        .into(),
+                        container(icon("chevron-right", c.muted, 16))
+                            .center_x(32)
+                            .into(),
+                    ],
+                    Some(Message::Select(i)),
+                    c,
                 )
-                .width(140),
-                icon("chevron-right", c.muted.scale_alpha(0.4), 18)
-            ]
-            .spacing(12)
-            .align_y(alignment::Vertical::Center);
-            list = list.push(
-                button(entry)
-                    .padding([12, 0])
-                    .width(Fill)
-                    .on_press(Message::Select(i))
-                    .style(move |_, state| {
-                        let mut style = button_style(c, ButtonKind::Quiet, state);
-                        style.text_color = c.ink;
-                        style
-                    }),
-            );
-        }
-        if count == 0 {
-            list = list.push(
-                container(
-                    column![
-                        strong("No sandboxes found", 13),
-                        muted("Try another name or status.", 12, c)
-                    ]
-                    .spacing(7),
-                )
-                .padding([28, 12])
-                .center_x(Fill),
-            );
-        }
-        column![header, gap(14.0), filters, gap(14.0), list]
-            .width(Fill)
-            .into()
+            })
+            .collect();
+        let empty = if self.boxes.is_empty() {
+            "No sandboxes yet. Create one to get started."
+        } else {
+            "No matching sandboxes. Try another name or status."
+        };
+        column![
+            header,
+            gap(14.0),
+            filters,
+            gap(14.0),
+            table_frame(table_heading, table_body(rows, empty, c), c)
+        ]
+        .width(Fill)
+        .into()
     }
 }

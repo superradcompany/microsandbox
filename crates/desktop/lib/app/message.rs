@@ -2,7 +2,7 @@
 
 use iced::{keyboard, widget::text_editor};
 
-use super::{Appearance, ClosePref, Dialog, Page};
+use super::{Appearance, Dialog, Page};
 use crate::domain::{Network, StatusFilter};
 
 //--------------------------------------------------------------------------------------------------
@@ -12,6 +12,23 @@ use crate::domain::{Network, StatusFilter};
 #[derive(Clone, Debug)]
 /// UI and system events consumed by [`super::App::update`].
 pub(crate) enum Message {
+    /// Check whether another launch asked to reveal the current window.
+    ActivateIfRequested,
+    /// Latest measured stage from the active operation.
+    Progress(crate::runtime::OperationProgress),
+    /// Advance an indeterminate operation indicator.
+    ProgressTick,
+    /// Result of local runtime discovery.
+    Connected(Result<crate::runtime::Runtime, String>),
+    /// Result of the single pending runtime request.
+    Completed(Box<Result<crate::runtime::Outcome, String>>),
+    /// Request a non-blocking background catalog read.
+    Poll,
+    /// Background state tagged with the generation in which the read started.
+    Polled(u64, Box<Result<crate::runtime::Outcome, String>>),
+    /// Refresh the persistent local catalog.
+    Refresh,
+
     /// Select a sandbox by its index in `App::boxes` and open its Overview.
     Select(usize),
     /// Navigate to a page and dismiss any active dialog.
@@ -74,10 +91,50 @@ pub(crate) enum Message {
     OpenFirst,
     /// Apply an Iced editor action to the file draft.
     Edit(text_editor::Action),
-    /// Prefill sandbox creation from an index in the session image list.
-    UseImage(usize),
-    /// Record the illustrative close preference for this session.
-    ClosePref(ClosePref),
+    /// Confirm deletion of an explicitly named cached image.
+    DeleteImage(String),
+    /// Open the root folder of a volume from the current catalog.
+    OpenVolume(String),
+    /// Download captured files to the device Downloads directory.
+    Download(crate::domain::DownloadSource, Vec<String>),
+    /// Completed-file count for the active download batch.
+    DownloadProgress(usize, usize),
+    /// Completion or failure of a download batch, including any partial successes.
+    Downloaded(Result<String, String>),
+    /// Browse a folder or preview a file within the selected volume.
+    BrowseVolume(crate::domain::VolumeTarget),
+    /// Select or scroll read-only source content; editing actions are discarded.
+    PreviewAction(text_editor::Action),
+    /// Toggle a Markdown document between its rendered and source views.
+    PreviewSource(bool),
+    /// Open a user-clicked web link using the operating system browser.
+    OpenPreviewLink(String),
+    /// Completion of a requested external web link.
+    PreviewLinkOpened(Result<(), String>),
+    /// Independently loaded filesystem content, identified by request generation.
+    VolumeLoaded(u64, Result<crate::domain::VolumeContents, String>),
+    /// Observe external user and administrator configuration changes.
+    ObserveSettings,
+    /// Policy observation tagged to discard results predating foreground operations.
+    SettingsObserved(u64, Result<Option<crate::runtime::Runtime>, String>),
+    /// Edit an additional user-owned global setting.
+    Setting(crate::runtime::Setting, String),
+    /// Expand or collapse resolved storage paths.
+    ToggleStorageFolders,
+    /// Reveal a captured storage directory in the system file manager.
+    OpenStorageFolder(usize),
+    /// Completion of opening a storage directory.
+    StorageFolderOpened(Result<(), String>),
+    /// Expand or collapse advanced configuration.
+    ToggleSettingsAdvanced,
+    /// Select the default runtime log level.
+    SettingsLogging(crate::runtime::Logging),
+    /// Persist the configuration draft.
+    SaveSettings,
+    /// Discard the draft and read current configuration from disk.
+    ReloadSettings,
+    /// Result of saving or reloading global configuration; bool identifies a save.
+    SettingsLoaded(bool, Result<crate::runtime::Runtime, String>),
     /// Route a captured keyboard key with its modifiers.
     Key(keyboard::Key, keyboard::Modifiers),
 }

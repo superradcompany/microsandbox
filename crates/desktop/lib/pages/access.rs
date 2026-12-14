@@ -21,7 +21,9 @@ impl App {
         if b.network == Network::Selected {
             internet = internet.push(muted(b.domains.join(", "), 11, c));
         }
-        let folders: View<'_> = if b.shared {
+        let folders: View<'_> = if b.shared && !self.preview {
+            muted("Configured outside this app", 12, c).into()
+        } else if b.shared {
             column![
                 txt("~/Projects/demo", 12),
                 muted("→ /shared · Read-only", 11, c)
@@ -31,7 +33,9 @@ impl App {
         } else {
             muted("None shared", 12, c).into()
         };
-        let credentials: View<'_> = if b.secret {
+        let credentials: View<'_> = if b.secret && !self.preview {
+            muted("Configured outside this app", 12, c).into()
+        } else if b.secret {
             column![txt("GITHUB_TOKEN", 12), muted("→ api.github.com", 11, c)]
                 .spacing(5)
                 .into()
@@ -44,7 +48,14 @@ impl App {
             b.ports
                 .iter()
                 .fold(column![].spacing(5), |col, port| {
-                    col.push(txt(format!("127.0.0.1:{port} → sandbox:{port}"), 12))
+                    col.push(txt(
+                        if self.preview {
+                            format!("127.0.0.1:{port} → sandbox:{port}")
+                        } else {
+                            port.clone()
+                        },
+                        12,
+                    ))
                 })
                 .into()
         };

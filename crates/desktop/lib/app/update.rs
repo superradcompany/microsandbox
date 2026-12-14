@@ -3,8 +3,9 @@
 use iced::Task;
 
 use super::{App, Dialog, Message, Page};
-use crate::domain::{Network, Status};
+use crate::domain::Status;
 use crate::preview;
+use crate::runtime::Setting;
 
 //--------------------------------------------------------------------------------------------------
 // Methods
@@ -13,8 +14,67 @@ use crate::preview;
 impl App {
     /// Apply one UI or system event and return the focus, scroll, or follow-up task it needs.
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        match &message {
+            Message::Download(source, paths) => {
+                return self.download(source.clone(), paths.clone());
+            }
+            Message::DownloadProgress(done, total) => {
+                self.downloading = Some((*done, *total));
+                return Task::none();
+            }
+            Message::Downloaded(result) => {
+                self.downloading = None;
+                self.notice = result.clone().unwrap_or_else(|error| error);
+                return Task::none();
+            }
+            _ => {}
+        }
+        if !self.preview {
+            if let Some(task) = self.update_live(&message) {
+                return task;
+            }
+            if self.busy
+                && !matches!(
+                    message,
+                    Message::SystemTheme(_)
+                        | Message::Appearance(_)
+                        | Message::ToggleSidebar
+                        | Message::ActivateIfRequested
+                )
+            {
+                return Task::none();
+            }
+        }
         match message {
+            Message::ActivateIfRequested => {
+                if let Some(instance) = &self.instance {
+                    match instance.take_activation() {
+                        Ok(true) => {
+                            return iced::window::oldest().then(|window| {
+                                window.map_or_else(Task::none, |id| {
+                                    iced::window::minimize(id, false)
+                                        .chain(iced::window::gain_focus(id))
+                                })
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            self.notice = format!("Cannot receive window activation: {error}")
+                        }
+                    }
+                }
+            }
+            Message::Progress(_)
+            | Message::ProgressTick
+            | Message::Connected(_)
+            | Message::Completed(_)
+            | Message::Refresh
+            | Message::Poll
+            | Message::Polled(..) => {}
             Message::Select(i) => {
+                if i >= self.boxes.len() {
+                    return Task::none();
+                }
                 self.selected = i;
                 self.page = Page::Overview;
                 self.dialog = None;
@@ -26,6 +86,11 @@ impl App {
                 );
             }
             Message::Page(page) => {
+                if !page.library() && self.boxes.is_empty() {
+                    return Task::none();
+                }
+                self.volume_generation += 1;
+                self.volume_browser = None;
                 self.page = page;
                 self.dialog = None;
                 self.notice.clear();
@@ -64,8 +129,16 @@ impl App {
             Message::Image(v) => self.image = v,
             Message::Domains(v) => self.domains = v,
             Message::Network(v) => self.network = v,
-            Message::Cpus(v) => self.cpus = v,
-            Message::Memory(v) => self.memory = v,
+            Message::Cpus(v) => {
+                if !self.setting_locked(Setting::Cpus) {
+                    self.cpus = v;
+                }
+            }
+            Message::Memory(v) => {
+                if !self.setting_locked(Setting::Memory) {
+                    self.memory = v;
+                }
+            }
             Message::Startup(v) => self.startup = v,
             Message::Advanced => self.advanced = !self.advanced,
             Message::Share(v) => self.shared = v,
@@ -96,15 +169,58 @@ impl App {
                     return self.update(action);
                 }
             }
-            Message::ClosePref(v) => self.close_pref = v,
+            Message::SettingsLogging(value) => {
+                if !self.setting_locked(Setting::Logging) {
+                    self.settings.logging = value;
+                    self.settings.feedback.clear();
+                }
+            }
+            Message::Setting(field, value) => self.edit_setting(field, value),
+            Message::ToggleStorageFolders => self.settings_folders = !self.settings_folders,
+            Message::OpenStorageFolder(index) => return self.open_storage_folder(index),
+            Message::StorageFolderOpened(result) => {
+                self.settings.feedback = result.err().unwrap_or_default();
+            }
+            Message::ToggleSettingsAdvanced => self.settings_advanced = !self.settings_advanced,
+            Message::SaveSettings => return self.change_settings(true),
+            Message::ReloadSettings => return self.change_settings(false),
+            Message::SettingsLoaded(..)
+            | Message::ObserveSettings
+            | Message::SettingsObserved(..) => {}
             Message::Edit(action) => self.editor.perform(action),
-            Message::UseImage(i) => {
-                self.image = self.images[i].0.clone();
-                self.name = "my-sandbox".into();
-                self.memory = 2048;
-                self.cpus = 2;
-                self.network = Network::Public;
-                self.dialog = Some(Dialog::Configure);
+            Message::Download(..) | Message::DownloadProgress(..) | Message::Downloaded(..) => {
+                unreachable!()
+            }
+            Message::OpenVolume(name) => return self.open_volume(name),
+            Message::BrowseVolume(target) => return self.browse_volume(target),
+            Message::PreviewAction(action) => {
+                if let Some(preview) = self
+                    .volume_browser
+                    .as_mut()
+                    .and_then(|browser| browser.preview.as_mut())
+                {
+                    preview.interact(action);
+                }
+            }
+            Message::PreviewSource(source) => {
+                if let Some(preview) = self
+                    .volume_browser
+                    .as_mut()
+                    .and_then(|browser| browser.preview.as_mut())
+                {
+                    preview.show_source(source);
+                }
+            }
+            Message::OpenPreviewLink(url) => return self.open_preview_link(url),
+            Message::PreviewLinkOpened(result) => {
+                if let Err(error) = result {
+                    self.notice = error;
+                }
+            }
+            Message::VolumeLoaded(generation, result) => self.volume_loaded(generation, result),
+            Message::DeleteImage(reference) => {
+                self.name = reference;
+                self.dialog = Some(Dialog::RemoveImage);
                 self.error.clear();
             }
             Message::Pause => {

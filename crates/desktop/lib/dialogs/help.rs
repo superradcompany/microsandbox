@@ -30,11 +30,7 @@ impl App {
                 row![txt("Switch sandbox", 12).width(Fill), muted("⌘⇧B", 12, c)],
                 row![txt("All sandboxes", 12).width(Fill), muted("⌘0", 12, c)],
                 gap(8.0),
-                muted(
-                    "This preview uses sample data. No VMs are connected.",
-                    12,
-                    c
-                )
+                muted(&self.connection, 12, c)
             ]
             .spacing(10)
             .into(),
