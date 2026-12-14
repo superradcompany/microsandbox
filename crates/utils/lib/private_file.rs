@@ -431,7 +431,7 @@ mod windows {
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_DELETE_CHILD,
         FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFinalPathNameByHandleW,
-        GetVolumeInformationByHandleW, VOLUME_NAME_GUID, WRITE_DAC, WRITE_OWNER,
+        GetVolumeInformationByHandleW, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::System::SystemServices::{
         ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
@@ -682,19 +682,45 @@ mod windows {
         )
     }
 
+    fn format_file_path(file: &File) -> Option<String> {
+        let handle = file.as_raw_handle() as HANDLE;
+        let needed = unsafe { GetFinalPathNameByHandleW(handle, null_mut(), 0, VOLUME_NAME_DOS) };
+        if needed == 0 || needed > 32_768 {
+            return None;
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+        };
+        if written == 0 || written as usize >= buf.len() {
+            return None;
+        }
+        let raw = String::from_utf16_lossy(&buf[..written as usize]);
+        Some(super::strip_windows_verbatim_prefix(&raw))
+    }
+
+    fn path_suffix(file: &File) -> String {
+        match format_file_path(file) {
+            Some(path) => format!(" at {path}"),
+            None => String::new(),
+        }
+    }
+
     pub(super) fn verify_policy(file: &File, policy: Policy) -> io::Result<()> {
         let private = policy == Policy::Private;
         let publication = policy == Policy::Publication;
         let token = Token::current()?;
         let (_descriptor, owner, acl) = security(file)?;
         if acl.is_null() {
-            return Err(io::Error::other(
-                "private storage has an untrusted owner or unrestricted DACL (null DACL)",
-            ));
+            return Err(io::Error::other(format!(
+                "private storage{} has an untrusted owner or unrestricted DACL (null DACL)",
+                path_suffix(file)
+            )));
         }
         if !(trusted(owner, token.sid) || (!private && trusted_installer(owner))) {
             return Err(io::Error::other(format!(
-                "private storage has an untrusted owner or unrestricted DACL (owner={})",
+                "private storage{} has an untrusted owner or unrestricted DACL (owner={})",
+                path_suffix(file),
                 format_sid(owner)
             )));
         }
@@ -709,7 +735,8 @@ mod windows {
             }
             if u32::from(kind) != ACCESS_ALLOWED_ACE_TYPE {
                 return Err(io::Error::other(format!(
-                    "private storage has an unsupported access-control entry (type=0x{kind:02x})"
+                    "private storage{} has an unsupported access-control entry (type=0x{kind:02x})",
+                    path_suffix(file)
                 )));
             }
             let entry = ace as *const ACCESS_ALLOWED_ACE;
@@ -733,7 +760,8 @@ mod windows {
                 && policy.rejects_grant(file, mask)
             {
                 return Err(io::Error::other(format!(
-                    "private storage grants access to another account ({})",
+                    "private storage{} grants access to another account ({})",
+                    path_suffix(file),
                     format_ace_details(sid, mask, flags)
                 )));
             }
@@ -818,9 +846,41 @@ mod windows {
     }
 }
 
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(dos) = raw.strip_prefix(r"\\?\") {
+        dos.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod verbatim_path_tests {
+    use super::strip_windows_verbatim_prefix;
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\x\home"),
+            r"C:\x\home"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\temp"),
+            r"\\server\share\temp"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\plain\path"),
+            r"C:\plain\path"
+        );
+    }
+}
 
 #[cfg(all(test, windows))]
 mod windows_tests {
@@ -1050,6 +1110,10 @@ mod windows_tests {
         assert!(status.status.success());
 
         let error = super::verify_ancestor(&parent).unwrap_err().to_string();
+        let canonical = std::fs::canonicalize(temporary.path())
+            .unwrap_or_else(|_| temporary.path().to_path_buf());
+        let expected_path = super::strip_windows_verbatim_prefix(&canonical.to_string_lossy());
+        assert!(error.contains(&format!("at {expected_path}")), "{error}");
         assert!(error.contains("sid=S-1-1-0"), "{error}");
         assert!(error.contains("DELETE_CHILD"), "{error}");
         assert!(error.contains("flags=0x03 [OI|CI]"), "{error}");

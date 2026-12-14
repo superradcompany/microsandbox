@@ -226,6 +226,13 @@ describe("NetworkPolicyBuilder", () => {
     expect(() => npb.build()).toThrow(/ICMP/);
   });
 
+  it("ICMP with a port rejected at .build()", () => {
+    const npb = NetworkPolicy.builder().egress((e) =>
+      e.icmpv4().port(80).denyPublic(),
+    );
+    expect(() => npb.build()).toThrow(/ICMP rules do not support ports/);
+  });
+
   it("allowLocal commits Loopback + LinkLocal + Host", () => {
     const p = NetworkPolicy.builder().egress((e) => e.allowLocal()).build();
     expect(p.rules.map((r) => r.destination.group)).toEqual([

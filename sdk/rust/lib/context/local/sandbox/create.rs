@@ -2164,10 +2164,30 @@ impl LocalContext {
             creation::require_complete(pools.read(), model.id, name).await?;
         }
 
-        if existing.is_some() || sandbox_dir.exists() {
+        if existing.is_some() {
             return Err(MicrosandboxError::SandboxAlreadyExists(format!(
                 "sandbox '{name}' already exists; remove it, start the stopped sandbox, or recreate with .replace()"
             )));
+        }
+        match std::fs::symlink_metadata(sandbox_dir) {
+            Ok(meta) if meta.is_dir() => {
+                // A directory without a catalog row cannot be started or removed by
+                // name, so point at the leftover state instead of those remedies.
+                return Err(MicrosandboxError::SandboxAlreadyExists(format!(
+                    "sandbox '{name}' has no catalog record, but its directory {} was left behind by an earlier create; delete that directory, or recreate with .replace() to clear it",
+                    sandbox_dir.display()
+                )));
+            }
+            Ok(_) => {
+                // Non-directory entries (regular files or symlinks, including broken
+                // symlinks) cannot be cleared with remove_dir_all via .replace().
+                return Err(MicrosandboxError::SandboxAlreadyExists(format!(
+                    "sandbox '{name}' has no catalog record, but {} already exists as a non-directory entry; remove that path before creating '{name}'",
+                    sandbox_dir.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
@@ -2236,11 +2256,20 @@ impl LocalContext {
                 std::time::Duration::from_secs(5),
             )
             .await?;
-            if Self::load_latest_run(pools.read(), model.id)
-                .await?
+            let latest = Self::load_latest_run(pools.read(), model.id).await?;
+            #[cfg(unix)]
+            let still_alive = Self::unix_recorded_runtime_is_live(
+                latest.as_ref(),
+                run_dir,
+                sandboxes_dir,
+                &config.spec.name,
+            )
+            .await?;
+            #[cfg(not(unix))]
+            let still_alive = latest
                 .and_then(|run| run.pid)
-                .is_some_and(Self::pid_is_alive)
-            {
+                .is_some_and(Self::pid_is_alive);
+            if still_alive {
                 return Err(MicrosandboxError::SandboxStillRunning(format!(
                     "cannot replace sandbox {:?}: its recorded runtime process is still alive",
                     config.spec.name
@@ -3204,10 +3233,73 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-            assert!(
-                matches!(error, crate::MicrosandboxError::SandboxAlreadyExists(_)),
-                "{error}"
+            let crate::MicrosandboxError::SandboxAlreadyExists(message) = &error else {
+                panic!("expected SandboxAlreadyExists, got {error}");
+            };
+            if persisted {
+                assert!(message.contains("start the stopped sandbox"), "{message}");
+            } else {
+                // Only the directory exists, so `remove` and `start` cannot find
+                // it by name; the error must point at the leftover directory.
+                let leftover = home.join("sandboxes/existing");
+                assert!(message.contains("no catalog record"), "{message}");
+                assert!(
+                    message.contains(&leftover.display().to_string()),
+                    "{message}"
+                );
+                assert!(!message.contains("start the stopped sandbox"), "{message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_target_check_rejects_non_directory_and_broken_symlink_entries() {
+        use crate::config::{GlobalConfigPatch, layers::BackendConfig};
+        for kind in ["file", "broken-symlink"] {
+            #[cfg(not(unix))]
+            if kind == "broken-symlink" {
+                continue;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let layers = BackendConfig::new(
+                GlobalConfigPatch::new().home(home.clone()),
+                Default::default(),
             );
+            let backend = Arc::new(LocalContext::from_backend_config(
+                layers
+                    .prepare_for_local_backend(Default::default())
+                    .unwrap(),
+                crate::context::ContextSelectionSource::Programmatic,
+                None,
+            ));
+            let sandboxes_dir = home.join("sandboxes");
+            fs::create_dir_all(&sandboxes_dir).unwrap();
+            let leftover = sandboxes_dir.join("existing");
+            if kind == "file" {
+                fs::write(&leftover, b"not a dir").unwrap();
+            } else {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(tmp.path().join("missing-target"), &leftover).unwrap();
+            }
+
+            let input = crate::sandbox::SandboxBuilder::new("existing")
+                .image("registry.invalid/review-never-pulled:missing")
+                .pull_policy(crate::sandbox::PullPolicy::Never);
+            let error = backend
+                .create_sandbox(backend.clone(), input, SpawnMode::Attached, None)
+                .await
+                .err()
+                .unwrap();
+            let crate::MicrosandboxError::SandboxAlreadyExists(message) = &error else {
+                panic!("expected SandboxAlreadyExists for {kind}, got {error}");
+            };
+            assert!(message.contains("non-directory entry"), "{kind}: {message}");
+            assert!(
+                message.contains(&leftover.display().to_string()),
+                "{kind}: {message}"
+            );
+            assert!(!message.contains(".replace()"), "{kind}: {message}");
         }
     }
 
@@ -4998,7 +5090,26 @@ esac
             .await
             .unwrap();
 
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let run_dir = temp.path().join("run");
+        let lifecycle_guard =
+            microsandbox_runtime::ipc::try_acquire_lifecycle_guard(&run_dir, "running")
+                .unwrap()
+                .unwrap();
+        let guard_fd = lifecycle_guard.as_raw_fd();
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        // Model a live runtime child that owns the sandbox lifecycle lock until killed.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(move || {
+                if libc::fcntl(guard_fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        drop(lifecycle_guard);
         let live_pid = child.id() as i32;
         let waiter = std::thread::spawn(move || {
             let mut child = child;
@@ -5018,7 +5129,6 @@ esac
         let mut forced = test_config("running");
         forced.replace_existing = true;
 
-        let run_dir = temp.path().join("run");
         LocalContext::prepare_create_target(
             &pools,
             &forced,
