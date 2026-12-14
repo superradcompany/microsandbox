@@ -10,7 +10,15 @@ See [Proxies](/networking/outbound-proxy) for routing behavior, security conside
 
 <Note>Outbound proxies are local-only. Cloud sandbox creation rejects this setting.</Note>
 
-## Typical flow
+## Functions
+
+### <span className="msb-recv" id="m-withproxy">m.</span><span className="msb-hn">WithProxy()</span>
+
+```go
+func WithProxy(proxy *OutboundProxy) SandboxOption
+```
+
+<Accordion title="Example">
 
 ```go
 sb, err := m.CreateSandbox(ctx, "worker",
@@ -19,13 +27,7 @@ sb, err := m.CreateSandbox(ctx, "worker",
 )
 ```
 
-## Functions
-
-### <span className="msb-recv" id="m-withproxy">m.</span><span className="msb-hn">WithProxy()</span>
-
-```go
-func WithProxy(proxy *OutboundProxy) SandboxOption
-```
+</Accordion>
 
 Set the single proxy used for outbound sandbox connections.
 
@@ -100,6 +102,11 @@ Opaque host-side secret source constructed with [`SecretSourceEnv`](#m-secretsou
 
 ## SOCKS4ProxyOptions
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `UserID` | `string` | `""` | Optional user ID sent during the SOCKS4 handshake |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UserID</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Optional user ID sent during the SOCKS4 handshake. Default <code>""</code>.</div>
+  </div>
+</div>

@@ -8,7 +8,15 @@ See [Host sockets](/networking/host-sockets) for guest connection details, platf
 
 <Note>VSock routes are local-only and unavailable with the multi-tenant deployment profile.</Note>
 
-## Typical flow
+## Functions
+
+### <span className="msb-recv" id="m-withvsock">m.</span><span className="msb-hn">WithVsock()</span>
+
+```go
+func WithVsock(routes ...VsockRoute) SandboxOption
+```
+
+<Accordion title="Example">
 
 ```go
 sandbox, err := m.CreateSandbox(ctx, "worker",
@@ -20,29 +28,49 @@ sandbox, err := m.CreateSandbox(ctx, "worker",
 )
 ```
 
-## Functions
-
-### <span className="msb-recv" id="m-withvsock">m.</span><span className="msb-hn">WithVsock()</span>
-
-```go
-func WithVsock(routes ...VsockRoute) SandboxOption
-```
+</Accordion>
 
 Append one or more guest-to-host VSock routes to the sandbox configuration.
 
 ## VsockRoute
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `HostSocket` | `string` | — | Existing Unix socket or local Windows named-pipe path |
-| `Port` | `uint32` | — | Guest-facing port on host CID `2` |
-| `SocketType` | `VsockSocketType` | `""` (stream) | Stream or datagram message semantics |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>HostSocket</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Existing Unix socket or local Windows named-pipe path</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Port</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Guest-facing port on host CID <code>2</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>SocketType</code><a className="msb-type" href="#vsocksockettype">VsockSocketType</a></div>
+    <div className="msb-param-desc">Stream or datagram message semantics. Default <code>""</code> (stream).</div>
+  </div>
+</div>
 
 Use `VsockSocketTypeDgram` for a datagram route. Datagram routes are unavailable on Windows. Host paths must be absolute, and each socket type and port pair must be unique.
 
 ## VsockSocketType
 
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `VsockSocketTypeStream` | `"stream"` | Reliable, ordered byte stream |
-| `VsockSocketTypeDgram` | `"dgram"` | Best-effort messages with preserved datagram boundaries |
+```go
+type VsockSocketType string
+```
+
+#### <span className="msb-hn">VsockSocketTypeStream</span>
+
+```go
+const VsockSocketTypeStream VsockSocketType = "stream"
+```
+
+Reliable, ordered byte stream
+
+#### <span className="msb-hn">VsockSocketTypeDgram</span>
+
+```go
+const VsockSocketTypeDgram VsockSocketType = "dgram"
+```
+
+Best-effort messages with preserved datagram boundaries
