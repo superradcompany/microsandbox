@@ -179,6 +179,11 @@ for _, e := range entries {
 
 List the entries in a directory inside the sandbox.
 
+On a loaded native provider that predates the owned `msb_fs_list_owned` entry
+point, `List` falls back to the compact `msb_fs_list` payload and leaves its
+additional metadata fields at zero values. `Stat` is unaffected by that list
+fallback: only fields absent from an older `msb_fs_stat` payload read as zero.
+
 <p className="msb-label">Parameters</p>
 
 <div className="msb-params">
@@ -613,8 +618,6 @@ Open a streaming writer for a file. Use this for files too large to fit in memor
 ## FsReadStream
 
 
-<p className="msb-backref">Returned by <a href="#fs-readstream">ReadStream()</a></p>
-
 An open streaming read from a guest file. Must be closed with `Close` when done.
 
 
@@ -671,8 +674,6 @@ On a write error or partial write, `WriteTo` and `CopyTo` return the partial byt
 ## FsWriteStream
 
 
-<p className="msb-backref">Returned by <a href="#fs-writestream">WriteStream()</a></p>
-
 An open streaming write to a guest file. Must be closed with `Close(ctx)` to finalize the write.
 
 
@@ -716,62 +717,130 @@ Send the EOF marker and wait for the guest to confirm; must be called to complet
 
 ### FsEntry
 
-<p className="msb-backref">Returned by <a href="#fs-list">List()</a></p>
-
 A single directory listing entry.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Path | `string` | File path |
-| Kind | [`FsEntryKind`](#fsentrykind) | Entry type |
-| Size | `int64` | File size in bytes |
-| Mode | `uint32` | Unix permission bits |
-| UID | `uint32` | Owner user ID |
-| GID | `uint32` | Owner group ID |
-| AccessTime | `time.Time` | Last access time; zero value if the guest did not report one |
-| ModTime | `time.Time` | Last modification time; zero value if the guest did not report one |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">File path</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Kind</code><a className="msb-type" href="#fsentrykind">FsEntryKind</a></div>
+    <div className="msb-param-desc">Entry type</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Size</code><span className="msb-type">int64</span></div>
+    <div className="msb-param-desc">File size in bytes</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Mode</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Unix permission bits</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UID</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Owner user ID; may be zero on backends without POSIX ownership</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>GID</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Owner group ID; may be zero on backends without POSIX ownership</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>AccessTime</code><span className="msb-type">time.Time</span></div>
+    <div className="msb-param-desc">Last access time with whole-second precision; zero value if the guest did not report one</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ModTime</code><span className="msb-type">time.Time</span></div>
+    <div className="msb-param-desc">Last modification time with whole-second precision; zero value if the guest did not report one</div>
+  </div>
+</div>
 
 ### FsEntryKind
 
-<p className="msb-backref">Used by <a href="#fsentry">FsEntry.Kind</a> and <a href="#fsstat">FsStat.Kind</a></p>
-
 Classifies a filesystem entry. Defined as `type FsEntryKind string`.
 
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `FsEntryKindFile` | `"file"` | Regular file |
-| `FsEntryKindDirectory` | `"directory"` | Directory |
-| `FsEntryKindSymlink` | `"symlink"` | Symbolic link |
-| `FsEntryKindOther` | `"other"` | Other entry type |
+#### <span className="msb-hn">FsEntryKindFile</span>
+
+```go
+const FsEntryKindFile FsEntryKind = "file"
+```
+
+Regular file
+
+#### <span className="msb-hn">FsEntryKindDirectory</span>
+
+```go
+const FsEntryKindDirectory FsEntryKind = "directory"
+```
+
+Directory
+
+#### <span className="msb-hn">FsEntryKindSymlink</span>
+
+```go
+const FsEntryKindSymlink FsEntryKind = "symlink"
+```
+
+Symbolic link
+
+#### <span className="msb-hn">FsEntryKindOther</span>
+
+```go
+const FsEntryKindOther FsEntryKind = "other"
+```
+
+Other entry type
 
 ### FsStat
 
-<p className="msb-backref">Returned by <a href="#fs-stat">Stat()</a></p>
-
 Detailed file metadata.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Path | `string` | File path |
-| Kind | [`FsEntryKind`](#fsentrykind) | Resolved entry type (`Stat` follows a final symlink) |
-| Size | `int64` | File size in bytes |
-| Mode | `uint32` | Unix permission bits |
-| UID | `uint32` | Owner user ID |
-| GID | `uint32` | Owner group ID |
-| Readonly | `bool` | Whether the entry is read-only, as reported by the backend |
-| AccessTime | `time.Time` | Last access time; zero value if the guest did not report one |
-| ModTime | `time.Time` | Last modification time; zero value if the guest did not report one |
-| CreateTime | `time.Time` | Creation time; currently zero for sandbox guest filesystem calls |
-| IsDir | `bool` | Whether the path is a directory; mirrors `Kind` |
+<p className="msb-label">Fields</p>
 
-Timestamps have whole-second precision and are zero when the guest does not
-report one. `Stat` follows a final symlink and reports the target's kind; use
-`List` to identify a symlink entry. `CreateTime` is currently zero for sandbox
-guest filesystem calls because the guest does not report creation time; backends
-that do report it may populate the field.
-`UID`/`GID` may be zero on backends without POSIX ownership.
-
-On a loaded native provider that predates the owned `msb_fs_list_owned` entry
-point, `List` falls back to the compact `msb_fs_list` payload and leaves its
-additional metadata fields at zero values. `Stat` is unaffected by that list
-fallback: only fields absent from an older `msb_fs_stat` payload read as zero.
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">File path</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Kind</code><a className="msb-type" href="#fsentrykind">FsEntryKind</a></div>
+    <div className="msb-param-desc">Resolved entry type (<code>Stat</code> follows a final symlink)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Size</code><span className="msb-type">int64</span></div>
+    <div className="msb-param-desc">File size in bytes</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Mode</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Unix permission bits</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UID</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Owner user ID; may be zero on backends without POSIX ownership</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>GID</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Owner group ID; may be zero on backends without POSIX ownership</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Readonly</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Whether the entry is read-only, as reported by the backend</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>AccessTime</code><span className="msb-type">time.Time</span></div>
+    <div className="msb-param-desc">Last access time with whole-second precision; zero value if the guest did not report one</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ModTime</code><span className="msb-type">time.Time</span></div>
+    <div className="msb-param-desc">Last modification time with whole-second precision; zero value if the guest did not report one</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>CreateTime</code><span className="msb-type">time.Time</span></div>
+    <div className="msb-param-desc">Creation time with whole-second precision; currently zero for sandbox guest filesystem calls because the guest does not report it, and backends that do may populate the field</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>IsDir</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Whether the path is a directory; mirrors <code>Kind</code></div>
+  </div>
+</div>
