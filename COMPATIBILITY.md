@@ -1048,3 +1048,9 @@ Cross-version behavior: no SQLite migration, launch JSON change, or agent protoc
 Remote snapshot requests add optional `group` on `CloudSnapshotSpec`, optional `sandbox_id` for group appends, optional `disk_size_mib` on `CloudSandboxResources`, and `/snapshot-groups` endpoints. Flat captures still send `sandbox_id` and omit `group`. Default restores omit `disk_size_mib`. Older servers keep handling both unchanged.
 
 Group operations and explicit restore `disk_size_mib` require a supporting server. Older servers reject unknown routes, `group`, `disk_size_mib`, or a missing `sandbox_id` with HTTP `4xx` errors. Clients do not fall back to flat captures or drop `disk_size_mib`. New response fields (`group`, `storage_bytes`, `head_update`) default to absent against older servers. Go and Node native group-inspection responses keep numeric local source sandbox IDs for older SDKs while newer SDK readers accept both numeric and string IDs. Local snapshot catalogs, archives, launch contracts, and guest protocols do not change.
+
+## Active foreground command in `active_config`
+
+`SandboxConfig::active_foreground_command` is an optional, additive field (`#[serde(default, skip_serializing_if = "Option::is_none")]`) written only to a running sandbox's `active_config` via `clone_for_active_persistence()` so `msb status` / `msb ps` displays the one-shot foreground command launched by `msb run`.
+
+`clone_for_persistence()` strips `active_foreground_command`, so durable `config` rows, snapshot saved configs, forks/branches, and default `msb exec` command resolution remain unchanged. Older readers deserialize `SandboxConfig` without `deny_unknown_fields`, so they ignore `active_foreground_command` and fall back to `spec.runtime.cmd` (or omit it if they rewrite `active_config` during a live modify). No SQLite schema migration, wire protocol, or launch contract changes.
