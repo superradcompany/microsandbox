@@ -45,7 +45,9 @@ pub async fn run(
     }
 
     let resolved = sandbox_config::resolve(&args.sandbox.config)?;
-    let builder = resolved.apply(common::selected_context()?.sandboxes().builder(&name))?;
+    let context = common::selected_context()?;
+    let is_local = context.as_local().is_some();
+    let builder = resolved.apply(context.sandboxes().builder(&name))?;
     let (builder, display_label) = args
         .snapshot
         .apply(&resolved, args.image.as_deref(), builder)
@@ -77,23 +79,15 @@ pub async fn run(
                 println!("{name}");
             }
         }
-        Ok(Err(e @ microsandbox::MicrosandboxError::SandboxAlreadyExists(_)))
-            if common::selected_context().is_ok_and(|context| context.as_local().is_some()) =>
-        {
-            display.finish();
-            // The SDK message names the builder method; give the CLI flag too.
-            // Cloud creation rejects replacement, so only local creates get the hint.
-            ui::error_with_lines(
-                &e.to_string(),
-                &[ui::ErrorLine::Hint(&format!(
-                    "rerun with --replace to recreate '{name}'"
-                ))],
-            );
-            return Err(ui::AlreadyRenderedError.into());
-        }
         Ok(Err(e)) => {
             display.finish();
-            return Err(e.into());
+            return Err(common::render_create_sandbox_error(
+                is_local,
+                e,
+                &name,
+                is_named,
+                &args.sandbox,
+            ));
         }
         Err(e) => {
             display.finish();
