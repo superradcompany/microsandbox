@@ -99,7 +99,7 @@ Common flags:
 | `-d`, `--detach` | Run the resolved image command in the background and print the sandbox name |
 | `--no-tty` | Disable PTY allocation and run non-interactively |
 | `--no-stdin` | Leave host input untouched and give the command EOF; disables automatic terminal mode and conflicts with `--tty` |
-| `--stream` | Forward stdin and flush output incrementally without a PTY; requires piped stdin or `--no-stdin`, conflicts with `--tty` and `--detach`, and is unsupported for init-owned workloads (pass `--init none` or use `msb exec --stream`) |
+| `--stream` | Forward stdin and flush output incrementally without a PTY; requires piped stdin or `--no-stdin`, conflicts with `--tty` and `--detach`, and is unsupported for init-owned workloads (use `msb exec --stream` instead) |
 | `--replace` | Replace an existing sandbox with the same name |
 | `--no-net` | Disable network access |
 | `--deployment-profile` | Select `single-tenant` or `multi-tenant` host-runtime isolation; managed backends may override it |

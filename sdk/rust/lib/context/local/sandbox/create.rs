@@ -2164,10 +2164,30 @@ impl LocalContext {
             creation::require_complete(pools.read(), model.id, name).await?;
         }
 
-        if existing.is_some() || sandbox_dir.exists() {
+        if existing.is_some() {
             return Err(MicrosandboxError::SandboxAlreadyExists(format!(
                 "sandbox '{name}' already exists; remove it, start the stopped sandbox, or recreate with .replace()"
             )));
+        }
+        match std::fs::symlink_metadata(sandbox_dir) {
+            Ok(meta) if meta.is_dir() => {
+                // A directory without a catalog row cannot be started or removed by
+                // name, so point at the leftover state instead of those remedies.
+                return Err(MicrosandboxError::SandboxAlreadyExists(format!(
+                    "sandbox '{name}' has no catalog record, but its directory {} was left behind by an earlier create; delete that directory, or recreate with .replace() to clear it",
+                    sandbox_dir.display()
+                )));
+            }
+            Ok(_) => {
+                // Non-directory entries (regular files or symlinks, including broken
+                // symlinks) cannot be cleared with remove_dir_all via .replace().
+                return Err(MicrosandboxError::SandboxAlreadyExists(format!(
+                    "sandbox '{name}' has no catalog record, but {} already exists as a non-directory entry; remove that path before creating '{name}'",
+                    sandbox_dir.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
@@ -3213,10 +3233,73 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-            assert!(
-                matches!(error, crate::MicrosandboxError::SandboxAlreadyExists(_)),
-                "{error}"
+            let crate::MicrosandboxError::SandboxAlreadyExists(message) = &error else {
+                panic!("expected SandboxAlreadyExists, got {error}");
+            };
+            if persisted {
+                assert!(message.contains("start the stopped sandbox"), "{message}");
+            } else {
+                // Only the directory exists, so `remove` and `start` cannot find
+                // it by name; the error must point at the leftover directory.
+                let leftover = home.join("sandboxes/existing");
+                assert!(message.contains("no catalog record"), "{message}");
+                assert!(
+                    message.contains(&leftover.display().to_string()),
+                    "{message}"
+                );
+                assert!(!message.contains("start the stopped sandbox"), "{message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_target_check_rejects_non_directory_and_broken_symlink_entries() {
+        use crate::config::{GlobalConfigPatch, layers::BackendConfig};
+        for kind in ["file", "broken-symlink"] {
+            #[cfg(not(unix))]
+            if kind == "broken-symlink" {
+                continue;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let layers = BackendConfig::new(
+                GlobalConfigPatch::new().home(home.clone()),
+                Default::default(),
             );
+            let backend = Arc::new(LocalContext::from_backend_config(
+                layers
+                    .prepare_for_local_backend(Default::default())
+                    .unwrap(),
+                crate::context::ContextSelectionSource::Programmatic,
+                None,
+            ));
+            let sandboxes_dir = home.join("sandboxes");
+            fs::create_dir_all(&sandboxes_dir).unwrap();
+            let leftover = sandboxes_dir.join("existing");
+            if kind == "file" {
+                fs::write(&leftover, b"not a dir").unwrap();
+            } else {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(tmp.path().join("missing-target"), &leftover).unwrap();
+            }
+
+            let input = crate::sandbox::SandboxBuilder::new("existing")
+                .image("registry.invalid/review-never-pulled:missing")
+                .pull_policy(crate::sandbox::PullPolicy::Never);
+            let error = backend
+                .create_sandbox(backend.clone(), input, SpawnMode::Attached, None)
+                .await
+                .err()
+                .unwrap();
+            let crate::MicrosandboxError::SandboxAlreadyExists(message) = &error else {
+                panic!("expected SandboxAlreadyExists for {kind}, got {error}");
+            };
+            assert!(message.contains("non-directory entry"), "{kind}: {message}");
+            assert!(
+                message.contains(&leftover.display().to_string()),
+                "{kind}: {message}"
+            );
+            assert!(!message.contains(".replace()"), "{kind}: {message}");
         }
     }
 

@@ -302,11 +302,22 @@ impl ExecOptionsBuilder {
 
     /// Finalize the options. Called automatically when using the closure form.
     ///
-    /// Returns an error if any rlimit entry has `soft > hard`.
+    /// Returns an error if any rlimit entry has `soft > hard`, or if any env
+    /// entry has an empty key, a key containing `=` or NUL, or a value
+    /// containing NUL. Empty values and values containing `=` are accepted.
     pub fn build(self) -> MicrosandboxResult<ExecOptions> {
         validate_rlimits(&self.options.rlimits)?;
+        validate_exec_env(&self.options.env)?;
         Ok(self.options)
     }
+}
+
+/// Validates every per-exec environment variable pair.
+pub(crate) fn validate_exec_env(env: &[EnvVar]) -> MicrosandboxResult<()> {
+    for var in env {
+        crate::sandbox::init::validate_env_pair("exec env", &var.key, &var.value)?;
+    }
+    Ok(())
 }
 
 /// Validates that every rlimit has `soft <= hard`.
@@ -767,6 +778,7 @@ pub(crate) mod agent {
             size,
             explicit_argv,
         } = spec;
+        super::validate_exec_env(&opts.env)?;
         let client = Arc::new(connection);
         let (rows, cols) = size;
         let policy = client.ready()?.exec_limits;
@@ -2034,3 +2046,60 @@ pub(crate) mod agent {
 //--------------------------------------------------------------------------------------------------
 
 pub use microsandbox_types::{Rlimit, RlimitResource};
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::{ExecOptions, ExecOptionsBuilder, validate_exec_env};
+    use crate::sandbox::EnvVar;
+
+    #[test]
+    fn build_rejects_invalid_exec_env_pairs() {
+        assert!(ExecOptionsBuilder::default().env("", "x").build().is_err());
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("A=B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("A\0B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("K", "a\0b")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .envs([("OK", "1"), ("BAD=KEY", "2")])
+                .build()
+                .is_err()
+        );
+        assert!(ExecOptionsBuilder::default().env("K", "").build().is_ok());
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("K", "v=x")
+                .build()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_exec_env_rejects_direct_options_bypass() {
+        let mut opts = ExecOptions::default();
+        opts.env.push(EnvVar::new("A=B", "x"));
+        assert!(validate_exec_env(&opts.env).is_err());
+
+        let mut nul_key = ExecOptions::default();
+        nul_key.env.push(EnvVar::new("A\0B", "x"));
+        assert!(validate_exec_env(&nul_key.env).is_err());
+    }
+}
