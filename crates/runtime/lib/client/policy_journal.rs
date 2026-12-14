@@ -162,7 +162,7 @@ impl SegmentReader {
             file.seek(SeekFrom::Start(offset - 1))?;
             let mut delimiter = [0];
             file.read_exact(&mut delimiter)?;
-            if delimiter != [b'\n'] {
+            if delimiter[0] != b'\n' {
                 return Err(invalid("policy event cursor is not at a record boundary"));
             }
         } else {
