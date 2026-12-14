@@ -52,6 +52,7 @@ use crate::config::{
     DEFAULT_SSH_INACTIVITY_TIMEOUT_SECS, GlobalConfigPatch,
     layers::{BackendConfig, ConfigLayers, Overlay},
 };
+use crate::host_signal;
 use crate::sandbox::exec::{ExecControl, ExecEvent, ExecOptions, ExecSink, StdinMode};
 use crate::{MicrosandboxError, MicrosandboxResult, Sandbox, agent::AgentClient, error::Operation};
 
@@ -858,7 +859,7 @@ impl SshClient {
                 .map_err(|e| MicrosandboxError::Terminal(format!("async tty input: {e}")))?;
             let mut stdout = tokio::io::stdout();
             let mut sigwinch =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+                host_signal::register(tokio::signal::unix::SignalKind::window_change())
                     .map_err(|e| MicrosandboxError::Runtime(format!("sigwinch: {e}")))?;
             let detach_seq = detach_keys.sequence();
             let mut match_pos = 0usize;

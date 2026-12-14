@@ -184,6 +184,7 @@ impl JobAttachment {
 
         #[cfg(unix)]
         {
+            use crate::host_signal;
             use crate::sandbox::{
                 open_nonblocking_terminal_input, read_from_fd, terminal_path_for_fd,
             };
@@ -200,7 +201,7 @@ impl JobAttachment {
                 let _ = crossterm::terminal::disable_raw_mode();
             });
             let mut resize =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+                host_signal::register(tokio::signal::unix::SignalKind::window_change())?;
             if tty && !self.read_only {
                 let (cols, rows) = usable_size(crossterm::terminal::size().unwrap_or((80, 24)));
                 self.resize(rows, cols).await?;

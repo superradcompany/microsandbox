@@ -540,7 +540,7 @@ pub(crate) mod agent {
     use tokio::io::{AsyncWriteExt, unix::AsyncFd};
 
     use crate::{
-        MicrosandboxError, MicrosandboxResult,
+        MicrosandboxError, MicrosandboxResult, host_signal,
         sandbox::{
             AttachOptionsBuilder, SandboxConfig, build_exec_request,
             open_nonblocking_terminal_input, read_from_fd, terminal_path_for_fd,
@@ -611,9 +611,8 @@ pub(crate) mod agent {
 
         let mut input_buf = vec![0u8; protocol.terminal_read_size()];
         let mut stdout = tokio::io::stdout();
-        let mut sigwinch =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
-                .map_err(|e| crate::MicrosandboxError::Runtime(format!("sigwinch: {e}")))?;
+        let mut sigwinch = host_signal::register(tokio::signal::unix::SignalKind::window_change())
+            .map_err(|e| crate::MicrosandboxError::Runtime(format!("sigwinch: {e}")))?;
 
         let mut exit_code: i32 = -1;
         let mut match_pos = 0usize;

@@ -1785,8 +1785,8 @@ fn release_metrics_reservation(config: &SandboxConfig, reservation: Option<&Metr
 async fn ensure_sigchld_handler_uses_alt_stack_before_spawn() -> MicrosandboxResult<()> {
     SIGCHLD_ALT_STACK_INIT
         .get_or_try_init(|| async {
-            install_tokio_sigchld_handler()?;
-            patch_sigchld_handler_uses_alt_stack();
+            let signal = crate::host_signal::register(tokio::signal::unix::SignalKind::child())?;
+            let _ = Box::leak(Box::new(signal));
             Ok::<(), MicrosandboxError>(())
         })
         .await?;
@@ -1796,31 +1796,6 @@ async fn ensure_sigchld_handler_uses_alt_stack_before_spawn() -> MicrosandboxRes
 #[cfg(not(unix))]
 async fn ensure_sigchld_handler_uses_alt_stack_before_spawn() -> MicrosandboxResult<()> {
     Ok(())
-}
-
-#[cfg(unix)]
-fn install_tokio_sigchld_handler() -> MicrosandboxResult<()> {
-    let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
-    let _ = Box::leak(Box::new(signal));
-    Ok(())
-}
-
-#[cfg(unix)]
-fn patch_sigchld_handler_uses_alt_stack() {
-    unsafe {
-        let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
-        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) != 0 {
-            return;
-        }
-
-        let mut action = action.assume_init();
-        if action.sa_flags & libc::SA_ONSTACK != 0 {
-            return;
-        }
-
-        action.sa_flags |= libc::SA_ONSTACK;
-        let _ = libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut());
-    }
 }
 
 /// Check disk attachment identities and open modes without taking locks.
