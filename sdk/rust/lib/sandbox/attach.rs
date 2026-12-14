@@ -200,6 +200,13 @@ impl AttachOptionsBuilder {
         self
     }
 
+    /// Append multiple resource limits. An empty iterator leaves the existing
+    /// limits unchanged. See [`rlimit`](Self::rlimit).
+    pub fn rlimits(mut self, limits: impl IntoIterator<Item = Rlimit>) -> Self {
+        self.options.rlimits.extend(limits);
+        self
+    }
+
     /// Validate accumulated options without consuming the builder.
     pub(crate) fn validate(&self) -> MicrosandboxResult<()> {
         super::exec::validate_rlimits(&self.options.rlimits)?;
@@ -926,6 +933,41 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::sandbox::exec::RlimitResource;
+
+    #[test]
+    fn rlimits_appends_in_order_and_build_rejects_inverted_range() {
+        let options = AttachOptionsBuilder::default()
+            .rlimits([
+                Rlimit {
+                    resource: RlimitResource::Nofile,
+                    soft: 64,
+                    hard: 128,
+                },
+                Rlimit {
+                    resource: RlimitResource::Core,
+                    soft: 0,
+                    hard: 0,
+                },
+            ])
+            .build()
+            .unwrap();
+
+        assert_eq!(options.rlimits.len(), 2);
+        assert_eq!(options.rlimits[0].resource, RlimitResource::Nofile);
+        assert_eq!(options.rlimits[0].soft, 64);
+        assert_eq!(options.rlimits[0].hard, 128);
+        assert_eq!(options.rlimits[1].resource, RlimitResource::Core);
+
+        let inverted = AttachOptionsBuilder::default()
+            .rlimits([Rlimit {
+                resource: RlimitResource::Nofile,
+                soft: 9,
+                hard: 8,
+            }])
+            .build();
+        assert!(inverted.is_err());
+    }
 
     #[test]
     fn stderr_output_consumes_guest_credit() {

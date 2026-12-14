@@ -184,6 +184,11 @@ func (s *Sandboxes) createWithProgress(ctx context.Context, name string, config 
 	if err != nil {
 		return failedCreationProgress(err)
 	}
+	if len(config.Rlimits) > 0 {
+		if err := destination.Library().RequireSandboxRlimits(); err != nil {
+			return failedCreationProgress(wrapFFI(err))
+		}
+	}
 	return sandboxWithProgress(ctx, destination.Library(), func(id uint64) (*ffi.Sandbox, error) {
 		options := buildFFICreateOptions(config)
 		options.CreationProgress = id
