@@ -13,7 +13,7 @@ Use snapshot objects, group names, `group:member` selectors, or managed IDs on c
 
 <span id="group-lifecycle-and-08-migration" />
 
-Use `provider.Snapshots().Get(ctx, name)` for a history and `provider.Checkpoints().Get(ctx, id)` for one checkpoint. A `*Snapshot` now represents a history. Code that previously used that type for an artifact should use `*Checkpoint`. Package-level artifact helpers such as `GetSnapshot` return a `*Checkpoint`. Both collections retain the selected provider. Cloud supports disk snapshot groups and individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID or a `group:member` selector. An explicit host-volume path restore selects the contents currently at that path.
+`*Snapshot` represents a history; code that previously used that type for an artifact should use `*Checkpoint`. See the [v0.8 migration](/migrations/v0.8) for the rename.
 
 ## Sandbox capture
 
@@ -286,6 +286,8 @@ If removal commits but catalog cleanup fails, the call returns `*SnapshotRemoval
 
 ### SnapshotCaptureConfig
 
+<p className="msb-label">Fields</p>
+
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>Name</code><span className="msb-type">string</span></div>
@@ -329,6 +331,8 @@ Pass the returned option to initial capture or group append. This option replace
 
 `MaximumDiskBytes` (`*uint64`) limits total logical file bytes, including metadata, dependencies, and sparse holes. Each declared file disk must also fit. Leave it nil for no size limit. Legacy `SnapshotLoadOptions` accepts the same field.
 
+<p className="msb-label">Fields</p>
+
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>Dest</code><span className="msb-type">string</span></div>
@@ -347,6 +351,8 @@ Pass the returned option to initial capture or group append. This option replace
 <span id="group-create-result" />
 
 ### SnapshotCreateResult
+
+<p className="msb-label">Fields</p>
 
 <div className="msb-params">
   <div className="msb-param">
@@ -367,6 +373,8 @@ Pass the returned option to initial capture or group append. This option replace
 
 ### CheckpointCaptureResult
 
+<p className="msb-label">Fields</p>
+
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>Checkpoint</code><span className="msb-type">*Checkpoint</span></div>
@@ -381,6 +389,8 @@ Pass the returned option to initial capture or group append. This option replace
 <span id="group-import-result" />
 
 ### SnapshotImportResult
+
+<p className="msb-label">Fields</p>
 
 <div className="msb-params">
   <div className="msb-param">
@@ -416,6 +426,8 @@ Pass the returned option to initial capture or group append. This option replace
 <span id="group-head-outcome" />
 
 ### SnapshotHeadUpdate
+
+<p className="msb-label">Fields</p>
 
 <div className="msb-params">
   <div className="msb-param">
@@ -874,12 +886,26 @@ Read the selected ID from a group, or explicitly set it to an installed memberâ€
 
 Options for `SnapshotLoadOptions`.
 
-| Option | Purpose |
-| --- | --- |
-| `Dest` | Parent directory containing groups. Defaults to the local snapshot store. |
-| `Base` | External snapshot or standalone archive for missing dependencies. |
-| `Group` | Destination group. Omit to create one group for the import. |
-| `SetHead` | Select the imported tip, even with divergent ancestry. Defaults to false; requires a unique tip. |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Dest</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Parent directory containing groups. Defaults to the local snapshot store.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Base</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">External snapshot or standalone archive for missing dependencies.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Group</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Destination group. Omit to create one group for the import.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>SetHead</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Select the imported tip, even with divergent ancestry. Defaults to false; requires a unique tip.</div>
+  </div>
+</div>
 
 With divergent tips, the existing head stays selected; a new group has no head. Select a member explicitly. Identical members may be reused; conflicting identities fail. See [archive imports](/sandboxes/snapshots#import-archives).
 
@@ -1731,6 +1757,8 @@ Guest writeback policy; defaults to `GuestFlushAuto`. See [guest writeback](#gue
 
 Configures [`Checkpoint.Save`](#snapshot-save) and instance `SaveTo()` methods.
 
+<p className="msb-label">Fields</p>
+
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key">Compatibility<span className="msb-type"><code>string</code></span></div>
@@ -1762,6 +1790,8 @@ Configures [`Checkpoint.Save`](#snapshot-save) and instance `SaveTo()` methods.
 
 Result of [`Verify`](#s-verify).
 
+<p className="msb-label">Fields</p>
+
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key">Digest<span className="msb-type"><code>string</code></span></div>
@@ -1788,6 +1818,8 @@ Result of [`Verify`](#s-verify).
 ### SnapshotUpperVerifyStatus<span className="msb-tag is-type" style={{marginLeft: "8px"}}>struct</span>
 
 Upper-layer integrity details inside a [`SnapshotVerifyReport`](#snapshotverifyreportstruct).
+
+<p className="msb-label">Fields</p>
 
 <div className="msb-params">
   <div className="msb-param">
