@@ -204,7 +204,7 @@ impl Registry {
             &Platform::host_linux(),
         )
         .await?
-        .map(|cached| (cached.result, cached.metadata)))
+        .map(|(cached, _)| (cached.result, cached.metadata)))
     }
 
     /// Resolve snapshot image defaults by immutable digest. Flat snapshots own
@@ -268,7 +268,7 @@ impl Registry {
             &Platform::host_linux(),
         )
         .await?
-        .map(|cached| (cached.result, cached.metadata)))
+        .map(|(cached, _)| (cached.result, cached.metadata)))
     }
 
     /// Fetch only the immutable manifest and config needed by a flat snapshot.
@@ -1783,13 +1783,95 @@ fn resolve_cached_pull_result_for_platform(
     }
 
     let Some(metadata) = cache.read_image_entry(reference)? else {
+        if let Some(digest) = reference.digest() {
+            let digest: Digest = digest.parse().map_err(|_| {
+                ImageError::ManifestParse(format!(
+                    "invalid manifest digest in reference `{digest}`"
+                ))
+            })?;
+            if let Some((cached, pull_auth)) =
+                resolve_cached_pull_result_by_manifest_digest_for_platform(
+                    cache,
+                    &digest,
+                    options.materialization,
+                    platform,
+                )?
+            {
+                if let Err(error) = cache.write_image_metadata_with_provenance(
+                    reference,
+                    &cached.metadata,
+                    pull_auth,
+                ) {
+                    tracing::warn!(
+                        reference = %reference,
+                        %error,
+                        "failed to persist digest-pinned cache entry"
+                    );
+                }
+                return Ok(Some(cached));
+            }
+        }
         return Ok(None);
     };
     if !metadata.pull_auth.allows_unauthenticated_cache_hit() {
         return Ok(None);
     }
-    let metadata = metadata.metadata;
 
+    resolve_cached_metadata_pull_result_for_platform(
+        cache,
+        metadata.metadata,
+        options.materialization,
+        platform,
+    )
+}
+
+fn resolve_cached_pull_result_by_manifest_digest_for_platform(
+    cache: &GlobalCache,
+    manifest_digest: &Digest,
+    materialization: RootfsMaterialization,
+    platform: &Platform,
+) -> ImageResult<Option<(CachedPullInfo, CacheAuthProvenance)>> {
+    let expected = manifest_digest.to_string();
+    let entries = std::fs::read_dir(cache.manifests_dir()).map_err(|source| ImageError::Cache {
+        path: cache.manifests_dir().to_path_buf(),
+        source,
+    })?;
+
+    for entry in entries {
+        let entry = entry.map_err(|source| ImageError::Cache {
+            path: cache.manifests_dir().to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(metadata) = cache.read_image_metadata_matching(&path, &expected)? else {
+            continue;
+        };
+        if !metadata.pull_auth.allows_unauthenticated_cache_hit() {
+            continue;
+        }
+        let pull_auth = metadata.pull_auth;
+        if let Some(cached) = resolve_cached_metadata_pull_result_for_platform(
+            cache,
+            metadata.metadata,
+            materialization,
+            platform,
+        )? {
+            return Ok(Some((cached, pull_auth)));
+        }
+    }
+
+    Ok(None)
+}
+
+fn resolve_cached_metadata_pull_result_for_platform(
+    cache: &GlobalCache,
+    metadata: CachedImageMetadata,
+    materialization: RootfsMaterialization,
+    platform: &Platform,
+) -> ImageResult<Option<CachedPullInfo>> {
     let _leases = match cache.metadata_paths(&metadata) {
         Ok(paths) => cache.lease_paths(paths)?,
         Err(_) => return Ok(None),
@@ -1813,13 +1895,13 @@ fn resolve_cached_pull_result_for_platform(
         Ok(digest) => digest,
         Err(_) => return Ok(None),
     };
-    if options.materialization.includes_layered()
+    if materialization.includes_layered()
         && (!cache.is_fsmeta_materialized(&manifest_digest)
             || !cache.is_vmdk_materialized(&manifest_digest))
     {
         return Ok(None);
     }
-    if options.materialization.includes_flat()
+    if materialization.includes_flat()
         && flat::read_current_flat_ref(cache, &manifest_digest, &cached_diff_ids, platform)?
             .is_none()
     {
@@ -1881,14 +1963,15 @@ async fn resolve_cached_pull_result_async(
         // `msb load` caches under the tag form, and image_cache_key hashes
         // the full reference string, so a digest-pinned reference
         // (`thing@sha256:...`) never matches its entry directly. Resolve it
-        // by scanning cached manifests for the pinned digest instead.
+        // by scanning cached manifests for the pinned digest and materialize
+        // the pinned cache entry so `msb save` and later untagging stay intact.
         if let Some(digest) = reference.digest() {
             let digest: Digest = digest.parse().map_err(|_| {
                 ImageError::ManifestParse(format!(
                     "invalid manifest digest in reference `{digest}`"
                 ))
             })?;
-            return resolve_cached_pull_result_by_manifest_digest_async(
+            if let Some((cached, pull_auth)) = resolve_cached_pull_result_by_manifest_digest_async(
                 cache,
                 &digest,
                 false,
@@ -1896,7 +1979,24 @@ async fn resolve_cached_pull_result_async(
                 options.materialization,
                 platform,
             )
-            .await;
+            .await?
+            {
+                if let Err(error) = cache
+                    .write_image_metadata_with_provenance_async(
+                        reference,
+                        &cached.metadata,
+                        pull_auth,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        reference = %reference,
+                        %error,
+                        "failed to persist digest-pinned cache entry"
+                    );
+                }
+                return Ok(Some(cached));
+            }
         }
         return Ok(None);
     };
@@ -1909,25 +2009,6 @@ async fn resolve_cached_pull_result_async(
         .await
 }
 
-async fn resolve_snapshot_metadata(
-    cache: &GlobalCache,
-    metadata: CachedImageMetadata,
-    metadata_only: bool,
-) -> ImageResult<Option<CachedPullInfo>> {
-    if metadata_only {
-        return Ok(cached_pull_result(&metadata)
-            .ok()
-            .map(|result| CachedPullInfo { result, metadata }));
-    }
-    resolve_cached_metadata_pull_result_async(
-        cache,
-        metadata,
-        RootfsMaterialization::Layered,
-        &Platform::host_linux(),
-    )
-    .await
-}
-
 async fn resolve_cached_pull_result_by_manifest_digest_async(
     cache: &GlobalCache,
     manifest_digest: &Digest,
@@ -1935,7 +2016,7 @@ async fn resolve_cached_pull_result_by_manifest_digest_async(
     allow_restricted_provenance: bool,
     materialization: RootfsMaterialization,
     platform: &Platform,
-) -> ImageResult<Option<CachedPullInfo>> {
+) -> ImageResult<Option<(CachedPullInfo, CacheAuthProvenance)>> {
     let expected = manifest_digest.to_string();
     let mut entries = tokio::fs::read_dir(cache.manifests_dir())
         .await
@@ -1963,12 +2044,16 @@ async fn resolve_cached_pull_result_by_manifest_digest_async(
             continue;
         }
 
+        let pull_auth = metadata.pull_auth;
         if metadata_only {
             if let Ok(result) = cached_pull_result(&metadata.metadata) {
-                return Ok(Some(CachedPullInfo {
-                    result,
-                    metadata: metadata.metadata,
-                }));
+                return Ok(Some((
+                    CachedPullInfo {
+                        result,
+                        metadata: metadata.metadata,
+                    },
+                    pull_auth,
+                )));
             }
             continue;
         }
@@ -1980,11 +2065,30 @@ async fn resolve_cached_pull_result_by_manifest_digest_async(
         )
         .await?
         {
-            return Ok(Some(cached));
+            return Ok(Some((cached, pull_auth)));
         }
     }
 
     Ok(None)
+}
+
+async fn resolve_snapshot_metadata(
+    cache: &GlobalCache,
+    metadata: CachedImageMetadata,
+    metadata_only: bool,
+) -> ImageResult<Option<CachedPullInfo>> {
+    if metadata_only {
+        return Ok(cached_pull_result(&metadata)
+            .ok()
+            .map(|result| CachedPullInfo { result, metadata }));
+    }
+    resolve_cached_metadata_pull_result_async(
+        cache,
+        metadata,
+        RootfsMaterialization::Layered,
+        &Platform::host_linux(),
+    )
+    .await
 }
 
 async fn resolve_cached_metadata_pull_result_async(
@@ -2559,6 +2663,89 @@ mod tests {
 
         // A digest hit must not paper over the missing requested artifact.
         assert!(matches!(result, Err(ImageError::NotCached { .. })));
+    }
+
+    #[tokio::test]
+    async fn test_pull_cached_resolves_digest_pin_and_persists_entry_across_untag() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "docker.io/library/httpd:latest".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true, true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::LocalArchive,
+            )
+            .await
+            .unwrap();
+        let pinned: oci_client::Reference =
+            format!("docker.io/library/httpd@{}", metadata.manifest_digest)
+                .parse()
+                .unwrap();
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::Never,
+            force: false,
+            ..Default::default()
+        };
+        let (result, resolved) = super::Registry::pull_cached_async(&cache, &pinned, &options)
+            .await
+            .unwrap()
+            .expect("pull_cached_async must resolve digest-pinned LocalArchive cache hits");
+        assert_eq!(result.manifest_digest.to_string(), metadata.manifest_digest);
+        assert_eq!(resolved.manifest_digest, metadata.manifest_digest);
+
+        // The pinned reference must now have its own manifest entry on disk so
+        // `msb save` and later lookups still work after untagging `httpd:latest`.
+        assert!(cache.read_image_metadata(&pinned).unwrap().is_some());
+        cache.delete_image_metadata(&reference).unwrap();
+
+        let (after_untag, _) = super::Registry::pull_cached(&cache, &pinned, &options)
+            .unwrap()
+            .expect("pinned cache entry must survive removing the original tag");
+        assert_eq!(
+            after_untag.manifest_digest.to_string(),
+            metadata.manifest_digest
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pull_cached_digest_pin_rejects_authenticated_cache_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference =
+            "registry.example/private/app:latest".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true, true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Authenticated,
+            )
+            .await
+            .unwrap();
+        let pinned: oci_client::Reference =
+            format!("registry.example/private/app@{}", metadata.manifest_digest)
+                .parse()
+                .unwrap();
+        let options = PullOptions {
+            pull_policy: PullPolicy::Never,
+            force: false,
+            ..Default::default()
+        };
+
+        assert!(
+            super::Registry::pull_cached(&cache, &pinned, &options)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::Registry::pull_cached_async(&cache, &pinned, &options)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
