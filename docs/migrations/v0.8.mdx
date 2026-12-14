@@ -293,7 +293,7 @@ If you loaded an image from a local archive before `v0.8.2`, creating a new sand
    msb image load -i recovered.tar
    ```
 
-2. Start new sandboxes from the reloaded tag with pulls disabled:
+2. Start new sandboxes from the reloaded tag with pulls disabled and explicit registry credentials unset (supplying registry credentials via SDK `registry.auth()` or sandbox configuration skips the local cache and fails with `NotCached` under `--pull never`):
 
    ```bash
    msb run --pull never my-app:latest
