@@ -52,6 +52,7 @@ use crate::config::{
     DEFAULT_SSH_INACTIVITY_TIMEOUT_SECS, GlobalConfigPatch,
     layers::{BackendConfig, ConfigLayers, Overlay},
 };
+#[cfg(unix)]
 use crate::host_signal;
 use crate::sandbox::exec::{ExecControl, ExecEvent, ExecOptions, ExecSink, StdinMode};
 use crate::{MicrosandboxError, MicrosandboxResult, Sandbox, agent::AgentClient, error::Operation};
