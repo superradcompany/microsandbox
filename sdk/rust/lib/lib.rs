@@ -89,7 +89,7 @@ pub use sandbox::{
     ModificationPolicy, ModificationWarning, PlannedChange, ResourceConvergenceState, ResourceKind,
     ResourceResizeStatus, SandboxModificationBuilder, SandboxModificationPatch,
     SandboxModificationPlan, SecretChangeKind, SecretModificationPatch, SecretPatchBuilder,
-    SecretPlannedChange, SecretSource,
+    SecretPlannedChange, SecretSource, VolumeSizePatch,
 };
 #[cfg(feature = "net")]
 pub use sandbox::{

@@ -32,7 +32,7 @@ pub struct ModifyArgs {
     pub name: String,
 
     /// Compact sealed layers of the root and sandbox-owned data disks without changing snapshots.
-    #[arg(long, conflicts_with_all = ["cpus", "max_cpus", "memory", "max_memory", "root_disk", "oci_upper_size", "env", "env_remove", "labels", "label_remove", "workdir", "secrets", "secret_remove", "volume", "volume_remove", "ports", "ports_remove", "next_start", "restart"])]
+    #[arg(long, conflicts_with_all = ["cpus", "max_cpus", "memory", "max_memory", "root_disk", "oci_upper_size", "env", "env_remove", "labels", "label_remove", "workdir", "secrets", "secret_remove", "volume", "volume_remove", "volume_sizes", "ports", "ports_remove", "next_start", "restart"])]
     pub compact: bool,
 
     /// Merge up to N oldest sealed physical layers per disk, including the base (minimum 2).
@@ -122,6 +122,11 @@ pub struct ModifyArgs {
     /// Remove the mount at a guest path. Private volumes cannot be removed.
     #[arg(long = "volume-rm", value_name = "GUEST")]
     pub volume_remove: Vec<String>,
+
+    /// Grow a private disk volume to `SIZE`, such as `/data=20G`.
+    /// Grow-only; a running sandbox needs `--restart`.
+    #[arg(long = "volume-size", value_name = "GUEST=SIZE")]
+    pub volume_sizes: Vec<String>,
 
     /// Add or update published ports: `[BIND_ADDR:]HOST[-END]:GUEST[-END][/tcp|udp]`.
     #[arg(short = 'p', long = "port", value_name = "MAPPING")]
@@ -452,7 +457,25 @@ fn apply_mount_args(
         builder = builder.remove_mount(guest);
     }
 
+    for entry in &args.volume_sizes {
+        let (guest, size) = parse_volume_size(entry)?;
+        builder = builder.volume_size(guest, size);
+    }
+
     Ok(builder)
+}
+
+/// Split a `--volume-size` entry at its last `=`, since a guest path may contain one.
+fn parse_volume_size(entry: &str) -> anyhow::Result<(&str, u32)> {
+    let Some((guest, size)) = entry.rsplit_once('=') else {
+        anyhow::bail!("--volume-size must be GUEST=SIZE, such as /data=20G");
+    };
+    if guest.is_empty() {
+        anyhow::bail!("--volume-size guest path must not be empty");
+    }
+
+    let size = ui::parse_size_mib(size).map_err(anyhow::Error::msg)?;
+    Ok((guest, size))
 }
 
 #[allow(unused_mut)]
@@ -630,9 +653,12 @@ fn apply_blocker(args: &ModifyArgs, plan: &SandboxModificationPlan) -> Option<Ap
     let [restart, next_start] = restart_commands(args);
     lines.push(BlockerLine::hint("no changes were applied"));
     lines.push(BlockerLine::hint(format!("run `{restart}` to apply now")));
-    lines.push(BlockerLine::hint(format!(
-        "run `{next_start}` to save for the next start"
-    )));
+    // A private disk volume grows only while the sandbox is stopped, so its size cannot wait.
+    if args.volume_sizes.is_empty() {
+        lines.push(BlockerLine::hint(format!(
+            "run `{next_start}` to save for the next start"
+        )));
+    }
 
     Some(ApplyBlocker {
         title: format!("cannot modify \"{}\" without a restart", plan.sandbox),
@@ -812,6 +838,7 @@ fn display_field(field: &str) -> &str {
         "max_cpus" => "max CPUs",
         "max_memory" => "max memory",
         "root_disk_size" => "root disk size",
+        "volume_size" => "volume size",
         field => field,
     }
 }
@@ -921,6 +948,9 @@ fn replayed_args(args: &ModifyArgs) -> String {
     }
     for guest in &args.volume_remove {
         rendered.push(format!("--volume-rm {}", common::hint_quote(guest)));
+    }
+    for entry in &args.volume_sizes {
+        rendered.push(format!("--volume-size {}", common::hint_quote(entry)));
     }
     for secret in &args.secrets {
         // Only accepted flags are echoed; parsing rejects inline values.
@@ -1165,12 +1195,57 @@ mod tests {
         for flags in [
             vec!["worker", "--compact", "-v", "/a:/b"],
             vec!["worker", "--compact", "--volume-rm", "/b"],
+            vec!["worker", "--compact", "--volume-size", "/b=1G"],
         ] {
             assert!(
                 TestCli::try_parse_from(std::iter::once("msb").chain(flags)).is_err(),
                 "--compact must conflict with mount flags"
             );
         }
+    }
+
+    #[test]
+    fn parses_volume_size_flags() {
+        let args = parse_modify_args(&[
+            "worker",
+            "--volume-size",
+            "/data=20G",
+            "--volume-size",
+            "/cache=512M",
+            "--restart",
+        ]);
+
+        assert_eq!(args.volume_sizes, vec!["/data=20G", "/cache=512M"]);
+        assert!(args.restart);
+        assert_eq!(
+            parse_volume_size("/data=20G").unwrap(),
+            ("/data", 20 * 1024)
+        );
+        assert_eq!(parse_volume_size("/a=b=1G").unwrap(), ("/a=b", 1024));
+        for invalid in ["/data", "=1G", "/data=", "/data=huge"] {
+            assert!(parse_volume_size(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn restart_hint_for_a_volume_size_offers_only_a_restart() {
+        let args = parse_modify_args(&["api", "--volume-size", "/data=20G"]);
+
+        let blocker = apply_blocker(&args, &restart_blocked_plan()).unwrap();
+
+        let hints: Vec<_> = blocker
+            .lines
+            .into_iter()
+            .filter(|line| matches!(line.kind, BlockerLineKind::Hint))
+            .map(|line| line.text)
+            .collect();
+        assert_eq!(
+            hints,
+            vec![
+                "no changes were applied".to_string(),
+                "run `msb modify api --volume-size /data=20G --restart` to apply now".to_string(),
+            ]
+        );
     }
 
     #[test]

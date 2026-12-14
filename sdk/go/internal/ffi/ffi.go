@@ -511,6 +511,11 @@ bool provider_has_secret_policy_modification(msb_library *library) {
 }
 bool has_secret_policy_modification(void) { return provider_has_secret_policy_modification(&default_library); }
 
+bool provider_has_volume_size_modification(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_volume_size_modification") != NULL;
+}
+bool has_volume_size_modification(void) { return provider_has_volume_size_modification(&default_library); }
+
 bool provider_has_resize_operations(msb_library *library) { return library->ptr_msb_sandbox_resize_operations != NULL; }
 bool has_resize_operations(void) { return provider_has_resize_operations(&default_library); }
 char *provider_call_msb_sandbox_resize_operations(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *name, const char *expected_id, const char *request_json, uint8_t *buf, size_t buf_len) {
@@ -5412,6 +5417,12 @@ func RequireSecretPolicyModification() error {
 	return defaultLibrary().RequireSecretPolicyModification()
 }
 
+// RequireVolumeSizeModification rejects owned volume growth that an older
+// library would ignore.
+func RequireVolumeSizeModification() error {
+	return defaultLibrary().RequireVolumeSizeModification()
+}
+
 func (receiver *Sandbox) lib() *Library {
 	if receiver.library != nil {
 		return receiver.library
@@ -7552,6 +7563,16 @@ func (library *Library) RequireSecretPolicyModification() error {
 	}
 	if !bool(C.provider_has_secret_policy_modification(library.table)) {
 		return fmt.Errorf("secret policy modification requires an updated native library")
+	}
+	return nil
+}
+
+func (library *Library) RequireVolumeSizeModification() error {
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !bool(C.provider_has_volume_size_modification(library.table)) {
+		return fmt.Errorf("owned volume size modification requires an updated native library")
 	}
 	return nil
 }

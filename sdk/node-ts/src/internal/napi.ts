@@ -38,6 +38,7 @@ export interface NativeBindings {
   readonly supportsPortModification?: () => boolean;
   readonly supportsSecretPolicyModification?: () => boolean;
   readonly supportsModifyMounts?: () => boolean;
+  readonly supportsVolumeSizeModification?: () => boolean;
   readonly setPackagedMsbPath: (path: string) => void;
   readonly setRuntimeMsbPath?: (path: string) => void;
   readonly setRuntimeLibkrunfwPath?: (path: string) => void;
@@ -464,6 +465,7 @@ export interface NapiSandboxModifyOptions {
   secretsRemove?: string[];
   mounts?: NapiVolumeMount[];
   mountsRemove?: string[];
+  volumeSizesMib?: Record<string, number>;
   policy?: string;
   dryRun?: boolean;
 }

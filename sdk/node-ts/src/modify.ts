@@ -88,6 +88,12 @@ export interface ModifyOptions {
   mounts?: VolumeMount[];
   /** Guest paths whose mounts are removed. Takes effect on the next start. */
   mountsRemove?: string[];
+  /**
+   * Sandbox-owned disk volumes to grow, as guest path to capacity in MiB.
+   * Grow-only. The image grows while the sandbox is stopped, so a running
+   * sandbox needs the `"restart"` policy.
+   */
+  volumeSizes?: Record<string, number>;
   /** Published ports to add or update; other mappings remain unchanged. */
   ports?: ModifyPort[];
   /** Published host endpoints to remove. */
@@ -178,6 +184,13 @@ export function requireModifyCapabilities(opts?: ModifyOptions, native: NativeBi
   }
   if (usesSecretPolicyFields(opts) && !native.supportsSecretPolicyModification?.()) {
     throw new Error("secret policy modification requires an updated native library");
+  }
+  if (
+    opts?.volumeSizes &&
+    Object.keys(opts.volumeSizes).length > 0 &&
+    !native.supportsVolumeSizeModification?.()
+  ) {
+    throw new Error("owned volume size modification requires an updated native library");
   }
 }
 
@@ -309,6 +322,7 @@ export function modifyOptionsToNapi(
     secretsRemove: opts.secretsRemove,
     mounts: opts.mounts,
     mountsRemove: opts.mountsRemove,
+    volumeSizesMib: opts.volumeSizes,
     ports: opts.ports,
     portsRemove: opts.portsRemove,
     policy: opts.policy,

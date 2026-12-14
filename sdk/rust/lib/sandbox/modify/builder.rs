@@ -9,7 +9,7 @@ use microsandbox_types::{EnvVar, SecretSubstitution, SecretViolationAction, Volu
 use super::local;
 use super::{
     ModificationPolicy, PublishedPortKey, SandboxModificationPatch, SandboxModificationPlan,
-    SecretModificationPatch, SecretSource,
+    SecretModificationPatch, SecretSource, VolumeSizePatch,
 };
 use crate::MicrosandboxResult;
 use crate::context::{Context, SandboxIdentity};
@@ -212,6 +212,20 @@ impl SandboxModificationBuilder {
     /// removed, since that would delete their data.
     pub fn remove_mount(mut self, guest: impl Into<String>) -> Self {
         self.patch.mounts_remove.push(guest.into());
+        self
+    }
+
+    /// Grow the sandbox-owned disk volume mounted at a guest path, accepting a bare `u32`
+    /// in MiB or a typed size. Grow-only — the image grows while the sandbox is stopped,
+    /// so a running sandbox needs the restart policy. A later size for the same path
+    /// replaces an earlier one.
+    pub fn volume_size(mut self, guest: impl Into<String>, size: impl Into<Mebibytes>) -> Self {
+        let guest = guest.into();
+        self.patch.volume_sizes.retain(|entry| entry.guest != guest);
+        self.patch.volume_sizes.push(VolumeSizePatch {
+            guest,
+            size_mib: size.into().as_u32(),
+        });
         self
     }
 

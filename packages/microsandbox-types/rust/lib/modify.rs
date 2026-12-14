@@ -99,6 +99,23 @@ pub struct SandboxModificationPatch {
     /// sandbox-owned volume, is a conflict.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts_remove: Vec<String>,
+
+    /// Desired capacities of sandbox-owned disk volumes, keyed by guest mount
+    /// path. Grow-only: the volume is a real ext4 image, so shrinking is
+    /// rejected. The image grows while no VM has it attached.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_sizes: Vec<VolumeSizePatch>,
+}
+
+/// Desired capacity of one sandbox-owned disk volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct VolumeSizePatch {
+    /// Guest mount path that identifies the owned volume.
+    pub guest: String,
+
+    /// Desired capacity in MiB.
+    pub size_mib: u32,
 }
 
 /// Host endpoint identifying a published port independently of its guest destination.

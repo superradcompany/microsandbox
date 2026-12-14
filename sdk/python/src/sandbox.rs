@@ -1087,6 +1087,10 @@ impl PySandbox {
     /// `mounts` maps guest paths to `MountConfig` values and replaces any
     /// mount already at that path; `mounts_rm` removes mounts by guest path.
     /// Mount changes take effect on the next start.
+    ///
+    /// `volume_sizes` maps the guest path of a sandbox-owned disk volume to
+    /// its new capacity in MiB. Grow-only; the image grows while the sandbox
+    /// is stopped, so a running sandbox needs the restart policy.
     #[pyo3(signature = (
         *,
         cpus = None,
@@ -1103,6 +1107,7 @@ impl PySandbox {
         secrets_rm = None,
         mounts = None,
         mounts_rm = None,
+        volume_sizes = None,
         ports = None,
         ports_rm = None,
         policy = None,
@@ -1126,6 +1131,7 @@ impl PySandbox {
         secrets_rm: Option<Vec<String>>,
         mounts: Option<Py<PyAny>>,
         mounts_rm: Option<Vec<String>>,
+        volume_sizes: Option<HashMap<String, u32>>,
         ports: Option<Py<PyAny>>,
         ports_rm: Option<Py<PyAny>>,
         policy: Option<Py<PyAny>>,
@@ -1158,6 +1164,7 @@ impl PySandbox {
             mounts,
             mounts_rm,
         );
+        patch.volume_sizes = volume_size_patches(volume_sizes);
         patch.ports = crate::helpers::modify_ports(ports.as_ref().map(|value| value.bind(py)))?;
         patch.ports_remove =
             crate::helpers::modify_ports_remove(ports_rm.as_ref().map(|value| value.bind(py)))?;
@@ -1191,6 +1198,7 @@ impl PySandbox {
         secrets_rm = None,
         mounts = None,
         mounts_rm = None,
+        volume_sizes = None,
         ports = None,
         ports_rm = None,
         policy = None,
@@ -1214,6 +1222,7 @@ impl PySandbox {
         secrets_rm: Option<Vec<String>>,
         mounts: Option<Py<PyAny>>,
         mounts_rm: Option<Vec<String>>,
+        volume_sizes: Option<HashMap<String, u32>>,
         ports: Option<Py<PyAny>>,
         ports_rm: Option<Py<PyAny>>,
         policy: Option<Py<PyAny>>,
@@ -1246,6 +1255,7 @@ impl PySandbox {
             mounts,
             mounts_rm,
         );
+        patch.volume_sizes = volume_size_patches(volume_sizes);
         patch.ports = crate::helpers::modify_ports(ports.as_ref().map(|value| value.bind(py)))?;
         patch.ports_remove =
             crate::helpers::modify_ports_remove(ports_rm.as_ref().map(|value| value.bind(py)))?;
@@ -1974,6 +1984,20 @@ pub(crate) fn build_modify_patch(
         mounts_remove: mounts_rm.unwrap_or_default(),
         ..Default::default()
     }
+}
+
+/// Convert the `volume_sizes=` kwarg into canonical volume size patches,
+/// sorted by guest path for deterministic patch (and plan) ordering.
+pub(crate) fn volume_size_patches(
+    sizes: Option<HashMap<String, u32>>,
+) -> Vec<microsandbox::sandbox::VolumeSizePatch> {
+    let mut patches: Vec<_> = sizes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(guest, size_mib)| microsandbox::sandbox::VolumeSizePatch { guest, size_mib })
+        .collect();
+    patches.sort_by(|a, b| a.guest.cmp(&b.guest));
+    patches
 }
 
 /// Convert the `secrets=` kwarg into canonical secret patches, sorted by
@@ -3380,6 +3404,23 @@ mod tests {
         assert!(secrets[2]["value"] == "sk_test_123", "value field mismatch");
 
         assert_eq!(json["secrets_remove"][0], "OLD");
+    }
+
+    #[test]
+    fn volume_sizes_are_sorted_by_guest_path() {
+        let sizes = HashMap::from([("/work".to_string(), 4096), ("/data".to_string(), 20480)]);
+
+        let patches = volume_size_patches(Some(sizes));
+
+        let json = serde_json::to_value(&patches).expect("serialize patches");
+        assert_eq!(
+            json,
+            serde_json::json!([
+                { "guest": "/data", "size_mib": 20480 },
+                { "guest": "/work", "size_mib": 4096 },
+            ])
+        );
+        assert!(volume_size_patches(None).is_empty());
     }
 
     #[test]

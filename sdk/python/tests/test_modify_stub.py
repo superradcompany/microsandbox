@@ -25,6 +25,7 @@ EXPECTED_KWARGS = [
     "secrets_rm",
     "mounts",
     "mounts_rm",
+    "volume_sizes",
     "ports",
     "ports_rm",
     "policy",

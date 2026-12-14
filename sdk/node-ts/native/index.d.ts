@@ -2671,6 +2671,8 @@ export interface SandboxModifyOptions {
   mounts?: Array<VolumeMount>
   /** Guest paths of the mounts to remove. */
   mountsRemove?: Array<string>
+  /** Sandbox-owned disk volumes to grow, as guest path to capacity in MiB. */
+  volumeSizesMib?: Record<string, number>
   ports?: Array<ModifyPort>
   portsRemove?: Array<ModifyPortEndpoint>
   policy?: string
@@ -3029,6 +3031,9 @@ export declare function supportsPortModification(): boolean
 
 /** Whether this native library applies secret policy fields in modify specs. */
 export declare function supportsSecretPolicyModification(): boolean
+
+/** Whether this native library grows sandbox-owned disk volumes in modify. */
+export declare function supportsVolumeSizeModification(): boolean
 
 /** TLS interception configuration produced by `TlsBuilder.build()`. */
 export interface TlsConfig {

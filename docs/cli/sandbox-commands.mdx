@@ -654,6 +654,7 @@ msb modify api --max-memory 16G --next-start # Raise the ceiling on next start
 msb modify api --cpus 8 --dry-run           # Show the plan, apply nothing
 msb modify api -v /host/apps:/opt/apps:ro --next-start # Add a mount on next start
 msb modify api --volume-rm /opt/apps --restart         # Remove a mount now
+msb modify api --volume-size /data=20G --restart       # Grow a private disk volume now
 ```
 </CodeGroup>
 
@@ -690,6 +691,7 @@ Env and workdir changes on a running sandbox apply to commands started afterward
 | `--workdir` | Working directory for new commands |
 | `-v`, `--volume` | Add a mount (`SOURCE:DEST[:OPTIONS]`, same syntax as create). A mount at a guest path that already has one replaces it. A named volume must already exist, so `quota=` is rejected for it. Restart-backed |
 | `--volume-rm` | Remove the mount at a guest path. Private volumes (`--mount-owned`) cannot be removed. A running sandbox needs `--restart` to remove the last saved mount of a named directory volume it still uses. This also applies to named disk volumes on Windows |
+| `--volume-size` | Grow a private disk volume (`--mount-owned` with `kind=disk`) to a size, such as `/data=20G`. Grow-only and repeatable. The disk grows while the sandbox is stopped, so a running sandbox needs `--restart`; `--next-start` cannot defer it |
 | `--secret`, `--secret-rm` | Add or rotate a secret (`NAME[:OPTIONS]@HOST[,HOST...]`), or remove one |
 | `--secret-violation-action` | Set the sandbox-wide blocking action for placeholder violations |
 | `-p`, `--port` | Add or update `[BIND_ADDR:]HOST[-END]:GUEST[-END][/tcp\|udp]`; ranges must have equal lengths and other mappings stay unchanged |

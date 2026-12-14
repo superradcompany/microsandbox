@@ -2468,6 +2468,27 @@ Remove the mount at a guest path. A path with no mount is a conflict, and so is 
   </div>
 </div>
 
+#### <span className="msb-recv">modification.</span><span className="msb-hn">volume_size()</span>
+
+```rust
+fn volume_size(self, guest: impl Into<String>, size: impl Into<Mebibytes>) -> Self
+```
+
+Grow the private (owned) disk volume mounted at a guest path. Growth is grow-only and happens while the sandbox is stopped, so a running sandbox needs [`restart()`](#modification-restart); [`next_start()`](#modification-next_start) is refused for it. A later size for the same path replaces an earlier one. See [Grow a private disk volume](/sandboxes/tuning#owned-volume-growth).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>guest</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Guest path of the owned disk volume.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>size</code><span className="msb-type">impl Into&lt;Mebibytes&gt;</span></div>
+    <div className="msb-param-desc">New capacity: a bare <code>u32</code> in MiB or a typed size.</div>
+  </div>
+</div>
+
 #### <span className="msb-recv">modification.</span><span className="msb-hn">remove_secret()</span>
 
 ```rust
