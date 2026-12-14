@@ -134,14 +134,14 @@ impl RuntimeExit {
 
 /// Classify `pidfd_open(pid, 0)` failures that mean no pinned process handle is
 /// available: the process exited (`ESRCH`), the PID was recycled to a
-/// non-leader thread (`EINVAL`), the kernel precedes Linux 5.3 (`ENOSYS`), or
-/// seccomp/LSM blocked the syscall (`EPERM`; `pidfd_open` performs no UID or
-/// ptrace check). Callers then fall back to the lifecycle lock and independent
-/// ownership checks.
+/// non-leader thread (`EINVAL` on Linux < 6.9, `ENOENT` on Linux >= 6.9), the
+/// kernel precedes Linux 5.3 (`ENOSYS`), or seccomp/LSM blocked the syscall
+/// (`EPERM`; `pidfd_open` performs no UID or ptrace check). Callers then fall
+/// back to the lifecycle lock and independent ownership checks.
 fn pidfd_open_absent(errno: Option<i32>) -> bool {
     matches!(
         errno,
-        Some(libc::ESRCH | libc::ENOSYS | libc::EINVAL | libc::EPERM)
+        Some(libc::ESRCH | libc::ENOSYS | libc::EINVAL | libc::ENOENT | libc::EPERM)
     )
 }
 
@@ -382,6 +382,7 @@ mod tests {
         assert!(super::pidfd_open_absent(Some(libc::ENOSYS)));
         assert!(super::pidfd_open_absent(Some(libc::ESRCH)));
         assert!(super::pidfd_open_absent(Some(libc::EINVAL)));
+        assert!(super::pidfd_open_absent(Some(libc::ENOENT)));
         assert!(super::pidfd_open_absent(Some(libc::EPERM)));
         assert!(!super::pidfd_open_absent(Some(libc::EMFILE)));
         assert!(!super::pidfd_open_absent(None));
