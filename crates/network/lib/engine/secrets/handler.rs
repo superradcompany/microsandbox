@@ -3813,6 +3813,51 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_policy_normalizes_trailing_dot_on_secret_host_pattern() {
+        let mut secret = make_secret("$KEY", "real-secret", "a.example.");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let mut handler = plain_http_policy_handler(&config);
+
+        let substituted = handler
+            .substitute(b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&substituted).contains("Auth: real-secret"));
+
+        let substituted_fqdn = handler
+            .substitute(b"GET /one-fqdn HTTP/1.1\r\nHost: a.example.\r\nAuth: $KEY\r\n\r\n")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&substituted_fqdn).contains("Auth: real-secret"));
+
+        // Without passthrough_hosts matching `a.example`, sending `$KEY` to `a.example`
+        // when bound to `other.example` returns `Err(SecretViolationAction::Block)`.
+        let mut passthrough_secret = make_secret("$KEY", "real-secret", "other.example");
+        passthrough_secret.passthrough_hosts = vec![HostPattern::Exact("a.example.".into())];
+        let passthrough_config = make_config(vec![passthrough_secret]);
+        let mut passthrough_handler = plain_http_policy_handler(&passthrough_config);
+        let passthrough = b"GET /two HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n";
+        assert_eq!(
+            passthrough_handler
+                .substitute(passthrough)
+                .unwrap()
+                .as_ref(),
+            passthrough
+        );
+
+        // Malformed double trailing dot fails closed instead of substituting.
+        let mut malformed = make_secret("$KEY", "real-secret", "a.example..");
+        malformed.require_tls_identity = false;
+        let malformed_config = make_config(vec![malformed]);
+        let mut malformed_handler = plain_http_policy_handler(&malformed_config);
+        assert_eq!(
+            malformed_handler
+                .substitute(b"GET /bad HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n")
+                .unwrap_err(),
+            SecretViolationAction::Block
+        );
+    }
+
+    #[test]
     fn plain_http_policy_keeps_passthrough_identity_across_host_switch() {
         let mut secret = make_secret("$KEY", "real-secret", "secret.example");
         secret.passthrough_hosts = vec![HostPattern::Exact("a.example".into())];
