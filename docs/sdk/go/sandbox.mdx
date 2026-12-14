@@ -2279,6 +2279,22 @@ Set resource limits for the attached session. The slice is copied. Every limit m
   </div>
 </div>
 
+#### <span className="msb-hn">WithNestedVirt()</span>
+
+```go
+func WithNestedVirt(enabled bool) SandboxOption
+```
+
+Controls nested virtualization for a local sandbox. Omit it to inherit configuration (off by default). See [nested VM snapshots](/sandboxes/snapshots#nested-vm-snapshots) for requirements.
+
+<Accordion title="Example">
+
+```go
+sandbox, err := microsandbox.CreateSandbox(ctx, "nested", microsandbox.WithImage("alpine"), microsandbox.WithNestedVirt(true))
+```
+
+</Accordion>
+
 ## Patch
 
 Factory for [`PatchConfig`](#patchconfig) values.
@@ -3008,41 +3024,104 @@ Return the configured root-disk backing.
 
 ### RootDiskKind
 
-| Constant | Description |
-|----------|-------------|
-| `RootDiskKindManaged` | Microsandbox-owned sparse ext4 writable layer |
-| `RootDiskKindTmpfs` | Ephemeral RAM-backed writable layer |
-| `RootDiskKindDiskImage` | User-supplied writable disk image |
-| `RootDiskKindFlat` | Complete OCI root filesystem mounted without guest OverlayFS |
+#### <span className="msb-hn">RootDiskKindManaged</span>
+
+`RootDiskKind`
+
+Microsandbox-owned sparse ext4 writable layer
+
+#### <span className="msb-hn">RootDiskKindTmpfs</span>
+
+`RootDiskKind`
+
+Ephemeral RAM-backed writable layer
+
+#### <span className="msb-hn">RootDiskKindDiskImage</span>
+
+`RootDiskKind`
+
+User-supplied writable disk image
+
+#### <span className="msb-hn">RootDiskKindFlat</span>
+
+`RootDiskKind`
+
+Complete OCI root filesystem mounted without guest OverlayFS
 
 ### RootDiskTmpfsOptions
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `SizeMiB` | `uint32` | Tmpfs size; zero uses half of sandbox memory |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>SizeMiB</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Tmpfs size; zero uses half of sandbox memory</div>
+  </div>
+</div>
 
 ### RootDiskImageOptions
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `Format` | `string` | Optional `raw` or `qcow2` format; inferred from the path when empty |
-| `Fstype` | `string` | Optional inner filesystem type; defaults to `ext4` |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Format</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Optional <code>raw</code> or <code>qcow2</code> format; inferred from the path when empty</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Fstype</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Optional inner filesystem type; defaults to <code>ext4</code></div>
+  </div>
+</div>
 
 ### RootDiskFlatOptions
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `SizeMiB` | `uint32` | Final guest capacity; zero uses the runtime default |
-| `Fstype` | `string` | Generated filesystem type; currently `ext4` |
-| `Clone` | [`FlatClone`](#flatclone) | Private disk provisioning strategy |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>SizeMiB</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Final guest capacity; zero uses the runtime default</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Fstype</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Generated filesystem type; currently <code>ext4</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Clone</code><a className="msb-type" href="#flatclone">FlatClone</a></div>
+    <div className="msb-param-desc">Private disk provisioning strategy</div>
+  </div>
+</div>
 
 ### FlatClone
 
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `FlatCloneAuto` | `"auto"` | Try a native reflink, then fall back to a sparse copy |
-| `FlatCloneCopy` | `"copy"` | Always create a sparse copy |
-| `FlatCloneReflink` | `"reflink"` | Require a native reflink and fail when unavailable |
+```go
+type FlatClone string
+```
+
+#### <span className="msb-hn">FlatCloneAuto</span>
+
+```go
+const FlatCloneAuto FlatClone = "auto"
+```
+
+Try a native reflink, then fall back to a sparse copy
+
+#### <span className="msb-hn">FlatCloneCopy</span>
+
+```go
+const FlatCloneCopy FlatClone = "copy"
+```
+
+Always create a sparse copy
+
+#### <span className="msb-hn">FlatCloneReflink</span>
+
+```go
+const FlatCloneReflink FlatClone = "reflink"
+```
+
+Require a native reflink and fail when unavailable
 
 ### SandboxOption
 
@@ -3172,38 +3251,115 @@ Describes a terminal sandbox state observed by [`WaitUntilStopped`](#sb-waitunti
 type SandboxStatus string
 ```
 
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `SandboxStatusCreated` | `"created"` | Persisted resource exists but has not started |
-| `SandboxStatusStarting` | `"starting"` | Runtime is booting or waiting for capacity |
-| `SandboxStatusRunning` | `"running"` | Guest agent is ready; `Exec`, `Shell`, `FS` work |
-| `SandboxStatusDraining` | `"draining"` | Graceful shutdown in progress; existing commands finish, new ones rejected |
-| `SandboxStatusPaused` | `"paused"` | VM is paused |
-| `SandboxStatusStopped` | `"stopped"` | VM shut down; configuration persisted; can be restarted |
-| `SandboxStatusCrashed` | `"crashed"` | VM exited unexpectedly (kernel panic, OOM, etc.) |
+#### <span className="msb-hn">SandboxStatusCreated</span>
+
+```go
+const SandboxStatusCreated SandboxStatus = "created"
+```
+
+Persisted resource exists but has not started
+
+#### <span className="msb-hn">SandboxStatusStarting</span>
+
+```go
+const SandboxStatusStarting SandboxStatus = "starting"
+```
+
+Runtime is booting or waiting for capacity
+
+#### <span className="msb-hn">SandboxStatusRunning</span>
+
+```go
+const SandboxStatusRunning SandboxStatus = "running"
+```
+
+Guest agent is ready; `Exec`, `Shell`, `FS` work
+
+#### <span className="msb-hn">SandboxStatusDraining</span>
+
+```go
+const SandboxStatusDraining SandboxStatus = "draining"
+```
+
+Graceful shutdown in progress; existing commands finish, new ones rejected
+
+#### <span className="msb-hn">SandboxStatusPaused</span>
+
+```go
+const SandboxStatusPaused SandboxStatus = "paused"
+```
+
+VM is paused
+
+#### <span className="msb-hn">SandboxStatusStopped</span>
+
+```go
+const SandboxStatusStopped SandboxStatus = "stopped"
+```
+
+VM shut down; configuration persisted; can be restarted
+
+#### <span className="msb-hn">SandboxStatusCrashed</span>
+
+```go
+const SandboxStatusCrashed SandboxStatus = "crashed"
+```
+
+VM exited unexpectedly (kernel panic, OOM, etc.)
 
 ### LogOptions
 
 Filters passed to [`Logs`](#sb-logs). The zero value returns everything for the default sources (stdout + stderr).
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Tail | `uint64` | Keep only the last N matching entries |
-| Since | `time.Time` | Inclusive lower timestamp bound |
-| Until | `time.Time` | Exclusive upper timestamp bound |
-| Sources | `[]`[`LogSource`](#logsource) | Sources to include; empty = stdout + stderr. Add `LogSourceOutput` or `LogSourceSystem` for PTY-merged output or runtime/kernel diagnostics |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Tail</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Keep only the last N matching entries</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Since</code><span className="msb-type">time.Time</span></div>
+    <div className="msb-param-desc">Inclusive lower timestamp bound</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Until</code><span className="msb-type">time.Time</span></div>
+    <div className="msb-param-desc">Exclusive upper timestamp bound</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Sources</code><a className="msb-type" href="#logsource">[]LogSource</a></div>
+    <div className="msb-param-desc">Sources to include; empty = stdout + stderr. Add <code>LogSourceOutput</code> or <code>LogSourceSystem</code> for PTY-merged output or runtime/kernel diagnostics</div>
+  </div>
+</div>
 
 ### LogStreamOptions
 
 Configures a live log stream. The zero value reads the default sources from the beginning with follow off. `Since` and `FromCursor` are mutually exclusive.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Sources | `[]`[`LogSource`](#logsource) | Sources to include; empty = stdout + stderr + output |
-| Since | `time.Time` | Start at the first entry with timestamp >= this; mutually exclusive with `FromCursor` |
-| FromCursor | `string` | Resume strictly after the entry whose `Cursor` matches; mutually exclusive with `Since` |
-| Until | `time.Time` | Stop at the first entry with timestamp >= this |
-| Follow | `bool` | Keep the stream open past EOF and yield new entries as written |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Sources</code><a className="msb-type" href="#logsource">[]LogSource</a></div>
+    <div className="msb-param-desc">Sources to include; empty = stdout + stderr + output</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Since</code><span className="msb-type">time.Time</span></div>
+    <div className="msb-param-desc">Start at the first entry with timestamp &gt;= this; mutually exclusive with <code>FromCursor</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>FromCursor</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Resume strictly after the entry whose <code>Cursor</code> matches; mutually exclusive with <code>Since</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Until</code><span className="msb-type">time.Time</span></div>
+    <div className="msb-param-desc">Stop at the first entry with timestamp &gt;= this</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Follow</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Keep the stream open past EOF and yield new entries as written</div>
+  </div>
+</div>
 
 ### LogSource
 
@@ -3211,12 +3367,37 @@ Configures a live log stream. The zero value reads the default sources from the 
 type LogSource string
 ```
 
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `LogSourceStdout` | `"stdout"` | Captured stdout (pipe mode, streams stayed separated) |
-| `LogSourceStderr` | `"stderr"` | Captured stderr (pipe mode) |
-| `LogSourceOutput` | `"output"` | PTY-merged stdout and stderr from a session running in PTY mode |
-| `LogSourceSystem` | `"system"` | Synthetic lifecycle markers plus runtime/kernel diagnostic lines |
+#### <span className="msb-hn">LogSourceStdout</span>
+
+```go
+const LogSourceStdout LogSource = "stdout"
+```
+
+Captured stdout (pipe mode, streams stayed separated)
+
+#### <span className="msb-hn">LogSourceStderr</span>
+
+```go
+const LogSourceStderr LogSource = "stderr"
+```
+
+Captured stderr (pipe mode)
+
+#### <span className="msb-hn">LogSourceOutput</span>
+
+```go
+const LogSourceOutput LogSource = "output"
+```
+
+PTY-merged stdout and stderr from a session running in PTY mode
+
+#### <span className="msb-hn">LogSourceSystem</span>
+
+```go
+const LogSourceSystem LogSource = "system"
+```
+
+Synthetic lifecycle markers plus runtime/kernel diagnostic lines
 
 ### LogLevel
 
@@ -3226,14 +3407,53 @@ type LogLevel string
 
 Sandbox process log verbosity.
 
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `LogLevelDefault` | `""` | Runtime default |
-| `LogLevelTrace` | `"trace"` | Most verbose, all diagnostic output |
-| `LogLevelDebug` | `"debug"` | Debug and higher |
-| `LogLevelInfo` | `"info"` | Info and higher |
-| `LogLevelWarn` | `"warn"` | Warnings and errors only |
-| `LogLevelError` | `"error"` | Errors only |
+#### <span className="msb-hn">LogLevelDefault</span>
+
+```go
+const LogLevelDefault LogLevel = ""
+```
+
+Runtime default
+
+#### <span className="msb-hn">LogLevelTrace</span>
+
+```go
+const LogLevelTrace LogLevel = "trace"
+```
+
+Most verbose, all diagnostic output
+
+#### <span className="msb-hn">LogLevelDebug</span>
+
+```go
+const LogLevelDebug LogLevel = "debug"
+```
+
+Debug and higher
+
+#### <span className="msb-hn">LogLevelInfo</span>
+
+```go
+const LogLevelInfo LogLevel = "info"
+```
+
+Info and higher
+
+#### <span className="msb-hn">LogLevelWarn</span>
+
+```go
+const LogLevelWarn LogLevel = "warn"
+```
+
+Warnings and errors only
+
+#### <span className="msb-hn">LogLevelError</span>
+
+```go
+const LogLevelError LogLevel = "error"
+```
+
+Errors only
 
 ### PullPolicy
 
@@ -3243,12 +3463,37 @@ type PullPolicy string
 
 Controls when the SDK fetches an OCI image from the registry.
 
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `PullPolicyDefault` | `""` | Runtime default (currently `PullPolicyIfMissing`) |
-| `PullPolicyAlways` | `"always"` | Pull every time, even if cached locally |
-| `PullPolicyIfMissing` | `"if-missing"` | Pull only if not already cached |
-| `PullPolicyNever` | `"never"` | Never pull; fail if missing |
+#### <span className="msb-hn">PullPolicyDefault</span>
+
+```go
+const PullPolicyDefault PullPolicy = ""
+```
+
+Runtime default (currently `PullPolicyIfMissing`)
+
+#### <span className="msb-hn">PullPolicyAlways</span>
+
+```go
+const PullPolicyAlways PullPolicy = "always"
+```
+
+Pull every time, even if cached locally
+
+#### <span className="msb-hn">PullPolicyIfMissing</span>
+
+```go
+const PullPolicyIfMissing PullPolicy = "if-missing"
+```
+
+Pull only if not already cached
+
+#### <span className="msb-hn">PullPolicyNever</span>
+
+```go
+const PullPolicyNever PullPolicy = "never"
+```
+
+Never pull; fail if missing
 
 ### SecurityProfile
 
@@ -3258,10 +3503,21 @@ type SecurityProfile string
 
 Sandbox-wide in-guest security profile.
 
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `SecurityProfileDefault` | `"default"` | Normal guest-root semantics |
-| `SecurityProfileRestricted` | `"restricted"` | Stronger hardening: `no_new_privs`, dropped mount-admin capability, forced `nosuid,nodev` on user mounts |
+#### <span className="msb-hn">SecurityProfileDefault</span>
+
+```go
+const SecurityProfileDefault SecurityProfile = "default"
+```
+
+Normal guest-root semantics
+
+#### <span className="msb-hn">SecurityProfileRestricted</span>
+
+```go
+const SecurityProfileRestricted SecurityProfile = "restricted"
+```
+
+Stronger hardening: `no_new_privs`, dropped mount-admin capability, forced `nosuid,nodev` on user mounts
 
 ### RegistryAuth
 
@@ -3281,45 +3537,101 @@ Registry password.
 
 Custom guest PID-1 init specification. Construct via the [`Init`](#init) factory rather than building the struct directly.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Cmd | `string` | Absolute path inside the guest, or `"auto"` |
-| Args | `[]string` | Supplemental argv (`argv[0]` is implicitly `Cmd`) |
-| Env | `map[string]string` | Extra env vars merged on top of the inherited env |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Cmd</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest, or <code>"auto"</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Args</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Supplemental argv (<code>argv[0]</code> is implicitly <code>Cmd</code>)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Env</code><span className="msb-type">map[string]string</span></div>
+    <div className="msb-param-desc">Extra env vars merged on top of the inherited env</div>
+  </div>
+</div>
 
 ### InitOptions
 
 Tuning struct for [`Init.Cmd`](#init-cmd) beyond the required cmd.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Args | `[]string` | Supplemental argv |
-| Env | `map[string]string` | Extra env vars |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Args</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Supplemental argv</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Env</code><span className="msb-type">map[string]string</span></div>
+    <div className="msb-param-desc">Extra env vars</div>
+  </div>
+</div>
 
 ### PatchConfig
 
 A single rootfs patch. Construct via the [`Patch`](#patch) factory; the fields populated depend on the [`PatchKind`](#patchkind).
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Kind | [`PatchKind`](#patchkind) | Patch flavor |
-| Path | `string` | Absolute guest path (text / append / mkdir / remove) |
-| Content | `string` | Text content (text / append) |
-| Mode | `*uint32` | File or directory mode, e.g. `0o644` |
-| Replace | `bool` | When `true`, overwrite an existing path at the destination |
-| Src | `string` | Host source path (copy_file / copy_dir) |
-| Dst | `string` | Guest destination path (copy_file / copy_dir) |
-| Target | `string` | Symlink target |
-| Link | `string` | Symlink path |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Kind</code><a className="msb-type" href="#patchkind">PatchKind</a></div>
+    <div className="msb-param-desc">Patch flavor</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute guest path (text / append / mkdir / remove)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Content</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Text content (text / append)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Mode</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">File or directory mode, e.g. <code>0o644</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Replace</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">When <code>true</code>, overwrite an existing path at the destination</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Src</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Host source path (copy_file / copy_dir)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Dst</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Guest destination path (copy_file / copy_dir)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Target</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Symlink target</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Link</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Symlink path</div>
+  </div>
+</div>
 
 ### PatchOptions
 
 Tuning struct passed to [`Patch`](#patch) methods that accept a mode and replace flag.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Mode | `*uint32` | File or directory mode |
-| Replace | `bool` | Overwrite an existing path |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Mode</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">File or directory mode</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Replace</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Overwrite an existing path</div>
+  </div>
+</div>
 
 ### PatchKind
 
@@ -3329,27 +3641,11 @@ type PatchKind string
 
 Discriminator for [`PatchConfig`](#patchconfig). Prefer the [`Patch`](#patch) factory.
 
-| Constant | Value |
-|----------|-------|
-| `PatchKindText` | `"text"` |
-| `PatchKindAppend` | `"append"` |
-| `PatchKindMkdir` | `"mkdir"` |
-| `PatchKindRemove` | `"remove"` |
-| `PatchKindSymlink` | `"symlink"` |
-| `PatchKindCopyFile` | `"copy_file"` |
-| `PatchKindCopyDir` | `"copy_dir"` |
+Values: `PatchKindText` (`"text"`), `PatchKindAppend` (`"append"`), `PatchKindMkdir` (`"mkdir"`), `PatchKindRemove` (`"remove"`), `PatchKindSymlink` (`"symlink"`), `PatchKindCopyFile` (`"copy_file"`), and `PatchKindCopyDir` (`"copy_dir"`).
 
 ### InstallOptions
 
 See [Runtime setup](/sdk/setup#customize-installation) for the setup-only `InstallOptions` type.
-
-## Nested virtualization
-
-`WithNestedVirt(enabled bool)` controls nested virtualization for a local sandbox. Omit it to inherit configuration (off by default). See [nested VM snapshots](/sandboxes/snapshots#nested-vm-snapshots) for requirements.
-
-```go
-sandbox, err := microsandbox.CreateSandbox(ctx, "nested", microsandbox.WithImage("alpine"), microsandbox.WithNestedVirt(true))
-```
 
 ## Storage recovery
 
