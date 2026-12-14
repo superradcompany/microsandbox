@@ -48,7 +48,7 @@ pub struct ParseNameserverError(pub String);
 
 impl Nameserver {
     /// Port queries are sent to.
-    fn port(&self) -> u16 {
+    pub fn port(&self) -> u16 {
         match self {
             Self::Addr(sa) => sa.port(),
             Self::Host { port, .. } => *port,
@@ -285,6 +285,37 @@ mod tests {
             [addr("1.1.1.1:0"), host("dns.google", 0), addr("8.8.8.8:53")]
         );
         assert!(serde_json::from_str::<Nameserver>(r#""dns google""#).is_err());
+    }
+
+    #[test]
+    fn dns_config_validate_rejects_port_zero_regardless_of_constructor() {
+        use crate::config::DnsConfig;
+
+        for bad in [
+            Nameserver::from(SocketAddr::from(([1, 1, 1, 1], 0))),
+            Nameserver::Host {
+                host: "dns.google".to_string(),
+                port: 0,
+            },
+        ] {
+            let cfg = DnsConfig {
+                nameservers: vec![bad],
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err());
+        }
+
+        let ok = DnsConfig {
+            nameservers: vec![
+                Nameserver::from(SocketAddr::from(([1, 1, 1, 1], 53))),
+                Nameserver::Host {
+                    host: "dns.google".to_string(),
+                    port: 5353,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(ok.validate().is_ok());
     }
 
     #[test]

@@ -2631,13 +2631,15 @@ impl SandboxBuilder {
         }
 
         #[cfg(feature = "net")]
-        sandbox
-            .local_network_config()?
-            .secrets
-            .validate()
-            .map_err(|err| {
+        {
+            let network = sandbox.local_network_config()?;
+            network.secrets.validate().map_err(|err| {
                 crate::MicrosandboxError::InvalidConfig(format!("invalid network secrets: {err}"))
             })?;
+            network.dns.validate().map_err(|err| {
+                crate::MicrosandboxError::InvalidConfig(format!("invalid network dns: {err}"))
+            })?;
+        }
 
         Ok(())
     }
@@ -7138,6 +7140,42 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("copy-on-write memory")
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn builder_rejects_port_zero_nameservers_from_spec_json_and_patch() {
+        let base = SandboxBuilder::new("dns-zero-json")
+            .image("alpine")
+            .build()
+            .await
+            .unwrap();
+        let mut spec_json = serde_json::to_value(&base.spec).unwrap();
+        spec_json["network"]["dns"]["nameservers"] = serde_json::json!(["1.1.1.1:0"]);
+        let from_json = SandboxBuilder::from_spec_json(&spec_json.to_string())
+            .unwrap()
+            .build()
+            .await
+            .unwrap_err();
+        assert!(
+            from_json.to_string().contains("port from 1 to 65535"),
+            "{from_json}"
+        );
+
+        let patch: crate::SandboxConfigPatch = serde_json::from_str(
+            r#"{"spec":{"network":{"dns":{"nameservers":["dns.google:0"]}}}}"#,
+        )
+        .unwrap();
+        let from_patch = SandboxBuilder::new("dns-zero-patch")
+            .image("alpine")
+            .overlay(patch)
+            .build()
+            .await
+            .unwrap_err();
+        assert!(
+            from_patch.to_string().contains("port from 1 to 65535"),
+            "{from_patch}"
         );
     }
 }
