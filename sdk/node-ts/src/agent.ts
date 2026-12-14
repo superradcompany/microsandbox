@@ -64,7 +64,7 @@ export class AgentClient {
     name: string,
     opts?: AgentConnectOptions,
   ): Promise<AgentClient> {
-    if (opts?.timeoutMs != null) validateTimeoutMs(opts.timeoutMs, "connect");
+    if (opts?.timeoutMs !== undefined) validateTimeoutMs(opts.timeoutMs, "connect");
     try {
       const inner = await napi.AgentClient.connectSandbox(name, opts);
       return new AgentClient(inner);
@@ -78,7 +78,7 @@ export class AgentClient {
     path: string,
     opts?: AgentConnectOptions,
   ): Promise<AgentClient> {
-    if (opts?.timeoutMs != null) validateTimeoutMs(opts.timeoutMs, "connect");
+    if (opts?.timeoutMs !== undefined) validateTimeoutMs(opts.timeoutMs, "connect");
     try {
       const inner = await napi.AgentClient.connect(path, opts);
       return new AgentClient(inner);

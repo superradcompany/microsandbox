@@ -900,7 +900,7 @@ export class Sandbox implements AsyncDisposable {
    * be an integer from 0 to 4294967295; other values reject with `RangeError`.
    */
   async restart(options?: RestartOptions): Promise<Sandbox> {
-    if (options?.timeoutMs != null) validateTimeoutMs(options.timeoutMs, "restart");
+    if (options?.timeoutMs !== undefined) validateTimeoutMs(options.timeoutMs, "restart");
     const raw = await withMappedErrors(() => this.inner.restart(options));
     return new Sandbox(raw, this.name);
   }
@@ -914,7 +914,7 @@ export class Sandbox implements AsyncDisposable {
    * `RangeError`.
    */
   async destroy(options?: DestroyOptions): Promise<void> {
-    if (options?.timeoutMs != null) validateTimeoutMs(options.timeoutMs, "destroy");
+    if (options?.timeoutMs !== undefined) validateTimeoutMs(options.timeoutMs, "destroy");
     await withMappedErrors(() => this.inner.destroy(options));
   }
 

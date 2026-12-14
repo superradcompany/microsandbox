@@ -116,7 +116,9 @@ describe("restart and destroy timeout options", () => {
     return { native, wrapper: new Sandbox(native as never, "fixture") };
   }
 
-  it.each([-1, NaN, Infinity, 0.5, 4294967296])("restart rejects %s before dispatch", async (ms) => {
+  it.each([-1, NaN, Infinity, 0.5, 4294967296, null as unknown as number])(
+    "restart rejects %s before dispatch",
+    async (ms) => {
     const { native, wrapper } = fixture();
 
     const result = wrapper.restart({ timeoutMs: ms });
@@ -128,7 +130,9 @@ describe("restart and destroy timeout options", () => {
     expect(native.restart).not.toHaveBeenCalled();
   });
 
-  it.each([-1, NaN, Infinity, 0.5, 4294967296])("destroy rejects %s before dispatch", async (ms) => {
+  it.each([-1, NaN, Infinity, 0.5, 4294967296, null as unknown as number])(
+    "destroy rejects %s before dispatch",
+    async (ms) => {
     const { native, wrapper } = fixture();
 
     const result = wrapper.destroy({ force: true, timeoutMs: ms });

@@ -8,7 +8,9 @@ vi.mock("../../dist/internal/napi.js", () => ({ napi: { AgentClient: native } })
 import { AgentClient } from "../../dist/agent.js";
 
 describe("agent connect timeout", () => {
-  it.each([-1, NaN, Infinity, 0.5, 4294967296])("rejects %s before dispatch", async (ms) => {
+  it.each([-1, NaN, Infinity, 0.5, 4294967296, null as unknown as number])(
+    "rejects %s before dispatch",
+    async (ms) => {
     native.connectSandbox.mockClear();
     native.connect.mockClear();
 
