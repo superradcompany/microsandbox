@@ -2281,8 +2281,6 @@ Set resource limits for the attached session. The slice is copied. Every limit m
 
 ## Patch
 
-<p className="msb-backref">Produces <a href="#patchconfig">PatchConfig</a> for <a href="#withpatches">WithPatches()</a></p>
-
 Factory for [`PatchConfig`](#patchconfig) values.
 
 #### <span className="msb-recv">Patch.</span><span className="msb-hn">Text()</span>
@@ -2454,8 +2452,6 @@ Recursively copy a host directory at `src` into the guest rootfs at `dst`. Only 
 
 ## Init
 
-<p className="msb-backref">Produces <a href="#initconfig">InitConfig</a> for <a href="#withinit">WithInit()</a></p>
-
 Factory for [`InitConfig`](#initconfig) values.
 
 #### <span className="msb-recv">Init.</span><span className="msb-hn">Auto()</span>
@@ -2521,8 +2517,6 @@ Specify the init binary explicitly with optional argv and env. `cmd` must be an 
 ## MetricsStreamHandle
 
 
-<p className="msb-backref">Returned by <a href="#sb-metricsstream">MetricsStream()</a></p>
-
 Live metrics subscription. Call `Close` to release Rust-side resources.
 
 
@@ -2552,8 +2546,6 @@ Stop the stream and release Rust-side resources
 
 ## LogEntry
 
-
-<p className="msb-backref">Returned by <a href="#sb-logs">Logs()</a> · <a href="#sb-logstream">LogStream()</a></p>
 
 A single captured log entry.
 
@@ -2602,8 +2594,6 @@ Captured bytes as a string
 ## LogStreamHandle
 
 
-<p className="msb-backref">Returned by <a href="#sb-logstream">LogStream()</a></p>
-
 Live log subscription. Call `Close` to release Rust-side resources.
 
 
@@ -2635,29 +2625,39 @@ Stop the stream and release Rust-side resources
 
 ### SandboxPingResult
 
-<p className="msb-backref">Returned by <a href="#sb-ping">Ping()</a></p>
-
 Agent reachability result.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Name | `string` | Sandbox name |
-| Latency | `time.Duration` | Round-trip latency |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Sandbox name</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Latency</code><span className="msb-type">time.Duration</span></div>
+    <div className="msb-param-desc">Round-trip latency</div>
+  </div>
+</div>
 
 ### SandboxTouchResult
 
-<p className="msb-backref">Returned by <a href="#sb-touch">Touch()</a></p>
-
 Explicit idle-refresh result.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Name | `string` | Sandbox name |
-| ActivitySeq | `uint64` | Monotonic activity sequence after the touch |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Sandbox name</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ActivitySeq</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Monotonic activity sequence after the touch</div>
+  </div>
+</div>
 
 ### ModifyOptions
-
-<p className="msb-backref">Used by <a href="#sb-modify">Modify()</a></p>
 
 A requested sandbox modification. Zero-valued fields are left unchanged (`0` is not a valid CPU, memory, or disk size).
 
@@ -2771,8 +2771,6 @@ Compute the plan without applying anything
 
 ### SecretModifySpec
 
-<p className="msb-backref">Used by <a href="#sb-modify">Modify()</a></p>
-
 Desired state for one secret. `Env`, `Value`, and `Store` are mutually exclusive sources. Leave all three empty to update only the other supplied fields. Zero-valued fields keep the stored setting.
 
 <p className="msb-label">Fields</p>
@@ -2818,53 +2816,139 @@ Desired state for one secret. `Env`, `Value`, and `Store` are mutually exclusive
 
 ### SandboxModificationPlan
 
-<p className="msb-backref">Returned by <a href="#sb-modify">Modify()</a></p>
-
 Dry-run or apply plan for a sandbox modification. Values never appear in a plan: secret entries carry only guest-visible references.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Sandbox | `string` | Sandbox being modified |
-| Status | `string` | Status used for classification (`"running"`, `"stopped"`, ...) |
-| Applied | `bool` | Whether the changes were applied; `false` for dry runs |
-| Policy | `ModificationPolicy` | Policy used to produce the plan |
-| Changes | `[]PlannedChange` | Planned changes, one entry per field or secret (see below) |
-| Conflicts | `[]ModificationConflict` | Conflicts (`Field` + `Message`) that must be resolved before the patch can apply |
-| Warnings | `[]ModificationWarning` | Non-fatal warnings (`Field` + `Message`), e.g. the future-execs-only env caveat |
-| ResizeStatus | `[]ResourceResizeStatus` | Live resource resize outcomes, populated by apply when a live change ran (see below) |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Sandbox</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Sandbox being modified</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Status</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Status used for classification (<code>"running"</code>, <code>"stopped"</code>, ...)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Applied</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Whether the changes were applied; <code>false</code> for dry runs</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Policy</code><span className="msb-type">ModificationPolicy</span></div>
+    <div className="msb-param-desc">Policy used to produce the plan</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Changes</code><span className="msb-type">[]PlannedChange</span></div>
+    <div className="msb-param-desc">Planned changes, one entry per field or secret (see below)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Conflicts</code><span className="msb-type">[]ModificationConflict</span></div>
+    <div className="msb-param-desc">Conflicts (<code>Field</code> + <code>Message</code>) that must be resolved before the patch can apply</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Warnings</code><span className="msb-type">[]ModificationWarning</span></div>
+    <div className="msb-param-desc">Non-fatal warnings (<code>Field</code> + <code>Message</code>), e.g. the future-execs-only env caveat</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ResizeStatus</code><span className="msb-type">[]ResourceResizeStatus</span></div>
+    <div className="msb-param-desc">Live resource resize outcomes, populated by apply when a live change ran (see below)</div>
+  </div>
+</div>
 
 `PlannedChange` is one planned entry. `Kind` is `"config"` or `"secret"`; config entries carry `Before` / `After` while secret entries carry `Name`, `BeforeRef` / `AfterRef` (guest-visible references, values are omitted by construction), and `AllowHosts`:
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Kind | `string` | `"config"` or `"secret"` |
-| Field | `string` | Config field being changed; always `"secret"` for secret entries |
-| Name | `string` | Secret name (secret entries only) |
-| Change | `string` | `"added"`, `"updated"`, or `"removed"` for config; `"added"`, `"rotated"`, `"removed"`, `"renamed"`, `"hosts updated"`, or `"placeholder updated"` for secrets |
-| Before / After | `*string` | Previous / new visible state (config entries) |
-| BeforeRef / AfterRef | `*string` | Previous / new guest-visible reference (secret entries) |
-| Disposition | `string` | `"live"`, `"next start"`, `"requires restart"`, or `"unsupported"` |
-| AllowHosts | `[]string` | Allowed hosts after the requested change (secret entries) |
-| Reason | `*string` | Human-readable reason for the classification, when useful |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Kind</code><span className="msb-type">PlannedChangeKind</span></div>
+    <div className="msb-param-desc"><code>"config"</code> or <code>"secret"</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Field</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Config field being changed; always <code>"secret"</code> for secret entries</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Secret name (secret entries only)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Change</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc"><code>"added"</code>, <code>"updated"</code>, or <code>"removed"</code> for config; <code>"added"</code>, <code>"rotated"</code>, <code>"removed"</code>, <code>"renamed"</code>, <code>"hosts updated"</code>, or <code>"placeholder updated"</code> for secrets</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Before</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Previous visible state (config entries)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>After</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">New visible state (config entries)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>BeforeRef</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Previous guest-visible reference (secret entries)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>AfterRef</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">New guest-visible reference (secret entries)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Disposition</code><span className="msb-type">ModificationDisposition</span></div>
+    <div className="msb-param-desc"><code>"live"</code>, <code>"next start"</code>, <code>"requires restart"</code>, or <code>"unsupported"</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>AllowHosts</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Allowed hosts after the requested change (secret entries)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Reason</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Human-readable reason for the classification, when useful</div>
+  </div>
+</div>
 
 `ResourceResizeStatus` describes a live resize. The immediate modification result reports `"accepted"`; equal reported quantities do not establish operation-bound guest completion, and plugged memory may still be offline:
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Resource | `string` | `"cpus"` or `"memory"` |
-| Requested | `string` | Requested value |
-| Actual | `string` | Actual value observed in the guest/runtime |
-| Enforced | `string` | Host/VMM-enforced value |
-| State | `string` | The immediate modification result reports `"accepted"`. `"applied"` requires confirmed guest completion for the operation; equal quantities alone are insufficient |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Resource</code><span className="msb-type">ResourceKind</span></div>
+    <div className="msb-param-desc"><code>"cpus"</code> or <code>"memory"</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Requested</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Requested value</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Actual</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Actual value observed in the guest/runtime</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Enforced</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Host/VMM-enforced value</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>State</code><span className="msb-type">ResourceConvergenceState</span></div>
+    <div className="msb-param-desc">The immediate modification result reports <code>"accepted"</code>. <code>"applied"</code> requires confirmed guest completion for the operation; equal quantities alone are insufficient</div>
+  </div>
+</div>
 
 ### SandboxPage
 
 One stable, newest-first page returned by [`ListSandboxes`](#m-listsandboxes) or [`ListSandboxesWith`](#m-listsandboxeswith). Pass `NextCursor` back through `WithListCursor` with the same filters to continue.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `Sandboxes` | `[]*Sandbox` | Handles in this page |
-| `NextCursor` | `*string` | Opaque continuation cursor, or `nil` on the final page |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Sandboxes</code><a className="msb-type" href="#sandbox">[]*Sandbox</a></div>
+    <div className="msb-param-desc">Handles in this page</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>NextCursor</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Opaque continuation cursor, or <code>nil</code> on the final page</div>
+  </div>
+</div>
 
 ### SandboxListOption
 
@@ -2872,50 +2956,7 @@ Functional options accepted by [`ListSandboxesWith`](#m-listsandboxeswith).
 
 ### SandboxConfig
 
-<p className="msb-backref">Populated by <a href="#options">SandboxOption</a> · parsed by <a href="#sandbox">Sandbox.Config()</a></p>
-
-The full configuration of a sandbox. Most callers build a sandbox via `CreateSandbox(ctx, name, ...opts)`; `SandboxConfig` is exported for callers that prefer to construct a value directly.
-
-| Field | Type | Description |
-|-------|------|-------------|
-| Name | `string` | Sandbox name, up to 128 UTF-8 bytes |
-| Image | `string` | OCI image, local path, or disk image |
-| ImageFstype | `string` | Optional inner filesystem type for disk-image roots |
-| RootDisk | [`*RootDiskConfig`](#rootdiskconfig) | Root storage for an OCI image |
-| OCIUpperSizeMiB | `uint32` | Deprecated managed-root-disk size alias; ignored when `RootDisk` is set |
-| MemoryMiB | `uint32` | Guest memory in MiB |
-| CPUs | `uint8` | Virtual CPUs |
-| MaxMemoryMiB | `uint32` | Boot-time maximum hotpluggable memory in MiB |
-| MaxCPUs | `uint8` | Boot-time maximum possible virtual CPUs |
-| Workdir | `string` | Default working directory |
-| Shell | `string` | Shell binary used by `Shell` calls |
-| SecurityProfile | [`SecurityProfile`](#securityprofile) | In-guest security profile |
-| Hostname | `string` | Guest hostname |
-| User | `string` | Default guest user |
-| Replace | `bool` | Replace existing sandbox with same name |
-| ReplaceWithTimeout | `*time.Duration` | Timeout between SIGTERM and SIGKILL (implies `Replace`) |
-| Env | `map[string]string` | Environment variables |
-| Labels | `map[string]string` | Labels for metrics attribution and filtering |
-| Detached | `bool` | If `true`, sandbox survives after the process exits |
-| Ephemeral | `bool` | If `true`, all state is removed on termination |
-| Entrypoint | `[]string` | Override the image ENTRYPOINT used by default-workload execution |
-| Cmd | `[]string` | Override the image CMD used by default-workload execution; an empty non-nil slice clears CMD |
-| Init | [`*InitConfig`](#initconfig) | Hand PID 1 off to a guest init binary |
-| LogLevel | [`LogLevel`](#loglevel) | Sandbox log verbosity override |
-| QuietLogs | `bool` | Suppress sandbox-level log output |
-| Scripts | `map[string]string` | Named scripts mounted at `/.msb/scripts/` |
-| PullPolicy | [`PullPolicy`](#pullpolicy) | Image pull behavior |
-| MaxDuration | `time.Duration` | Maximum sandbox lifetime |
-| IdleTimeout | `time.Duration` | Idle timeout |
-| Rlimits | [`[]Rlimit`](/sdk/go/execution#rlimit) | Sandbox-wide resource limits, including agentd PID 1 |
-| RegistryAuth | [`*RegistryAuth`](#registryauth) | Private registry credentials |
-| Ports | `map[uint16]uint16` | Host to guest TCP port mappings |
-| PortsUDP | `map[uint16]uint16` | Host to guest UDP port mappings |
-| PortBindings | [`[]PortBinding`](/sdk/go/networking#portbinding) | Port mappings with explicit bind addresses |
-| Network | [`*NetworkConfig`](/sdk/go/networking#networkconfig) | Network policy and configuration |
-| Secrets | [`[]SecretEntry`](/sdk/go/secrets#secretentrystruct) | Secret injection entries |
-| Patches | [`[]PatchConfig`](#patchconfig) | Rootfs modifications applied before boot |
-| Volumes | `map[string]MountConfig` | Volume mounts keyed by guest path |
+The full configuration of a sandbox. Set fields through the `With*` options in [Options](#options); `SandboxConfig` is exported for parity with the other SDKs and most callers do not construct it directly.
 
 ### RootDisk
 
@@ -2932,13 +2973,30 @@ m.RootDisk.Flat(m.RootDiskFlatOptions{SizeMiB: 8192, Clone: m.FlatCloneAuto})
 
 Root storage configuration returned by the [`RootDisk`](#rootdisk) factory. Use [`Kind()`](#rootdiskconfig-kind) to inspect its backing.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `SizeMiB` | `uint32` | Managed, tmpfs, or flat root-disk size; zero selects the runtime default where supported |
-| `Path` | `string` | Host path for a user-supplied disk image |
-| `Format` | `string` | Disk-image format: `raw` or `qcow2`; inferred from the path when empty |
-| `Fstype` | `string` | Inner filesystem type; defaults to `ext4` |
-| `Clone` | [`FlatClone`](#flatclone) | Private flat-root provisioning strategy |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>SizeMiB</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Managed, tmpfs, or flat root-disk size; zero selects the runtime default where supported</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Host path for a user-supplied disk image</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Format</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Disk-image format: <code>raw</code> or <code>qcow2</code>; inferred from the path when empty</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Fstype</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Inner filesystem type; defaults to <code>ext4</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Clone</code><a className="msb-type" href="#flatclone">FlatClone</a></div>
+    <div className="msb-param-desc">Private flat-root provisioning strategy</div>
+  </div>
+</div>
 
 #### <span className="msb-recv">rootDiskConfig.</span><span className="msb-hn">Kind()</span>
 
@@ -2988,8 +3046,6 @@ Return the configured root-disk backing.
 
 ### SandboxOption
 
-<p className="msb-backref">Consumed by <a href="#m-createsandbox">CreateSandbox()</a></p>
-
 ```go
 type SandboxOption func(*SandboxConfig)
 ```
@@ -2998,21 +3054,9 @@ A functional option for [`CreateSandbox`](#m-createsandbox). Every `WithX` helpe
 
 ### AttachConfig
 
-<p className="msb-backref">Populated by <a href="#attachoption">AttachOption</a></p>
-
 Configures a single [`AttachWith`](#sb-attachwith) call. Most callers set fields through the `WithAttach*` functional options; `AttachConfig` is exported for parity with the other SDKs' config types.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `Cwd` | `string` | Working directory inside the guest; defaults to the sandbox workdir |
-| `User` | `string` | Guest user (UID or name, optionally `user:group`); defaults to the sandbox user |
-| `Env` | `map[string]string` | Environment variables merged on top of the sandbox env |
-| `DetachKeys` | `string` | Detach key sequence; defaults to `ctrl-]` |
-| `Rlimits` | `[]Rlimit` | Resource limits for the session |
-
 ### AttachOption
-
-<p className="msb-backref">Accepted by <a href="#sb-attachwith">sb.AttachWith()</a></p>
 
 ```go
 type AttachOption func(*AttachConfig)
@@ -3022,46 +3066,107 @@ A functional option that mutates an [`AttachConfig`](#attachconfig). Construct t
 
 ### Metrics
 
-<p className="msb-backref">Returned by <a href="#sb-metrics">Metrics()</a> · <a href="#sb-metricsstream">MetricsStream()</a> · <a href="#m-allsandboxmetrics">AllSandboxMetrics()</a></p>
-
 Point-in-time resource usage snapshot.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| CPUPercent | `float64` | CPU usage as a percentage |
-| VCPUTimeNs | `uint64` | Cumulative vCPU time in nanoseconds |
-| MemoryBytes | `uint64` | Current memory usage in bytes |
-| MemoryAvailableBytes | `*uint64` | Guest-reported available memory when known |
-| MemoryHostResidentBytes | `*uint64` | Host RSS backing the guest when known |
-| MemoryLimitBytes | `uint64` | Memory limit in bytes |
-| DiskReadBytes | `uint64` | Total bytes read from disk since boot |
-| DiskWriteBytes | `uint64` | Total bytes written to disk since boot |
-| NetRxBytes | `uint64` | Total bytes received over the network since boot |
-| NetTxBytes | `uint64` | Total bytes sent over the network since boot |
-| UpperUsedBytes | `*uint64` | Guest-visible OCI upper filesystem used bytes when the protected reporter is available and fresh |
-| UpperFreeBytes | `*uint64` | Guest-visible OCI upper filesystem free bytes when the protected reporter is available and fresh |
-| UpperHostAllocatedBytes | `*uint64` | Host-allocated bytes for the writable OCI upper image when available |
-| Uptime | `time.Duration` | Time since the sandbox was created |
-| Timestamp | `time.Time` | Sample time. Zero when an older native library does not report a timestamp |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>CPUPercent</code><span className="msb-type">float64</span></div>
+    <div className="msb-param-desc">CPU usage as a percentage</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>VCPUTimeNs</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Cumulative vCPU time in nanoseconds</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MemoryBytes</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Current memory usage in bytes</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MemoryAvailableBytes</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">Guest-reported available memory when known</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MemoryHostResidentBytes</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">Host RSS backing the guest when known</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MemoryLimitBytes</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Memory limit in bytes</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DiskReadBytes</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Total bytes read from disk since boot</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DiskWriteBytes</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Total bytes written to disk since boot</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>NetRxBytes</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Total bytes received over the network since boot</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>NetTxBytes</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Total bytes sent over the network since boot</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UpperUsedBytes</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">Guest-visible OCI upper filesystem used bytes when the protected reporter is available and fresh</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UpperFreeBytes</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">Guest-visible OCI upper filesystem free bytes when the protected reporter is available and fresh</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UpperHostAllocatedBytes</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">Host-allocated bytes for the writable OCI upper image when available</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Uptime</code><span className="msb-type">time.Duration</span></div>
+    <div className="msb-param-desc">Time since the sandbox was created</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Timestamp</code><span className="msb-type">time.Time</span></div>
+    <div className="msb-param-desc">Sample time. Zero when an older native library does not report a timestamp</div>
+  </div>
+</div>
 
 ### SandboxStopResult
 
-<p className="msb-backref">Returned by <a href="#sb-waituntilstopped">WaitUntilStopped()</a></p>
-
 Describes a terminal sandbox state observed by [`WaitUntilStopped`](#sb-waituntilstopped).
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Name | `string` | Sandbox name |
-| Status | [`SandboxStatus`](#sandboxstatus) | Terminal status (`stopped` or `crashed`) |
-| ExitCode | `*int` | Process exit code when known |
-| Signal | `*int` | Terminating signal when known |
-| ObservedAt | `time.Time` | When the terminal state was observed |
-| Source | `*string` | Origin of the stop observation when known |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Sandbox name</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Status</code><a className="msb-type" href="#sandboxstatus">SandboxStatus</a></div>
+    <div className="msb-param-desc">Terminal status (<code>stopped</code> or <code>crashed</code>)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ExitCode</code><span className="msb-type">*int</span></div>
+    <div className="msb-param-desc">Process exit code when known</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Signal</code><span className="msb-type">*int</span></div>
+    <div className="msb-param-desc">Terminating signal when known</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ObservedAt</code><span className="msb-type">time.Time</span></div>
+    <div className="msb-param-desc">When the terminal state was observed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Source</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Origin of the stop observation when known</div>
+  </div>
+</div>
 
 ### SandboxStatus
-
-<p className="msb-backref">Used by <a href="#sandbox">Sandbox.Status()</a> · <a href="#sandboxstopresult">SandboxStopResult.Status</a></p>
 
 ```go
 type SandboxStatus string
@@ -3079,8 +3184,6 @@ type SandboxStatus string
 
 ### LogOptions
 
-<p className="msb-backref">Used by <a href="#sb-logs">Logs()</a></p>
-
 Filters passed to [`Logs`](#sb-logs). The zero value returns everything for the default sources (stdout + stderr).
 
 | Field | Type | Description |
@@ -3091,8 +3194,6 @@ Filters passed to [`Logs`](#sb-logs). The zero value returns everything for the 
 | Sources | `[]`[`LogSource`](#logsource) | Sources to include; empty = stdout + stderr. Add `LogSourceOutput` or `LogSourceSystem` for PTY-merged output or runtime/kernel diagnostics |
 
 ### LogStreamOptions
-
-<p className="msb-backref">Used by <a href="#sb-logstream">LogStream()</a></p>
 
 Configures a live log stream. The zero value reads the default sources from the beginning with follow off. `Since` and `FromCursor` are mutually exclusive.
 
@@ -3106,8 +3207,6 @@ Configures a live log stream. The zero value reads the default sources from the 
 
 ### LogSource
 
-<p className="msb-backref">Used by <a href="#logentry">LogEntry.Source</a> · <a href="#logoptions">LogOptions.Sources</a> · <a href="#logstreamoptions">LogStreamOptions.Sources</a></p>
-
 ```go
 type LogSource string
 ```
@@ -3120,8 +3219,6 @@ type LogSource string
 | `LogSourceSystem` | `"system"` | Synthetic lifecycle markers plus runtime/kernel diagnostic lines |
 
 ### LogLevel
-
-<p className="msb-backref">Used by <a href="#withloglevel">WithLogLevel()</a></p>
 
 ```go
 type LogLevel string
@@ -3140,8 +3237,6 @@ Sandbox process log verbosity.
 
 ### PullPolicy
 
-<p className="msb-backref">Used by <a href="#withpullpolicy">WithPullPolicy()</a></p>
-
 ```go
 type PullPolicy string
 ```
@@ -3156,8 +3251,6 @@ Controls when the SDK fetches an OCI image from the registry.
 | `PullPolicyNever` | `"never"` | Never pull; fail if missing |
 
 ### SecurityProfile
-
-<p className="msb-backref">Used by <a href="#withsecurityprofile">WithSecurityProfile()</a></p>
 
 ```go
 type SecurityProfile string
@@ -3186,8 +3279,6 @@ Registry password.
 
 ### InitConfig
 
-<p className="msb-backref">Built by <a href="#init">Init</a> · used by <a href="#withinit">WithInit()</a></p>
-
 Custom guest PID-1 init specification. Construct via the [`Init`](#init) factory rather than building the struct directly.
 
 | Field | Type | Description |
@@ -3198,8 +3289,6 @@ Custom guest PID-1 init specification. Construct via the [`Init`](#init) factory
 
 ### InitOptions
 
-<p className="msb-backref">Used by <a href="#init-cmd">Init.Cmd()</a></p>
-
 Tuning struct for [`Init.Cmd`](#init-cmd) beyond the required cmd.
 
 | Field | Type | Description |
@@ -3208,8 +3297,6 @@ Tuning struct for [`Init.Cmd`](#init-cmd) beyond the required cmd.
 | Env | `map[string]string` | Extra env vars |
 
 ### PatchConfig
-
-<p className="msb-backref">Built by <a href="#patch">Patch</a> · used by <a href="#withpatches">WithPatches()</a></p>
 
 A single rootfs patch. Construct via the [`Patch`](#patch) factory; the fields populated depend on the [`PatchKind`](#patchkind).
 
@@ -3227,8 +3314,6 @@ A single rootfs patch. Construct via the [`Patch`](#patch) factory; the fields p
 
 ### PatchOptions
 
-<p className="msb-backref">Used by <a href="#patch">Patch</a> methods</p>
-
 Tuning struct passed to [`Patch`](#patch) methods that accept a mode and replace flag.
 
 | Field | Type | Description |
@@ -3237,8 +3322,6 @@ Tuning struct passed to [`Patch`](#patch) methods that accept a mode and replace
 | Replace | `bool` | Overwrite an existing path |
 
 ### PatchKind
-
-<p className="msb-backref">Used by <a href="#patchconfig">PatchConfig.Kind</a></p>
 
 ```go
 type PatchKind string
