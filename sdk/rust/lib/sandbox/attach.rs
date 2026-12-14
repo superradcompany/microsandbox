@@ -200,16 +200,22 @@ impl AttachOptionsBuilder {
         self
     }
 
+    /// Validate accumulated options without consuming the builder.
+    pub(crate) fn validate(&self) -> MicrosandboxResult<()> {
+        super::exec::validate_rlimits(&self.options.rlimits)?;
+        for var in &self.options.env {
+            crate::sandbox::init::validate_env_pair("attach env", &var.key, &var.value)?;
+        }
+        Ok(())
+    }
+
     /// Finalize the options. Called automatically when using the closure form.
     ///
     /// Returns an error if any rlimit entry has `soft > hard`, or if any env
     /// entry has an empty key, a key containing `=` or NUL, or a value
     /// containing NUL. Empty values and values containing `=` are accepted.
     pub fn build(self) -> MicrosandboxResult<AttachOptions> {
-        super::exec::validate_rlimits(&self.options.rlimits)?;
-        for var in &self.options.env {
-            crate::sandbox::init::validate_env_pair("attach env", &var.key, &var.value)?;
-        }
+        self.validate()?;
         Ok(self.options)
     }
 }
@@ -1055,10 +1061,23 @@ mod tests {
         );
         assert!(
             AttachOptionsBuilder::default()
+                .env("A\0B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            AttachOptionsBuilder::default()
                 .env("K", "a\0b")
                 .build()
                 .is_err()
         );
+        assert!(
+            AttachOptionsBuilder::default()
+                .envs([("OK", "1"), ("BAD=KEY", "2")])
+                .build()
+                .is_err()
+        );
+        assert!(AttachOptionsBuilder::default().env("K", "").build().is_ok());
         assert!(
             AttachOptionsBuilder::default()
                 .env("K", "v=x")

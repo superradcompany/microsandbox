@@ -8,6 +8,8 @@ use microsandbox::sandbox::{
     ExecOptionsBuilder as RustExecOptionsBuilder, RlimitResource as RustRlimitResource,
 };
 
+use crate::error::to_napi_error;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -223,10 +225,19 @@ impl JsExecOptionsBuilder {
         Ok(self)
     }
 
-    /// Snapshot the accumulated configuration.
+    /// Snapshot the accumulated configuration after validating rlimits and env pairs.
     #[napi]
-    pub fn build(&self) -> JsExecOptions {
-        JsExecOptions {
+    pub fn build(&self) -> Result<JsExecOptions> {
+        let mut validator = RustExecOptionsBuilder::default();
+        for (k, v) in &self.env {
+            validator = validator.env(k, v);
+        }
+        for rlimit in &self.rlimits {
+            let res = parse_rlimit_resource(&rlimit.resource)?;
+            validator = validator.rlimit_range(res, rlimit.soft as u64, rlimit.hard as u64);
+        }
+        validator.build().map_err(to_napi_error)?;
+        Ok(JsExecOptions {
             args: self.args.clone(),
             cwd: self.cwd.clone(),
             user: self.user.clone(),
@@ -235,7 +246,7 @@ impl JsExecOptionsBuilder {
             stdin: self.stdin.clone(),
             tty: self.tty,
             rlimits: self.rlimits.clone(),
-        }
+        })
     }
 }
 

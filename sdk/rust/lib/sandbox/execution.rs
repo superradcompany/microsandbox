@@ -414,6 +414,7 @@ impl Sandbox {
         command: ExecCommand,
         options: AttachOptionsBuilder,
     ) -> MicrosandboxResult<i32> {
+        options.validate()?;
         match self.open_agent().await? {
             PreparedAgent::Direct(lease) => {
                 let (program, options) = command.resolve_attach(&lease.session, options)?;
