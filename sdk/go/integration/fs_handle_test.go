@@ -5,6 +5,8 @@ package integration
 import (
 	"context"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +28,9 @@ func TestFsHandleOpenFileStatClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenFile: %v", err)
 	}
+	// Close on failure too: an early Fatalf must not leak the retained run.
+	// Close is idempotent, so this is a no-op after the happy-path close.
+	t.Cleanup(func() { _ = handle.Close() })
 
 	stat, err := handle.Stat(ctx)
 	if err != nil {
@@ -55,6 +60,67 @@ func TestFsHandleOpenFileStatClose(t *testing.T) {
 	}
 }
 
+// TestFsHandleOpenFileCreateModeUser verifies the guest applies creation
+// attributes: a Create open with Mode and User produces a file that the named
+// guest user owns with the requested permission bits. The mode is checked
+// through the open handle, so it also covers the guest-side create path that
+// the FFI option decoder feeds.
+func TestFsHandleOpenFileCreateModeUser(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	// Resolve the requested user's ids in the guest rather than assuming a
+	// fixed uid/gid for the image.
+	user := "nobody"
+	uidOut, err := sb.Exec(ctx, "id", []string{"-u", user})
+	if err != nil {
+		t.Fatalf("id -u %s: %v", user, err)
+	}
+	uid, err := strconv.ParseUint(strings.TrimSpace(uidOut.Stdout()), 10, 32)
+	if err != nil {
+		t.Fatalf("parse id -u %s output %q: %v", user, uidOut.Stdout(), err)
+	}
+	gidOut, err := sb.Exec(ctx, "id", []string{"-g", user})
+	if err != nil {
+		t.Fatalf("id -g %s: %v", user, err)
+	}
+	gid, err := strconv.ParseUint(strings.TrimSpace(gidOut.Stdout()), 10, 32)
+	if err != nil {
+		t.Fatalf("parse id -g %s output %q: %v", user, gidOut.Stdout(), err)
+	}
+
+	const path = "/tmp/fs-handle-create-user.txt"
+	t.Cleanup(func() { _ = fs.Remove(context.Background(), path) })
+
+	// 0o600 differs from the guest's default create mode, and it survives the
+	// usual umasks, so the assertion proves the requested mode was applied.
+	mode := uint32(0o600)
+	handle, err := fs.OpenFile(ctx, path, microsandbox.FsOpenOptions{
+		Write:  true,
+		Create: true,
+		Mode:   &mode,
+		User:   &user,
+	})
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	// Close on failure too: an early Fatalf must not leak the retained run.
+	// Close is idempotent, so this is a no-op after the happy-path close.
+	t.Cleanup(func() { _ = handle.Close() })
+
+	stat, err := handle.Stat(ctx)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if got := stat.Mode & 0o777; got != mode {
+		t.Errorf("Mode = %#o, want %#o", got, mode)
+	}
+	if uint64(stat.UID) != uid || uint64(stat.GID) != gid {
+		t.Errorf("ownership = %d:%d, want %d:%d for %s", stat.UID, stat.GID, uid, gid, user)
+	}
+}
+
 // TestFsHandleOpenDirStatClose opens a directory handle, stats it, closes it.
 func TestFsHandleOpenDirStatClose(t *testing.T) {
 	sb := sharedTestSandbox(t)
@@ -65,6 +131,9 @@ func TestFsHandleOpenDirStatClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenDir: %v", err)
 	}
+	// Close on failure too: an early Fatalf must not leak the retained run.
+	// Close is idempotent, so this is a no-op after the happy-path close.
+	t.Cleanup(func() { _ = handle.Close() })
 
 	stat, err := handle.Stat(ctx)
 	if err != nil {
@@ -98,6 +167,10 @@ func TestFsHandleStatSurvivesSandboxClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenFile: %v", err)
 	}
+	// Close on failure too: an early Fatalf must not leak the retained run.
+	// Closing the handle is also what releases the retained run, so this
+	// covers a failure between the open and the explicit close below.
+	t.Cleanup(func() { _ = handle.Close() })
 	if err := sb.Close(); err != nil {
 		t.Fatalf("Sandbox Close: %v", err)
 	}
