@@ -1,0 +1,102 @@
+package microsandbox
+
+import (
+	"context"
+	"sync/atomic"
+
+	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
+)
+
+// FsOpenOptions selects file-open behavior. The zero value follows the
+// guest's all-flags-unset behavior (normally a read-only open); set Read or
+// Write explicitly when the intent matters.
+//
+// The guest is authoritative for flag combinations: every flag is passed
+// through and an invalid combination surfaces the guest error.
+type FsOpenOptions struct {
+	Read      bool
+	Write     bool
+	Append    bool
+	Create    bool
+	Truncate  bool
+	CreateNew bool
+
+	// Mode holds the permission bits applied when the file is created. It is
+	// ignored for an existing file. Nil uses the guest default.
+	Mode *uint32
+
+	// User is the guest user (user[:group]) to open as. Nil uses root.
+	User *string
+}
+
+// FsHandle is an owned handle to an open guest file or directory. Obtain
+// via SandboxFSOps.OpenFile or OpenDir.
+//
+// A handle retains the run that opened it, so it stays usable after the
+// Sandbox Go object is closed. Close it explicitly when done: there is no
+// finalizer, a second Close is a no-op, and any operation after Close
+// returns ErrInvalidHandle.
+type FsHandle struct {
+	inner *ffi.FsHandleHandle
+	path  string
+
+	closed atomic.Bool
+}
+
+// buildFFIFsOpenOptions translates FsOpenOptions into the FFI wire shape.
+func buildFFIFsOpenOptions(o FsOpenOptions) ffi.FsOpenOptions {
+	return ffi.FsOpenOptions{
+		Read:      o.Read,
+		Write:     o.Write,
+		Append:    o.Append,
+		Create:    o.Create,
+		Truncate:  o.Truncate,
+		CreateNew: o.CreateNew,
+		Mode:      o.Mode,
+		User:      o.User,
+	}
+}
+
+// OpenFile opens a guest file and returns an owned handle. The sandbox must
+// be a local, SDK-owned sandbox; other backends return ErrUnsupportedOperation.
+func (fs *SandboxFSOps) OpenFile(ctx context.Context, path string, options FsOpenOptions) (*FsHandle, error) {
+	inner, err := fs.sandbox.inner.FsOpenFile(ctx, path, buildFFIFsOpenOptions(options))
+	if err != nil {
+		return nil, wrapFFI(err)
+	}
+	return &FsHandle{inner: inner, path: path}, nil
+}
+
+// OpenDir opens a guest directory and returns an owned handle. The sandbox
+// must be a local, SDK-owned sandbox; other backends return
+// ErrUnsupportedOperation.
+func (fs *SandboxFSOps) OpenDir(ctx context.Context, path string) (*FsHandle, error) {
+	inner, err := fs.sandbox.inner.FsOpenDir(ctx, path)
+	if err != nil {
+		return nil, wrapFFI(err)
+	}
+	return &FsHandle{inner: inner, path: path}, nil
+}
+
+// Close releases the handle. A second Close is a no-op. The handle is
+// marked closed even when the guest close fails, because the native side
+// consumes it either way.
+func (h *FsHandle) Close() error {
+	if h.closed.Swap(true) {
+		return nil
+	}
+	return wrapFFI(h.inner.Close())
+}
+
+// Stat returns metadata for the open entry. FsStat.Path is the path used to
+// open the handle. After Close, Stat returns ErrInvalidHandle.
+func (h *FsHandle) Stat(ctx context.Context) (*FsStat, error) {
+	if h.closed.Load() {
+		return nil, &Error{Kind: ErrInvalidHandle, Message: "filesystem handle already closed"}
+	}
+	raw, err := h.inner.Stat(ctx)
+	if err != nil {
+		return nil, wrapFFI(err)
+	}
+	return fsStatFromFFI(h.path, raw), nil
+}
