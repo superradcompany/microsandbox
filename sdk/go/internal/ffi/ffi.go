@@ -5114,6 +5114,19 @@ func closeAbandonedFsHandle(out, op string, release func(uint64)) {
 	release(uint64(handle))
 }
 
+// cStringPath converts a guest path to a C string. C.CString stops at the first
+// NUL byte, so an embedded NUL would silently truncate the path and the native
+// side would act on a prefix instead of the requested entry.
+func cStringPath(op, path string) (*C.char, error) {
+	if strings.ContainsRune(path, 0) {
+		return nil, &Error{
+			Kind:    KindInvalidArgument,
+			Message: fmt.Sprintf("%s rejected a path containing a NUL byte", op),
+		}
+	}
+	return C.CString(path), nil
+}
+
 // abandonFsOpen returns the cleanup callback for a cancelled open. The Rust
 // registry keeps the guest file open until the id is released, so a successful
 // open that loses the cancellation race must be closed here.
@@ -5139,7 +5152,10 @@ func (s *Sandbox) FsOpenFile(ctx context.Context, path string, opts FsOpenOption
 	if err != nil {
 		return nil, fmt.Errorf("marshal fs open options: %w", err)
 	}
-	cPath := C.CString(path)
+	cPath, err := cStringPath("fs_open_file", path)
+	if err != nil {
+		return nil, err
+	}
 	defer C.free(unsafe.Pointer(cPath))
 	cOpts := C.CString(string(optsJSON))
 	defer C.free(unsafe.Pointer(cOpts))
@@ -5167,7 +5183,10 @@ func (s *Sandbox) FsOpenDir(ctx context.Context, path string) (*FsHandleHandle, 
 	if err := s.lib().requireFsHandles(); err != nil {
 		return nil, err
 	}
-	cPath := C.CString(path)
+	cPath, err := cStringPath("fs_open_dir", path)
+	if err != nil {
+		return nil, err
+	}
 	defer C.free(unsafe.Pointer(cPath))
 
 	out, err := s.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
