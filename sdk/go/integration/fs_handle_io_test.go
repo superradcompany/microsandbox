@@ -43,6 +43,33 @@ func TestFsHandleReadAtMiddleRange(t *testing.T) {
 	}
 }
 
+// TestFsHandleReadAtZeroLength verifies a supplied zero length is a bounded
+// read and stays distinct from a nil length, which reads to EOF.
+func TestFsHandleReadAtZeroLength(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	const path = "/tmp/fs-handle-io-zero.txt"
+	if err := fs.WriteString(ctx, path, "payload"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	handle, err := fs.OpenFile(ctx, path, microsandbox.FsOpenOptions{Read: true})
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	t.Cleanup(func() { _ = handle.Close() })
+
+	data, err := handle.ReadAt(ctx, 0, fsHandleLength(0))
+	if err != nil {
+		t.Fatalf("ReadAt zero length: %v", err)
+	}
+	if len(data) != 0 {
+		t.Errorf("ReadAt(0, 0) returned %d bytes, want 0", len(data))
+	}
+}
+
 // TestFsHandleReadAtToEOF reads a nil-length range from the start of a file.
 func TestFsHandleReadAtToEOF(t *testing.T) {
 	sb := sharedTestSandbox(t)
