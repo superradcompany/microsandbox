@@ -85,7 +85,7 @@ mod tests {
     use std::env;
 
     use super::LocalContext;
-    use crate::secret_store::{SecretStoreMode, backend::SecretNamespace};
+    use crate::secret_store::{SecretStoreMode, SecretStoreSource, backend::SecretNamespace};
 
     fn isolated_context(home: &std::path::Path) -> LocalContext {
         LocalContext::builder()
@@ -159,5 +159,50 @@ mod tests {
         }
         assert!(invalid.set_secret("team/api-key", "").is_err());
         assert!(!fresh.path().join("secrets").exists());
+    }
+
+    #[test]
+    fn bound_secret_store_keeps_its_captured_backend_after_env_change() {
+        let _env_guard = crate::test_support::lock_env();
+        let previous = env::var_os("MSB_SECRET_STORE");
+        // SAFETY: environment-dependent SDK tests hold the shared lock.
+        unsafe { env::set_var("MSB_SECRET_STORE", "file") };
+        let _restore = scopeguard::guard(previous, |previous| {
+            // SAFETY: the shared environment lock remains held during restoration.
+            unsafe {
+                match previous {
+                    Some(value) => env::set_var("MSB_SECRET_STORE", value),
+                    None => env::remove_var("MSB_SECRET_STORE"),
+                }
+            }
+        });
+
+        let home = tempfile::tempdir().unwrap();
+        let context = LocalContext::builder()
+            .config_path(home.path().join("config.json"))
+            .managed_config_path(home.path().join("managed.json"))
+            .home(home.path())
+            .build()
+            .unwrap();
+
+        context.set_secret("team/api-key", "value").unwrap();
+        // A later environment change must not retarget the bound store: a
+        // removal would otherwise report success against another backend.
+        // SAFETY: environment-dependent SDK tests hold the shared lock.
+        unsafe { env::set_var("MSB_SECRET_STORE", "keyring") };
+
+        let status = context.secret_store_status().unwrap();
+        assert_eq!(status.mode, SecretStoreMode::File);
+        assert_eq!(status.source, SecretStoreSource::Env);
+
+        context.remove_secret("team/api-key").unwrap();
+        assert!(
+            context
+                .secret_store()
+                .unwrap()
+                .get(SecretNamespace::User, "team/api-key")
+                .unwrap()
+                .is_none()
+        );
     }
 }

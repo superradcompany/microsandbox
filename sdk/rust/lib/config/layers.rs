@@ -33,8 +33,21 @@ pub(crate) struct BackendConfig {
     resolved: OnceLock<Arc<GlobalConfig>>,
     defaults_file: Option<PathBuf>,
     managed_file: Option<PathBuf>,
+    secret_store_env: SecretStoreEnvOverride,
     #[cfg(feature = "local")]
     pub(crate) legacy_metrics_registry: Option<String>,
+}
+
+/// Secret-store environment override captured with the backend configuration.
+///
+/// Reading the environment once keeps an already-bound store on the backend it
+/// selected, even if the process later changes `MSB_SECRET_STORE`.
+#[derive(Clone)]
+enum SecretStoreEnvOverride {
+    /// `MSB_SECRET_STORE` was unset, empty, or held a supported mode.
+    Resolved(Option<SecretStoreMode>),
+    /// `MSB_SECRET_STORE` was present but invalid; preserve its detail for later use.
+    Invalid(String),
 }
 
 /// Forward to each SDK patch's generated overlay implementation.
@@ -152,14 +165,23 @@ impl BackendConfig {
         None
     }
 
-    /// Capture explicit ordinary and managed sources without reading files.
+    /// Capture explicit ordinary and managed sources plus the secret-store environment
+    /// override without reading files.
     pub(crate) fn new(defaults: GlobalConfigPatch, managed: GlobalConfigPatch) -> Self {
+        let secret_store_env = match SecretStoreMode::from_env_opt() {
+            Ok(mode) => SecretStoreEnvOverride::Resolved(mode),
+            Err(MicrosandboxError::InvalidConfig(message)) => {
+                SecretStoreEnvOverride::Invalid(message)
+            }
+            Err(error) => SecretStoreEnvOverride::Invalid(error.to_string()),
+        };
         Self {
             defaults,
             managed,
             resolved: OnceLock::new(),
             defaults_file: None,
             managed_file: None,
+            secret_store_env,
             #[cfg(feature = "local")]
             legacy_metrics_registry: None,
         }
@@ -303,7 +325,12 @@ impl BackendConfig {
     /// Precedence from highest to lowest: `managed.json`, `MSB_SECRET_STORE`, configured
     /// defaults (`config.json` / backend builder), and the built-in `keyring` default.
     pub(crate) fn secret_store_status(&self) -> MicrosandboxResult<SecretStoreStatus> {
-        let env_mode = SecretStoreMode::from_env_opt()?;
+        let env_mode = match &self.secret_store_env {
+            SecretStoreEnvOverride::Resolved(mode) => *mode,
+            SecretStoreEnvOverride::Invalid(message) => {
+                return Err(MicrosandboxError::InvalidConfig(message.clone()));
+            }
+        };
         let secrets_dir = self.resolved_config().home().join(SECRETS_SUBDIR);
 
         Ok(SecretStoreStatus::resolve(SecretStoreLayers {
