@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "@microsandbox/wasm": "file:../../../packages/wasm",
-    "unkernel": "https://github.com/superradcompany/unkernel/releases/download/v0.3.0-superrad.2/unkernel-0.3.0-superrad.2.tgz"
+    "unkernel": "https://github.com/superradcompany/unkernel/releases/download/v0.3.0-superrad.3/unkernel-0.3.0-superrad.3.tgz"
   },
   "devDependencies": {
     "typescript": "^5.9.3"
