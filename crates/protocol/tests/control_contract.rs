@@ -832,3 +832,33 @@ fn network_modify_password_is_redacted_and_round_trips() {
         "sentinel-proxy-password"
     );
 }
+
+#[test]
+fn runtime_capabilities_generation_two_omits_generation_three_fields() {
+    let full = RuntimeCapabilities {
+        configuration_capture: true,
+        network_modify: true,
+        network_guest_trust: true,
+        cpu_resize: true,
+        ..Default::default()
+    };
+
+    let gen3_env = Envelope::new(3, "control.capabilities.result", &full).unwrap();
+    let Value::Map(gen3_fields) = wire::decode_value(&gen3_env.p).unwrap() else {
+        panic!("expected CBOR map");
+    };
+    assert!(gen3_fields.contains(&field("network_modify", Value::Bool(true))));
+    assert!(gen3_fields.contains(&field("network_guest_trust", Value::Bool(true))));
+
+    let gen2_env = Envelope::new(2, "control.capabilities.result", &full.generation_two()).unwrap();
+    let Value::Map(gen2_fields) = wire::decode_value(&gen2_env.p).unwrap() else {
+        panic!("expected CBOR map");
+    };
+    assert!(
+        !gen2_fields
+            .iter()
+            .any(|(k, _)| matches!(k, Value::Text(name) if name == "network_modify" || name == "network_guest_trust"))
+    );
+    assert!(gen2_fields.contains(&field("configuration_capture", Value::Bool(true))));
+    assert!(gen2_fields.contains(&field("cpu_resize", Value::Bool(true))));
+}

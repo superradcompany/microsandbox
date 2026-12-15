@@ -527,10 +527,10 @@ impl PortPublisher {
     ///
     /// Listeners are only spawned when at least one of `guest_ipv4` /
     /// `guest_ipv6` is `Some`; published ports need a smoltcp dial target.
-    /// Create a new port publisher for the given bound host listeners.
     ///
-    /// Preserves the original public constructor signature; callers that wire
-    /// live listener and policy replacement use [`Self::with_live_controls`].
+    /// Preserves the original public constructor signature; crate-internal
+    /// callers that wire live listener and policy replacement use
+    /// `Self::with_live_controls`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         published_ports: BoundPublishedPorts,

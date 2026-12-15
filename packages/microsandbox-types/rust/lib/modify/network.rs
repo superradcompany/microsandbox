@@ -753,7 +753,11 @@ impl NetworkModification {
         if let Some(value) = &self.rate_limiter {
             match value {
                 Some(patch) if !patch.is_empty() => {
-                    patch.apply_to(target.rate_limiter.get_or_insert_with(Default::default))
+                    let limiter = target.rate_limiter.get_or_insert_with(Default::default);
+                    patch.apply_to(limiter);
+                    if limiter.egress.is_none() && limiter.ingress.is_none() {
+                        target.rate_limiter = None;
+                    }
                 }
                 None => target.rate_limiter = None,
                 _ => {}
@@ -875,4 +879,97 @@ fn same_port(a: &PublishedPortSpec, b: &PublishedPortSpec) -> bool {
                 (a.host_bind.parse::<IpAddr>(), b.host_bind.parse::<IpAddr>()),
                 (Ok(a), Ok(b)) if a == b
             ))
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RateLimiterConfig, TokenBucketConfig};
+
+    fn bucket(size: u64, refill_time_ms: u64) -> TokenBucketConfig {
+        TokenBucketConfig {
+            size,
+            one_time_burst: 0,
+            refill_time_ms,
+        }
+    }
+
+    #[test]
+    fn clearing_only_rate_limit_direction_removes_outer_limiter() {
+        let mut spec = NetworkSpec {
+            rate_limiter: Some(NetworkRateLimiterConfig {
+                egress: Some(RateLimiterConfig {
+                    bandwidth: Some(bucket(1024, 1000)),
+                    ops: None,
+                }),
+                ingress: None,
+            }),
+            ..Default::default()
+        };
+
+        let patch = NetworkModification {
+            rate_limiter: Some(Some(NetworkRateLimitModification::default().clear_egress())),
+            ..Default::default()
+        };
+        patch.apply_settings(&mut spec).unwrap();
+        assert!(spec.rate_limiter.is_none());
+    }
+
+    #[test]
+    fn clearing_last_rate_limit_bucket_removes_outer_limiter() {
+        let mut spec = NetworkSpec {
+            rate_limiter: Some(NetworkRateLimiterConfig {
+                egress: Some(RateLimiterConfig {
+                    bandwidth: Some(bucket(1024, 1000)),
+                    ops: None,
+                }),
+                ingress: None,
+            }),
+            ..Default::default()
+        };
+
+        let patch = NetworkModification {
+            rate_limiter: Some(Some(
+                NetworkRateLimitModification::default().egress(|limit| limit.clear_bandwidth()),
+            )),
+            ..Default::default()
+        };
+        patch.apply_settings(&mut spec).unwrap();
+        assert!(spec.rate_limiter.is_none());
+    }
+
+    #[test]
+    fn clearing_one_rate_limit_direction_preserves_other_direction() {
+        let ingress = RateLimiterConfig {
+            bandwidth: Some(bucket(2048, 1000)),
+            ops: None,
+        };
+        let mut spec = NetworkSpec {
+            rate_limiter: Some(NetworkRateLimiterConfig {
+                egress: Some(RateLimiterConfig {
+                    bandwidth: Some(bucket(1024, 1000)),
+                    ops: None,
+                }),
+                ingress: Some(ingress.clone()),
+            }),
+            ..Default::default()
+        };
+
+        let patch = NetworkModification {
+            rate_limiter: Some(Some(NetworkRateLimitModification::default().clear_egress())),
+            ..Default::default()
+        };
+        patch.apply_settings(&mut spec).unwrap();
+        assert_eq!(
+            spec.rate_limiter,
+            Some(NetworkRateLimiterConfig {
+                egress: None,
+                ingress: Some(ingress),
+            })
+        );
+    }
 }
