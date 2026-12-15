@@ -1786,7 +1786,12 @@ impl SandboxBuilder {
 
         let config = self.finish_config(Some(backend_config), Some(base), |_| {})?;
         #[cfg(feature = "net")]
-        super::validation::validate_published_ports(&config)?;
+        {
+            let profile = backend_config
+                .resolved_config()
+                .effective_deployment_profile(config.spec.deployment_profile);
+            super::validation::validate_published_ports(&config.spec.network, profile)?;
+        }
         Ok(config)
     }
 
@@ -4938,6 +4943,36 @@ mod tests {
             builder.config.spec.deployment_profile.unwrap(),
             DeploymentProfile::MultiTenant
         );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn published_port_overlaps_follow_effective_deployment_profile() {
+        use DeploymentProfile::{MultiTenant, SingleTenant};
+
+        for (requested, operator, allowed) in [
+            (SingleTenant, MultiTenant, true),
+            (MultiTenant, SingleTenant, false),
+        ] {
+            let defaults = GlobalConfigPatch::new().deployment_profile(operator);
+            let backend = BackendConfig::new(defaults, GlobalConfigPatch::new());
+            let result = SandboxBuilder::new("profile-test")
+                .image("alpine")
+                .deployment_profile(requested)
+                .port(8000, 80)
+                .port(8000, 90)
+                .finish_local(&backend, None);
+
+            if allowed {
+                assert_eq!(result.unwrap().spec.network.ports.len(), 2);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

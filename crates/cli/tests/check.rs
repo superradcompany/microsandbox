@@ -58,7 +58,7 @@ fn parity_directory() -> tempfile::TempDir {
         .unwrap()
 }
 
-fn parity(dir: &Path, contents: &str, valid: bool) {
+fn run_check_and_create(dir: &Path, contents: &str) -> (Output, Output) {
     let file = dir.join("Sandboxfile");
     std::fs::write(&file, contents).unwrap();
     let run = |create: bool| {
@@ -88,6 +88,11 @@ fn parity(dir: &Path, contents: &str, valid: bool) {
     let checked = run(false);
     assert!(!dir.join("h").exists(), "check created runtime state");
     let created = run(true);
+    (checked, created)
+}
+
+fn parity(dir: &Path, contents: &str, valid: bool) {
+    let (checked, created) = run_check_and_create(dir, contents);
     let check_error = String::from_utf8_lossy(&checked.stderr);
     let create_error = String::from_utf8_lossy(&created.stderr);
     assert_eq!(created.status.code(), Some(1), "{contents}: {create_error}");
@@ -197,6 +202,94 @@ fn duplicate_published_ports_match_create() {
         );
 
         parity(dir.path(), &contents, valid);
+    }
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn duplicate_published_ports_match_create_before_image_resolution() {
+    for (port, conflict) in [(8000, true), (8001, false)] {
+        let dir = parity_directory();
+        let contents = format!(
+            "image: registry.invalid/dupports:missing\npull_policy: never\n\
+             ports: ['8000:80']\nnetwork: {{ports: ['{port}:90']}}\n"
+        );
+
+        let (checked, created) = run_check_and_create(dir.path(), &contents);
+        let check_error = String::from_utf8_lossy(&checked.stderr);
+        let create_error = String::from_utf8_lossy(&created.stderr);
+
+        assert_eq!(created.status.code(), Some(1), "{create_error}");
+        if conflict {
+            assert_eq!(checked.status.code(), Some(1), "{check_error}");
+            assert!(
+                check_error.contains("127.0.0.1:8000:80/tcp overlaps 127.0.0.1:8000:90/tcp"),
+                "{check_error}"
+            );
+            assert_eq!(create_error, check_error);
+        } else {
+            assert!(checked.status.success(), "{check_error}");
+            assert!(create_error.contains("image not cached"), "{create_error}");
+        }
+    }
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn earlier_config_errors_match_create_with_overlapping_ports() {
+    for (fields, expected) in [
+        ("image: 'bad image reference'", "invalid image reference"),
+        (
+            "image: registry.invalid/missing\ncpus: 0",
+            "cpus must be greater than 0",
+        ),
+    ] {
+        let dir = parity_directory();
+        let contents = format!("{fields}\npull_policy: never\nports: ['8000:80', '8000:90']\n");
+        let (checked, created) = run_check_and_create(dir.path(), &contents);
+        let check_error = String::from_utf8_lossy(&checked.stderr);
+        let create_error = String::from_utf8_lossy(&created.stderr);
+
+        assert_eq!(checked.status.code(), Some(1), "{check_error}");
+        assert_eq!(created.status.code(), Some(1), "{create_error}");
+        assert!(check_error.contains(expected), "{check_error}");
+        assert_eq!(create_error, check_error);
+    }
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn multi_tenant_create_skips_duplicate_published_ports() {
+    for (image, next_error) in [
+        (
+            "image: {bind: ./root}",
+            "runtime installation is incomplete",
+        ),
+        (
+            "image: registry.invalid/dupports:missing\npull_policy: never",
+            "image not cached",
+        ),
+    ] {
+        let dir = parity_directory();
+        std::fs::create_dir(dir.path().join("root")).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"deployment_profile":"multi-tenant"}"#,
+        )
+        .unwrap();
+        let contents = format!("{image}\nports: ['8000:80', '8000:90']\n");
+
+        let (checked, created) = run_check_and_create(dir.path(), &contents);
+        let check_error = String::from_utf8_lossy(&checked.stderr);
+        let create_error = String::from_utf8_lossy(&created.stderr);
+
+        assert_eq!(checked.status.code(), Some(1), "{check_error}");
+        assert!(
+            check_error.contains("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+            "{check_error}"
+        );
+        assert_eq!(created.status.code(), Some(1), "{create_error}");
+        assert!(create_error.contains(next_error), "{create_error}");
     }
 }
 

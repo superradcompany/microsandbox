@@ -10,7 +10,7 @@ use microsandbox_protocol::bootstrap::{
     validate_nonempty_bootstrap_string, validate_unique_rlimit_resource,
 };
 #[cfg(all(feature = "local", feature = "net"))]
-use microsandbox_types::{OutboundProxy, SecretSource};
+use microsandbox_types::{DeploymentProfile, NetworkSpec, OutboundProxy, SecretSource};
 #[cfg(feature = "local")]
 use microsandbox_types::{PortProtocol, PublishedPortSpec};
 #[cfg(feature = "local")]
@@ -103,7 +103,7 @@ impl SandboxConfig {
             }
         }
         #[cfg(feature = "net")]
-        validate_published_ports(&config)?;
+        validate_published_ports(&config.spec.network, config.spec.deployment_profile)?;
         if config.snapshot_reference.is_some() {
             super::patch::validate_snapshot_patch_paths(&config.spec.patches)?;
         } else {
@@ -170,10 +170,15 @@ pub(super) fn reject_duplicate_disk_path(
     Ok(())
 }
 
+/// Reject overlapping listeners in an effective local network configuration.
 #[cfg(all(feature = "local", feature = "net"))]
-pub(super) fn validate_published_ports(config: &SandboxConfig) -> MicrosandboxResult<()> {
-    let ports = &config.spec.network.ports;
-    if !config.spec.network.enabled || ports.len() < 2 {
+pub(crate) fn validate_published_ports(
+    network: &NetworkSpec,
+    profile: DeploymentProfile,
+) -> MicrosandboxResult<()> {
+    let ports = &network.ports;
+    // The runtime clears published ports in multi-tenant mode.
+    if !network.enabled || profile == DeploymentProfile::MultiTenant || ports.len() < 2 {
         return Ok(());
     }
 
@@ -215,12 +220,17 @@ pub(super) fn ports_overlap(a: &PublishedPortSpec, b: &PublishedPortSpec) -> boo
     ) else {
         return false;
     };
-    if a.is_ipv4() == b.is_ipv4() {
-        return a == b || a.ip().is_unspecified() || b.ip().is_unspecified();
+    if a == b {
+        return true;
     }
-    let ipv6 = if a.is_ipv6() { a } else { b };
-    if !ipv6.ip().is_unspecified() {
-        return false;
+
+    let addresses_overlap = match (a.ip().to_canonical(), b.ip().to_canonical()) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a == b || a.is_unspecified() || b.is_unspecified(),
+        (IpAddr::V6(a), IpAddr::V6(b)) => return a.is_unspecified() || b.is_unspecified(),
+        (IpAddr::V6(v6), _) | (_, IpAddr::V6(v6)) => v6.is_unspecified(),
+    };
+    if !addresses_overlap || (a.is_ipv4() && b.is_ipv4()) {
+        return addresses_overlap;
     }
 
     // The publisher leaves IPV6_V6ONLY at the host default. An unbound socket
@@ -252,4 +262,57 @@ pub(super) fn format_port(port: &PublishedPortSpec) -> String {
         PortProtocol::Udp => "udp",
     };
     format!("{address}:{}/{protocol}", port.guest_port)
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(all(test, feature = "local", feature = "net"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_ipv6_published_ports_follow_socket_default() {
+        for (protocol, other_protocol, kind, socket_protocol) in [
+            (
+                PortProtocol::Tcp,
+                PortProtocol::Udp,
+                Type::STREAM,
+                Protocol::TCP,
+            ),
+            (
+                PortProtocol::Udp,
+                PortProtocol::Tcp,
+                Type::DGRAM,
+                Protocol::UDP,
+            ),
+        ] {
+            let accepts_ipv4 = Socket::new(Domain::IPV6, kind, Some(socket_protocol))
+                .and_then(|socket| socket.only_v6())
+                .is_ok_and(|only_v6| !only_v6);
+            let port = |bind: &str, guest_port, protocol| PublishedPortSpec {
+                host_bind: bind.into(),
+                host_port: 8000,
+                guest_port,
+                protocol,
+            };
+
+            for (left, right, expected) in [
+                ("127.0.0.1", "::ffff:127.0.0.1", accepts_ipv4),
+                ("0.0.0.0", "::ffff:127.0.0.1", accepts_ipv4),
+                ("127.0.0.1", "::ffff:0.0.0.0", accepts_ipv4),
+                ("::ffff:0.0.0.0", "::ffff:127.0.0.1", accepts_ipv4),
+                ("::", "::ffff:127.0.0.1", accepts_ipv4),
+                ("127.0.0.1", "::ffff:127.0.0.2", false),
+                ("::1", "::ffff:0.0.0.0", false),
+            ] {
+                let a = port(left, 80, protocol);
+                let b = port(right, 90, protocol);
+                assert_eq!(ports_overlap(&a, &b), expected, "{left} {right}");
+                assert_eq!(ports_overlap(&b, &a), expected, "{right} {left}");
+                assert!(!ports_overlap(&a, &port(right, 90, other_protocol)));
+            }
+        }
+    }
 }
