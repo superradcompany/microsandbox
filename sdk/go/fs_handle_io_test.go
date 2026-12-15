@@ -3,10 +3,14 @@ package microsandbox
 import (
 	"context"
 	"testing"
+
+	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
 )
 
 func TestFsHandleReadAtClosed(t *testing.T) {
-	var h FsHandle
+	// Keep a live inner handle so the closed flag, not the nil check, is what
+	// rejects the operation.
+	h := FsHandle{inner: new(ffi.FsHandleHandle)}
 	h.closed.Store(true)
 	if _, err := h.ReadAt(context.Background(), 0, nil); !IsKind(err, ErrInvalidHandle) {
 		t.Fatalf("ReadAt = %v, want ErrInvalidHandle", err)
@@ -24,7 +28,9 @@ func TestFsHandleReadAtClosed(t *testing.T) {
 }
 
 func TestFsHandleWriteAtClosed(t *testing.T) {
-	var h FsHandle
+	// Keep a live inner handle so the closed flag, not the nil check, is what
+	// rejects the operation.
+	h := FsHandle{inner: new(ffi.FsHandleHandle)}
 	h.closed.Store(true)
 	if err := h.WriteAt(context.Background(), 0, []byte("x")); !IsKind(err, ErrInvalidHandle) {
 		t.Fatalf("WriteAt = %v, want ErrInvalidHandle", err)
