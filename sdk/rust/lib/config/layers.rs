@@ -94,6 +94,15 @@ impl GlobalConfig {
         Ok(())
     }
 
+    /// Select the operator's deployment profile when one is configured.
+    #[cfg(feature = "local")]
+    pub(crate) fn effective_deployment_profile(
+        &self,
+        requested: DeploymentProfile,
+    ) -> DeploymentProfile {
+        self.deployment_profile.unwrap_or(requested)
+    }
+
     /// Whether SDK host file opens enforce symlink-free traversal.
     ///
     /// Enabled explicitly via `runtime.strict_host_files` or automatically on Unix

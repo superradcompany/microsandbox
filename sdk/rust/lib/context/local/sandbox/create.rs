@@ -75,9 +75,11 @@ use crate::runtime::launch_contract;
 use crate::runtime::protected_state::StoragePreparation;
 use crate::runtime::spawn::DiskReservations;
 use crate::runtime::{ProcessHandle, SpawnMode, acquire_sandbox_lifecycle_guard};
+#[cfg(feature = "net")]
+use crate::sandbox::validation::{parse_image_reference, validate_published_ports};
 use crate::sandbox::{
-    PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxStatus,
-    apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
+    PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxConfigPatch,
+    SandboxStatus, apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
     remove_dir_if_exists, validate_env, validate_guest_workdir, validate_hostname, validate_labels,
     validate_sandbox_name, validate_volume_mounts, validate_workdir,
 };
@@ -241,6 +243,29 @@ impl LocalContext {
                 Self::check_create_target(self.db().await?, name, &self.sandboxes_dir().join(name))
                     .await?;
             }
+            #[cfg(feature = "net")]
+            {
+                // OCI image defaults do not supply published ports.
+                let mut network_options = SandboxConfigPatch::new();
+                network_options.spec.network = options.spec.network.clone();
+                let network = self
+                    .config_sources()
+                    .sandbox_layers()
+                    .options(network_options)
+                    .build()
+                    .spec
+                    .network
+                    .into_config();
+                if let Err(overlap) = validate_published_ports(&network, profile) {
+                    // Keep image syntax and earlier local config diagnostics ahead of the overlap.
+                    parse_image_reference(&oci.reference)?;
+                    builder
+                        .deployment_profile(profile)
+                        .finish_local(&self.inner.config, None)?;
+                    return Err(overlap);
+                }
+            }
+
             let materialization = if matches!(oci.root_disk, Some(RootDisk::Flat { .. })) {
                 RootfsMaterialization::Flat
             } else {
@@ -275,7 +300,7 @@ impl LocalContext {
             &self.inner.config,
             resolved_image
                 .as_ref()
-                .map(|image| crate::SandboxConfigPatch::from_image(&image.pull_result.config)),
+                .map(|image| SandboxConfigPatch::from_image(&image.pull_result.config)),
         )?;
         // Reject caller-supplied msb-managed/ references before any restore staging or catalog work.
         ManagedSecretRefs::verify_create_inputs(&config, config.branch_source.is_some())?;

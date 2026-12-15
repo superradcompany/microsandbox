@@ -1786,7 +1786,15 @@ impl SandboxBuilder {
         ))
         .overlay(image_defaults.unwrap_or_default());
 
-        self.finish_config(Some(backend_config), Some(base), |_| {})
+        let config = self.finish_config(Some(backend_config), Some(base), |_| {})?;
+        #[cfg(feature = "net")]
+        {
+            let profile = backend_config
+                .resolved_config()
+                .effective_deployment_profile(config.spec.deployment_profile);
+            super::validation::validate_published_ports(&config.spec.network, profile)?;
+        }
+        Ok(config)
     }
 
     #[cfg(feature = "cloud")]
@@ -4951,6 +4959,36 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "net")]
+    #[test]
+    fn published_port_overlaps_follow_effective_deployment_profile() {
+        use DeploymentProfile::{MultiTenant, SingleTenant};
+
+        for (requested, operator, allowed) in [
+            (SingleTenant, MultiTenant, true),
+            (MultiTenant, SingleTenant, false),
+        ] {
+            let defaults = GlobalConfigPatch::new().deployment_profile(operator);
+            let backend = BackendConfig::new(defaults, GlobalConfigPatch::new());
+            let result = SandboxBuilder::new("profile-test")
+                .image("alpine")
+                .deployment_profile(requested)
+                .port(8000, 80)
+                .port(8000, 90)
+                .finish_local(&backend, None);
+
+            if allowed {
+                assert_eq!(result.unwrap().spec.network.ports.len(), 2);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_builder_guest_clock_defaults_to_unset_and_records_explicit_policy() {
         let config = SandboxBuilder::new("test")
@@ -6370,6 +6408,29 @@ mod tests {
         assert_eq!(rebuilt.spec.rlimits[1].resource, RlimitResource::Core);
         assert_eq!(rebuilt.spec.rlimits[1].soft, 0);
         assert_eq!(rebuilt.spec.rlimits[1].hard, 0);
+    }
+
+    #[cfg(all(feature = "cloud", feature = "net"))]
+    #[test]
+    fn published_ports_follow_the_creation_destination() {
+        use crate::test_support::{cloud_backend, local_backend};
+
+        let local = local_backend(Default::default());
+        let cloud = cloud_backend("http://127.0.0.1:1", "test-key").unwrap();
+        let builder = SandboxBuilder::for_context(local.clone().into(), "ports")
+            .image("alpine")
+            .port(8000, 80)
+            .port(8000, 90);
+
+        let config = builder.finish_cloud(cloud.config_sources()).unwrap();
+        assert_eq!(config.spec.network.ports.len(), 2);
+
+        let builder = SandboxBuilder::from_config_for_context(cloud.into(), config);
+        let result = builder.finish_local(local.config_sources(), None);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "invalid config: published port 127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"
+        );
     }
 
     #[cfg(feature = "net")]
