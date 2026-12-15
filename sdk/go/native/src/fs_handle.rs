@@ -601,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn dir_limit_maps_absent_to_none_and_zero_to_a_bound() {
+    fn dir_limit_maps_absent_to_none_and_preserves_supplied_zero() {
         assert_eq!(decode_dir_limit(false, 0), None);
         assert_eq!(decode_dir_limit(false, 42), None);
         assert_eq!(decode_dir_limit(true, 0), Some(0));

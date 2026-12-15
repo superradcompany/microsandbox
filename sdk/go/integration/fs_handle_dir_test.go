@@ -15,6 +15,17 @@ func fsDirLimit(value uint32) *uint32 {
 	return &value
 }
 
+// cleanupGuestPath registers a best-effort guest removal that reports failures
+// instead of silently leaving state behind for a later run.
+func cleanupGuestPath(t *testing.T, what string, remove func() error) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := remove(); err != nil {
+			t.Logf("cleanup %s: %v", what, err)
+		}
+	})
+}
+
 // TestFsHandleReadDirBatches walks a directory in small batches and verifies
 // concatenating them yields every entry exactly once.
 func TestFsHandleReadDirBatches(t *testing.T) {
@@ -26,7 +37,7 @@ func TestFsHandleReadDirBatches(t *testing.T) {
 	if err := fs.Mkdir(ctx, dir); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}
-	t.Cleanup(func() { _ = fs.RemoveDir(ctx, dir) })
+	cleanupGuestPath(t, "directory "+dir, func() error { return fs.RemoveDir(ctx, dir) })
 
 	names := []string{"a.txt", "b.txt", "c.txt", "d.txt", "e.txt"}
 	want := make(map[string]bool, len(names))
@@ -85,7 +96,8 @@ func TestFsHandleReadDirBatches(t *testing.T) {
 }
 
 // TestFsHandleReadDirDefaultLimit verifies a nil limit uses the guest default
-// and returns every entry of a small directory in one batch.
+// and eventually returns every entry; the default batch size is not assumed to
+// cover the whole directory at once.
 func TestFsHandleReadDirDefaultLimit(t *testing.T) {
 	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
@@ -95,7 +107,7 @@ func TestFsHandleReadDirDefaultLimit(t *testing.T) {
 	if err := fs.Mkdir(ctx, dir); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}
-	t.Cleanup(func() { _ = fs.RemoveDir(ctx, dir) })
+	cleanupGuestPath(t, "directory "+dir, func() error { return fs.RemoveDir(ctx, dir) })
 
 	names := []string{"one.txt", "two.txt", "three.txt"}
 	for _, name := range names {
@@ -110,35 +122,33 @@ func TestFsHandleReadDirDefaultLimit(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = handle.Close() })
 
-	entries, err := handle.ReadDir(ctx, nil)
-	if err != nil {
-		t.Fatalf("ReadDir: %v", err)
+	seen := make(map[string]int, len(names))
+	for {
+		entries, err := handle.ReadDir(ctx, nil)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		if len(entries) == 0 {
+			break
+		}
+		for _, entry := range entries {
+			seen[entry.Path]++
+		}
 	}
-	if len(entries) != len(names) {
-		t.Fatalf("ReadDir(nil) returned %d entries, want %d: %v", len(entries), len(names), entries)
-	}
-	seen := make(map[string]bool, len(entries))
-	for _, entry := range entries {
-		seen[entry.Path] = true
+	if len(seen) != len(names) {
+		t.Errorf("saw %d distinct entries, want %d: %v", len(seen), len(names), seen)
 	}
 	for _, name := range names {
 		path := dir + "/" + name
-		if !seen[path] {
-			t.Errorf("entry %q missing from the default-limit batch: %v", path, entries)
+		if seen[path] != 1 {
+			t.Errorf("entry %q observed %d times, want exactly once", path, seen[path])
 		}
-	}
-
-	empty, err := handle.ReadDir(ctx, nil)
-	if err != nil {
-		t.Fatalf("final ReadDir: %v", err)
-	}
-	if len(empty) != 0 {
-		t.Errorf("final ReadDir returned %d entries, want 0", len(empty))
 	}
 }
 
 // TestFsHandleReadDirEmpty verifies an empty directory returns no entries for
-// both the default and an explicit limit.
+// both the default and an explicit limit. Each case opens a fresh handle so
+// the explicit-limit read does not run on an exhausted cursor.
 func TestFsHandleReadDirEmpty(t *testing.T) {
 	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
@@ -148,22 +158,31 @@ func TestFsHandleReadDirEmpty(t *testing.T) {
 	if err := fs.Mkdir(ctx, dir); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}
-	t.Cleanup(func() { _ = fs.RemoveDir(ctx, dir) })
+	cleanupGuestPath(t, "directory "+dir, func() error { return fs.RemoveDir(ctx, dir) })
 
-	handle, err := fs.OpenDir(ctx, dir)
-	if err != nil {
-		t.Fatalf("OpenDir: %v", err)
+	cases := []struct {
+		name  string
+		limit *uint32
+	}{
+		{name: "default limit", limit: nil},
+		{name: "explicit limit", limit: fsDirLimit(4)},
 	}
-	t.Cleanup(func() { _ = handle.Close() })
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handle, err := fs.OpenDir(ctx, dir)
+			if err != nil {
+				t.Fatalf("OpenDir: %v", err)
+			}
+			t.Cleanup(func() { _ = handle.Close() })
 
-	for _, limit := range []*uint32{nil, fsDirLimit(4)} {
-		entries, err := handle.ReadDir(ctx, limit)
-		if err != nil {
-			t.Fatalf("ReadDir(%v): %v", limit, err)
-		}
-		if len(entries) != 0 {
-			t.Errorf("ReadDir(%v) returned %d entries, want 0", limit, len(entries))
-		}
+			entries, err := handle.ReadDir(ctx, tc.limit)
+			if err != nil {
+				t.Fatalf("ReadDir: %v", err)
+			}
+			if len(entries) != 0 {
+				t.Errorf("ReadDir returned %d entries, want 0", len(entries))
+			}
+		})
 	}
 }
 
@@ -178,6 +197,7 @@ func TestFsHandleReadDirFileHandleError(t *testing.T) {
 	if err := fs.WriteString(ctx, path, "not a directory"); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
+	cleanupGuestPath(t, "file "+path, func() error { return fs.Remove(ctx, path) })
 
 	handle, err := fs.OpenFile(ctx, path, microsandbox.FsOpenOptions{Read: true})
 	if err != nil {
@@ -204,7 +224,7 @@ func TestFsHandleReadDirMetadata(t *testing.T) {
 	if err := fs.Mkdir(ctx, dir); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}
-	t.Cleanup(func() { _ = fs.RemoveDir(ctx, dir) })
+	cleanupGuestPath(t, "directory "+dir, func() error { return fs.RemoveDir(ctx, dir) })
 	if err := fs.WriteString(ctx, dir+"/file.txt", "directory handle metadata"); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
@@ -218,9 +238,18 @@ func TestFsHandleReadDirMetadata(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = handle.Close() })
 
-	entries, err := handle.ReadDir(ctx, nil)
-	if err != nil {
-		t.Fatalf("ReadDir: %v", err)
+	// A nil limit uses the guest default, whose batch size is not assumed to
+	// cover the whole directory, so accumulate until an exhausted batch.
+	var entries []microsandbox.FsEntry
+	for {
+		batch, err := handle.ReadDir(ctx, nil)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		entries = append(entries, batch...)
 	}
 	var fileEntry, linkEntry *microsandbox.FsEntry
 	for i := range entries {
@@ -243,12 +272,12 @@ func TestFsHandleReadDirMetadata(t *testing.T) {
 	if fileEntry.Mode == 0 {
 		t.Error("file mode = 0; the guest should report permission bits")
 	}
+	if fileEntry.UID != 0 || fileEntry.GID != 0 {
+		t.Errorf("file ownership = %d:%d, want 0:0 for a root-owned file", fileEntry.UID, fileEntry.GID)
+	}
 	if fileEntry.ModTime.IsZero() || fileEntry.AccessTime.IsZero() {
 		t.Errorf("file times = %v / %v; want guest timestamps", fileEntry.ModTime, fileEntry.AccessTime)
 	}
-	// Root-owned files report 0; the values must still decode without error.
-	_ = fileEntry.UID
-	_ = fileEntry.GID
 	if linkEntry.Kind != microsandbox.FsEntryKindSymlink {
 		t.Errorf("link kind = %q, want %q", linkEntry.Kind, microsandbox.FsEntryKindSymlink)
 	}
