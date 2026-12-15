@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::io;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
@@ -12,7 +13,7 @@ use std::time::Instant;
 use bytes::BytesMut;
 use chrono::Utc;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::time::{self, Duration};
 
 use microsandbox_protocol::bootstrap::GuestBootstrap;
@@ -43,7 +44,7 @@ use microsandbox_protocol::heartbeat::{ActivityCounters, Heartbeat};
 use microsandbox_protocol::init_observation::InitObservation;
 use microsandbox_protocol::message::{FRAME_HEADER_SIZE, Message, MessageType};
 use microsandbox_protocol::restore_transport::{
-    GuestReady, GuestThaw as WorkloadThaw, GuestThawMode as WorkloadThawMode,
+    ActiveHostShareRefs, GuestReady, GuestThaw as WorkloadThaw, GuestThawMode as WorkloadThawMode,
 };
 use microsandbox_protocol::tcp::{TcpClose, TcpConnect, TcpData, TcpEof, TcpFailed};
 use microsandbox_protocol::transport::{
@@ -270,12 +271,12 @@ struct BulkCleanupCache {
 /// Acknowledgement after the scheduler has applied a lifecycle command.
 enum BulkOutputCleanup {
     Park {
-        completion: tokio::sync::oneshot::Sender<u64>,
+        completion: oneshot::Sender<u64>,
         wire_bytes: u64,
     },
-    Ack(tokio::sync::oneshot::Sender<()>),
+    Ack(oneshot::Sender<()>),
     ReplacePort {
-        completion: tokio::sync::oneshot::Sender<Result<(), String>>,
+        completion: oneshot::Sender<Result<(), String>>,
         result: Result<(), String>,
     },
 }
@@ -522,7 +523,7 @@ pub async fn run(
 
     // A single AsyncFd tracks both readable and writable readiness.
     // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
-    let mut async_port = unsafe { AsyncFd::register(port_file) }.map_err(std::io::Error::from)?;
+    let mut async_port = unsafe { AsyncFd::register(port_file) }.map_err(io::Error::from)?;
 
     // A combined port carries full raw records; a dual-port control stream does not. Size the
     // allocation from the selected topology so combined throughput does not pay four reads per
@@ -1702,7 +1703,7 @@ async fn bulk_writer_task(
 ) -> AgentdResult<()> {
     let _close_guard = cleanup.close_guard();
     // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
-    let mut async_port = unsafe { AsyncFd::register(file) }.map_err(std::io::Error::from)?;
+    let mut async_port = unsafe { AsyncFd::register(file) }.map_err(io::Error::from)?;
     let mut generation = 0;
     let mut flows = HashMap::<BulkFlowKey, BulkWriteFlow>::new();
     let mut active = VecDeque::<BulkFlowKey>::new();
@@ -2198,7 +2199,7 @@ pub fn open_control_port(backend: &dyn GuestBackend) -> AgentdResult<File> {
     backend.open_control_port()
 }
 
-fn control_socket_disconnected(fd: std::os::fd::RawFd) -> bool {
+fn control_socket_disconnected(fd: RawFd) -> bool {
     let mut byte = [0u8; 1];
     // SAFETY: Non-blocking peek of 1 byte on an open control socket fd.
     let rc = unsafe {
@@ -2213,19 +2214,19 @@ fn control_socket_disconnected(fd: std::os::fd::RawFd) -> bool {
         return true;
     }
     if rc < 0 {
-        let err = std::io::Error::last_os_error();
+        let err = io::Error::last_os_error();
         return is_control_reset_error(&err);
     }
     false
 }
 
-fn is_control_reset_error(err: &std::io::Error) -> bool {
+fn is_control_reset_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
-        std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::NotConnected
-            | std::io::ErrorKind::ConnectionAborted
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::ConnectionAborted
     ) || matches!(
         err.raw_os_error(),
         Some(libc::ECONNRESET | libc::EPIPE | libc::ENOTCONN | libc::ESHUTDOWN)
@@ -2331,7 +2332,7 @@ async fn reconnect_control_port(
     let new_file = backend.open_control_port()?;
     set_nonblocking(new_file.as_raw_fd())?;
     // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
-    let new_port = unsafe { AsyncFd::register(new_file) }.map_err(std::io::Error::from)?;
+    let new_port = unsafe { AsyncFd::register(new_file) }.map_err(io::Error::from)?;
 
     // A worker that retained the mount connections also restored their fids.
     // Detaching would strand open descriptions on the old superblock.
@@ -3421,7 +3422,7 @@ async fn handle_message_with_charge(
                         };
                         let active_host_shares = if state.preserves_host_shares {
                             let observed = time::timeout(
-                                std::time::Duration::from_secs(5),
+                                Duration::from_secs(5),
                                 tokio::task::spawn_blocking(|| {
                                     crate::mount_checkpoint::drop_unreferenced_dcache();
                                     crate::mount_checkpoint::observe_active_p9_references()
@@ -3431,11 +3432,9 @@ async fn handle_message_with_charge(
                             .ok()
                             .and_then(Result::ok)
                             .and_then(Result::ok);
-                            Some(observed.unwrap_or_else(|| {
-                                microsandbox_protocol::restore_transport::ActiveHostShareRefs {
-                                    observation_failed: true,
-                                    ..Default::default()
-                                }
+                            Some(observed.unwrap_or_else(|| ActiveHostShareRefs {
+                                observation_failed: true,
+                                ..Default::default()
                             }))
                         } else {
                             None

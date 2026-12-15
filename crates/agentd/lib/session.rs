@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString};
+use std::fs::File;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -316,7 +317,7 @@ pub enum BulkOutputCommand {
     /// (such as restoring or branching a `wasm` sandbox whose `kwvsock` stream reset).
     ReplacePort {
         /// Newly opened non-blocking bulk stream descriptor.
-        file: std::fs::File,
+        file: File,
         /// Resolves once the new descriptor is registered with the scheduler.
         completion: oneshot::Sender<Result<(), String>>,
     },
@@ -782,7 +783,7 @@ impl SessionOutputSender {
     }
 
     /// Replace the dedicated bulk writer descriptor after a transport reset.
-    pub(crate) async fn replace_bulk_port(&self, file: std::fs::File) -> Result<(), String> {
+    pub(crate) async fn replace_bulk_port(&self, file: File) -> Result<(), String> {
         let Some(commands) = &self.bulk_command_tx else {
             return Ok(());
         };

@@ -5,7 +5,13 @@ use std::sync::{
     atomic::{AtomicPtr, Ordering},
 };
 
+#[cfg(not(feature = "local"))]
+use crate::MicrosandboxError;
+
 use super::Context;
+#[cfg(feature = "local")]
+use super::LocalContext;
+use super::misconfigured::ConfigurationErrorBackend;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -43,19 +49,15 @@ pub fn default_local_context() -> Arc<dyn Context> {
             }
         }
         #[cfg(feature = "local")]
-        let context = super::LocalContext::lazy()
+        let context = LocalContext::lazy()
             .map(|local| local.clone_shared())
-            .unwrap_or_else(|error| {
-                Arc::new(super::misconfigured::ConfigurationErrorBackend::new(error))
-            });
+            .unwrap_or_else(|error| Arc::new(ConfigurationErrorBackend::new(error)));
         #[cfg(not(feature = "local"))]
-        let context: Arc<dyn Context> = Arc::new(
-            super::misconfigured::ConfigurationErrorBackend::new(
-                crate::MicrosandboxError::InvalidConfig(
-                    "default-local operations require the local provider; select a RemoteContext explicitly".into(),
-                ),
+        let context: Arc<dyn Context> = Arc::new(ConfigurationErrorBackend::new(
+            MicrosandboxError::InvalidConfig(
+                "default-local operations require the local provider; select a RemoteContext explicitly".into(),
             ),
-        );
+        ));
         let candidate = Box::into_raw(Box::new(ProcessContext { pid, context }));
         match DEFAULT_LOCAL.compare_exchange(
             current,

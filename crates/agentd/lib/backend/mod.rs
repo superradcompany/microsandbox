@@ -13,6 +13,7 @@ mod libkrun;
 mod unkernel;
 
 use std::fs::{self, File};
+use std::io;
 use std::time::Duration;
 
 use microsandbox_protocol::{
@@ -163,7 +164,7 @@ impl Default for UnkernelConfig {
 pub fn detect() -> AgentdResult<Box<dyn GuestBackend>> {
     let cmdline = match fs::read_to_string(PROC_CMDLINE_PATH) {
         Ok(contents) => contents,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
         Err(err) => {
             return Err(AgentdError::Init(format!(
                 "failed to read {PROC_CMDLINE_PATH}: {err}"
@@ -267,6 +268,8 @@ pub use unkernel::UnkernelBackend;
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
@@ -283,7 +286,7 @@ mod tests {
         assert_eq!(backend.name(), "wasm");
         assert_eq!(
             backend.supports_ipv6(),
-            std::path::Path::new("/proc/net/if_inet6").exists()
+            Path::new("/proc/net/if_inet6").exists()
         );
         assert!(!backend.require_mac_config());
     }

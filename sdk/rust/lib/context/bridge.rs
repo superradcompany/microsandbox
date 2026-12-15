@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::sandbox::{LogStream, MetricsStream, SandboxRecordPage};
-use super::{Context, ContextKind, SandboxOps, ServiceOps, SnapshotOps, VolumeOps};
+use super::{
+    Context, ContextKind, SandboxOps, ServiceOps, SnapshotOps, VolumeLocalState, VolumeOps,
+};
 use crate::agent::AgentClient;
 use crate::error::{Operation, UnsupportedReason};
 use crate::logs::{BootError, LogEntry, LogOptions, LogSource, LogStreamOptions};
@@ -1051,7 +1053,7 @@ fn volume_from_json(backend: Arc<dyn Context>, default_name: &str, value: &Value
         }
     }
     let created_at = parse_timestamp(value.get("createdAt"));
-    let local = super::VolumeLocalState {
+    let local = VolumeLocalState {
         db_id: 0,
         path: PathBuf::new(),
         quota_mib,

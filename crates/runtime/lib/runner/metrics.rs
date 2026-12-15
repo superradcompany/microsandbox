@@ -10,7 +10,9 @@ use std::num::NonZero;
 use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use microsandbox_metrics::{GuestMemoryObservation, MetricsError, MetricsSlotWriter, SampleWrite};
@@ -134,11 +136,11 @@ pub struct UnkernelMetricsSamplerSpec {
     /// Configured vCPU ceiling; CPU readings are clamped to `max_cpus * 100`.
     pub max_cpus: u8,
     /// Configured guest memory limit in bytes (updated live on soft memory resize).
-    pub memory_limit_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub memory_limit_bytes: Arc<AtomicU64>,
     /// Optional runtime network byte counters.
     pub network_metrics: Option<Box<dyn NetworkMetrics>>,
     /// Host path of the writable upper image, when one exists.
-    pub upper_host_path: Option<std::path::PathBuf>,
+    pub upper_host_path: Option<PathBuf>,
 }
 
 /// One host-side resource snapshot of an external `unkernel` worker process.
@@ -293,7 +295,7 @@ pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
         &writer,
         None,
         previous.sample,
-        memory_limit_bytes.load(std::sync::atomic::Ordering::Acquire),
+        memory_limit_bytes.load(Ordering::Acquire),
         network_metrics.as_deref(),
         upper_host_path,
     ) {
@@ -357,7 +359,7 @@ pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
             &writer,
             cpu_percent,
             current.sample,
-            memory_limit_bytes.load(std::sync::atomic::Ordering::Acquire),
+            memory_limit_bytes.load(Ordering::Acquire),
             network_metrics.as_deref(),
             upper_host_path,
         ) {

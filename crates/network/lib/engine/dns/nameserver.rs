@@ -2,6 +2,8 @@
 
 #[cfg(not(windows))]
 use std::ffi::CString;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 #[cfg(not(windows))]
 use std::net::{IpAddr, Ipv6Addr, SocketAddrV6};
@@ -90,8 +92,8 @@ pub(crate) async fn read_host_dns_servers() -> std::io::Result<Vec<SocketAddr>> 
         Ok(servers) if !servers.is_empty() => Ok(servers),
         #[cfg(any(target_os = "ios", target_os = "android"))]
         Ok(_) | Err(_) => Ok(vec![
-            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT),
-            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)), DNS_PORT),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), DNS_PORT),
         ]),
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         other => other,

@@ -10,6 +10,7 @@ use super::{
     HostPlacement, TrampolineRootfsGuard, VmBuildOutput, VmBuildRuntime, VmConfig, build_vm,
 };
 use crate::RuntimeResult;
+use crate::backend::VmBackendKind;
 use crate::ipc::acquire_lifecycle_guard;
 use crate::launch::{CheckpointRestoreConfig, FileMountConfig};
 
@@ -180,7 +181,7 @@ fn build(config: &mut Config) -> RuntimeResult<VmBuildOutput> {
 fn config(directory: &Path) -> Config {
     crate::checkpoint::layout::initialize_new(&directory.join("runtime")).unwrap();
     Config {
-        backend: crate::backend::VmBackendKind::Libkrun,
+        backend: VmBackendKind::Libkrun,
         agent_transport: AgentTransportProfile::Combined,
         sandbox_name: "custom-backends".into(),
         retention_source: None,

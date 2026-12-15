@@ -150,6 +150,8 @@ mod linux {
     };
     use crate::error::{AgentdError, AgentdResult};
 
+    use super::HostShareMounts;
+
     const UPPER_METRICS_PATH: &str = "/sys/kernel/msb_metrics/upper_path";
     const UPPER_METRICS_REGISTER_ATTEMPTS: usize = 100;
     const UPPER_METRICS_REGISTER_RETRY: Duration = Duration::from_millis(10);
@@ -316,7 +318,7 @@ mod linux {
     /// Lazily detach and remount `/.msb`, host directory shares, and single-file shares.
     pub fn remount_host_shares(
         backend: &dyn GuestBackend,
-        shares: &super::HostShareMounts,
+        shares: &HostShareMounts,
     ) -> AgentdResult<()> {
         // Detach user shares deepest-first so nested mounts detach cleanly before parents.
         let mut detach_paths: Vec<(usize, String)> = shares

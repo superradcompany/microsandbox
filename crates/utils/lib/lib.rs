@@ -18,6 +18,8 @@ pub mod ttl_reverse_index;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod wake_pipe;
 
+use std::path::PathBuf;
+
 //--------------------------------------------------------------------------------------------------
 // Constants: Directory Layout
 //--------------------------------------------------------------------------------------------------
@@ -177,15 +179,15 @@ pub fn resolve_home() -> std::path::PathBuf {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if let Some(path) = std::env::var_os("MSB_HOME").filter(|path| !path.is_empty()) {
-            return std::path::PathBuf::from(path);
+            return PathBuf::from(path);
         }
         dirs::home_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .unwrap_or_else(|| PathBuf::from("."))
             .join(BASE_DIR_NAME)
     }
     #[cfg(target_arch = "wasm32")]
     {
-        std::path::PathBuf::from(".").join(BASE_DIR_NAME)
+        PathBuf::from(".").join(BASE_DIR_NAME)
     }
 }
 

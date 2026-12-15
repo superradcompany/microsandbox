@@ -18,7 +18,7 @@ use super::dispatch::{
     Budget, CONNECTION_BYTES, Dispatcher, Input, Job, Lease, Outgoing, REPLY_BYTES, framed_reply,
     invalid, reply_bytes,
 };
-use super::handler::{ControlContext, Reply};
+use super::handler::{ControlContext, Handler, Reply};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -62,7 +62,7 @@ pub fn spawn_control_listener(socket_path: PathBuf, context: ControlContext) -> 
 #[cfg(unix)]
 pub(crate) fn spawn_control_listener_with_handler(
     socket_path: PathBuf,
-    handler: Arc<dyn super::handler::Handler>,
+    handler: Arc<dyn Handler>,
 ) -> io::Result<()> {
     let _ = std::fs::remove_file(&socket_path);
     let listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
@@ -101,7 +101,7 @@ pub fn spawn_control_listener(pipe_name: PathBuf, context: ControlContext) -> io
 #[cfg(windows)]
 pub(crate) fn spawn_control_listener_with_handler(
     pipe_name: PathBuf,
-    handler: Arc<dyn super::handler::Handler>,
+    handler: Arc<dyn Handler>,
 ) -> io::Result<()> {
     use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
 

@@ -1,5 +1,6 @@
 //! `msb self runtime` subcommands for managing installed local VM runtimes.
 
+use std::env;
 use std::path::Path;
 
 use clap::{Args, Subcommand, ValueEnum};
@@ -173,7 +174,7 @@ pub fn installed_wasm_mode(base_dir: &Path) -> Option<WasmInstallMode> {
 pub fn is_libkrunfw_installed(base_dir: &Path) -> bool {
     let lib_dir = base_dir.join(microsandbox_utils::LIB_SUBDIR);
     lib_dir
-        .join(microsandbox_utils::libkrunfw_filename(std::env::consts::OS))
+        .join(microsandbox_utils::libkrunfw_filename(env::consts::OS))
         .is_file()
 }
 
@@ -512,7 +513,7 @@ mod tests {
         let lib_path = dir
             .path()
             .join(microsandbox_utils::LIB_SUBDIR)
-            .join(microsandbox_utils::libkrunfw_filename(std::env::consts::OS));
+            .join(microsandbox_utils::libkrunfw_filename(env::consts::OS));
         std::fs::create_dir_all(lib_path.parent().unwrap()).unwrap();
         std::fs::write(&lib_path, "lib").unwrap();
         assert!(is_libkrunfw_installed(dir.path()));

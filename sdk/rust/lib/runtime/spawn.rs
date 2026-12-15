@@ -19,7 +19,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::File,
-    io::{Seek, SeekFrom, Write as IoWrite},
+    io::{self, Seek, SeekFrom, Write as IoWrite},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -67,6 +67,8 @@ use microsandbox_runtime::vm::{MetricsSlotHandoff, StartupCommand};
 use microsandbox_types::DeploymentProfile;
 use microsandbox_types::{CommandResolutionError, SandboxLogLevel, resolve_default_command};
 use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
+
+use crate::setup::{ENV_RUNTIME, ENV_VM_BACKEND};
 
 use super::lifecycle::acquire_sandbox_lifecycle_guard;
 #[cfg(feature = "net")]
@@ -728,13 +730,13 @@ impl LocalContext {
 
         // Pin the child runtime's VMM backend to this sandbox's persisted backend so
         // starts and restarts are unaffected by ambient shell environment variables.
-        cmd.env_remove(crate::setup::ENV_RUNTIME);
-        cmd.env_remove(crate::setup::ENV_VM_BACKEND);
+        cmd.env_remove(ENV_RUNTIME);
+        cmd.env_remove(ENV_VM_BACKEND);
         if config.storage_reader.is_none()
             && let Some(backend) = config.vm_backend.as_deref()
         {
-            cmd.env(crate::setup::ENV_RUNTIME, backend);
-            cmd.env(crate::setup::ENV_VM_BACKEND, backend);
+            cmd.env(ENV_RUNTIME, backend);
+            cmd.env(ENV_VM_BACKEND, backend);
         }
 
         // Prevent the sandbox process from inheriting the parent's terminal on
@@ -763,7 +765,7 @@ impl LocalContext {
                     if startup_write_fd.is_some() {
                         detach_from_launcher_session()?;
                     } else if libc::setpgid(0, 0) < 0 {
-                        return Err(std::io::Error::last_os_error());
+                        return Err(io::Error::last_os_error());
                     }
 
                     let mut config_mapping =
@@ -3218,13 +3220,14 @@ fn sandbox_log_level_cli_flag(level: SandboxLogLevel) -> &'static str {
 mod tests {
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
+    use std::io;
     #[cfg(target_os = "linux")]
     use std::num::NonZero;
     #[cfg(unix)]
     use std::os::fd::AsRawFd;
     use std::path::{Path, PathBuf};
     #[cfg(windows)]
-    use std::{env, io, process::Stdio, ptr, time::Duration};
+    use std::{env, process::Stdio, ptr, time::Duration};
 
     use microsandbox_protocol::{
         bootstrap::{BootstrapBlockRoot, BootstrapEnvVar, BootstrapMountFlags},
@@ -3692,7 +3695,7 @@ mod tests {
                     let source = match destination {
                         Some(fd) => {
                             if libc::dup2(selected_fd, fd) < 0 {
-                                return Err(std::io::Error::last_os_error());
+                                return Err(io::Error::last_os_error());
                             }
                             fd
                         }
@@ -3835,7 +3838,7 @@ mod tests {
                     for (fd, saved) in fds.iter().zip(saved.iter_mut()) {
                         *saved = libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 100);
                         if *saved < 0 {
-                            return Err(std::io::Error::last_os_error());
+                            return Err(io::Error::last_os_error());
                         }
                     }
                 }
@@ -3843,7 +3846,7 @@ mod tests {
                     if libc::dup2(*source, slot) < 0
                         || libc::fcntl(slot, libc::F_SETFD, libc::FD_CLOEXEC) < 0
                     {
-                        return Err(std::io::Error::last_os_error());
+                        return Err(io::Error::last_os_error());
                     }
                 }
                 let mut next_spare_fd = microsandbox_runtime::vm::LIFECYCLE_LOCK_FD + 1;

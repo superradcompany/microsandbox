@@ -113,7 +113,11 @@ use microsandbox_image::progress_channel;
 
 #[cfg(feature = "local")]
 use crate::context::local::creation::{CreationStorage, RemovalMode};
-use crate::{MicrosandboxResult, agent::AgentClient, context::sandbox::SandboxIdentity};
+use crate::{
+    MicrosandboxResult,
+    agent::AgentClient,
+    context::{Context, SandboxInner, SandboxRemoteState, sandbox::SandboxIdentity},
+};
 #[cfg(feature = "local")]
 use crate::{
     context::LocalContext,
@@ -332,7 +336,7 @@ pub struct SandboxPage {
 /// Per the SDK local-cloud parity plan (D6.4) `Sandbox` is a single type
 /// regardless of backend. It holds an [`Arc<dyn Context>`](crate::context::Context)
 /// to route lifecycle ops through, and a backend-private
-/// [`SandboxInner`](crate::context::SandboxInner) enum carrying variant-specific
+/// [`SandboxInner`] enum carrying variant-specific
 /// state. Users reach variant data via [`Sandbox::local_state`] / [`Sandbox::remote_state`].
 #[derive(Clone)]
 #[must_use = "Retain the Sandbox; discarding an owning result may trigger shutdown"]
@@ -653,22 +657,20 @@ impl Sandbox {
 
     /// Build an outer `Sandbox` from bridge-backed portable state.
     pub(crate) fn from_bridge(
-        backend: Arc<dyn crate::context::Context>,
+        backend: Arc<dyn Context>,
         db_id: i32,
         id: String,
         config: SandboxConfig,
         created_at: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let identity = SandboxIdentity::Local(db_id);
-        let remote = crate::context::SandboxRemoteState {
+        let remote = SandboxRemoteState {
             id,
             org_id: String::new(),
             created_at,
         };
-        let session = state::RuntimeSession::new(
-            crate::context::SandboxInner::Cloud(Arc::new(remote)),
-            config.clone(),
-        );
+        let session =
+            state::RuntimeSession::new(SandboxInner::Cloud(Arc::new(remote)), config.clone());
         Self {
             backend,
             identity,

@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn native_network_session_e2e_l2_tcp_secrets_rotation_and_rate_limit() {
         use std::collections::VecDeque;
-        use std::io::{Read, Write};
+        use std::io::{self, Read, Write};
         use std::net::{Ipv4Addr, TcpListener};
         use std::time::{Duration as StdDuration, Instant};
 
@@ -528,7 +528,7 @@ mod tests {
                             );
                         }
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(StdDuration::from_millis(5));
                     }
                     Err(_) => break,

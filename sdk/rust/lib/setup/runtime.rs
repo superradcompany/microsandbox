@@ -1,7 +1,7 @@
 //! Paired resolution and installation of the host runtime.
 
 use std::{
-    fs,
+    env, fs,
     path::{Component, Path, PathBuf},
 };
 
@@ -306,8 +306,8 @@ pub async fn install_runtime(
         InstallSource::ReleaseDownload => {
             let url = microsandbox_utils::bundle_download_url(
                 &options.version,
-                std::env::consts::ARCH,
-                std::env::consts::OS,
+                env::consts::ARCH,
+                env::consts::OS,
             );
             tracing::info!(version = %options.version, %url, "downloading microsandbox runtime");
             download_bytes(&url).await?
@@ -377,11 +377,8 @@ pub async fn install_msb_binary(
     config: &GlobalConfig,
     version: &str,
 ) -> MicrosandboxResult<PathBuf> {
-    let url = microsandbox_utils::msb_binary_download_url(
-        version,
-        std::env::consts::ARCH,
-        std::env::consts::OS,
-    );
+    let url =
+        microsandbox_utils::msb_binary_download_url(version, env::consts::ARCH, env::consts::OS);
     let asset_name = asset_name_from_url(&url).to_string();
     let expected_sha256 = fetch_release_checksum(version, &asset_name).await?;
     let bytes = download_bytes(&url).await?;
@@ -396,11 +393,8 @@ pub async fn install_libkrun_runtime(
     config: &GlobalConfig,
     version: &str,
 ) -> MicrosandboxResult<PathBuf> {
-    let url = microsandbox_utils::libkrunfw_download_url(
-        version,
-        std::env::consts::ARCH,
-        std::env::consts::OS,
-    );
+    let url =
+        microsandbox_utils::libkrunfw_download_url(version, env::consts::ARCH, env::consts::OS);
     let asset_name = asset_name_from_url(&url).to_string();
     let expected_sha256 = fetch_release_checksum(version, &asset_name).await?;
     let bytes = download_bytes(&url).await?;
@@ -427,7 +421,7 @@ pub async fn install_wasm_runtime(
             microsandbox_utils::wasm_bundle_download_url(version, "linux")
         }
         WasmInstallMode::Standalone => {
-            let target_os = match std::env::consts::OS {
+            let target_os = match env::consts::OS {
                 "macos" => "darwin",
                 "windows" => "windows",
                 _ => "linux",
@@ -436,7 +430,7 @@ pub async fn install_wasm_runtime(
                 "https://github.com/{}/{}/releases/download/v{version}/msb-wasm-worker-{target_os}-{}.tar.gz",
                 microsandbox_utils::GITHUB_ORG,
                 microsandbox_utils::MICROSANDBOX_REPO,
-                std::env::consts::ARCH,
+                env::consts::ARCH,
             )
         }
         WasmInstallMode::Auto => unreachable!("resolved above"),
@@ -706,13 +700,11 @@ fn runtime_in_home(config: &GlobalConfig) -> ResolvedRuntime {
         msb_path: config
             .home()
             .join(BIN_SUBDIR)
-            .join(microsandbox_utils::msb_binary_filename(
-                std::env::consts::OS,
-            )),
+            .join(microsandbox_utils::msb_binary_filename(env::consts::OS)),
         libkrunfw_path: config
             .home()
             .join(LIB_SUBDIR)
-            .join(microsandbox_utils::libkrunfw_filename(std::env::consts::OS)),
+            .join(microsandbox_utils::libkrunfw_filename(env::consts::OS)),
         origin: RuntimeOrigin::Home,
     }
 }
@@ -721,7 +713,7 @@ fn adjacent_library(msb: &Path) -> Option<PathBuf> {
     // Installers expose msb through symlinks (for example ~/.local/bin/msb).
     // Discover the matching firmware beside the executable, not the launcher link.
     let msb = msb.canonicalize().ok()?;
-    let filename = microsandbox_utils::libkrunfw_filename(std::env::consts::OS);
+    let filename = microsandbox_utils::libkrunfw_filename(env::consts::OS);
     let parent = msb.parent()?;
     [
         parent.join(&filename),
@@ -732,10 +724,8 @@ fn adjacent_library(msb: &Path) -> Option<PathBuf> {
 }
 
 fn install_directory(config: &GlobalConfig, source: &Path, force: bool) -> MicrosandboxResult<()> {
-    let msb = source.join(microsandbox_utils::msb_binary_filename(
-        std::env::consts::OS,
-    ));
-    let library = source.join(microsandbox_utils::libkrunfw_filename(std::env::consts::OS));
+    let msb = source.join(microsandbox_utils::msb_binary_filename(env::consts::OS));
+    let library = source.join(microsandbox_utils::libkrunfw_filename(env::consts::OS));
     if pair_presence(&msb, &library) != PairPresence::Complete {
         return Err(MicrosandboxError::RuntimeIncomplete(format!(
             "directory must contain both {} and {}",
@@ -758,12 +748,12 @@ fn install_archive_bytes(
         let stage = tempfile::Builder::new()
             .prefix(".runtime-stage-")
             .tempdir_in(&home)?;
-        let staged_msb = stage.path().join(microsandbox_utils::msb_binary_filename(
-            std::env::consts::OS,
-        ));
+        let staged_msb = stage
+            .path()
+            .join(microsandbox_utils::msb_binary_filename(env::consts::OS));
         let mut staged_library = stage
             .path()
-            .join(microsandbox_utils::libkrunfw_filename(std::env::consts::OS));
+            .join(microsandbox_utils::libkrunfw_filename(env::consts::OS));
 
         let decoder = GzDecoder::new(std::io::Cursor::new(bytes));
         let mut archive = Archive::new(decoder);
@@ -1260,7 +1250,7 @@ mod tests {
         // Cover the installer's command alias and relative symlink chains too.
         std::os::unix::fs::symlink("msb", msb.with_file_name("microsandbox")).unwrap();
         std::os::unix::fs::symlink("../../runtime/bin/microsandbox", &link).unwrap();
-        let unrelated = link_dir.join(microsandbox_utils::libkrunfw_filename(std::env::consts::OS));
+        let unrelated = link_dir.join(microsandbox_utils::libkrunfw_filename(env::consts::OS));
         fs::write(&unrelated, b"unrelated firmware").unwrap();
 
         for flat_layout in [false, true] {
@@ -1482,12 +1472,10 @@ mod tests {
         let home = temp.path().join("absent");
         let expected_msb = home
             .join(BIN_SUBDIR)
-            .join(microsandbox_utils::msb_binary_filename(
-                std::env::consts::OS,
-            ));
+            .join(microsandbox_utils::msb_binary_filename(env::consts::OS));
         let expected_library = home
             .join(LIB_SUBDIR)
-            .join(microsandbox_utils::libkrunfw_filename(std::env::consts::OS));
+            .join(microsandbox_utils::libkrunfw_filename(env::consts::OS));
         let config = GlobalConfig {
             home: Some(home),
             ..Default::default()
@@ -1523,8 +1511,8 @@ mod tests {
     async fn directory_install_publishes_the_complete_pair() {
         let source = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let msb_name = microsandbox_utils::msb_binary_filename(std::env::consts::OS);
-        let library_name = microsandbox_utils::libkrunfw_filename(std::env::consts::OS);
+        let msb_name = microsandbox_utils::msb_binary_filename(env::consts::OS);
+        let library_name = microsandbox_utils::libkrunfw_filename(env::consts::OS);
         fs::write(source.path().join(&msb_name), b"msb").unwrap();
         fs::write(source.path().join(&library_name), b"libkrunfw").unwrap();
         let config = GlobalConfig {
@@ -1556,8 +1544,8 @@ mod tests {
     async fn forced_directory_install_replaces_both_files() {
         let source = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let msb_name = microsandbox_utils::msb_binary_filename(std::env::consts::OS);
-        let library_name = microsandbox_utils::libkrunfw_filename(std::env::consts::OS);
+        let msb_name = microsandbox_utils::msb_binary_filename(env::consts::OS);
+        let library_name = microsandbox_utils::libkrunfw_filename(env::consts::OS);
         fs::create_dir_all(home.path().join(BIN_SUBDIR)).unwrap();
         fs::create_dir_all(home.path().join(LIB_SUBDIR)).unwrap();
         fs::write(home.path().join(BIN_SUBDIR).join(&msb_name), b"old-msb").unwrap();
@@ -1672,8 +1660,8 @@ mod tests {
             home: Some(home.path().to_path_buf()),
             ..Default::default()
         };
-        let msb_name = microsandbox_utils::msb_binary_filename(std::env::consts::OS);
-        let library_name = microsandbox_utils::libkrunfw_filename(std::env::consts::OS);
+        let msb_name = microsandbox_utils::msb_binary_filename(env::consts::OS);
+        let library_name = microsandbox_utils::libkrunfw_filename(env::consts::OS);
         let archive = archive_bytes(&[
             (&msb_name, tar::EntryType::Regular, b"msb"),
             (&library_name, tar::EntryType::Regular, b"libkrunfw"),
@@ -1743,8 +1731,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let archive_path = root.path().join("caller-selected-archive-name.tar.gz");
-        let msb_name = microsandbox_utils::msb_binary_filename(std::env::consts::OS);
-        let library_name = microsandbox_utils::libkrunfw_filename(std::env::consts::OS);
+        let msb_name = microsandbox_utils::msb_binary_filename(env::consts::OS);
+        let library_name = microsandbox_utils::libkrunfw_filename(env::consts::OS);
         let archive = archive_bytes(&[
             (
                 &msb_name,
@@ -1787,8 +1775,8 @@ mod tests {
 
     #[test]
     fn unsafe_archive_entries_fail_before_publishing_or_replacing_a_pair() {
-        let msb_name = microsandbox_utils::msb_binary_filename(std::env::consts::OS);
-        let library_name = microsandbox_utils::libkrunfw_filename(std::env::consts::OS);
+        let msb_name = microsandbox_utils::msb_binary_filename(env::consts::OS);
+        let library_name = microsandbox_utils::libkrunfw_filename(env::consts::OS);
         for (name, entry_type, expected_error) in [
             (".", tar::EntryType::Regular, "unexpected entry"),
             ("..", tar::EntryType::Regular, "unexpected entry"),
@@ -1887,16 +1875,14 @@ mod tests {
             .unwrap();
 
         assert_eq!(runtime.origin, RuntimeOrigin::Installed);
-        let expected_msb =
-            home.path()
-                .join(BIN_SUBDIR)
-                .join(microsandbox_utils::msb_binary_filename(
-                    std::env::consts::OS,
-                ));
+        let expected_msb = home
+            .path()
+            .join(BIN_SUBDIR)
+            .join(microsandbox_utils::msb_binary_filename(env::consts::OS));
         let expected_library = home
             .path()
             .join(LIB_SUBDIR)
-            .join(microsandbox_utils::libkrunfw_filename(std::env::consts::OS));
+            .join(microsandbox_utils::libkrunfw_filename(env::consts::OS));
         assert_eq!(runtime.msb_path, expected_msb);
         assert_eq!(runtime.libkrunfw_path, expected_library);
         assert!(expected_msb.is_file());
@@ -2028,9 +2014,7 @@ mod tests {
         let msb = dir
             .path()
             .join(BIN_SUBDIR)
-            .join(microsandbox_utils::msb_binary_filename(
-                std::env::consts::OS,
-            ));
+            .join(microsandbox_utils::msb_binary_filename(env::consts::OS));
         fs::create_dir_all(msb.parent().unwrap()).unwrap();
         fs::write(&msb, "msb").unwrap();
         let worker = dir.path().join("wasm").join(if cfg!(windows) {
@@ -2053,9 +2037,7 @@ mod tests {
         let msb = dir
             .path()
             .join(BIN_SUBDIR)
-            .join(microsandbox_utils::msb_binary_filename(
-                std::env::consts::OS,
-            ));
+            .join(microsandbox_utils::msb_binary_filename(env::consts::OS));
         fs::create_dir_all(msb.parent().unwrap()).unwrap();
         fs::write(&msb, "msb").unwrap();
         let config = GlobalConfig {

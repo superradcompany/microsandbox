@@ -2,6 +2,7 @@
 //! `Sandbox` execution / filesystem JSON dispatch helpers for `sdk/uniffi`.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1798,7 +1799,7 @@ fn job_source_wire(source: JobOutputSource) -> &'static str {
 
 fn map_snapshot_lookup_error(name: &str, error: MicrosandboxError) -> NativeBridgeError {
     match error {
-        MicrosandboxError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+        MicrosandboxError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound => {
             NativeBridgeError::SnapshotNotFound {
                 detail: format!("snapshot '{name}' not found"),
             }

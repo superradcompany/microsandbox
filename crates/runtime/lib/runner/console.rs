@@ -9,7 +9,6 @@
 
 #[cfg(windows)]
 use std::ffi::OsString;
-#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::fd::RawFd;
@@ -31,6 +30,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixListener;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+#[cfg(unix)]
+use tokio::task::JoinHandle;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -159,7 +160,7 @@ pub(crate) struct AgentConsolePipeBridge {
 /// identically across in-process `libkrun` and out-of-process VMM backends.
 #[cfg(unix)]
 pub struct AgentConsoleStreamBridge {
-    task: tokio::task::JoinHandle<()>,
+    task: JoinHandle<()>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -540,7 +541,7 @@ impl Drop for AgentConsoleStreamBridge {
 async fn run_agent_console_stream_bridge(
     listener: UnixListener,
     shared: Arc<ConsoleSharedState>,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     let (stream, _) = listener.accept().await?;
     tracing::debug!("agent console unix-stream bridge connected");
 
@@ -552,7 +553,7 @@ async fn run_agent_console_stream_bridge(
 async fn run_agent_console_pipe_bridge(
     server: NamedPipeServer,
     shared: Arc<ConsoleSharedState>,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     server.connect().await?;
     tracing::debug!("agent console named-pipe bridge connected");
 
@@ -564,7 +565,7 @@ async fn run_bidirectional_console_bridge<R, W>(
     reader: R,
     writer: W,
     shared: Arc<ConsoleSharedState>,
-) -> std::io::Result<()>
+) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -674,6 +675,11 @@ async fn push_queue_lossless(shared: Arc<ConsoleSharedState>, mut chunk: Bytes) 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use tokio::net::UnixStream;
+    #[cfg(unix)]
+    use tokio::time::Instant;
+
     use super::*;
 
     #[cfg(unix)]
@@ -802,7 +808,7 @@ mod tests {
     async fn stream_bridge_roundtrips_guest_and_host_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("console-bridge.sock");
-        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let listener = UnixListener::bind(&sock_path).unwrap();
         let shared = Arc::new(ConsoleSharedState::new());
         let _bridge = AgentConsoleStreamBridge::spawn(listener, Arc::clone(&shared));
 
@@ -813,7 +819,7 @@ mod tests {
             .unwrap();
         shared.rx_wake.wake();
 
-        let mut peer = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        let mut peer = UnixStream::connect(&sock_path).await.unwrap();
         let mut buf = [0u8; 9];
         peer.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"bootstrap");
@@ -821,13 +827,13 @@ mod tests {
         peer.write_all(b"ready").await.unwrap();
         peer.flush().await.unwrap();
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(2);
         let received = loop {
             if let Some(chunk) = shared.tx_ring.pop() {
                 break chunk;
             }
             assert!(
-                tokio::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "timed out waiting for bridged guest bytes"
             );
             tokio::time::sleep(Duration::from_millis(5)).await;

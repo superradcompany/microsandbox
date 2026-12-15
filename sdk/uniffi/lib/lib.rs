@@ -1313,7 +1313,7 @@ mod tests {
 
     #[test]
     fn inline_c_abi_callback_runs_on_caller_thread_and_rejects_null_reply() {
-        use std::ffi::{CString, c_char, c_void};
+        use std::ffi::{CStr, CString, c_char, c_void};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::thread::ThreadId;
 
@@ -1362,7 +1362,7 @@ mod tests {
         assert!(!client.is_null());
 
         let ok_ptr = unsafe { c_abi::msb_ffi_client_list_sandboxes(client) };
-        let ok_str = unsafe { std::ffi::CStr::from_ptr(ok_ptr) }
+        let ok_str = unsafe { CStr::from_ptr(ok_ptr) }
             .to_str()
             .unwrap()
             .to_owned();
@@ -1375,7 +1375,7 @@ mod tests {
 
         state.return_null.store(true, Ordering::SeqCst);
         let err_ptr = unsafe { c_abi::msb_ffi_client_list_sandboxes(client) };
-        let err_str = unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+        let err_str = unsafe { CStr::from_ptr(err_ptr) }
             .to_str()
             .unwrap()
             .to_owned();

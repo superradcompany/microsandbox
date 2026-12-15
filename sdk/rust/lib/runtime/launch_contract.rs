@@ -33,6 +33,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::runtime::launch_input::{legacy_cwd, legacy_env, unsupported};
+#[cfg(feature = "embed-binaries")]
+use crate::setup::{InstallOptions, InstallSource};
 use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig, config::GlobalConfig};
 
 //--------------------------------------------------------------------------------------------------
@@ -742,8 +744,8 @@ pub(crate) async fn validate_runtime_config(
                 crate::setup::ensure_runtime_for_backend(
                     global,
                     config.vm_backend.as_deref(),
-                    crate::setup::InstallOptions {
-                        source: crate::setup::InstallSource::EmbeddedArchive,
+                    InstallOptions {
+                        source: InstallSource::EmbeddedArchive,
                         ..Default::default()
                     },
                 )

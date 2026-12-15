@@ -35,6 +35,7 @@ mod replacement;
 mod restore;
 mod root_growth;
 
+use std::env;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2853,7 +2854,7 @@ fn expected_guest_arch(vm_backend: Option<&str>) -> &'static str {
     {
         "aarch64"
     } else {
-        std::env::consts::ARCH
+        env::consts::ARCH
     }
 }
 
@@ -2861,7 +2862,7 @@ fn expected_guest_arch(vm_backend: Option<&str>) -> &'static str {
 /// Without recognizable source evidence, preserve their existing launch behavior.
 #[cfg_attr(not(test), allow(dead_code))]
 fn validate_snapshot_image_architecture(raw_config: &str) -> MicrosandboxResult<()> {
-    validate_snapshot_image_architecture_for(raw_config, std::env::consts::ARCH)
+    validate_snapshot_image_architecture_for(raw_config, env::consts::ARCH)
 }
 
 fn validate_snapshot_image_architecture_for(

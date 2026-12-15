@@ -13,12 +13,14 @@ use std::time::Duration;
 #[cfg(feature = "net")]
 use microsandbox_network::builder::NetworkBuilder;
 #[cfg(feature = "net")]
-use microsandbox_network::policy::{Action, DestinationGroup, NetworkPolicy};
+use microsandbox_network::policy::{
+    Action, DestinationGroup, NetworkPolicy, RuleBuilder, RuleDestinationBuilder,
+};
 use microsandbox_types::RlimitResource;
 use serde_json::{Value, json};
 
 use crate::context::Context;
-use crate::sandbox::{PullPolicy, SandboxConfig, SecurityProfile};
+use crate::sandbox::{PullPolicy, SandboxBuilder, SandboxConfig, SecurityProfile};
 use crate::size::SizeExt;
 use crate::volume::{VolumeConfig, VolumeKind};
 use crate::{LogLevel, MicrosandboxError, MicrosandboxResult};
@@ -267,7 +269,7 @@ pub async fn build_portable_sandbox_config(
         .ok_or_else(|| MicrosandboxError::InvalidConfig("sandbox name is required".to_owned()))?;
     crate::validate_sandbox_name(name)?;
 
-    let mut builder = crate::sandbox::SandboxBuilder::for_context(ctx, name);
+    let mut builder = SandboxBuilder::for_context(ctx, name);
 
     if let Some(raw_runtime) = spec.get("runtime")
         && !raw_runtime.is_null()
@@ -620,11 +622,11 @@ pub fn bridge_error_json(error: &MicrosandboxError) -> String {
 
 #[cfg(feature = "net")]
 fn apply_rule_destination<'a>(
-    d: microsandbox_network::policy::RuleDestinationBuilder<'a>,
+    d: RuleDestinationBuilder<'a>,
     kind: &str,
     group_kind: Option<&str>,
     dest: &Value,
-) -> &'a mut microsandbox_network::policy::RuleBuilder {
+) -> &'a mut RuleBuilder {
     match kind {
         "ip" => d.ip(dest.get("ip").and_then(Value::as_str).unwrap_or_default()),
         "cidr" => d.cidr(dest.get("cidr").and_then(Value::as_str).unwrap_or_default()),

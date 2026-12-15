@@ -16,6 +16,7 @@ use std::{os::fd::FromRawFd, os::fd::OwnedFd};
 
 use clap::Args;
 use microsandbox_runtime::{
+    backend::VmBackendKind,
     launch::LaunchConfig,
     logging::LogLevel,
     vm::{
@@ -379,7 +380,7 @@ pub fn run(args: MachineArgs) -> ! {
         checkpoint_restore: launch.checkpoint_restore,
     };
 
-    let backend = match microsandbox_runtime::backend::VmBackendKind::from_env() {
+    let backend = match VmBackendKind::from_env() {
         Ok(backend) => backend,
         Err(err) => {
             eprintln!("{err}");

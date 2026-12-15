@@ -5,6 +5,7 @@
 //! CA, Mozilla root trust validation for upstream servers, and HTTPS secret placeholder
 //! substitution through `crates/network`'s [`SecretsHandler`] with zero C/asm dependencies.
 
+use std::cmp::Reverse;
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
@@ -262,7 +263,7 @@ impl TlsEngine {
         }
 
         // Sort most-specific patterns first so the first match wins cleanly.
-        scoped_client_configs.sort_by_key(|entry| std::cmp::Reverse(entry.0.specificity()));
+        scoped_client_configs.sort_by_key(|entry| Reverse(entry.0.specificity()));
 
         let bypass_patterns = config
             .bypass
@@ -830,6 +831,7 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
+    use microsandbox_network::config::HttpConfig;
     use microsandbox_network::secrets::config::{HostPattern, SecretEntry, SecretSubstitution};
     use microsandbox_network::shared::ResolvedHostnameFamily;
     use zeroize::Zeroizing;
@@ -962,7 +964,7 @@ mod tests {
 
         let shared = Arc::new(SharedState::new(0));
         shared.set_gateway_ips(Some(Ipv4Addr::new(10, 0, 2, 2)), None);
-        shared.set_http_config(microsandbox_network::config::HttpConfig::default());
+        shared.set_http_config(HttpConfig::default());
         let allowed_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
         let evil_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35));
         shared.cache_resolved_hostname(

@@ -6,7 +6,7 @@ use microsandbox_runtime::control::ControlRequest;
 use crate::context::sandbox::SandboxIdentity;
 use crate::context::{Context, LocalContext};
 use crate::error::Operation;
-use crate::{MicrosandboxError, MicrosandboxResult};
+use crate::{MicrosandboxError, MicrosandboxResult, UnsupportedReason};
 
 use super::{Sandbox, SandboxPauseState, SandboxRecord};
 
@@ -209,7 +209,7 @@ async fn lifecycle(
         // Even Auto is explicit on this new entry point; unknown runtimes must refuse.
         if !session.capabilities().guest_flush_policy {
             return Err(MicrosandboxError::unsupported(operation,
-                crate::UnsupportedReason::NotAvailable("source runtime does not support guest-flush pause; restart the sandbox (msb restart) to pick up the updated runtime".into())));
+                UnsupportedReason::NotAvailable("source runtime does not support guest-flush pause; restart the sandbox (msb restart) to pick up the updated runtime".into())));
         }
     }
     // The mutation itself is authoritative. Unknown operations fail on older runtimes, and

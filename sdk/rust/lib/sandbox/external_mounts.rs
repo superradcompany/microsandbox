@@ -1,6 +1,7 @@
 //! Resolve external checkpoint bindings against explicit or source-local authorization.
 
 use std::collections::BTreeSet;
+use std::io;
 
 use microsandbox_image::checkpoint::{
     CheckpointClosure, CheckpointManifest, ObjectId, ResourceDescriptor,
@@ -147,7 +148,7 @@ pub(crate) fn check_legacy_wasm_mounts(
         &format!("full:{}", state.checkpoint_root),
     ) {
         Ok(paths) => paths,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(integrity(error)),
     };
     require_captured_mounts(&paths, &checkpoint.resources)

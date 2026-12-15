@@ -17,6 +17,7 @@ use microsandbox_image::checkpoint::{
 };
 use microsandbox_types::DiskCompactionResult;
 use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
 
 #[cfg(feature = "runner")]
 use super::disk::RootDiskRollover;
@@ -627,7 +628,7 @@ pub(crate) fn prepare_owned_disk_capture(
     mount_id: &str,
     source: &Path,
     readonly: bool,
-    tokio_handle: &tokio::runtime::Handle,
+    tokio_handle: &Handle,
     checkpoint_root: &Path,
     pause_generation: u64,
 ) -> Result<PreparedOwnedDisk, String> {

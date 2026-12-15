@@ -9,7 +9,9 @@ use clap::{CommandFactory, Parser, Subcommand};
 use console::style;
 use microsandbox_cli::{
     commands::{
-        check, completion, context, image, install, pull, registry,
+        check,
+        common::RuntimeSelectArgs,
+        completion, context, image, install, pull, registry,
         sandbox::{self, SandboxCommands},
         secret, self_cmd, service,
         snapshot::{self, SnapshotCommands},
@@ -18,6 +20,7 @@ use microsandbox_cli::{
     log_args::{self, LogArgs},
     machine_cmd::{self, MachineArgs},
 };
+use microsandbox_runtime::backend::VmBackendKind;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -302,9 +305,7 @@ impl HelpStyles {
 //--------------------------------------------------------------------------------------------------
 
 /// Return any command-level runtime selector (`--runtime`, `--vm`, `--wasm`, `--cloud`).
-fn command_runtime_args(
-    command: &Commands,
-) -> Option<&microsandbox_cli::commands::common::RuntimeSelectArgs> {
+fn command_runtime_args(command: &Commands) -> Option<&RuntimeSelectArgs> {
     match command {
         Commands::Sandbox(args) => sandbox_command_runtime_args(&args.command),
         Commands::SandboxShortcut(subcommand) => sandbox_command_runtime_args(subcommand),
@@ -316,9 +317,7 @@ fn command_runtime_args(
     }
 }
 
-fn sandbox_command_runtime_args(
-    command: &SandboxCommands,
-) -> Option<&microsandbox_cli::commands::common::RuntimeSelectArgs> {
+fn sandbox_command_runtime_args(command: &SandboxCommands) -> Option<&RuntimeSelectArgs> {
     match command {
         SandboxCommands::Run(args) => Some(&args.sandbox.runtime),
         SandboxCommands::Create(args) => Some(&args.sandbox.runtime),
@@ -531,11 +530,8 @@ fn main() {
                     );
                     std::process::exit(2);
                 }
-            } else if !matches!(
-                microsandbox_runtime::backend::VmBackendKind::from_env(),
-                Ok(microsandbox_runtime::backend::VmBackendKind::Unkernel)
-            ) && let Err(error) =
-                microsandbox_filesystem::agentd::initialize_agentd_payload()
+            } else if !matches!(VmBackendKind::from_env(), Ok(VmBackendKind::Unkernel))
+                && let Err(error) = microsandbox_filesystem::agentd::initialize_agentd_payload()
             {
                 eprintln!("msb: failed to select agentd payload: {error}");
                 std::process::exit(1);

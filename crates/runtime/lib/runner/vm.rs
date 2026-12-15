@@ -9,14 +9,21 @@
 mod snapshot_editor;
 pub use snapshot_editor::enter_snapshot_editor;
 
-use std::collections::BTreeSet;
-use std::io::Write;
+#[cfg(unix)]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::fs::File;
+use std::io::{self, Write};
 use std::num::NonZero;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(unix)]
+use std::thread;
+use std::time::{Duration, Instant};
 
 use microsandbox_db::DbWriteConnection;
 use microsandbox_db::entity::run as run_entity;
@@ -26,20 +33,28 @@ use microsandbox_filesystem::{
     DynFileSystem, HostPermissions, PassthroughConfig, PassthroughFs, SingleFileFs,
     StatVirtualization,
 };
-use microsandbox_metrics::{ActivateSlot, MetricsRegistry, ReleaseMode};
+use microsandbox_image::checkpoint::{ResourceDescriptor, ResourceTreatment};
+use microsandbox_image::snapshot::OwnedMountSnapshot;
+use microsandbox_metrics::{ActivateSlot, MetricsRegistry, MetricsSlotWriter, ReleaseMode};
 #[cfg(feature = "net")]
 use microsandbox_network::{
-    ResolvedNetworkConfig, config::MultiTenantConfig, network::SmoltcpNetwork,
+    ResolvedNetworkConfig,
+    config::MultiTenantConfig,
+    network::{MetricsHandle, SmoltcpNetwork},
+    secrets::handle::SecretsHandle,
 };
 use microsandbox_protocol::{
     FS_STATE_LIMIT_MAX_MIB, FS_STATE_LIMIT_MIN_MIB,
     bootstrap::{BootstrapBlockRoot, GuestBootstrap},
     codec,
+    init_observation::InitObservation,
     message::{Message, MessageType},
 };
 #[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
-use microsandbox_types::{CpuPlacement, ExternalMountWarning};
+#[cfg(unix)]
+use microsandbox_types::VsockSocketType;
+use microsandbox_types::{CpuPlacement, ExternalMountWarning, OwnedVolumeStorage, VolumeMount};
 #[cfg(windows)]
 use microsandbox_vsock::WindowsNamedPipePortBackend;
 #[cfg(unix)]
@@ -47,12 +62,24 @@ use microsandbox_vsock::{UnixDatagramPortBackend, UnixStreamPortBackend};
 use msb_krun::VmBuilder;
 use sea_orm::{ColumnTrait, EntityTrait, Set};
 use serde::Serialize;
+#[cfg(unix)]
+use tokio::net::UnixListener;
+use tokio::runtime::Runtime;
 
+#[cfg(unix)]
+use crate::backend::VsockDgramStreamBridge;
+#[cfg(feature = "net")]
+use crate::backend::{NetFrameStreamBridge, UnkernelNetSpec};
+use crate::backend::{UnkernelBackend, UnkernelHostEndpoints, UnkernelShareSpec, VmBackendKind};
 #[cfg(windows)]
 use crate::bootstrap_fs::AgentBootstrapFs;
 #[cfg(windows)]
 use crate::console::AgentConsolePipeBridge;
+#[cfg(unix)]
+use crate::console::AgentConsoleStreamBridge;
 use crate::console::{AgentConsoleBackend, ConsoleSharedState};
+use crate::cpu::CpuPlacementGuard;
+use crate::exec_log::LogWriter;
 use crate::heartbeat::{self, HeartbeatDecision, HeartbeatReader};
 use crate::ipc::RuntimeSocketPaths;
 #[cfg(unix)]
@@ -65,9 +92,21 @@ pub use crate::launch::{
     STARTUP_FD, StartupCommand,
 };
 use crate::logging::LogLevel;
-use crate::metrics::{ConfirmedMemoryLimit, run_metrics_sampler};
-use crate::relay::{self, AgentRelay};
+use crate::metrics::{
+    ConfirmedMemoryLimit, NetworkMetrics, UnkernelMetricsSamplerSpec, run_metrics_sampler,
+};
+use crate::relay::{self, AgentRelay, RelayIdleState};
+use crate::retention::{RetentionJournal, RetentionTerminalOrigin};
+use crate::startup::StartupCommandExit;
+use crate::startup_progress::{StartupPhase, StartupProgress, StartupProgressCallback};
+use crate::writeback::WritebackPressureGuard;
 use crate::{RuntimeError, RuntimeResult};
+
+use super::control::{
+    UnkernelCaptureAuthority, UnkernelControlHandler, UnkernelDiskAuthority, UnkernelOwnedVolume,
+    UnkernelOwnedVolumeSource,
+};
+use super::storage_observation::{MountedFilesystemInventory, MountedFilesystemKind};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -133,7 +172,7 @@ struct AgentConsoleBackends {
 #[derive(Debug)]
 pub struct Config {
     /// Selected host VMM backend (`libkrun` by default, or `unkernel`).
-    pub backend: crate::backend::VmBackendKind,
+    pub backend: VmBackendKind,
 
     /// Optional private source from a capable launcher; never trusted as guest resource completion.
     pub retention_source: Option<crate::retention::RetentionSource>,
@@ -814,9 +853,7 @@ fn run(
     let boot_id = super::control::RuntimeControlExecutor::new_boot_identity();
     let (mut relay, db, run_db_id) = tokio_rt.block_on(async {
         let relay = async {
-            if config.vm.checkpoint_restore.is_some()
-                && config.backend != crate::backend::VmBackendKind::Unkernel
-            {
+            if config.vm.checkpoint_restore.is_some() && config.backend != VmBackendKind::Unkernel {
                 Ok(AgentRelay::new_deferred(
                     &config.agent_sock_path,
                     Arc::clone(&shared),
@@ -978,8 +1015,7 @@ fn run(
     }
 
     #[cfg(unix)]
-    if (config.vm.checkpoint_restore.is_none()
-        || config.backend == crate::backend::VmBackendKind::Unkernel)
+    if (config.vm.checkpoint_restore.is_none() || config.backend == VmBackendKind::Unkernel)
         && let Err(error) = socket_paths.publish_legacy_agent_link(&config.agent_sock_path)
     {
         if let Err(release_error) = tokio_rt.block_on(writeback_guard.release(&db)) {
@@ -1045,7 +1081,7 @@ fn run(
         );
     }
 
-    if config.backend == crate::backend::VmBackendKind::Unkernel {
+    if config.backend == VmBackendKind::Unkernel {
         return run_unkernel_backend(
             config,
             guest_dir,
@@ -3179,7 +3215,7 @@ struct UnkernelExitHandle {
     worker_pid: libc::pid_t,
     #[cfg(windows)]
     worker_control_pipe: PathBuf,
-    triggered: Arc<std::sync::atomic::AtomicBool>,
+    triggered: Arc<AtomicBool>,
 }
 
 impl UnkernelExitHandle {
@@ -3187,7 +3223,7 @@ impl UnkernelExitHandle {
     fn new(worker_pid: libc::pid_t) -> Self {
         Self {
             worker_pid,
-            triggered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            triggered: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -3195,15 +3231,12 @@ impl UnkernelExitHandle {
     fn new(worker_control_pipe: PathBuf) -> Self {
         Self {
             worker_control_pipe,
-            triggered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            triggered: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn trigger(&self) {
-        if !self
-            .triggered
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        if !self.triggered.swap(true, Ordering::SeqCst) {
             #[cfg(unix)]
             {
                 // SAFETY: `worker_pid` is our direct child process and has not yet been reaped.
@@ -3215,14 +3248,13 @@ impl UnkernelExitHandle {
             }
             #[cfg(windows)]
             {
-                let _ =
-                    crate::backend::UnkernelBackend::request_worker_stop(&self.worker_control_pipe);
+                let _ = UnkernelBackend::request_worker_stop(&self.worker_control_pipe);
             }
         }
     }
 
     fn was_triggered(&self) -> bool {
-        self.triggered.load(std::sync::atomic::Ordering::SeqCst)
+        self.triggered.load(Ordering::SeqCst)
     }
 }
 
@@ -3237,25 +3269,19 @@ fn run_unkernel_backend(
     shared: Arc<ConsoleSharedState>,
     bulk_shared: Option<Arc<ConsoleSharedState>>,
     relay: AgentRelay,
-    relay_idle: Arc<crate::relay::RelayIdleState>,
+    relay_idle: Arc<RelayIdleState>,
     shutdown_flush_timeout: Duration,
-    exit_reason: Arc<std::sync::atomic::AtomicU8>,
-    tokio_rt: tokio::runtime::Runtime,
+    exit_reason: Arc<AtomicU8>,
+    tokio_rt: Runtime,
     db: DbWriteConnection,
     run_db_id: i32,
-    startup_progress: crate::startup_progress::StartupProgressCallback,
-    cpu_guard: Arc<crate::cpu::CpuPlacementGuard>,
-    writeback_guard: Arc<crate::writeback::WritebackPressureGuard>,
-    retention: crate::retention::RetentionJournal,
-    exec_log_writer: Option<Arc<crate::exec_log::LogWriter>>,
-    metrics_writer: Option<microsandbox_metrics::MetricsSlotWriter>,
-) -> RuntimeResult<std::convert::Infallible> {
-    use crate::backend::{UnkernelBackend, UnkernelHostEndpoints};
-    #[cfg(windows)]
-    use crate::console::AgentConsolePipeBridge;
-    #[cfg(unix)]
-    use crate::console::AgentConsoleStreamBridge;
-
+    startup_progress: StartupProgressCallback,
+    cpu_guard: Arc<CpuPlacementGuard>,
+    writeback_guard: Arc<WritebackPressureGuard>,
+    retention: RetentionJournal,
+    exec_log_writer: Option<Arc<LogWriter>>,
+    metrics_writer: Option<MetricsSlotWriter>,
+) -> RuntimeResult<Infallible> {
     let restore = UnkernelBackend::resolve_restore(&config)?;
     let worker_launcher = UnkernelBackend::resolve_worker_launcher(config.sandboxes_dir.parent())?;
     if restore
@@ -3298,15 +3324,13 @@ fn run_unkernel_backend(
     );
 
     #[cfg(feature = "net")]
-    let mut _net_bridge: Option<crate::backend::NetFrameStreamBridge> = None;
+    let mut _net_bridge: Option<NetFrameStreamBridge> = None;
     #[cfg(feature = "net")]
     let mut network_termination_handle: Option<NetworkTerminationHandle> = None;
     #[cfg(feature = "net")]
-    let mut network_metrics_handle: Option<microsandbox_network::network::MetricsHandle> = None;
+    let mut network_metrics_handle: Option<MetricsHandle> = None;
     #[cfg(feature = "net")]
-    let mut network_secrets_handle: Option<
-        microsandbox_network::secrets::handle::SecretsHandle,
-    > = None;
+    let mut network_secrets_handle: Option<SecretsHandle> = None;
 
     let net_spec = {
         #[cfg(feature = "net")]
@@ -3382,21 +3406,21 @@ fn run_unkernel_backend(
 
                 #[cfg(unix)]
                 let bridge = tokio_rt.block_on(async {
-                    let listener = tokio::net::UnixListener::bind(&net_sock).map_err(|err| {
+                    let listener = UnixListener::bind(&net_sock).map_err(|err| {
                         RuntimeError::Custom(format!(
                             "bind wasm network bridge {}: {err}",
                             net_sock.display()
                         ))
                     })?;
-                    crate::backend::NetFrameStreamBridge::spawn(listener, net_backend)
+                    NetFrameStreamBridge::spawn(listener, net_backend)
                 })?;
                 #[cfg(windows)]
                 let bridge = tokio_rt.block_on(async {
-                    crate::backend::NetFrameStreamBridge::spawn_named_pipe(&net_sock, net_backend)
+                    NetFrameStreamBridge::spawn_named_pipe(&net_sock, net_backend)
                 })?;
                 _net_bridge = Some(bridge);
 
-                Some(crate::backend::UnkernelNetSpec {
+                Some(UnkernelNetSpec {
                     mac: guest_mac,
                     net_sock,
                 })
@@ -3411,14 +3435,14 @@ fn run_unkernel_backend(
     };
 
     #[cfg(unix)]
-    let mut _dgram_bridge: Option<crate::backend::VsockDgramStreamBridge> = None;
+    let mut _dgram_bridge: Option<VsockDgramStreamBridge> = None;
     #[cfg(unix)]
     let dgram_bridge_sock = {
-        let dgram_routes: std::collections::HashMap<u32, PathBuf> = config
+        let dgram_routes: HashMap<u32, PathBuf> = config
             .vm
             .vsock
             .iter()
-            .filter(|route| route.socket_type == microsandbox_types::VsockSocketType::Dgram)
+            .filter(|route| route.socket_type == VsockSocketType::Dgram)
             .map(|route| (route.port, route.host_socket.clone()))
             .collect();
         if dgram_routes.is_empty() {
@@ -3426,13 +3450,13 @@ fn run_unkernel_backend(
         } else {
             let sock_path = staging_dir.join("dgram-bridge.sock");
             let bridge = tokio_rt.block_on(async {
-                let listener = tokio::net::UnixListener::bind(&sock_path).map_err(|err| {
+                let listener = UnixListener::bind(&sock_path).map_err(|err| {
                     RuntimeError::Custom(format!(
                         "bind wasm vsock dgram bridge {}: {err}",
                         sock_path.display()
                     ))
                 })?;
-                crate::backend::VsockDgramStreamBridge::spawn(listener, dgram_routes)
+                VsockDgramStreamBridge::spawn(listener, dgram_routes)
             })?;
             _dgram_bridge = Some(bridge);
             Some(sock_path)
@@ -3484,33 +3508,25 @@ fn run_unkernel_backend(
         ))
     })?;
 
-    let worker_pid_atomic = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let shared_memory_limit_bytes = Arc::new(std::sync::atomic::AtomicU64::new(
+    let worker_pid_atomic = Arc::new(AtomicU32::new(0));
+    let shared_memory_limit_bytes = Arc::new(AtomicU64::new(
         u64::from(plan.spec.memory_mib) * 1024 * 1024,
     ));
     let runtime_boot_id = retention.record().owner.runtime_boot_id.clone();
-    let retention = Arc::new(std::sync::Mutex::new(retention));
+    let retention = Arc::new(Mutex::new(retention));
 
     // Build configuration-capture evidence from admitted shares and block devices.
     let capture_authority = {
-        let mut fs_inventory = super::storage_observation::MountedFilesystemInventory::default();
+        let mut fs_inventory = MountedFilesystemInventory::default();
         for share in &plan.spec.shares {
             match share {
-                crate::backend::UnkernelShareSpec::Directory { tag, .. } => {
-                    fs_inventory.record_available(
-                        tag,
-                        super::storage_observation::MountedFilesystemKind::Directory,
-                        None,
-                    );
+                UnkernelShareSpec::Directory { tag, .. } => {
+                    fs_inventory.record_available(tag, MountedFilesystemKind::Directory, None);
                 }
-                crate::backend::UnkernelShareSpec::SingleFile { tag, .. } => {
-                    fs_inventory.record_available(
-                        tag,
-                        super::storage_observation::MountedFilesystemKind::File,
-                        None,
-                    );
+                UnkernelShareSpec::SingleFile { tag, .. } => {
+                    fs_inventory.record_available(tag, MountedFilesystemKind::File, None);
                 }
-                crate::backend::UnkernelShareSpec::Unavailable { .. } => {}
+                UnkernelShareSpec::Unavailable { .. } => {}
             }
         }
         let storage = fs_inventory.guest_evidence(&plan.bootstrap);
@@ -3530,9 +3546,9 @@ fn run_unkernel_backend(
             )
             .map(|(disk, spec)| (disk.id.clone(), spec.guest_name.clone()))
             .collect();
-        let runtime_script_root = std::fs::File::open(&guest_dir).ok();
+        let runtime_script_root = File::open(&guest_dir).ok();
 
-        super::control::UnkernelCaptureAuthority {
+        UnkernelCaptureAuthority {
             retention: Arc::clone(&retention),
             db: db.clone(),
             tokio_handle: tokio_rt.handle().clone(),
@@ -3569,7 +3585,7 @@ fn run_unkernel_backend(
                     .filter(|d| !d.readonly)
                     .map(|d| d.guest_name.clone())
             };
-            let disk_guest_name_for = |disk: &crate::vm::DiskMountSpec| -> Option<String> {
+            let disk_guest_name_for = |disk: &DiskMountSpec| -> Option<String> {
                 let target_head = disk
                     .layers
                     .last()
@@ -3601,13 +3617,12 @@ fn run_unkernel_backend(
             let mut owned_volumes = Vec::with_capacity(config.vm.owned_volumes.len());
             for mount in &config.vm.owned_volumes {
                 let mount_id = microsandbox_types::owned_volume_mount_id(mount.guest());
-                let snapshot_meta = microsandbox_image::snapshot::OwnedMountSnapshot::from_mount(
-                    mount,
-                )
-                .map_err(|err| RuntimeError::Custom(format!("owned volume {mount_id}: {err}")))?;
+                let snapshot_meta = OwnedMountSnapshot::from_mount(mount).map_err(|err| {
+                    RuntimeError::Custom(format!("owned volume {mount_id}: {err}"))
+                })?;
                 let source = match mount {
-                    microsandbox_types::VolumeMount::Owned {
-                        storage: microsandbox_types::OwnedVolumeStorage::Directory { .. },
+                    VolumeMount::Owned {
+                        storage: OwnedVolumeStorage::Directory { .. },
                         ..
                     } => {
                         let host_path = plan
@@ -3615,11 +3630,11 @@ fn run_unkernel_backend(
                             .shares
                             .iter()
                             .find_map(|share| match share {
-                                crate::backend::UnkernelShareSpec::Directory {
-                                    tag,
-                                    host_path,
-                                    ..
-                                } if tag == &mount_id => Some(host_path.clone()),
+                                UnkernelShareSpec::Directory { tag, host_path, .. }
+                                    if tag == &mount_id =>
+                                {
+                                    Some(host_path.clone())
+                                }
                                 _ => None,
                             })
                             .ok_or_else(|| {
@@ -3627,10 +3642,10 @@ fn run_unkernel_backend(
                                     "owned directory volume {mount_id} has no matching 9P share"
                                 ))
                             })?;
-                        super::control::UnkernelOwnedVolumeSource::Directory { host_path }
+                        UnkernelOwnedVolumeSource::Directory { host_path }
                     }
-                    microsandbox_types::VolumeMount::Owned {
-                        storage: microsandbox_types::OwnedVolumeStorage::Disk { .. },
+                    VolumeMount::Owned {
+                        storage: OwnedVolumeStorage::Disk { .. },
                         ..
                     } => {
                         let disk = config
@@ -3648,7 +3663,7 @@ fn run_unkernel_backend(
                                 "owned disk volume {mount_id} has no matching kwblk slot"
                             ))
                         })?;
-                        super::control::UnkernelOwnedVolumeSource::Disk {
+                        UnkernelOwnedVolumeSource::Disk {
                             guest_name,
                             source_path: disk.host.clone(),
                             readonly: disk.readonly,
@@ -3656,7 +3671,7 @@ fn run_unkernel_backend(
                     }
                     _ => continue,
                 };
-                owned_volumes.push(super::control::UnkernelOwnedVolume {
+                owned_volumes.push(UnkernelOwnedVolume {
                     mount_id,
                     mount: snapshot_meta,
                     source,
@@ -3674,7 +3689,7 @@ fn run_unkernel_backend(
                             .or_else(|| Some(d.path.clone()))
                     })
             });
-            super::control::UnkernelDiskAuthority {
+            UnkernelDiskAuthority {
                 sandboxes_dir: config.sandboxes_dir.clone(),
                 source_name: config.sandbox_name.clone(),
                 runtime_dir: config.runtime_dir.clone(),
@@ -3682,10 +3697,10 @@ fn run_unkernel_backend(
                 launch_base: root_launch_base,
                 tokio_handle: tokio_rt.handle().clone(),
                 root_guest_name,
-                disks: std::sync::Mutex::new(plan.spec.disks.clone()),
+                disks: Mutex::new(plan.spec.disks.clone()),
                 owned_mounts,
                 owned_volumes,
-                generation: std::sync::atomic::AtomicU64::new(
+                generation: AtomicU64::new(
                     crate::checkpoint::root_disk_generation(&config.runtime_dir)
                         .map_err(RuntimeError::Custom)?,
                 ),
@@ -3702,7 +3717,7 @@ fn run_unkernel_backend(
         // Missing exports have no host mount spec or source-local access grant.
         // Keep their guest topology and the original device IDs even when removing
         // one backing would otherwise renumber subsequent mounts.
-        let mut external = std::collections::BTreeMap::new();
+        let mut external = BTreeMap::new();
         for (id, binding) in bindings {
             if binding["role"] == "external_bind" {
                 external.insert(binding["guest_tag"].clone(), (id, binding));
@@ -3713,7 +3728,7 @@ fn run_unkernel_backend(
             for saved in &restore.external_mounts {
                 let tag = &saved.mount.tag;
                 if plan.spec.shares.iter().any(|share| {
-                    matches!(share, crate::backend::UnkernelShareSpec::Unavailable { tag: missing } if missing == tag)
+                    matches!(share, UnkernelShareSpec::Unavailable { tag: missing } if missing == tag)
                 }) {
                     warnings.push(ExternalMountWarning {
                         guest_path: saved.mount.guest_path.clone(),
@@ -3722,7 +3737,7 @@ fn run_unkernel_backend(
                     });
                     let guest_mount = serde_json::to_string(&saved.mount)
                         .map_err(|err| RuntimeError::Custom(err.to_string()))?;
-                    let mut binding = std::collections::BTreeMap::from([
+                    let mut binding = BTreeMap::from([
                         ("role".into(), "external_bind".into()),
                         ("guest_tag".into(), tag.clone()),
                         ("guest_mount".into(), guest_mount),
@@ -3742,10 +3757,10 @@ fn run_unkernel_backend(
         for (device_id, mut binding) in external.into_values() {
             binding.insert("device_id".into(), device_id.clone());
             binding.insert("lifecycle_owned".into(), "false".into());
-            branch_resources.push(microsandbox_image::checkpoint::ResourceDescriptor {
+            branch_resources.push(ResourceDescriptor {
                 id: format!("virtio:26:{device_id}"),
                 kind: "virtiofs".into(),
-                treatment: microsandbox_image::checkpoint::ResourceTreatment::Reconnect,
+                treatment: ResourceTreatment::Reconnect,
                 binding,
             });
         }
@@ -3756,20 +3771,16 @@ fn run_unkernel_backend(
                 .checkpoint_restore
                 .as_ref()
                 .and_then(|restore| restore.network_gateway_mac)
-                .unwrap_or_else(|| {
-                    microsandbox_network::network::SmoltcpNetwork::default_gateway_mac(
-                        config.vm.sandbox_slot,
-                    )
-                });
+                .unwrap_or_else(|| SmoltcpNetwork::default_gateway_mac(config.vm.sandbox_slot));
             if let (Ok(guest_network), Ok(gateway_mac)) = (
                 serde_json::to_string(network),
                 serde_json::to_string(&gateway),
             ) {
-                branch_resources.push(microsandbox_image::checkpoint::ResourceDescriptor {
+                branch_resources.push(ResourceDescriptor {
                     id: "net:eth0".into(),
                     kind: "network".into(),
-                    treatment: microsandbox_image::checkpoint::ResourceTreatment::Reconnect,
-                    binding: std::collections::BTreeMap::from([
+                    treatment: ResourceTreatment::Reconnect,
+                    binding: BTreeMap::from([
                         ("guest_network".into(), guest_network),
                         ("gateway_mac".into(), gateway_mac),
                     ]),
@@ -3777,7 +3788,7 @@ fn run_unkernel_backend(
             }
         }
 
-        let control_handler = Arc::new(super::control::UnkernelControlHandler::new(
+        let control_handler = Arc::new(UnkernelControlHandler::new(
             config.vm.vcpus,
             config
                 .vm
@@ -3820,7 +3831,7 @@ fn run_unkernel_backend(
         } else {
             #[cfg(unix)]
             if let Err(error) = socket_paths.publish_legacy_control_link(&host_control_sock)
-                && error.kind() != std::io::ErrorKind::InvalidInput
+                && error.kind() != io::ErrorKind::InvalidInput
             {
                 tracing::warn!(
                     "legacy wasm control endpoint unavailable for {}: {error}",
@@ -3838,7 +3849,7 @@ fn run_unkernel_backend(
 
     #[cfg(unix)]
     let (_control_bridge, _bulk_bridge) = tokio_rt.block_on(async {
-        let control_listener = tokio::net::UnixListener::bind(&control_sock).map_err(|err| {
+        let control_listener = UnixListener::bind(&control_sock).map_err(|err| {
             RuntimeError::Custom(format!(
                 "bind wasm control bridge {}: {err}",
                 control_sock.display()
@@ -3848,7 +3859,7 @@ fn run_unkernel_backend(
 
         let bulk_bridge = match (&bulk_sock, &bulk_shared) {
             (Some(path), Some(bulk)) => {
-                let listener = tokio::net::UnixListener::bind(path).map_err(|err| {
+                let listener = UnixListener::bind(path).map_err(|err| {
                     RuntimeError::Custom(format!("bind wasm bulk bridge {}: {err}", path.display()))
                 })?;
                 Some(AgentConsoleStreamBridge::spawn(listener, Arc::clone(bulk)))
@@ -3886,13 +3897,11 @@ fn run_unkernel_backend(
         (control_bridge, bulk_bridge)
     };
 
-    startup_progress(crate::startup_progress::StartupProgress::phase(
-        crate::startup_progress::StartupPhase::Activating,
-    ));
+    startup_progress(StartupProgress::phase(StartupPhase::Activating));
 
     let mut worker_child = worker_launcher.spawn(&spec_path)?;
     let worker_pid = worker_child.id();
-    worker_pid_atomic.store(worker_pid, std::sync::atomic::Ordering::Release);
+    worker_pid_atomic.store(worker_pid, Ordering::Release);
     #[cfg(unix)]
     let exit_handle = UnkernelExitHandle::new(worker_pid as libc::pid_t);
     #[cfg(windows)]
@@ -3901,12 +3910,12 @@ fn run_unkernel_backend(
     let unkernel_metrics_spec = match (config.metrics_sample_interval_ms, metrics_writer.clone()) {
         (Some(interval_ms), Some(writer)) => {
             #[cfg(feature = "net")]
-            let network_metrics = network_metrics_handle
-                .map(|handle| Box::new(handle) as Box<dyn crate::metrics::NetworkMetrics>);
+            let network_metrics =
+                network_metrics_handle.map(|handle| Box::new(handle) as Box<dyn NetworkMetrics>);
             #[cfg(not(feature = "net"))]
-            let network_metrics: Option<Box<dyn crate::metrics::NetworkMetrics>> = None;
+            let network_metrics: Option<Box<dyn NetworkMetrics>> = None;
 
-            Some(crate::metrics::UnkernelMetricsSamplerSpec {
+            Some(UnkernelMetricsSamplerSpec {
                 writer,
                 sandbox_id: config.sandbox_id,
                 worker_pid,
@@ -3927,7 +3936,7 @@ fn run_unkernel_backend(
         let net_reason = Arc::clone(&exit_reason);
         network_termination_handle.set_hook(Arc::new(move || {
             tracing::warn!("secret violation requested wasm sandbox termination");
-            net_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
+            net_reason.store(EXIT_REASON_SIGNAL, Ordering::SeqCst);
             net_exit.trigger();
         }));
     }
@@ -3939,17 +3948,16 @@ fn run_unkernel_backend(
         let watch_reason = Arc::clone(&exit_reason);
         let watch_exit = exit_handle.clone();
         let watch_name = config.sandbox_name.clone();
-        let _ = std::thread::Builder::new()
+        let _ = thread::Builder::new()
             .name(format!("msb-parent-watch-{watch_name}"))
             .spawn(move || {
-                let mut file = std::fs::File::from(parent_watchdog);
+                let mut file = File::from(parent_watchdog);
                 match read_parent_watchdog_signal(&mut file) {
                     Ok(ParentWatchdogSignal::ParentExited) => {
                         tracing::info!("creator process exited; stopping attached wasm sandbox");
-                        watch_reason
-                            .store(EXIT_REASON_PARENT_EXIT, std::sync::atomic::Ordering::SeqCst);
+                        watch_reason.store(EXIT_REASON_PARENT_EXIT, Ordering::SeqCst);
                         if request_guest_shutdown(&watch_shared).is_ok() {
-                            std::thread::sleep(shutdown_flush_timeout);
+                            thread::sleep(shutdown_flush_timeout);
                         }
                         watch_exit.trigger();
                     }
@@ -3960,7 +3968,7 @@ fn run_unkernel_backend(
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "parent-watch read failed; stopping sandbox");
-                        watch_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
+                        watch_reason.store(EXIT_REASON_SIGNAL, Ordering::SeqCst);
                         watch_exit.trigger();
                     }
                 }
@@ -3969,7 +3977,7 @@ fn run_unkernel_backend(
 
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel(1);
-    let relay_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let relay_ready = Arc::new(AtomicBool::new(false));
     let relay_ready_flag = Arc::clone(&relay_ready);
     let relay_log_dir = config.log_dir.clone();
     let relay_exit = exit_handle.clone();
@@ -3994,11 +4002,11 @@ fn run_unkernel_backend(
             if let Ok(state) = UnkernelBackend::request_worker_state(&relay_worker_control_sock) {
                 relay_control_handler.sync_actual_capacity(state.cpus, state.memory_mib);
             }
-            relay_ready_flag.store(true, std::sync::atomic::Ordering::Release);
+            relay_ready_flag.store(true, Ordering::Release);
             let mut journal = relay_retention.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(err) = journal.confirm_start(
                 relay_retention_source.map(|source| source.configuration),
-                Some(microsandbox_protocol::init_observation::InitObservation::Builtin),
+                Some(InitObservation::Builtin),
             ) {
                 tracing::warn!(%err, "failed to confirm wasm activation in retention journal");
             }
@@ -4020,20 +4028,14 @@ fn run_unkernel_backend(
                 }
                 if let Err(err) = relay.run(shutdown_rx, drain_tx).await {
                     tracing::error!(%err, "wasm agent relay error");
-                    relay_reason.store(
-                        EXIT_REASON_AGENT_UNRESPONSIVE,
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+                    relay_reason.store(EXIT_REASON_AGENT_UNRESPONSIVE, Ordering::SeqCst);
                     relay_exit.trigger();
                 }
             }
             Ok(Err(err)) => {
                 tracing::error!(%err, "wasm agent failed to reach ready");
                 super::progress::publish_failure(&relay_log_dir, &err);
-                relay_reason.store(
-                    EXIT_REASON_AGENT_UNRESPONSIVE,
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+                relay_reason.store(EXIT_REASON_AGENT_UNRESPONSIVE, Ordering::SeqCst);
                 relay_exit.trigger();
             }
             Err(err) => {
@@ -4042,10 +4044,7 @@ fn run_unkernel_backend(
                     &relay_log_dir,
                     &RuntimeError::Custom(format!("agent readiness task failed: {err}")),
                 );
-                relay_reason.store(
-                    EXIT_REASON_AGENT_UNRESPONSIVE,
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+                relay_reason.store(EXIT_REASON_AGENT_UNRESPONSIVE, Ordering::SeqCst);
                 relay_exit.trigger();
             }
         }
@@ -4056,10 +4055,7 @@ fn run_unkernel_backend(
         let shutdown_reason = Arc::clone(&exit_reason);
         tokio_rt.spawn(async move {
             if drain_rx.recv().await.is_some() {
-                shutdown_reason.store(
-                    EXIT_REASON_SHUTDOWN_REQUESTED,
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+                shutdown_reason.store(EXIT_REASON_SHUTDOWN_REQUESTED, Ordering::SeqCst);
                 tracing::info!("graceful shutdown requested; waiting for wasm guest poweroff");
             }
         });
@@ -4080,28 +4076,19 @@ fn run_unkernel_backend(
             match crate::startup::run_startup_command(&startup_agent_sock_path, startup_command)
                 .await
             {
-                Ok(crate::startup::StartupCommandExit::Exited(0)) => {
+                Ok(StartupCommandExit::Exited(0)) => {
                     tracing::info!("startup command exited successfully");
                 }
-                Ok(crate::startup::StartupCommandExit::Exited(code)) => {
-                    startup_reason.store(
-                        EXIT_REASON_STARTUP_COMMAND_FAILED,
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+                Ok(StartupCommandExit::Exited(code)) => {
+                    startup_reason.store(EXIT_REASON_STARTUP_COMMAND_FAILED, Ordering::SeqCst);
                     tracing::warn!(code, "startup command exited with non-zero status");
                 }
-                Ok(crate::startup::StartupCommandExit::Failed(failed)) => {
-                    startup_reason.store(
-                        EXIT_REASON_STARTUP_COMMAND_FAILED,
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+                Ok(StartupCommandExit::Failed(failed)) => {
+                    startup_reason.store(EXIT_REASON_STARTUP_COMMAND_FAILED, Ordering::SeqCst);
                     tracing::warn!(error = %failed.message, "startup command failed to spawn");
                 }
                 Err(err) => {
-                    startup_reason.store(
-                        EXIT_REASON_STARTUP_COMMAND_FAILED,
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+                    startup_reason.store(EXIT_REASON_STARTUP_COMMAND_FAILED, Ordering::SeqCst);
                     tracing::warn!(error = %err, "startup command failed");
                 }
             }
@@ -4127,7 +4114,7 @@ fn run_unkernel_backend(
                 interval.tick().await;
                 let decision = heartbeat_reader.check(idle_timeout);
                 if relay_idle.has_attached_exec_sessions().await {
-                    last_attached_session = Some(std::time::Instant::now());
+                    last_attached_session = Some(Instant::now());
                     continue;
                 }
                 if let HeartbeatDecision::Idle(_) = decision {
@@ -4137,10 +4124,7 @@ fn run_unkernel_backend(
                         continue;
                     }
                     tracing::info!(idle_secs, "wasm sandbox idle, requesting guest shutdown");
-                    idle_reason.store(
-                        EXIT_REASON_IDLE_TIMEOUT,
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+                    idle_reason.store(EXIT_REASON_IDLE_TIMEOUT, Ordering::SeqCst);
                     if request_guest_shutdown_async(&idle_shared).await.is_ok() {
                         tokio::time::sleep(shutdown_flush_timeout).await;
                     }
@@ -4159,10 +4143,7 @@ fn run_unkernel_backend(
         tokio_rt.spawn(async move {
             tokio::time::sleep(Duration::from_secs(max_secs)).await;
             tracing::info!("wasm max duration {max_secs}s exceeded, triggering exit");
-            max_reason.store(
-                EXIT_REASON_MAX_DURATION,
-                std::sync::atomic::Ordering::SeqCst,
-            );
+            max_reason.store(EXIT_REASON_MAX_DURATION, Ordering::SeqCst);
             if request_guest_shutdown_async(&max_shared).await.is_ok() {
                 tokio::time::sleep(shutdown_flush_timeout).await;
             }
@@ -4203,7 +4184,7 @@ fn run_unkernel_backend(
             let _ = tokio::signal::ctrl_c().await;
         }
 
-        sig_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
+        sig_reason.store(EXIT_REASON_SIGNAL, Ordering::SeqCst);
         sig_exit.trigger();
     });
 
@@ -4242,7 +4223,7 @@ fn run_unkernel_backend(
             .unwrap_or(if exit_handle.was_triggered() { 0 } else { 1 }),
         Err(_) => 1,
     };
-    let startup_error = if relay_ready.load(std::sync::atomic::Ordering::Acquire) {
+    let startup_error = if relay_ready.load(Ordering::Acquire) {
         None
     } else {
         let error = match (plan.spec.restore_snapshot.is_some(), exit_code) {
@@ -4259,7 +4240,7 @@ fn run_unkernel_backend(
         super::progress::publish_failure(&config.log_dir, &error);
         Some(error)
     };
-    let reason_tag = exit_reason.load(std::sync::atomic::Ordering::SeqCst);
+    let reason_tag = exit_reason.load(Ordering::SeqCst);
     let term_reason = termination_reason(reason_tag, exit_code, false);
 
     tokio_rt.block_on(async {
@@ -4275,7 +4256,7 @@ fn run_unkernel_backend(
             config.sandbox_id,
             run_db_id,
             Some(&retention_boot),
-            crate::retention::RetentionTerminalOrigin::RuntimeExit,
+            RetentionTerminalOrigin::RuntimeExit,
         )
         .await
         {
@@ -5462,7 +5443,6 @@ mod custom_backend_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::VmConfig;
     use super::{
         AGENT_BULK_QUEUE_SIZE, AGENT_CONTROL_QUEUE_SIZE, AgentTransportProfile, ConsoleSharedState,
         HostPermissions, StatVirtualization, agent_kernel_cmdline, agent_primary_queue_size,
@@ -5482,6 +5462,7 @@ mod tests {
         DiskMountSpec, UpperLayerSpec, UpperSpec, prepare_runtime_restore_namespace,
         recover_owned_disk_layers, validate_disk_mount_layers, validate_upper_layers,
     };
+    use super::{VmBackendKind, VmConfig};
     #[cfg(feature = "net")]
     use super::{add_secret_env, to_krun_network_rate_limiters};
 
@@ -5963,7 +5944,7 @@ mod tests {
         };
         shape_rootfs(&mut vm);
         super::Config {
-            backend: crate::backend::VmBackendKind::Libkrun,
+            backend: VmBackendKind::Libkrun,
             retention_source: None,
             agent_transport: AgentTransportProfile::default(),
             sandbox_name: "trampoline-test".into(),

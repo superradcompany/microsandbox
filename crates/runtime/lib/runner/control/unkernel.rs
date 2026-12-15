@@ -12,7 +12,9 @@
 //!   vCPU/memory hotplug requests.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::env;
 use std::fs;
+use std::io;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -31,10 +33,13 @@ use microsandbox_image::checkpoint::{
 use microsandbox_image::snapshot::{
     OwnedDirectoryPayload, OwnedMountSnapshot, OwnedVolumeCapture, OwnedVolumeData,
 };
+#[cfg(feature = "net")]
+use microsandbox_network::secrets::handle::SecretsHandle;
 use microsandbox_protocol::AGENT_BACKEND_WASM;
+use microsandbox_protocol::bootstrap::{BootstrapDirMount, BootstrapMountFlags};
 use microsandbox_protocol::control::*;
 use microsandbox_protocol::core::{
-    CoreError, RootDiskGrow as GuestRootDiskGrow, RootDiskState as GuestRootDiskState,
+    CoreError, Ready, RootDiskGrow as GuestRootDiskGrow, RootDiskState as GuestRootDiskState,
     WorkloadFailureDisposition, WorkloadFreeze, WorkloadFrozen, WorkloadThaw, WorkloadThawMode,
     WorkloadThawed,
 };
@@ -49,6 +54,7 @@ use microsandbox_types::snapshot::disk::{DiskGenerationManifest, DiskLayerRef};
 use microsandbox_types::{
     DiskCompactionDiskResult, DiskCompactionResult, DiskCompactionTarget, ExecLimits,
 };
+use tokio::runtime::Handle;
 
 use super::handler::{Handler, Reply, Response};
 use crate::backend::{
@@ -74,7 +80,7 @@ use crate::runner::workload_control::{InputGate, WorkloadControl};
 pub(crate) struct UnkernelCaptureAuthority {
     pub(crate) retention: Arc<Mutex<RetentionJournal>>,
     pub(crate) db: DbWriteConnection,
-    pub(crate) tokio_handle: tokio::runtime::Handle,
+    pub(crate) tokio_handle: Handle,
     pub(crate) runtime_script_root: Option<fs::File>,
     pub(crate) storage: MountedStorageEvidence,
     pub(crate) block_mounts: BTreeMap<String, String>,
@@ -120,7 +126,7 @@ pub(crate) struct UnkernelDiskAuthority {
     pub(crate) agent_sock: Option<PathBuf>,
     /// Original launch base path of the writable root disk (retained across compaction).
     pub(crate) launch_base: Option<PathBuf>,
-    pub(crate) tokio_handle: tokio::runtime::Handle,
+    pub(crate) tokio_handle: Handle,
     /// Guest block device name (`"wda"` or `"wdb"`) for the writable root/upper disk.
     pub(crate) root_guest_name: Option<String>,
     /// Live disk specs attached to the worker (updated atomically on rollover/compaction/grow).
@@ -194,7 +200,7 @@ pub(crate) struct UnkernelControlHandler {
     branch_resources: Vec<ResourceDescriptor>,
     captured_agent_ready: Mutex<Option<String>>,
     #[cfg(feature = "net")]
-    secrets: Option<microsandbox_network::secrets::handle::SecretsHandle>,
+    secrets: Option<SecretsHandle>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -224,9 +230,7 @@ impl UnkernelControlHandler {
         disk_authority: Option<UnkernelDiskAuthority>,
         workload_control: Option<Arc<WorkloadControl>>,
         branch_resources: Vec<ResourceDescriptor>,
-        #[cfg(feature = "net")] secrets: Option<
-            microsandbox_network::secrets::handle::SecretsHandle,
-        >,
+        #[cfg(feature = "net")] secrets: Option<SecretsHandle>,
     ) -> Self {
         let effective_max_vcpus = max_vcpus.max(vcpus);
         let effective_max_memory_mib = max_memory_mib.max(memory_mib);
@@ -357,8 +361,7 @@ impl UnkernelControlHandler {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .unwrap_or_else(|| {
-                serde_json::to_string(&microsandbox_protocol::core::Ready::default())
-                    .unwrap_or_else(|_| "{}".into())
+                serde_json::to_string(&Ready::default()).unwrap_or_else(|_| "{}".into())
             });
         let mut agent_binding = BTreeMap::from([("ready".into(), ready_json)]);
         let unavailable = self.has_unavailable_mount();
@@ -380,7 +383,7 @@ impl UnkernelControlHandler {
         });
         if let Some(disk_auth) = &self.disk_authority {
             for volume in &disk_auth.owned_volumes {
-                let flags = microsandbox_protocol::bootstrap::BootstrapMountFlags {
+                let flags = BootstrapMountFlags {
                     readonly: volume.mount.options.readonly,
                     noexec: volume.mount.options.noexec,
                     nosuid: volume.mount.options.nosuid,
@@ -388,7 +391,7 @@ impl UnkernelControlHandler {
                 };
                 match &volume.source {
                     UnkernelOwnedVolumeSource::Directory { .. } => {
-                        let mount = microsandbox_protocol::bootstrap::BootstrapDirMount {
+                        let mount = BootstrapDirMount {
                             tag: volume.mount_id.clone(),
                             guest_path: volume.mount.guest.clone(),
                             flags,
@@ -688,7 +691,7 @@ impl UnkernelControlHandler {
             .map_err(|err| format!("create checkpoint store: {err}"))?;
         match fs::create_dir(dir) {
             Ok(()) => Ok(CaptureDirGuard(Some(dir.to_path_buf()))),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 Err("checkpoint identity is already published".into())
             }
             Err(err) => Err(format!("create checkpoint dir {}: {err}", dir.display())),
@@ -792,7 +795,7 @@ impl UnkernelControlHandler {
 
                 let memory_manifest = MemoryManifest {
                     schema: "microsandbox.memory/1".into(),
-                    architecture: std::env::consts::ARCH.into(),
+                    architecture: env::consts::ARCH.into(),
                     guest_page_size: 4096,
                     topology_generation: 1,
                     generation: pause_generation.max(1),
@@ -848,7 +851,7 @@ impl UnkernelControlHandler {
                     schema: "microsandbox.checkpoint/1".into(),
                     checkpoint_id: checkpoint_id.clone(),
                     capture_intent: intent,
-                    architecture: std::env::consts::ARCH.into(),
+                    architecture: env::consts::ARCH.into(),
                     geometry: CheckpointGeometry {
                         vcpus: self.boot_vcpus,
                         max_vcpus: self.max_vcpus.max(self.boot_vcpus),
@@ -944,7 +947,7 @@ impl UnkernelControlHandler {
         if rc != 0 {
             return Err(format!(
                 "SIGSTOP wasm worker {pid} failed: {}",
-                std::io::Error::last_os_error()
+                io::Error::last_os_error()
             ));
         }
         Ok(())
@@ -975,7 +978,7 @@ impl UnkernelControlHandler {
         if rc != 0 {
             return Err(format!(
                 "SIGCONT wasm worker {pid} failed: {}",
-                std::io::Error::last_os_error()
+                io::Error::last_os_error()
             ));
         }
         Ok(())
@@ -1702,10 +1705,10 @@ impl UnkernelControlHandler {
     /// Caller must hold `paused_guard` with the worker resumed and flushed before invoking this
     /// when coordinating with a memory capture.
     fn rollover_and_stage_root_disk(
-        worker_sock: &std::path::Path,
+        worker_sock: &Path,
         disk_auth: &UnkernelDiskAuthority,
         capture_id: &str,
-        dest_dir: &std::path::Path,
+        dest_dir: &Path,
         record_integrity: bool,
     ) -> Result<(DiskGenerationManifest, u64), String> {
         let Some(root_guest_name) = disk_auth.root_guest_name.as_deref() else {
@@ -1851,9 +1854,9 @@ impl UnkernelControlHandler {
     ///   `<dest_dir>/owned/<mount_id>`.
     /// - Owned block devices adopt a private head before publishing its journal.
     fn capture_owned_volumes(
-        worker_sock: &std::path::Path,
+        worker_sock: &Path,
         disk_auth: &UnkernelDiskAuthority,
-        dest_dir: &std::path::Path,
+        dest_dir: &Path,
         pause_generation: u64,
     ) -> Result<(Vec<OwnedVolumeCapture>, Vec<DiskGenerationManifest>), String> {
         if disk_auth.owned_volumes.is_empty() {
@@ -2132,7 +2135,7 @@ impl UnkernelControlHandler {
         };
         let branch_state = LocalBranchState {
             id: request.branch_id,
-            architecture: std::env::consts::ARCH.to_string(),
+            architecture: env::consts::ARCH.to_string(),
             pause_generation,
             execution_state,
             devices: Vec::new(),
@@ -3096,7 +3099,7 @@ fn windows_suspend_or_resume_process(pid: u32, suspend: bool) -> Result<(), Stri
     if handle.is_null() {
         return Err(format!(
             "OpenProcess(PROCESS_SUSPEND_RESUME, {pid}) failed: {}",
-            std::io::Error::last_os_error()
+            io::Error::last_os_error()
         ));
     }
 
@@ -3134,8 +3137,12 @@ fn windows_suspend_or_resume_process(pid: u32, suspend: bool) -> Result<(), Stri
 #[cfg(all(test, unix))]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::process::Command;
     use std::sync::atomic::AtomicBool;
+
+    use microsandbox_protocol::restore_transport::GuestFrozen;
+    use tokio::runtime::{Builder, Runtime};
 
     use super::*;
 
@@ -3276,7 +3283,7 @@ mod tests {
         // Spawn a mock worker-control.sock handling flush_disks, rebind_disk, and snapshot.
         let sock_path = dir.path().join("worker-control.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
-        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let server_stop = Arc::clone(&stop_flag);
         let refreshes = Arc::new(AtomicU32::new(0));
         let worker_refreshes = Arc::clone(&refreshes);
@@ -3325,10 +3332,7 @@ mod tests {
             }
         });
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
         let disk_authority = UnkernelDiskAuthority {
             sandboxes_dir: sandboxes_dir.clone(),
             source_name: "parent-sbx".into(),
@@ -3533,7 +3537,7 @@ mod tests {
         }
 
         stop_flag.store(true, Ordering::Release);
-        let _ = std::os::unix::net::UnixStream::connect(&sock_path);
+        let _ = UnixStream::connect(&sock_path);
         let _ = server_thread.join();
     }
 
@@ -3663,7 +3667,7 @@ mod tests {
         // Mock worker control socket accepting flush_disks, snapshot, and rebind_disk.
         let worker_sock = dir.path().join("worker-control.sock");
         let listener = UnixListener::bind(&worker_sock).unwrap();
-        let reject_owned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reject_owned = Arc::new(AtomicBool::new(false));
         let reject_owned_bg = Arc::clone(&reject_owned);
         let _server = std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -3708,7 +3712,7 @@ mod tests {
             }
         });
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
+        let rt = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
@@ -3790,7 +3794,7 @@ mod tests {
                                 Message::with_payload(
                                     MessageType::WorkloadFrozen,
                                     request.id,
-                                    &microsandbox_protocol::restore_transport::GuestFrozen {
+                                    &GuestFrozen {
                                         frozen: WorkloadFrozen {
                                             external_mounts_synced: !is_old_agent,
                                             attempt_id: freeze.attempt_id,
@@ -4086,7 +4090,7 @@ mod tests {
         let checkpoints_dir = source_dir.join("checkpoints");
 
         let sock_path = dir.path().join("worker.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let listener = UnixListener::bind(&sock_path).unwrap();
         let saw_stop = Arc::new(AtomicBool::new(false));
         let worker_saw_stop = Arc::clone(&saw_stop);
         let worker = std::thread::spawn(move || {
@@ -4278,7 +4282,7 @@ mod tests {
         let checkpoints_dir = source_dir.join("checkpoints");
 
         let sock_path = dir.path().join("worker.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let listener = UnixListener::bind(&sock_path).unwrap();
         let worker = std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -4318,7 +4322,7 @@ mod tests {
             },
             false,
         );
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = Runtime::new().unwrap();
         let mut rx = workload.start();
         let parker = Arc::clone(&workload);
         let park_task = rt.spawn(async move {
@@ -4476,7 +4480,7 @@ mod tests {
     fn apply_pair_leaves_cpus_and_memory_unchanged_when_either_side_fails() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("worker.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let listener = UnixListener::bind(&sock_path).unwrap();
         let ops = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
         let worker_ops = Arc::clone(&ops);
         let worker = std::thread::spawn(move || {
@@ -4602,7 +4606,7 @@ mod tests {
         //    shortfall) updates actual/metrics state while preserving requested `target_mib`.
         let dir2 = tempfile::tempdir().unwrap();
         let sock2 = dir2.path().join("worker2.sock");
-        let listener2 = std::os::unix::net::UnixListener::bind(&sock2).unwrap();
+        let listener2 = UnixListener::bind(&sock2).unwrap();
         let worker2 = std::thread::spawn(move || {
             for stream in listener2.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());

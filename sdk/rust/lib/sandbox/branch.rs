@@ -1,6 +1,8 @@
 //! Direct local execution forking through the existing control and restore paths.
 
 #[cfg(feature = "local")]
+use std::fs::File;
+#[cfg(feature = "local")]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "local")]
@@ -10,6 +12,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "local")]
 use microsandbox_control_client::CreateBranch;
+#[cfg(feature = "local")]
+use microsandbox_protocol::control::BranchCreate;
 #[cfg(feature = "local")]
 use microsandbox_runtime::checkpoint::LocalBranchState;
 #[cfg(all(feature = "local", target_os = "linux"))]
@@ -575,7 +579,7 @@ pub(crate) async fn capture_child(
     #[cfg(not(target_os = "linux"))]
     let use_memfd = false;
 
-    let (memory, response_path): (Option<std::fs::File>, Option<PathBuf>) = if use_memfd {
+    let (memory, response_path): (Option<File>, Option<PathBuf>) = if use_memfd {
         #[cfg(target_os = "linux")]
         {
             let memory = Some(microsandbox_runtime::memory_handoff::create()?);
@@ -602,7 +606,7 @@ pub(crate) async fn capture_child(
             unreachable!()
         }
     } else {
-        let request = microsandbox_protocol::control::BranchCreate {
+        let request = BranchCreate {
             guest_flush: source.guest_flush,
             record_integrity,
             branch_id: id.clone(),

@@ -26,6 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use microsandbox_agent_client::OptimizedAgentClient as AgentClient;
+#[cfg(feature = "net")]
+use microsandbox_network::config::MultiTenantConfig;
 use microsandbox_protocol::bootstrap::{
     BootstrapBlockRoot, BootstrapBlockRootUpper, BootstrapDirMount, BootstrapFileMount,
     BootstrapMountFlags, GuestBootstrap,
@@ -36,10 +38,14 @@ use microsandbox_protocol::exec::{ExecExited, ExecRequest, ExecStderr, ExecStdou
 use microsandbox_protocol::message::{Message, MessageType};
 use microsandbox_runtime::backend::{UnkernelBackend, UnkernelHostEndpoints, VmBackendKind};
 use microsandbox_runtime::console::{AgentConsoleStreamBridge, ConsoleSharedState};
+use microsandbox_runtime::ipc::SandboxLifecycleGuard;
 use microsandbox_runtime::launch::FileMountConfig;
 use microsandbox_runtime::relay::AgentRelay;
 use microsandbox_runtime::vm::{AgentTransportProfile, Config, VmConfig};
 use microsandbox_types::{CpuPlacement, GuestClockPolicy, TransparentHugePagePolicy};
+use tokio::net::UnixListener;
+#[cfg(feature = "net")]
+use tokio::runtime::Handle;
 
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
@@ -182,9 +188,7 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
         runtime_dir: base.join("runtime"),
         sandboxes_dir: base.to_path_buf(),
         run_dir: base.to_path_buf(),
-        lifecycle_guard: microsandbox_runtime::ipc::SandboxLifecycleGuard::from_inherited_file(
-            lock_file,
-        ),
+        lifecycle_guard: SandboxLifecycleGuard::from_inherited_file(lock_file),
         cpu_lease_dir: base.join("cpu"),
         writeback_lease_dir: base.join("wb"),
         block_writeback_pool_bytes: None,
@@ -261,7 +265,7 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
             #[cfg(feature = "net")]
             deployment_profile: microsandbox_types::DeploymentProfile::default(),
             #[cfg(feature = "net")]
-            multi_tenant: microsandbox_network::config::MultiTenantConfig::default(),
+            multi_tenant: MultiTenantConfig::default(),
             #[cfg(feature = "net")]
             sandbox_slot: 0,
             checkpoint_restore: None,
@@ -300,7 +304,7 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
     shared.rx_ring.push(bootstrap_frame).unwrap();
     shared.rx_wake.wake();
 
-    let control_listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
+    let control_listener = UnixListener::bind(&control_sock).unwrap();
     let _bridge = AgentConsoleStreamBridge::spawn(control_listener, Arc::clone(&shared));
 
     // Spawn the unkernel Node worker.
@@ -485,7 +489,7 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
     )
     .expect("create SmoltcpNetwork");
     network
-        .start(tokio::runtime::Handle::current())
+        .start(Handle::current())
         .expect("start SmoltcpNetwork");
 
     let guest_mac = network.guest_mac();
@@ -498,7 +502,7 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
     let host_alias = network.guest_host_alias().to_string();
 
     let net_sock = base.join("net.sock");
-    let net_listener = tokio::net::UnixListener::bind(&net_sock).unwrap();
+    let net_listener = UnixListener::bind(&net_sock).unwrap();
     let _net_bridge = NetFrameStreamBridge::spawn(net_listener, network.take_backend())
         .expect("spawn NetFrameStreamBridge");
 
@@ -523,9 +527,7 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
         runtime_dir: base.join("runtime"),
         sandboxes_dir: base.to_path_buf(),
         run_dir: base.to_path_buf(),
-        lifecycle_guard: microsandbox_runtime::ipc::SandboxLifecycleGuard::from_inherited_file(
-            lock_file,
-        ),
+        lifecycle_guard: SandboxLifecycleGuard::from_inherited_file(lock_file),
         cpu_lease_dir: base.join("cpu"),
         writeback_lease_dir: base.join("wb"),
         block_writeback_pool_bytes: None,
@@ -624,7 +626,7 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
     shared.rx_ring.push(bootstrap_frame).unwrap();
     shared.rx_wake.wake();
 
-    let control_listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
+    let control_listener = UnixListener::bind(&control_sock).unwrap();
     let _bridge = AgentConsoleStreamBridge::spawn(control_listener, Arc::clone(&shared));
 
     let mut worker = Command::new("node")
@@ -749,9 +751,7 @@ async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
         runtime_dir: base.join("runtime"),
         sandboxes_dir: base.to_path_buf(),
         run_dir: base.to_path_buf(),
-        lifecycle_guard: microsandbox_runtime::ipc::SandboxLifecycleGuard::from_inherited_file(
-            lock_file,
-        ),
+        lifecycle_guard: SandboxLifecycleGuard::from_inherited_file(lock_file),
         cpu_lease_dir: base.join("cpu"),
         writeback_lease_dir: base.join("wb"),
         block_writeback_pool_bytes: None,
@@ -811,7 +811,7 @@ async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
             #[cfg(feature = "net")]
             deployment_profile: microsandbox_types::DeploymentProfile::default(),
             #[cfg(feature = "net")]
-            multi_tenant: microsandbox_network::config::MultiTenantConfig::default(),
+            multi_tenant: MultiTenantConfig::default(),
             #[cfg(feature = "net")]
             sandbox_slot: 0,
             checkpoint_restore: None,
@@ -855,9 +855,9 @@ async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
     shared.rx_ring.push(bootstrap_frame).unwrap();
     shared.rx_wake.wake();
 
-    let control_listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
+    let control_listener = UnixListener::bind(&control_sock).unwrap();
     let _control_bridge = AgentConsoleStreamBridge::spawn(control_listener, Arc::clone(&shared));
-    let bulk_listener = tokio::net::UnixListener::bind(&bulk_sock).unwrap();
+    let bulk_listener = UnixListener::bind(&bulk_sock).unwrap();
     let _bulk_bridge = AgentConsoleStreamBridge::spawn(bulk_listener, Arc::clone(&bulk_shared));
 
     let mut worker = Command::new("node")
@@ -967,9 +967,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
             runtime_dir: base.join("runtime"),
             sandboxes_dir: base.to_path_buf(),
             run_dir: base.to_path_buf(),
-            lifecycle_guard: microsandbox_runtime::ipc::SandboxLifecycleGuard::from_inherited_file(
-                lock_file,
-            ),
+            lifecycle_guard: SandboxLifecycleGuard::from_inherited_file(lock_file),
             cpu_lease_dir: base.join("cpu"),
             writeback_lease_dir: base.join("wb"),
             block_writeback_pool_bytes: None,
@@ -1034,7 +1032,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
                 #[cfg(feature = "net")]
                 deployment_profile: microsandbox_types::DeploymentProfile::default(),
                 #[cfg(feature = "net")]
-                multi_tenant: microsandbox_network::config::MultiTenantConfig::default(),
+                multi_tenant: MultiTenantConfig::default(),
                 #[cfg(feature = "net")]
                 sandbox_slot: 0,
                 checkpoint_restore: None,
@@ -1081,7 +1079,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
     shared1.rx_wake.wake();
 
     let _bridge1 = AgentConsoleStreamBridge::spawn(
-        tokio::net::UnixListener::bind(&control_sock_1).unwrap(),
+        UnixListener::bind(&control_sock_1).unwrap(),
         Arc::clone(&shared1),
     );
     let mut worker1 = Command::new("node")
@@ -1239,7 +1237,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
         .await
         .unwrap();
     let _bridge2 = AgentConsoleStreamBridge::spawn(
-        tokio::net::UnixListener::bind(&control_sock_2).unwrap(),
+        UnixListener::bind(&control_sock_2).unwrap(),
         Arc::clone(&shared2),
     );
     let mut worker2 = Command::new("node")

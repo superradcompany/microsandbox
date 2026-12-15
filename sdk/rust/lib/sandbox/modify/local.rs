@@ -4274,6 +4274,7 @@ mod tests {
     #[tokio::test]
     async fn restored_hotplug_cpu_state_still_rejects_invalid_targets() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
 
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let local = crate::test_support::local_backend_builder(home.path())
@@ -4283,7 +4284,7 @@ mod tests {
         let agent = local.agent_socket_paths("api").remove(0);
         let path = microsandbox_runtime::control::control_socket_path_for(&agent);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        let listener = UnixListener::bind(path).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -4337,6 +4338,7 @@ mod tests {
     #[tokio::test]
     async fn restored_targets_use_complete_frames_and_requested_not_actual_sizes() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
 
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let local = crate::test_support::local_backend_builder(home.path())
@@ -4346,7 +4348,7 @@ mod tests {
         let agent = local.agent_socket_paths("api").remove(0);
         let path = microsandbox_runtime::control::control_socket_path_for(&agent);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        let listener = UnixListener::bind(path).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -4406,6 +4408,7 @@ mod tests {
     #[tokio::test]
     async fn restored_wasm_targets_reconcile_shrunk_cpus_and_memory_while_vm_enforces_boot_floor() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
 
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let local = crate::test_support::local_backend_builder(home.path())
@@ -4415,7 +4418,7 @@ mod tests {
         let agent = local.agent_socket_paths("api").remove(0);
         let path = microsandbox_runtime::control::control_socket_path_for(&agent);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        let listener = UnixListener::bind(path).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);

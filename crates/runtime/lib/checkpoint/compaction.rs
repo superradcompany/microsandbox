@@ -8,7 +8,9 @@ use microsandbox_types::{
     DiskCompactionDiskResult, DiskCompactionResult, DiskCompactionTarget, OwnedVolumeStorage,
     VolumeMount,
 };
+use tokio::runtime::Handle;
 
+use super::RuntimeOwnedRootLayer;
 #[cfg(feature = "runner")]
 use super::disk::RootDiskRolloverError as Failure;
 use super::disk::{RetiredRootDisk, RootDiskCompaction, RuntimeOwnedRootDisk};
@@ -52,7 +54,7 @@ impl WorkerCompaction {
     pub(crate) fn prepare(
         runtime_dir: &Path,
         owned_id: Option<&str>,
-        runtime: &tokio::runtime::Handle,
+        runtime: &Handle,
         count: usize,
     ) -> Result<Self, String> {
         let (disk, plan) = if let Some(id) = owned_id {
@@ -76,7 +78,7 @@ impl WorkerCompaction {
         self.plan.result()
     }
 
-    pub(crate) fn layers(&self) -> Option<Vec<super::RuntimeOwnedRootLayer>> {
+    pub(crate) fn layers(&self) -> Option<Vec<RuntimeOwnedRootLayer>> {
         match &self.plan {
             Plan::Root(plan) => plan.replacement_layers(),
             Plan::Owned(plan) => plan.replacement_layers(),

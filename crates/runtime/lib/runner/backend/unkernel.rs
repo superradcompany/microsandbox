@@ -5,21 +5,23 @@
 //! worker, while keeping [`crate::relay::AgentRelay`] and all host services
 //! unchanged by bridging `AF_VSOCK` streams into [`crate::console::ConsoleSharedState`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 #[cfg(all(unix, feature = "net"))]
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
-use std::os::unix::net::UnixDatagram as StdUnixDatagram;
+use std::os::unix::net::{UnixDatagram as StdUnixDatagram, UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 #[cfg(any(unix, feature = "net"))]
 use std::sync::Arc;
 #[cfg(feature = "net")]
 use std::sync::Mutex;
+use std::time::Duration;
 
+use microsandbox_image::checkpoint::{CheckpointManifest, LocalObjectStore, ObjectId};
 use microsandbox_protocol::bootstrap::{
     BootstrapBlockRoot, BootstrapBlockRootUpper, BootstrapSecurityProfile, GuestBootstrap,
 };
@@ -57,7 +59,7 @@ use tokio::task::JoinHandle;
 use super::super::workload_control::InputGate;
 use super::{VmBackend, VmBackendKind};
 use crate::console::ConsoleSharedState;
-use crate::vm::{AgentTransportProfile, Config};
+use crate::vm::{AgentTransportProfile, Config, UpperLayerSpec, VmConfig};
 use crate::{RuntimeError, RuntimeResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -127,7 +129,7 @@ const MAX_DGRAM_ACTIVE_PEERS: usize = 256;
 //--------------------------------------------------------------------------------------------------
 
 #[cfg(unix)]
-type WorkerStream = std::os::unix::net::UnixStream;
+type WorkerStream = StdUnixStream;
 #[cfg(windows)]
 type WorkerStream = fs::File;
 
@@ -575,7 +577,7 @@ impl UnkernelBackend {
                 restore.external_mount_policy
                     == microsandbox_types::ExternalMountRestorePolicy::Relaxed
             });
-        let mut seen_share_tags = std::collections::HashSet::new();
+        let mut seen_share_tags = HashSet::new();
         for share in &shares {
             match share {
                 UnkernelShareSpec::Directory { tag, .. }
@@ -888,8 +890,8 @@ impl UnkernelBackend {
             let stream = WorkerStream::connect(path).map_err(|e| {
                 RuntimeError::Custom(format!("connect wasm worker {}: {e}", path.display()))
             })?;
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
-            stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
+            stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
             stream
         };
         #[cfg(windows)]
@@ -911,7 +913,7 @@ impl UnkernelBackend {
         stream
             .read_line(&mut response_line)
             .map_err(|error| match error.kind() {
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
                     RuntimeError::Custom("timed out waiting for wasm worker response".into())
                 }
                 _ => RuntimeError::Custom(format!("read wasm worker response: {error}")),
@@ -943,8 +945,8 @@ impl UnkernelBackend {
             let stream = WorkerStream::connect(path).map_err(|e| {
                 RuntimeError::Custom(format!("connect wasm worker {}: {e}", path.display()))
             })?;
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
-            stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
+            stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
             stream
         };
         #[cfg(windows)]
@@ -991,7 +993,7 @@ impl UnkernelBackend {
         }
 
         let mut pre_freeze = PreFreezeGate(Some(gate));
-        let timeout = std::time::Duration::from_secs(30);
+        let timeout = Duration::from_secs(30);
 
         let rx = {
             let host_input = tokio::time::timeout(timeout, workload.parked_position())
@@ -1481,7 +1483,7 @@ impl UnkernelWorkerLauncher {
             unsafe {
                 command.pre_exec(move || {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(std::io::Error::last_os_error());
+                        return Err(io::Error::last_os_error());
                     }
                     if libc::getppid() != parent_pid {
                         libc::_exit(1);
@@ -1639,7 +1641,7 @@ impl NetFrameStreamBridge {
             'rx: loop {
                 drain_backend_rx(&backend, &mut scratch, &mut batch);
                 if batch.is_empty() {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                     continue;
                 }
                 for eth in batch.drain(..) {
@@ -1962,7 +1964,7 @@ fn dup_cloexec(raw_fd: RawFd) -> RuntimeResult<OwnedFd> {
     if duped < 0 {
         return Err(RuntimeError::Custom(format!(
             "dup wasm net wake fd: {}",
-            std::io::Error::last_os_error()
+            io::Error::last_os_error()
         )));
     }
     // SAFETY: `duped` is a newly created file descriptor owned exclusively here.
@@ -2240,9 +2242,9 @@ fn read_unkernel_manifest(dir: &Path) -> RuntimeResult<UnkernelCheckpointManifes
                 canonical_manifest.display()
             ))
         })?;
-        let checkpoint = microsandbox_image::checkpoint::CheckpointManifest::from_bytes(&raw)
+        let checkpoint = CheckpointManifest::from_bytes(&raw)
             .map_err(|err| RuntimeError::Custom(format!("parse checkpoint manifest: {err}")))?;
-        let store = microsandbox_image::checkpoint::LocalObjectStore::open(dir)
+        let store = LocalObjectStore::open(dir)
             .map_err(|err| RuntimeError::Custom(format!("open checkpoint object store: {err}")))?;
         let exec_bytes =
             fs::read(store.object_path(&checkpoint.execution_state)).map_err(|err| {
@@ -2269,9 +2271,9 @@ fn resolve_unkernel_manifest_memory(
         )));
     }
     if manifest.memory_file.starts_with("sha256:") {
-        let id = microsandbox_image::checkpoint::ObjectId::new(&manifest.memory_file)
+        let id = ObjectId::new(&manifest.memory_file)
             .map_err(|err| RuntimeError::Custom(format!("invalid wasm memory object id: {err}")))?;
-        let store = microsandbox_image::checkpoint::LocalObjectStore::open(dir)
+        let store = LocalObjectStore::open(dir)
             .map_err(|err| RuntimeError::Custom(format!("open checkpoint object store: {err}")))?;
         let object_path = store.object_path(&id);
         if !object_path.is_file() {
@@ -2327,7 +2329,7 @@ fn disk_format_str(format: DiskImageFormat) -> &'static str {
 }
 
 fn translate_layer_chain(
-    chain: &[crate::vm::UpperLayerSpec],
+    chain: &[UpperLayerSpec],
 ) -> RuntimeResult<(PathBuf, String, Vec<UnkernelDiskLayerSpec>)> {
     let head = chain
         .last()
@@ -2351,7 +2353,7 @@ fn translate_layer_chain(
 }
 
 fn translate_rootfs_disks(
-    vm: &crate::vm::VmConfig,
+    vm: &VmConfig,
     disks: &mut Vec<UnkernelDiskSpec>,
     bootstrap: &mut GuestBootstrap,
 ) -> RuntimeResult<()> {
@@ -2465,7 +2467,7 @@ fn translate_rootfs_disks(
 
 type ResolvedUpperDisk = (PathBuf, String, Vec<UnkernelDiskLayerSpec>, bool);
 
-fn resolve_upper_disk(vm: &crate::vm::VmConfig) -> RuntimeResult<Option<ResolvedUpperDisk>> {
+fn resolve_upper_disk(vm: &VmConfig) -> RuntimeResult<Option<ResolvedUpperDisk>> {
     if let Some(spec) = &vm.rootfs_upper_spec {
         let (path, fmt, layers) = translate_layer_chain(&spec.layers)?;
         return Ok(Some((path, fmt, layers, spec.read_only)));
@@ -2544,12 +2546,22 @@ fn verify_aarch64_elf(path: &Path) -> RuntimeResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Waker};
+
+    #[cfg(feature = "net")]
+    use microsandbox_network::config::MultiTenantConfig;
     use microsandbox_protocol::bootstrap::{
         BootstrapDiskMount, BootstrapIpv4, BootstrapIpv6, BootstrapNetwork,
     };
     use microsandbox_types::VsockRouteSpec;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use crate::ipc::SandboxLifecycleGuard;
+    use crate::launch::FileMountConfig;
+    use crate::vm::{DiskMountSpec, UpperSpec};
+
+    use super::*;
 
     #[test]
     fn restore_distinguishes_legacy_and_frozen_execution_state() {
@@ -2586,18 +2598,17 @@ mod tests {
     }
 
     fn minimal_config(dir: &Path) -> Config {
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let run_dir = dir.join("run");
         fs::create_dir_all(&run_dir).unwrap();
-        let lifecycle_guard =
-            crate::ipc::SandboxLifecycleGuard::try_acquire(&run_dir, &format!("demo-{id}"))
-                .unwrap()
-                .unwrap();
+        let lifecycle_guard = SandboxLifecycleGuard::try_acquire(&run_dir, &format!("demo-{id}"))
+            .unwrap()
+            .unwrap();
         Config {
             backend: VmBackendKind::Unkernel,
             retention_source: None,
-            agent_transport: crate::vm::AgentTransportProfile::Combined,
+            agent_transport: AgentTransportProfile::Combined,
             sandbox_name: "demo".into(),
             sandbox_id: 1,
             log_level: None,
@@ -2624,7 +2635,7 @@ mod tests {
             max_duration_secs: None,
             metrics_sample_interval_ms: None,
             metrics_slot: None,
-            vm: crate::vm::VmConfig {
+            vm: VmConfig {
                 libkrunfw_path: PathBuf::new(),
                 thp: TransparentHugePagePolicy::default(),
                 nested_virt: false,
@@ -2651,11 +2662,11 @@ mod tests {
                 rootfs_upper_spec: None,
                 mounts: vec!["work:/host/work:ro".into()],
                 owned_volumes: vec![],
-                file_mounts: vec![crate::launch::FileMountConfig {
+                file_mounts: vec![FileMountConfig {
                     mount: "cfg0:/host/app.toml:ro".into(),
                     filename: "app.toml".into(),
                 }],
-                disks: vec![crate::vm::DiskMountSpec {
+                disks: vec![DiskMountSpec {
                     id: "data0".into(),
                     host: PathBuf::from("/sbx/data.img"),
                     layers: vec![],
@@ -2689,7 +2700,7 @@ mod tests {
                 #[cfg(feature = "net")]
                 deployment_profile: microsandbox_types::DeploymentProfile::default(),
                 #[cfg(feature = "net")]
-                multi_tenant: microsandbox_network::config::MultiTenantConfig::default(),
+                multi_tenant: MultiTenantConfig::default(),
                 #[cfg(feature = "net")]
                 sandbox_slot: 0,
                 checkpoint_restore: None,
@@ -2941,17 +2952,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backend = UnkernelBackend::new();
         let mut cfg = minimal_config(dir.path());
-        cfg.vm.rootfs_upper_spec = Some(crate::vm::UpperSpec {
+        cfg.vm.rootfs_upper_spec = Some(UpperSpec {
             layers: vec![
-                crate::vm::UpperLayerSpec {
+                UpperLayerSpec {
                     path: PathBuf::from("/sbx/base.ext4"),
                     format: DiskImageFormat::Raw,
                 },
-                crate::vm::UpperLayerSpec {
+                UpperLayerSpec {
                     path: PathBuf::from("/sbx/snap1.qcow2"),
                     format: DiskImageFormat::Qcow2,
                 },
-                crate::vm::UpperLayerSpec {
+                UpperLayerSpec {
                     path: PathBuf::from("/sbx/head.qcow2"),
                     format: DiskImageFormat::Qcow2,
                 },
@@ -3125,8 +3136,8 @@ mod tests {
                 false,
             );
             tokio::pin!(fut);
-            let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(waker);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
             assert!(fut.as_mut().poll(&mut cx).is_pending());
         }
         assert!(
