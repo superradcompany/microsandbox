@@ -248,3 +248,7 @@ russh-sftp = "2.3.0"
 [patch.crates-io]
 msb_krun = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
 msb_krun_utils = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
+
+# Temporary 0.18.0 backport for retrying token-service failures on denied pulls.
+# Remove after switching to a published release with compatible pull behavior.
+oci-client = { git = "https://github.com/superradcompany/rust-oci-client", rev = "da5739bc3520efcca8b7f0a1d9cc0bdb87a0a93f" }
