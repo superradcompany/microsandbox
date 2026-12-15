@@ -6,7 +6,7 @@ use futures::StreamExt;
 use microsandbox::logs::{EventStream, EventStreamOptions, SandboxEvent};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::jobs::{JsJob, job_error, json, list_options};
 
@@ -124,7 +124,8 @@ pub struct NetworkEventDetails {
 /// Stream of recorded sandbox events.
 #[napi(js_name = "EventStream")]
 pub struct JsEventStream {
-    stream: Mutex<EventStream>,
+    stream: Mutex<Option<EventStream>>,
+    closed: watch::Sender<bool>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1115,7 +1116,8 @@ impl Sandbox {
             EventStreamOptions::new(opts.start, opts.until, opts.follow).categories(categories);
         let stream = sandbox.event_stream(&opts).await.map_err(to_napi_error)?;
         Ok(JsEventStream {
-            stream: Mutex::new(stream),
+            stream: Mutex::new(Some(stream)),
+            closed: watch::Sender::new(false),
         })
     }
 }
@@ -1222,18 +1224,31 @@ impl AsyncGenerator for JsLogStream {
 
 #[napi]
 impl JsEventStream {
-    /// Receive the next event, or null at end of stream.
+    /// Receive the next event, or null after the stream ends or closes.
     #[napi]
     pub async fn recv(&self) -> Result<Option<JsSandboxEvent>> {
-        let event = self
-            .stream
-            .lock()
-            .await
-            .next()
-            .await
-            .transpose()
-            .map_err(to_napi_error)?;
+        let mut guard = self.stream.lock().await;
+        let Some(stream) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let mut closed = self.closed.subscribe();
+        let event = tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => None,
+            event = stream.next() => event,
+        };
+        if event.is_none() {
+            guard.take();
+        }
+        let event = event.transpose().map_err(to_napi_error)?;
         event.map(JsSandboxEvent::try_from).transpose()
+    }
+
+    /// Close this stream and wake any pending reads.
+    #[napi]
+    pub async fn close(&self) {
+        self.closed.send_replace(true);
+        self.stream.lock().await.take();
     }
 }
 

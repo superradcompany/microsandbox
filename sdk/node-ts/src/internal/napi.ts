@@ -510,11 +510,13 @@ export interface LogStreamOptions {
   follow?: boolean;
 }
 
-/** Native stream returned by `logStream()`. */
+/** Native stream returned by `eventStream()`. */
 export interface NapiEventStream {
   recv(): Promise<import("../../native/index.js").SandboxEvent | null>;
+  close(): Promise<void>;
 }
 
+/** Native stream returned by `logStream()`. */
 export interface NapiLogStream extends AsyncIterable<LogEntry> {
   recv(): Promise<LogEntry | null>;
 }

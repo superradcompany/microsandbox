@@ -3,6 +3,7 @@ import type {
   LogEntry as NapiLogEntry,
   LogOptions as NapiLogOptions,
   LogStreamOptions as NapiLogStreamOptions,
+  NapiEventStream,
   NapiLogStream,
 } from "./internal/napi.js";
 
@@ -192,19 +193,32 @@ export type EventStreamOptions = Omit<LogStreamOptions, "sources"> & {
 };
 
 /** An async iterable of host-generated network policy decisions. */
-export class EventStream implements AsyncIterable<SandboxEvent> {
+export class EventStream implements AsyncIterable<SandboxEvent>, AsyncDisposable {
   /** @internal */
-  constructor(private readonly inner: import("./internal/napi.js").NapiEventStream) {}
+  constructor(private readonly inner: NapiEventStream) {}
 
   async recv(): Promise<SandboxEvent | null> {
     return withMappedErrors(() => this.inner.recv());
   }
 
+  /** Close the stream and resolve pending reads with `null`. */
+  async close(): Promise<void> {
+    return withMappedErrors(() => this.inner.close());
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
   async *[Symbol.asyncIterator](): AsyncIterator<SandboxEvent> {
-    for (;;) {
-      const event = await this.recv();
-      if (event === null) return;
-      yield event;
+    try {
+      for (;;) {
+        const event = await this.recv();
+        if (event === null) return;
+        yield event;
+      }
+    } finally {
+      await this.close();
     }
   }
 }

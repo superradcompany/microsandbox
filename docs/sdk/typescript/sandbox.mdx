@@ -516,7 +516,9 @@ Read [recorded sandbox events](/sandboxes/logs#network-policy-events) on a local
 
 Options include `categories`, `since` or `fromCursor`, an exclusive `until`, and `follow` (default `false`). `categories` has type `readonly EventCategory[]`, where `EventCategory` is currently `"network"`.
 
-Use `for await` or `recv()`, which returns `null` at end of stream. Each `SandboxEvent` has `version`, `sandbox`, optional `runId`, `timestampMs`, `cursor`, `category`, `kind`, `outcome`, and `details`. The `details` object contains `destination`, `direction`, `protocol`, and any fields specific to the event kind. Release the stream when done.
+Use `for await` or `recv()`, which returns `null` at end of stream. Each `SandboxEvent` has `version`, `sandbox`, optional `runId`, `timestampMs`, `cursor`, `category`, `kind`, `outcome`, and `details`. The `details` object contains `destination`, `direction`, `protocol`, and any fields specific to the event kind.
+
+Call `await stream.close()` to release the event reader. Pending and later `recv()` calls resolve to `null`. Breaking out of `for await` or leaving an `await using` scope also closes the stream.
 
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">ping()</span>
 

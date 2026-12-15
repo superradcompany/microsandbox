@@ -437,26 +437,12 @@ export declare class JobLogStream {
 }
 export type JsJobLogStream = JobLogStream
 
-/**
- * A streaming subscription for sandbox log entries.
- *
- * Supports both manual `recv()` calls and `for await...of` iteration:
- * ```js
- * const stream = await sb.logStream({ follow: true });
- * for await (const entry of stream) {
- *   process.stdout.write(entry.data);
- * }
- * ```
- *
- * This type implements JavaScript's async iterable protocol.
- * It can be used with `for await...of` loops.
- *
- * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
- */
 /** Stream of recorded sandbox events. */
 export declare class EventStream {
-  /** Receive the next event, or null at end of stream. */
+  /** Receive the next event, or null after the stream ends or closes. */
   recv(): Promise<SandboxEvent | null>
+  /** Close this stream and wake any pending reads. */
+  close(): Promise<void>
 }
 export type JsEventStream = EventStream
 
@@ -489,6 +475,22 @@ export interface NetworkEventDetails {
   http2StreamId?: number
 }
 
+/**
+ * A streaming subscription for sandbox log entries.
+ *
+ * Supports both manual `recv()` calls and `for await...of` iteration:
+ * ```js
+ * const stream = await sb.logStream({ follow: true });
+ * for await (const entry of stream) {
+ *   process.stdout.write(entry.data);
+ * }
+ * ```
+ *
+ * This type implements JavaScript's async iterable protocol.
+ * It can be used with `for await...of` loops.
+ *
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
+ */
 export declare class LogStream {
   /**
    * Receive the next entry. Returns `null` when the stream ends
