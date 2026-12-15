@@ -207,6 +207,18 @@ func TestFsHandleDirReadsRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
 	}())
 }
 
+func TestFsSetStatRefusesOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	mode := uint32(0o640)
+	attrs := FsSetAttrs{Mode: &mode}
+	expectUnsupported(t, func() error {
+		return (&Sandbox{}).FsSetStat(context.Background(), "/tmp/x", true, attrs)
+	}())
+	expectUnsupported(t, func() error {
+		return (&FsHandleHandle{}).SetStat(context.Background(), attrs)
+	}())
+}
+
 // The positive side: a current native library exposes every optional surface
 // marker asserted below.
 func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
@@ -255,6 +267,9 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if err := library.requireFsHandleDirReads(); err != nil {
 		t.Errorf("fs handle directory reads marker missing: %v", err)
+	}
+	if err := library.requireFsSetStat(); err != nil {
+		t.Errorf("fs set-stat marker missing: %v", err)
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")
