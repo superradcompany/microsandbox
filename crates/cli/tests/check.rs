@@ -18,6 +18,7 @@ fn check(dir: &Path, contents: &str) -> Output {
         .env("MSB_HOME", dir.join("runtime"))
         .env("MSB_CONFIG_PATH", dir.join("invalid-config.json"))
         .env("MSB_BACKEND", "invalid-backend")
+        .env("MSB_CHECK_EMPTY_BIND_SOURCE", "")
         .env("NO_COLOR", "1")
         .args(["check", "sandboxfile"])
         .arg(file)
@@ -262,6 +263,31 @@ fn rejects_semantic_errors_beyond_yaml_materialization() {
     let output = check(dir.path(), "image: 'bad image reference'\n");
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid image reference"));
+}
+
+#[test]
+fn rejects_empty_sandboxfile_bind_sources() {
+    let dir = parity_directory();
+    let output = check(dir.path(), "image: alpine\nmounts: ['.:/x']\n");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for fields in [
+        "mounts: [':/x']",
+        "mounts: ['${MSB_CHECK_EMPTY_BIND_SOURCE}:/x']",
+        "mounts: [{bind: '', target: /x}]",
+    ] {
+        let output = check(dir.path(), &format!("image: alpine\n{fields}\n"));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{fields}: {error}");
+        assert!(
+            error.contains("volume source must not be empty"),
+            "{fields}: {error}"
+        );
+    }
 }
 
 #[test]
