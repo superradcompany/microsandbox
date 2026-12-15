@@ -37,11 +37,12 @@ impl Wake for ReaperWake {
 
 #[tokio::test]
 async fn cancelled_wait_after_exit_still_reaps_retained_child() {
-    let mut child = Command::new("cat")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = crate::runtime::child_process::spawn_kill_on_drop(
+        Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null()),
+    )
+    .unwrap();
     let stdin = child.stdin.take().unwrap();
     let pid = child.id().unwrap();
     let mut process = ProcessHandle::new(pid, "cancel-at-exit".into(), child, vec![], None, None);
