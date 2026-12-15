@@ -691,7 +691,7 @@ impl LocalContext {
                 let worker_storage = preparation.clone();
                 tokio::task::spawn_blocking(move || {
                     let _storage = worker_storage;
-                    std::fs::create_dir_all(sandboxes_dir)
+                    microsandbox_utils::private_file::create_private_dir_all(&sandboxes_dir)
                 })
                 .await
                 .map_err(|error| MicrosandboxError::Runtime(error.to_string()))??;
@@ -3253,18 +3253,23 @@ mod tests {
             .tempdir_in("/tmp")
             .unwrap();
         let home = temp.path().join("home");
-        // Answers the capability probes, then refuses to boot anything.
+        // Answers the capability probes, records that launch was reached, then refuses to boot.
         let runtime = temp.path().join("msb");
         let firmware = temp.path().join("libkrunfw");
+        let launched = temp.path().join("runtime-launched");
         fs::write(
             &runtime,
-            r#"#!/bin/sh
+            format!(
+                r#"#!/bin/sh
 case "$1" in
---version) printf 'msb 0.6.18';;
-__launch-protocol) printf '%s' '{"protocols":[2,1],"protected_guest_state":true,"nested_virt":false}';;
-*) exit 1;;
+--version) printf 'msb %s' '{}';;
+__launch-protocol) printf '%s' '{{"protocols":[2,1],"protected_guest_state":true,"nested_virt":false}}';;
+*) : > '{}'; exit 1;;
 esac
 "#,
+                env!("CARGO_PKG_VERSION"),
+                launched.display(),
+            ),
         )
         .unwrap();
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
@@ -3296,12 +3301,16 @@ esac
             .err()
             .expect("the stand-in runtime cannot boot a sandbox");
 
-        // Storage preparation succeeded; the failure comes from the runtime itself.
+        // Storage preparation succeeded and execution actually reached the runtime binary.
         assert!(
             !error.to_string().contains("No such file or directory"),
             "{error}"
         );
         assert!(backend.sandboxes_dir().is_dir());
+        assert!(
+            launched.is_file(),
+            "expected sandbox creation to reach runtime launch, got: {error}"
+        );
     }
 
     #[tokio::test]
