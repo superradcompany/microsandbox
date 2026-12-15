@@ -5491,7 +5491,10 @@ func (s *Sandbox) FsSetStat(ctx context.Context, path string, followSymlink bool
 	if err != nil {
 		return fmt.Errorf("marshal fs set attrs: %w", err)
 	}
-	cPath := C.CString(path)
+	cPath, err := cStringPath("fs_set_stat", path)
+	if err != nil {
+		return err
+	}
 	defer C.free(unsafe.Pointer(cPath))
 	cAttrs := C.CString(string(attrsJSON))
 	defer C.free(unsafe.Pointer(cAttrs))

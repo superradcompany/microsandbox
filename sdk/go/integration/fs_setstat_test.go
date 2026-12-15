@@ -320,3 +320,30 @@ func TestFsSetStatGuestRejection(t *testing.T) {
 		t.Fatalf("SetStat size on a directory = %v, want ErrFilesystem", err)
 	}
 }
+
+// TestFsSetStatRejectsEmbeddedNUL verifies a NUL-bearing path is rejected
+// instead of being truncated into a different entry before the guest call.
+func TestFsSetStatRejectsEmbeddedNUL(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	const path = "/tmp/fs-setstat-nul.txt"
+	if err := fs.WriteString(ctx, path, "abcdef"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	cleanupGuestPath(t, "file "+path, func() error { return fs.Remove(ctx, path) })
+
+	err := fs.SetStat(ctx, path+"\x00suffix", true, microsandbox.FsSetAttrs{Size: fsSetUint64(0)})
+	if !microsandbox.IsKind(err, microsandbox.ErrInvalidArgument) {
+		t.Fatalf("SetStat with embedded NUL = %v, want ErrInvalidArgument", err)
+	}
+
+	got, err := fs.ReadString(ctx, path)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if got != "abcdef" {
+		t.Fatalf("content = %q, want %q; the prefix path was modified", got, "abcdef")
+	}
+}
