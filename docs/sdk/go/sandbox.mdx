@@ -1845,7 +1845,7 @@ sb, err := m.CreateSandbox(ctx, "limited",
 
 </Accordion>
 
-Set sandbox-wide resource limits. The slice is copied, each call replaces the previous limits, and calling it with no arguments clears them. Limits apply to every process in the sandbox, including agentd PID 1, before filesystem mounts and networking start. They are persisted with the sandbox and readable through [`RlimitValues`](#sandboxinspectionspec-rlimitvalues).
+Set sandbox-wide resource limits. The slice is copied, each call replaces the previous limits, and calling it with no arguments clears them. Limits apply to every process in the sandbox, including agentd PID 1, before filesystem mounts and networking start. They are persisted with the sandbox and readable through [`RlimitValues`](#sb-config).
 
 These limits constrain the control plane, not only user workloads. Resource values that are too small can make the sandbox untrivable or kill agentd; take particular care with `cpu`, `nofile`, `nproc`, `as`, `data`, `stack`, and `fsize`. Go does not clamp or reject these resources.
 
@@ -2286,6 +2286,8 @@ Set resource limits for the attached session. The slice is copied. Every limit m
     <div className="msb-param-desc">Resource limits applied to the session.</div>
   </div>
 </div>
+
+<span id="nested-virtualization" />
 
 #### <span className="msb-hn">WithNestedVirt()</span>
 
@@ -3036,27 +3038,23 @@ Return the configured root-disk backing.
 
 ### RootDiskKind
 
-#### <span className="msb-hn">RootDiskKindManaged</span>
+```go
+type RootDiskKind uint8
+```
 
-`RootDiskKind`
+#### <span className="msb-hn">RootDiskKindManaged</span>
 
 Microsandbox-owned sparse ext4 writable layer
 
 #### <span className="msb-hn">RootDiskKindTmpfs</span>
 
-`RootDiskKind`
-
 Ephemeral RAM-backed writable layer
 
 #### <span className="msb-hn">RootDiskKindDiskImage</span>
 
-`RootDiskKind`
-
 User-supplied writable disk image
 
 #### <span className="msb-hn">RootDiskKindFlat</span>
-
-`RootDiskKind`
 
 Complete OCI root filesystem mounted without guest OverlayFS
 
