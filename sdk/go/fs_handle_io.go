@@ -13,8 +13,8 @@ import "context"
 // After Close, ReadAt returns ErrInvalidHandle. A nil or zero-value handle is
 // invalid in the same way.
 func (h *FsHandle) ReadAt(ctx context.Context, offset uint64, length *uint64) ([]byte, error) {
-	if h == nil || h.inner == nil || h.closed.Load() {
-		return nil, &Error{Kind: ErrInvalidHandle, Message: "filesystem handle already closed"}
+	if err := h.requireOpen(); err != nil {
+		return nil, err
 	}
 	data, err := h.inner.ReadAt(ctx, offset, length)
 	if err != nil {
@@ -29,8 +29,8 @@ func (h *FsHandle) ReadAt(ctx context.Context, offset uint64, length *uint64) ([
 // After Close, WriteAt returns ErrInvalidHandle. A nil or zero-value handle is
 // invalid in the same way.
 func (h *FsHandle) WriteAt(ctx context.Context, offset uint64, data []byte) error {
-	if h == nil || h.inner == nil || h.closed.Load() {
-		return &Error{Kind: ErrInvalidHandle, Message: "filesystem handle already closed"}
+	if err := h.requireOpen(); err != nil {
+		return err
 	}
 	return wrapFFI(h.inner.WriteAt(ctx, offset, data))
 }

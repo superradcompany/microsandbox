@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+
+	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
 )
 
 func TestBuildFFIFsOpenOptionsCopiesEveryField(t *testing.T) {
@@ -41,7 +43,9 @@ func TestBuildFFIFsOpenOptionsOmitsNilModeAndUser(t *testing.T) {
 }
 
 func TestFsHandleAfterCloseReturnsInvalidHandle(t *testing.T) {
-	var h FsHandle
+	// Keep a live inner handle so the closed flag, not the nil check, is what
+	// rejects the operation.
+	h := FsHandle{inner: new(ffi.FsHandleHandle)}
 	h.closed.Store(true)
 	if err := h.Close(); err != nil {
 		t.Fatalf("second Close = %v", err)

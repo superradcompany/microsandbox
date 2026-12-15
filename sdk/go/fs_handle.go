@@ -94,12 +94,21 @@ func (h *FsHandle) Close() error {
 	return wrapFFI(h.inner.Close())
 }
 
+// requireOpen reports ErrInvalidHandle for a nil, zero-value, or closed
+// handle. Every operation that needs the native handle calls this first.
+func (h *FsHandle) requireOpen() error {
+	if h == nil || h.inner == nil || h.closed.Load() {
+		return &Error{Kind: ErrInvalidHandle, Message: "filesystem handle already closed"}
+	}
+	return nil
+}
+
 // Stat returns metadata for the open entry. FsStat.Path is the path used to
 // open the handle. After Close, Stat returns ErrInvalidHandle. A nil or
 // zero-value handle is invalid in the same way.
 func (h *FsHandle) Stat(ctx context.Context) (*FsStat, error) {
-	if h == nil || h.inner == nil || h.closed.Load() {
-		return nil, &Error{Kind: ErrInvalidHandle, Message: "filesystem handle already closed"}
+	if err := h.requireOpen(); err != nil {
+		return nil, err
 	}
 	raw, err := h.inner.Stat(ctx)
 	if err != nil {

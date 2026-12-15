@@ -178,7 +178,8 @@ func TestFsHandleIORefusesOlderNativeLibraryBeforeDispatch(t *testing.T) {
 	}())
 }
 
-// A current native library exposes the capability markers.
+// The positive side: a current native library exposes every optional surface
+// marker asserted below.
 func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	path := os.Getenv("MSB_CURRENT_SURFACE_NATIVE")
 	if path == "" {

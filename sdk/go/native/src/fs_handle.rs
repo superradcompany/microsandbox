@@ -196,6 +196,14 @@ fn decode_open_options(opts_json: *const c_char) -> Result<GoFsOpenOptions, FfiE
         .map_err(|e| FfiError::invalid_argument(format!("invalid fs open options JSON: {e}")))
 }
 
+/// Map the FFI length pair onto the core's optional read bound.
+///
+/// A missing length reads to EOF; any supplied length, including zero, is a
+/// bounded read.
+fn decode_read_length(has_len: bool, len: u64) -> Option<u64> {
+    has_len.then_some(len)
+}
+
 /// Open a guest file and register an owned handle for it.
 ///
 /// `opts_json` decodes the open options; a null pointer takes the all-unset
@@ -323,7 +331,7 @@ pub unsafe extern "C" fn msb_fs_handle_read_owned(
             *out_ptr = std::ptr::null_mut();
             *out_len = 0;
         }
-        let length = has_len.then_some(len);
+        let length = decode_read_length(has_len, len);
         let data = with_fs_handle(cancel_id, fs_handle, |handle| {
             Box::pin(async move { handle.read(offset, length).await.map_err(FfiError::from) })
         })?;
@@ -448,6 +456,14 @@ mod tests {
             expect_error(decode_open_options(bad.as_ptr())).kind,
             error_kind::INVALID_ARGUMENT
         );
+    }
+
+    #[test]
+    fn read_length_maps_absent_to_none_and_zero_to_a_bound() {
+        assert_eq!(decode_read_length(false, 0), None);
+        assert_eq!(decode_read_length(false, 42), None);
+        assert_eq!(decode_read_length(true, 0), Some(0));
+        assert_eq!(decode_read_length(true, 7), Some(7));
     }
 
     #[test]
