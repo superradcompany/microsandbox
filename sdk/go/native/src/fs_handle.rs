@@ -21,8 +21,9 @@ use base64::Engine;
 use microsandbox::sandbox::fs::{FsHandle, FsOpenOptions};
 
 use crate::{
-    FfiError, Handle, cancel_unregister, cstr, err_ptr, fs_metadata::fs_metadata_json, get,
-    lookup_cancel_token, register_fs_read, register_fs_write, rt, run, run_c, run_cancellable,
+    FfiError, Handle, cancel_unregister, cstr, err_ptr,
+    fs_metadata::{fs_list_metadata_json, fs_metadata_json},
+    get, lookup_cancel_token, register_fs_read, register_fs_write, rt, run, run_c, run_cancellable,
     write_agent_bytes, write_output,
 };
 
@@ -205,6 +206,14 @@ fn decode_read_length(has_len: bool, len: u64) -> Option<u64> {
     has_len.then_some(len)
 }
 
+/// Map the FFI directory-limit pair onto the core's optional batch bound.
+///
+/// A missing limit asks the guest for its default batch size; any supplied
+/// limit, including zero, is passed through unchanged.
+fn decode_dir_limit(has_limit: bool, limit: u32) -> Option<u32> {
+    has_limit.then_some(limit)
+}
+
 /// Open a guest file and register an owned handle for it.
 ///
 /// `opts_json` decodes the open options; a null pointer takes the all-unset
@@ -342,6 +351,47 @@ pub unsafe extern "C" fn msb_fs_handle_read_owned(
             out_ptr,
             out_len,
         )
+    })();
+    cancel_unregister(cancel_id);
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => err_ptr(e),
+    }
+}
+
+/// Read the next directory entries from an owned directory handle.
+///
+/// `has_limit == false` uses the guest default batch size; any supplied limit,
+/// including zero, is passed through unchanged. Entries are serialized with
+/// their full metadata and transferred through an exact-size owned allocation,
+/// so a batch larger than the legacy fixed buffer still arrives intact. The
+/// caller must release a successful response with `msb_agent_free_bytes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_fs_handle_read_dir_owned(
+    cancel_id: u64,
+    fs_handle: Handle,
+    limit: u32,
+    has_limit: bool,
+    out_ptr: *mut *mut c_uchar,
+    out_len: *mut usize,
+) -> *mut c_char {
+    let result: Result<(), FfiError> = (|| {
+        if out_ptr.is_null() || out_len.is_null() {
+            return Err(FfiError::invalid_argument("null output pointer argument"));
+        }
+        // Initialize both slots before any fallible work so errors never expose stale memory.
+        unsafe {
+            *out_ptr = std::ptr::null_mut();
+            *out_len = 0;
+        }
+        let limit = decode_dir_limit(has_limit, limit);
+        let json = with_fs_handle(cancel_id, fs_handle, |handle| {
+            Box::pin(async move {
+                let entries = handle.read_dir(limit).await.map_err(FfiError::from)?;
+                fs_list_metadata_json(&entries)
+            })
+        })?;
+        write_agent_bytes(json.into_bytes(), out_ptr, out_len)
     })();
     cancel_unregister(cancel_id);
     match result {
@@ -548,6 +598,14 @@ mod tests {
         assert_eq!(decode_read_length(false, 42), None);
         assert_eq!(decode_read_length(true, 0), Some(0));
         assert_eq!(decode_read_length(true, 7), Some(7));
+    }
+
+    #[test]
+    fn dir_limit_maps_absent_to_none_and_zero_to_a_bound() {
+        assert_eq!(decode_dir_limit(false, 0), None);
+        assert_eq!(decode_dir_limit(false, 42), None);
+        assert_eq!(decode_dir_limit(true, 0), Some(0));
+        assert_eq!(decode_dir_limit(true, 7), Some(7));
     }
 
     #[test]
