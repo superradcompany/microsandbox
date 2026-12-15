@@ -782,7 +782,7 @@ On a write error or partial write, `WriteTo` and `CopyTo` return the partial byt
 ## FsWriteStream
 
 
-An open streaming write to a guest file. Must be closed with `Close(ctx)` to finalize the write. A stream opened with a declared length rejects chunks that would exceed the remaining bound before dispatch.
+An open streaming write to a guest file. Must be closed with `Close(ctx)` to finalize the write. A stream opened with a declared length rejects chunks that would exceed the remaining bound before dispatch. A failed write leaves that bound unreliable, so the stream then refuses further writes; close it and reopen before continuing.
 
 
 #### <span className="msb-recv">writeStream.</span><span className="msb-hn">Write()</span>
