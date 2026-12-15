@@ -3279,6 +3279,8 @@ mod tests {
         /// Layer blob requests rejected with `429 TOOMANYREQUESTS` before serving.
         throttle_blob_requests: usize,
         truncate_first_manifest: bool,
+        /// Status and number of failures to serve before issuing a token.
+        token_failures: Option<(&'static str, usize)>,
     }
 
     /// Reply with a throttling error in the OCI distribution error envelope.
@@ -3312,6 +3314,7 @@ mod tests {
         layer_bytes: std::sync::Arc<Vec<u8>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         manifest_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        token_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         layer_blob_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         layer_range_offsets: std::sync::Arc<std::sync::Mutex<Vec<Option<u64>>>>,
         handle: Option<std::thread::JoinHandle<()>>,
@@ -3423,11 +3426,13 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let manifest_requests = Arc::new(AtomicUsize::new(0));
+            let token_requests = Arc::new(AtomicUsize::new(0));
             let layer_blob_requests = Arc::new(AtomicUsize::new(0));
             let layer_range_offsets = Arc::new(std::sync::Mutex::new(Vec::new()));
 
             let thread_stop = Arc::clone(&stop);
             let thread_manifest_requests = Arc::clone(&manifest_requests);
+            let thread_token_requests = Arc::clone(&token_requests);
             let thread_layer_blob_requests = Arc::clone(&layer_blob_requests);
             let thread_layer_range_offsets = Arc::clone(&layer_range_offsets);
             let thread_layer_bytes = Arc::clone(&layer_bytes);
@@ -3476,6 +3481,33 @@ mod tests {
                             auth_header = Some(value.trim().to_owned());
                         } else if name.eq_ignore_ascii_case("range") {
                             range_offset = parse_range_offset(value.trim());
+                        }
+                    }
+
+                    if let Some((failure_status, failures)) = options.token_failures {
+                        if path == "/v2/" {
+                            let challenge = format!(
+                                "HTTP/1.1 401 Unauthorized\r\n\
+                                 WWW-Authenticate: Bearer realm=\"http://{addr}/token\",service=\"test-registry\"\r\n\
+                                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(challenge.as_bytes());
+                            continue;
+                        }
+                        if path.starts_with("/token?") {
+                            let attempt = thread_token_requests.fetch_add(1, Ordering::SeqCst);
+                            let (status, body) = if attempt < failures {
+                                (failure_status, "")
+                            } else {
+                                ("200 OK", r#"{"token":"test-token"}"#)
+                            };
+                            let response = format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\
+                                 Connection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            continue;
                         }
                     }
 
@@ -3596,6 +3628,7 @@ mod tests {
                 layer_bytes,
                 stop,
                 manifest_requests,
+                token_requests,
                 layer_blob_requests,
                 layer_range_offsets,
                 handle: Some(handle),
@@ -3765,6 +3798,62 @@ mod tests {
 
         assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
         assert_eq!(server.manifest_requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_pull_retries_transient_token_failures_and_preserves_anonymous_access() {
+        for (status, failures, required_auth, expected_requests) in [
+            (
+                "503 Service Unavailable",
+                1,
+                Some("Bearer test-token"),
+                Some(2),
+            ),
+            ("401 Unauthorized", 1, Some("Bearer test-token"), Some(1)),
+            ("503 Service Unavailable", usize::MAX, None, None),
+        ] {
+            let server = MockOciRegistry::start_with_manifests(
+                required_auth,
+                MockManifestOptions {
+                    token_failures: Some((status, failures)),
+                    ..Default::default()
+                },
+            );
+            let reference = server.reference(&format!("library/image@{}", server.manifest_digest));
+            let temp = tempdir().unwrap();
+            let cache = GlobalCache::new(temp.path()).unwrap();
+            let registry = super::Registry::builder(Platform::host_linux(), cache)
+                .add_insecure_registries(vec![server.host()])
+                .build()
+                .unwrap();
+
+            let result = registry.pull(&reference, &PullOptions::default()).await;
+
+            if status == "401 Unauthorized" {
+                assert!(matches!(
+                    result,
+                    Err(ImageError::Registry(
+                        oci_client::errors::OciDistributionError::UnauthorizedError { .. }
+                    ))
+                ));
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
+                assert_eq!(server.manifest_requests(), 1);
+                assert_eq!(server.layer_blob_requests(), 1);
+            }
+            let token_requests = server
+                .token_requests
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if let Some(expected_requests) = expected_requests {
+                assert_eq!(
+                    token_requests, expected_requests,
+                    "{status}, {required_auth:?}"
+                );
+            } else {
+                assert!(token_requests > 0, "token service must be contacted");
+            }
+        }
     }
 
     #[tokio::test]
