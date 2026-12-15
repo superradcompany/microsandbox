@@ -54,3 +54,10 @@ pub extern "C" fn msb_supports_sandbox_rlimits() -> bool {
 /// Advertise enforcement of the snapshot import byte limit.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_snapshot_import_budget() {}
+
+/// Capability marker for local host secret-store administration in the Go bindings.
+#[cfg(feature = "local")]
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_host_secret_store() -> bool {
+    true
+}

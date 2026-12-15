@@ -54,6 +54,8 @@ mod resize_operations;
 mod resource;
 mod restore;
 mod rlimit;
+#[cfg(feature = "local")]
+mod secret_store;
 mod service;
 mod setup;
 mod snapshot_objects;

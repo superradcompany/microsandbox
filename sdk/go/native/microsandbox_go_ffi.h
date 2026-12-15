@@ -1100,6 +1100,11 @@ bool msb_supports_sandbox_rlimits(void);
 void msb_supports_snapshot_import_budget(void);
 
 /**
+ * Capability marker for local host secret-store administration in the Go bindings.
+ */
+bool msb_supports_host_secret_store(void);
+
+/**
  * Creation is local configuration capture, not a remote lookup or runtime launch.
  */
 char *msb_context_create(uint64_t cancel_id,
@@ -1278,6 +1283,43 @@ char *msb_sandbox_restore(uint64_t cancel_id,
                           const char *opts_json,
                           unsigned char *buf,
                           uintptr_t buf_len);
+
+/**
+ * Return the bound context's host secret-store status as JSON.
+ */
+char *msb_secret_store_status(uint64_t cancel_id,
+                              Handle context_handle,
+                              unsigned char *buf,
+                              uintptr_t len);
+
+/**
+ * Validate a user-owned secret reference without accessing the backing store.
+ */
+char *msb_secret_store_verify(uint64_t cancel_id,
+                              Handle context_handle,
+                              const char *reference,
+                              unsigned char *buf,
+                              uintptr_t len);
+
+/**
+ * Store or replace a user-owned secret in the bound context's host store.
+ */
+char *msb_secret_store_set(uint64_t cancel_id,
+                           Handle context_handle,
+                           const char *reference,
+                           const unsigned char *value,
+                           uintptr_t value_len,
+                           unsigned char *buf,
+                           uintptr_t len);
+
+/**
+ * Remove a user-owned secret from the bound context's host store.
+ */
+char *msb_secret_store_remove(uint64_t cancel_id,
+                              Handle context_handle,
+                              const char *reference,
+                              unsigned char *buf,
+                              uintptr_t len);
 
 /**
  * Create a Service from `{"slug", "target"}` JSON and return it once committed.
