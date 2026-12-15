@@ -236,6 +236,40 @@ fn duplicate_published_ports_match_create_before_image_resolution() {
 
 #[cfg(feature = "net")]
 #[test]
+fn mapped_udp_overlap_matches_runtime_guest_families() {
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    use microsandbox_network::config::IpFamilies;
+
+    let mapped = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+    let accepts_mapped = UdpSocket::bind((mapped, 0)).is_ok();
+    let routes = IpFamilies::host_routes();
+    // The runtime supplies both private addresses for these listeners if there
+    // are no host routes. With a single host family it skips the other listener.
+    let overlap = accepts_mapped && routes.ipv4 == routes.ipv6;
+    let dir = parity_directory();
+    let contents = format!(
+        "image: registry.invalid/udp:missing\npull_policy: never\n\
+         ports: ['127.0.0.1:8000:53/udp', '[{mapped}]:8000:54/udp']\n"
+    );
+
+    let (checked, created) = run_check_and_create(dir.path(), &contents);
+    let check_error = String::from_utf8_lossy(&checked.stderr);
+    let create_error = String::from_utf8_lossy(&created.stderr);
+
+    assert_eq!(created.status.code(), Some(1), "{create_error}");
+    if overlap {
+        assert_eq!(checked.status.code(), Some(1), "{check_error}");
+        assert!(check_error.contains("overlaps"), "{check_error}");
+        assert_eq!(create_error, check_error);
+    } else {
+        assert!(checked.status.success(), "{check_error}");
+        assert!(create_error.contains("image not cached"), "{create_error}");
+    }
+}
+
+#[cfg(feature = "net")]
+#[test]
 fn earlier_config_errors_match_create_with_overlapping_ports() {
     for (fields, expected) in [
         ("image: 'bad image reference'", "invalid image reference"),

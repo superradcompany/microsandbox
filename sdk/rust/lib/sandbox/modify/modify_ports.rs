@@ -9,6 +9,8 @@ use super::{
     ChangeKind, ModificationConflict, ModificationPolicy, PlannedChange, SandboxConfig,
     SandboxModificationPatch, SandboxStatus, running_status, spec_change,
 };
+#[cfg(feature = "net")]
+use crate::sandbox::validation::published_listener_ports;
 use crate::sandbox::validation::{
     format_port, port_endpoint as endpoint, port_overlap_message, ports_overlap as overlaps,
 };
@@ -102,8 +104,15 @@ pub(super) fn plan(
         }
     }
     let target = desired(config, patch);
-    for (index, port) in target.iter().enumerate() {
-        if let Some(other) = target[..index].iter().find(|other| overlaps(port, other)) {
+    #[cfg(feature = "net")]
+    let listeners: Vec<_> = published_listener_ports(&config.spec.network, &target).collect();
+    #[cfg(not(feature = "net"))]
+    let listeners: Vec<_> = target.iter().collect();
+    for (index, port) in listeners.iter().enumerate() {
+        if let Some(other) = listeners[..index]
+            .iter()
+            .find(|other| overlaps(port, other))
+        {
             conflict(port_overlap_message(port, other));
         }
     }
@@ -173,7 +182,11 @@ pub(super) fn preflight(
     // Keep successful probes alive together to detect kernel-specific overlap.
     let mut tcp = Vec::new();
     let mut udp = Vec::new();
-    for port in &target {
+    #[cfg(feature = "net")]
+    let listeners = published_listener_ports(&config.spec.network, &target);
+    #[cfg(not(feature = "net"))]
+    let listeners = target.iter();
+    for port in listeners {
         if !super::stopped_status(status)
             && active
                 .unwrap_or(config)

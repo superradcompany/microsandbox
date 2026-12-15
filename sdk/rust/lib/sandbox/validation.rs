@@ -5,6 +5,8 @@ use std::net::{IpAddr, SocketAddr};
 
 #[cfg(feature = "local")]
 use microsandbox_image::Reference;
+#[cfg(all(feature = "local", feature = "net"))]
+use microsandbox_network::config::{IpFamilies, PortProtocol as NetworkPortProtocol};
 #[cfg(feature = "local")]
 use microsandbox_protocol::bootstrap::{
     validate_nonempty_bootstrap_string, validate_unique_rlimit_resource,
@@ -38,6 +40,7 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 impl SandboxConfig {
     /// Check explicit configuration against built-in local defaults without a backend.
     ///
+    /// Published UDP checks use the current host routes to infer guest address families.
     /// Does not load managed settings, image or snapshot metadata, test bind availability,
     /// resolve secret values, or check runtime capabilities. Snapshot `Auto` references
     /// denote local group names; paths must already be classified and anchored by the caller.
@@ -183,7 +186,9 @@ pub(crate) fn validate_published_ports(
     }
 
     // The host assigns an ephemeral port for every mapping with host port zero.
-    let mut fixed_ports: Vec<_> = ports.iter().filter(|port| port.host_port != 0).collect();
+    let mut fixed_ports: Vec<_> = published_listener_ports(network, ports)
+        .filter(|port| port.host_port != 0)
+        .collect();
     // Only compare mappings for the same port, even when given large expanded ranges.
     fixed_ports.sort_by_key(|port| port.host_port);
     for group in fixed_ports.chunk_by(|a, b| a.host_port == b.host_port) {
@@ -199,6 +204,46 @@ pub(crate) fn validate_published_ports(
     }
 
     Ok(())
+}
+
+/// The runtime skips UDP mappings with no matching guest address family.
+#[cfg(all(feature = "local", feature = "net"))]
+pub(super) fn published_listener_ports<'a>(
+    network: &NetworkSpec,
+    ports: &'a [PublishedPortSpec],
+) -> impl Iterator<Item = &'a PublishedPortSpec> + use<'a> {
+    let guest_families = ports
+        .iter()
+        .any(|port| port.protocol == PortProtocol::Udp)
+        .then(|| {
+            let explicit =
+                network
+                    .interface
+                    .as_ref()
+                    .map_or_else(IpFamilies::default, |interface| IpFamilies {
+                        ipv4: interface.ipv4_address.is_some(),
+                        ipv6: interface.ipv6_address.is_some(),
+                    });
+            let endpoints = ports.iter().filter_map(|port| {
+                let bind = port.host_bind.parse().ok()?;
+                let protocol = match port.protocol {
+                    PortProtocol::Tcp => NetworkPortProtocol::Tcp,
+                    PortProtocol::Udp => NetworkPortProtocol::Udp,
+                };
+                Some((bind, protocol))
+            });
+            IpFamilies::host_routes().for_guest(explicit, endpoints)
+        });
+
+    ports
+        .iter()
+        .filter(move |port| match (port.protocol, guest_families) {
+            (PortProtocol::Udp, Some(families)) => match port.host_bind.parse() {
+                Ok(bind) => families.supports_udp_bind(bind),
+                Err(_) => true,
+            },
+            _ => true,
+        })
 }
 
 #[cfg(feature = "local")]
@@ -270,7 +315,43 @@ pub(super) fn format_port(port: &PublishedPortSpec) -> String {
 
 #[cfg(all(test, feature = "local", feature = "net"))]
 mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use microsandbox_types::InterfaceOverrides;
+
     use super::*;
+
+    #[test]
+    fn mapped_udp_overlaps_when_both_guest_families_are_configured() {
+        let accepts_ipv4 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
+            .and_then(|socket| socket.only_v6())
+            .is_ok_and(|only_v6| !only_v6);
+        let network = NetworkSpec {
+            enabled: true,
+            interface: Some(InterfaceOverrides {
+                ipv4_address: Some(Ipv4Addr::new(172, 16, 0, 2)),
+                ipv6_address: Some(Ipv6Addr::new(0xfd42, 0x6d73, 0x62, 0, 0, 0, 0, 2)),
+                ..Default::default()
+            }),
+            ports: ["127.0.0.1", "::ffff:127.0.0.1"]
+                .map(|bind| PublishedPortSpec {
+                    host_bind: bind.into(),
+                    host_port: 8000,
+                    guest_port: 53,
+                    protocol: PortProtocol::Udp,
+                })
+                .into(),
+            ..Default::default()
+        };
+
+        let result = validate_published_ports(&network, DeploymentProfile::SingleTenant);
+
+        if accepts_ipv4 {
+            assert!(result.unwrap_err().to_string().contains("overlaps"));
+        } else {
+            result.unwrap();
+        }
+    }
 
     #[test]
     fn mapped_ipv6_published_ports_follow_socket_default() {
