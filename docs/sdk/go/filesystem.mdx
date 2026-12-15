@@ -977,7 +977,7 @@ for {
 
 Read the next batch of entries from an open directory handle. Each call advances the handle's directory cursor, so call it repeatedly until it returns an empty slice; concatenating the batches yields every entry exactly once. The handle must come from [`OpenDir`](#fs-opendir): a file handle surfaces the guest error.
 
-A nil `limit` uses the guest default batch size. A non-nil `limit`, including zero, is passed through unchanged; the guest decides how a zero limit is handled. After `Close`, returns `ErrInvalidHandle`.
+A cancelled read may reach the guest after the caller stops waiting, which advances the cursor past a batch the caller never received. Later reads on that handle then return `ErrFilesystem`; reopen the directory to restart the listing. A nil `limit` uses the guest default batch size. A non-nil `limit`, including zero, is passed through unchanged; the guest decides how a zero limit is handled. After `Close`, returns `ErrInvalidHandle`.
 
 <p className="msb-label">Parameters</p>
 
