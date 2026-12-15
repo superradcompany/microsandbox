@@ -828,6 +828,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} -- `
             sandbox::patch::tests::bind_patch_ `
+            local_create_fits_on_one_mib_stack `
             host_paths `
             config_paths `
             metrics_lookup `
