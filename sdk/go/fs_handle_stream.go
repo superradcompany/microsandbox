@@ -27,7 +27,12 @@ func (h *FsHandle) ReadStreamAt(ctx context.Context, offset uint64, length *uint
 }
 
 // WriteStreamAt opens a chunked write starting at offset. A nil length is
-// unbounded; any supplied length, including zero, bounds the stream.
+// unbounded; any supplied length, including zero, bounds the stream. Chunks
+// that exceed the remaining bound are rejected before they reach the guest.
+//
+// An append-opened handle cannot honor offset because the guest always writes
+// at end of file, so WriteStreamAt returns ErrUnsupportedOperation. Reopen the
+// file without Append for positional writes.
 //
 // The returned stream is the same FsWriteStream as SandboxFSOps.WriteStream.
 // It must be closed with Close(ctx), which finalizes the write.
@@ -42,9 +47,22 @@ func (h *FsHandle) WriteStreamAt(ctx context.Context, offset uint64, length *uin
 	if err := h.requireOpen(); err != nil {
 		return nil, err
 	}
+	if h.append {
+		return nil, &Error{
+			Kind:    ErrUnsupportedOperation,
+			Message: "WriteStreamAt is not supported on a handle opened with Append; reopen without Append for positional writes",
+		}
+	}
+	// Copy the caller's bound so a later mutation cannot change it underneath
+	// the stream accounting.
+	var remaining *uint64
+	if length != nil {
+		value := *length
+		remaining = &value
+	}
 	inner, err := h.inner.WriteStreamAt(ctx, offset, length)
 	if err != nil {
 		return nil, wrapFFI(err)
 	}
-	return &FsWriteStream{inner: inner}, nil
+	return &FsWriteStream{inner: inner, remaining: remaining}, nil
 }

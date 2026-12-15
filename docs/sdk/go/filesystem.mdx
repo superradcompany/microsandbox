@@ -782,7 +782,7 @@ On a write error or partial write, `WriteTo` and `CopyTo` return the partial byt
 ## FsWriteStream
 
 
-An open streaming write to a guest file. Must be closed with `Close(ctx)` to finalize the write.
+An open streaming write to a guest file. Must be closed with `Close(ctx)` to finalize the write. A stream opened with a declared length rejects chunks that would exceed the remaining bound before dispatch.
 
 
 #### <span className="msb-recv">writeStream.</span><span className="msb-hn">Write()</span>
@@ -1025,7 +1025,7 @@ return stream.Close(ctx)
 
 </Accordion>
 
-Open a chunked write starting at `offset`. A nil `length` is unbounded; any supplied length, including zero, bounds the stream. The returned [`*FsWriteStream`](#fswritestream) is the same type as [`WriteStream`](#fs-writestream) and must be closed with `Close(ctx)` to finalize the write.
+Open a chunked write starting at `offset`. A nil `length` is unbounded; any supplied length, including zero, bounds the stream, and chunks that exceed the remaining bound are rejected before they reach the guest. An append-opened handle cannot honor `offset` because the guest always writes at end of file, so this returns `ErrUnsupportedOperation`; reopen without `Append` for positional writes. The returned [`*FsWriteStream`](#fswritestream) is the same type as [`WriteStream`](#fs-writestream) and must be closed with `Close(ctx)` to finalize the write.
 
 Every write is positional; the stream does not move a shared file position. Finish the stream before `Close` on the handle: `Close` releases the guest handle and may interrupt the stream, so an unfinished write stream may not finalize. After `Close` on the handle, returns `ErrInvalidHandle`.
 

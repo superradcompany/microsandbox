@@ -27,6 +27,43 @@ func TestFsHandleReadStreamAtClosed(t *testing.T) {
 	}
 }
 
+func TestFsHandleWriteStreamAtRejectsAppendHandle(t *testing.T) {
+	h := FsHandle{inner: new(ffi.FsHandleHandle), append: true}
+	_, err := h.WriteStreamAt(context.Background(), 0, nil)
+	if !IsKind(err, ErrUnsupportedOperation) {
+		t.Fatalf("WriteStreamAt on append handle = %v, want ErrUnsupportedOperation", err)
+	}
+}
+
+func TestFsWriteStreamRejectsChunksPastBound(t *testing.T) {
+	remaining := uint64(2)
+	stream := FsWriteStream{remaining: &remaining}
+	if err := stream.checkBound(2); err != nil {
+		t.Fatalf("checkBound(2) = %v, want nil", err)
+	}
+	if err := stream.WriteCtx(context.Background(), []byte("XYZ")); !IsKind(err, ErrInvalidArgument) {
+		t.Fatalf("WriteCtx oversized chunk = %v, want ErrInvalidArgument", err)
+	}
+	if remaining != 2 {
+		t.Fatalf("remaining = %d, want 2 after a rejected chunk", remaining)
+	}
+	stream.consumeBound(2)
+	if remaining != 0 {
+		t.Fatalf("remaining = %d, want 0", remaining)
+	}
+}
+
+func TestFsWriteStreamZeroBoundRejectsAnyData(t *testing.T) {
+	remaining := uint64(0)
+	stream := FsWriteStream{remaining: &remaining}
+	if err := stream.checkBound(0); err != nil {
+		t.Fatalf("checkBound(0) = %v, want nil", err)
+	}
+	if err := stream.WriteCtx(context.Background(), []byte("x")); !IsKind(err, ErrInvalidArgument) {
+		t.Fatalf("WriteCtx on zero-bound stream = %v, want ErrInvalidArgument", err)
+	}
+}
+
 func TestFsHandleWriteStreamAtClosed(t *testing.T) {
 	// Keep a live inner handle so the closed flag, not the nil check, is what
 	// rejects the operation.
