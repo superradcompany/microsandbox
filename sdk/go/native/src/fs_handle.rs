@@ -22,7 +22,8 @@ use microsandbox::sandbox::fs::{FsHandle, FsOpenOptions};
 
 use crate::{
     FfiError, Handle, cancel_unregister, cstr, err_ptr, fs_metadata::fs_metadata_json, get,
-    lookup_cancel_token, rt, run, run_c, run_cancellable, write_agent_bytes, write_output,
+    lookup_cancel_token, register_fs_read, register_fs_write, rt, run, run_c, run_cancellable,
+    write_agent_bytes, write_output,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -196,10 +197,10 @@ fn decode_open_options(opts_json: *const c_char) -> Result<GoFsOpenOptions, FfiE
         .map_err(|e| FfiError::invalid_argument(format!("invalid fs open options JSON: {e}")))
 }
 
-/// Map the FFI length pair onto the core's optional read bound.
+/// Map the FFI length pair onto the core's optional length bound.
 ///
-/// A missing length reads to EOF; any supplied length, including zero, is a
-/// bounded read.
+/// A missing length is unbounded (read to EOF, or an unbounded write stream);
+/// any supplied length, including zero, is a bound.
 fn decode_read_length(has_len: bool, len: u64) -> Option<u64> {
     has_len.then_some(len)
 }
@@ -372,6 +373,89 @@ pub unsafe extern "C" fn msb_fs_handle_write(
             Box::pin(async move { handle.write(offset, data).await.map_err(FfiError::from) })
         })?;
         write_output(buf, buf_len, r#"{"ok":true}"#)
+    })();
+    cancel_unregister(cancel_id);
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => err_ptr(e),
+    }
+}
+
+/// Open a streaming read from an owned filesystem handle at an explicit
+/// offset.
+///
+/// `has_len == false` reads to EOF; any supplied length (including zero) bounds
+/// the stream. The returned stream joins the existing read-stream registry, so
+/// `msb_fs_read_stream_recv` and `msb_fs_read_stream_close` operate on it
+/// unchanged. Success writes `{"stream_handle":<u64>}`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_fs_handle_read_stream(
+    cancel_id: u64,
+    fs_handle: Handle,
+    offset: u64,
+    len: u64,
+    has_len: bool,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    let result: Result<(), FfiError> = (|| {
+        let length = decode_read_length(has_len, len);
+        let stream_handle = with_fs_handle(cancel_id, fs_handle, |handle| {
+            Box::pin(async move {
+                let stream = handle
+                    .read_stream(offset, length)
+                    .await
+                    .map_err(FfiError::from)?;
+                register_fs_read(stream)
+            })
+        })?;
+        write_output(
+            buf,
+            buf_len,
+            &format!(r#"{{"stream_handle":{stream_handle}}}"#),
+        )
+    })();
+    cancel_unregister(cancel_id);
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => err_ptr(e),
+    }
+}
+
+/// Open a streaming write from an owned filesystem handle at an explicit
+/// offset.
+///
+/// `has_len == false` is unbounded; any supplied length (including zero) is a
+/// bound. The returned sink joins the existing write-stream registry, so
+/// `msb_fs_write_stream_write` and `msb_fs_write_stream_close` operate on it
+/// unchanged. Success writes `{"stream_handle":<u64>}`; the caller must close
+/// the stream to finalize the write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_fs_handle_write_stream(
+    cancel_id: u64,
+    fs_handle: Handle,
+    offset: u64,
+    len: u64,
+    has_len: bool,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    let result: Result<(), FfiError> = (|| {
+        let length = decode_read_length(has_len, len);
+        let stream_handle = with_fs_handle(cancel_id, fs_handle, |handle| {
+            Box::pin(async move {
+                let sink = handle
+                    .write_stream(offset, length)
+                    .await
+                    .map_err(FfiError::from)?;
+                register_fs_write(sink)
+            })
+        })?;
+        write_output(
+            buf,
+            buf_len,
+            &format!(r#"{{"stream_handle":{stream_handle}}}"#),
+        )
     })();
     cancel_unregister(cancel_id);
     match result {

@@ -209,6 +209,8 @@ typedef char *(*msb_fs_handle_close_fn)(uint64_t fs_handle, uint8_t *buf, size_t
 typedef char *(*msb_fs_handle_stat_fn)(uint64_t cancel_id, uint64_t fs_handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_handle_read_owned_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t **out, size_t *out_len);
 typedef char *(*msb_fs_handle_write_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, const char *data_b64, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_read_stream_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_write_stream_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len);
 
 typedef char *(*msb_sandbox_metrics_stream_fn)(uint64_t cancel_id, uint64_t handle, uint64_t interval_ms, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_metrics_recv_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
@@ -436,6 +438,8 @@ struct msb_library {
     msb_fs_handle_stat_fn ptr_msb_fs_handle_stat;
     msb_fs_handle_read_owned_fn ptr_msb_fs_handle_read_owned;
     msb_fs_handle_write_fn ptr_msb_fs_handle_write;
+    msb_fs_handle_read_stream_fn ptr_msb_fs_handle_read_stream;
+    msb_fs_handle_write_stream_fn ptr_msb_fs_handle_write_stream;
     msb_sandbox_metrics_stream_fn ptr_msb_sandbox_metrics_stream;
     msb_metrics_recv_fn ptr_msb_metrics_recv;
     msb_metrics_close_fn ptr_msb_metrics_close;
@@ -753,6 +757,8 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE_OPTIONAL(msb_fs_handle_stat);
 	RESOLVE_OPTIONAL(msb_fs_handle_read_owned);
 	RESOLVE_OPTIONAL(msb_fs_handle_write);
+	RESOLVE_OPTIONAL(msb_fs_handle_read_stream);
+	RESOLVE_OPTIONAL(msb_fs_handle_write_stream);
 	RESOLVE(msb_sandbox_metrics_stream);
 	RESOLVE(msb_metrics_recv);
 	RESOLVE(msb_metrics_close);
@@ -1289,6 +1295,9 @@ bool provider_has_fs_handles(msb_library *library) {
 bool provider_has_fs_handle_io(msb_library *library) {
     return library->handle && dlsym(library->handle, "msb_supports_fs_handle_io") != NULL;
 }
+bool provider_has_fs_handle_streams(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_fs_handle_streams") != NULL;
+}
 char * provider_call_msb_fs_open_file(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, const char *opts_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_open_file ? library->ptr_msb_fs_open_file(cancel_id, handle, path, opts_json, buf, buf_len) : NULL;
 }
@@ -1306,6 +1315,12 @@ char * provider_call_msb_fs_handle_read_owned(msb_library *library, uint64_t can
 }
 char * provider_call_msb_fs_handle_write(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, const char *data_b64, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_handle_write ? library->ptr_msb_fs_handle_write(cancel_id, fs_handle, offset, data_b64, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_read_stream(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_handle_read_stream ? library->ptr_msb_fs_handle_read_stream(cancel_id, fs_handle, offset, len, has_len, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_write_stream(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_handle_write_stream ? library->ptr_msb_fs_handle_write_stream(cancel_id, fs_handle, offset, len, has_len, buf, buf_len) : NULL;
 }
 char * provider_call_msb_sandbox_metrics_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, uint64_t interval_ms, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_sandbox_metrics_stream ? library->ptr_msb_sandbox_metrics_stream(cancel_id, handle, interval_ms, buf, buf_len) : NULL;
@@ -5204,6 +5219,42 @@ func (library *Library) requireFsHandleIO() error {
 	return nil
 }
 
+// requireFsHandleStreams refuses handle streams on a native library that
+// predates the handle-stream marker, before any registry or guest access.
+func (library *Library) requireFsHandleStreams() error {
+	if !bool(C.provider_has_fs_handle_streams(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "filesystem handle streams require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// lengthArgs maps the Go optional length onto the FFI (has_len, len) pair. A
+// nil length means unbounded; a supplied zero is a real bound.
+func lengthArgs(length *uint64) (C.bool, C.uint64_t) {
+	if length == nil {
+		return C.bool(false), C.uint64_t(0)
+	}
+	return C.bool(true), C.uint64_t(*length)
+}
+
+// decodeFsStreamHandle decodes an open response {"stream_handle":u64}. The Rust
+// registries allocate stream ids from 1, so a zero handle is rejected.
+func decodeFsStreamHandle(out, op string) (C.uint64_t, error) {
+	var resp struct {
+		StreamHandle uint64 `json:"stream_handle"`
+	}
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		return 0, fmt.Errorf("parse %s: %w", op, err)
+	}
+	if resp.StreamHandle == 0 {
+		return 0, fmt.Errorf("%s returned an invalid stream handle", op)
+	}
+	return C.uint64_t(resp.StreamHandle), nil
+}
+
 // decodeFsHandle decodes an open response {"handle":u64}. The Rust registry
 // allocates ids from 1, so a zero handle is rejected as invalid.
 func decodeFsHandle(out, op string) (C.uint64_t, error) {
@@ -5362,12 +5413,7 @@ func (h *FsHandleHandle) ReadAt(ctx context.Context, offset uint64, length *uint
 	if err := h.lib().requireFsHandleIO(); err != nil {
 		return nil, err
 	}
-	hasLen := C.bool(false)
-	lenValue := C.uint64_t(0)
-	if length != nil {
-		hasLen = C.bool(true)
-		lenValue = C.uint64_t(*length)
-	}
+	hasLen, lenValue := lengthArgs(length)
 	payload, err := h.lib().callOwned(ctx, func(cancelID C.uint64_t, out **C.uint8_t, outLen *C.size_t) *C.char {
 		return C.provider_call_msb_fs_handle_read_owned(h.lib().table, cancelID, h.handle, C.uint64_t(offset), lenValue, hasLen, out, outLen)
 	})
@@ -5405,6 +5451,54 @@ func (h *FsHandleHandle) WriteAt(ctx context.Context, offset uint64, data []byte
 		return C.provider_call_msb_fs_handle_write(h.lib().table, cancelID, h.handle, C.uint64_t(offset), cData, buf, bufLen)
 	})
 	return err
+}
+
+// ReadStreamAt opens a chunked read from the handle at an explicit offset,
+// returning the existing FsReadStreamHandle. A nil length reads to EOF; a
+// supplied length, including zero, bounds the stream.
+func (h *FsHandleHandle) ReadStreamAt(ctx context.Context, offset uint64, length *uint64) (*FsReadStreamHandle, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := h.lib().requireFsHandleStreams(); err != nil {
+		return nil, err
+	}
+	hasLen, lenValue := lengthArgs(length)
+	out, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_read_stream(h.lib().table, cancelID, h.handle, C.uint64_t(offset), lenValue, hasLen, buf, bufLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	handle, err := decodeFsStreamHandle(out, "fs_handle_read_stream")
+	if err != nil {
+		return nil, err
+	}
+	return &FsReadStreamHandle{library: h.lib(), handle: handle}, nil
+}
+
+// WriteStreamAt opens a chunked write from the handle at an explicit offset,
+// returning the existing FsWriteStreamHandle. A nil length is unbounded; a
+// supplied length, including zero, is a bound. Close the stream to finalize.
+func (h *FsHandleHandle) WriteStreamAt(ctx context.Context, offset uint64, length *uint64) (*FsWriteStreamHandle, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := h.lib().requireFsHandleStreams(); err != nil {
+		return nil, err
+	}
+	hasLen, lenValue := lengthArgs(length)
+	out, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_write_stream(h.lib().table, cancelID, h.handle, C.uint64_t(offset), lenValue, hasLen, buf, bufLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	handle, err := decodeFsStreamHandle(out, "fs_handle_write_stream")
+	if err != nil {
+		return nil, err
+	}
+	return &FsWriteStreamHandle{library: h.lib(), handle: handle}, nil
 }
 
 func (receiver *FsHandleHandle) lib() *Library {
