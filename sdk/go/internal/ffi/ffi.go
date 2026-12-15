@@ -147,6 +147,10 @@ typedef char *(*msb_context_operation_fn)(uint64_t, uint64_t, const char *, uint
 typedef void (*msb_context_release_fn)(uint64_t);
 typedef msb_context_operation_fn msb_resource_operation_fn;
 typedef msb_context_release_fn msb_resource_release_fn;
+typedef char *(*msb_secret_store_status_fn)(uint64_t, uint64_t, uint8_t *, size_t);
+typedef char *(*msb_secret_store_verify_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
+typedef char *(*msb_secret_store_set_fn)(uint64_t, uint64_t, const char *, const uint8_t *, size_t, uint8_t *, size_t);
+typedef char *(*msb_secret_store_remove_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef msb_sandbox_list_fn msb_sandbox_resource_list_fn;
 typedef char *(*msb_sandbox_resource_operation_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef msb_sandbox_resource_operation_fn msb_sandbox_resource_wait_for_status_fn;
@@ -368,6 +372,10 @@ struct msb_library {
     msb_context_create_fn ptr_msb_context_create;
     msb_context_operation_fn ptr_msb_context_operation;
     msb_context_release_fn ptr_msb_context_release;
+    msb_secret_store_status_fn ptr_msb_secret_store_status;
+    msb_secret_store_verify_fn ptr_msb_secret_store_verify;
+    msb_secret_store_set_fn ptr_msb_secret_store_set;
+    msb_secret_store_remove_fn ptr_msb_secret_store_remove;
     msb_sandbox_list_fn ptr_msb_sandbox_resource_list;
     msb_sandbox_resource_operation_fn ptr_msb_sandbox_resource_operation;
     msb_sandbox_resource_operation_fn ptr_msb_sandbox_resource_wait_for_status;
@@ -667,6 +675,10 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE_OPTIONAL(msb_context_create);
 	RESOLVE_OPTIONAL(msb_context_operation);
 	RESOLVE_OPTIONAL(msb_context_release);
+	RESOLVE_OPTIONAL(msb_secret_store_status);
+	RESOLVE_OPTIONAL(msb_secret_store_verify);
+	RESOLVE_OPTIONAL(msb_secret_store_set);
+	RESOLVE_OPTIONAL(msb_secret_store_remove);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_list);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_operation);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_wait_for_status);
@@ -1023,6 +1035,26 @@ char * provider_call_msb_context_operation(msb_library *library, uint64_t cancel
 char * call_msb_context_operation(uint64_t cancel, uint64_t handle, const char *request, uint8_t *buf, size_t len) { return provider_call_msb_context_operation(&default_library, cancel, handle, request, buf, len); }
 void provider_call_msb_context_release(msb_library *library, uint64_t handle) { if (library->ptr_msb_context_release) library->ptr_msb_context_release(handle); }
 void call_msb_context_release(uint64_t handle) { provider_call_msb_context_release(&default_library, handle); }
+bool provider_has_host_secret_store(msb_library *library) {
+	return library->handle
+		&& dlsym(library->handle, "msb_supports_host_secret_store") != NULL
+		&& library->ptr_msb_secret_store_status != NULL
+		&& library->ptr_msb_secret_store_verify != NULL
+		&& library->ptr_msb_secret_store_set != NULL
+		&& library->ptr_msb_secret_store_remove != NULL;
+}
+char * provider_call_msb_secret_store_status(msb_library *library, uint64_t cancel_id, uint64_t context_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_status ? library->ptr_msb_secret_store_status(cancel_id, context_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_verify(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_verify ? library->ptr_msb_secret_store_verify(cancel_id, context_handle, reference, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_set(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, const uint8_t *value, size_t value_len, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_set ? library->ptr_msb_secret_store_set(cancel_id, context_handle, reference, value, value_len, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_remove(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_remove ? library->ptr_msb_secret_store_remove(cancel_id, context_handle, reference, buf, buf_len) : NULL;
+}
 int provider_has_sandbox_resource_wait(msb_library *library) {
     return library->ptr_msb_sandbox_resource_wait_for_status != NULL;
 }

@@ -133,6 +133,17 @@ func TestSandboxRlimitsConnectOrCreateRejectedBeforeMarker(t *testing.T) {
 	}
 }
 
+func TestHostSecretStoreRefusesOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	ctx := context.Background()
+	contextHandle := &Context{}
+	expectUnsupported(t, contextHandle.SetSecret(ctx, "team/api-key", "value"))
+	expectUnsupported(t, contextHandle.VerifySecretReference(ctx, "team/api-key"))
+	expectUnsupported(t, contextHandle.RemoveSecret(ctx, "team/api-key"))
+	_, err := contextHandle.SecretStoreStatus(ctx)
+	expectUnsupported(t, err)
+}
+
 // The positive side: a current native library exposes all three markers.
 func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	path := os.Getenv("MSB_CURRENT_SURFACE_NATIVE")
@@ -165,5 +176,8 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")
+	}
+	if err := library.requireHostSecretStore(); err != nil {
+		t.Errorf("host secret-store marker missing: %v", err)
 	}
 }
