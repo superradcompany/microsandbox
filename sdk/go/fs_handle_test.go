@@ -29,6 +29,17 @@ func TestBuildFFIFsOpenOptionsCopiesEveryField(t *testing.T) {
 	}
 }
 
+func TestBuildFFIFsOpenOptionsOmitsNilModeAndUser(t *testing.T) {
+	raw, err := json.Marshal(buildFFIFsOpenOptions(FsOpenOptions{Read: true}))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := `{"read":true,"write":false,"append":false,"create":false,"truncate":false,"create_new":false}`
+	if string(raw) != want {
+		t.Fatalf("json = %s, want %s", raw, want)
+	}
+}
+
 func TestFsHandleAfterCloseReturnsInvalidHandle(t *testing.T) {
 	var h FsHandle
 	h.closed.Store(true)
@@ -37,5 +48,23 @@ func TestFsHandleAfterCloseReturnsInvalidHandle(t *testing.T) {
 	}
 	if _, err := h.Stat(context.Background()); !IsKind(err, ErrInvalidHandle) {
 		t.Fatalf("Stat = %v, want ErrInvalidHandle", err)
+	}
+}
+
+func TestFsHandleZeroValueIsSafeAndInvalid(t *testing.T) {
+	var h FsHandle
+	if err := h.Close(); err != nil {
+		t.Fatalf("zero-value Close = %v", err)
+	}
+	if _, err := h.Stat(context.Background()); !IsKind(err, ErrInvalidHandle) {
+		t.Fatalf("zero-value Stat = %v, want ErrInvalidHandle", err)
+	}
+
+	var p *FsHandle
+	if err := p.Close(); err != nil {
+		t.Fatalf("nil Close = %v", err)
+	}
+	if _, err := p.Stat(context.Background()); !IsKind(err, ErrInvalidHandle) {
+		t.Fatalf("nil Stat = %v, want ErrInvalidHandle", err)
 	}
 }

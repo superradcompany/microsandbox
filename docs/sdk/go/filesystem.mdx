@@ -626,20 +626,24 @@ func (fs *SandboxFSOps) OpenFile(ctx context.Context, path string, options FsOpe
 <Accordion title="Example">
 
 ```go
-handle, err := fs.OpenFile(ctx, "/tmp/app.log", microsandbox.FsOpenOptions{Read: true})
+handle, err := fs.OpenFile(ctx, "/tmp/app.log", FsOpenOptions{Read: true})
 if err != nil {
     return err
 }
 defer handle.Close()
 
 stat, err := handle.Stat(ctx)
+if err != nil {
+    return err
+}
+fmt.Printf("%s: %d bytes\n", stat.Kind, stat.Size)
 ```
 
 </Accordion>
 
 Open a guest file and return an owned [`*FsHandle`](#fshandle). The sandbox must be a local, SDK-owned sandbox; other backends return `ErrUnsupportedOperation`.
 
-The handle retains the run that opened it, so it stays usable after `Sandbox.Close`. Close it explicitly when done: there is no finalizer, and a dropped handle leaks its registry entry until the process exits.
+The handle retains the run that opened it, so it stays usable after `Sandbox.Close`. Close it explicitly when done: there is no finalizer, and a dropped handle leaks its registry entry and keeps the run it opened alive until the process exits.
 
 <p className="msb-label">Parameters</p>
 
@@ -685,13 +689,17 @@ if err != nil {
 defer handle.Close()
 
 stat, err := handle.Stat(ctx)
+if err != nil {
+    return err
+}
+fmt.Printf("directory: %v\n", stat.IsDir)
 ```
 
 </Accordion>
 
 Open a guest directory and return an owned [`*FsHandle`](#fshandle). The sandbox must be a local, SDK-owned sandbox; other backends return `ErrUnsupportedOperation`.
 
-The handle retains the run that opened it, so it stays usable after `Sandbox.Close`. Close it explicitly when done: there is no finalizer, and a dropped handle leaks its registry entry until the process exits.
+The handle retains the run that opened it, so it stays usable after `Sandbox.Close`. Close it explicitly when done: there is no finalizer, and a dropped handle leaks its registry entry and keeps the run it opened alive until the process exits.
 
 <p className="msb-label">Parameters</p>
 
@@ -820,6 +828,8 @@ Send the EOF marker and wait for the guest to confirm; must be called to complet
 An owned handle to an open guest file or directory. Obtain via [`OpenFile`](#fs-openfile) or [`OpenDir`](#fs-opendir).
 
 A handle retains the run that opened it, so it stays usable after `Sandbox.Close`. There is no finalizer: call `Close` explicitly when done. A second `Close` is a no-op, and any operation after `Close` returns `ErrInvalidHandle`.
+
+Operations on one handle do not queue: an overlapping call returns an error that reports the handle as busy, so serialize calls per handle. `Close` is not cancellable and waits for the guest close, matching [`FsReadStream.Close`](#fsreadstream).
 
 #### <span className="msb-recv">handle.</span><span className="msb-hn">Close()</span>
 

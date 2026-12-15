@@ -133,19 +133,21 @@ fn get_fs_handle(handle: Handle) -> Result<FsHandleEntry, FfiError> {
 
 /// Remove a handle's registry entry and take the handle out of its slot.
 ///
+/// The entry is removed before the slot is locked: a concurrent operation
+/// holding the slot must not leave the id registered (and the run it retains
+/// alive) just because the close lost the lock race. A busy slot therefore
+/// still reports the internal busy error while the id is already gone.
+///
 /// Returns `Ok(None)` for an already-emptied slot (a concurrent close won the
 /// race) and an invalid-handle error for an unregistered id.
 fn take_fs_handle(handle: Handle) -> Result<Option<FsHandle>, FfiError> {
     let entry = get_fs_handle(handle)?;
-    let taken = {
-        let mut slot = lock_fs_slot(&entry)?;
-        slot.take()
-    };
     fs_handle_registry()
         .write()
         .map_err(|_| FfiError::internal("fs_handle registry lock poisoned"))?
         .remove(&handle);
-    Ok(taken)
+    let mut slot = lock_fs_slot(&entry)?;
+    Ok(slot.take())
 }
 
 /// Lock a registry slot without waiting.
@@ -423,5 +425,21 @@ mod tests {
             expect_error(lock_fs_slot(&entry)).kind,
             error_kind::INTERNAL
         );
+    }
+
+    #[test]
+    fn a_busy_close_still_removes_the_registry_entry() {
+        let entry = Arc::new(Mutex::new(None));
+        let _held = entry.lock().unwrap();
+        fs_handle_registry()
+            .write()
+            .unwrap()
+            .insert(4245, entry.clone());
+        let busy = expect_error(take_fs_handle(4245));
+        assert_eq!(busy.kind, error_kind::INTERNAL);
+        assert!(busy.message.contains("busy"));
+        // The entry is gone even though the close could not take the slot,
+        // so the id cannot be reused and no registry entry outlives the call.
+        assert!(get_fs_handle(4245).is_err());
     }
 }
