@@ -48,6 +48,9 @@ type FsHandle struct {
 	// append records the open flag because the guest ignores positional
 	// offsets for append-opened files.
 	append bool
+	// dirCursorUncertain records that a cancelled ReadDir may have advanced
+	// the guest cursor past a batch the caller never received.
+	dirCursorUncertain atomic.Bool
 
 	closed atomic.Bool
 }
