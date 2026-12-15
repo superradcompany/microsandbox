@@ -12,8 +12,10 @@ import (
 // combinations, so every flag is passed through and an invalid combination
 // surfaces the guest error.
 type FsOpenOptions struct {
-	Read      bool
-	Write     bool
+	Read  bool
+	Write bool
+	// Append positions writes at the end of the file. Positional writes on the
+	// resulting handle return ErrUnsupportedOperation.
 	Append    bool
 	Create    bool
 	Truncate  bool
@@ -43,6 +45,9 @@ type FsOpenOptions struct {
 type FsHandle struct {
 	inner *ffi.FsHandleHandle
 	path  string
+	// append records the open flag because the guest ignores positional
+	// offsets for append-opened files.
+	append bool
 
 	closed atomic.Bool
 }
@@ -68,7 +73,7 @@ func (fs *SandboxFSOps) OpenFile(ctx context.Context, path string, options FsOpe
 	if err != nil {
 		return nil, wrapFFI(err)
 	}
-	return &FsHandle{inner: inner, path: path}, nil
+	return &FsHandle{inner: inner, path: path, append: options.Append}, nil
 }
 
 // OpenDir opens a guest directory and returns an owned handle. The sandbox

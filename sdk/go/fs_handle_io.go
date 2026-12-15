@@ -26,11 +26,21 @@ func (h *FsHandle) ReadAt(ctx context.Context, offset uint64, length *uint64) ([
 // WriteAt writes data at offset. Every write is positional and does not move
 // a shared file position; a later read uses its own explicit offset.
 //
+// An append-opened handle cannot honor offset because the guest always writes
+// at end of file, so WriteAt returns ErrUnsupportedOperation. Reopen the file
+// without Append for positional writes.
+//
 // After Close, WriteAt returns ErrInvalidHandle. A nil or zero-value handle is
 // invalid in the same way.
 func (h *FsHandle) WriteAt(ctx context.Context, offset uint64, data []byte) error {
 	if err := h.requireOpen(); err != nil {
 		return err
+	}
+	if h.append {
+		return &Error{
+			Kind:    ErrUnsupportedOperation,
+			Message: "WriteAt is not supported on a handle opened with Append; reopen without Append for positional writes",
+		}
 	}
 	return wrapFFI(h.inner.WriteAt(ctx, offset, data))
 }

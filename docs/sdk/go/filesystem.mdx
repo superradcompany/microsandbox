@@ -927,7 +927,7 @@ if err := handle.WriteAt(ctx, 1024, []byte("replacement")); err != nil {
 
 </Accordion>
 
-Write `data` at `offset`. Every write is positional and does not move a shared file position; a later read uses its own explicit offset. After `Close`, returns `ErrInvalidHandle`.
+Write `data` at `offset`. Every write is positional and does not move a shared file position; a later read uses its own explicit offset. An append-opened handle cannot honor `offset` because the guest always writes at end of file, so this returns `ErrUnsupportedOperation`; reopen without `Append` for positional writes. After `Close`, returns `ErrInvalidHandle`.
 
 <p className="msb-label">Parameters</p>
 
@@ -1046,7 +1046,7 @@ Options accepted by [`OpenFile`](#fs-openfile). The zero value does not open a f
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>Append</code><span className="msb-type">bool</span></div>
-    <div className="msb-param-desc">Position writes at the end of the file</div>
+    <div className="msb-param-desc">Position writes at the end of the file; positional writes reject append-opened handles</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>Create</code><span className="msb-type">bool</span></div>
