@@ -34,6 +34,7 @@ pub mod restart;
 pub mod restore;
 pub mod run;
 pub mod sandbox;
+pub mod secret;
 pub mod self_cmd;
 pub mod service;
 pub mod snapshot;

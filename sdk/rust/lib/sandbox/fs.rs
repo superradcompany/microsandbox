@@ -1409,7 +1409,10 @@ pub(crate) mod agent {
             BULK_FLOW_MASK_GUEST_TO_HOST, BULK_FLOW_MASK_HOST_TO_GUEST, BulkFlow, BulkKind,
             BulkOffer, BulkReceiveState, BulkSendState,
         },
-        fs::{FS_CHUNK_SIZE, FsOp, FsOpenOptions, FsRequest, FsResponseData, FsSetAttrs},
+        fs::{
+            FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsOp, FsOpenOptions, FsReadFileRequest, FsRequest,
+            FsResponseData, FsSetAttrs, FsWriteFileRequest,
+        },
         message::MessageType,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1733,12 +1736,56 @@ pub(crate) mod agent {
         check_response(resp_msg)
     }
 
+    fn inline_fs_max_bytes(client: &AgentClient, message_type: MessageType) -> Option<usize> {
+        if !client.supports(message_type) {
+            return None;
+        }
+        let advertised = client.ready().ok()?.fs_inline_max_bytes?;
+        let capped = (advertised as usize).min(FS_INLINE_MAX_BYTES);
+        (capped > 0).then_some(capped)
+    }
+
     pub(crate) async fn read(
         backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
     ) -> MicrosandboxResult<Bytes> {
-        read_stream(backend, name, path).await?.collect().await
+        let client = Arc::new(backend.fs_agent(name).await?);
+        if let Some(max_bytes) = inline_fs_max_bytes(&client, MessageType::FsReadFile) {
+            let req = FsReadFileRequest {
+                path: path.to_owned(),
+                max_bytes: max_bytes as u64,
+            };
+            let resp_msg = client.request(MessageType::FsReadFile, &req).await?;
+            let resp = filesystem_response(resp_msg)?;
+            if !resp.ok {
+                client.finish();
+                return Err(MicrosandboxError::SandboxFsOps(
+                    resp.error.unwrap_or_else(|| "unknown error".into()),
+                ));
+            }
+            match resp.data {
+                Some(FsResponseData::Data(data)) if data.len() <= max_bytes => {
+                    client.finish();
+                    return Ok(Bytes::from(data));
+                }
+                Some(FsResponseData::Data(_)) => {
+                    return Err(MicrosandboxError::SandboxFsOps(
+                        "inline read response exceeded requested max_bytes".into(),
+                    ));
+                }
+                Some(FsResponseData::TooLarge { .. }) => {}
+                _ => {
+                    return Err(MicrosandboxError::SandboxFsOps(
+                        "unexpected response data for read_file".into(),
+                    ));
+                }
+            }
+        }
+        read_stream_on(client, path, backend.retained_runtime())
+            .await?
+            .collect()
+            .await
     }
 
     pub(crate) async fn read_stream(
@@ -1747,16 +1794,24 @@ pub(crate) mod agent {
         path: &str,
     ) -> MicrosandboxResult<FsReadStream> {
         let client = Arc::new(backend.fs_agent(name).await?);
+        read_stream_on(client, path, backend.retained_runtime()).await
+    }
+
+    async fn read_stream_on(
+        client: Arc<AgentConnection>,
+        path: &str,
+        runtime: Option<Arc<super::RuntimeSession>>,
+    ) -> MicrosandboxResult<FsReadStream> {
         let guard = super::FsHandle::open(
             client.clone(),
             path.to_owned(),
             Some(super::read_only_open_options()),
-            backend.retained_runtime(),
+            runtime.clone(),
         )
         .await?;
         let handle = guard.raw();
         let mut stream = read_handle_stream_on(client, handle, 0, None, Some(handle)).await?;
-        stream.runtime = backend.retained_runtime();
+        stream.runtime = runtime;
         guard.transfer_close();
         Ok(stream)
     }
@@ -1767,7 +1822,38 @@ pub(crate) mod agent {
         path: &str,
         data: Vec<u8>,
     ) -> MicrosandboxResult<()> {
-        let sink = open_write_stream(backend, name, path, Some(data.len() as u64), true).await?;
+        let client = Arc::new(backend.fs_agent(name).await?);
+        if let Some(max_bytes) = inline_fs_max_bytes(&client, MessageType::FsWriteFile)
+            && data.len() <= max_bytes
+        {
+            let req = FsWriteFileRequest {
+                path: path.to_owned(),
+                data,
+            };
+            let resp_msg = client.request(MessageType::FsWriteFile, &req).await?;
+            let resp = filesystem_response(resp_msg)?;
+            if !resp.ok {
+                client.finish();
+                return Err(MicrosandboxError::SandboxFsOps(
+                    resp.error.unwrap_or_else(|| "unknown error".into()),
+                ));
+            }
+            if resp.data.is_some() {
+                return Err(MicrosandboxError::SandboxFsOps(
+                    "unexpected response data for write_file".into(),
+                ));
+            }
+            client.finish();
+            return Ok(());
+        }
+        let sink = open_write_stream_on(
+            client,
+            path,
+            Some(data.len() as u64),
+            true,
+            backend.retained_runtime(),
+        )
+        .await?;
         for chunk in data.chunks(FS_CHUNK_SIZE) {
             sink.write(chunk).await?;
         }
@@ -1779,22 +1865,22 @@ pub(crate) mod agent {
         name: &str,
         path: &str,
     ) -> MicrosandboxResult<FsWriteSink> {
-        open_write_stream(backend, name, path, None, false).await
+        let client = Arc::new(backend.fs_agent(name).await?);
+        open_write_stream_on(client, path, None, false, backend.retained_runtime()).await
     }
 
-    async fn open_write_stream(
-        backend: &(impl FsAgentSource + ?Sized),
-        name: &str,
+    async fn open_write_stream_on(
+        client: Arc<AgentConnection>,
         path: &str,
         len: Option<u64>,
         prefer_inline: bool,
+        runtime: Option<Arc<super::RuntimeSession>>,
     ) -> MicrosandboxResult<FsWriteSink> {
-        let client = Arc::new(backend.fs_agent(name).await?);
         let guard = super::FsHandle::open(
             client.clone(),
             path.to_owned(),
             Some(super::write_open_options()),
-            backend.retained_runtime(),
+            runtime.clone(),
         )
         .await?;
         let handle = guard.raw();
@@ -1803,7 +1889,7 @@ pub(crate) mod agent {
         sink.retention
             .get_mut()
             .unwrap_or_else(|error| error.into_inner())
-            .runtime = backend.retained_runtime();
+            .runtime = runtime;
         guard.transfer_close();
         Ok(sink)
     }

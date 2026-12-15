@@ -2212,9 +2212,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "age",
  "anyhow",
@@ -4127,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-agent-client"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "bytes",
  "ciborium",
@@ -4146,7 +4146,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-agentd"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4165,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-cli"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4213,7 +4213,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-control-client"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "ciborium",
  "microsandbox-protocol",
@@ -4229,7 +4229,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-db"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "libc",
@@ -4246,7 +4246,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-filesystem"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "bincode",
  "cap-primitives",
@@ -4270,7 +4270,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-go"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "base64 0.23.1",
  "cap-std",
@@ -4290,7 +4290,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-image"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "astral-tokio-tar",
  "async-compression",
@@ -4323,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-metrics"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "chrono",
  "libc",
@@ -4334,7 +4334,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-metrics-collector"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4362,7 +4362,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-migration"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "microsandbox-db",
  "microsandbox-types",
@@ -4373,7 +4373,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-network"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4410,6 +4410,7 @@ dependencies = [
  "sha2 0.11.1",
  "socket2",
  "system-configuration",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -4423,7 +4424,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-node"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "bytes",
  "chrono",
@@ -4441,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "bytes",
  "chrono",
@@ -4458,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol-client"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "microsandbox-protocol",
  "serde",
@@ -4470,7 +4471,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-py"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "chrono",
  "futures",
@@ -4489,7 +4490,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-runtime"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "age",
  "base64 0.23.1",
@@ -4536,7 +4537,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "chrono",
  "dprint-plugin-typescript",
@@ -4557,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types-macros"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4566,7 +4567,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-utils"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "dirs",
  "libc",
@@ -4579,7 +4580,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-vsock"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "libc",
  "msb_krun",
@@ -5486,9 +5487,9 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct",
  "ecdsa",
@@ -7163,9 +7164,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -7197,18 +7198,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7227,9 +7228,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -8125,14 +8126,14 @@ dependencies = [
 
 [[package]]
 name = "test-init"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "test-macros"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8141,7 +8142,7 @@ dependencies = [
 
 [[package]]
 name = "test-utils"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "tempfile",
  "test-macros",

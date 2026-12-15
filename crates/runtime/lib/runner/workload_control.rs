@@ -62,6 +62,7 @@ pub(crate) struct WorkloadControl {
     tx: mpsc::Sender<LifecycleWrite>,
     rx: Mutex<Option<mpsc::Receiver<LifecycleWrite>>>,
     pub(crate) changed: Notify,
+    pub(crate) exec_defaults_pending: Arc<AtomicBool>,
 }
 
 /// A transient capture or resident pause keeps ordinary input source-owned until thaw succeeds.
@@ -97,6 +98,7 @@ impl WorkloadControl {
             tx,
             rx: Mutex::new(Some(rx)),
             changed: Notify::new(),
+            exec_defaults_pending: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -178,6 +180,21 @@ impl WorkloadControl {
             .ready
             .as_ref()
             .and_then(|(_, ready)| ready.init_observation.clone())
+    }
+
+    pub(crate) fn supports_exec_defaults(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.ready.as_ref().is_some_and(|(version, ready)| {
+            ready.private_exec_defaults && MessageType::ExecDefaultsUpdate.is_available_at(*version)
+        })
+    }
+
+    pub(crate) fn exec_defaults_pending(&self) -> bool {
+        self.exec_defaults_pending.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_exec_defaults_pending(&self, pending: bool) {
+        self.exec_defaults_pending.store(pending, Ordering::Release);
     }
 
     pub(crate) fn gate(self: &Arc<Self>) -> InputGate {
@@ -382,7 +399,9 @@ impl WorkloadControl {
     ) -> Result<Message, String> {
         if !matches!(
             message.t,
-            MessageType::WorkloadFreeze | MessageType::WorkloadThaw
+            MessageType::WorkloadFreeze
+                | MessageType::WorkloadThaw
+                | MessageType::ExecDefaultsUpdate
         ) {
             return Err("non-lifecycle request on private workload channel".into());
         }
@@ -454,6 +473,7 @@ impl WorkloadControl {
                     .map_err(|error| error.to_string())?
                     .attempt_id,
             ),
+            MessageType::ExecDefaultsUpdated => (MessageType::ExecDefaultsUpdate, String::new()),
             MessageType::CoreError => {
                 let error = message
                     .payload::<CoreError>()
@@ -465,10 +485,12 @@ impl WorkloadControl {
                 else {
                     return Err("private workload error omitted its operation".into());
                 };
-                let Some(failure) = error.workload_failure else {
-                    return Err("private workload error omitted its attempt".into());
+                let attempt = match (request, error.workload_failure) {
+                    (MessageType::ExecDefaultsUpdate, _) => String::new(),
+                    (_, Some(failure)) => failure.attempt_id,
+                    _ => return Err("private workload error omitted its attempt".into()),
                 };
-                (request, failure.attempt_id)
+                (request, attempt)
             }
             _ => return Err("unexpected reserved workload reply".into()),
         };
@@ -553,6 +575,7 @@ mod tests {
                 applied_security_profile: None,
                 restore_tcp_reset_version: None,
                 freeze_resources_version: None,
+                private_exec_defaults: false,
                 public: Ready::default(),
                 init_observation: Some(InitObservation::Builtin),
             },

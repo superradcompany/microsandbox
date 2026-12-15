@@ -680,6 +680,64 @@ fn rejects_malicious_components() {
 }
 
 #[test]
+fn lookup_reports_unsupported_windows_names_as_missing() {
+    let temp = TempDir::new();
+    std::fs::write(temp.path.join("a.txt"), b"guest file").unwrap();
+    std::fs::create_dir(temp.path.join("sub")).unwrap();
+    let fs = external_fs_for(&temp.path, false, false);
+    let subdir = fs.lookup(context(), ROOT_INODE, c"sub").unwrap();
+
+    for name in [
+        c"a.txt:1-5",
+        c"a.txt::$DATA",
+        c"zzz:1",
+        c"a?b",
+        c"a|b",
+        c"**",
+        c"a<b",
+        c"a>b",
+        c"a\"b",
+        c"a\x01b",
+        c"missing.txt",
+    ] {
+        expect_errno(fs.lookup(context(), ROOT_INODE, name), LINUX_ENOENT);
+    }
+    for name in [c"zzz:1", c"*.{md,mdx}"] {
+        expect_errno(fs.lookup(context(), subdir.inode, name), LINUX_ENOENT);
+    }
+}
+
+#[test]
+fn lookup_rejects_malformed_components() {
+    let temp = TempDir::new();
+    let fs = external_fs_for(&temp.path, false, false);
+    for name in [c"", c"..", c"a/b", c"C:\\file", c".MSB_OVERRIDE_STAT"] {
+        expect_errno(fs.lookup(context(), ROOT_INODE, name), LINUX_EPERM);
+    }
+}
+
+#[test]
+fn create_rejects_alternate_data_streams() {
+    let temp = TempDir::new();
+    let fs = external_fs_for(&temp.path, false, false);
+    std::fs::write(temp.path.join("a.txt"), b"guest file").unwrap();
+
+    expect_errno(
+        fs.create(
+            context(),
+            ROOT_INODE,
+            c"a.txt:stream",
+            S_IFREG | 0o644,
+            false,
+            (LINUX_O_CREAT | LINUX_O_RDWR) as u32,
+            0,
+            Extensions::default(),
+        ),
+        LINUX_EPERM,
+    );
+}
+
+#[test]
 fn readonly_rejects_mutation() {
     let temp = TempDir::new();
     let fs = PassthroughFs::new(PassthroughConfig {

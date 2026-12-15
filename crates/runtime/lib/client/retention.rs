@@ -499,13 +499,17 @@ fn read_private_json<T: serde::de::DeserializeOwned>(
 }
 
 fn write_private_json(directory: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
-    private_directory(directory)?;
-    // Sync the new directory's parent before publication, then the record and its own directory.
-    sync_directory(
-        directory
-            .parent()
-            .ok_or_else(|| invalid("retention directory has no parent"))?,
-    )?;
+    let created = private_directory(directory)?;
+    // Sync the parent directory whenever `directory` was just created or has
+    // not yet published `RECORD` (`state.json`), which inductively proves the
+    // parent dentry was already synced even if a prior attempt crashed mid-mkdir.
+    if created || fs::symlink_metadata(directory.join(RECORD)).is_err() {
+        sync_directory(
+            directory
+                .parent()
+                .ok_or_else(|| invalid("retention directory has no parent"))?,
+        )?;
+    }
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     serde_json::to_writer(&mut temporary, value)
         .map_err(|_| invalid("could not encode retention record"))?;
@@ -554,7 +558,7 @@ pub fn catalog_file_identity(path: &Path) -> io::Result<[u64; 2]> {
     }
 }
 
-fn private_directory(path: &Path) -> io::Result<()> {
+fn private_directory(path: &Path) -> io::Result<bool> {
     let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     let builder = {
@@ -564,11 +568,11 @@ fn private_directory(path: &Path) -> io::Result<()> {
         builder
     };
     match builder.create(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let metadata = fs::symlink_metadata(path)?;
             if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                Ok(())
+                Ok(false)
             } else {
                 Err(invalid("retention directory is not a real directory"))
             }

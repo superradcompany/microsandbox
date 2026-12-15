@@ -2,12 +2,17 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use microsandbox_db::DbWriteConnection;
+use microsandbox_protocol::codec;
 use microsandbox_protocol::control::ControlError;
+use microsandbox_protocol::exec::{ExecDefaultsUpdateRequest, ExecDefaultsUpdated};
 use microsandbox_protocol::labels::{
     CallerOverridesDelta, ExecDefaultsUpdate, LabelsRequest, LabelsResponse, WorkdirUpdate,
 };
+use microsandbox_protocol::message::{Message, MessageType};
 use microsandbox_types::EnvVar;
 use sea_orm::{ActiveValue::Set, ConnectionTrait, DbBackend, DbErr, EntityTrait, Statement};
 use serde_json::Value;
@@ -16,6 +21,13 @@ use sha2::{Digest, Sha256};
 use super::RuntimeControlExecutor;
 use crate::control::RuntimeLifecycle;
 use crate::retention::{RetentionJournal, RetentionTransition, catalog_file_identity};
+use crate::runner::workload_control::{WORKLOAD_CONTROL_ID, WorkloadControl};
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const EXEC_DEFAULTS_TIMEOUT: Duration = Duration::from_secs(2);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -34,6 +46,7 @@ struct ActiveMetadataUpdate<'a> {
     labels_set: &'a BTreeMap<String, String>,
     labels_remove: &'a [String],
     exec_defaults: Option<&'a ExecDefaultsUpdate>,
+    guest: Option<&'a Arc<WorkloadControl>>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -55,6 +68,7 @@ impl RuntimeControlExecutor {
                         config_delta: true,
                         caller_overrides_delta: true,
                         exec_defaults: true,
+                        guest_exec_defaults: self.signal_workload.supports_exec_defaults(),
                     });
                 }
                 LabelsRequest::Update {
@@ -106,6 +120,7 @@ impl RuntimeControlExecutor {
             ));
         }
         if state.lifecycle != RuntimeLifecycle::Running
+            || self.signal_workload.exec_defaults_pending()
             || state.retention.record().pending == Some(RetentionTransition::Start)
         {
             return Err(error(
@@ -128,6 +143,7 @@ impl RuntimeControlExecutor {
                 labels_set: set,
                 labels_remove: remove,
                 exec_defaults,
+                guest: Some(&self.signal_workload),
             },
             |journal, source| journal.confirm(source),
         ));
@@ -192,6 +208,7 @@ async fn update_labels_with(
             labels_set: set,
             labels_remove: remove,
             exec_defaults: None,
+            guest: None,
         },
         confirm,
     )
@@ -210,6 +227,7 @@ async fn update_labels_plan(
         labels_set: set,
         labels_remove: remove,
         exec_defaults,
+        guest,
     } = update;
     // Match existing SDK rules: reserved keys may be removed to repair an old record.
     if set.keys().any(|key| {
@@ -404,6 +422,12 @@ async fn update_labels_plan(
             "invalid active label configuration",
         )
     })?;
+    let guest_update = match (guest, exec_defaults) {
+        (Some(guest), Some(update)) if guest.supports_exec_defaults() && !update.is_empty() => {
+            guest_exec_defaults_request(object, update).map(|request| (guest, request))
+        }
+        _ => None,
+    };
     if !set.is_empty() || !remove.is_empty() {
         let labels = object
             .entry("labels")
@@ -434,12 +458,49 @@ async fn update_labels_plan(
             )
         })?
         .is_some();
-    journal.begin_modify().map_err(|_| {
-        error(
+    let guest_update = if let Some((guest, request)) = guest_update {
+        let frame = guest_exec_defaults_message(&request)?;
+        let mut probe = request;
+        probe.validate_only = true;
+        let probe = guest_exec_defaults_message(&probe)?;
+        tokio::time::timeout(
+            EXEC_DEFAULTS_TIMEOUT,
+            send_guest_exec_defaults(guest, probe),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| {
+            error(
+                "configuration_not_applied",
+                "guest cannot accept exec defaults updates",
+            )
+        })?;
+
+        let gate = guest.gate();
+        if !matches!(
+            tokio::time::timeout(EXEC_DEFAULTS_TIMEOUT, guest.parked_position()).await,
+            Ok(Ok(_))
+        ) {
+            gate.release();
+            return Err(error(
+                "configuration_not_applied",
+                "could not pause guest input to update exec defaults",
+            ));
+        }
+        Some((guest, frame, gate))
+    } else {
+        None
+    };
+    if journal.begin_modify().is_err() {
+        if let Some((_, _, gate)) = &guest_update {
+            gate.release();
+        }
+        return Err(error(
             "configuration_not_applied",
             "label change refused before application: cannot record configuration transition",
-        )
-    })?;
+        ));
+    }
     let mut values = vec![after_json.into(), desired_config_json.to_owned().into()];
     let overrides_set = if let Some((_, next)) = &overrides_update {
         values.push(next.clone().into());
@@ -448,7 +509,7 @@ async fn update_labels_plan(
         ""
     };
     values.extend(identity);
-    values.push(before.into());
+    values.push(before.clone().into());
     let desired_predicate = if let Some(before) = desired_before {
         values.push(before.into());
         " AND s.config = ?"
@@ -461,6 +522,9 @@ async fn update_labels_plan(
     } else {
         ""
     };
+    if let Some((guest, _, _)) = &guest_update {
+        guest.set_exec_defaults_pending(true);
+    }
     let changed: Result<bool, DbErr> = db.transaction(|txn| {
         let values = values.clone();
         let indexed_labels = indexed_labels.clone();
@@ -482,6 +546,38 @@ async fn update_labels_plan(
             Ok((txn, true))
         }
     }).await;
+    if !matches!(changed, Ok(true))
+        && let Some((guest, _, gate)) = &guest_update
+    {
+        // A failed catalog transaction never sends a guest mutation. A failed
+        // commit may have an uncertain disposition, so reopen exec admission
+        // only when the prior active configuration is still visible.
+        let unchanged = match &changed {
+            Ok(false) => true,
+            Err(_) => {
+                db.query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "SELECT active_config FROM sandbox WHERE id = ?",
+                    [owner.sandbox_id.into()],
+                ))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.try_get::<String>("", "active_config").ok())
+                .as_deref()
+                    == Some(before.as_str())
+            }
+            Ok(true) => unreachable!("successful commit bypasses catalog failure"),
+        };
+        guest.set_exec_defaults_pending(!unchanged);
+        gate.release();
+        if !unchanged {
+            return Err(error(
+                "configuration_outcome_unknown",
+                "exec defaults catalog outcome is unconfirmed; restart the sandbox",
+            ));
+        }
+    }
     let changed = changed.map_err(|_| {
         error(
             "configuration_outcome_unknown",
@@ -494,12 +590,112 @@ async fn update_labels_plan(
             "active run changed before label publication",
         ));
     }
+    if let Some((guest, message, gate)) = guest_update {
+        // Catalog writes are complete. The runtime settles the guest even if the
+        // SDK disconnects or a response arrives after the control deadline.
+        let guest = Arc::clone(guest);
+        let settlement = tokio::spawn(async move {
+            send_guest_exec_defaults(&guest, message).await?;
+            guest.set_exec_defaults_pending(false);
+            Ok::<_, ()>(())
+        });
+        let applied = tokio::time::timeout(EXEC_DEFAULTS_TIMEOUT, settlement).await;
+        // Existing streams and other guest I/O can proceed. The relay still
+        // refuses new execs until the committed defaults have been confirmed.
+        gate.release();
+        if !matches!(applied, Ok(Ok(Ok(())))) {
+            return Err(error(
+                "configuration_outcome_unknown",
+                "exec defaults were saved but guest application is unconfirmed; restart if new commands remain unavailable",
+            ));
+        }
+    }
     confirm(journal, known.then_some(after)).map_err(|_| {
         error(
             "configuration_outcome_unknown",
             "labels applied but durable confirmation failed; runtime remains running",
         )
     })?;
+    Ok(())
+}
+
+fn guest_exec_defaults_request(
+    active: &serde_json::Map<String, Value>,
+    update: &ExecDefaultsUpdate,
+) -> Option<ExecDefaultsUpdateRequest> {
+    let environment = active.get("env").and_then(Value::as_array);
+    let secrets = active
+        .get("network")
+        .filter(|network| network.get("enabled").and_then(Value::as_bool) == Some(true))
+        .and_then(|network| network.pointer("/secrets/secrets"))
+        .and_then(Value::as_array);
+
+    let mut request = ExecDefaultsUpdateRequest {
+        env_set: update
+            .env_set
+            .iter()
+            .map(|var| format!("{}={}", var.key, var.value))
+            .collect(),
+        cwd: match &update.workdir {
+            Some(WorkdirUpdate::Set { path }) => Some(path.clone()),
+            _ => None,
+        },
+        clear_cwd: matches!(update.workdir, Some(WorkdirUpdate::Clear)),
+        ..Default::default()
+    };
+    for key in &update.env_remove {
+        if !environment.is_some_and(|env| {
+            env.iter()
+                .any(|entry| entry.get("key").and_then(Value::as_str) == Some(key))
+        }) || request.env_remove.contains(key)
+        {
+            continue;
+        }
+        let placeholder = secrets
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.get("env_var").and_then(Value::as_str) == Some(key))
+            })
+            .and_then(|entry| entry.get("placeholder"))
+            .and_then(Value::as_str);
+        if let Some(placeholder) = placeholder {
+            let assignment = format!("{key}={placeholder}");
+            if !request.env_set.contains(&assignment) {
+                request.env_set.push(assignment);
+            }
+        } else {
+            request.env_remove.push(key.clone());
+        }
+    }
+    (request != ExecDefaultsUpdateRequest::default()).then_some(request)
+}
+
+fn guest_exec_defaults_message(
+    request: &ExecDefaultsUpdateRequest,
+) -> Result<Message, ControlError> {
+    let message = Message::with_payload(
+        MessageType::ExecDefaultsUpdate,
+        WORKLOAD_CONTROL_ID,
+        request,
+    )
+    .map_err(|_| error("invalid_request", "cannot encode guest exec default update"))?;
+    codec::encode_to_buf(&message, &mut Vec::new()).map_err(|_| {
+        error(
+            "invalid_request",
+            "guest exec default update exceeds the frame limit",
+        )
+    })?;
+    Ok(message)
+}
+
+async fn send_guest_exec_defaults(guest: &WorkloadControl, message: Message) -> Result<(), ()> {
+    let reply = guest.request(message, "").await.map_err(|_| ())?;
+    if reply.t != MessageType::ExecDefaultsUpdated {
+        return Err(());
+    }
+    reply.payload::<ExecDefaultsUpdated>().map_err(|_| ())?;
     Ok(())
 }
 
@@ -516,7 +712,11 @@ fn validate_exec_defaults_update(update: &ExecDefaultsUpdate) -> Result<(), Cont
             return Err(error("invalid_request", "invalid exec default update"));
         }
     }
-    if update.env_remove.iter().any(|key| key.is_empty()) {
+    if update
+        .env_remove
+        .iter()
+        .any(|key| key.is_empty() || key.contains('=') || key.contains('\0'))
+    {
         return Err(error("invalid_request", "invalid exec default update"));
     }
     if let Some(WorkdirUpdate::Set { path }) = &update.workdir

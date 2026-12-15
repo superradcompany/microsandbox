@@ -117,12 +117,15 @@ impl FileHandle {
         Ok(Self::generation_of_meta(&meta))
     }
 
-    /// File modification time of a path, falling back to `Utc::now`
-    /// when the path can't be stat'd. Used by the text parser as
-    /// the timestamp for lines that don't carry a parseable
-    /// leading RFC 3339.
-    pub(super) async fn mtime_of_path(path: &Path) -> DateTime<Utc> {
-        tokio::fs::metadata(path)
+    /// Modification time of this open file, falling back to
+    /// `Utc::now` when it can't be stat'd. Used by the text parser
+    /// as the timestamp for lines that don't carry a parseable
+    /// leading RFC 3339. Read from the handle rather than a path so
+    /// a rotated file is dated by its own mtime, not the live
+    /// file's.
+    async fn mtime(&self) -> DateTime<Utc> {
+        self.file
+            .metadata()
             .await
             .ok()
             .and_then(|m| m.modified().ok())
@@ -166,9 +169,20 @@ impl RawEntry {
 // ParserKind
 //--------------------------------------------------------------------------------------------------
 
+#[derive(Default)]
 pub(super) struct ParsedChunk {
     pub(super) entries: Vec<(LogEntry, FilePosition)>,
     pub(super) position: Option<FilePosition>,
+    pub(super) made_progress: bool,
+}
+
+/// The unfinished line of a rotating text log. The timestamp fallback
+/// belongs to the file that contains the first byte of the line.
+#[derive(Default)]
+pub(super) struct TextContinuation {
+    bytes: Vec<u8>,
+    mtime: Option<DateTime<Utc>>,
+    oversized: bool,
 }
 
 /// How a reader parses bytes from its source file.
@@ -179,16 +193,41 @@ pub(super) enum ParserKind {
     /// RFC 3339 timestamp; lines without a parseable timestamp
     /// fall back to the file's `mtime`. Always emits entries
     /// tagged as [`LogSource::System`].
-    Text,
+    Text {
+        continuation: Option<TextContinuation>,
+    },
 }
 
 impl ParserKind {
-    /// Read a chunk from `src` and parse it. Advances `src.offset`
-    /// by the bytes consumed.
+    pub(super) fn text(rotates: bool) -> Self {
+        Self::Text {
+            continuation: rotates.then(TextContinuation::default),
+        }
+    }
+
+    pub(super) fn joins_rotated_text(&self) -> bool {
+        matches!(
+            self,
+            Self::Text {
+                continuation: Some(_)
+            }
+        )
+    }
+
+    pub(super) fn reset_text_continuation(&mut self) {
+        if let Self::Text {
+            continuation: Some(continuation),
+        } = self
+        {
+            continuation.clear();
+        }
+    }
+
+    /// Read and parse one chunk. A rotating text reader buffers an
+    /// unfinished line, while the public cursor advances only on a newline.
     pub(super) async fn parse_from(
-        &self,
+        &mut self,
         src: &mut FileHandle,
-        primary_path: &Path,
         since: Option<DateTime<Utc>>,
     ) -> MicrosandboxResult<ParsedChunk> {
         let mut buf = vec![0u8; MAX_READ_BYTES];
@@ -202,12 +241,10 @@ impl ParserKind {
             .await
             .map_err(MicrosandboxError::Io)?;
         if read == 0 {
-            return Ok(ParsedChunk {
-                entries: Vec::new(),
-                position: None,
-            });
+            return Ok(ParsedChunk::default());
         }
         let mut entries = Vec::new();
+        let base_offset = src.offset;
         let consumed = match self {
             Self::Jsonl { sources } => Self::parse_jsonl(
                 &buf[..read],
@@ -217,24 +254,42 @@ impl ParserKind {
                 since,
                 &mut entries,
             ),
-            Self::Text => {
-                let mtime = FileHandle::mtime_of_path(primary_path).await;
-                Self::parse_text(
-                    &buf[..read],
-                    src.offset,
-                    src.inode,
-                    mtime,
-                    since,
-                    &mut entries,
-                )
+            Self::Text { continuation } => {
+                let mtime = src.mtime().await;
+                if let Some(continuation) = continuation {
+                    continuation.parse(
+                        &buf[..read],
+                        base_offset,
+                        src.inode,
+                        mtime,
+                        since,
+                        &mut entries,
+                    )
+                } else {
+                    Self::parse_text(
+                        &buf[..read],
+                        base_offset,
+                        src.inode,
+                        mtime,
+                        since,
+                        &mut entries,
+                    )
+                }
             }
         };
-        src.offset += consumed as u64;
-        let position = (consumed > 0).then_some(FilePosition {
-            generation: src.inode,
-            offset: src.offset,
-        });
-        Ok(ParsedChunk { entries, position })
+        let advanced = if self.joins_rotated_text() {
+            read
+        } else {
+            consumed
+        };
+        src.offset += advanced as u64;
+        let position =
+            (consumed > 0).then_some(FilePosition::new(src.inode, base_offset + consumed as u64));
+        Ok(ParsedChunk {
+            entries,
+            position,
+            made_progress: advanced > 0,
+        })
     }
 
     /// Parse JSON Lines bytes. Emits `(entry, position)` pairs;
@@ -274,10 +329,7 @@ impl ParserKind {
                     data: raw.decode_body(),
                     cursor: LogCursor::empty(),
                 },
-                FilePosition {
-                    generation,
-                    offset: entry_end_offset,
-                },
+                FilePosition::new(generation, entry_end_offset),
             ))
         })
     }
@@ -294,33 +346,36 @@ impl ParserKind {
         out: &mut Vec<(LogEntry, FilePosition)>,
     ) -> usize {
         Self::walk_lines(bytes, base_offset, out, |raw_line, entry_end_offset| {
-            let line = String::from_utf8_lossy(raw_line);
-            let stripped = strip_ansi(&line);
-            let (timestamp, body) = match split_leading_timestamp(&stripped) {
-                Some((s, rest)) => (
-                    DateTime::parse_from_rfc3339(s)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or(mtime_fallback),
-                    rest.trim_start().to_string(),
-                ),
-                None => (mtime_fallback, stripped.clone()),
-            };
-            if since.is_some_and(|s| timestamp < s) {
-                return None;
-            }
-            Some((
-                LogEntry {
-                    timestamp,
-                    source: LogSource::System,
-                    session_id: None,
-                    data: Bytes::from(format!("{body}\n").into_bytes()),
-                    cursor: LogCursor::empty(),
-                },
-                FilePosition {
-                    generation,
-                    offset: entry_end_offset,
-                },
-            ))
+            let entry = Self::parse_text_line(raw_line, mtime_fallback, since)?;
+            Some((entry, FilePosition::new(generation, entry_end_offset)))
+        })
+    }
+
+    fn parse_text_line(
+        raw_line: &[u8],
+        mtime_fallback: DateTime<Utc>,
+        since: Option<DateTime<Utc>>,
+    ) -> Option<LogEntry> {
+        let line = String::from_utf8_lossy(raw_line);
+        let stripped = strip_ansi(&line);
+        let (timestamp, body) = match split_leading_timestamp(&stripped) {
+            Some((s, rest)) => (
+                DateTime::parse_from_rfc3339(s)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or(mtime_fallback),
+                rest.trim_start().to_string(),
+            ),
+            None => (mtime_fallback, stripped),
+        };
+        if since.is_some_and(|s| timestamp < s) {
+            return None;
+        }
+        Some(LogEntry {
+            timestamp,
+            source: LogSource::System,
+            session_id: None,
+            data: Bytes::from(format!("{body}\n").into_bytes()),
+            cursor: LogCursor::empty(),
         })
     }
 
@@ -354,6 +409,68 @@ impl ParserKind {
             pos = line_end + 1;
         }
         pos
+    }
+}
+
+impl TextContinuation {
+    fn parse(
+        &mut self,
+        bytes: &[u8],
+        base_offset: u64,
+        generation: u64,
+        mtime: DateTime<Utc>,
+        since: Option<DateTime<Utc>>,
+        out: &mut Vec<(LogEntry, FilePosition)>,
+    ) -> usize {
+        let mut consumed = 0;
+        if let Some(line_mtime) = self.mtime {
+            let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') else {
+                self.append(bytes);
+                return 0;
+            };
+
+            self.append(&bytes[..newline]);
+            consumed = newline + 1;
+            if !self.oversized
+                && let Some(entry) = ParserKind::parse_text_line(&self.bytes, line_mtime, since)
+            {
+                let end = FilePosition::new(generation, base_offset + consumed as u64);
+                out.push((entry, end));
+            }
+            self.clear();
+        }
+
+        consumed += ParserKind::parse_text(
+            &bytes[consumed..],
+            base_offset + consumed as u64,
+            generation,
+            mtime,
+            since,
+            out,
+        );
+        if consumed < bytes.len() {
+            self.mtime = Some(mtime);
+            self.append(&bytes[consumed..]);
+        }
+
+        consumed
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        // A line must fit within the read limit including its terminating newline.
+        if self.bytes.len() + bytes.len() >= MAX_READ_BYTES {
+            self.oversized = true;
+            self.bytes.clear();
+        }
+        if !self.oversized {
+            self.bytes.extend_from_slice(bytes);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.mtime = None;
+        self.oversized = false;
     }
 }
 

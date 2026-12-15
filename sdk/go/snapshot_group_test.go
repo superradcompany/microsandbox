@@ -2,6 +2,7 @@ package microsandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -75,5 +76,82 @@ func TestCaptureDirectoryAnchorsRelativeInput(t *testing.T) {
 	}
 	if empty, err := anchorSnapshotDirectory(""); err != nil || empty != "" {
 		t.Fatalf("default directory: %q, %v", empty, err)
+	}
+}
+
+func TestSnapshotGroupInfoUnmarshalMixedSandboxID(t *testing.T) {
+	var local SnapshotGroupInfo
+	if err := json.Unmarshal([]byte(`{
+		"name":"app",
+		"path":"/store/app",
+		"head":null,
+		"checkpoint_count":2,
+		"source":{
+			"database_uuid":"12345678-1234-4234-8234-123456789012",
+			"sandbox_id":19,
+			"recorded_name":"web",
+			"current_name":"web",
+			"status":"available"
+		}
+	}`), &local); err != nil {
+		t.Fatalf("numeric sandbox_id failed: %v", err)
+	}
+	if local.Source == nil || local.Source.SandboxID == nil || *local.Source.SandboxID != "19" {
+		t.Fatalf("unexpected local source: %+v", local.Source)
+	}
+
+	var remote SnapshotGroupInfo
+	if err := json.Unmarshal([]byte(`{
+		"name":"app",
+		"path":null,
+		"head":"snap_0123456789abcdef0123456789abcdef",
+		"checkpoint_count":1,
+		"source":{
+			"database_uuid":null,
+			"sandbox_id":"00000000-0000-0000-0000-000000000010",
+			"recorded_name":"web",
+			"current_name":"web",
+			"status":"available"
+		}
+	}`), &remote); err != nil {
+		t.Fatalf("string sandbox_id failed: %v", err)
+	}
+	if remote.Path != nil || remote.Source == nil || remote.Source.DatabaseUUID != nil ||
+		remote.Source.SandboxID == nil || *remote.Source.SandboxID != "00000000-0000-0000-0000-000000000010" {
+		t.Fatalf("unexpected remote info: %+v", remote)
+	}
+
+	var deleted SnapshotGroupInfo
+	if err := json.Unmarshal([]byte(`{
+		"name":"app",
+		"path":null,
+		"head":null,
+		"checkpoint_count":1,
+		"source":{
+			"database_uuid":null,
+			"sandbox_id":null,
+			"recorded_name":"web",
+			"current_name":null,
+			"status":"missing_sandbox"
+		}
+	}`), &deleted); err != nil {
+		t.Fatalf("null sandbox_id failed: %v", err)
+	}
+	if deleted.Source == nil || deleted.Source.SandboxID != nil {
+		t.Fatalf("unexpected deleted source: %+v", deleted.Source)
+	}
+
+	for _, bad := range []string{
+		`{"database_uuid":"cat","sandbox_id":"","recorded_name":"web","current_name":"web","status":"available"}`,
+		`{"database_uuid":"cat","sandbox_id":0,"recorded_name":"web","current_name":"web","status":"available"}`,
+		`{"database_uuid":"cat","sandbox_id":-1,"recorded_name":"web","current_name":"web","status":"available"}`,
+		`{"database_uuid":"cat","sandbox_id":1.5,"recorded_name":"web","current_name":"web","status":"available"}`,
+		`{"database_uuid":"cat","sandbox_id":2147483648,"recorded_name":"web","current_name":"web","status":"available"}`,
+		`{"database_uuid":"cat","sandbox_id":true,"recorded_name":"web","current_name":"web","status":"available"}`,
+	} {
+		var binding SnapshotSourceBinding
+		if err := json.Unmarshal([]byte(bad), &binding); err == nil {
+			t.Fatalf("accepted invalid sandbox_id payload %s: %+v", bad, binding)
+		}
 	}
 }

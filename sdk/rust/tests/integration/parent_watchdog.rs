@@ -12,7 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use microsandbox::{Sandbox, sandbox::SandboxStatus};
+use anyhow::{Result, ensure};
+use microsandbox::{
+    Sandbox,
+    sandbox::{MountBuilder, SandboxStatus},
+};
 use test_utils::msb_test;
 use tokio::time::sleep;
 
@@ -121,6 +125,77 @@ async fn detach_disarms_parent_watchdog_for_attached_sandbox() {
 
     let _ = connected.stop().await;
     cleanup(name).await;
+}
+
+/// A mount edit replaces the run that owns scope cleanup, including when the edit rolls back.
+#[msb_test]
+async fn modify_restart_and_rollback_preserve_attached_ownership() -> Result<()> {
+    let name = format!("modify-watchdog-{}", std::process::id());
+    let temp = tempfile::tempdir()?;
+    let disk = temp.path().canonicalize()?.join("invalid.raw");
+    // A regular raw disk can pass host admission while failing the guest filesystem mount.
+    std::fs::File::create(&disk)?.set_len(64 * 1024 * 1024)?;
+    let sandbox = Sandbox::builder(&name)
+        .image(IMAGE)
+        .cpus(1)
+        .memory(256)
+        .max_duration(Duration::from_secs(120))
+        .create()
+        .await?;
+
+    let checks: Result<()> = async {
+        ensure!(sandbox.owns_lifecycle());
+        sandbox
+            .modify()
+            .mount(MountBuilder::new("/scratch").tmpfs().build()?)
+            .restart()
+            .apply()
+            .await?;
+        ensure!(sandbox.owns_lifecycle(), "restart lost attached ownership");
+        let boot_before_rollback = sandbox
+            .fs()
+            .read_to_string("/proc/sys/kernel/random/boot_id")
+            .await?;
+        ensure!(!boot_before_rollback.is_empty());
+
+        let error = sandbox
+            .modify()
+            .mount(
+                MountBuilder::new("/invalid")
+                    .disk(&disk)
+                    .fstype("ext4")
+                    .build()?,
+            )
+            .restart()
+            .apply()
+            .await
+            .expect_err("the blank disk is not an ext4 filesystem");
+        ensure!(
+            error
+                .to_string()
+                .contains("previous configuration was restored and the sandbox restarted"),
+            "{error}"
+        );
+        ensure!(sandbox.owns_lifecycle(), "rollback lost attached ownership");
+        let rolled_back = sandbox
+            .fs()
+            .read_to_string("/proc/sys/kernel/random/boot_id")
+            .await?;
+        ensure!(
+            rolled_back != boot_before_rollback,
+            "rollback did not replace the run"
+        );
+        let mounts = sandbox.fs().read_to_string("/proc/mounts").await?;
+        ensure!(mounts.contains(" /scratch "));
+        ensure!(!mounts.contains(" /invalid "));
+
+        sandbox.shutdown_owned().await?;
+        ensure!(sandbox.status().await? == SandboxStatus::Stopped);
+        Ok(())
+    }
+    .await;
+    cleanup(&name).await;
+    checks
 }
 
 /// Child entrypoint used by `parent_exit_stops_but_preserves_named_sandbox`.

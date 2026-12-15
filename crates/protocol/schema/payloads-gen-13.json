@@ -1,0 +1,296 @@
+{
+  "payloads": {
+    "ClockSync": {
+      "unix_time_nanos": "number"
+    },
+    "ControlHello": {
+      "max_frame_size": "number",
+      "max_generation": "number",
+      "max_in_flight": "number",
+      "min_generation": "number",
+      "protocol": "string"
+    },
+    "ControlWelcome": {
+      "generation": "number",
+      "max_frame_size": "number",
+      "max_in_flight": "number",
+      "protocol": "string"
+    },
+    "CoreError": {
+      "kind": "string",
+      "message": "string",
+      "offending_type": "string"
+    },
+    "ExecDefaultsUpdateRequest": {
+      "clear_cwd": "bool",
+      "cwd": "string",
+      "env_remove": [
+        "string"
+      ],
+      "env_set": [
+        "string"
+      ],
+      "validate_only": "bool"
+    },
+    "ExecDefaultsUpdated": {},
+    "ExecExited": {
+      "code": "number"
+    },
+    "ExecFailed": {
+      "errno": "number",
+      "errno_name": "string",
+      "kind": "string",
+      "message": "string",
+      "stage": "string"
+    },
+    "ExecOutputAck": {
+      "consumed": "number"
+    },
+    "ExecRequest": {
+      "args": [
+        "string"
+      ],
+      "cmd": "string",
+      "cols": "number",
+      "cwd": "string",
+      "env": [
+        "string"
+      ],
+      "rlimits": [
+        {
+          "hard": "number",
+          "resource": "string",
+          "soft": "number"
+        }
+      ],
+      "rows": "number",
+      "tty": "bool",
+      "user": "string"
+    },
+    "ExecResize": {
+      "cols": "number",
+      "rows": "number"
+    },
+    "ExecRlimit": {
+      "hard": "number",
+      "resource": "string",
+      "soft": "number"
+    },
+    "ExecSignal": {
+      "signal": "number"
+    },
+    "ExecStarted": {
+      "pid": "number"
+    },
+    "ExecStderr": {
+      "data": [
+        "number"
+      ]
+    },
+    "ExecStdin": {
+      "data": [
+        "number"
+      ]
+    },
+    "ExecStdinAck": {
+      "consumed": "number"
+    },
+    "ExecStdinError": {
+      "errno": "number",
+      "errno_name": "string",
+      "message": "string"
+    },
+    "ExecStdout": {
+      "data": [
+        "number"
+      ]
+    },
+    "FsData": {
+      "data": [
+        "number"
+      ]
+    },
+    "FsReadFileRequest": {
+      "max_bytes": "number",
+      "path": "string"
+    },
+    "FsResponse": {
+      "data": {
+        "Data": [
+          "number"
+        ]
+      },
+      "error": "string",
+      "ok": "bool"
+    },
+    "FsWriteFileRequest": {
+      "data": [
+        "number"
+      ],
+      "path": "string"
+    },
+    "GuestBootstrap": {
+      "block_root": {
+        "device": "string",
+        "fstype": "string",
+        "kind": "string"
+      },
+      "default_cwd": "string",
+      "default_env": [
+        {
+          "key": "string",
+          "value": "string"
+        }
+      ],
+      "dir_mounts": [
+        {
+          "flags": {
+            "nodev": "bool",
+            "noexec": "bool",
+            "nosuid": "bool",
+            "readonly": "bool"
+          },
+          "guest_path": "string",
+          "tag": "string"
+        }
+      ],
+      "disk_mounts": [
+        {
+          "flags": {
+            "nodev": "bool",
+            "noexec": "bool",
+            "nosuid": "bool",
+            "readonly": "bool"
+          },
+          "fstype": "string",
+          "guest_path": "string",
+          "id": "string"
+        }
+      ],
+      "exec_limits": {
+        "input_limit": "number",
+        "max_executions": "number",
+        "output_chunk_size": "number",
+        "output_limit": "number",
+        "stdin_chunk_size": "number"
+      },
+      "file_mounts": [
+        {
+          "filename": "string",
+          "flags": {
+            "nodev": "bool",
+            "noexec": "bool",
+            "nosuid": "bool",
+            "readonly": "bool"
+          },
+          "guest_path": "string",
+          "tag": "string"
+        }
+      ],
+      "handoff_init": {
+        "args": [
+          "string"
+        ],
+        "cmd": "string",
+        "cwd": "string",
+        "env": [
+          {
+            "key": "string",
+            "value": "string"
+          }
+        ]
+      },
+      "host_alias": "string",
+      "hostname": "string",
+      "init_failure_ack": "bool",
+      "network": {
+        "interface": "string",
+        "ipv4": {
+          "address": "string",
+          "dns": "string",
+          "gateway": "string",
+          "prefix_len": "number"
+        },
+        "ipv6": {
+          "address": "string",
+          "dns": "string",
+          "gateway": "string",
+          "prefix_len": "number"
+        },
+        "mac": [
+          "number"
+        ],
+        "mtu": "number"
+      },
+      "rlimits": [
+        {
+          "hard": "number",
+          "resource": "string",
+          "soft": "number"
+        }
+      ],
+      "security_profile": "string",
+      "storage_preview_oci": "bool",
+      "tmpfs_mounts": [
+        {
+          "flags": {
+            "nodev": "bool",
+            "noexec": "bool",
+            "nosuid": "bool",
+            "readonly": "bool"
+          },
+          "mode": "number",
+          "path": "string",
+          "size_mib": "number"
+        }
+      ],
+      "user": "string"
+    },
+    "Ready": {
+      "agent_version": "string",
+      "boot_time_ns": "number",
+      "bulk_transport": {
+        "connection_id": [
+          "number"
+        ],
+        "port": "string",
+        "profile": "string"
+      },
+      "exec_limits": {
+        "input_limit": "number",
+        "max_executions": "number",
+        "output_chunk_size": "number",
+        "output_limit": "number",
+        "stdin_chunk_size": "number"
+      },
+      "fs_inline_max_bytes": "number",
+      "init_time_ns": "number",
+      "local_transport": {
+        "max_format": "number"
+      },
+      "ready_time_ns": "number",
+      "relay_lease": {
+        "max_format": "number"
+      },
+      "workload_transport_barrier_version": "number"
+    },
+    "TcpConnect": {
+      "bulk": {
+        "format": "number",
+        "guest_to_host_credit_limit": "number",
+        "max_record_payload": "number"
+      },
+      "host": "string",
+      "port": "number"
+    },
+    "TcpData": {
+      "data": [
+        "number"
+      ]
+    },
+    "TcpFailed": {
+      "error": "string"
+    }
+  },
+  "protocol_version": 13
+}

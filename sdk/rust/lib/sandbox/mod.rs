@@ -113,6 +113,8 @@ use microsandbox_image::progress_channel;
 
 #[cfg(feature = "local")]
 use crate::context::local::creation::{CreationStorage, RemovalMode};
+#[cfg(feature = "local")]
+use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxResult, agent::AgentClient, context::sandbox::SandboxIdentity};
 #[cfg(feature = "local")]
 use crate::{
@@ -246,6 +248,8 @@ pub use microsandbox_types::{
 };
 pub use microsandbox_types::{ExternalMountRestorePolicy, ExternalMountWarning};
 pub use restore_builder::RestoreBuilder;
+#[cfg(feature = "net")]
+pub use restore_builder::RestoreNetworkBuilder;
 #[cfg(feature = "local")]
 #[doc(hidden)]
 pub use storage_preview::{StoragePreview, StoragePreviewEntry};
@@ -406,7 +410,7 @@ impl Sandbox {
             // so an exiting CLI/SDK process cannot reap the successfully restored VM.
             return Self::create_detached(config).await;
         }
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .sandbox_ops()
             .create(backend.clone(), config, true)
@@ -419,7 +423,7 @@ impl Sandbox {
     /// `msb run --detach`, where the sandbox should keep running in the
     /// background after the command returns. Uses the configured context.
     pub async fn create_detached(config: SandboxConfig) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .sandbox_ops()
             .create_detached(backend.clone(), config)
@@ -509,7 +513,7 @@ impl Sandbox {
     /// [`MicrosandboxError::ModificationNotConfirmed`](crate::MicrosandboxError::ModificationNotConfirmed);
     /// this usually clears within seconds. Start again after a short wait.
     pub async fn start(name: &str) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.sandbox_ops().start(backend.clone(), name).await
     }
 
@@ -521,7 +525,7 @@ impl Sandbox {
     /// [`MicrosandboxError::ModificationNotConfirmed`](crate::MicrosandboxError::ModificationNotConfirmed);
     /// this usually clears within seconds. Start again after a short wait.
     pub async fn start_detached(name: &str) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .sandbox_ops()
             .start_detached(backend.clone(), name)
@@ -535,7 +539,7 @@ impl Sandbox {
     }
 
     pub(crate) async fn get_record(name: &str) -> MicrosandboxResult<SandboxRecord> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.sandbox_ops().get(backend.clone(), name).await
     }
 
@@ -557,7 +561,7 @@ impl Sandbox {
             )));
         }
 
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .sandbox_ops()
             .list(backend.clone(), query)
@@ -567,7 +571,7 @@ impl Sandbox {
 
     /// Remove a stopped sandbox by name in the configured context.
     pub async fn remove(name: &str) -> MicrosandboxResult<()> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.sandbox_ops().remove(backend.clone(), name).await
     }
 }
@@ -1166,11 +1170,7 @@ pub(crate) fn create_spawn_mode(config: &SandboxConfig, requested: SpawnMode) ->
 }
 
 /// Build an `ExecRequest` by merging sandbox config with caller-provided overrides.
-///
-/// Whether the request asks agentd to drop boot env defaults that `config` no
-/// longer has depends on `backend` (see [`replaces_default_env`](exec::replaces_default_env)).
 pub(crate) struct ExecRequestSpec<'a> {
-    pub(crate) default_env: exec::DefaultEnvPolicy,
     pub(crate) config: &'a SandboxConfig,
     pub(crate) cmd: String,
     pub(crate) args: Vec<String>,
@@ -1185,7 +1185,6 @@ pub(crate) struct ExecRequestSpec<'a> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_exec_request(
-    backend: &dyn crate::context::Context,
     config: &SandboxConfig,
     cmd: String,
     args: Vec<String>,
@@ -1198,7 +1197,6 @@ pub(crate) fn build_exec_request(
     cols: u16,
 ) -> ExecRequest {
     build_exec_request_from_spec(ExecRequestSpec {
-        default_env: exec::DefaultEnvPolicy::for_context(backend),
         config,
         cmd,
         args,
@@ -1214,7 +1212,6 @@ pub(crate) fn build_exec_request(
 
 pub(crate) fn build_exec_request_from_spec(spec: ExecRequestSpec<'_>) -> ExecRequest {
     let ExecRequestSpec {
-        default_env,
         config,
         cmd,
         args,
@@ -1257,7 +1254,6 @@ pub(crate) fn build_exec_request_from_spec(spec: ExecRequestSpec<'_>) -> ExecReq
         rows,
         cols,
         rlimits,
-        replace_default_env: default_env.replaces_default_env(),
     }
 }
 
@@ -1529,9 +1525,15 @@ pub(super) async fn remove_local_persisted_sandbox(
     )
     .map_err(crate::MicrosandboxError::Runtime)?;
     remove_dir_if_exists(&local_backend.sandboxes_dir().join(name))?;
+    let managed_refs = ManagedSecretRefs::from_row(
+        Some(&current.config),
+        current.active_config.as_deref(),
+        current.caller_config_overrides.as_deref(),
+    );
     sandbox_entity::Entity::delete_by_id(expected_id)
         .exec(pools.write())
         .await?;
+    local_backend.managed_secrets().cleanup(managed_refs).await;
 
     Ok(())
 }
@@ -1977,13 +1979,8 @@ mod tests {
     #[cfg(feature = "local")]
     #[test]
     fn exec_request_leaves_cwd_to_the_sandbox_when_no_workdir_is_known() {
-        let dir = tempfile::tempdir().unwrap();
-        let backend = crate::test_support::local_backend_builder(dir.path())
-            .build()
-            .unwrap();
         let request = |config: &super::SandboxConfig, cwd: Option<&str>| {
             super::build_exec_request(
-                &backend,
                 config,
                 "pwd".into(),
                 Vec::new(),

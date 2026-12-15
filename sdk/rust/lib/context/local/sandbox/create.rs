@@ -35,9 +35,12 @@ mod replacement;
 mod restore;
 mod root_growth;
 
+pub(crate) use replacement::RETAINED_SANDBOX_PREFIX;
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use microsandbox_db::DbWriteConnection;
 use microsandbox_db::pool::DbPools;
@@ -58,6 +61,7 @@ use crate::agent::AgentClient;
 use crate::config::RegistryOptions;
 use crate::context::Context;
 use crate::context::local::creation::{self, CreationStorage};
+use crate::context::local::host_paths;
 use crate::context::local::sandbox::create::restore::RestoreStaging;
 use crate::context::local::volume::EnsuredNamedVolumes;
 use crate::db::entity::{
@@ -67,13 +71,15 @@ use crate::db::entity::{
 use crate::runtime::handle::StartupProcess;
 use crate::runtime::launch_contract;
 use crate::runtime::protected_state::StoragePreparation;
-use crate::runtime::{ProcessHandle, SpawnMode};
+use crate::runtime::spawn::DiskReservations;
+use crate::runtime::{ProcessHandle, SpawnMode, acquire_sandbox_lifecycle_guard};
 use crate::sandbox::{
     PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxStatus,
     apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
     remove_dir_if_exists, validate_env, validate_guest_workdir, validate_hostname, validate_labels,
     validate_sandbox_name, validate_volume_mounts, validate_workdir,
 };
+use crate::secret_store::ManagedSecretRefs;
 use crate::timing::{self, TARGET};
 use crate::{MicrosandboxError, MicrosandboxResult};
 use cleanup::CreationCleanup;
@@ -191,6 +197,8 @@ impl LocalContext {
         if matches!(&image, RootfsSource::Oci(oci) if !oci.reference.is_empty()) {
             Self::validate_rootfs_source(&image)?;
         }
+        // Fail closed on invalid MSB_SECRET_STORE before pulling images or staging restore work.
+        self.secret_store_status()?;
 
         let restoring = options.snapshot_reference.is_some()
             || options.snapshot_archive_source.is_some()
@@ -250,7 +258,10 @@ impl LocalContext {
                 .as_ref()
                 .map(|image| crate::SandboxConfigPatch::from_image(&image.pull_result.config)),
         )?;
+        // Reject caller-supplied msb-managed/ references before any restore staging or catalog work.
+        ManagedSecretRefs::verify_create_inputs(&config, config.branch_source.is_some())?;
         config.apply_rootfs_defaults(&self.config().sandbox_defaults.oci)?;
+        self.resolve_tcp_config(&mut config);
         super::super::host_paths::resolve_host_paths(&mut config)?;
 
         let timing_name = config.spec.name.clone();
@@ -481,46 +492,83 @@ impl LocalContext {
         )
         .await?;
         Box::pin(self.recover_replacement(&config.spec.name, None)).await?;
-        if config.replace_existing {
-            self.remove_interrupted_create_for_replacement(db, &config)
+
+        let is_branch = config.branch_source.is_some();
+        let mut staged_secrets = Some(
+            self.managed_secrets()
+                .stage_create(&mut config, is_branch)
+                .await?,
+        );
+
+        let reserved = Box::pin(async {
+            if config.replace_existing {
+                self.remove_interrupted_create_for_replacement(db, &config)
+                    .await?;
+            }
+            let preparation = CreationStorage::acquire(self, &config.spec.name)?;
+            Self::prepare_create_target(
+                db,
+                &config,
+                &sandbox_dir,
+                &self.config().run_dir(),
+                Some(self),
+                attempt,
+            )
+            .await?;
+            // Hold the existing lifecycle lock across reservation, capture and spawn. Recheck
+            // under the lock so two creates cannot both own the same child staging directory.
+            let lifecycle_guard = acquire_sandbox_lifecycle_guard(
+                &self.config().run_dir(),
+                &config.spec.name,
+                Duration::from_secs(5),
+            )
+            .await?;
+            Self::check_create_target(db, &config.spec.name, &sandbox_dir).await?;
+
+            // Persist ownership before any deterministic sandbox path is created. An interrupted
+            // insert can leave a row, but never untracked storage.
+            let mut reserved_config = config.clone_for_persistence();
+            // Persistence strips the captured agent advertisement. Carry its selected policy
+            // to the reservation transaction separately from the legacy configuration JSON.
+            reserved_config.restored_exec_limits = config.retained_exec_limits();
+            let reserved_config_json = serde_json::to_string(&reserved_config)?;
+            let staged = staged_secrets
+                .take()
+                .expect("staged secrets available before reservation commit");
+            let write_db = db.write().clone();
+            let attempt_token = attempt.as_ref().and_then(|a| a.token.clone());
+            let sandbox_id = staged
+                .commit_with(
+                    async move {
+                        Self::insert_with_replacement(
+                            &write_db,
+                            &reserved_config,
+                            SandboxStatus::Starting,
+                            true,
+                            attempt_token.as_deref(),
+                        )
+                        .await
+                    },
+                    |result| result.is_ok(),
+                )
                 .await?;
-        }
-
-        let preparation = CreationStorage::acquire(self, &config.spec.name)?;
-        Self::prepare_create_target(
-            db,
-            &config,
-            &sandbox_dir,
-            &self.config().run_dir(),
-            Some(self),
-            attempt,
-        )
-        .await?;
-        // Hold the existing lifecycle lock across reservation, capture and spawn. Recheck
-        // under the lock so two creates cannot both own the same child staging directory.
-        let lifecycle_guard = crate::runtime::acquire_sandbox_lifecycle_guard(
-            &self.config().run_dir(),
-            &config.spec.name,
-            std::time::Duration::from_secs(5),
-        )
-        .await?;
-        Self::check_create_target(db, &config.spec.name, &sandbox_dir).await?;
-
-        // Persist ownership before any deterministic sandbox path is created. An interrupted
-        // insert can leave a row, but never untracked storage.
-        let mut reserved_config = config.clone_for_persistence();
-        // Persistence strips the captured agent advertisement. Carry its selected policy
-        // to the reservation transaction separately from the legacy configuration JSON.
-        reserved_config.restored_exec_limits = config.retained_exec_limits();
-        let reserved_config_json = serde_json::to_string(&reserved_config)?;
-        let sandbox_id = Self::insert_with_replacement(
-            db.write(),
-            &reserved_config,
-            SandboxStatus::Starting,
-            true,
-            attempt.as_ref().and_then(|a| a.token.as_deref()),
-        )
-        .await?;
+            Ok::<_, MicrosandboxError>((
+                preparation,
+                lifecycle_guard,
+                reserved_config_json,
+                sandbox_id,
+            ))
+        })
+        .await;
+        let (preparation, lifecycle_guard, reserved_config_json, sandbox_id) = match reserved {
+            Ok(values) => values,
+            Err(error) => {
+                if let Some(staged) = staged_secrets.take() {
+                    staged.rollback().await;
+                }
+                return Err(error);
+            }
+        };
 
         // Preparation errors are handled only after awaited filesystem work has finished.
         let prepared = {
@@ -560,8 +608,13 @@ impl LocalContext {
 
                     // Capture resolves automatic nesting to its actual execution mode. Recheck
                     // managed policy before publishing or launching the child, as for archives.
+                    let caller_tcp_nagle = config.network_tcp_nagle_before_host_override;
                     config = SandboxBuilder::from(config.clone())
                         .finish(Some(&self.inner.config), None)?;
+                    if let Some(tcp_nagle) = caller_tcp_nagle {
+                        config.spec.network.tcp_nagle = tcp_nagle;
+                    }
+                    self.resolve_tcp_config(&mut config);
                     launch_contract::validate_runtime_config(&config, self.config()).await?;
 
                     Some(pin)
@@ -644,15 +697,8 @@ impl LocalContext {
                 // pull, archive decode, child materialization, a `--replace` deletion) has already
                 // happened, as with the runtime's own boot-time failure. Older runtimes follow
                 // root symlinks, so only a runtime that refuses them is checked.
-                let enforce = match crate::setup::resolve_runtime(self.config()) {
-                    Ok(runtime) => launch_contract::resolve(&runtime.msb_path)
-                        .await?
-                        .refuses_symlinked_bind_roots(),
-                    Err(MicrosandboxError::RuntimeNotInstalled(_)) => true,
-                    Err(error) => return Err(error),
-                };
-                if enforce {
-                    super::super::host_paths::check_bind_roots_do_not_follow_symlinks(&config)?;
+                if host_paths::runtime_refuses_symlinked_bind_roots(self.config()).await? {
+                    host_paths::check_bind_roots_do_not_follow_symlinks(&config)?;
                 }
 
                 if !installed_file_sources.is_empty() {
@@ -1184,9 +1230,14 @@ impl LocalContext {
         // Keep the large launch future out of this outer future's inline storage.
         // Nested group restores can otherwise exhaust a default-sized thread stack
         // in debug builds. Poll it here so ownership and cancellation stay unchanged.
-        let created =
-            Box::pin(self.create_sandbox_inner(config, sandbox_id, mode, Some(lifecycle_guard)))
-                .await;
+        let created = Box::pin(self.create_sandbox_inner(
+            config,
+            sandbox_id,
+            mode,
+            Some(lifecycle_guard),
+            DiskReservations::default(),
+        ))
+        .await;
         let (local_state, mut returned_config) = match created {
             Ok(pair) => pair,
             Err(e) => {
@@ -1214,7 +1265,10 @@ impl LocalContext {
         if let Err(err) = Self::update_sandbox_active_config(
             write_db,
             sandbox_id,
-            &sandbox.prepared_runtime()?.config.clone_for_persistence(),
+            &sandbox
+                .prepared_runtime()?
+                .config
+                .clone_for_active_persistence(),
         )
         .await
         {
@@ -1364,6 +1418,17 @@ impl LocalContext {
             )
             .await?;
         } else {
+            let managed_refs = sandbox_entity::Entity::find_by_id(sandbox_id)
+                .one(write_db)
+                .await?
+                .map(|model| {
+                    ManagedSecretRefs::from_row(
+                        Some(&model.config),
+                        model.active_config.as_deref(),
+                        model.caller_config_overrides.as_deref(),
+                    )
+                })
+                .unwrap_or_default();
             self.rollback_created_named_volumes(created_named_volumes)
                 .await?;
             microsandbox_runtime::checkpoint::remove_sandbox_identity(
@@ -1372,6 +1437,7 @@ impl LocalContext {
             )
             .map_err(MicrosandboxError::Runtime)?;
             Self::delete_sandbox_record(write_db, sandbox_id).await?;
+            self.managed_secrets().cleanup(managed_refs).await;
         }
         Ok(())
     }
@@ -1459,11 +1525,18 @@ impl LocalContext {
         sandbox_id: i32,
         mode: SpawnMode,
         lifecycle_guard: Option<microsandbox_runtime::ipc::SandboxLifecycleGuard>,
+        disk_reservations: DiskReservations,
     ) -> MicrosandboxResult<(crate::context::SandboxLocalState, SandboxConfig)> {
         let (handle, agent_sock_path) = timing::measure(
             &config.spec.name,
             "process_launch",
-            self.launch_sandbox(&config, sandbox_id, mode, lifecycle_guard),
+            self.launch_sandbox(
+                &config,
+                sandbox_id,
+                mode,
+                lifecycle_guard,
+                disk_reservations,
+            ),
         )
         .await?;
         let mut startup_process = StartupProcess::new(handle);
@@ -2091,10 +2164,30 @@ impl LocalContext {
             creation::require_complete(pools.read(), model.id, name).await?;
         }
 
-        if existing.is_some() || sandbox_dir.exists() {
+        if existing.is_some() {
             return Err(MicrosandboxError::SandboxAlreadyExists(format!(
                 "sandbox '{name}' already exists; remove it, start the stopped sandbox, or recreate with .replace()"
             )));
+        }
+        match std::fs::symlink_metadata(sandbox_dir) {
+            Ok(meta) if meta.is_dir() => {
+                // A directory without a catalog row cannot be started or removed by
+                // name, so point at the leftover state instead of those remedies.
+                return Err(MicrosandboxError::SandboxAlreadyExists(format!(
+                    "sandbox '{name}' has no catalog record, but its directory {} was left behind by an earlier create; delete that directory, or recreate with .replace() to clear it",
+                    sandbox_dir.display()
+                )));
+            }
+            Ok(_) => {
+                // Non-directory entries (regular files or symlinks, including broken
+                // symlinks) cannot be cleared with remove_dir_all via .replace().
+                return Err(MicrosandboxError::SandboxAlreadyExists(format!(
+                    "sandbox '{name}' has no catalog record, but {} already exists as a non-directory entry; remove that path before creating '{name}'",
+                    sandbox_dir.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
@@ -2163,11 +2256,20 @@ impl LocalContext {
                 std::time::Duration::from_secs(5),
             )
             .await?;
-            if Self::load_latest_run(pools.read(), model.id)
-                .await?
+            let latest = Self::load_latest_run(pools.read(), model.id).await?;
+            #[cfg(unix)]
+            let still_alive = Self::unix_recorded_runtime_is_live(
+                latest.as_ref(),
+                run_dir,
+                sandboxes_dir,
+                &config.spec.name,
+            )
+            .await?;
+            #[cfg(not(unix))]
+            let still_alive = latest
                 .and_then(|run| run.pid)
-                .is_some_and(Self::pid_is_alive)
-            {
+                .is_some_and(Self::pid_is_alive);
+            if still_alive {
                 return Err(MicrosandboxError::SandboxStillRunning(format!(
                     "cannot replace sandbox {:?}: its recorded runtime process is still alive",
                     config.spec.name
@@ -2231,6 +2333,25 @@ impl LocalContext {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    /// Like [`Self::acquire_sandbox_transition_guard`], but `Some(timeout)` gives up with a
+    /// runtime error instead of waiting indefinitely behind another lifecycle operation.
+    pub(crate) async fn acquire_sandbox_transition_guard_with_timeout(
+        run_dir: &Path,
+        name: &str,
+        timeout: Option<Duration>,
+    ) -> MicrosandboxResult<SandboxTransitionGuard> {
+        let acquire = Self::acquire_sandbox_transition_guard(run_dir, name);
+        let Some(timeout) = timeout else {
+            return acquire.await;
+        };
+
+        tokio::time::timeout(timeout, acquire).await.map_err(|_| {
+            MicrosandboxError::Runtime(format!(
+                "sandbox {name:?}: timed out waiting for a concurrent lifecycle operation"
+            ))
+        })?
     }
 
     /// Stop the prior sandbox before recreating it.
@@ -2313,7 +2434,20 @@ impl LocalContext {
             sandbox.id,
             run.as_ref().map(|model| model.id),
         )
-        .await
+        .await?;
+
+        if let Some(local) = local {
+            local
+                .reclaim_terminal_managed_secrets(
+                    sandbox.id,
+                    &sandbox.config,
+                    sandbox.active_config.as_deref(),
+                    sandbox.caller_config_overrides.as_deref(),
+                )
+                .await;
+        }
+
+        Ok(())
     }
 
     /// Mark the replaced sandbox row (and its run, when any) stopped.
@@ -3099,10 +3233,73 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-            assert!(
-                matches!(error, crate::MicrosandboxError::SandboxAlreadyExists(_)),
-                "{error}"
+            let crate::MicrosandboxError::SandboxAlreadyExists(message) = &error else {
+                panic!("expected SandboxAlreadyExists, got {error}");
+            };
+            if persisted {
+                assert!(message.contains("start the stopped sandbox"), "{message}");
+            } else {
+                // Only the directory exists, so `remove` and `start` cannot find
+                // it by name; the error must point at the leftover directory.
+                let leftover = home.join("sandboxes/existing");
+                assert!(message.contains("no catalog record"), "{message}");
+                assert!(
+                    message.contains(&leftover.display().to_string()),
+                    "{message}"
+                );
+                assert!(!message.contains("start the stopped sandbox"), "{message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_target_check_rejects_non_directory_and_broken_symlink_entries() {
+        use crate::config::{GlobalConfigPatch, layers::BackendConfig};
+        for kind in ["file", "broken-symlink"] {
+            #[cfg(not(unix))]
+            if kind == "broken-symlink" {
+                continue;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let layers = BackendConfig::new(
+                GlobalConfigPatch::new().home(home.clone()),
+                Default::default(),
             );
+            let backend = Arc::new(LocalContext::from_backend_config(
+                layers
+                    .prepare_for_local_backend(Default::default())
+                    .unwrap(),
+                crate::context::ContextSelectionSource::Programmatic,
+                None,
+            ));
+            let sandboxes_dir = home.join("sandboxes");
+            fs::create_dir_all(&sandboxes_dir).unwrap();
+            let leftover = sandboxes_dir.join("existing");
+            if kind == "file" {
+                fs::write(&leftover, b"not a dir").unwrap();
+            } else {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(tmp.path().join("missing-target"), &leftover).unwrap();
+            }
+
+            let input = crate::sandbox::SandboxBuilder::new("existing")
+                .image("registry.invalid/review-never-pulled:missing")
+                .pull_policy(crate::sandbox::PullPolicy::Never);
+            let error = backend
+                .create_sandbox(backend.clone(), input, SpawnMode::Attached, None)
+                .await
+                .err()
+                .unwrap();
+            let crate::MicrosandboxError::SandboxAlreadyExists(message) = &error else {
+                panic!("expected SandboxAlreadyExists for {kind}, got {error}");
+            };
+            assert!(message.contains("non-directory entry"), "{kind}: {message}");
+            assert!(
+                message.contains(&leftover.display().to_string()),
+                "{kind}: {message}"
+            );
+            assert!(!message.contains(".replace()"), "{kind}: {message}");
         }
     }
 
@@ -4893,7 +5090,26 @@ esac
             .await
             .unwrap();
 
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let run_dir = temp.path().join("run");
+        let lifecycle_guard =
+            microsandbox_runtime::ipc::try_acquire_lifecycle_guard(&run_dir, "running")
+                .unwrap()
+                .unwrap();
+        let guard_fd = lifecycle_guard.as_raw_fd();
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        // Model a live runtime child that owns the sandbox lifecycle lock until killed.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(move || {
+                if libc::fcntl(guard_fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        drop(lifecycle_guard);
         let live_pid = child.id() as i32;
         let waiter = std::thread::spawn(move || {
             let mut child = child;
@@ -4913,7 +5129,6 @@ esac
         let mut forced = test_config("running");
         forced.replace_existing = true;
 
-        let run_dir = temp.path().join("run");
         LocalContext::prepare_create_target(
             &pools,
             &forced,

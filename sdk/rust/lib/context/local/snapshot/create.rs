@@ -587,11 +587,11 @@ async fn capture_installed(
         .await?,
     );
     let source_configuration = &sandbox_config;
-    let sandbox_config = disk
+    let captured_config = disk
         .configuration
         .as_ref()
-        .map(CapturedSandboxConfiguration::configuration)
-        .unwrap_or(source_configuration);
+        .map(CapturedSandboxConfiguration::configuration);
+    let sandbox_config = captured_config.unwrap_or(source_configuration);
     if sandbox_config.manifest_digest != source_configuration.manifest_digest
         || oci_reference_string(sandbox_config)? != image_reference
         || snapshot_root_disk(sandbox_config.spec.image.oci_root_disk(), &source_sandbox)?
@@ -624,7 +624,7 @@ async fn capture_installed(
 
     let labels: BTreeMap<_, _> = labels.into_iter().collect();
     let artifact_started = Instant::now();
-    let external_mounts = uncaptured_mount_paths(&sandbox_config.spec.mounts)?;
+    let external_mounts = captured_external_mounts(&current, captured_config)?;
     let built = build_artifact(
         &staging,
         &disk,
@@ -988,11 +988,11 @@ pub(super) async fn create_snapshot_archive(
     )
     .await?;
     let source_configuration = &sandbox_config;
-    let sandbox_config = disk
+    let captured_config = disk
         .configuration
         .as_ref()
-        .map(CapturedSandboxConfiguration::configuration)
-        .unwrap_or(source_configuration);
+        .map(CapturedSandboxConfiguration::configuration);
+    let sandbox_config = captured_config.unwrap_or(source_configuration);
     if sandbox_config.manifest_digest != source_configuration.manifest_digest
         || oci_reference_string(sandbox_config)? != image_reference
         || snapshot_root_disk(sandbox_config.spec.image.oci_root_disk(), &source_sandbox)?
@@ -1018,7 +1018,7 @@ pub(super) async fn create_snapshot_archive(
     manifest.set_restore_defaults(microsandbox_image::snapshot::RestoreDefaults {
         user: sandbox_config.spec.runtime.user.clone(),
     })?;
-    let external_mounts = uncaptured_mount_paths(&sandbox_config.spec.mounts)?;
+    let external_mounts = captured_external_mounts(&current, captured_config)?;
     manifest.set_external_mounts(external_mounts)?;
     if record_integrity && let SnapshotState::File(file) = &mut manifest.state {
         for index in 0..file.layers.len() {
@@ -1718,6 +1718,34 @@ fn new_file_manifest_with_id(
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
+
+/// Guest paths of the host-backed mounts the captured disk was written under.
+///
+/// The configuration the runtime recorded with the disk cut comes first. A runtime that
+/// records none leaves the catalog: the active configuration while the sandbox is live, so
+/// a mount staged for the next start stays out of the snapshot, and the saved configuration
+/// once it has stopped, whatever active configuration its last run left behind.
+fn captured_external_mounts(
+    current: &sandbox_entity::Model,
+    captured: Option<&SandboxConfig>,
+) -> MicrosandboxResult<Vec<String>> {
+    if let Some(captured) = captured {
+        return uncaptured_mount_paths(&captured.spec.mounts);
+    }
+
+    let live = matches!(
+        current.status,
+        SandboxStatus::Running | SandboxStatus::Paused
+    );
+    let config_json = if live {
+        current.active_config.as_deref().unwrap_or(&current.config)
+    } else {
+        &current.config
+    };
+    let config: SandboxConfig = serde_json::from_str(config_json)?;
+
+    uncaptured_mount_paths(&config.spec.mounts)
+}
 
 /// Guest paths of mounts backed by host state that a disk snapshot never captures.
 fn uncaptured_mount_paths(mounts: &[VolumeMount]) -> MicrosandboxResult<Vec<String>> {
@@ -4043,6 +4071,59 @@ mod tests {
             .expect("cancelled copy left staging behind");
         });
         assert!(retained, "queued copy lost a staging owner on cancellation");
+    }
+
+    #[test]
+    fn captured_external_mounts_follow_the_disk_cut_then_the_live_then_the_saved_config() {
+        let running = SandboxBuilder::new("source")
+            .volume("/data", |m| m.bind("/host/data"))
+            .config
+            .into_config();
+        let staged = SandboxBuilder::new("source")
+            .volume("/new", |m| m.bind("/host/new"))
+            .config
+            .into_config();
+        let cut = SandboxBuilder::new("source")
+            .volume("/cut", |m| m.bind("/host/cut"))
+            .config
+            .into_config();
+        let source = |status, active_config: Option<&SandboxConfig>| sandbox_entity::Model {
+            id: 1,
+            name: "source".into(),
+            config: serde_json::to_string(&staged).unwrap(),
+            active_config: active_config.map(|config| serde_json::to_string(config).unwrap()),
+            caller_config_overrides: None,
+            status,
+            network_slot: None,
+            ephemeral: false,
+            created_at: None,
+            updated_at: None,
+        };
+        let mounts = |status, active_config, captured| {
+            captured_external_mounts(&source(status, active_config), captured).unwrap()
+        };
+
+        // The configuration recorded with the disk cut wins in every state.
+        for status in [SandboxStatus::Running, SandboxStatus::Stopped] {
+            assert_eq!(mounts(status, Some(&running), Some(&cut)), ["/cut"]);
+        }
+
+        // A live sandbox without one is described by its active configuration.
+        for status in [SandboxStatus::Running, SandboxStatus::Paused] {
+            assert_eq!(mounts(status, Some(&running), None), ["/data"]);
+            assert_eq!(mounts(status, None, None), ["/new"]);
+        }
+
+        // A stopped sandbox is described by its saved configuration, even when its last
+        // run left an active configuration behind.
+        for status in [
+            SandboxStatus::Stopped,
+            SandboxStatus::Crashed,
+            SandboxStatus::Created,
+        ] {
+            assert_eq!(mounts(status, Some(&running), None), ["/new"]);
+            assert_eq!(mounts(status, None, None), ["/new"]);
+        }
     }
 
     #[tokio::test]

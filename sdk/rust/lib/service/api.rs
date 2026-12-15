@@ -8,7 +8,7 @@ use microsandbox_types::{CloudCreateServiceRequest, CloudService};
 
 use super::types::MAX_SERVICE_LIST_LIMIT;
 use super::{ServiceListBuilder, ServicePage, ServiceStatus, ServiceTarget, ServiceUpdate};
-use crate::context::{Context, resolve_default_backend};
+use crate::context::{Context, resolve_default_backend_async};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -46,7 +46,7 @@ impl Service {
 
     /// Get a Service by slug through the default backend.
     pub async fn get(slug: &str) -> MicrosandboxResult<Service> {
-        Self::get_in(resolve_default_backend()?, slug).await
+        Self::get_in(resolve_default_backend_async().await?, slug).await
     }
 
     pub(crate) async fn get_in(
@@ -67,7 +67,7 @@ impl Service {
     pub async fn list_with(
         configure: impl FnOnce(ServiceListBuilder) -> ServiceListBuilder,
     ) -> MicrosandboxResult<ServicePage> {
-        Self::list_in(resolve_default_backend()?, configure).await
+        Self::list_in(resolve_default_backend_async().await?, configure).await
     }
 
     pub(crate) async fn list_in(
@@ -184,7 +184,7 @@ impl ServiceBuilder {
     ///
     /// A missing target or port zero fails before any request.
     pub async fn create(self) -> MicrosandboxResult<Service> {
-        self.create_in(resolve_default_backend()?).await
+        self.create_in(resolve_default_backend_async().await?).await
     }
 
     pub(crate) async fn create_in(self, backend: Arc<dyn Context>) -> MicrosandboxResult<Service> {

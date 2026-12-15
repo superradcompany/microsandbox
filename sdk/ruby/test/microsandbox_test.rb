@@ -59,6 +59,13 @@ class MicrosandboxTest < Test::Unit::TestCase
     assert_instance_of Microsandbox::OutboundProxy, proxy
   end
 
+  def test_store_backed_proxy_credentials_are_chainable
+    proxy = Microsandbox::OutboundProxy.socks5("127.0.0.1:1080")
+      .credentials("sandbox", Microsandbox::SecretSource.store("proxy/production"))
+
+    assert_instance_of Microsandbox::OutboundProxy, proxy
+  end
+
   def test_proxy_authentication_is_protocol_specific
     password = Microsandbox::SecretSource.env("SOCKS5_PASSWORD")
 
@@ -79,6 +86,10 @@ class MicrosandboxTest < Test::Unit::TestCase
 
   def test_secret_source_rejects_an_empty_environment_variable
     assert_raise(ArgumentError) { Microsandbox::SecretSource.env("") }
+  end
+
+  def test_secret_source_rejects_an_empty_store_reference
+    assert_raise(ArgumentError) { Microsandbox::SecretSource.store("") }
   end
 
   def test_create_accepts_proxy_keyword

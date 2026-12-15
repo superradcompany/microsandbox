@@ -421,6 +421,8 @@ For dedicated snapshot restore, use `WithRestoreMaxTCPConnections` and `WithRest
 
 `WithRestoreMaxConnections` and `RestoreConfig.MaxConnections` remain deprecated TCP aliases with the same duplicate-alias restriction. These limits are destination resource overrides; `WithRestoreNetworkPolicy` accepts only policy rules and default actions.
 
+`WithRestoreNetwork(RestoreNetworkOptions{DNSRebindProtection: &enabled})` (or `RestoreConfig.DNSRebindProtection`) sets DNS rebind protection on a local restore. Full restores use the destination default (enabled) when you omit this setting.
+
 `WithRestoreTCPAcceptQueueSize` (or `RestoreConfig.TCPAcceptQueueSize`) sets the accept-queue depth for the listeners a restored child publishes.
 
 Historical runtime launch contracts reject explicit UDP limits, including zero, with an upgrade-required error. See [deployment profiles](/networking/overview#connection-limits) for historical TCP limits and defaults.
@@ -439,7 +441,7 @@ MaxInboundTCPConnections *uint
 HTTP *HTTPConfig
 ```
 
-<Tooltip tip="Readable HTTP denial responses are not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Not configurable on microsandbox cloud, which always returns the default JSON responses."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 Omitting `HTTP` selects JSON denial responses on supporting local runtimes and the supported legacy behavior on older runtimes. When supplying `HTTPConfig`, set `DenyResponse: true` to keep responses enabled; `false` disables them. An empty format defaults to JSON, and explicit settings require runtime support. `NetworkDenyMessage` and `SecretDenyMessage` customize the respective messages. See [HTTP denial responses](/networking/overview#http-denial-responses).
 

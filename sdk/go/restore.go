@@ -55,6 +55,8 @@ type RestoreConfig struct {
 	// MaxUDPConnections caps destination UDP relay sessions; zero means unlimited.
 	MaxUDPConnections *uint
 	DisableNetwork    bool
+	// DNSRebindProtection overrides the destination resolver's rebind protection. Nil leaves it unset.
+	DNSRebindProtection *bool
 	// Explicit guest security requires disk scope or SnapshotDiskOnly.
 	SecurityProfile SecurityProfile
 	// Nil omits a lifetime override; explicit zero requests immediate expiry.
@@ -84,6 +86,19 @@ type RestoreConfig struct {
 	// MaxInboundTCPConnections caps active inbound TCP connections; zero is unlimited. Nil uses the runtime default.
 	MaxInboundTCPConnections *uint
 	Vsock                    []VsockRoute
+}
+
+// RestoreNetworkOptions groups the destination network settings a restore can change.
+type RestoreNetworkOptions struct {
+	// Policy accepts only Rules, DefaultEgress, and DefaultIngress.
+	Policy *NetworkConfig
+	// MaxTCPConnections caps destination TCP connections; zero means unlimited.
+	MaxTCPConnections *uint
+	// MaxUDPConnections caps destination UDP relay sessions; zero means unlimited.
+	MaxUDPConnections *uint
+	// DNSRebindProtection enables or disables rebind protection on the destination resolver.
+	// Disable it to let hostnames resolve to private addresses, with the policy deciding.
+	DNSRebindProtection *bool
 }
 
 // RestoreSandbox restores an installed snapshot or archive into a detached sandbox.
@@ -229,6 +244,25 @@ func WithRestoreMaxUDPConnections(count uint) RestoreOption {
 	return func(o *RestoreConfig) { o.MaxUDPConnections = &count }
 }
 
+// WithRestoreNetwork sets destination network overrides in one scope.
+// Nil fields leave the matching setting unchanged.
+func WithRestoreNetwork(network RestoreNetworkOptions) RestoreOption {
+	return func(o *RestoreConfig) {
+		if network.Policy != nil {
+			o.NetworkPolicy = network.Policy
+		}
+		if network.MaxTCPConnections != nil {
+			o.MaxTCPConnections = network.MaxTCPConnections
+		}
+		if network.MaxUDPConnections != nil {
+			o.MaxUDPConnections = network.MaxUDPConnections
+		}
+		if network.DNSRebindProtection != nil {
+			o.DNSRebindProtection = network.DNSRebindProtection
+		}
+	}
+}
+
 // WithRestoreMaxInboundTCPConnections caps active inbound TCP connections; zero is unlimited.
 func WithRestoreMaxInboundTCPConnections(value uint) RestoreOption {
 	return func(o *RestoreConfig) { o.MaxInboundTCPConnections = &value }
@@ -333,11 +367,14 @@ func buildFFIRestoreOptions[T SnapshotSeed](snapshot T, config RestoreConfig) ff
 		MaxCPUs: config.MaxCPUs, MaxMemoryMiB: config.MaxMemoryMiB,
 		Labels:  config.Labels,
 		Workdir: config.Workdir, Shell: config.Shell, Entrypoint: restoreArgv(config.Entrypoint), Cmd: restoreArgv(config.Cmd), Env: config.Env,
-		MaxConnections: config.MaxConnections, MaxTCPConnections: config.MaxTCPConnections,
-		MaxUDPConnections: config.MaxUDPConnections, DisableNetwork: config.DisableNetwork,
-		SecurityProfile: string(config.SecurityProfile),
-		GuestClock:      string(config.GuestClock),
-		MaxDurationSecs: seconds(config.MaxDuration), IdleTimeoutSecs: seconds(config.IdleTimeout),
+		MaxConnections:      config.MaxConnections,
+		MaxTCPConnections:   config.MaxTCPConnections,
+		MaxUDPConnections:   config.MaxUDPConnections,
+		DisableNetwork:      config.DisableNetwork,
+		DNSRebindProtection: config.DNSRebindProtection,
+		SecurityProfile:     string(config.SecurityProfile),
+		GuestClock:          string(config.GuestClock),
+		MaxDurationSecs:     seconds(config.MaxDuration), IdleTimeoutSecs: seconds(config.IdleTimeout),
 		// Keep the native wire spelling stable across SDK/runtime versions.
 		Forked: config.CowMemory || config.Forked, DiskOnly: config.SnapshotDiskOnly,
 		SnapshotBase: config.SnapshotBase, User: config.User, LogLevel: string(config.LogLevel),

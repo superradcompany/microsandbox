@@ -39,8 +39,15 @@ def inspect_wheel(path):
     version = info.get("Version")
     if name not in PACKAGES or not version:
         raise ValueError(f"unexpected package metadata in {path}")
-    if not path.name.startswith(name.replace("-", "_") + "-"):
-        raise ValueError(f"filename/metadata package mismatch: {path}")
+    normalized = name.replace("-", "_")
+    stem = path.name.removesuffix(".whl")
+    parts = stem.split("-")
+    if len(parts) not in (5, 6) or (len(parts) == 6 and (not parts[2] or not parts[2][0].isdigit())):
+        raise ValueError(f"invalid PEP 427 wheel filename: {path}")
+    if "-" in version or parts[0] != normalized or parts[1] != version:
+        raise ValueError(f"filename/metadata mismatch: {path}")
+    if metadata[0] != f"{normalized}-{version}.dist-info/METADATA":
+        raise ValueError(f"filename/metadata dist-info mismatch: {path}")
     return name, version
 
 
@@ -77,6 +84,8 @@ def collect(source, destination):
             selected[path.name] = path
         if found != set(PACKAGES):
             raise ValueError(f"missing packages in {directory}: {set(PACKAGES) - found}")
+    if len(set(versions.values())) != 1:
+        raise ValueError(f"mixed versions across packages: {versions}")
     # Validate every input before copying; consumers never see a partially
     # accepted artifact set, and each destination file has exactly one writer.
     destination.mkdir(parents=True, exist_ok=True)

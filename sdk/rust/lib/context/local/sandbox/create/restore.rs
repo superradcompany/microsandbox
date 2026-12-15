@@ -66,8 +66,12 @@ impl RestoreStaging {
         let mut reserved = config.clone_for_persistence();
         reserved.spec.name = name.clone();
         reserved.spec.labels.clear();
-        // The reservation needs an identity, never a second copy of user-provided file content.
+        // The reservation needs an identity, never a second copy of user-provided file content,
+        // secret material, proxy credentials, or caller overrides.
         reserved.spec.patches.clear();
+        reserved.spec.network.secrets = None;
+        reserved.spec.network.outbound_proxy = None;
+        reserved.caller_config_overrides = None;
         reserved.replace_existing = false;
         reserved.spec.lifecycle.ephemeral = true;
 

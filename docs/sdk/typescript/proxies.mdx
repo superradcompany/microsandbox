@@ -81,9 +81,9 @@ Protocol-specific builder returned by [`OutboundProxyBuilder.socks5()`](#socks5)
 credentials(username: string, password: SecretSource): this
 ```
 
-Set optional SOCKS5 username/password authentication. Pass `SecretSource.env("SOCKS5_PASSWORD")` as `password`. The username and resolved password must each contain 1–255 bytes.
+Set optional SOCKS5 username/password authentication. Pass `SecretSource.env("SOCKS5_PASSWORD")` or `SecretSource.store("proxy/production")` as `password`. The username and resolved password must each contain 1–255 bytes.
 
-The host environment variable is read once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `configJson` and the database contain the source reference but never the resolved password.
+The source is resolved once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `configJson` and the database contain the source reference but never the resolved password.
 
 ## HttpConnectProxyBuilder
 
@@ -95,9 +95,9 @@ Protocol-specific builder returned by [`OutboundProxyBuilder.httpConnect()`](#ht
 credentials(username: string, password: SecretSource): this
 ```
 
-Set optional HTTP CONNECT username/password authentication. Pass `SecretSource.env("HTTP_CONNECT_PASSWORD")` as `password`. HTTP Basic permits an empty username for token-only authentication; a non-empty username must not contain `:` or control characters. The resolved password must not be empty.
+Set optional HTTP CONNECT username/password authentication. Pass `SecretSource.env("HTTP_CONNECT_PASSWORD")` or `SecretSource.store("proxy/http")` as `password`. HTTP Basic permits an empty username for token-only authentication; a non-empty username must not contain `:` or control characters. The resolved password must not be empty.
 
-The host environment variable is read once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `configJson` and the database contain the source reference but never the resolved password.
+The source is resolved once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `configJson` and the database contain the source reference but never the resolved password.
 
 ## SecretSource
 
@@ -108,6 +108,14 @@ env(variable: string): SecretSource
 ```
 
 Create a host environment-variable reference for a SOCKS5 or HTTP CONNECT password. Import `SecretSource` from `microsandbox`.
+
+### store()
+
+```typescript
+store(reference: string): SecretSource
+```
+
+Create an OS credential-store reference for a SOCKS5 or HTTP CONNECT password. Populate it with `msb secret set REFERENCE` before starting the sandbox.
 
 ## OutboundProxy
 

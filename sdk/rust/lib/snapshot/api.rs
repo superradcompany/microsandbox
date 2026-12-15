@@ -26,6 +26,7 @@ pub struct Checkpoint {
     pub(crate) reference: SnapshotReference,
     pub(crate) snapshot_id: String,
     pub(crate) group: Option<String>,
+    pub(crate) group_id: Option<String>,
     pub(crate) head_update: Option<HeadUpdate>,
     pub(crate) digest: String,
     pub(crate) name: Option<String>,
@@ -190,7 +191,7 @@ impl Checkpoint {
     /// Cloud creation waits for the asynchronous control-plane operation and
     /// returns the completed resource.
     pub async fn create(config: SnapshotConfig) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.snapshot_ops().create(backend.clone(), config).await
     }
 
@@ -205,7 +206,7 @@ impl Checkpoint {
 
     /// Open a snapshot through its backend-neutral reference.
     pub async fn open_ref(reference: impl Into<SnapshotReference>) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         let reference = reference.into();
         backend
             .snapshot_ops()
@@ -318,7 +319,7 @@ impl Checkpoint {
 
     /// Get a handle by the active backend's public snapshot identifier.
     pub async fn get(name_or_digest: &str) -> MicrosandboxResult<Checkpoint> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .snapshot_ops()
             .get(backend.clone(), name_or_digest)
@@ -327,7 +328,7 @@ impl Checkpoint {
 
     /// List snapshots visible through the active backend.
     pub async fn list() -> MicrosandboxResult<Vec<Checkpoint>> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.snapshot_ops().list(backend.clone()).await
     }
 
@@ -342,7 +343,7 @@ impl Checkpoint {
         reference: impl Into<SnapshotReference>,
         force: bool,
     ) -> MicrosandboxResult<()> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         let reference = reference.into();
         backend
             .snapshot_ops()
@@ -399,7 +400,7 @@ impl Checkpoint {
     /// This artifact-file operation is currently local-only. Other backends
     /// return [`crate::MicrosandboxError::Unsupported`].
     pub async fn list_dir(dir: impl AsRef<Path>) -> MicrosandboxResult<Vec<Checkpoint>> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .snapshot_ops()
             .list_dir(backend.clone(), dir.as_ref().to_path_buf())
@@ -411,7 +412,7 @@ impl Checkpoint {
     /// This maintenance operation is currently local-only. Other backends
     /// return [`crate::MicrosandboxError::Unsupported`].
     pub async fn reindex(dir: impl AsRef<Path>) -> MicrosandboxResult<usize> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .snapshot_ops()
             .reindex(Some(dir.as_ref().to_path_buf()))
@@ -425,7 +426,7 @@ impl Checkpoint {
     /// [`crate::MicrosandboxError::Unsupported`].
     #[doc(hidden)]
     pub async fn reindex_default() -> MicrosandboxResult<usize> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.snapshot_ops().reindex(None).await
     }
 
@@ -438,7 +439,7 @@ impl Checkpoint {
         out: &Path,
         opts: SaveOpts,
     ) -> MicrosandboxResult<()> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         let reference = SnapshotReference::Auto(name_or_path.to_string());
         backend.snapshot_ops().save(reference, out, opts).await
     }
@@ -448,7 +449,7 @@ impl Checkpoint {
     /// This artifact-file operation is currently local-only. Other backends
     /// return [`crate::MicrosandboxError::Unsupported`].
     pub async fn load(archive_path: &Path, dest: Option<&Path>) -> MicrosandboxResult<Checkpoint> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .snapshot_ops()
             .load(backend.clone(), archive_path, dest)
@@ -693,7 +694,7 @@ impl Checkpoint {
         out: impl AsRef<Path>,
         plain_tar: bool,
     ) -> MicrosandboxResult<SnapshotArchive> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .snapshot_ops()
             .create_archive(config, out.as_ref(), plain_tar)
@@ -725,7 +726,7 @@ impl Checkpoint {
         paths: &[PathBuf],
         opts: LoadOpts,
     ) -> MicrosandboxResult<Vec<Checkpoint>> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .snapshot_ops()
             .load_many(backend.clone(), paths, opts)
@@ -733,7 +734,8 @@ impl Checkpoint {
     }
     /// Read the selected snapshot ID. An existing headless group returns None.
     pub async fn group_head(group: &str) -> MicrosandboxResult<Option<SnapshotId>> {
-        crate::context::configured_context()
+        crate::context::configured_context_async()
+            .await
             .checkpoints()
             .group_head(group)
             .await
@@ -741,7 +743,8 @@ impl Checkpoint {
 
     /// Select a member of the group by its stable ID.
     pub async fn set_group_head(group: &str, id: &SnapshotId) -> MicrosandboxResult<HeadUpdate> {
-        crate::context::configured_context()
+        crate::context::configured_context_async()
+            .await
             .checkpoints()
             .set_group_head(group, id)
             .await

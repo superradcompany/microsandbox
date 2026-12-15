@@ -108,7 +108,10 @@ impl HttpConnectCredentials {
                     "password environment variable must not be empty"
                 }
                 SecretSource::Env { .. } => return Ok(()),
-                SecretSource::Store { .. } => "store-backed password sources are not supported yet",
+                SecretSource::Store { reference } if reference.is_empty() => {
+                    "password store reference must not be empty"
+                }
+                SecretSource::Store { .. } => return Ok(()),
             }
         };
         Err(OutboundProxyBuildError::InvalidHttpConnectCredentials { reason })
@@ -1303,6 +1306,28 @@ mod tests {
             .credentials("", SecretSource::env("PROXY_PASSWORD"))
             .build()
             .unwrap();
+
+        let error = OutboundProxyBuilder::new()
+            .http_connect("127.0.0.1:3128")
+            .credentials("user", SecretSource::store(""))
+            .build()
+            .expect_err("empty store reference must not build");
+        assert!(matches!(
+            error,
+            OutboundProxyBuildError::InvalidHttpConnectCredentials { .. }
+        ));
+
+        let stored = OutboundProxyBuilder::new()
+            .http_connect("127.0.0.1:3128")
+            .credentials("user", SecretSource::store("production/http-password"))
+            .build()
+            .unwrap();
+        let json = serde_json::to_value(stored).unwrap();
+        assert_eq!(json["credentials"]["password"]["kind"], "store");
+        assert_eq!(
+            json["credentials"]["password"]["reference"],
+            "production/http-password"
+        );
 
         let proxy = OutboundProxyBuilder::new()
             .http_connect("127.0.0.1:3128")

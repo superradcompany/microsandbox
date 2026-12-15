@@ -175,10 +175,10 @@ def test_restore_has_only_destination_options() -> None:
             "ports", "vsock", "allow_missing_resources"} <= names
     assert not names & {
         "image", "foreground_command", "background_command", "replace", "detached",
-        "from_snapshot", "network",
+        "from_snapshot",
     }
     assert {"workdir", "shell", "entrypoint", "cmd", "env"} <= names
-    assert {"cpus", "memory", "network_policy", "max_connections", "disable_network",
+    assert {"cpus", "memory", "network_policy", "network", "max_connections", "disable_network",
             "security", "max_duration", "idle_timeout"} <= names
     assert names == {arg.arg for arg in _method("restore_with_progress").args.kwonlyargs}
 

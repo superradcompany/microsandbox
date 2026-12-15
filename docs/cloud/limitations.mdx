@@ -15,11 +15,11 @@ We’re working toward full compatibility between local execution and our manage
 | Filesystem handles | Low-level open-handle operations are local-only. |
 | Named volumes | Disk-backed named volumes and creating a named volume while mounting it are local-only. Create managed cloud volumes before mounting them. |
 | Background jobs | Retained jobs, job history, and reconnectable job attachments are local-only. |
-| Custom networking | Published ports, custom nameservers, interface overrides, rate limiters, host-CA trust, and custom TLS settings are local-only. This does not restrict the default TLS interception flag used by secrets. |
+| Custom networking | Published ports, custom nameservers, interface overrides, user-configured rate limits, host-CA trust, and custom TLS settings are local-only. Managed Cloud can still apply limits from your plan. The default TLS interception flag used by secrets is supported. |
 | Logs | Historical and bounded reads are local-only. Save live log output externally when you need retention. |
-| SSH | `msb ssh serve` is local-only. Reusable SDK servers require explicit keys. |
+| SSH | Use [Hosted SSH](/sandboxes/ssh#hosted-ssh) to connect directly to a cloud sandbox. `msb ssh serve` is local-only. Reusable SDK servers require explicit keys. |
 | Image management | Local cache commands, plain-HTTP registries, and custom registry CAs are local-only. |
-| Reconfiguration | Only secrets can be changed. Values, allowed hosts, and removal can apply live; other secret changes need the next-start policy. Recreate the sandbox to change CPU, memory, mounts, or other settings. |
-| Snapshots | Capture requires a stopped persistent sandbox. Live capture, full checkpoints, forking, groups, and client-local archive import/export are local-only. |
-| Metrics clients | SDK metrics methods, `msb metrics`, and `msb-metrics` exporters are local-only. Use the [dashboard](https://dashboard.microsandbox.dev) or [REST API](/api-reference/endpoints/sandboxes/get-sandbox-metrics). |
+| Reconfiguration | Use the dashboard to [edit CPU and memory for the next start](/sandboxes/tuning#change-cloud-sandbox-resources) while a sandbox is created or stopped. Disk growth is available for eligible OCI sandboxes before their first start. To change mounts, create a new sandbox. The CLI and SDK modification workflow on cloud supports secrets, with [live and next-start policies](/sandboxes/tuning#supported-changes). |
+| Snapshots | Full checkpoints, forking, and client-local archive import and export are local-only. Persistent cloud sandboxes support disk snapshot groups and live disk snapshots. |
+| Metrics clients | SDK metrics methods, `msb metrics`, and `msb-metrics` exporters are local-only. Managed Cloud has [dashboard and API metrics, and organization-level OpenTelemetry export](/cloud/monitoring). |
 | Process controls | Pause/resume, force kill, drain, ping, and touch are local-only. |

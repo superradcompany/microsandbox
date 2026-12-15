@@ -23,7 +23,9 @@ mod database;
 mod dispatch;
 pub(crate) mod host_paths;
 mod metrics_lookup;
+mod network_policy;
 mod sandbox;
+mod secrets;
 #[cfg(test)]
 mod sharing;
 pub(crate) mod snapshot;
@@ -36,6 +38,7 @@ pub use snapshot::archive::fuzz_unpack_local_snapshot_archive;
 pub use snapshot::downgrade as snapshot_downgrade;
 
 pub(crate) use control::ControlSession;
+pub(crate) use sandbox::{RETAINED_SANDBOX_PREFIX, SandboxStartOptions};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -62,6 +65,7 @@ use crate::config::{
 };
 use crate::context::SnapshotOps;
 use crate::sandbox::patch_sources::PatchStaging;
+use crate::secret_store::{SecretStoreMode, register_runtime_secret_cleaner};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -138,6 +142,7 @@ impl LocalContext {
         selection_source: ContextSelectionSource,
         profile: Option<String>,
     ) -> Self {
+        register_runtime_secret_cleaner();
         let mut metrics_registry_names = vec![config.resolved_config().metrics_registry_shm_name()];
         if let Some(legacy) = &config.legacy_metrics_registry
             && !metrics_registry_names.contains(legacy)
@@ -439,6 +444,12 @@ impl LocalContextBuilder {
         self
     }
 
+    /// Override the host secret-store backend (`keyring` or `file`).
+    pub fn secret_store(mut self, mode: SecretStoreMode) -> Self {
+        self.config.secrets.store_mut(mode);
+        self
+    }
+
     /// Override the DB max connections (default: 5).
     pub fn max_connections(mut self, n: u32) -> Self {
         self.config.database.max_connections_mut(n);
@@ -652,7 +663,7 @@ async fn connect_catalog(
     snapshots_dir: &Path,
 ) -> MicrosandboxResult<DbPools> {
     microsandbox_db::pool::ensure_private_database_directory(db_dir)?;
-    let _migration_lock = acquire_migration_lock(db_dir).await?;
+    let migration_lock = Arc::new(acquire_migration_lock(db_dir).await?);
     refuse_incomplete_self_downgrade(db_dir)?;
 
     let db_path = db_dir.join(microsandbox_utils::DB_FILENAME);
@@ -674,7 +685,7 @@ async fn connect_catalog(
     let initialize = database::requires_initialization(pools.write()).await?;
     if !initialize {
         if !database::is_current(pools.write()).await? {
-            database::upgrade(&pools).await?;
+            database::upgrade(&pools, &migration_lock).await?;
         }
     } else {
         // The SDK/CLI owns the catalog format, independently of the selected
@@ -687,16 +698,9 @@ async fn connect_catalog(
     // migration. Keep both gates held until every discovered artifact is
     // either canonical or durably journaled as blocked.
     let install_lease =
-        microsandbox_runtime::maintenance::acquire_install_exclusive_lease(pools.write())
-            .await
-            .map_err(|err| MicrosandboxError::Runtime(err.to_string()))?;
+        database::InstallLeaseGuard::acquire(pools.write(), &migration_lock).await?;
     let reconcile_result = snapshot::migration::reconcile_managed(&pools, snapshots_dir).await;
-    let clear_result = microsandbox_runtime::maintenance::clear_install_exclusive_lease(
-        pools.write(),
-        &install_lease,
-    )
-    .await
-    .map_err(|err| MicrosandboxError::Runtime(err.to_string()));
+    let clear_result = install_lease.clear().await;
     reconcile_result?;
     clear_result?;
 
@@ -1324,6 +1328,62 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(error.to_string().contains("install operation in progress"));
+    }
+
+    #[tokio::test]
+    async fn test_connect_and_migrate_releases_install_lease_when_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path().join("db");
+        let snapshots_dir = tmp.path().join("snapshots");
+        let database = DatabaseConfig::default();
+
+        // A first open creates the catalog so the lease row can be observed
+        // from an independent pool while a later open is in flight.
+        let probe = connect_and_migrate(&db_dir, &database, &snapshots_dir)
+            .await
+            .unwrap();
+        let pid = i64::from(std::process::id());
+
+        let mut dropped_while_held = false;
+        for _ in 0..50 {
+            let open = connect_and_migrate(&db_dir, &database, &snapshots_dir);
+            tokio::pin!(open);
+            while futures::poll!(open.as_mut()).is_pending() {
+                let holder = probe
+                    .read()
+                    .query_one_raw(Statement::from_string(
+                        DatabaseBackend::Sqlite,
+                        "SELECT holder_pid FROM maintenance_lease WHERE name = 'install_exclusive'",
+                    ))
+                    .await
+                    .unwrap()
+                    .and_then(|row| row.try_get_by_index::<Option<i64>>(0).unwrap());
+                if holder == Some(pid) {
+                    dropped_while_held = true;
+                    break;
+                }
+            }
+            // Leaving the scope drops the open, as a cancelled caller would.
+            if dropped_while_held {
+                break;
+            }
+        }
+        assert!(
+            dropped_while_held,
+            "the open never yielded while holding the install lease"
+        );
+
+        // The same live process must be able to open the catalog again.
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            connect_and_migrate(&db_dir, &database, &snapshots_dir),
+        )
+        .await
+        .expect("a dropped open must release the migration lock")
+        .unwrap();
+        microsandbox_runtime::maintenance::refuse_if_install_exclusive_held(probe.write())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

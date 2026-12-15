@@ -31,6 +31,8 @@ use microsandbox_agent_client::local_shm::{
 #[cfg(unix)]
 use microsandbox_filesystem::{BindIdentityMap, BindIdentityMapHandle};
 use microsandbox_protocol::AGENT_RELAY_MAX_CLIENTS;
+#[cfg(test)]
+use microsandbox_protocol::bulk::BulkOffer;
 #[cfg(unix)]
 use microsandbox_protocol::bulk::BulkRecord;
 use microsandbox_protocol::bulk::{
@@ -54,7 +56,7 @@ use microsandbox_protocol::fs::{FsRequest, FsResponse};
 use microsandbox_protocol::init_observation::ObservedReady;
 use microsandbox_protocol::message::{
     FLAG_BULK, FLAG_SESSION_START, FLAG_SHUTDOWN, FLAG_TERMINAL, FRAME_HEADER_SIZE, Message,
-    MessageType,
+    MessageType, PROTOCOL_VERSION,
 };
 use microsandbox_protocol::resources::{
     RESOURCE_OBSERVATION_RELAY_VERSION, ResourceRelayAdvertisement,
@@ -286,6 +288,7 @@ struct ControlAdmission {
 #[derive(Clone)]
 pub(crate) struct ControlWriter {
     command_bindings: Option<Arc<DeferredCommandBindings>>,
+    exec_defaults_pending: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) exec_controls: Arc<ExecControlRegistry>,
     /// Sandbox-wide execution admission, accounting, and pending stdin routing.
     execution_tracker: Arc<ExecutionTracker>,
@@ -779,6 +782,7 @@ impl ControlWriter {
         Self {
             tx,
             command_bindings: None,
+            exec_defaults_pending: Arc::default(),
             exec_controls: Arc::new(ExecControlRegistry::default()),
             execution_tracker: Arc::new(ExecutionTracker::default()),
             data_bytes: Arc::new(Semaphore::new(AGENT_WRITE_DATA_BYTES)),
@@ -867,6 +871,33 @@ impl ControlWriter {
 }
 
 impl GuestFrameMerger {
+    fn handle_command(&mut self, command: MergeCommand) {
+        match command {
+            MergeCommand::Register {
+                incarnation,
+                id,
+                completion,
+            } => {
+                let _ = completion.send(self.register(incarnation, id));
+            }
+            MergeCommand::DropFlow {
+                incarnation,
+                id,
+                completion,
+            } => {
+                self.drop_flow(incarnation, id);
+                let _ = completion.send(());
+            }
+            MergeCommand::DropIncarnation {
+                incarnation,
+                completion,
+            } => {
+                self.drop_incarnation(incarnation);
+                let _ = completion.send(());
+            }
+        }
+    }
+
     /// Register an opening operation before its request can reach agentd.
     fn register(&mut self, incarnation: ClientIncarnation, id: u32) -> RuntimeResult<()> {
         if self.is_retired(incarnation, id) || self.flows.contains_key(&(incarnation, id)) {
@@ -915,18 +946,19 @@ impl GuestFrameMerger {
             return self.push_raw(lane_frame);
         }
 
-        // Route well-formed future names opaquely. A typed Message decoder
-        // rejects an unknown name and used to tear down the whole VM here.
-        // Bulk ordering still applies to terminal frames regardless of name.
-        let message =
-            Envelope::decode(&lane_frame.frame.data[LEN_PREFIX_SIZE + FRAME_HEADER_SIZE..])
-                .map_err(|error| {
-                    RuntimeError::Custom(format!("decode routing envelope: {error}"))
-                })?;
+        // Route well-formed future names and non-bulk payloads opaquely without copying
+        // `p`. Only bulk control frames decode the envelope body; bulk ordering still
+        // applies to terminal frames regardless of name.
+        let body = &lane_frame.frame.data[LEN_PREFIX_SIZE + FRAME_HEADER_SIZE..];
+        let inspected = envelope::inspect(body)
+            .map_err(|error| RuntimeError::Custom(format!("decode routing envelope: {error:?}")))?;
         let id = lane_frame.frame.id;
         let key = (incarnation, id);
-        match MessageType::from_wire_str(&message.t) {
+        match inspected.message_type {
             Some(MessageType::BulkAccepted) => {
+                let message = Envelope::decode(body).map_err(|error| {
+                    RuntimeError::Custom(format!("decode routing envelope: {error}"))
+                })?;
                 let accepted: BulkAccepted = message.payload().map_err(|error| {
                     RuntimeError::Custom(format!("decode bulk acceptance: {error}"))
                 })?;
@@ -959,6 +991,9 @@ impl GuestFrameMerger {
                 Ok(ready)
             }
             Some(MessageType::BulkFinish) => {
+                let message = Envelope::decode(body).map_err(|error| {
+                    RuntimeError::Custom(format!("decode routing envelope: {error}"))
+                })?;
                 let finish: BulkFinish = message.payload().map_err(|error| {
                     RuntimeError::Custom(format!("decode bulk finish: {error}"))
                 })?;
@@ -1008,6 +1043,9 @@ impl GuestFrameMerger {
                 Ok(ready)
             }
             Some(MessageType::BulkCancel) => {
+                Envelope::decode(body).map_err(|error| {
+                    RuntimeError::Custom(format!("decode routing envelope: {error}"))
+                })?;
                 let Some(flow) = self.flows.get_mut(&key) else {
                     return if self.is_retired(incarnation, id) {
                         Ok(Vec::new())
@@ -2047,6 +2085,8 @@ impl AgentRelay {
         // Bounded channel for client reader tasks to send frames to the ring writer.
         // Backpressure prevents unbounded memory growth from client floods.
         let (mut agent_tx, agent_rx) = ControlWriter::new();
+        agent_tx.exec_defaults_pending =
+            Arc::clone(&self.shared.workload_control.exec_defaults_pending);
         agent_tx
             .command_bindings
             .clone_from(&self.idle_state.command_bindings);
@@ -3018,9 +3058,18 @@ async fn write_client_batch<W: AsyncWrite + Unpin>(
 /// primary session. Best-effort: any decode error is logged and
 /// dropped — capture failures must never disrupt the routing path.
 fn tap_frame_into_log(frame: &RawFrame, writer: &LogWriter, session_registry: &SessionRegistry) {
-    // Decode the message envelope to learn the type. The full CBOR
-    // decode is small (the envelope is a 3-field map; the heavy
-    // payload is left as opaque bytes in `Message::p`).
+    // Check the exec session registry before decoding the frame envelope.
+    // Non-exec frames (such as 256 KiB inline `FsResponse` payloads) are never
+    // registered here and return immediately without copying `Message::p`.
+    let Some(info) = session_registry
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&frame.id).copied())
+    else {
+        return;
+    };
+
+    // Decode the message envelope to learn the type.
     let msg = match decode_frame(frame.data.as_ref()) {
         Ok(m) => m,
         Err(err) => {
@@ -3029,19 +3078,9 @@ fn tap_frame_into_log(frame: &RawFrame, writer: &LogWriter, session_registry: &S
         }
     };
 
-    // Look up the session info recorded by `client_reader_task` when
-    // the ExecRequest arrived. Returns `None` for frames whose
-    // session predates the relay's lifetime or whose ExecRequest
-    // we missed (defensive — shouldn't happen in normal operation).
-    let session_info = session_registry
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&msg.id).copied());
-
     match msg.t {
         // ExecRequest flows host→guest, observed in `client_reader_task`.
         MessageType::ExecStdout => {
-            let Some(info) = session_info else { return };
             // pty mode merges stdout+stderr into a single stream
             // shipped over ExecStdout frames; tag as `Output`
             // accordingly.
@@ -3057,7 +3096,6 @@ fn tap_frame_into_log(frame: &RawFrame, writer: &LogWriter, session_registry: &S
         }
         MessageType::ExecStderr => {
             // ExecStderr frames are pipe-mode-only by construction.
-            let Some(info) = session_info else { return };
             match msg.payload::<ExecStderr>() {
                 Ok(p) => writer.write_chunk(LogSource::Stderr, info.session_id, &p.data),
                 Err(err) => tracing::debug!(error = %err, "exec_log: stderr payload decode failed"),
@@ -3073,7 +3111,7 @@ fn tap_frame_into_log(frame: &RawFrame, writer: &LogWriter, session_registry: &S
     if (frame.flags & FLAG_TERMINAL) != 0
         && let Ok(mut registry) = session_registry.lock()
     {
-        registry.remove(&msg.id);
+        registry.remove(&frame.id);
     }
 }
 
@@ -3916,6 +3954,12 @@ async fn ring_reader_task(
     let mut merger = GuestFrameMerger::default();
 
     let outcome = 'reader: loop {
+        // Continuous console output can keep the first select branch ready. Service one
+        // queued command before polling the lanes so registrations and cleanup make progress.
+        if let Ok(command) = command_rx.try_recv() {
+            merger.handle_command(command);
+        }
+
         let lane_event = tokio::select! {
             biased;
             event = control_lane_rx.recv() => {
@@ -3940,24 +3984,9 @@ async fn ring_reader_task(
                     "agent relay: {lane:?} lane failed: {detail}"
                 )));
             }
-            command = command_rx.recv() => {
-                let Some(command) = command else { continue; };
-                match command {
-                    MergeCommand::Register { incarnation, id, completion } => {
-                        let _ = completion.send(merger.register(incarnation, id));
-                        continue;
-                    }
-                    MergeCommand::DropFlow { incarnation, id, completion } => {
-                        merger.drop_flow(incarnation, id);
-                        let _ = completion.send(());
-                        continue;
-                    }
-                    MergeCommand::DropIncarnation { incarnation, completion } => {
-                        merger.drop_incarnation(incarnation);
-                        let _ = completion.send(());
-                        continue;
-                    }
-                }
+            Some(command) = command_rx.recv() => {
+                merger.handle_command(command);
+                continue;
             }
             event = bulk_lane_rx.recv(), if dual_port => {
                 let Some(event) = event else {
@@ -4595,6 +4624,44 @@ async fn read_raw_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> RuntimeResul
     })
 }
 
+/// Returns whether the relay needs to decode a client frame's CBOR payload.
+///
+/// Message types that only need envelope header classification (such as
+/// `FsReadFile`, `FsWriteFile`, `FsData`, `TcpData`, and `TcpEof`) skip
+/// `decode_frame` so large inline payloads are never copied on the relay hot path.
+fn needs_client_payload_decode(message_type: Option<MessageType>) -> bool {
+    matches!(
+        message_type,
+        Some(
+            MessageType::ExecRequest
+                | MessageType::ExecStdin
+                | MessageType::ExecSignal
+                | MessageType::ExecOutputAck
+                | MessageType::ExecStdinAck
+                | MessageType::ExecResize
+                | MessageType::FsRequest
+                | MessageType::TcpConnect
+                | MessageType::BulkFinish
+                | MessageType::BulkCredit
+                | MessageType::Shutdown
+        )
+    )
+}
+
+fn opened_bulk_kind(message: &Message) -> Option<BulkKind> {
+    match message.t {
+        MessageType::FsRequest => message
+            .payload::<FsRequest>()
+            .ok()
+            .and_then(|request| request.bulk.map(|_| BulkKind::Filesystem)),
+        MessageType::TcpConnect => message
+            .payload::<TcpConnect>()
+            .ok()
+            .and_then(|request| request.bulk.map(|_| BulkKind::Tcp)),
+        _ => None,
+    }
+}
+
 fn admit_bulk_open(
     active_bulk: &std::sync::Mutex<HashMap<u32, BulkKind>>,
     id: u32,
@@ -4900,32 +4967,74 @@ async fn client_reader_task(
 
         // Raw bulk records and local arena messages have their own codecs.
         // All guest-bound CBOR envelopes must stay outside the host namespace.
-        if frame.flags != FLAG_BULK
+        let inspected = if frame.flags != FLAG_BULK
             && (!is_shutdown || frame.data.len() > LEN_PREFIX_SIZE + FRAME_HEADER_SIZE)
-            && envelope::inspect(&frame.data[LEN_PREFIX_SIZE + FRAME_HEADER_SIZE..]).is_err()
         {
-            tracing::warn!("agent relay: rejecting invalid or host-control envelope slot={slot}");
-            break;
-        }
+            match envelope::inspect(&frame.data[LEN_PREFIX_SIZE + FRAME_HEADER_SIZE..]) {
+                Ok(inspected) => Some(inspected),
+                Err(_) => {
+                    tracing::warn!(
+                        "agent relay: rejecting invalid or host-control envelope slot={slot}"
+                    );
+                    break;
+                }
+            }
+        } else {
+            None
+        };
 
-        let decoded_message = (frame.flags != FLAG_BULK)
-            .then(|| decode_frame(frame.data.as_ref()).ok())
-            .flatten();
-        let message_type = decoded_message.as_ref().map(|message| message.t);
-        // A guest with a newer decoder might interpret an unfamiliar session opener.
-        // A guarded relay must understand the opener before passing it to that guest.
-        if is_session_start && agent_tx.command_bindings.is_some() && decoded_message.is_none() {
-            break;
-        }
-        // A suspended guest cannot reject new work itself. Existing stream data keeps the
-        // bounded transport path; this does not touch guest slot ownership or bulk state.
-        if is_session_start && resident_paused.load(Ordering::Acquire) {
-            let Some(request) = decoded_message.as_ref() else {
-                break;
-            };
+        let inspected_type = inspected.and_then(|envelope| envelope.message_type);
+        // Only the runtime's catalog transaction may change shared guest defaults.
+        if inspected_type == Some(MessageType::ExecDefaultsUpdate) {
             let error = CoreError {
                 kind: microsandbox_protocol::core::CoreErrorKind::InvalidSession,
-                message: "sandbox is paused; resume it before starting guest work".into(),
+                message: "update exec defaults through runtime control".into(),
+                offending_type: Some(MessageType::ExecDefaultsUpdate.as_str().into()),
+                init_failure: None,
+                workload_failure: None,
+            };
+            let Ok(response) = Message::with_payload(MessageType::CoreError, frame.id, &error)
+            else {
+                break;
+            };
+            if queue_client_rejection(&write_tx, &write_budget, &response).is_err() {
+                break;
+            }
+            continue;
+        }
+        let decoded_message = if needs_client_payload_decode(inspected_type) {
+            decode_frame(frame.data.as_ref()).ok()
+        } else {
+            None
+        };
+        let message_type = if needs_client_payload_decode(inspected_type) {
+            decoded_message.as_ref().map(|message| message.t)
+        } else {
+            inspected_type
+        };
+        // A guest with a newer decoder might interpret an unfamiliar session opener.
+        // A guarded relay must understand the opener before passing it to that guest.
+        if is_session_start && agent_tx.command_bindings.is_some() && message_type.is_none() {
+            break;
+        }
+        // A suspended guest cannot reject new work itself. While new defaults
+        // are settling, only new executions wait behind the configuration boundary.
+        let blocked = if is_session_start && resident_paused.load(Ordering::Acquire) {
+            if message_type.is_none() {
+                break;
+            }
+            Some("sandbox is paused; resume it before starting guest work")
+        } else if message_type == Some(MessageType::ExecRequest)
+            && agent_tx.exec_defaults_pending.load(Ordering::Acquire)
+        {
+            Some("sandbox exec defaults are being updated; retry the command")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
+            let error = CoreError {
+                kind: microsandbox_protocol::core::CoreErrorKind::InvalidSession,
+                message: reason.into(),
                 offending_type: None,
                 init_failure: None,
                 workload_failure: None,
@@ -4934,7 +5043,11 @@ async fn client_reader_task(
             else {
                 break;
             };
-            response.v = request.v;
+            response.v = decoded_message
+                .as_ref()
+                .map(|request| request.v)
+                .or_else(|| inspected.and_then(|envelope| envelope.version))
+                .unwrap_or(PROTOCOL_VERSION);
             if message_type == Some(MessageType::ExecRequest) {
                 let map = clients.lock().await;
                 if let Some(connection) = map
@@ -5028,19 +5141,7 @@ async fn client_reader_task(
             }
         }
 
-        let opened_bulk_kind = decoded_message
-            .as_ref()
-            .and_then(|message| match message.t {
-                MessageType::FsRequest => message
-                    .payload::<FsRequest>()
-                    .ok()
-                    .and_then(|request| request.bulk.map(|_| BulkKind::Filesystem)),
-                MessageType::TcpConnect => message
-                    .payload::<TcpConnect>()
-                    .ok()
-                    .and_then(|request| request.bulk.map(|_| BulkKind::Tcp)),
-                _ => None,
-            });
+        let opened_bulk_kind = decoded_message.as_ref().and_then(opened_bulk_kind);
 
         if let Some(kind) = opened_bulk_kind {
             match admit_bulk_open(&active_bulk, frame.id, kind) {
@@ -5231,8 +5332,8 @@ async fn client_reader_task(
         let mut is_exec_session_start = false;
         if is_session_start && message_type == Some(MessageType::ExecRequest) {
             is_exec_session_start = true;
-            let pty = decode_frame(frame.data.as_ref())
-                .ok()
+            let pty = decoded_message
+                .as_ref()
                 .and_then(|msg| msg.payload::<ExecRequest>().ok())
                 .map(|request| request.tty)
                 .unwrap_or(false);
@@ -8427,6 +8528,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_session_registers_while_guest_output_is_queued() {
+        use microsandbox_protocol::core::WorkloadTransportCredit;
+
+        let output = encoded_message_id(
+            MessageType::ExecStdout,
+            1,
+            &ExecStdout {
+                data: b"output".to_vec(),
+            },
+        );
+        let frame_count = 128;
+        let mut burst = output.repeat(frame_count);
+        burst.extend_from_slice(&encoded_message_id(
+            MessageType::WorkloadTransportCredit,
+            WORKLOAD_CONTROL_ID,
+            &WorkloadTransportCredit::default(),
+        ));
+        let shared = Arc::new(ConsoleSharedState::with_capacity(burst.len()));
+        let bulk_shared = Arc::new(ConsoleSharedState::with_capacity(4096));
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
+        let (disconnect_tx, _disconnect_rx) = watch::channel(false);
+        let clients = Arc::new(Mutex::new(HashMap::from([(
+            0,
+            ClientState {
+                exec_control: None,
+                execution_tracker: Arc::new(ExecutionTracker::default()),
+                incarnation: Some(TEST_INCARNATION),
+                active_sessions: HashSet::from([1]),
+                active_bulk: Arc::new(StdMutex::new(HashMap::new())),
+                completed_bulk_ids: None,
+                write_tx,
+                write_budget: Arc::new(Semaphore::new(CLIENT_OUTPUT_PER_CLIENT_BYTE_CAPACITY)),
+                disconnect_tx,
+                #[cfg(unix)]
+                local_outbound: None,
+            },
+        )])));
+        let (commands, command_rx) = mpsc::channel(1);
+        let clients_guard = clients.lock().await;
+        let reader = tokio::spawn(ring_reader_task(
+            Arc::clone(&shared),
+            Some(bulk_shared),
+            false,
+            command_rx,
+            RingReaderContext {
+                initial: RestoreInput::default(),
+                clients: Arc::clone(&clients),
+                log_writer: None,
+                session_registry: Arc::new(SessionRegistry::default()),
+                pending_disconnects: Arc::new(Mutex::new(HashMap::new())),
+                bulk_writer: None,
+            },
+        ));
+
+        // Hold routing while the lane reader queues the whole burst. Receiving the
+        // following credit update proves that the burst is ready before registration.
+        let credit_received = shared.workload_control.changed.notified();
+        shared.tx_ring.push(burst).unwrap();
+        shared.tx_wake.wake();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            credit_received.await;
+            let (completion, registered) = oneshot::channel();
+            commands
+                .send(MergeCommand::Register {
+                    incarnation: TEST_INCARNATION,
+                    id: 2,
+                    completion,
+                })
+                .await
+                .unwrap();
+            drop(clients_guard);
+            registered.await.unwrap().unwrap();
+        })
+        .await
+        .expect("new session registration stalled");
+
+        assert!(
+            write_rx.len() < frame_count,
+            "new session registration waited for all existing output to drain"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..frame_count {
+                write_rx.recv().await.unwrap();
+            }
+        })
+        .await
+        .expect("queued output stalled after registration");
+        reader.abort();
+        let _ = reader.await;
+    }
+
+    #[tokio::test]
     async fn guest_terminal_progresses_with_full_input_queue() {
         for pending_finish in [false, true] {
             let id = 1;
@@ -9317,6 +9510,7 @@ mod tests {
                 init_observation: None,
                 restore_tcp_reset_version: Some(1),
                 freeze_resources_version: None,
+                private_exec_defaults: false,
                 public: Ready {
                     boot_time_ns: 11,
                     init_time_ns: 22,
@@ -12087,5 +12281,489 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn opened_bulk_kind_classifies_inline_and_streaming_fs_requests() {
+        use microsandbox_protocol::fs::{
+            FS_INLINE_MAX_BYTES, FsOp, FsReadFileRequest, FsRequest, FsWriteFileRequest,
+        };
+
+        let offer = BulkOffer {
+            format: BULK_FORMAT_RAW_V1,
+            max_record_payload: DEFAULT_BULK_RECORD_PAYLOAD,
+            guest_to_host_credit_limit: DEFAULT_BULK_WINDOW,
+        };
+
+        assert!(!needs_client_payload_decode(Some(MessageType::FsReadFile)));
+        assert!(!needs_client_payload_decode(Some(MessageType::FsWriteFile)));
+        assert!(needs_client_payload_decode(Some(MessageType::FsRequest)));
+
+        let inline_write = Message::with_payload(
+            MessageType::FsWriteFile,
+            1,
+            &FsWriteFileRequest {
+                path: "/tmp/inline.bin".into(),
+                data: vec![0xAB; FS_INLINE_MAX_BYTES],
+            },
+        )
+        .unwrap();
+        assert_eq!(opened_bulk_kind(&inline_write), None);
+
+        let inline_read = Message::with_payload(
+            MessageType::FsReadFile,
+            2,
+            &FsReadFileRequest {
+                path: "/tmp/inline.bin".into(),
+                max_bytes: FS_INLINE_MAX_BYTES as u64,
+            },
+        )
+        .unwrap();
+        assert_eq!(opened_bulk_kind(&inline_read), None);
+
+        let streaming_read = Message::with_payload(
+            MessageType::FsRequest,
+            3,
+            &FsRequest {
+                op: FsOp::Read {
+                    handle: 7,
+                    offset: 0,
+                    len: None,
+                },
+                bulk: Some(offer),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            opened_bulk_kind(&streaming_read),
+            Some(BulkKind::Filesystem)
+        );
+
+        let streaming_read_no_bulk = Message::with_payload(
+            MessageType::FsRequest,
+            4,
+            &FsRequest {
+                op: FsOp::Read {
+                    handle: 7,
+                    offset: 0,
+                    len: None,
+                },
+                bulk: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(opened_bulk_kind(&streaming_read_no_bulk), None);
+
+        let tcp_bulk = Message::with_payload(
+            MessageType::TcpConnect,
+            5,
+            &TcpConnect {
+                host: "127.0.0.1".into(),
+                port: 8080,
+                bulk: Some(offer),
+            },
+        )
+        .unwrap();
+        assert_eq!(opened_bulk_kind(&tcp_bulk), Some(BulkKind::Tcp));
+    }
+
+    #[tokio::test]
+    async fn inline_fs_routes_with_bulk_credit_for_write_without_merger_registration() {
+        use microsandbox_protocol::fs::{
+            FS_INLINE_MAX_BYTES, FsReadFileRequest, FsWriteFileRequest,
+        };
+
+        let slot = 0u32;
+        let (id_start, id_end_exclusive) = relay_client_id_range(slot).unwrap();
+        let incarnation = [0x61; CLIENT_INCARNATION_SIZE];
+        let (mut peer, reader) = tokio::io::duplex(1024 * 1024);
+        let (agent_tx, mut agent_rx) = ControlWriter::new();
+        let (bulk_tx, _bulk_rx) = mpsc::channel(4);
+        let bulk_budget = Arc::new(Semaphore::new(4 * 1024 * 1024));
+        let (write_tx, _write_rx) = mpsc::unbounded_channel();
+        #[cfg(unix)]
+        let (local_write_tx, _local_write_rx) = mpsc::unbounded_channel();
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let write_budget = Arc::new(Semaphore::new(CLIENT_OUTPUT_PER_CLIENT_BYTE_CAPACITY));
+        let active_bulk = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let clients = Arc::new(Mutex::new(HashMap::from([(
+            slot,
+            ClientState {
+                exec_control: None,
+                execution_tracker: Arc::clone(&agent_tx.execution_tracker),
+                incarnation: Some(incarnation),
+                active_sessions: HashSet::new(),
+                active_bulk: Arc::clone(&active_bulk),
+                completed_bulk_ids: None,
+                write_tx: write_tx.clone(),
+                write_budget: Arc::clone(&write_budget),
+                disconnect_tx,
+                #[cfg(unix)]
+                local_outbound: None,
+            },
+        )])));
+        let used_slots = Arc::new(Mutex::new(HashSet::from([slot])));
+        let (drain_tx, _drain_rx) = mpsc::channel(1);
+        let (merge_command_tx, mut merge_command_rx) = mpsc::channel(4);
+        let pending_disconnects = Arc::new(Mutex::new(HashMap::new()));
+
+        let task = tokio::spawn(client_reader_task(
+            slot,
+            reader,
+            agent_tx,
+            Arc::clone(&clients),
+            Arc::clone(&used_slots),
+            drain_tx,
+            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(AtomicU64::new(1)),
+            Some(bulk_tx),
+            Some(bulk_budget),
+            merge_command_tx,
+            pending_disconnects,
+            id_start,
+            id_end_exclusive,
+            Some(incarnation),
+            Arc::clone(&active_bulk),
+            write_tx,
+            write_budget,
+            disconnect_rx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(unix)]
+            local_write_tx,
+        ));
+
+        let write_wire = encoded_message_id(
+            MessageType::FsWriteFile,
+            id_start,
+            &FsWriteFileRequest {
+                path: "/tmp/max.bin".into(),
+                data: vec![0xCD; FS_INLINE_MAX_BYTES],
+            },
+        );
+        peer.write_all(&write_wire).await.unwrap();
+        let admitted_write = tokio::time::timeout(Duration::from_secs(1), agent_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted_write.data.as_ref(), write_wire);
+        assert!(
+            admitted_write.uses_data_credit,
+            "FsWriteFile must charge bulk data credit"
+        );
+        assert!(matches!(
+            admitted_write.order,
+            ControlOrder::Correlation(id) if id == id_start
+        ));
+
+        let read_wire = encoded_message_id(
+            MessageType::FsReadFile,
+            id_start + 1,
+            &FsReadFileRequest {
+                path: "/tmp/max.bin".into(),
+                max_bytes: FS_INLINE_MAX_BYTES as u64,
+            },
+        );
+        peer.write_all(&read_wire).await.unwrap();
+        let admitted_read = tokio::time::timeout(Duration::from_secs(1), agent_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted_read.data.as_ref(), read_wire);
+        assert!(
+            !admitted_read.uses_data_credit,
+            "FsReadFile must use control credit"
+        );
+        assert!(matches!(
+            admitted_read.order,
+            ControlOrder::Correlation(id) if id == id_start + 1
+        ));
+
+        assert!(
+            merge_command_rx.try_recv().is_err(),
+            "inline FS ops must not register with GuestFrameMerger"
+        );
+        assert!(active_bulk.lock().unwrap().is_empty());
+        assert!(clients.lock().await[&slot].active_sessions.is_empty());
+
+        // GuestFrameMerger forwards unregistered 256 KiB FsResponse frames opaquely.
+        let mut merger = GuestFrameMerger::default();
+        let merger_budget = Arc::new(Semaphore::new(2 * 1024 * 1024));
+        let mut resp_env = Envelope::new(PROTOCOL_VERSION, "core.fs.response", &()).unwrap();
+        resp_env.p = vec![0xff; FS_INLINE_MAX_BYTES];
+        let body = resp_env.encode().unwrap();
+        let frame_len = (FRAME_HEADER_SIZE + body.len()) as u32;
+        let mut raw_resp = Vec::with_capacity(LEN_PREFIX_SIZE + frame_len as usize);
+        raw_resp.extend_from_slice(&frame_len.to_be_bytes());
+        raw_resp.extend_from_slice(&(id_start + 1).to_be_bytes());
+        raw_resp.push(FLAG_TERMINAL);
+        raw_resp.extend_from_slice(&body);
+        let forwarded = merger
+            .push(lane_frame_with_incarnation(
+                raw_resp,
+                &merger_budget,
+                incarnation,
+            ))
+            .unwrap();
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].frame.id, id_start + 1);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn paused_relay_rejects_inline_fs_without_decoding_payload() {
+        use microsandbox_protocol::fs::FS_INLINE_MAX_BYTES;
+
+        let slot = 0u32;
+        let (id_start, id_end_exclusive) = relay_client_id_range(slot).unwrap();
+        let incarnation = [0x62; CLIENT_INCARNATION_SIZE];
+        let (mut peer, reader) = tokio::io::duplex(1024 * 1024);
+        let (agent_tx, mut agent_rx) = ControlWriter::new();
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
+        #[cfg(unix)]
+        let (local_write_tx, _local_write_rx) = mpsc::unbounded_channel();
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let write_budget = Arc::new(Semaphore::new(CLIENT_OUTPUT_PER_CLIENT_BYTE_CAPACITY));
+        let active_bulk = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let clients = Arc::new(Mutex::new(HashMap::from([(
+            slot,
+            ClientState {
+                exec_control: None,
+                execution_tracker: Arc::clone(&agent_tx.execution_tracker),
+                incarnation: Some(incarnation),
+                active_sessions: HashSet::new(),
+                active_bulk: Arc::clone(&active_bulk),
+                completed_bulk_ids: None,
+                write_tx: write_tx.clone(),
+                write_budget: Arc::clone(&write_budget),
+                disconnect_tx,
+                #[cfg(unix)]
+                local_outbound: None,
+            },
+        )])));
+        let used_slots = Arc::new(Mutex::new(HashSet::from([slot])));
+        let (drain_tx, _drain_rx) = mpsc::channel(1);
+        let (merge_command_tx, _merge_command_rx) = mpsc::channel(1);
+        let pending_disconnects = Arc::new(Mutex::new(HashMap::new()));
+
+        let task = tokio::spawn(client_reader_task(
+            slot,
+            reader,
+            agent_tx,
+            clients,
+            used_slots,
+            drain_tx,
+            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(AtomicU64::new(1)),
+            None,
+            None,
+            merge_command_tx,
+            pending_disconnects,
+            id_start,
+            id_end_exclusive,
+            Some(incarnation),
+            active_bulk,
+            write_tx,
+            write_budget,
+            disconnect_rx,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            #[cfg(unix)]
+            local_write_tx,
+        ));
+
+        for (offset, wire_name, payload_len) in [
+            (0u32, "core.fs.read_file", 32usize),
+            (1u32, "core.fs.write_file", FS_INLINE_MAX_BYTES),
+        ] {
+            let mut env = Envelope::new(PROTOCOL_VERSION, wire_name, &()).unwrap();
+            // Non-CBOR payload verifies the relay rejects paused requests from envelope headers alone.
+            env.p = vec![0xff; payload_len];
+            let body = env.encode().unwrap();
+            let frame_len = (FRAME_HEADER_SIZE + body.len()) as u32;
+            let mut wire = Vec::with_capacity(LEN_PREFIX_SIZE + frame_len as usize);
+            wire.extend_from_slice(&frame_len.to_be_bytes());
+            wire.extend_from_slice(&(id_start + offset).to_be_bytes());
+            wire.push(FLAG_SESSION_START);
+            wire.extend_from_slice(&body);
+
+            peer.write_all(&wire).await.unwrap();
+            let rejected = tokio::time::timeout(Duration::from_secs(1), write_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ClientWriteData::Inline(bytes) = &rejected.data else {
+                panic!("pause rejection must use control lane");
+            };
+            let response = decode_frame(bytes).unwrap();
+            assert_eq!(response.id, id_start + offset);
+            assert_eq!(response.t, MessageType::CoreError);
+            assert_eq!(response.v, PROTOCOL_VERSION);
+            let error: CoreError = response.payload().unwrap();
+            assert_eq!(error.kind, CoreErrorKind::InvalidSession);
+            assert!(agent_rx.try_recv().is_err());
+        }
+
+        task.abort();
+    }
+
+    #[test]
+    fn fs_write_file_bulk_exhaustion_bypasses_control_and_fences_shutdown() {
+        use microsandbox_protocol::core::{
+            WORKLOAD_TRANSPORT_CONTROL_BYTES, WORKLOAD_TRANSPORT_CONTROL_FRAMES,
+            WorkloadTransportCredit, WorkloadTransportPosition,
+        };
+        use microsandbox_protocol::fs::{FS_INLINE_MAX_BYTES, FsWriteFileRequest};
+
+        let shared = workload_test_shared(4096, false);
+        let workload = &shared.workload_control;
+        let mut credit = WorkloadTransportCredit {
+            control_bytes: WORKLOAD_TRANSPORT_CONTROL_BYTES,
+            control_frames: WORKLOAD_TRANSPORT_CONTROL_FRAMES,
+            bulk_bytes: 0,
+            bulk_frames: 0,
+        };
+        workload
+            .restore(WorkloadTransportPosition::default(), credit, 0)
+            .unwrap();
+
+        let write_wire = Bytes::from(encoded_message_id(
+            MessageType::FsWriteFile,
+            10,
+            &FsWriteFileRequest {
+                path: "/tmp/blocked.bin".into(),
+                data: vec![0x77; FS_INLINE_MAX_BYTES],
+            },
+        ));
+        let exec_wire = Bytes::from(encoded_message_id(MessageType::ExecRequest, 11, &()));
+        let signal_wire = Bytes::from(encoded_message_id(
+            MessageType::ExecSignal,
+            11,
+            &ExecSignal { signal: 15 },
+        ));
+        let ping_wire = Bytes::from(encoded_message_id(MessageType::Ping, 12, &()));
+        let shutdown_wire = Bytes::from(encoded_message_id(MessageType::Shutdown, 0, &()));
+
+        let mut signal_write = ControlWrite::ordinary(signal_wire.clone(), 11, false);
+        let decoded_signal = decode_frame(&signal_wire).unwrap();
+        signal_write.classify_message_order(11, None, Some(&decoded_signal));
+
+        let mut shutdown_write = ControlWrite::ordinary(shutdown_wire.clone(), 0, false);
+        let decoded_shutdown = decode_frame(&shutdown_wire).unwrap();
+        shutdown_write.classify_message_order(0, None, Some(&decoded_shutdown));
+
+        let mut pending = VecDeque::from([
+            ControlWrite::ordinary(write_wire.clone(), 10, true),
+            ControlWrite::ordinary(exec_wire.clone(), 11, false),
+            signal_write,
+            ControlWrite::ordinary(ping_wire.clone(), 12, false),
+            shutdown_write,
+        ]);
+
+        // ExecRequest, ExecSignal, and Ping must bypass the bulk-blocked FsWriteFile immediately.
+        let first = next_control_write(&mut pending, workload)
+            .unwrap()
+            .expect("ExecRequest must bypass bulk-blocked FsWriteFile");
+        assert_eq!(first.data, exec_wire);
+        let second = next_control_write(&mut pending, workload)
+            .unwrap()
+            .expect("ExecSignal must bypass bulk-blocked FsWriteFile");
+        assert_eq!(second.data, signal_wire);
+        let third = next_control_write(&mut pending, workload)
+            .unwrap()
+            .expect("Ping must bypass bulk-blocked FsWriteFile");
+        assert_eq!(third.data, ping_wire);
+
+        // ShutdownFence must remain fenced behind the blocked FsWriteFile.
+        assert!(
+            next_control_write(&mut pending, workload)
+                .unwrap()
+                .is_none(),
+            "ShutdownFence must not bypass pending FsWriteFile"
+        );
+        assert_eq!(pending.len(), 2);
+
+        // Once bulk credit arrives, FsWriteFile drains before ShutdownFence.
+        credit.bulk_bytes = write_wire.len() as u64;
+        credit.bulk_frames = 1;
+        workload.update_credit(credit).unwrap();
+
+        let fourth = next_control_write(&mut pending, workload)
+            .unwrap()
+            .expect("FsWriteFile should drain once bulk credit is granted");
+        assert_eq!(fourth.data, write_wire);
+        let fifth = next_control_write(&mut pending, workload)
+            .unwrap()
+            .expect("ShutdownFence should drain after FsWriteFile");
+        assert_eq!(fifth.data, shutdown_wire);
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn guarded_relay_admits_inline_fs_and_rejects_unknown_session_start() {
+        use microsandbox_protocol::fs::{FsReadFileRequest, FsWriteFileRequest};
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (reader, mut client) = tokio::io::duplex(512 * 1024);
+            let (mut agent, mut guest) = ControlWriter::new();
+            agent.command_bindings = Some(Arc::new(DeferredCommandBindings {
+                env: [("TOKEN".into(), "deploy".into())].into(),
+                ..Default::default()
+            }));
+            let (write_tx, _responses) = mpsc::unbounded_channel();
+            let (drain_tx, _drain_rx) = mpsc::channel(1);
+            let registry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let task = tokio::spawn(namespace_client_reader_task(
+                0,
+                reader,
+                agent,
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(Mutex::new(HashSet::from([0]))),
+                drain_tx,
+                registry,
+                Arc::new(AtomicU64::new(1)),
+                10,
+                20,
+                write_tx,
+            ));
+
+            let read_wire = encoded_message_id(
+                MessageType::FsReadFile,
+                10,
+                &FsReadFileRequest {
+                    path: "/tmp/a.txt".into(),
+                    max_bytes: 1024,
+                },
+            );
+            client.write_all(&read_wire).await.unwrap();
+            let admitted_read = guest.recv().await.unwrap();
+            assert_eq!(admitted_read.data.as_ref(), read_wire);
+            assert!(!admitted_read.uses_data_credit);
+
+            let write_wire = encoded_message_id(
+                MessageType::FsWriteFile,
+                11,
+                &FsWriteFileRequest {
+                    path: "/tmp/a.txt".into(),
+                    data: b"hello".to_vec(),
+                },
+            );
+            client.write_all(&write_wire).await.unwrap();
+            let admitted_write = guest.recv().await.unwrap();
+            assert_eq!(admitted_write.data.as_ref(), write_wire);
+            assert!(admitted_write.uses_data_credit);
+
+            // An unknown FLAG_SESSION_START opener must disconnect on a guarded relay
+            // without forwarding the opener to the guest (only disconnect cleanup is sent).
+            client
+                .write_all(&packet("core.future.opener", 12, FLAG_SESSION_START))
+                .await
+                .unwrap();
+            task.await.unwrap();
+            let cleanup = decode_frame(&guest.recv().await.unwrap().data).unwrap();
+            assert_eq!(cleanup.t, MessageType::RelayClientDisconnected);
+            assert!(guest.try_recv().is_err());
+        })
+        .await
+        .expect("guarded relay test stalled");
     }
 }

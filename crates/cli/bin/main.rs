@@ -11,7 +11,7 @@ use microsandbox_cli::{
     commands::{
         check, completion, context, image, install, pull, registry,
         sandbox::{self, SandboxCommands},
-        self_cmd, service,
+        secret, self_cmd, service,
         snapshot::{self, SnapshotCommands},
         storage, uninstall, volume,
     },
@@ -43,6 +43,10 @@ const TOP_LEVEL_COMMAND_GROUPS: &[CommandGroup] = &[
     CommandGroup {
         heading: "Services",
         commands: &["service"],
+    },
+    CommandGroup {
+        heading: "Security",
+        commands: &["secret"],
     },
     CommandGroup {
         heading: "Installation",
@@ -150,6 +154,10 @@ enum Commands {
 
     /// Manage registry credentials.
     Registry(registry::RegistryArgs),
+
+    /// Manage host-side secrets.
+    #[command(visible_alias = "secrets")]
+    Secret(secret::SecretArgs),
 
     /// Connect to a sandbox over SSH.
     #[cfg(feature = "ssh")]
@@ -798,7 +806,8 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         header_fields: Some(cfg!(feature = "net")),
         protocols: vec![2, 1],
         required_restore_backing: true,
-        tcp_accept_queue_size: true,
+        tcp_accept_queue_size: cfg!(feature = "net"),
+        tcp_nagle: cfg!(feature = "net"),
         max_inbound_tcp_connections: cfg!(feature = "net"),
         http_deny_message: cfg!(feature = "net"),
         http_deny_json: cfg!(feature = "net"),
@@ -853,7 +862,7 @@ fn run_async_command_anyhow(
         if !is_backend_independent_command(&command) {
             // Resolve once before dispatch so an invalid selection fails before any
             // command can touch a local catalog or contact a remote provider.
-            let backend = microsandbox::context::resolve_cli_context(selected)?;
+            let backend = microsandbox::context::resolve_cli_context_async(selected).await?;
             if requires_current_catalog(&command)
                 && let Some(local) = backend.as_local()
             {
@@ -881,6 +890,7 @@ fn run_async_command_anyhow(
             Commands::Load(args) => image::run_load(args).await,
             Commands::Save(args) => image::run_save(args).await,
             Commands::Registry(args) => registry::run(args).await,
+            Commands::Secret(args) => secret::run(args).await,
             #[cfg(feature = "ssh")]
             Commands::Ssh(args) => microsandbox_cli::commands::ssh::run(args).await,
             Commands::Images(args) => image::run_list(args).await,
@@ -967,6 +977,7 @@ fn supports_destination_selector(command: &Commands) -> bool {
 fn is_backend_independent_command(command: &Commands) -> bool {
     match command {
         Commands::Context(args) => args.command.is_some(),
+        Commands::Secret(args) => !matches!(args.command, secret::SecretCommands::Migrate(_)),
         Commands::SchemaBaseline(_)
         | Commands::Check { .. }
         | Commands::Doctor(_)
@@ -1254,6 +1265,12 @@ mod command_tests {
             Cli::try_parse_from(["msb", "completion", "bash"])
                 .unwrap()
                 .command,
+            Cli::try_parse_from(["msb", "secret", "set", "proxy/production"])
+                .unwrap()
+                .command,
+            Cli::try_parse_from(["msb", "secret", "remove", "proxy/production"])
+                .unwrap()
+                .command,
         ];
 
         for command in &maintenance_commands {
@@ -1262,8 +1279,11 @@ mod command_tests {
 
         let context = Cli::try_parse_from(["msb", "context"]).unwrap();
         let create = Cli::try_parse_from(["msb", "create", "alpine:3.19"]).unwrap();
+        let secret_migrate =
+            Cli::try_parse_from(["msb", "secret", "migrate", "--dry-run"]).unwrap();
         assert!(!is_backend_independent_command(&context.command));
         assert!(!is_backend_independent_command(&create.command));
+        assert!(!is_backend_independent_command(&secret_migrate.command));
     }
 
     #[test]

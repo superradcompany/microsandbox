@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -112,6 +113,16 @@ type ModifyOptions struct {
 
 	// SecretsRemove removes secrets by name.
 	SecretsRemove []string
+
+	// Mounts adds mounts, keyed by guest path. A mount at a guest path that
+	// already has one replaces it. Named volumes must already exist, and
+	// owned mounts cannot be added. Mount changes take effect on the next
+	// start.
+	Mounts map[string]MountConfig
+
+	// MountsRemove removes mounts by guest path. Takes effect on the next
+	// start.
+	MountsRemove []string
 
 	// Ports adds or updates mappings without changing other host endpoints.
 	Ports []PortBinding
@@ -240,6 +251,10 @@ type ResourceResizeStatus struct {
 // Modify plans or applies a sandbox modification on this live sandbox.
 // With DryRun the plan is computed without applying anything.
 func (s *Sandbox) Modify(ctx context.Context, opts ModifyOptions) (*SandboxModificationPlan, error) {
+	opts, err := s.prepareModifyMounts(opts)
+	if err != nil {
+		return nil, err
+	}
 	if err := requireModifyCapabilities(opts); err != nil {
 		return nil, err
 	}
@@ -348,6 +363,34 @@ type modifyPatch struct {
 	Workdir         *string        `json:"workdir,omitempty"`
 	Secrets         []modifySecret `json:"secrets,omitempty"`
 	SecretsRemove   []string       `json:"secrets_remove,omitempty"`
+	Mounts          []modifyMount  `json:"mounts,omitempty"`
+	MountsRemove    []string       `json:"mounts_remove,omitempty"`
+}
+
+// modifyMount mirrors the core VolumeMount serde shape, tagged on "type"
+// ("Bind", "Named", "Tmpfs", or "DiskImage"), not the flat create-time spec.
+type modifyMount struct {
+	Type               string             `json:"type"`
+	Host               string             `json:"host,omitempty"`
+	Name               string             `json:"name,omitempty"`
+	Guest              string             `json:"guest"`
+	Format             string             `json:"format,omitempty"`
+	Fstype             string             `json:"fstype,omitempty"`
+	SizeMiB            uint32             `json:"size_mib,omitempty"`
+	QuotaMiB           uint32             `json:"quota_mib,omitempty"`
+	StatVirtualization string             `json:"stat_virtualization,omitempty"`
+	HostPermissions    string             `json:"host_permissions,omitempty"`
+	Options            modifyMountOptions `json:"options"`
+}
+
+// modifyMountOptions mirrors the core MountOptions serde shape.
+type modifyMountOptions struct {
+	Readonly    bool    `json:"readonly"`
+	Noexec      bool    `json:"noexec"`
+	Nosuid      bool    `json:"nosuid"`
+	Nodev       bool    `json:"nodev"`
+	OverrideUID *uint32 `json:"override_uid,omitempty"`
+	OverrideGID *uint32 `json:"override_gid,omitempty"`
 }
 
 // modifySecret mirrors the core SecretModificationPatch serde shape. Value is
@@ -435,6 +478,14 @@ func buildModifyRequestJSON(opts ModifyOptions) (string, error) {
 		}
 		patch.Secrets = append(patch.Secrets, entry)
 	}
+	patch.MountsRemove = opts.MountsRemove
+	for _, guest := range sortedKeys(opts.Mounts) {
+		entry, err := buildModifyMount(guest, opts.Mounts[guest])
+		if err != nil {
+			return "", err
+		}
+		patch.Mounts = append(patch.Mounts, entry)
+	}
 
 	raw, err := json.Marshal(modifyRequest{
 		Patch:  patch,
@@ -506,6 +557,223 @@ func buildModifySecret(name string, spec SecretModifySpec) (modifySecret, error)
 		}
 	}
 	return entry, nil
+}
+
+// buildModifyMount converts one MountConfig into the core VolumeMount shape.
+// Modify never provisions volumes, so a named mount that carries creation
+// settings is refused rather than silently losing them.
+func buildModifyMount(guest string, mount MountConfig) (modifyMount, error) {
+	kind, err := modifyMountKind(mount)
+	if err != nil {
+		return modifyMount{}, fmt.Errorf("mount %q: %w", guest, err)
+	}
+
+	entry := modifyMount{
+		Guest: guest,
+		Options: modifyMountOptions{
+			Readonly: mount.Readonly,
+			Noexec:   mount.Noexec,
+			Nosuid:   mount.Nosuid,
+			Nodev:    mount.Nodev,
+		},
+	}
+	if mount.Owner != nil {
+		uid, gid := mount.Owner.UID, mount.Owner.GID
+		entry.Options.OverrideUID, entry.Options.OverrideGID = &uid, &gid
+	}
+
+	switch kind {
+	case MountKindBind:
+		entry.Type, entry.Host, entry.QuotaMiB = "Bind", mount.Bind, mount.QuotaMiB
+		entry.StatVirtualization = string(mount.StatVirtualization)
+		entry.HostPermissions = string(mount.HostPermissions)
+	case MountKindNamed:
+		if err := validateNamedModifyMount(guest, mount); err != nil {
+			return modifyMount{}, err
+		}
+		entry.Type, entry.Name = "Named", mount.Named
+		entry.StatVirtualization = string(mount.StatVirtualization)
+		entry.HostPermissions = string(mount.HostPermissions)
+	case MountKindTmpfs:
+		entry.Type, entry.SizeMiB = "Tmpfs", mount.SizeMiB
+	case MountKindDisk:
+		entry.Type, entry.Host, entry.Fstype = "DiskImage", mount.Disk, mount.Fstype
+		format, err := diskImageFormat(mount.Format, mount.Disk)
+		if err != nil {
+			return modifyMount{}, fmt.Errorf("mount %q: %w", guest, err)
+		}
+		entry.Format = format
+	case MountKindOwned:
+		return modifyMount{}, fmt.Errorf("mount %q: owned volumes are created with the sandbox", guest)
+	default:
+		return modifyMount{}, fmt.Errorf("mount %q: modify supports bind, named, tmpfs, and disk mounts", guest)
+	}
+
+	if bad := inapplicableMountOptions(mount, kind); len(bad) > 0 {
+		return modifyMount{}, fmt.Errorf("mount %q: %s not valid for this kind of mount", guest, strings.Join(bad, ", "))
+	}
+	return entry, nil
+}
+
+// modifyMountKind accepts the same mount source fields used by create.
+func modifyMountKind(mount MountConfig) (MountKind, error) {
+	sources := []struct {
+		kind MountKind
+		set  bool
+	}{
+		{MountKindBind, mount.Bind != ""},
+		{MountKindNamed, mount.Named != ""},
+		{MountKindTmpfs, mount.Tmpfs},
+		{MountKindDisk, mount.Disk != ""},
+		{MountKindOwned, mount.Owned != ""},
+	}
+
+	var kind MountKind
+	for _, source := range sources {
+		if !source.set {
+			continue
+		}
+		if kind != 0 || (mount.Kind() != 0 && mount.Kind() != source.kind) {
+			return 0, fmt.Errorf("mount must specify exactly one source")
+		}
+		kind = source.kind
+	}
+	if kind == 0 {
+		switch mount.Kind() {
+		case MountKindBind:
+			return 0, fmt.Errorf("bind host path is empty")
+		case MountKindNamed:
+			return 0, fmt.Errorf("named volume name is empty")
+		case MountKindDisk:
+			return 0, fmt.Errorf("disk image path is empty")
+		case MountKindOwned:
+			return MountKindOwned, nil
+		default:
+			return 0, fmt.Errorf("mount must specify exactly one source")
+		}
+	}
+	return kind, nil
+}
+
+// validateNamedModifyMount accepts the mode and kind spellings the native
+// library accepts, then refuses any that would create or configure the volume.
+func validateNamedModifyMount(guest string, mount MountConfig) error {
+	switch mount.NamedMode {
+	case "", NamedVolumeExisting, NamedVolumeEnsureExists, "ensure_exists", NamedVolumeCreate:
+	default:
+		return fmt.Errorf("mount %q: invalid named volume mode %q", guest, mount.NamedMode)
+	}
+	switch mount.NamedKind {
+	case "", VolumeKindDir, "directory", VolumeKindDisk:
+	default:
+		return fmt.Errorf("mount %q: invalid named volume kind %q", guest, mount.NamedKind)
+	}
+
+	configures := mount.NamedMode == NamedVolumeCreate || mount.NamedKind == VolumeKindDisk ||
+		mount.SizeMiB != 0 || mount.QuotaMiB != 0
+	if configures {
+		return fmt.Errorf("mount %q: modify does not create or configure named volumes; create the volume first", guest)
+	}
+	return nil
+}
+
+// inapplicableMountOptions lists settings unsupported by the mount kind.
+func inapplicableMountOptions(mount MountConfig, kind MountKind) []string {
+	virtiofs := kind == MountKindBind || kind == MountKindNamed
+	var bad []string
+	add := func(set bool, name string) {
+		if set {
+			bad = append(bad, name)
+		}
+	}
+	add(mount.QuotaMiB != 0 && !virtiofs, "QuotaMiB")
+	add(mount.SizeMiB != 0 && kind != MountKindTmpfs && kind != MountKindNamed, "SizeMiB")
+	add((mount.NamedMode != "" || mount.NamedKind != "") && kind != MountKindNamed, "NamedMode/NamedKind")
+	add(mount.Format != "" && kind != MountKindDisk, "Format")
+	add(mount.Fstype != "" && kind != MountKindDisk, "Fstype")
+	add(mount.StatVirtualization != "" && !virtiofs, "StatVirtualization")
+	add(mount.HostPermissions != "" && !virtiofs, "HostPermissions")
+	add(mount.Owner != nil && !virtiofs, "Owner")
+	return bad
+}
+
+// diskImageFormat returns the core format name. With no explicit format it is
+// inferred from the file extension as the core builder does: case-sensitive,
+// ".qcow2" and ".vmdk" only, anything else (including a bare dotfile such as
+// ".qcow2") raw. An explicit format must be raw, qcow2, or vmdk.
+func diskImageFormat(format, host string) (string, error) {
+	if format == "" {
+		format = "raw"
+		if base := filepath.Base(host); filepath.Ext(base) != base {
+			switch ext := filepath.Ext(base); ext {
+			case ".qcow2", ".vmdk":
+				format = strings.TrimPrefix(ext, ".")
+			}
+		}
+	}
+	switch format {
+	case "raw":
+		return "Raw", nil
+	case "qcow2":
+		return "Qcow2", nil
+	case "vmdk":
+		return "Vmdk", nil
+	default:
+		return "", fmt.Errorf("unknown disk image format: %s", format)
+	}
+}
+
+// prepareModifyMounts is the mount step shared by Modify and
+// ModifyWithResizeTracking: it refuses mount changes this sandbox's native
+// library would ignore, then anchors their host paths. Options without mount
+// changes are returned unchanged.
+func (s *Sandbox) prepareModifyMounts(opts ModifyOptions) (ModifyOptions, error) {
+	if err := checkModifyMounts(opts, s.inner.Library().ModifyMountsSupported); err != nil {
+		return opts, err
+	}
+	return anchorModifyMounts(opts, s.ContextKind())
+}
+
+// anchorModifyMounts makes relative bind and disk paths absolute before the
+// native call runs on another goroutine, so a later working-directory change
+// cannot select another host path. Only local backends read them on this host.
+func anchorModifyMounts(opts ModifyOptions, kind ContextKind) (ModifyOptions, error) {
+	if kind != ContextLocal || len(opts.Mounts) == 0 {
+		return opts, nil
+	}
+	mounts := make(map[string]MountConfig, len(opts.Mounts))
+	var cwd string
+	for guest, mount := range opts.Mounts {
+		for _, hostPath := range []*string{&mount.Bind, &mount.Disk} {
+			abs, err := localHostPath(*hostPath, &cwd)
+			if err != nil {
+				return opts, fmt.Errorf("microsandbox: resolve host path %q for mount %q: %w", *hostPath, guest, err)
+			}
+			*hostPath = abs
+		}
+		mounts[guest] = mount
+	}
+	opts.Mounts = mounts
+	return opts, nil
+}
+
+// checkModifyMounts rejects mount changes when the sandbox's native library
+// predates the patch fields and would silently ignore them.
+func checkModifyMounts(opts ModifyOptions, supports func() (bool, error)) error {
+	if len(opts.Mounts) == 0 && len(opts.MountsRemove) == 0 {
+		return nil
+	}
+	supported, err := supports()
+	if err != nil {
+		return wrapFFI(err)
+	}
+	if !supported {
+		return wrapFFI(&ffi.Error{
+			Kind:    ffi.KindUnsupportedOperation,
+			Message: "native SDK does not support modifying mounts; update the native SDK",
+		})
+	}
+	return nil
 }
 
 func parseModificationPlan(raw string) (*SandboxModificationPlan, error) {

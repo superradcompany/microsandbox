@@ -16,8 +16,10 @@
 pub(crate) mod backend;
 mod dns;
 pub(crate) mod layers;
-mod persistence;
+mod network;
+pub(crate) mod persistence;
 mod registry;
+mod secrets;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -225,6 +227,14 @@ pub struct GlobalConfig {
     /// Host-owned DNS settings.
     #[config_patch(nested)]
     pub dns: HostDnsConfig,
+
+    /// Host-owned network settings.
+    #[config_patch(nested)]
+    pub network: HostNetworkConfig,
+
+    /// Host-owned secret-store settings.
+    #[config_patch(nested)]
+    pub secrets: HostSecretsConfig,
 }
 
 /// Compatibility alias for the backend-owned global configuration.
@@ -905,6 +915,7 @@ fn resolve_default_home() -> PathBuf {
 
 pub use backend::{BackendContext, ContextProfile};
 pub use dns::{HostDnsConfig, HostDnsConfigPatch};
+pub use network::{HostNetworkConfig, HostNetworkConfigPatch, HostTcpConfig, HostTcpConfigPatch};
 pub(crate) use registry::RegistrySettingsPatch;
 pub use registry::{
     RegistriesConfig, RegistriesConfigPatch, RegistryAuthEntry, RegistryConfig,
@@ -914,6 +925,7 @@ pub use registry::{
 
 pub(crate) use runtime_paths::sdk_packaged_msb_path;
 pub use runtime_paths::set_sdk_packaged_msb_path;
+pub use secrets::{HostSecretsConfig, HostSecretsConfigPatch};
 
 //--------------------------------------------------------------------------------------------------
 // Tests
@@ -1015,7 +1027,9 @@ mod tests {
             "ssh": {"inactivity_timeout_secs": 45},
             "metrics": {"capacity": 128},
             "snapshots": {"max_filesystem_state_mib": 64, "copy_files": true},
-            "dns": {"nameservers": ["9.9.9.9", "2620:fe::fe"]}
+            "dns": {"nameservers": ["9.9.9.9", "2620:fe::fe"]},
+            "network": {"tcp": {"nagle": true}},
+            "secrets": {"store": "file"}
         });
         let mut previous = expected.clone();
         previous["allowed_backends"] = serde_json::json!(["local", "cloud"]);

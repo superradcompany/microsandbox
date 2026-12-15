@@ -12,6 +12,20 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Bytes per on-disk position: a generation and an offset, both u64 LE.
+const POSITION_BYTES: usize = 16;
+
+/// The legacy reader only accepts standard base64. The prefix makes it
+/// reject a cursor that requires reading a rotated runtime log.
+const ROTATED_RUNTIME_PREFIX: &str = "v2:";
+
+/// Index of runtime.log in streams that include system logs.
+const RUNTIME_POSITION_INDEX: usize = 1;
+
+//--------------------------------------------------------------------------------------------------
 // FilePosition
 //--------------------------------------------------------------------------------------------------
 
@@ -23,6 +37,17 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 pub(super) struct FilePosition {
     pub(super) generation: u64,
     pub(super) offset: u64,
+    pub(super) rotated_runtime: bool,
+}
+
+impl FilePosition {
+    pub(super) fn new(generation: u64, offset: u64) -> Self {
+        Self {
+            generation,
+            offset,
+            rotated_runtime: false,
+        }
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -38,15 +63,12 @@ pub(super) struct FilePosition {
 /// Treat the inner data as opaque; round-trip the value via
 /// [`Display`](std::fmt::Display) (or
 /// [`to_string`](std::string::ToString::to_string)) and
-/// [`str::parse`] for persistence or transport.
+/// [`str::parse`] for persistence or transport. A cursor into a
+/// rotated runtime log requires an SDK that supports runtime log rotation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct LogCursor {
     pub(super) positions: Vec<FilePosition>,
 }
-
-/// Bytes per [`FilePosition`] on the wire (`generation` u64 LE +
-/// `offset` u64 LE).
-const POSITION_BYTES: usize = 8 + 8;
 
 impl LogCursor {
     /// Empty cursor — used as the initial state for a stream that
@@ -66,7 +88,10 @@ impl LogCursor {
 
     #[allow(dead_code)] // used by SDK bindings.
     pub(crate) fn runtime(&self) -> u64 {
-        self.positions.get(1).map(|p| p.offset).unwrap_or(0)
+        self.positions
+            .get(RUNTIME_POSITION_INDEX)
+            .map(|p| p.offset)
+            .unwrap_or(0)
     }
 
     #[allow(dead_code)] // used by SDK bindings.
@@ -85,6 +110,13 @@ impl std::fmt::Display for LogCursor {
             buf[off..off + 8].copy_from_slice(&pos.generation.to_le_bytes());
             buf[off + 8..off + 16].copy_from_slice(&pos.offset.to_le_bytes());
         }
+        if self
+            .positions
+            .get(RUNTIME_POSITION_INDEX)
+            .is_some_and(|position| position.rotated_runtime)
+        {
+            f.write_str(ROTATED_RUNTIME_PREFIX)?;
+        }
         f.write_str(&BASE64.encode(buf))
     }
 }
@@ -93,8 +125,10 @@ impl std::str::FromStr for LogCursor {
     type Err = LogCursorParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let rotated_runtime = s.strip_prefix(ROTATED_RUNTIME_PREFIX);
+        let encoded = rotated_runtime.unwrap_or(s);
         let bytes = BASE64
-            .decode(s.as_bytes())
+            .decode(encoded.as_bytes())
             .map_err(|_| LogCursorParseError::BadBase64)?;
         if bytes.is_empty() {
             return Err(LogCursorParseError::WrongLength(0));
@@ -107,10 +141,16 @@ impl std::str::FromStr for LogCursor {
         let mut positions = Vec::with_capacity(count);
         for i in 0..count {
             let off = 1 + i * POSITION_BYTES;
-            positions.push(FilePosition {
-                generation: u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()),
-                offset: u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap()),
-            });
+            positions.push(FilePosition::new(
+                u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap()),
+            ));
+        }
+        if rotated_runtime.is_some() {
+            let position = positions
+                .get_mut(RUNTIME_POSITION_INDEX)
+                .ok_or(LogCursorParseError::WrongLength(bytes.len()))?;
+            position.rotated_runtime = true;
         }
         Ok(Self { positions })
     }
@@ -144,18 +184,9 @@ mod tests {
     fn round_trip_three_positions() {
         let c = LogCursor {
             positions: vec![
-                FilePosition {
-                    generation: 0xdead_beef_1234_5678,
-                    offset: 42,
-                },
-                FilePosition {
-                    generation: 0,
-                    offset: 100,
-                },
-                FilePosition {
-                    generation: 0,
-                    offset: 200,
-                },
+                FilePosition::new(0xdead_beef_1234_5678, 42),
+                FilePosition::new(0, 100),
+                FilePosition::new(0, 200),
             ],
         };
         let s = c.to_string();
@@ -174,10 +205,7 @@ mod tests {
     #[test]
     fn round_trip_single_position() {
         let c = LogCursor {
-            positions: vec![FilePosition {
-                generation: 42,
-                offset: 100,
-            }],
+            positions: vec![FilePosition::new(42, 100)],
         };
         let s = c.to_string();
         let parsed: LogCursor = s.parse().unwrap();
@@ -211,10 +239,7 @@ mod tests {
         assert_eq!(c.kernel(), 0);
 
         let c = LogCursor {
-            positions: vec![FilePosition {
-                generation: 5,
-                offset: 9,
-            }],
+            positions: vec![FilePosition::new(5, 9)],
         };
         assert_eq!(c.exec(), (5, 9));
         assert_eq!(c.runtime(), 0);

@@ -5,15 +5,15 @@ description: Create snapshots, fork sandboxes, and restore snapshots with the Go
 keywords: ["Go SDK", "Go snapshots", "microsandbox snapshots"]
 ---
 
-<Tooltip tip="Cloud supports disk capture from stopped persistent sandboxes, lookup, listing, removal, and restore. Live capture, full snapshots, groups, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Cloud supports disk snapshot groups, live disk capture on persistent sandboxes, lookup, listing, removal, and restore. Full snapshots, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 See the [snapshot guide](/sandboxes/snapshots) for workflows and examples.
 
-Use snapshot objects or references on cloud. Local operations also accept a group head, `group:member`, or artifact path.
+Use snapshot objects, group names, `group:member` selectors, or managed IDs on cloud. Local operations also accept artifact paths.
 
 <span id="group-lifecycle-and-08-migration" />
 
-Use `provider.Snapshots().Get(ctx, name)` for a history and `provider.Checkpoints().Get(ctx, id)` for one checkpoint. A `*Snapshot` now represents a history. Code that previously used that type for an artifact should use `*Checkpoint`. Package-level artifact helpers such as `GetSnapshot` return a `*Checkpoint`. Both collections retain the selected provider. Cloud supports individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID. An explicit host-volume path restore selects the contents currently at that path.
+Use `provider.Snapshots().Get(ctx, name)` for a history and `provider.Checkpoints().Get(ctx, id)` for one checkpoint. A `*Snapshot` now represents a history. Code that previously used that type for an artifact should use `*Checkpoint`. Package-level artifact helpers such as `GetSnapshot` return a `*Checkpoint`. Both collections retain the selected provider. Cloud supports disk snapshot groups and individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID or a `group:member` selector. An explicit host-volume path restore selects the contents currently at that path.
 
 ## Sandbox capture
 
@@ -54,7 +54,7 @@ if err != nil { return err }
 
 </Accordion>
 
-Artifact helpers formerly owned by `Snapshot` are now accessed through `Checkpoint`. Existing `Checkpoint`, builder, archive, ID, and verification type names remain; this public object rename does not rewrite persisted artifact IDs. Retained artifact helpers below also cover supported cloud workflows, where local group operations return unsupported.
+Artifact helpers formerly owned by `Snapshot` are now accessed through `Checkpoint`. Existing `Checkpoint`, builder, archive, ID, and verification type names remain; this public object rename does not rewrite persisted artifact IDs. Retained artifact helpers below also cover supported cloud workflows.
 
 ## Snapshot group methods
 
@@ -75,7 +75,7 @@ Open an existing local history directory, including groups captured or imported 
 func (s *Snapshots) Get(ctx context.Context, name string) (*SnapshotGroup, error)
 ```
 
-Open a named local history, including a headless group. Group operations on cloud return unsupported.
+Open a named history, including a headless group.
 
 <span id="group-list" />
 
@@ -229,7 +229,7 @@ A successful return confirms publication and catalog completion. Warnings descri
 func (g *SnapshotGroup) Inspect(ctx context.Context) (*SnapshotGroupInfo, error)
 ```
 
-Returns the group's name, backend path, optional head, member count and optional saved source binding. Head and count come from one protected metadata read. Field names include `CheckpointCount`, `Source.RecordedName`, `Source.CurrentName`, `Source.DatabaseUUID`, `Source.SandboxID`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox` or `different_catalog`. Saved and current names distinguish renames; identity is the catalog UUID plus sandbox row ID, so deleting and recreating the same name does not rebind the group.
+Returns the group's name, optional backend path (`nil` on cloud), optional head, member count, and optional saved source binding. Head and count come from one protected metadata read. Field names include `CheckpointCount`, `Source.RecordedName`, `Source.CurrentName`, optional `Source.DatabaseUUID`, and optional `Source.SandboxID`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox`, or `different_catalog`. Saved and current names distinguish renames; deleting and recreating a sandbox with the same name does not rebind the group.
 
 Source availability is observed separately from group metadata and is not a guarantee of later capture readiness. Inspection does not change the selected head or create a missing catalog identity. Invalid metadata and database failures remain errors, rather than being reported as unbound. Obtain a member with `GetCheckpoint` for its immutable metadata.
 
@@ -864,7 +864,7 @@ func SnapshotGroupHead(ctx context.Context, group string) (*string, error)
 func SetSnapshotGroupHead(ctx context.Context, group, id string) (*SnapshotHeadUpdate, error)
 ```
 
-Read the selected ID from a local group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
+Read the selected ID from a group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
 
 <span id="snapshot-groups" />
 
@@ -885,7 +885,7 @@ With divergent tips, the existing head stays selected; a new group has no head. 
 
 ## Sandbox methods
 
-Snapshots are taken from a resource returned by [`GetSandbox`](/sdk/go/sandbox#m-getsandbox). Local disk capture also supports a running or paused sandbox. Cloud requires a stopped persistent source.
+Snapshots are taken from a resource returned by [`GetSandbox`](/sdk/go/sandbox#m-getsandbox). Local disk capture supports running, paused, stopped, or crashed sandboxes. Cloud supports disk capture from running or stopped persistent sandboxes.
 
 ```go
 _ = sb.Stop(ctx)
@@ -901,10 +901,10 @@ snap, err := h.Checkpoint(ctx, "deps")
 #### <span className="msb-recv">h.</span><span className="msb-hn">Checkpoint()</span>
 
 ```go
-func (h *Sandbox) Snapshot(ctx context.Context, name string) (*Checkpoint, error)
+func (h *Sandbox) Checkpoint(ctx context.Context, name string) (*Checkpoint, error)
 ```
 
-Snapshot this sandbox into its default group with the given member name. Local live disk captures preserve the source's running or paused state. Cloud requires a stopped persistent source. Use the returned artifact path or `sandbox:member` to open it later.
+Snapshot this sandbox into its default group with the given member name. Live disk captures preserve a running source's state. Cloud requires a persistent source sandbox. Use the returned reference or `group:member` to open it later.
 
 <p className="msb-label">Parameters</p>
 
@@ -1316,7 +1316,7 @@ Control retrieval of the snapshot's recorded image digest. The default `if-missi
 func WithRestoreProxy(proxy *OutboundProxy) RestoreOption
 ```
 
-Select the destination host proxy before disk boot or full-memory resume. This preserves the captured guest interface and does not inject guest trust material. SOCKS5 passwords use destination environment references; resolved passwords are not saved in snapshot configuration. Older native bindings missing this capability reject explicit use before dispatch.
+Select the destination host proxy before disk boot or full-memory resume. This preserves the captured guest interface and does not inject guest trust material. HTTP CONNECT and SOCKS5 passwords use destination host environment or host secret-store references; resolved passwords are not saved in snapshot configuration. Older native bindings missing this capability reject explicit use before dispatch.
 
 #### WithRestoreHostname
 
@@ -1425,6 +1425,37 @@ func WithAllowMissingResources() RestoreOption
 
 Allow unavailable external filesystems or additional disks. Full restore records warnings; root and owned storage remain required. Disabled by default. This does not relax validation of supplied mappings.
 
+#### <span className="msb-hn">WithRestoreNetwork()</span>
+
+```go
+func WithRestoreNetwork(network RestoreNetworkOptions) RestoreOption
+
+type RestoreNetworkOptions struct {
+    Policy              *NetworkConfig
+    MaxTCPConnections   *uint
+    MaxUDPConnections   *uint
+    DNSRebindProtection *bool
+}
+```
+
+Set destination network overrides in one scope. `RestoreNetworkOptions` holds only the settings a restore can change. Nil fields leave the matching setting unchanged. `WithRestoreNetworkPolicy`, `WithRestoreMaxTCPConnections`, `WithRestoreMaxUDPConnections` and the matching `RestoreConfig` fields set the same values.
+
+The DNS rebind protection override is available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot. An explicit override requires a native Go library that supports it.
+
+<Accordion title="Example">
+
+```go
+disabled := false
+child, err := m.RestoreSandbox(ctx, "api:baseline", "api-restored",
+    m.WithRestoreNetwork(m.RestoreNetworkOptions{
+        Policy:              m.NetworkPolicy.FromProfiles(m.NetworkProfilePublic, m.NetworkProfilePrivate),
+        DNSRebindProtection: &disabled,
+    }),
+)
+```
+
+</Accordion>
+
 
 <span id="disk-maintenance-and-incremental-export" />
 
@@ -1499,10 +1530,10 @@ Stable opaque snapshot identity
 #### <span className="msb-recv">s.</span><span className="msb-hn">Path()</span>
 
 ```go
-func (s *Checkpoint) Path() string
+func (s *Checkpoint) Path() (string, error)
 ```
 
-Local artifact directory; panics on cloud
+Local artifact directory; remote snapshots return an unsupported-operation error
 
 #### <span className="msb-recv">s.</span><span className="msb-hn">Reference()</span>
 
@@ -1595,10 +1626,10 @@ Stable opaque snapshot identity
 #### <span className="msb-recv">h.</span><span className="msb-hn">Path()</span>
 
 ```go
-func (h *Checkpoint) Path() string
+func (h *Checkpoint) Path() (string, error)
 ```
 
-Local artifact directory; panics on cloud
+Local artifact directory; remote snapshots return an unsupported-operation error
 
 [`Digest()`](#h-digest): Manifest digest.
 
@@ -1658,7 +1689,7 @@ Destination snapshot group; defaults to the source sandbox's name
 
 `string`
 
-Name of the source sandbox; local disk capture supports running, paused, stopped, and crashed sources. Cloud requires a stopped persistent source
+Name of the source sandbox; local disk capture supports running, paused, stopped, and crashed sources. Cloud supports running or stopped persistent sources.
 
 #### <span className="msb-hn">DestDir</span>
 
@@ -1688,7 +1719,7 @@ Record content hashes so [`Verify`](#s-verify) can recompute them later
 
 `bool`
 
-Local-only when `true`: include memory and execution state from a running or paused source. With `false`, local disk capture supports running, paused, stopped, or crashed sources. Cloud requires `false` and a stopped persistent source
+Local-only when `true`: include memory and execution state from a running or paused source. With `false`, local disk capture supports running, paused, stopped, or crashed sources, and cloud supports running or stopped persistent sources.
 
 #### <span className="msb-hn">GuestFlush</span>
 

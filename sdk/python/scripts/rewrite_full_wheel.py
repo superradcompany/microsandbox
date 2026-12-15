@@ -8,10 +8,11 @@ import io
 import zipfile
 from pathlib import Path
 
-from stage_distributions import VERSION, full_wrapper_files
+from stage_distributions import WHEEL_VERSION, cargo_to_pep440, full_wrapper_files
 
 
-def rewrite(path):
+def rewrite(path, *, version=None):
+    wheel_version = WHEEL_VERSION if version is None else cargo_to_pep440(version)
     with zipfile.ZipFile(path) as archive:
         entries = {
             entry.filename: (entry, archive.read(entry.filename)) for entry in archive.infolist()
@@ -31,7 +32,7 @@ def rewrite(path):
     entry, content = entries[metadata]
     text = content.decode()
     header, separator, body = text.partition("\n\n")
-    dependency = f"Requires-Dist: microsandbox-core=={VERSION}"
+    dependency = f"Requires-Dist: microsandbox-core=={wheel_version}"
     if dependency not in header:
         header += "\n" + dependency
     entries[metadata] = entry, (header + separator + body).encode()

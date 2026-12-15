@@ -29,6 +29,25 @@ pub(in crate::checkpoint) struct ConfigurationHome {
     _target: Guard,
 }
 
+#[derive(Clone, Copy)]
+enum Scope {
+    Migration,
+    Storage,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl Scope {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Migration => "migration destination namespace",
+            Self::Storage => "storage namespace",
+        }
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
@@ -44,7 +63,7 @@ pub(super) fn acquire(
     }
     let mut parents = vec![sandbox.to_path_buf(), runtime.to_path_buf()];
     for name in [".storage-migration", "owned-disks"] {
-        optional_parent(&sandbox.join(name), &mut parents)?;
+        optional_parent(&sandbox.join(name), &mut parents, Scope::Migration)?;
     }
     if !bindings.owned_disks.is_empty() {
         parents.push(sandbox.join("owned-volumes"));
@@ -55,19 +74,23 @@ pub(super) fn acquire(
             return Err("owned disk has an invalid namespace identity".into());
         }
         parents.push(sandbox.join("owned-volumes").join(&disk.id));
-        optional_parent(&sandbox.join("owned-disks").join(&disk.id), &mut parents)?;
+        optional_parent(
+            &sandbox.join("owned-disks").join(&disk.id),
+            &mut parents,
+            Scope::Migration,
+        )?;
     }
 
-    acquire_parents(parents, execution, true)
+    acquire_parents_with_scope(parents, execution, true, Scope::Migration)
 }
 
 /// A configured storage home may itself be an administrator-selected alias.
 /// Check its lexical ancestry and pin the canonical directory for publication.
 #[cfg(any(windows, feature = "net", feature = "client"))]
 pub(in crate::checkpoint) fn configuration_home(home: &Path) -> Result<ConfigurationHome, String> {
-    let lexical = acquire_parents(vec![home.to_owned()], true, false)?;
-    let path = fs::canonicalize(home).map_err(|e| failure(home, &e))?;
-    let target = acquire_parents(vec![path.clone()], true, true)?;
+    let lexical = acquire_parents_with_scope(vec![home.to_owned()], true, false, Scope::Storage)?;
+    let path = fs::canonicalize(home).map_err(|e| failure(Scope::Storage, home, &e))?;
+    let target = acquire_parents_with_scope(vec![path.clone()], true, true, Scope::Storage)?;
     Ok(ConfigurationHome {
         path,
         _lexical: lexical,
@@ -83,12 +106,13 @@ pub(in crate::checkpoint) fn windows_catalog_scope(catalog: &Path) -> Result<Str
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
 
-    let absolute = std::path::absolute(catalog).map_err(|e| failure(catalog, &e))?;
+    let absolute =
+        std::path::absolute(catalog).map_err(|e| failure(Scope::Storage, catalog, &e))?;
     let mut chain = absolute.ancestors().collect::<Vec<_>>();
     chain.reverse();
     let pins = chain
         .into_iter()
-        .map(|path| open_directory(path, true))
+        .map(|path| open_directory(path, true, Scope::Storage))
         .collect::<Result<Vec<_>, _>>()?;
     let [.., home, directory] = pins.as_slice() else {
         return Err("TLS storage has no owning home directory".into());
@@ -116,7 +140,7 @@ pub(in crate::checkpoint) fn windows_catalog_scope(catalog: &Path) -> Result<Str
         .ok_or("shared TLS storage requires stable local Windows volume and folder identities")?;
     let identity = |file| {
         let (_, high, low) = super::super::memory_cache::windows_file_identity(file)
-            .map_err(|e| failure(catalog, &e))?;
+            .map_err(|e| failure(Scope::Storage, catalog, &e))?;
         if high == 0 && low == 0 {
             return Err("shared TLS storage requires stable folder identities".to_owned());
         }
@@ -131,7 +155,7 @@ pub(in crate::checkpoint) fn windows_catalog_scope(catalog: &Path) -> Result<Str
 }
 
 pub(super) fn private_parent(path: &Path) -> Result<Guard, String> {
-    let guard = acquire_parents(vec![path.to_owned()], true, true)?;
+    let guard = acquire_parents_with_scope(vec![path.to_owned()], true, true, Scope::Migration)?;
     io::verify_private_directory(path)?;
     Ok(guard)
 }
@@ -139,7 +163,7 @@ pub(super) fn private_parent(path: &Path) -> Result<Guard, String> {
 /// Unix sticky system temp directories safely admit exclusive creation of a new owner-only
 /// entry. Windows temp roots must also prevent deletion/replacement of existing children.
 pub(super) fn temporary_parent(path: &Path) -> Result<Guard, String> {
-    acquire_parents(vec![path.to_owned()], true, cfg!(windows))
+    acquire_parents_with_scope(vec![path.to_owned()], true, cfg!(windows), Scope::Migration)
 }
 
 /// Pin a regular image-cache object for the private recovery reader. This is a read-only
@@ -170,14 +194,20 @@ pub fn open_preview_cache_file(cache: &Path, relative: &Path) -> Result<File, St
         return Err("invalid digest-keyed recovery cache filename".into());
     }
     let parent = cache.join(role);
-    let guard = acquire_parents(vec![cache.to_owned(), parent.clone()], true, true)?;
+    let guard = acquire_parents_with_scope(
+        vec![cache.to_owned(), parent.clone()],
+        true,
+        true,
+        Scope::Migration,
+    )?;
     let source = io::open(&io::directory(cache)?, relative)?;
     if io::identity(&source)?.links != 1 {
         return Err("recovery cache object has hardlink aliases".into());
     }
     #[cfg(unix)]
     let private = {
-        let actual = fs::canonicalize(&parent).map_err(|error| failure(&parent, &error))?;
+        let actual = fs::canonicalize(&parent)
+            .map_err(|error| failure(Scope::Migration, &parent, &error))?;
         guard
             .private_boundaries
             .iter()
@@ -196,10 +226,20 @@ pub(in crate::checkpoint) fn acquire_parents(
     execution: bool,
     publication: bool,
 ) -> Result<Guard, String> {
+    acquire_parents_with_scope(parents, execution, publication, Scope::Storage)
+}
+
+fn acquire_parents_with_scope(
+    parents: Vec<PathBuf>,
+    execution: bool,
+    publication: bool,
+    scope: Scope,
+) -> Result<Guard, String> {
     let mut paths = BTreeMap::<PathBuf, bool>::new();
     for parent in parents {
-        let absolute = std::path::absolute(&parent).map_err(|error| failure(&parent, &error))?;
-        add_ancestors(&mut paths, &absolute, publication)?;
+        let absolute =
+            std::path::absolute(&parent).map_err(|error| failure(scope, &parent, &error))?;
+        add_ancestors(&mut paths, &absolute, publication, scope)?;
     }
     // Preserve legacy spellings and normal system aliases (/tmp and /var on Mac). Check
     // actual target chains AND lexical alias owners/parents; canonicalizing only the final
@@ -215,8 +255,9 @@ pub(in crate::checkpoint) fn acquire_parents(
             break;
         }
         for (path, publication) in pending {
-            let canonical = fs::canonicalize(&path).map_err(|error| failure(&path, &error))?;
-            add_ancestors(&mut paths, &canonical, publication)?;
+            let canonical =
+                fs::canonicalize(&path).map_err(|error| failure(scope, &path, &error))?;
+            add_ancestors(&mut paths, &canonical, publication, scope)?;
             expanded.insert(path);
         }
     }
@@ -225,7 +266,8 @@ pub(in crate::checkpoint) fn acquire_parents(
     #[cfg(unix)]
     let mut private_boundaries = Vec::<PathBuf>::new();
     for (path, publication_parent) in paths {
-        let metadata = fs::symlink_metadata(&path).map_err(|error| failure(&path, &error))?;
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|error| failure(scope, &path, &error))?;
         #[cfg(unix)]
         if metadata.file_type().is_symlink() {
             // Parent authority is checked in this same inventory. On Mac a symlink's
@@ -233,16 +275,17 @@ pub(in crate::checkpoint) fn acquire_parents(
             // and the containing directory's permissions alone are insufficient.
             if publication_parent {
                 return Err(format!(
-                    "migration destination namespace {} has an untrusted alias",
+                    "{} {} has an untrusted alias",
+                    scope.label(),
                     path.display()
                 ));
             }
             microsandbox_db::private_storage::verify_symbolic_link_authority(&path)
-                .map_err(|error| failure(&path, &error))?;
+                .map_err(|error| failure(scope, &path, &error))?;
             continue;
         }
         io::reject_link(&metadata)?;
-        let file = open_directory(&path, execution && publication_parent)?;
+        let file = open_directory(&path, execution && publication_parent, scope)?;
         #[cfg(unix)]
         let closed = private_boundaries
             .iter()
@@ -253,14 +296,14 @@ pub(in crate::checkpoint) fn acquire_parents(
             // Unix traversal through an owner-private ancestor excludes other accounts,
             // including when a safe descendant inherited umask 0002. This exemption must
             // never apply on Windows, whose usual tokens bypass ancestor traversal checks.
-            verify_owner(&file).map_err(|error| failure(&path, &error))?;
+            verify_owner(&file).map_err(|error| failure(scope, &path, &error))?;
         } else {
             microsandbox_db::private_storage::verify_directory_authority(&file, publication_parent)
-                .map_err(|error| failure(&path, &error))?;
+                .map_err(|error| failure(scope, &path, &error))?;
         }
         #[cfg(unix)]
         if microsandbox_db::private_storage::is_private_directory_boundary(&file)
-            .map_err(|error| failure(&path, &error))?
+            .map_err(|error| failure(scope, &path, &error))?
         {
             // The helper checks the actual FD. On Mac, harmless deny/owner-only ACLs
             // remain private, but untrusted ACL grants prevent a mode0700 exemption.
@@ -280,11 +323,11 @@ pub(in crate::checkpoint) fn acquire_parents(
     })
 }
 
-fn optional_parent(path: &Path, parents: &mut Vec<PathBuf>) -> Result<(), String> {
+fn optional_parent(path: &Path, parents: &mut Vec<PathBuf>, scope: Scope) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(_) => parents.push(path.to_path_buf()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(failure(path, &error)),
+        Err(error) => return Err(failure(scope, path, &error)),
     }
     Ok(())
 }
@@ -293,6 +336,7 @@ fn add_ancestors(
     paths: &mut BTreeMap<PathBuf, bool>,
     path: &Path,
     publication_parent: bool,
+    scope: Scope,
 ) -> Result<(), String> {
     for ancestor in path.ancestors() {
         paths
@@ -300,7 +344,7 @@ fn add_ancestors(
             .and_modify(|publication| *publication |= publication_parent && ancestor == path)
             .or_insert(publication_parent && ancestor == path);
         if paths.len() > io::MAX_ENTRIES {
-            return Err("migration destination namespace exceeds its metadata bound".into());
+            return Err(format!("{} exceeds its metadata bound", scope.label()));
         }
     }
     Ok(())
@@ -324,7 +368,7 @@ fn verify_owner(_file: &File) -> std::io::Result<()> {
     unreachable!("private ancestor traversal exemption is Unix-only")
 }
 
-fn open_directory(path: &Path, deny_delete: bool) -> Result<File, String> {
+fn open_directory(path: &Path, deny_delete: bool, scope: Scope) -> Result<File, String> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -344,8 +388,12 @@ fn open_directory(path: &Path, deny_delete: bool) -> Result<File, String> {
             )
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
-            .map_err(|error| failure(path, &error))?;
-        io::reject_link(&file.metadata().map_err(|error| failure(path, &error))?)?;
+            .map_err(|error| failure(scope, path, &error))?;
+        io::reject_link(
+            &file
+                .metadata()
+                .map_err(|error| failure(scope, path, &error))?,
+        )?;
         Ok(file)
     }
     #[cfg(not(windows))]
@@ -356,20 +404,25 @@ fn open_directory(path: &Path, deny_delete: bool) -> Result<File, String> {
         let file = if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
             let parent =
                 cap_primitives::fs::open_ambient_dir(parent, cap_primitives::ambient_authority())
-                    .map_err(|error| failure(path, &error))?;
+                    .map_err(|error| failure(scope, path, &error))?;
             cap_primitives::fs::open_dir_nofollow(&parent, Path::new(name))
         } else {
             cap_primitives::fs::open_ambient_dir(path, cap_primitives::ambient_authority())
         }
-        .map_err(|error| failure(path, &error))?;
-        io::reject_link(&file.metadata().map_err(|error| failure(path, &error))?)?;
+        .map_err(|error| failure(scope, path, &error))?;
+        io::reject_link(
+            &file
+                .metadata()
+                .map_err(|error| failure(scope, path, &error))?,
+        )?;
         Ok(file)
     }
 }
 
-fn failure(path: &Path, error: &std::io::Error) -> String {
+fn failure(scope: Scope, path: &Path, error: &std::io::Error) -> String {
     format!(
-        "migration destination namespace {} is not protected from other accounts: {error}; preserve the storage and secure its permissions before retrying",
+        "{} {} is not protected from other accounts: {error}; preserve the storage and secure its permissions before retrying",
+        scope.label(),
         path.display()
     )
 }
@@ -426,6 +479,21 @@ mod tests {
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o775)).unwrap();
         acquire(&runtime, &bindings, false).unwrap();
         acquire(&runtime, &bindings, true).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configuration_home_errors_report_storage_namespace_instead_of_migration() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temporary, runtime, _) = fixture();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o777)).unwrap();
+        let error = configuration_home(&runtime).err().unwrap();
+        assert!(error.contains("storage namespace"), "{error}");
+        assert!(
+            !error.contains("migration destination namespace"),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]
@@ -552,7 +620,11 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            error.contains(&format!("namespace {} ", home.display())),
+            error.contains(&format!("storage namespace {} ", home.display())),
+            "{error}"
+        );
+        assert!(
+            !error.contains("migration destination namespace"),
             "{error}"
         );
         grant(&home, "(RX)");
@@ -564,7 +636,11 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(
-                error.contains(&format!("namespace {} ", tools.display())),
+                error.contains(&format!("storage namespace {} ", tools.display())),
+                "{error}"
+            );
+            assert!(
+                !error.contains("migration destination namespace"),
                 "{error}"
             );
         }

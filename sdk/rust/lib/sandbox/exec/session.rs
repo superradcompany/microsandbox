@@ -300,13 +300,31 @@ impl ExecOptionsBuilder {
         self
     }
 
+    /// Append multiple resource limits. An empty iterator leaves the existing
+    /// limits unchanged. See [`rlimit`](Self::rlimit).
+    pub fn rlimits(mut self, limits: impl IntoIterator<Item = Rlimit>) -> Self {
+        self.options.rlimits.extend(limits);
+        self
+    }
+
     /// Finalize the options. Called automatically when using the closure form.
     ///
-    /// Returns an error if any rlimit entry has `soft > hard`.
+    /// Returns an error if any rlimit entry has `soft > hard`, or if any env
+    /// entry has an empty key, a key containing `=` or NUL, or a value
+    /// containing NUL. Empty values and values containing `=` are accepted.
     pub fn build(self) -> MicrosandboxResult<ExecOptions> {
         validate_rlimits(&self.options.rlimits)?;
+        validate_exec_env(&self.options.env)?;
         Ok(self.options)
     }
+}
+
+/// Validates every per-exec environment variable pair.
+pub(crate) fn validate_exec_env(env: &[EnvVar]) -> MicrosandboxResult<()> {
+    for var in env {
+        crate::sandbox::init::validate_env_pair("exec env", &var.key, &var.value)?;
+    }
+    Ok(())
 }
 
 /// Validates that every rlimit has `soft <= hard`.
@@ -322,42 +340,6 @@ pub(crate) fn validate_rlimits(rlimits: &[Rlimit]) -> MicrosandboxResult<()> {
         }
     }
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DefaultEnvPolicy {
-    Keep,
-    Replace,
-}
-
-impl DefaultEnvPolicy {
-    pub(crate) fn for_context(backend: &dyn crate::context::Context) -> Self {
-        if replaces_default_env(backend) {
-            Self::Replace
-        } else {
-            Self::Keep
-        }
-    }
-
-    pub(crate) fn replaces_default_env(self) -> bool {
-        matches!(self, Self::Replace)
-    }
-}
-
-/// Whether exec requests from a [`Sandbox`](crate::Sandbox) of this backend ask agentd to drop
-/// boot env defaults the config no longer has. Only local: its config is the one
-/// the VM runs, so its env is complete; a cloud config is the curated spec, which
-/// can leave env out.
-pub(crate) fn replaces_default_env(backend: &dyn crate::context::Context) -> bool {
-    #[cfg(feature = "local")]
-    {
-        backend.as_local().is_some()
-    }
-    #[cfg(not(feature = "local"))]
-    {
-        let _ = backend;
-        false
-    }
 }
 
 impl ExecOutput {
@@ -759,7 +741,6 @@ pub(crate) mod agent {
     ) -> MicrosandboxResult<ExecHandle> {
         let client = backend.dial_agent(name, AGENT_CONNECT_TIMEOUT).await?;
         exec_stream_on_connection(
-            backend,
             AgentConnection::fresh(client),
             name,
             config,
@@ -775,35 +756,24 @@ pub(crate) mod agent {
 
     #[cfg(feature = "ssh")]
     pub(crate) async fn exec_stream_on_client(
-        backend: &dyn crate::context::Context,
         client: Arc<AgentClient>,
         name: &str,
         config: &SandboxConfig,
         spec: ExecSessionSpec,
     ) -> MicrosandboxResult<ExecHandle> {
-        exec_stream_on_connection(backend, AgentConnection::shared(client), name, config, spec)
-            .await
+        exec_stream_on_connection(AgentConnection::shared(client), name, config, spec).await
     }
 
     pub(crate) async fn exec_stream_on_connection(
-        backend: &dyn crate::context::Context,
         connection: AgentConnection,
         name: &str,
         config: &SandboxConfig,
         spec: ExecSessionSpec,
     ) -> MicrosandboxResult<ExecHandle> {
-        start_session(
-            super::DefaultEnvPolicy::for_context(backend),
-            connection,
-            name,
-            config,
-            spec,
-        )
-        .await
+        start_session(connection, name, config, spec).await
     }
 
     async fn start_session(
-        default_env: super::DefaultEnvPolicy,
         connection: AgentConnection,
         name: &str,
         config: &SandboxConfig,
@@ -815,6 +785,7 @@ pub(crate) mod agent {
             size,
             explicit_argv,
         } = spec;
+        super::validate_exec_env(&opts.env)?;
         let client = Arc::new(connection);
         let (rows, cols) = size;
         let policy = client.ready()?.exec_limits;
@@ -874,7 +845,6 @@ pub(crate) mod agent {
         );
 
         let req = crate::sandbox::build_exec_request_from_spec(crate::sandbox::ExecRequestSpec {
-            default_env,
             config,
             cmd,
             args,
@@ -1223,6 +1193,7 @@ pub(crate) mod agent {
         use super::*;
         use crate::{
             agent::AgentClient,
+            sandbox::exec::{ExecOptionsBuilder, Rlimit, RlimitResource},
             test_support::{expect_closed, expect_silence, pooled_agent_connection},
         };
         use microsandbox_protocol::{codec, core::Ready, message::PROTOCOL_VERSION};
@@ -1268,6 +1239,42 @@ pub(crate) mod agent {
                 sender,
                 peer,
             )
+        }
+
+        #[test]
+        fn rlimits_appends_in_order_and_build_rejects_inverted_range() {
+            let options = ExecOptionsBuilder::default()
+                .rlimits([
+                    Rlimit {
+                        resource: RlimitResource::Nofile,
+                        soft: 64,
+                        hard: 128,
+                    },
+                    Rlimit {
+                        resource: RlimitResource::Core,
+                        soft: 0,
+                        hard: 0,
+                    },
+                ])
+                .build()
+                .unwrap();
+
+            assert_eq!(options.rlimits.len(), 2);
+            assert_eq!(options.rlimits[0].resource, RlimitResource::Nofile);
+            assert_eq!(options.rlimits[0].soft, 64);
+            assert_eq!(options.rlimits[0].hard, 128);
+            assert_eq!(options.rlimits[1].resource, RlimitResource::Core);
+            assert_eq!(options.rlimits[1].soft, 0);
+            assert_eq!(options.rlimits[1].hard, 0);
+
+            let inverted = ExecOptionsBuilder::default()
+                .rlimits([Rlimit {
+                    resource: RlimitResource::Nofile,
+                    soft: 9,
+                    hard: 8,
+                }])
+                .build();
+            assert!(inverted.is_err());
         }
 
         #[tokio::test]
@@ -1947,7 +1954,6 @@ pub(crate) mod agent {
             let config = SandboxConfig::default();
 
             start_session(
-                super::super::DefaultEnvPolicy::Keep,
                 connection,
                 "sandbox",
                 &config,
@@ -2058,7 +2064,6 @@ pub(crate) mod agent {
                 ..Default::default()
             };
             let mut starting = Box::pin(start_session(
-                super::super::DefaultEnvPolicy::Keep,
                 connection,
                 "sandbox",
                 &config,
@@ -2085,3 +2090,60 @@ pub(crate) mod agent {
 //--------------------------------------------------------------------------------------------------
 
 pub use microsandbox_types::{Rlimit, RlimitResource};
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::{ExecOptions, ExecOptionsBuilder, validate_exec_env};
+    use crate::sandbox::EnvVar;
+
+    #[test]
+    fn build_rejects_invalid_exec_env_pairs() {
+        assert!(ExecOptionsBuilder::default().env("", "x").build().is_err());
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("A=B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("A\0B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("K", "a\0b")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .envs([("OK", "1"), ("BAD=KEY", "2")])
+                .build()
+                .is_err()
+        );
+        assert!(ExecOptionsBuilder::default().env("K", "").build().is_ok());
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("K", "v=x")
+                .build()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_exec_env_rejects_direct_options_bypass() {
+        let mut opts = ExecOptions::default();
+        opts.env.push(EnvVar::new("A=B", "x"));
+        assert!(validate_exec_env(&opts.env).is_err());
+
+        let mut nul_key = ExecOptions::default();
+        nul_key.env.push(EnvVar::new("A\0B", "x"));
+        assert!(validate_exec_env(&nul_key.env).is_err());
+    }
+}

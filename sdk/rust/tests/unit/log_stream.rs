@@ -189,6 +189,246 @@ async fn log_stream_includes_rotated_exec_files() {
     assert_eq!(entries[1].data.as_ref(), b"from active");
 }
 
+#[cfg(unix)]
+fn system_texts(entries: &[logs::LogEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.source == LogSource::System)
+        .map(|e| String::from_utf8_lossy(&e.data).into_owned())
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn log_stream_includes_rotated_runtime_files() {
+    let name = "log-stream-rotated-runtime";
+    let log_dir = make_log_dir(name);
+    write_lines(
+        &log_dir.join("runtime.log.2"),
+        &["2026-05-01T07:00:00.000Z INFO oldest".to_string()],
+    );
+    write_lines(
+        &log_dir.join("runtime.log.1"),
+        &["2026-05-01T08:00:00.000Z INFO older".to_string()],
+    );
+    write_lines(
+        &log_dir.join("runtime.log"),
+        &["2026-05-01T09:00:00.000Z INFO active".to_string()],
+    );
+
+    let stream = logs::log_stream(
+        name,
+        &LogStreamOptions {
+            sources: vec![LogSource::System],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open stream");
+    let entries: Vec<_> = stream.try_collect().await.expect("drain stream");
+
+    assert_eq!(
+        system_texts(&entries),
+        ["INFO oldest\n", "INFO older\n", "INFO active\n"]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn log_stream_resume_from_cursor_follows_runtime_log_rotation() {
+    let name = "log-stream-resume-runtime-rotation";
+    let log_dir = make_log_dir(name);
+    let runtime_log = log_dir.join("runtime.log");
+    write_lines(
+        &runtime_log,
+        &[
+            "2026-05-01T10:00:00.000Z INFO a".to_string(),
+            "2026-05-01T10:00:01.000Z INFO b".to_string(),
+        ],
+    );
+    let opts = LogStreamOptions {
+        sources: vec![LogSource::System],
+        ..Default::default()
+    };
+    let stream = logs::log_stream(name, &opts).await.expect("first stream");
+    let entries: Vec<_> = stream.try_collect().await.expect("drain first stream");
+    assert_eq!(system_texts(&entries).len(), 2);
+    let saved = entries[0].cursor.to_string();
+    assert!(
+        !saved.contains(':'),
+        "active cursor uses the existing encoding"
+    );
+    let cursor_after_a = saved.parse().expect("parse saved cursor");
+
+    // Rotate the way the runtime does: rename the live file to `.1`
+    // and start a fresh one.
+    std::fs::rename(&runtime_log, log_dir.join("runtime.log.1")).expect("rotate");
+    write_lines(
+        &runtime_log,
+        &["2026-05-01T10:00:02.000Z INFO c".to_string()],
+    );
+
+    let stream = logs::log_stream(
+        name,
+        &LogStreamOptions {
+            start: LogStreamStart::From(cursor_after_a),
+            ..opts
+        },
+    )
+    .await
+    .expect("resumed stream");
+    let entries: Vec<_> = stream.try_collect().await.expect("drain resumed stream");
+
+    assert_eq!(system_texts(&entries), ["INFO b\n", "INFO c\n"]);
+
+    let saved = entries[0].cursor.to_string();
+    assert!(
+        saved.starts_with("v2:"),
+        "older SDKs must reject this cursor"
+    );
+    let stream = logs::log_stream(
+        name,
+        &LogStreamOptions {
+            sources: vec![LogSource::System],
+            start: LogStreamStart::From(saved.parse().expect("parse rotated cursor")),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open from persisted rotated cursor");
+    let entries: Vec<_> = stream.try_collect().await.expect("drain stream");
+
+    assert_eq!(system_texts(&entries), ["INFO c\n"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn log_stream_reassembles_a_runtime_line_across_rotations() {
+    let name = "log-stream-split-runtime-line";
+    let log_dir = make_log_dir(name);
+    std::fs::write(
+        log_dir.join("runtime.log.2"),
+        b"2026-05-01T07:00:00Z INFO oldest\n2026-05-01T08:",
+    )
+    .expect("write oldest file");
+    std::fs::write(log_dir.join("runtime.log.1"), b"00:00Z ERROR checkpoint ")
+        .expect("write middle file");
+    std::fs::write(
+        log_dir.join("runtime.log"),
+        b"could not finish\n2026-05-01T09:00:00Z INFO active\n",
+    )
+    .expect("write active file");
+
+    let opts = LogStreamOptions {
+        sources: vec![LogSource::System],
+        ..Default::default()
+    };
+    let stream = logs::log_stream(name, &opts).await.expect("open stream");
+    let entries: Vec<_> = stream.try_collect().await.expect("drain stream");
+
+    assert_eq!(
+        system_texts(&entries),
+        [
+            "INFO oldest\n",
+            "ERROR checkpoint could not finish\n",
+            "INFO active\n"
+        ]
+    );
+    assert_eq!(entries[1].timestamp, ts("2026-05-01T08:00:00Z"));
+
+    let stream = logs::log_stream(
+        name,
+        &LogStreamOptions {
+            start: LogStreamStart::From(entries[1].cursor.clone()),
+            ..opts
+        },
+    )
+    .await
+    .expect("resume after split line");
+    let resumed: Vec<_> = stream.try_collect().await.expect("drain resumed stream");
+
+    assert_eq!(system_texts(&resumed), ["INFO active\n"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn log_stream_follows_a_line_split_by_live_runtime_rotation() {
+    let name = "log-stream-follow-split-runtime-line";
+    let log_dir = make_log_dir(name);
+    let active = log_dir.join("runtime.log");
+    std::fs::write(
+        &active,
+        b"2026-05-01T07:00:00Z INFO first\n2026-05-01T08:00:00Z ERROR check",
+    )
+    .expect("write original runtime log");
+
+    let stream = logs::log_stream(
+        name,
+        &LogStreamOptions {
+            sources: vec![LogSource::System],
+            follow: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open following stream");
+    let mut stream = std::pin::pin!(stream);
+    let first = stream.try_next().await.unwrap().expect("first entry");
+    assert_eq!(first.data.as_ref(), b"INFO first\n");
+
+    std::fs::rename(&active, log_dir.join("runtime.log.1")).expect("rotate");
+    std::fs::write(&active, b"point failed\n").expect("finish line");
+
+    let entry = tokio::time::timeout(std::time::Duration::from_secs(5), stream.try_next())
+        .await
+        .expect("read after rotation")
+        .expect("stream entry")
+        .expect("reassembled entry");
+
+    assert_eq!(entry.timestamp, ts("2026-05-01T08:00:00Z"));
+    assert_eq!(entry.data.as_ref(), b"ERROR checkpoint failed\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn log_stream_dates_untimestamped_rotated_runtime_lines_by_their_own_file() {
+    let name = "log-stream-rotated-runtime-mtime";
+    let log_dir = make_log_dir(name);
+    let rotated = log_dir.join("runtime.log.1");
+    write_lines(
+        &rotated,
+        &["thread panicked without a timestamp".to_string()],
+    );
+    let rotated_mtime = ts("2026-01-01T00:00:00Z");
+    std::fs::File::options()
+        .write(true)
+        .open(&rotated)
+        .expect("open rotated file")
+        .set_modified(rotated_mtime.into())
+        .expect("set rotated mtime");
+    write_lines(
+        &log_dir.join("runtime.log"),
+        &["2026-05-01T09:00:00.000Z INFO active".to_string()],
+    );
+
+    let stream = logs::log_stream(
+        name,
+        &LogStreamOptions {
+            sources: vec![LogSource::System],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open stream");
+    let entries: Vec<_> = stream.try_collect().await.expect("drain stream");
+
+    let untimestamped = entries
+        .iter()
+        .find(|e| e.data.as_ref() == b"thread panicked without a timestamp\n")
+        .expect("rotated line is read");
+    assert_eq!(untimestamped.timestamp, rotated_mtime);
+}
+
 #[tokio::test]
 async fn log_stream_resume_from_cursor_continues_after_seen_entries() {
     let name = "log-stream-resume";

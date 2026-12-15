@@ -2015,6 +2015,18 @@ fn secret_source_env(ruby: &Ruby, variable: String) -> Result<RubySecretSource, 
     })
 }
 
+fn secret_source_store(ruby: &Ruby, reference: String) -> Result<RubySecretSource, Error> {
+    if reference.is_empty() {
+        return Err(argument_error(
+            ruby,
+            "secret store reference must not be empty",
+        ));
+    }
+    Ok(RubySecretSource {
+        inner: SecretSource::store(reference),
+    })
+}
+
 impl RubyOutboundProxy {
     fn user_id(ruby: &Ruby, this: typed_data::Obj<Self>, user_id: String) -> Result<(), Error> {
         match &mut *this.inner.borrow_mut() {
@@ -2679,6 +2691,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     // -- Proxy ---------------------------------------------------------------
     let secret_source = module.define_class("SecretSource", ruby.class_object())?;
     secret_source.define_singleton_method("env", function!(secret_source_env, 1))?;
+    secret_source.define_singleton_method("store", function!(secret_source_store, 1))?;
 
     let outbound_proxy = module.define_class("OutboundProxy", ruby.class_object())?;
     outbound_proxy

@@ -8,13 +8,19 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use futures::StreamExt;
 use microsandbox_protocol::{
+    bulk::{
+        BULK_FLOW_MASK_GUEST_TO_HOST, BulkAccepted, BulkFinish, BulkFlow, BulkKind, BulkRecord,
+    },
     codec,
     core::Ready,
     exec::{ExecExited, ExecRequest, ExecSignal, ExecStarted, ExecStdout},
-    fs::{FsData, FsOp, FsRequest, FsResponse, FsResponseData},
-    message::{Message, MessageType},
+    fs::{
+        FsData, FsOp, FsReadFileRequest, FsRequest, FsResponse, FsResponseData, FsWriteFileRequest,
+    },
+    message::{Message, MessageType, PROTOCOL_VERSION},
 };
 use microsandbox_types::CloudCreateSandboxResponse;
 use tokio::{
@@ -39,6 +45,7 @@ struct FakeGateway {
     url: String,
     upgrades: Arc<AtomicUsize>,
     control_requests: Arc<AtomicUsize>,
+    fs_ops: Arc<std::sync::Mutex<Vec<&'static str>>>,
     stopped: Arc<AtomicBool>,
     /// Signals active guest connections to disconnect (simulating an external stop).
     disconnect_tx: broadcast::Sender<()>,
@@ -56,10 +63,15 @@ impl FakeGateway {
     }
 
     async fn start_with(hello: Ready) -> Self {
+        Self::start_with_version(hello, None).await
+    }
+
+    async fn start_with_version(hello: Ready, version: Option<u8>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let upgrades = Arc::new(AtomicUsize::new(0));
         let control_requests = Arc::new(AtomicUsize::new(0));
+        let fs_ops = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stopped = Arc::new(AtomicBool::new(false));
         let (disconnect_tx, _) = broadcast::channel(8);
         let (close_tx, closes) = mpsc::unbounded_channel();
@@ -67,12 +79,14 @@ impl FakeGateway {
 
         let counted = Arc::clone(&upgrades);
         let control_counted = Arc::clone(&control_requests);
+        let recorded_fs_ops = Arc::clone(&fs_ops);
         let stopped_state = Arc::clone(&stopped);
         let disconnect = disconnect_tx.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let counted = Arc::clone(&counted);
                 let control_counted = Arc::clone(&control_counted);
+                let recorded_fs_ops = Arc::clone(&recorded_fs_ops);
                 let stopped_state = Arc::clone(&stopped_state);
                 let hello = hello.clone();
                 let close_tx = close_tx.clone();
@@ -125,7 +139,7 @@ impl FakeGateway {
                         };
                         counted.fetch_add(1, Ordering::SeqCst);
                         tokio::select! {
-                            () = play_guest(WsByteStream::new(socket), hello, signal_tx) => {}
+                            () = play_guest(WsByteStream::new(socket), hello, version, signal_tx, recorded_fs_ops) => {}
                             _ = disconnect_rx.recv() => {}
                         }
                         let _ = close_tx.send(());
@@ -141,6 +155,7 @@ impl FakeGateway {
             url,
             upgrades,
             control_requests,
+            fs_ops,
             stopped,
             disconnect_tx,
             closes,
@@ -154,6 +169,10 @@ impl FakeGateway {
 
     fn control_requests(&self) -> usize {
         self.control_requests.load(Ordering::SeqCst)
+    }
+
+    fn take_fs_ops(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.fs_ops.lock().unwrap())
     }
 
     /// Simulate an external stop: mark stopped and close active agent WebSockets.
@@ -266,14 +285,21 @@ async fn serve_http_control(mut stream: TcpStream, stopped: &AtomicBool) {
     let _ = stream.write_all(response.as_bytes()).await;
 }
 
-async fn play_guest<S>(mut stream: S, hello: Ready, signals: mpsc::UnboundedSender<(u32, i32)>)
-where
+async fn play_guest<S>(
+    mut stream: S,
+    hello: Ready,
+    version: Option<u8>,
+    signals: mpsc::UnboundedSender<(u32, i32)>,
+    fs_ops: Arc<std::sync::Mutex<Vec<&'static str>>>,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     stream.write_all(&1u32.to_be_bytes()).await.unwrap();
     stream.write_all(&1024u32.to_be_bytes()).await.unwrap();
     let mut ready = Message::with_payload(MessageType::Ready, 0, &hello).unwrap();
-    if hello.exec_limits.is_none() {
+    if let Some(version) = version {
+        ready.v = version;
+    } else if hello.exec_limits.is_none() {
         // Speak generation 6 (inline CBOR FsData) in this lightweight test guest.
         ready.v = 6;
     }
@@ -316,6 +342,7 @@ where
                 let request = message.payload::<FsRequest>().unwrap();
                 match request.op {
                     FsOp::OpenFile { .. } => {
+                        fs_ops.lock().unwrap().push("open_file");
                         let opened = FsResponse {
                             ok: true,
                             error: None,
@@ -324,22 +351,79 @@ where
                         vec![Message::with_payload(MessageType::FsResponse, id, &opened)]
                     }
                     FsOp::Read { .. } => {
-                        let chunk = FsData {
-                            data: b"file-contents".to_vec(),
-                        };
+                        fs_ops.lock().unwrap().push("read");
+                        if let Some(offer) = request.bulk {
+                            let accepted = BulkAccepted {
+                                kind: BulkKind::Filesystem,
+                                flows: BULK_FLOW_MASK_GUEST_TO_HOST,
+                                format: offer.format,
+                                max_record_payload: offer.max_record_payload,
+                                host_to_guest_credit_limit: 0,
+                                guest_to_host_credit_limit: offer.guest_to_host_credit_limit,
+                            };
+                            let accepted_msg =
+                                Message::with_payload(MessageType::BulkAccepted, id, &accepted)
+                                    .unwrap();
+                            if codec::write_message(&mut stream, &accepted_msg)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let record = BulkRecord {
+                                id,
+                                kind: BulkKind::Filesystem,
+                                flow: BulkFlow::GuestToHost,
+                                offset: 0,
+                                payload: Bytes::from_static(b"file-contents"),
+                            };
+                            let mut raw_buf = Vec::new();
+                            codec::encode_bulk_to_buf(&record, &mut raw_buf).unwrap();
+                            if stream.write_all(&raw_buf).await.is_err() {
+                                return;
+                            }
+                            let finish = BulkFinish {
+                                kind: BulkKind::Filesystem,
+                                flow: BulkFlow::GuestToHost,
+                                final_offset: b"file-contents".len() as u64,
+                            };
+                            let done = FsResponse {
+                                ok: true,
+                                error: None,
+                                data: None,
+                            };
+                            vec![
+                                Message::with_payload(MessageType::BulkFinish, id, &finish),
+                                Message::with_payload(MessageType::FsResponse, id, &done),
+                            ]
+                        } else {
+                            let chunk = FsData {
+                                data: b"file-contents".to_vec(),
+                            };
+                            let done = FsResponse {
+                                ok: true,
+                                error: None,
+                                data: None,
+                            };
+                            vec![
+                                Message::with_payload(MessageType::FsData, id, &chunk),
+                                Message::with_payload(MessageType::FsResponse, id, &done),
+                            ]
+                        }
+                    }
+                    FsOp::Write { .. } => {
+                        fs_ops.lock().unwrap().push("write");
+                        // Wait for empty FsData EOF frame before acknowledging.
+                        Vec::new()
+                    }
+                    FsOp::CloseHandle { .. } => {
+                        fs_ops.lock().unwrap().push("close_handle");
                         let done = FsResponse {
                             ok: true,
                             error: None,
                             data: None,
                         };
-                        vec![
-                            Message::with_payload(MessageType::FsData, id, &chunk),
-                            Message::with_payload(MessageType::FsResponse, id, &done),
-                        ]
-                    }
-                    FsOp::Write { .. } => {
-                        // Wait for empty FsData EOF frame before acknowledging.
-                        Vec::new()
+                        vec![Message::with_payload(MessageType::FsResponse, id, &done)]
                     }
                     _ => {
                         let done = FsResponse {
@@ -350,6 +434,57 @@ where
                         vec![Message::with_payload(MessageType::FsResponse, id, &done)]
                     }
                 }
+            }
+            MessageType::FsReadFile => {
+                let request = message.payload::<FsReadFileRequest>().unwrap();
+                fs_ops.lock().unwrap().push("read_file");
+                let resp = match request.path.as_str() {
+                    "/work/large.bin" => FsResponse {
+                        ok: true,
+                        error: None,
+                        data: Some(FsResponseData::TooLarge {
+                            size: Some(999_999),
+                        }),
+                    },
+                    "/work/missing.txt" => FsResponse {
+                        ok: false,
+                        error: Some("open: No such file or directory".into()),
+                        data: None,
+                    },
+                    "/work/malformed.txt" => FsResponse {
+                        ok: true,
+                        error: None,
+                        data: Some(FsResponseData::Handle(7)),
+                    },
+                    "/work/over-cap-reply.bin" => FsResponse {
+                        ok: true,
+                        error: None,
+                        data: Some(FsResponseData::Data(vec![0xFF; 2048])),
+                    },
+                    _ => FsResponse {
+                        ok: true,
+                        error: None,
+                        data: Some(FsResponseData::Data(b"inline-contents".to_vec())),
+                    },
+                };
+                vec![Message::with_payload(MessageType::FsResponse, id, &resp)]
+            }
+            MessageType::FsWriteFile => {
+                let request = message.payload::<FsWriteFileRequest>().unwrap();
+                fs_ops.lock().unwrap().push("write_file");
+                let done = match request.path.as_str() {
+                    "/work/malformed-write.txt" => FsResponse {
+                        ok: true,
+                        error: None,
+                        data: Some(FsResponseData::Handle(9)),
+                    },
+                    _ => FsResponse {
+                        ok: true,
+                        error: None,
+                        data: None,
+                    },
+                };
+                vec![Message::with_payload(MessageType::FsResponse, id, &done)]
             }
             MessageType::FsData => {
                 let chunk = message.payload::<FsData>().unwrap();
@@ -873,4 +1008,179 @@ async fn prepared_agent_calls_keep_captured_identity_without_name_lookup() {
             "GET /v1/sandboxes/original-id/agent HTTP/1.1",
         ]
     );
+}
+
+#[tokio::test]
+async fn inline_fs_uses_single_rpc_on_pooled_connection() {
+    let hello = Ready {
+        fs_inline_max_bytes: Some(1024),
+        ..Default::default()
+    };
+    let gateway = FakeGateway::start_with_version(hello, Some(PROTOCOL_VERSION)).await;
+    let sandbox = gateway.sandbox();
+
+    sandbox.fs().write("/work/small.txt", b"hi").await.unwrap();
+    let small = sandbox.fs().read("/work/small.txt").await.unwrap();
+
+    assert_eq!(small.as_ref(), b"inline-contents");
+    assert_eq!(gateway.take_fs_ops(), ["write_file", "read_file"]);
+    assert_eq!(gateway.upgrades(), 1);
+}
+
+#[tokio::test]
+async fn inline_read_falls_back_to_streaming_on_too_large_without_redialing() {
+    let hello = Ready {
+        fs_inline_max_bytes: Some(1024),
+        ..Default::default()
+    };
+    let gateway = FakeGateway::start_with_version(hello, Some(PROTOCOL_VERSION)).await;
+    let sandbox = gateway.sandbox();
+
+    let large = sandbox.fs().read("/work/large.bin").await.unwrap();
+    let next = sandbox.fs().read("/work/small.txt").await.unwrap();
+
+    assert_eq!(large.as_ref(), b"file-contents");
+    assert_eq!(next.as_ref(), b"inline-contents");
+    assert_eq!(
+        gateway.take_fs_ops(),
+        [
+            "read_file",
+            "open_file",
+            "read",
+            "close_handle",
+            "read_file"
+        ]
+    );
+    assert_eq!(gateway.upgrades(), 1);
+}
+
+#[tokio::test]
+async fn inline_write_above_cap_streams_on_pooled_connection() {
+    let hello = Ready {
+        fs_inline_max_bytes: Some(1024),
+        ..Default::default()
+    };
+    let gateway = FakeGateway::start_with_version(hello, Some(PROTOCOL_VERSION)).await;
+    let sandbox = gateway.sandbox();
+
+    sandbox
+        .fs()
+        .write("/work/over-cap.bin", vec![0x5A; 1025])
+        .await
+        .unwrap();
+    sandbox.fs().write("/work/small.txt", b"ok").await.unwrap();
+
+    assert_eq!(
+        gateway.take_fs_ops(),
+        ["open_file", "write", "close_handle", "write_file"]
+    );
+    assert_eq!(gateway.upgrades(), 1);
+}
+
+#[tokio::test]
+async fn inline_read_guest_error_returns_healthy_connection_to_pool() {
+    let hello = Ready {
+        fs_inline_max_bytes: Some(1024),
+        ..Default::default()
+    };
+    let gateway = FakeGateway::start_with_version(hello, Some(PROTOCOL_VERSION)).await;
+    let sandbox = gateway.sandbox();
+
+    let err = sandbox.fs().read("/work/missing.txt").await.unwrap_err();
+    let after_err = sandbox.fs().read("/work/small.txt").await.unwrap();
+
+    assert!(matches!(err, MicrosandboxError::SandboxFsOps(_)));
+    assert_eq!(after_err.as_ref(), b"inline-contents");
+    assert_eq!(gateway.take_fs_ops(), ["read_file", "read_file"]);
+    assert_eq!(gateway.upgrades(), 1);
+}
+
+#[tokio::test]
+async fn inline_fs_malformed_or_over_cap_reply_closes_pooled_connection() {
+    let hello = Ready {
+        fs_inline_max_bytes: Some(1024),
+        ..Default::default()
+    };
+    let mut gateway = FakeGateway::start_with_version(hello, Some(PROTOCOL_VERSION)).await;
+    let sandbox = gateway.sandbox();
+
+    let err = sandbox.fs().read("/work/malformed.txt").await.unwrap_err();
+    assert!(matches!(err, MicrosandboxError::SandboxFsOps(_)));
+    gateway.expect_close().await;
+
+    let err = sandbox
+        .fs()
+        .read("/work/over-cap-reply.bin")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MicrosandboxError::SandboxFsOps(_)));
+    gateway.expect_close().await;
+
+    let err = sandbox
+        .fs()
+        .write("/work/malformed-write.txt", b"hi")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MicrosandboxError::SandboxFsOps(_)));
+    gateway.expect_close().await;
+
+    let recovered = sandbox.fs().read("/work/small.txt").await.unwrap();
+    assert_eq!(recovered.as_ref(), b"inline-contents");
+    assert_eq!(gateway.upgrades(), 4);
+}
+
+#[tokio::test]
+async fn inline_fs_fails_closed_when_capability_absent_or_zero() {
+    for cap in [None, Some(0)] {
+        let hello = Ready {
+            fs_inline_max_bytes: cap,
+            ..Default::default()
+        };
+        let gateway = FakeGateway::start_with_version(hello, Some(PROTOCOL_VERSION)).await;
+        let sandbox = gateway.sandbox();
+
+        sandbox.fs().write("/work/a.txt", b"small").await.unwrap();
+        let data = sandbox.fs().read("/work/a.txt").await.unwrap();
+
+        assert_eq!(data.as_ref(), b"file-contents");
+        assert_eq!(
+            gateway.take_fs_ops(),
+            [
+                "open_file",
+                "write",
+                "close_handle",
+                "open_file",
+                "read",
+                "close_handle",
+            ]
+        );
+        assert_eq!(gateway.upgrades(), 1);
+    }
+}
+
+#[tokio::test]
+async fn inline_fs_falls_back_to_streaming_on_gen_11_peer_even_with_cap_advertised() {
+    let hello = Ready {
+        fs_inline_max_bytes: Some(microsandbox_protocol::fs::FS_INLINE_MAX_BYTES as u32),
+        ..Default::default()
+    };
+    let gateway = FakeGateway::start_with_version(hello, Some(11)).await;
+    let sandbox = gateway.sandbox();
+
+    sandbox.fs().write("/work/a.txt", b"small").await.unwrap();
+    let data = sandbox.fs().read("/work/a.txt").await.unwrap();
+
+    assert_eq!(data.as_ref(), b"file-contents");
+    assert_eq!(
+        gateway.take_fs_ops(),
+        [
+            "open_file",
+            "write",
+            "close_handle",
+            "open_file",
+            "read",
+            "close_handle",
+        ]
+    );
+    assert_eq!(gateway.upgrades(), 1);
 }

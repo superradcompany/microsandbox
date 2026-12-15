@@ -253,7 +253,8 @@ pub fn smoltcp_poll_loop(
     let mut device = SmoltcpDevice::new(shared.clone(), config.mtu);
     let mut iface = create_interface(&mut device, &config);
     let mut sockets = SocketSet::new(vec![]);
-    let mut conn_tracker = TcpConnectionTracker::new(max_tcp_connections);
+    let mut conn_tracker =
+        TcpConnectionTracker::with_tcp_nagle(max_tcp_connections, shared.tcp_nagle);
 
     // The DNS forwarder needs to know which IPs count as "the gateway"
     // (so it routes guest queries to those addresses through the
