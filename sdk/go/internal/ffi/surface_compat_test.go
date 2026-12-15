@@ -160,6 +160,18 @@ func TestFsHandleIORefusesOlderNativeLibraryBeforeDispatch(t *testing.T) {
 	}())
 }
 
+func TestFsHandleStreamsRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	expectUnsupported(t, func() error {
+		_, err := (&FsHandleHandle{}).ReadStreamAt(context.Background(), 0, nil)
+		return err
+	}())
+	expectUnsupported(t, func() error {
+		_, err := (&FsHandleHandle{}).WriteStreamAt(context.Background(), 0, nil)
+		return err
+	}())
+}
+
 // The positive side: a current native library exposes every optional surface
 // marker asserted below.
 func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
@@ -196,6 +208,9 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if err := library.requireFsHandleIO(); err != nil {
 		t.Errorf("fs handle IO marker missing: %v", err)
+	}
+	if err := library.requireFsHandleStreams(); err != nil {
+		t.Errorf("fs handle streams marker missing: %v", err)
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")

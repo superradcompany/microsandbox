@@ -64,6 +64,12 @@ pub extern "C" fn msb_supports_fs_handle_io() -> bool {
     true
 }
 
+/// Capability marker for filesystem handle streams in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_fs_handle_streams() -> bool {
+    true
+}
+
 /// Advertise enforcement of the snapshot import byte limit.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_snapshot_import_budget() {}

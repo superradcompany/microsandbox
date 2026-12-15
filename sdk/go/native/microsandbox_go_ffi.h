@@ -1106,6 +1106,11 @@ bool msb_supports_fs_handles(void);
 bool msb_supports_fs_handle_io(void);
 
 /**
+ * Capability marker for filesystem handle streams in the Go bindings.
+ */
+bool msb_supports_fs_handle_streams(void);
+
+/**
  * Advertise enforcement of the snapshot import byte limit.
  */
 void msb_supports_snapshot_import_budget(void);
@@ -1240,6 +1245,41 @@ char *msb_fs_handle_write(uint64_t cancel_id,
                           const char *data_b64,
                           unsigned char *buf,
                           uintptr_t buf_len);
+
+/**
+ * Open a streaming read from an owned filesystem handle at an explicit
+ * offset.
+ *
+ * `has_len == false` reads to EOF; any supplied length (including zero) bounds
+ * the stream. The returned stream joins the existing read-stream registry, so
+ * `msb_fs_read_stream_recv` and `msb_fs_read_stream_close` operate on it
+ * unchanged. Success writes `{"stream_handle":<u64>}`.
+ */
+char *msb_fs_handle_read_stream(uint64_t cancel_id,
+                                Handle fs_handle,
+                                uint64_t offset,
+                                uint64_t len,
+                                bool has_len,
+                                unsigned char *buf,
+                                uintptr_t buf_len);
+
+/**
+ * Open a streaming write from an owned filesystem handle at an explicit
+ * offset.
+ *
+ * `has_len == false` is unbounded; any supplied length (including zero) is a
+ * bound. The returned sink joins the existing write-stream registry, so
+ * `msb_fs_write_stream_write` and `msb_fs_write_stream_close` operate on it
+ * unchanged. Success writes `{"stream_handle":<u64>}`; the caller must close
+ * the stream to finalize the write.
+ */
+char *msb_fs_handle_write_stream(uint64_t cancel_id,
+                                 Handle fs_handle,
+                                 uint64_t offset,
+                                 uint64_t len,
+                                 bool has_len,
+                                 unsigned char *buf,
+                                 uintptr_t buf_len);
 
 /**
  * List a guest directory and transfer an exact-size JSON response.
