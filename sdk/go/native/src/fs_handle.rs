@@ -18,7 +18,7 @@ use std::{
 };
 
 use base64::Engine;
-use microsandbox::sandbox::fs::{FsHandle, FsOpenOptions};
+use microsandbox::sandbox::fs::{FsHandle, FsOpenOptions, FsSetAttrs};
 
 use crate::{
     FfiError, Handle, cancel_unregister, cstr, err_ptr,
@@ -82,6 +82,34 @@ struct GoFsOpenOptions {
     user: Option<String>,
 }
 
+/// Metadata attributes decoded from a set-stat `attrs_json` payload.
+///
+/// Mirrors the protocol `FsSetAttrs` with snake_case keys. Every field is
+/// optional: an absent value leaves that attribute unchanged. Unknown keys are
+/// rejected so a newer Go SDK fails loudly instead of silently dropping a
+/// requested attribute here.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GoFsSetAttrs {
+    /// Unix permission bits.
+    mode: Option<u32>,
+
+    /// Owner user ID.
+    uid: Option<u32>,
+
+    /// Owner group ID.
+    gid: Option<u32>,
+
+    /// File size in bytes.
+    size: Option<u64>,
+
+    /// Access time as Unix timestamp seconds.
+    atime: Option<i64>,
+
+    /// Modification time as Unix timestamp seconds.
+    mtime: Option<i64>,
+}
+
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
@@ -97,6 +125,19 @@ impl From<GoFsOpenOptions> for FsOpenOptions {
             create_new: opts.create_new,
             mode: opts.mode,
             user: opts.user,
+        }
+    }
+}
+
+impl From<GoFsSetAttrs> for FsSetAttrs {
+    fn from(attrs: GoFsSetAttrs) -> Self {
+        Self {
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            size: attrs.size,
+            atime: attrs.atime,
+            mtime: attrs.mtime,
         }
     }
 }
@@ -198,6 +239,19 @@ fn decode_open_options(opts_json: *const c_char) -> Result<GoFsOpenOptions, FfiE
         .map_err(|e| FfiError::invalid_argument(format!("invalid fs open options JSON: {e}")))
 }
 
+/// Decode a set-stat `attrs_json` payload.
+///
+/// A null pointer means no requested changes; malformed JSON and unknown keys
+/// are invalid-argument errors rather than silently dropped attributes.
+fn decode_set_attrs(attrs_json: *const c_char) -> Result<GoFsSetAttrs, FfiError> {
+    if attrs_json.is_null() {
+        return Ok(GoFsSetAttrs::default());
+    }
+    let raw = unsafe { cstr(attrs_json) }?;
+    serde_json::from_str(&raw)
+        .map_err(|e| FfiError::invalid_argument(format!("invalid fs set attrs JSON: {e}")))
+}
+
 /// Map the FFI length pair onto the core's optional length bound.
 ///
 /// A missing length is unbounded (read to EOF, or an unbounded write stream);
@@ -269,6 +323,37 @@ pub unsafe extern "C" fn msb_fs_open_dir(
     })
 }
 
+/// Update metadata for a guest path.
+///
+/// `follow_symlink` selects the final symlink itself when false and its target
+/// when true. `attrs_json` decodes the requested attributes; absent fields are
+/// left unchanged, and a null pointer requests no changes. Success writes
+/// `{"ok":true}`. Path support and rejected values are the backend's decision;
+/// the guest error is surfaced unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_fs_set_stat(
+    cancel_id: u64,
+    handle: Handle,
+    path: *const c_char,
+    follow_symlink: bool,
+    attrs_json: *const c_char,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    run_c(cancel_id, buf, buf_len, || {
+        let sb = get(handle)?;
+        let path = unsafe { cstr(path) }?;
+        let attrs = decode_set_attrs(attrs_json)?;
+        Ok(Box::pin(async move {
+            sb.fs()
+                .set_stat(&path, follow_symlink, attrs.into())
+                .await
+                .map_err(FfiError::from)?;
+            Ok(r#"{"ok":true}"#.into())
+        }))
+    })
+}
+
 /// Close an owned filesystem handle. Synchronous, not cancellable.
 ///
 /// The registry entry is removed even when the guest close fails, so the id
@@ -308,6 +393,34 @@ pub unsafe extern "C" fn msb_fs_handle_stat(
             })
         })?;
         write_output(buf, buf_len, &json)
+    })();
+    cancel_unregister(cancel_id);
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => err_ptr(e),
+    }
+}
+
+/// Update metadata for an owned filesystem handle.
+///
+/// `attrs_json` decodes the requested attributes; absent fields are left
+/// unchanged, and a null pointer requests no changes. The handle stays
+/// registered. Success writes `{"ok":true}` and surfaces any guest rejection
+/// unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_fs_handle_set_stat(
+    cancel_id: u64,
+    fs_handle: Handle,
+    attrs_json: *const c_char,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    let result: Result<(), FfiError> = (|| {
+        let attrs = decode_set_attrs(attrs_json)?;
+        with_fs_handle(cancel_id, fs_handle, |handle| {
+            Box::pin(async move { handle.set_stat(attrs.into()).await.map_err(FfiError::from) })
+        })?;
+        write_output(buf, buf_len, r#"{"ok":true}"#)
     })();
     cancel_unregister(cancel_id);
     match result {
@@ -588,6 +701,55 @@ mod tests {
         let bad = std::ffi::CString::new("not json").unwrap();
         assert_eq!(
             expect_error(decode_open_options(bad.as_ptr())).kind,
+            error_kind::INVALID_ARGUMENT
+        );
+    }
+
+    #[test]
+    fn set_attrs_decode_every_field() {
+        let attrs: GoFsSetAttrs = serde_json::from_str(
+            r#"{"mode":420,"uid":1234,"gid":5678,"size":42,"atime":1700000000,"mtime":1700000050}"#,
+        )
+        .unwrap();
+        let core: FsSetAttrs = attrs.into();
+        assert_eq!(core.mode, Some(420));
+        assert_eq!(core.uid, Some(1234));
+        assert_eq!(core.gid, Some(5678));
+        assert_eq!(core.size, Some(42));
+        assert_eq!(core.atime, Some(1_700_000_000));
+        assert_eq!(core.mtime, Some(1_700_000_050));
+    }
+
+    #[test]
+    fn set_attrs_default_and_unknown_field_behavior() {
+        let attrs: GoFsSetAttrs = serde_json::from_str("{}").unwrap();
+        let core: FsSetAttrs = attrs.into();
+        assert!(core.mode.is_none());
+        assert!(core.uid.is_none());
+        assert!(core.gid.is_none());
+        assert!(core.size.is_none());
+        assert!(core.atime.is_none());
+        assert!(core.mtime.is_none());
+        assert!(serde_json::from_str::<GoFsSetAttrs>(r#"{"path":"/tmp/x"}"#).is_err());
+    }
+
+    #[test]
+    fn set_attrs_null_pointer_decodes_to_the_empty_default() {
+        let attrs = expect_ok(decode_set_attrs(std::ptr::null()));
+        let core: FsSetAttrs = attrs.into();
+        assert!(core.mode.is_none());
+        assert!(core.uid.is_none());
+        assert!(core.gid.is_none());
+        assert!(core.size.is_none());
+        assert!(core.atime.is_none());
+        assert!(core.mtime.is_none());
+    }
+
+    #[test]
+    fn set_attrs_invalid_json_is_an_invalid_argument_error() {
+        let bad = std::ffi::CString::new("not json").unwrap();
+        assert_eq!(
+            expect_error(decode_set_attrs(bad.as_ptr())).kind,
             error_kind::INVALID_ARGUMENT
         );
     }

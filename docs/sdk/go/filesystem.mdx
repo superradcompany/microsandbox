@@ -248,6 +248,52 @@ Get detailed metadata for a file or directory.
   </div>
 </div>
 
+#### <span className="msb-recv">fs.</span><span className="msb-hn">SetStat()</span>
+
+```go
+func (fs *SandboxFSOps) SetStat(ctx context.Context, path string, followSymlink bool, attrs FsSetAttrs) error
+```
+
+<Accordion title="Example">
+
+```go
+mode := uint32(0o640)
+if err := fs.SetStat(ctx, "/app/config.json", true, FsSetAttrs{Mode: &mode}); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Update metadata for a path. Nil fields in `attrs` are left unchanged, and the zero `FsSetAttrs` returns `nil` without contacting the guest. Times are carried as whole Unix seconds, so sub-second precision is truncated.
+
+`followSymlink` selects the final symlink itself when `false` and its target when `true`. Path support depends on the backend, and the guest is authoritative for values it cannot apply; a rejection (for example resizing a directory) surfaces as the backend error instead of being pre-validated locally.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the operation.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>followSymlink</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Apply to the symlink target when <code>true</code>; the link itself when <code>false</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>attrs</code><a className="msb-type" href="#fssetattrs">FsSetAttrs</a></div>
+    <div className="msb-param-desc">Fields to change; nil fields are left unchanged.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+`error`
+
 #### <span className="msb-recv">fs.</span><span className="msb-hn">Mkdir()</span>
 
 ```go
@@ -855,6 +901,44 @@ Return metadata for the open entry; `FsStat.Path` is the path used to open the h
 
 `(*FsStat, error)`
 
+#### <span className="msb-recv">handle.</span><span className="msb-hn">SetStat()</span>
+
+```go
+SetStat(ctx context.Context, attrs FsSetAttrs)
+```
+
+<Accordion title="Example">
+
+```go
+mode := uint32(0o600)
+if err := handle.SetStat(ctx, FsSetAttrs{Mode: &mode}); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Update metadata for the open entry. Nil fields in `attrs` are left unchanged, and the zero `FsSetAttrs` returns `nil` without contacting the guest. Times are carried as whole Unix seconds, so sub-second precision is truncated.
+
+Handle mutation is local-only because handles are local-only. A guest rejection is surfaced unchanged. After `Close`, returns `ErrInvalidHandle` even for the zero `FsSetAttrs`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the operation.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>attrs</code><a className="msb-type" href="#fssetattrs">FsSetAttrs</a></div>
+    <div className="msb-param-desc">Fields to change; nil fields are left unchanged.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+`error`
+
 #### <span className="msb-recv">handle.</span><span className="msb-hn">ReadAt()</span>
 
 ```go
@@ -1223,6 +1307,39 @@ Options accepted by [`OpenFile`](#fs-openfile). The zero value does not open a f
   <div className="msb-param">
     <div className="msb-param-key"><code>User</code><span className="msb-type">*string</span></div>
     <div className="msb-param-desc">Guest user (<code>user[:group]</code>) to open as. Nil uses root</div>
+  </div>
+</div>
+
+### FsSetAttrs
+
+Metadata fields accepted by [`fs.SetStat`](#fs-setstat) and [`handle.SetStat`](#handle-setstat). Nil fields are left unchanged, and the zero value is a no-op. Times are carried as whole Unix seconds, so sub-second precision is truncated.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Mode</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Unix permission bits; nil leaves them unchanged</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UID</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Owner user ID; nil leaves it unchanged</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>GID</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Owner group ID; nil leaves it unchanged</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Size</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">File size in bytes; nil leaves it unchanged</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>AccessTime</code><span className="msb-type">*time.Time</span></div>
+    <div className="msb-param-desc">Last access time, truncated to whole Unix seconds; nil leaves it unchanged</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ModTime</code><span className="msb-type">*time.Time</span></div>
+    <div className="msb-param-desc">Last modification time, truncated to whole Unix seconds; nil leaves it unchanged</div>
   </div>
 </div>
 
