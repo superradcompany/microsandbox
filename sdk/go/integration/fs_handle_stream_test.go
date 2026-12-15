@@ -60,6 +60,24 @@ func TestFsHandleReadStreamAtOffset(t *testing.T) {
 	if got.String() != "56789abcdef" {
 		t.Errorf("stream to EOF = %q, want %q", got.String(), "56789abcdef")
 	}
+
+	// A supplied zero length is a bound, not "read to EOF": the stream ends
+	// immediately and delivers no bytes.
+	empty, err := handle.ReadStreamAt(ctx, 5, fsHandleLength(0))
+	if err != nil {
+		t.Fatalf("ReadStreamAt zero length: %v", err)
+	}
+	got.Reset()
+	if _, err := empty.CopyTo(ctx, &got); err != nil {
+		_ = empty.Close()
+		t.Fatalf("CopyTo zero length: %v", err)
+	}
+	if err := empty.Close(); err != nil {
+		t.Fatalf("Close zero-length stream: %v", err)
+	}
+	if got.Len() != 0 {
+		t.Errorf("zero-length stream returned %d bytes, want 0", got.Len())
+	}
 }
 
 // TestFsHandleWriteStreamAtOffset writes through a handle stream at an offset
@@ -272,8 +290,12 @@ func TestFsHandleWriteStreamAtCloseCancelled(t *testing.T) {
 		t.Fatalf("Close with cancelled context = %v, want ErrCancelled", err)
 	}
 
-	// Write-stream close drops the registry entry before finalizing, so the
-	// stream is gone; the filesystem handle itself stays usable.
+	// Write-stream close removes the registry entry before finalizing, so the
+	// stream is already released: a second close reports ErrInvalidHandle while
+	// the filesystem handle itself stays usable.
+	if err := stream.Close(ctx); !microsandbox.IsKind(err, microsandbox.ErrInvalidHandle) {
+		t.Fatalf("second Close after cancelled close = %v, want ErrInvalidHandle", err)
+	}
 	if _, err := handle.Stat(ctx); err != nil {
 		t.Fatalf("Stat after cancelled stream close: %v", err)
 	}

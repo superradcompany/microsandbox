@@ -8,7 +8,8 @@ import "context"
 // A nil length reads from offset to EOF. Any supplied length, including zero,
 // bounds the read. The result may be shorter than the request at EOF and is
 // empty when offset is at or past the end. Reading a very large range to EOF
-// loads it into caller-controlled memory; use ReadStream for large files.
+// loads it into caller-controlled memory; use ReadStreamAt for large ranges so
+// the stream keeps reading this open handle instead of reopening the path.
 //
 // After Close, ReadAt returns ErrInvalidHandle. A nil or zero-value handle is
 // invalid in the same way.

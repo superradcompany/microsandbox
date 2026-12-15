@@ -883,7 +883,7 @@ fmt.Printf("%d bytes to EOF\n", len(rest))
 
 Read up to `length` bytes starting at `offset`. Every read is positional and does not move a shared file position. A nil `length` reads to EOF; any supplied length, including zero, bounds the read.
 
-The result may be shorter than the request at EOF and is empty at or past the end. A nil length on a very large file loads the whole remainder into memory; use [`ReadStream`](#fs-readstream) for large ranges. After `Close`, returns `ErrInvalidHandle`.
+The result may be shorter than the request at EOF and is empty at or past the end. A nil length on a very large file loads the whole remainder into memory; use [`ReadStreamAt`](#handle-readstreamat) for large ranges so the stream keeps reading this open handle instead of reopening the path. After `Close`, returns `ErrInvalidHandle`.
 
 <p className="msb-label">Parameters</p>
 
@@ -966,7 +966,7 @@ if err != nil {
 }
 defer stream.Close()
 
-if _, err := stream.CopyTo(ctx, w); err != nil {
+if _, err := stream.CopyTo(ctx, os.Stdout); err != nil {
     return err
 }
 ```
@@ -975,14 +975,14 @@ if _, err := stream.CopyTo(ctx, w); err != nil {
 
 Open a chunked read starting at `offset`. A nil `length` reads from `offset` to EOF; any supplied length, including zero, bounds the stream. The returned [`*FsReadStream`](#fsreadstream) is the same type as [`ReadStream`](#fs-readstream) and must be closed with its `Close` method.
 
-Use this instead of [`ReadAt`](#handle-readat) for large ranges: data arrives in chunks, and the stream keeps the open handle alive until it is released. After `Close` on the handle, returns `ErrInvalidHandle`.
+Use this instead of [`ReadAt`](#handle-readat) for large ranges: data arrives in chunks, and the stream keeps the open handle from being released until the stream closes. Finish the stream before `Close` on the handle: `Close` releases the guest handle and may interrupt the stream. After `Close` on the handle, returns `ErrInvalidHandle`.
 
 <p className="msb-label">Parameters</p>
 
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
-    <div className="msb-param-desc">Cancels the stream open and later chunk receives.</div>
+    <div className="msb-param-desc">Cancels opening the stream.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>offset</code><span className="msb-type">uint64</span></div>
@@ -1027,14 +1027,14 @@ return stream.Close(ctx)
 
 Open a chunked write starting at `offset`. A nil `length` is unbounded; any supplied length, including zero, bounds the stream. The returned [`*FsWriteStream`](#fswritestream) is the same type as [`WriteStream`](#fs-writestream) and must be closed with `Close(ctx)` to finalize the write.
 
-Every write is positional; the stream does not move a shared file position. After `Close` on the handle, returns `ErrInvalidHandle`.
+Every write is positional; the stream does not move a shared file position. Finish the stream before `Close` on the handle: `Close` releases the guest handle and may interrupt the stream, so an unfinished write stream may not finalize. After `Close` on the handle, returns `ErrInvalidHandle`.
 
 <p className="msb-label">Parameters</p>
 
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
-    <div className="msb-param-desc">Cancels the stream open, chunk writes, and the finalizing close.</div>
+    <div className="msb-param-desc">Cancels opening the stream.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>offset</code><span className="msb-type">uint64</span></div>
