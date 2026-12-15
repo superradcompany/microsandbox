@@ -1044,6 +1044,8 @@ msb install --list                   # List installed commands
 
 By default, each run reuses the same sandbox, keeping its files and mounts. Add `--tmp` to create a fresh sandbox each time and delete it on exit. Files in mounted host folders are kept.
 
+A persisted alias also serves as the sandbox name. It must start with an ASCII letter or digit and use at most 128 bytes of ASCII letters, digits, dots, hyphens, and underscores. With `--tmp`, the alias name is only used as the executable name.
+
 To mount the folder you run the command from:
 
 <CodeGroup>

@@ -3,6 +3,7 @@
 mod context;
 mod exec_cloud;
 mod image_prune_exclude_from;
+mod install;
 mod jobs_surface;
 #[cfg(feature = "net")]
 mod modify_secret_output;
