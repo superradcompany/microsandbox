@@ -412,7 +412,7 @@ fn with_xattr_fd<T>(
         if platform::mode_file_type(st.st_mode) == platform::MODE_LNK {
             return on_symlink();
         }
-        return operation(inode_fd.raw());
+        operation(inode_fd.raw())
     }
 
     #[cfg(target_os = "macos")]

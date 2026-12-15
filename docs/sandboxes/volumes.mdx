@@ -501,10 +501,10 @@ For stronger in-guest hardening, create the sandbox with the restricted security
 Bind mounts and directory-backed named volumes use `strict`, `relaxed`, or `off` stat virtualization. The default is `strict`.
 
 - `strict` is fail-closed: it probes the host backing path and requires xattr support. On Linux, guest-created symlinks are stored as file-backed regular files because `user.*` xattrs cannot be attached to real symlinks, and `strict` uses that xattr overlay for guest ownership and mode. Host tools therefore see a regular file whose contents are the link target.
-- `relaxed` applies the overlay when present and tolerates missing xattr support. Use it when host-side tools need real symlinks while regular files should still get stat virtualization.
+- `relaxed` applies the overlay when present and tolerates missing xattr support. On Linux, use it when host-side tools need real symlinks while regular files should still get stat virtualization.
 - `off` presents literal host metadata and neither reads nor writes the override xattr.
 
-Under `relaxed` and `off`, guest-created symlinks are real host symlinks. Guest reads remain contained by the backend, but host tools reading the shared directory follow those symlinks anywhere the host user can. On Linux, guest xattr queries on a real symlink report no attributes instead of failing, because Linux does not attach `user.*` xattrs to symlinks. macOS keeps its existing symlink xattr behavior.
+On Linux, guest-created symlinks under `relaxed` and `off` are real host symlinks (macOS always creates real host symlinks, while Windows stores `relaxed` symlinks as regular files and rejects symlink creation under `off`). Guest reads remain contained by the backend, but host tools reading the shared directory follow those symlinks anywhere the host user can. On Linux, guest xattr queries on a real symlink report no attributes instead of failing, because Linux does not attach `user.*` xattrs to symlinks. macOS keeps its existing symlink xattr behavior.
 
 ### Fallback guest ownership
 
