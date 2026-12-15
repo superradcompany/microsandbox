@@ -2823,9 +2823,18 @@ impl HostPattern {
     /// one trailing dot (FQDN form) from both the pattern and the candidate
     /// hostname.
     pub fn matches(&self, hostname: &str) -> bool {
+        if matches!(self, HostPattern::Any) {
+            return true;
+        }
         let hostname = strip_single_trailing_dot(hostname);
+        if hostname.is_empty() {
+            return false;
+        }
         match self {
-            HostPattern::Exact(h) => hostname.eq_ignore_ascii_case(strip_single_trailing_dot(h)),
+            HostPattern::Exact(h) => {
+                let pattern = strip_single_trailing_dot(h);
+                !pattern.is_empty() && hostname.eq_ignore_ascii_case(pattern)
+            }
             HostPattern::Wildcard(pattern) => {
                 if let Some(suffix) = pattern.strip_prefix("*.") {
                     let suffix = strip_single_trailing_dot(suffix);
@@ -2838,7 +2847,8 @@ impl HostPattern {
                             && hostname[hostname.len() - suffix.len()..]
                                 .eq_ignore_ascii_case(suffix))
                 } else {
-                    hostname.eq_ignore_ascii_case(strip_single_trailing_dot(pattern))
+                    let pattern = strip_single_trailing_dot(pattern);
+                    !pattern.is_empty() && hostname.eq_ignore_ascii_case(pattern)
                 }
             }
             HostPattern::Any => true,
@@ -3938,12 +3948,21 @@ mod tests {
                 "sub.example.com..",
                 false,
             ),
-            // Degenerate wildcard patterns never match.
+            // Degenerate empty/dot/wildcard patterns never match.
+            (HostPattern::Exact(".".into()), "", false),
+            (HostPattern::Exact("".into()), ".", false),
+            (HostPattern::Exact(".".into()), ".", false),
+            (HostPattern::Exact("".into()), "", false),
+            (HostPattern::Wildcard(".".into()), "", false),
+            (HostPattern::Wildcard("".into()), ".", false),
+            (HostPattern::Exact("..".into()), ".", false),
+            (HostPattern::Exact(".".into()), "..", false),
             (HostPattern::parse("*."), "example.com", false),
             (HostPattern::parse("*."), "*", false),
             (HostPattern::parse("*.."), "example.com", false),
             // Wildcard Any always matches.
             (HostPattern::Any, "example.com.", true),
+            (HostPattern::Any, "", true),
         ];
 
         for (pattern, hostname, expected) in cases {

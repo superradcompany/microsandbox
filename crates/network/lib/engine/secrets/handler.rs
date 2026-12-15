@@ -2825,6 +2825,7 @@ fn host_pattern_allowed(
 }
 
 fn host_alias_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIdentity<'_>) -> bool {
+    let sni = sni.strip_suffix('.').unwrap_or(sni);
     if !sni.eq_ignore_ascii_case(crate::HOST_ALIAS) || !pattern.matches(crate::HOST_ALIAS) {
         return false;
     }
@@ -6307,6 +6308,29 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer $KEY\r\n\r\n",
             crate::HOST_ALIAS
         );
+        let output = handler.substitute(input.as_bytes()).unwrap();
+
+        assert!(
+            String::from_utf8(output.into_owned())
+                .unwrap()
+                .contains("real-secret")
+        );
+    }
+
+    #[test]
+    fn host_alias_matches_gateway_with_trailing_dot_without_dns_pin() {
+        let gateway = Ipv4Addr::new(192, 0, 2, 1);
+        let shared = SharedState::new(16);
+        shared.set_gateway_ips(Some(gateway), None);
+
+        let fqdn = format!("{}.", crate::HOST_ALIAS);
+        let mut secret = make_secret("$KEY", "real-secret", &fqdn);
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let mut handler =
+            SecretsHandler::new_plain_http(&config, &fqdn, IpAddr::V4(gateway), &shared);
+
+        let input = format!("GET / HTTP/1.1\r\nHost: {fqdn}\r\nAuthorization: Bearer $KEY\r\n\r\n");
         let output = handler.substitute(input.as_bytes()).unwrap();
 
         assert!(
