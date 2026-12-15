@@ -38,12 +38,7 @@ impl HostSecretStore {
     ///
     /// References starting with the reserved `msb-managed/` prefix are rejected.
     pub fn set(reference: &str, value: &str) -> MicrosandboxResult<()> {
-        SecretStore::verify_user_reference(reference)?;
-        if value.is_empty() {
-            return Err(MicrosandboxError::InvalidConfig(
-                "secret store value must not be empty".to_string(),
-            ));
-        }
+        SecretStore::verify_user_entry(reference, value)?;
 
         let store = SecretStore::from_ambient()?;
 
