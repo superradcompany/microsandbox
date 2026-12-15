@@ -203,6 +203,8 @@ typedef char *(*msb_fs_open_file_fn)(uint64_t cancel_id, uint64_t handle, const 
 typedef char *(*msb_fs_open_dir_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_handle_close_fn)(uint64_t fs_handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_handle_stat_fn)(uint64_t cancel_id, uint64_t fs_handle, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_read_owned_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t **out, size_t *out_len);
+typedef char *(*msb_fs_handle_write_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, const char *data_b64, uint8_t *buf, size_t buf_len);
 
 typedef char *(*msb_sandbox_metrics_stream_fn)(uint64_t cancel_id, uint64_t handle, uint64_t interval_ms, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_metrics_recv_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
@@ -421,6 +423,8 @@ struct msb_library {
     msb_fs_open_dir_fn ptr_msb_fs_open_dir;
     msb_fs_handle_close_fn ptr_msb_fs_handle_close;
     msb_fs_handle_stat_fn ptr_msb_fs_handle_stat;
+    msb_fs_handle_read_owned_fn ptr_msb_fs_handle_read_owned;
+    msb_fs_handle_write_fn ptr_msb_fs_handle_write;
     msb_sandbox_metrics_stream_fn ptr_msb_sandbox_metrics_stream;
     msb_metrics_recv_fn ptr_msb_metrics_recv;
     msb_metrics_close_fn ptr_msb_metrics_close;
@@ -725,6 +729,8 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE_OPTIONAL(msb_fs_open_dir);
 	RESOLVE_OPTIONAL(msb_fs_handle_close);
 	RESOLVE_OPTIONAL(msb_fs_handle_stat);
+	RESOLVE_OPTIONAL(msb_fs_handle_read_owned);
+	RESOLVE_OPTIONAL(msb_fs_handle_write);
 	RESOLVE(msb_sandbox_metrics_stream);
 	RESOLVE(msb_metrics_recv);
 	RESOLVE(msb_metrics_close);
@@ -1235,6 +1241,9 @@ char * call_msb_fs_exists(uint64_t cancel_id, uint64_t handle, const char *path,
 bool provider_has_fs_handles(msb_library *library) {
     return library->handle && dlsym(library->handle, "msb_supports_fs_handles") != NULL;
 }
+bool provider_has_fs_handle_io(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_fs_handle_io") != NULL;
+}
 char * provider_call_msb_fs_open_file(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, const char *opts_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_open_file ? library->ptr_msb_fs_open_file(cancel_id, handle, path, opts_json, buf, buf_len) : NULL;
 }
@@ -1246,6 +1255,12 @@ char * provider_call_msb_fs_handle_close(msb_library *library, uint64_t fs_handl
 }
 char * provider_call_msb_fs_handle_stat(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_handle_stat ? library->ptr_msb_fs_handle_stat(cancel_id, fs_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_read_owned(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t **out, size_t *out_len) {
+	return library->ptr_msb_fs_handle_read_owned ? library->ptr_msb_fs_handle_read_owned(cancel_id, fs_handle, offset, len, has_len, out, out_len) : NULL;
+}
+char * provider_call_msb_fs_handle_write(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, const char *data_b64, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_handle_write ? library->ptr_msb_fs_handle_write(cancel_id, fs_handle, offset, data_b64, buf, buf_len) : NULL;
 }
 char * provider_call_msb_sandbox_metrics_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, uint64_t interval_ms, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_sandbox_metrics_stream ? library->ptr_msb_sandbox_metrics_stream(cancel_id, handle, interval_ms, buf, buf_len) : NULL;
@@ -4708,21 +4723,9 @@ func (library *Library) hasFsListOwned() bool {
 // fsListOwned retrieves an exact-size response. callRaw waits for the native
 // call to finish on cancellation before the input and output slots are freed.
 func (library *Library) fsListOwned(ctx context.Context, handle uint64, path *C.char) ([]byte, error) {
-	out, length, cleanup := library.allocRustBytesOut()
-	defer cleanup()
-	defer library.freeRustBytes(out, length)
-
-	err := library.callRaw(ctx, func(cancelID C.uint64_t) *C.char {
+	return library.callOwned(ctx, func(cancelID C.uint64_t, out **C.uint8_t, length *C.size_t) *C.char {
 		return C.provider_call_msb_fs_list_owned(library.table, cancelID, C.uint64_t(handle), path, out, length)
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Move ownership before copying, so a panicking copy cannot free the allocation twice.
-	ptr, size := *out, *length
-	*out, *length = nil, 0
-	return library.takeRustBytes(ptr, size), nil
 }
 
 // callOwned runs one owned-response native call: Rust allocates an
@@ -5088,6 +5091,18 @@ func (library *Library) requireFsHandles() error {
 	return nil
 }
 
+// requireFsHandleIO refuses positional reads and writes on a native library
+// that predates the handle-IO marker, before any registry or guest access.
+func (library *Library) requireFsHandleIO() error {
+	if !bool(C.provider_has_fs_handle_io(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "positional filesystem reads and writes require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
 // decodeFsHandle decodes an open response {"handle":u64}. The Rust registry
 // allocates ids from 1, so a zero handle is rejected as invalid.
 func decodeFsHandle(out, op string) (C.uint64_t, error) {
@@ -5234,6 +5249,61 @@ func (h *FsHandleHandle) Stat(ctx context.Context) (*FsStat, error) {
 		return nil, fmt.Errorf("parse fs_handle_stat: %w", err)
 	}
 	return &stat, nil
+}
+
+// ReadAt reads bytes at an explicit offset. A nil length reads to EOF; a
+// non-nil length, including zero, bounds the read. The result uses an owned
+// exact-size response, so ranges larger than the legacy 1 MiB buffer work.
+func (h *FsHandleHandle) ReadAt(ctx context.Context, offset uint64, length *uint64) ([]byte, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := h.lib().requireFsHandleIO(); err != nil {
+		return nil, err
+	}
+	hasLen := C.bool(false)
+	lenValue := C.uint64_t(0)
+	if length != nil {
+		hasLen = C.bool(true)
+		lenValue = C.uint64_t(*length)
+	}
+	payload, err := h.lib().callOwned(ctx, func(cancelID C.uint64_t, out **C.uint8_t, outLen *C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_read_owned(h.lib().table, cancelID, h.handle, C.uint64_t(offset), lenValue, hasLen, out, outLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Data string `json:"data_b64"`
+	}
+	if err := json.Unmarshal(payload, &response); err != nil {
+		return nil, fmt.Errorf("parse fs_handle_read: %w", err)
+	}
+	if response.Data == "" {
+		return []byte{}, nil
+	}
+	data, err := base64.StdEncoding.DecodeString(response.Data)
+	if err != nil {
+		return nil, fmt.Errorf("decode fs_handle_read: %w", err)
+	}
+	return data, nil
+}
+
+// WriteAt writes data at an explicit offset without moving a shared file
+// position. The payload is base64-encoded for transport.
+func (h *FsHandleHandle) WriteAt(ctx context.Context, offset uint64, data []byte) error {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	if err := h.lib().requireFsHandleIO(); err != nil {
+		return err
+	}
+	cData := C.CString(base64.StdEncoding.EncodeToString(data))
+	defer C.free(unsafe.Pointer(cData))
+	_, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_write(h.lib().table, cancelID, h.handle, C.uint64_t(offset), cData, buf, bufLen)
+	})
+	return err
 }
 
 func (receiver *FsHandleHandle) lib() *Library {

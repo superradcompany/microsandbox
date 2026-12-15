@@ -1100,6 +1100,12 @@ bool msb_supports_sandbox_rlimits(void);
 bool msb_supports_fs_handles(void);
 
 /**
+ * Capability marker for positional filesystem reads and writes in the Go
+ * bindings.
+ */
+bool msb_supports_fs_handle_io(void);
+
+/**
  * Advertise enforcement of the snapshot import byte limit.
  */
 void msb_supports_snapshot_import_budget(void);
@@ -1204,6 +1210,36 @@ char *msb_fs_handle_stat(uint64_t cancel_id,
                          Handle fs_handle,
                          unsigned char *buf,
                          uintptr_t buf_len);
+
+/**
+ * Read bytes from an owned filesystem handle at an explicit offset.
+ *
+ * `has_len == false` reads to EOF; any supplied length (including zero) is a
+ * bounded read. The base64-encoded bytes are transferred through an
+ * exact-size owned allocation so ranges larger than the legacy fixed buffer
+ * work, and the caller must release them with `msb_agent_free_bytes`.
+ */
+char *msb_fs_handle_read_owned(uint64_t cancel_id,
+                               Handle fs_handle,
+                               uint64_t offset,
+                               uint64_t len,
+                               bool has_len,
+                               unsigned char **out_ptr,
+                               uintptr_t *out_len);
+
+/**
+ * Write bytes to an owned filesystem handle at an explicit offset.
+ *
+ * The base64 payload is decoded before the handle is looked up, so malformed
+ * input is an invalid-argument error rather than a registry miss. Success
+ * writes `{"ok":true}` and does not move a shared file position.
+ */
+char *msb_fs_handle_write(uint64_t cancel_id,
+                          Handle fs_handle,
+                          uint64_t offset,
+                          const char *data_b64,
+                          unsigned char *buf,
+                          uintptr_t buf_len);
 
 /**
  * List a guest directory and transfer an exact-size JSON response.

@@ -149,6 +149,17 @@ func TestFsHandlesRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
 	}())
 }
 
+func TestFsHandleIORefusesOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	expectUnsupported(t, func() error {
+		_, err := (&FsHandleHandle{}).ReadAt(context.Background(), 0, nil)
+		return err
+	}())
+	expectUnsupported(t, func() error {
+		return (&FsHandleHandle{}).WriteAt(context.Background(), 0, []byte("x"))
+	}())
+}
+
 // The positive side: a current native library exposes all three markers.
 func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	path := os.Getenv("MSB_CURRENT_SURFACE_NATIVE")
@@ -181,6 +192,9 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if err := library.requireFsHandles(); err != nil {
 		t.Errorf("fs handles marker missing: %v", err)
+	}
+	if err := library.requireFsHandleIO(); err != nil {
+		t.Errorf("fs handle IO marker missing: %v", err)
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")

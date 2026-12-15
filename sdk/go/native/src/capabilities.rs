@@ -57,6 +57,13 @@ pub extern "C" fn msb_supports_fs_handles() -> bool {
     true
 }
 
+/// Capability marker for positional filesystem reads and writes in the Go
+/// bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_fs_handle_io() -> bool {
+    true
+}
+
 /// Advertise enforcement of the snapshot import byte limit.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_snapshot_import_budget() {}
