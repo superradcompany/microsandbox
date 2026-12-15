@@ -2457,6 +2457,81 @@ network:
     }
 
     #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn published_port_overlaps_are_rejected_after_layering() {
+        use microsandbox::{Context, LocalContext};
+
+        use crate::commands::common::apply_sandbox_opts_after_config;
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalContext::builder()
+            .home(dir.path().join("home"))
+            .config_path(dir.path().join("config.json"))
+            .build()
+            .unwrap();
+
+        for (fields, cli_port, conflict) in [
+            (
+                "ports: ['8000:80']\nnetwork: {ports: ['8001:90']}",
+                None,
+                None,
+            ),
+            ("ports: ['8000:80', '8000:90/udp']", None, None),
+            (
+                "ports: ['127.0.0.1:8000:80', '127.0.0.2:8000:90']",
+                None,
+                None,
+            ),
+            ("ports: ['0:80', '0:90']", None, None),
+            (
+                "ports: ['8000:80']\nnetwork: {ports: ['8000:90']}",
+                None,
+                Some("127.0.0.1:8000:80/tcp overlaps 127.0.0.1:8000:90/tcp"),
+            ),
+            (
+                "ports: ['8000:80', '8000:90']",
+                None,
+                Some("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+            ),
+            (
+                "ports: ['8000-8002:80-82', '8001:90']",
+                None,
+                Some("127.0.0.1:8001:90/tcp overlaps 127.0.0.1:8001:81/tcp"),
+            ),
+            (
+                "ports: ['8000:80']",
+                Some("8000:90"),
+                Some("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+            ),
+            (
+                "ports: ['0.0.0.0:8000:80', '127.0.0.1:8000:90']",
+                None,
+                Some("127.0.0.1:8000:90/tcp overlaps 0.0.0.0:8000:80/tcp"),
+            ),
+        ] {
+            let contents = format!("image: alpine\n{fields}\n");
+            let root = write_config(dir.path(), "ports.yaml", &contents);
+            let sources = SandboxConfigSources::default().source(SandboxConfigKind::Root, root);
+            let resolved = resolve(&sources).unwrap();
+            let builder = resolved.apply(local.sandboxes().builder("ports")).unwrap();
+            let opts = SandboxOpts {
+                port: cli_port.into_iter().map(str::to_owned).collect(),
+                ..Default::default()
+            };
+            let builder = apply_sandbox_opts_after_config(builder, &opts).unwrap();
+
+            let result = builder.build().await;
+
+            if let Some(conflict) = conflict {
+                let error = result.expect_err(fields);
+                assert!(error.to_string().contains(conflict), "{fields}: {error}");
+            } else {
+                assert_eq!(result.unwrap().spec.network.ports.len(), 2, "{fields}");
+            }
+        }
+    }
+
+    #[cfg(feature = "net")]
     #[test]
     fn published_port_ranges_reject_invalid_yaml() {
         let dir = tempfile::tempdir().unwrap();

@@ -186,6 +186,20 @@ fn duplicate_literal_disk_paths_match_create() {
     );
 }
 
+#[cfg(feature = "net")]
+#[test]
+fn duplicate_published_ports_match_create() {
+    for (port, valid) in [(8001, true), (8000, false)] {
+        let dir = parity_directory();
+        std::fs::create_dir(dir.path().join("root")).unwrap();
+        let contents = format!(
+            "image: {{bind: ./root}}\nports: ['8000:80']\nnetwork: {{ports: ['{port}:90']}}\n"
+        );
+
+        parity(dir.path(), &contents, valid);
+    }
+}
+
 #[test]
 fn missing_image_names_the_checked_file() {
     let dir = tempfile::tempdir().unwrap();
