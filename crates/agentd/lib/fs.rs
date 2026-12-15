@@ -1051,13 +1051,13 @@ async fn handle_fstat(id: u32, state: &FsState, handle: u64) -> FsResponse {
 }
 
 async fn handle_fsetstat(id: u32, state: &FsState, handle: u64, attrs: FsSetAttrs) -> FsResponse {
-    let (file, _, path) = match state.file(id, handle, false, false) {
+    let (file, _, _) = match state.file(id, handle, false, false) {
         Ok(v) => v,
         Err(e) => return error_response(format!("fsetstat: {e}")),
     };
 
     let mut file = file.lock().await;
-    match apply_file_attrs(&mut file, &path, attrs).await {
+    match apply_file_attrs(&mut file, attrs).await {
         Ok(()) => ok_response(None),
         Err(e) => error_response(format!("fsetstat: {e}")),
     }
@@ -1629,17 +1629,13 @@ async fn apply_path_attrs(
     }
 
     if attrs.atime.is_some() || attrs.mtime.is_some() {
-        set_times_path(path, follow_symlink, attrs.atime, attrs.mtime).await?;
+        set_times_path(path, follow_symlink, attrs.atime, attrs.mtime)?;
     }
 
     Ok(())
 }
 
-async fn apply_file_attrs(
-    file: &mut tokio::fs::File,
-    path: &str,
-    attrs: FsSetAttrs,
-) -> Result<(), String> {
+async fn apply_file_attrs(file: &mut tokio::fs::File, attrs: FsSetAttrs) -> Result<(), String> {
     if let Some(size) = attrs.size {
         file.set_len(size)
             .await
@@ -1662,7 +1658,7 @@ async fn apply_file_attrs(
     }
 
     if attrs.atime.is_some() || attrs.mtime.is_some() {
-        set_times_fd(file.as_raw_fd(), path, attrs.atime, attrs.mtime).await?;
+        set_times_fd(file.as_raw_fd(), attrs.atime, attrs.mtime)?;
     }
 
     Ok(())
@@ -1690,19 +1686,13 @@ fn chown_path(
     Ok(())
 }
 
-async fn set_times_path(
+fn set_times_path(
     path: &str,
     follow_symlink: bool,
     atime: Option<i64>,
     mtime: Option<i64>,
 ) -> Result<(), String> {
-    let meta = if follow_symlink {
-        tokio::fs::metadata(path).await
-    } else {
-        tokio::fs::symlink_metadata(path).await
-    }
-    .map_err(|e| format!("stat before utimensat: {e}"))?;
-    let times = timespecs(atime.unwrap_or(meta.atime()), mtime.unwrap_or(meta.mtime()));
+    let times = timespecs(atime, mtime);
     let c_path = cstring_path(path)?;
     let flags = if follow_symlink {
         0
@@ -1716,16 +1706,17 @@ async fn set_times_path(
     Ok(())
 }
 
-async fn set_times_fd(
+/// Apply the requested times through the open descriptor.
+///
+/// Omitted values use `UTIME_OMIT`, so the kernel preserves them. The original
+/// path is never consulted: a renamed or unlinked file still updates, and a
+/// replacement at that path cannot supply times for this file.
+fn set_times_fd(
     fd: std::os::fd::RawFd,
-    path: &str,
     atime: Option<i64>,
     mtime: Option<i64>,
 ) -> Result<(), String> {
-    let meta = tokio::fs::metadata(path)
-        .await
-        .map_err(|e| format!("stat before futimens: {e}"))?;
-    let times = timespecs(atime.unwrap_or(meta.atime()), mtime.unwrap_or(meta.mtime()));
+    let times = timespecs(atime, mtime);
     let rc = unsafe { libc::futimens(fd, times.as_ptr()) };
     if rc != 0 {
         return Err(format!("futimens: {}", std::io::Error::last_os_error()));
@@ -1733,17 +1724,23 @@ async fn set_times_fd(
     Ok(())
 }
 
-fn timespecs(atime: i64, mtime: i64) -> [libc::timespec; 2] {
-    [
-        libc::timespec {
-            tv_sec: atime as _,
+/// Build the `utimensat`/`futimens` pair, marking omitted values with
+/// `UTIME_OMIT` so the kernel leaves the corresponding time unchanged.
+fn timespecs(atime: Option<i64>, mtime: Option<i64>) -> [libc::timespec; 2] {
+    [optional_timespec(atime), optional_timespec(mtime)]
+}
+
+fn optional_timespec(seconds: Option<i64>) -> libc::timespec {
+    match seconds {
+        Some(seconds) => libc::timespec {
+            tv_sec: seconds as _,
             tv_nsec: 0,
         },
-        libc::timespec {
-            tv_sec: mtime as _,
-            tv_nsec: 0,
+        None => libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
         },
-    ]
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -2535,6 +2532,71 @@ mod tests {
         codec::try_decode_from_buf(&mut output.frame)
             .unwrap()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn file_attr_times_use_the_descriptor_not_the_original_path() {
+        let path = test_path("fsetstat-times");
+        let moved = test_path("fsetstat-times-moved");
+        let mut file = tokio::fs::File::create(&path).await.unwrap();
+
+        apply_file_attrs(
+            &mut file,
+            FsSetAttrs {
+                atime: Some(1_000),
+                mtime: Some(2_000),
+                ..FsSetAttrs::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Move the open file away and put another file at its old path.
+        tokio::fs::rename(&path, &moved).await.unwrap();
+        let mut replacement = tokio::fs::File::create(&path).await.unwrap();
+        apply_file_attrs(
+            &mut replacement,
+            FsSetAttrs {
+                atime: Some(4_000),
+                mtime: Some(5_000),
+                ..FsSetAttrs::default()
+            },
+        )
+        .await
+        .unwrap();
+        drop(replacement);
+
+        // An omitted mtime must come from this descriptor, not the replacement.
+        apply_file_attrs(
+            &mut file,
+            FsSetAttrs {
+                atime: Some(3_000),
+                ..FsSetAttrs::default()
+            },
+        )
+        .await
+        .unwrap();
+        let meta = file.metadata().await.unwrap();
+        assert_eq!(meta.atime(), 3_000);
+        assert_eq!(meta.mtime(), 2_000);
+
+        // The original path is gone; the open descriptor still updates.
+        tokio::fs::remove_file(&path).await.unwrap();
+        apply_file_attrs(
+            &mut file,
+            FsSetAttrs {
+                mtime: Some(6_000),
+                ..FsSetAttrs::default()
+            },
+        )
+        .await
+        .unwrap();
+        let meta = file.metadata().await.unwrap();
+        assert_eq!(meta.atime(), 3_000, "an omitted time must be preserved");
+        assert_eq!(meta.mtime(), 6_000);
+
+        drop(file);
+        tokio::fs::remove_file(&moved).await.unwrap();
     }
 
     fn test_path(name: &str) -> std::path::PathBuf {
