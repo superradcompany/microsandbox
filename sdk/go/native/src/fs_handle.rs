@@ -241,8 +241,8 @@ fn decode_open_options(opts_json: *const c_char) -> Result<GoFsOpenOptions, FfiE
 
 /// Decode a set-stat `attrs_json` payload.
 ///
-/// A null pointer means no requested changes; malformed JSON and unknown keys
-/// are invalid-argument errors rather than silently dropped attributes.
+/// A null pointer requests no attribute changes; malformed JSON and unknown
+/// keys are invalid-argument errors rather than silently dropped attributes.
 fn decode_set_attrs(attrs_json: *const c_char) -> Result<GoFsSetAttrs, FfiError> {
     if attrs_json.is_null() {
         return Ok(GoFsSetAttrs::default());
@@ -327,9 +327,11 @@ pub unsafe extern "C" fn msb_fs_open_dir(
 ///
 /// `follow_symlink` selects the final symlink itself when false and its target
 /// when true. `attrs_json` decodes the requested attributes; absent fields are
-/// left unchanged, and a null pointer requests no changes. Success writes
-/// `{"ok":true}`. Path support and rejected values are the backend's decision;
-/// the guest error is surfaced unchanged.
+/// left unchanged, and a null pointer requests no attribute changes. The guest
+/// still receives a `SetStat` with no attributes; the public Go zero-value
+/// no-op shortcut is what avoids the call. Success writes `{"ok":true}`. Path
+/// support and rejected values are the backend's decision; the guest error is
+/// surfaced unchanged.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_fs_set_stat(
     cancel_id: u64,
@@ -404,9 +406,10 @@ pub unsafe extern "C" fn msb_fs_handle_stat(
 /// Update metadata for an owned filesystem handle.
 ///
 /// `attrs_json` decodes the requested attributes; absent fields are left
-/// unchanged, and a null pointer requests no changes. The handle stays
-/// registered. Success writes `{"ok":true}` and surfaces any guest rejection
-/// unchanged.
+/// unchanged, and a null pointer requests no attribute changes. The guest
+/// still receives a `SetStat` with no attributes; the public Go zero-value
+/// no-op shortcut is what avoids the call. The handle stays registered.
+/// Success writes `{"ok":true}` and surfaces any guest rejection unchanged.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_fs_handle_set_stat(
     cancel_id: u64,

@@ -58,6 +58,25 @@ func TestBuildFFIFsSetAttrsOmitsNilFields(t *testing.T) {
 	}
 }
 
+func TestBuildFFIFsSetAttrsEmitsPointerToZeroFields(t *testing.T) {
+	// Set size 0 and the Unix epoch are real requests, not "leave unchanged":
+	// omitempty must not drop a non-nil pointer merely because it points at 0.
+	size := uint64(0)
+	epoch := time.Unix(0, 0)
+	got := buildFFIFsSetAttrs(FsSetAttrs{
+		Size:       &size,
+		AccessTime: &epoch,
+		ModTime:    &epoch,
+	})
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if want := `{"size":0,"atime":0,"mtime":0}`; string(raw) != want {
+		t.Fatalf("json = %s, want %s", raw, want)
+	}
+}
+
 func TestFsSetAttrsZeroValueDetection(t *testing.T) {
 	if !(FsSetAttrs{}).isZero() {
 		t.Fatal("zero FsSetAttrs was not detected as a no-op")
@@ -93,6 +112,12 @@ func TestFsHandleSetStatClosedReturnsInvalidHandle(t *testing.T) {
 	// attrs value must report the invalid handle.
 	if err := h.SetStat(context.Background(), FsSetAttrs{}); !IsKind(err, ErrInvalidHandle) {
 		t.Fatalf("SetStat on closed handle = %v, want ErrInvalidHandle", err)
+	}
+	// A non-zero attrs value must also stop at requireOpen instead of trying
+	// to dispatch to a handle that no longer exists.
+	mode := uint32(0o600)
+	if err := h.SetStat(context.Background(), FsSetAttrs{Mode: &mode}); !IsKind(err, ErrInvalidHandle) {
+		t.Fatalf("SetStat with attrs on closed handle = %v, want ErrInvalidHandle", err)
 	}
 
 	var zero FsHandle

@@ -1247,9 +1247,11 @@ char *msb_fs_open_dir(uint64_t cancel_id,
  *
  * `follow_symlink` selects the final symlink itself when false and its target
  * when true. `attrs_json` decodes the requested attributes; absent fields are
- * left unchanged, and a null pointer requests no changes. Success writes
- * `{"ok":true}`. Path support and rejected values are the backend's decision;
- * the guest error is surfaced unchanged.
+ * left unchanged, and a null pointer requests no attribute changes. The guest
+ * still receives a `SetStat` with no attributes; the public Go zero-value
+ * no-op shortcut is what avoids the call. Success writes `{"ok":true}`. Path
+ * support and rejected values are the backend's decision; the guest error is
+ * surfaced unchanged.
  */
 char *msb_fs_set_stat(uint64_t cancel_id,
                       Handle handle,
@@ -1284,9 +1286,10 @@ char *msb_fs_handle_stat(uint64_t cancel_id,
  * Update metadata for an owned filesystem handle.
  *
  * `attrs_json` decodes the requested attributes; absent fields are left
- * unchanged, and a null pointer requests no changes. The handle stays
- * registered. Success writes `{"ok":true}` and surfaces any guest rejection
- * unchanged.
+ * unchanged, and a null pointer requests no attribute changes. The guest
+ * still receives a `SetStat` with no attributes; the public Go zero-value
+ * no-op shortcut is what avoids the call. The handle stays registered.
+ * Success writes `{"ok":true}` and surfaces any guest rejection unchanged.
  */
 char *msb_fs_handle_set_stat(uint64_t cancel_id,
                              Handle fs_handle,
