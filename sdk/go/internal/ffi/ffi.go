@@ -5204,6 +5204,28 @@ func decodeFsHandle(out, op string) (C.uint64_t, error) {
 	return C.uint64_t(resp.Handle), nil
 }
 
+// closeAbandonedFsHandle releases a handle published by an open whose result
+// could not reach the caller after cancellation. Malformed output publishes
+// nothing, so it is ignored.
+func closeAbandonedFsHandle(out, op string, release func(uint64)) {
+	handle, err := decodeFsHandle(out, op)
+	if err != nil {
+		return
+	}
+	release(uint64(handle))
+}
+
+// abandonFsOpen returns the cleanup callback for a cancelled open. The Rust
+// registry keeps the guest file open until the id is released, so a successful
+// open that loses the cancellation race must be closed here.
+func (s *Sandbox) abandonFsOpen(op string) func(string) {
+	return func(out string) {
+		closeAbandonedFsHandle(out, op, func(handle uint64) {
+			_ = (&FsHandleHandle{library: s.lib(), handle: C.uint64_t(handle)}).Close()
+		})
+	}
+}
+
 // FsOpenFile opens a guest file and registers an owned Rust-side handle.
 // Local, SDK-owned sandboxes only: the core rejects other backends with an
 // unsupported-operation error.
@@ -5223,9 +5245,9 @@ func (s *Sandbox) FsOpenFile(ctx context.Context, path string, opts FsOpenOption
 	cOpts := C.CString(string(optsJSON))
 	defer C.free(unsafe.Pointer(cOpts))
 
-	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+	out, err := s.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_fs_open_file(s.lib().table, cancelID, s.h(), cPath, cOpts, buf, bufLen)
-	})
+	}, s.abandonFsOpen("fs_open_file"))
 	if err != nil {
 		return nil, err
 	}
@@ -5249,9 +5271,9 @@ func (s *Sandbox) FsOpenDir(ctx context.Context, path string) (*FsHandleHandle, 
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 
-	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+	out, err := s.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_fs_open_dir(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
-	})
+	}, s.abandonFsOpen("fs_open_dir"))
 	if err != nil {
 		return nil, err
 	}

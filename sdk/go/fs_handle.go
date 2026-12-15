@@ -7,12 +7,10 @@ import (
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
 )
 
-// FsOpenOptions selects file-open behavior. The zero value follows the
-// guest's all-flags-unset behavior (normally a read-only open); set Read or
-// Write explicitly when the intent matters.
-//
-// The guest is authoritative for flag combinations: every flag is passed
-// through and an invalid combination surfaces the guest error.
+// FsOpenOptions selects file-open behavior. The zero value does not open a
+// file: set Read, Write, or Append. The guest is authoritative for flag
+// combinations, so every flag is passed through and an invalid combination
+// surfaces the guest error.
 type FsOpenOptions struct {
 	Read      bool
 	Write     bool
