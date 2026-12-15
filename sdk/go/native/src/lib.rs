@@ -44,6 +44,7 @@ mod exec_adapter;
 mod exec_options;
 mod execution_result;
 mod ffi_error;
+mod fs_handle;
 mod fs_metadata;
 mod jobs;
 mod owned_response;
