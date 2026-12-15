@@ -37,10 +37,11 @@ pub struct Capabilities {
     pub secrets_update: bool,
 }
 
-/// Complete generation-two runtime facility inventory.
+/// Extended runtime facility inventory for generation-two and newer peers.
 ///
 /// [`Capabilities`] remains the released generation-one shape so Rust callers that construct it
-/// with a struct literal keep compiling. This additive record is returned to generation-two peers.
+/// with a struct literal keep compiling. Generation-two replies omit generation-three fields via
+/// [`Self::generation_two`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeCapabilities {
     /// Operation-bound resize tracking; resource observation support is reported separately.
@@ -524,6 +525,13 @@ impl RuntimeCapabilities {
             memory_resize: self.memory_resize,
             secrets_update: self.secrets_update,
         }
+    }
+
+    /// Strip generation-three capability fields so generation-two replies preserve their shape.
+    pub fn generation_two(mut self) -> Self {
+        self.network_modify = false;
+        self.network_guest_trust = false;
+        self
     }
 }
 

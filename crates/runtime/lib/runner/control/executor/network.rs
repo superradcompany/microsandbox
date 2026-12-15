@@ -1886,6 +1886,37 @@ mod tests {
             .confirm(Some(initial_source))
             .unwrap();
 
+        let control_ctx = crate::runner::control::ControlContext {
+            executor: Arc::clone(&executor),
+        };
+        let gen2_env = crate::runner::control::handler::Handler::handle(
+            &control_ctx,
+            microsandbox_protocol::control::ControlOperation::GenerationOne(
+                microsandbox_protocol::control::ControlRequest::Capabilities,
+            ),
+            2,
+        )
+        .framed
+        .envelope(2)
+        .unwrap();
+        let gen2_fields: std::collections::BTreeMap<String, bool> = gen2_env.payload().unwrap();
+        assert!(!gen2_fields.contains_key("network_modify"));
+        assert!(!gen2_fields.contains_key("network_guest_trust"));
+
+        let gen3_env = crate::runner::control::handler::Handler::handle(
+            &control_ctx,
+            microsandbox_protocol::control::ControlOperation::GenerationOne(
+                microsandbox_protocol::control::ControlRequest::Capabilities,
+            ),
+            3,
+        )
+        .framed
+        .envelope(3)
+        .unwrap();
+        let gen3_fields: std::collections::BTreeMap<String, bool> = gen3_env.payload().unwrap();
+        assert_eq!(gen3_fields.get("network_modify"), Some(&true));
+        assert_eq!(gen3_fields.get("network_guest_trust"), Some(&true));
+
         let sha256_pem = |pem: &str| {
             let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
             hex::encode(Sha256::digest(der.as_ref()))

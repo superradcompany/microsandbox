@@ -341,8 +341,10 @@ impl Handler for ControlContext {
                 network_modify: self.executor.network_modify_supported(),
                 network_guest_trust: self.executor.network_guest_trust_supported(),
             };
-            if generation >= 2 {
+            if generation >= 3 {
                 Reply::RuntimeCapabilities(capabilities)
+            } else if generation == 2 {
+                Reply::RuntimeCapabilities(capabilities.generation_two())
             } else {
                 Reply::Capabilities(capabilities.generation_one())
             }

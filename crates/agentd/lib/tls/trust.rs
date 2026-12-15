@@ -515,7 +515,7 @@ fn find_managed_block(bundle: &str, owned: &Ownership) -> Option<(usize, usize)>
             break;
         };
         let end = search_from + rel_end + MANAGED_END.len();
-        if sha256_hex(bundle[start..end].as_bytes()) == expected {
+        if sha256_hex(&bundle.as_bytes()[start..end]) == expected {
             return Some((start, end));
         }
         offset = search_from;
