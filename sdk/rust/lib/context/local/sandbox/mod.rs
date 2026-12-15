@@ -297,33 +297,9 @@ impl LocalContext {
         validate_env(&config.spec.env)?;
         validate_labels(&config.spec.labels)?;
         validate_volume_mounts(&mut config.spec.mounts)?;
-        // Removal checks active references under these same name locks. Resolve the mounts
-        // while holding them, before claiming Starting, and retain them through launch.
-        let _named_volume_locks = match named_volume_locks {
-            Some(locks) => locks.to_vec(),
-            None => {
-                lock_named_volume_mounts(&config, |name| async move {
-                    lock_volume_name(self, &name).await
-                })
-                .await?
-            }
-        };
-        self.resolve_named_volumes(&config).await?;
-        self.validate_start_state(&config, &self.sandboxes_dir().join(name))?;
-        // Claim the start for the configuration we prepared. A stopped edit can save a new
-        // configuration while we hold the transition guard, up until this claim succeeds.
-        if !Self::compare_and_set_sandbox_status_with_config(
-            write_db,
-            model.id,
-            &[
-                SandboxStatus::Created,
-                SandboxStatus::Stopped,
-                SandboxStatus::Crashed,
-            ],
-            SandboxStatus::Starting,
-            Some(&model.config),
-        )
-        .await?
+        if !self
+            .claim_sandbox_start(write_db, &model, &config, named_volume_locks)
+            .await?
         {
             let current = load_sandbox_record(pools.read(), name).await?;
             if current.id != model.id {
@@ -396,6 +372,42 @@ impl LocalContext {
                 Err(err)
             }
         }
+    }
+
+    /// Protect mount resolution until the committed Starting row blocks volume removal.
+    async fn claim_sandbox_start(
+        &self,
+        write_db: &DbWriteConnection,
+        model: &sandbox_entity::Model,
+        config: &SandboxConfig,
+        named_volume_locks: Option<&[Arc<File>]>,
+    ) -> MicrosandboxResult<bool> {
+        // Modify owns its locks across both the requested start and rollback.
+        let _owned_named_volume_locks = if named_volume_locks.is_none() {
+            lock_named_volume_mounts(
+                config,
+                |name| async move { lock_volume_name(self, &name).await },
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        self.resolve_named_volumes(config).await?;
+        self.validate_start_state(config, &self.sandboxes_dir().join(&model.name))?;
+
+        // A stopped edit can save a new configuration until this claim succeeds.
+        Self::compare_and_set_sandbox_status_with_config(
+            write_db,
+            model.id,
+            &[
+                SandboxStatus::Created,
+                SandboxStatus::Stopped,
+                SandboxStatus::Crashed,
+            ],
+            SandboxStatus::Starting,
+            Some(&model.config),
+        )
+        .await
     }
 
     /// Local lifecycle: stop a sandbox by name.

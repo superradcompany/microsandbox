@@ -642,7 +642,7 @@ Batch startup is bounded and concurrent after the designated producer publishes 
 
 Named-volume provisioning now enforces that same name exclusion on Windows through the existing process-held file-lock primitive. Previously that platform's name lock was a no-op; concurrent batch children must wait for the first provisioner rather than race to create a volume or its catalog row. Unix locking and measured Linux startup behavior are unchanged.
 
-Persisted-sandbox starts hold the existing volume-name locks through mount resolution and launch. Mounts are resolved before the `Starting` claim, and modification restarts reuse the caller's locks for both the requested configuration and rollback. Lock paths, catalog schemas, saved mounts, and launcher/runtime payloads remain unchanged.
+Persisted-sandbox starts hold the existing volume-name locks through mount resolution and the `Starting` claim. Once the claim commits, the active sandbox reference protects its volumes during launch. Modification restarts retain the caller's locks across the requested start and rollback. Lock paths, catalog schemas, saved mounts, and launcher/runtime payloads remain unchanged.
 
 ### v0.6 secret policy translation
 

@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use super::{LocalContext, SandboxStartOptions, SpawnMode};
 use crate::MicrosandboxError;
 use crate::context::Context;
-use crate::sandbox::{Sandbox, SandboxStatus};
+use crate::sandbox::{Sandbox, SandboxConfig, SandboxStatus, load_sandbox_record};
 use crate::volume::{Volume, lock_volume_name};
 
 //--------------------------------------------------------------------------------------------------
@@ -91,6 +91,43 @@ async fn start_waits_for_named_volume_removal_before_claiming_start() {
     assert!(matches!(error, MicrosandboxError::VolumeNotFound(name) if name == "data"));
     let record = local.sandbox_ops().get(local.clone(), "app").await.unwrap();
     assert_eq!(record.status_snapshot(), SandboxStatus::Stopped);
+    assert!(!marker.exists());
+}
+
+#[tokio::test]
+async fn starting_claim_rejects_volume_removal_without_holding_the_name_lock() {
+    let (_home, local, id, _volume) = stopped_sandbox_with_named_volume().await;
+    std::fs::create_dir_all(local.sandboxes_dir().join("app")).unwrap();
+    let pools = local.db().await.unwrap();
+    let model = load_sandbox_record(pools.read(), "app").await.unwrap();
+    let config = SandboxConfig::from_stored(&model.config, None).unwrap();
+    assert!(
+        local
+            .claim_sandbox_start(pools.write(), &model, &config, None)
+            .await
+            .unwrap()
+    );
+
+    // Boot has not completed. Removal must reach the active-reference check now.
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::volume::remove_local(local.clone(), "data"),
+    )
+    .await
+    .expect("volume removal waited for boot")
+    .unwrap_err();
+    assert!(matches!(error, MicrosandboxError::InvalidConfig(message)
+        if message.contains("attached to active sandbox")));
+    let marker = local.volume_path("data").join("keep.txt");
+    assert_eq!(std::fs::read(&marker).unwrap(), b"retained data");
+
+    // A failed launch releases the claim, so the same removal can finish.
+    LocalContext::update_sandbox_status(pools.write(), id, SandboxStatus::Stopped)
+        .await
+        .unwrap();
+    crate::volume::remove_local(local.clone(), "data")
+        .await
+        .unwrap();
     assert!(!marker.exists());
 }
 
