@@ -1376,11 +1376,11 @@ fn materialize_config_patch(
 
     let mut resources = SandboxResourcesPatch::new();
     if let Some(cpus) = input.cpus {
-        resources = resources.cpus(cpus).max_cpus(cpus);
+        resources = resources.cpus(cpus);
     }
     if let Some(memory) = &input.memory {
         let memory = parse_size("memory", memory)?;
-        resources = resources.memory_mib(memory).max_memory_mib(memory);
+        resources = resources.memory_mib(memory);
     }
     config_patch = config_patch.resources(resources);
 
@@ -2136,6 +2136,7 @@ mod tests {
     #[cfg(feature = "net")]
     use std::env;
 
+    use clap::{Args, Command, FromArgMatches};
     #[cfg(feature = "net")]
     use microsandbox_types::{HostPattern, SandboxSpec, SecretSource};
 
@@ -3868,6 +3869,48 @@ scripts: { start: "python app.py" }
             config.spec.runtime.scripts["start"],
             "#!/bin/bash\npython app.py\n"
         );
+    }
+
+    #[tokio::test]
+    async fn sandboxfile_resource_maxima_follow_final_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = write_config(dir.path(), "Sandboxfile", "cpus: 4\nmemory: 4G\n");
+        let sources = SandboxConfigSources::default().source(SandboxConfigKind::Root, root);
+        let resolved = resolve(&sources).unwrap();
+
+        for (args, expected) in [
+            (vec!["test"], (4, 4, 4096, 4096)),
+            (
+                vec!["test", "--max-cpus", "8", "--max-memory", "8G"],
+                (4, 8, 4096, 8192),
+            ),
+            (vec!["test", "-c", "2", "-m", "1G"], (2, 2, 1024, 1024)),
+        ] {
+            let matches = SandboxOpts::augment_args(Command::new("test"))
+                .try_get_matches_from(args.iter().copied())
+                .unwrap();
+            let opts = SandboxOpts::from_arg_matches(&matches).unwrap();
+            let builder = resolved
+                .apply(SandboxBuilder::new("resource-maxima").image("alpine"))
+                .unwrap();
+            let config = crate::commands::common::apply_sandbox_opts_after_config(builder, &opts)
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+
+            let resources = config.spec.resources;
+            assert_eq!(
+                (
+                    resources.cpus,
+                    resources.max_cpus,
+                    resources.memory_mib,
+                    resources.max_memory_mib,
+                ),
+                expected,
+                "unexpected resources for {args:?}",
+            );
+        }
     }
 
     #[cfg(feature = "net")]
