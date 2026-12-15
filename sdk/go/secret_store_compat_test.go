@@ -14,6 +14,9 @@ func TestHostSecretStoreRefusesOlderNativeLibrary(t *testing.T) {
 	if path == "" {
 		t.Skip("requires a native library predating the host secret-store marker")
 	}
+	// Keep the older library on the file backend even if it cannot honor the
+	// marker, so this test can never reach the developer keyring.
+	t.Setenv("MSB_SECRET_STORE", "file")
 	if err := ffi.Load(path); err != nil {
 		t.Fatal(err)
 	}

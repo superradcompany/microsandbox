@@ -4,6 +4,7 @@ package microsandbox
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -90,14 +91,68 @@ func TestHostSecretStoreNative(t *testing.T) {
 				t.Fatalf("Set(%q, %q) = %v, want ErrInvalidConfig", entry.reference, entry.value, err)
 			}
 		}
-		const sentinel = "sensitive-value"
-		if err := store.Set("msb-managed/cat/owner/entry", sentinel); err == nil {
-			t.Fatal("reserved reference was accepted")
-		} else if strings.Contains(err.Error(), sentinel) {
-			t.Fatalf("error leaked the secret value: %v", err)
-		}
 		if err := store.Remove("team/missing"); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	t.Run("backend error omits value", func(t *testing.T) {
+		leakHome := t.TempDir()
+		// A regular file where the file store needs its base directory forces a
+		// backend failure after reference/value validation has already passed.
+		if err := os.WriteFile(filepath.Join(leakHome, "secrets"), []byte("not a directory"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		context, err := NewLocalContext(LocalOptions{Home: leakHome, ConfigPath: filepath.Join(leakHome, "config.json")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const sentinel = "synthetic-sentinel-value"
+		err = context.Secrets().Set("team/leak", sentinel)
+		if err == nil {
+			t.Fatal("file store accepted an entry without its base directory")
+		}
+		if strings.Contains(err.Error(), sentinel) {
+			t.Fatal("store error included the secret value")
+		}
+	})
+
+	t.Run("remote context refusal", func(t *testing.T) {
+		// A remote context captures configuration without dialing. Point MSB_HOME
+		// at a fresh directory so the side-effect check cannot see an earlier
+		// subtest's local store.
+		remoteHome := t.TempDir()
+		t.Setenv("MSB_HOME", remoteHome)
+		remote, err := NewRemoteContextWithURL("https://example.invalid", "test-key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		calls := []struct {
+			name string
+			call func() error
+		}{
+			{"status", func() error {
+				_, err := remote.inner.SecretStoreStatus(ctx)
+				return err
+			}},
+			{"verify", func() error {
+				return remote.inner.VerifySecretReference(ctx, "team/api-key")
+			}},
+			{"set", func() error {
+				return remote.inner.SetSecret(ctx, "team/api-key", "value")
+			}},
+			{"remove", func() error {
+				return remote.inner.RemoveSecret(ctx, "team/api-key")
+			}},
+		}
+		for _, call := range calls {
+			if err := call.call(); !IsKind(wrapFFI(err), ErrUnsupportedOperation) {
+				t.Fatalf("%s on a remote context = %v, want ErrUnsupportedOperation", call.name, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(os.Getenv("MSB_HOME"), "secrets")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("remote refusal created a local store: %v", err)
 		}
 	})
 
